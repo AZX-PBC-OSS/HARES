@@ -1323,4 +1323,33 @@ mod tests {
         env.unavailable_periods.natural_ventilation = None;
         assert!(flow(&env) == available, "regular schedule leaves the flow");
     }
+
+    #[test]
+    fn default_window_config_produces_buoyancy_stack_flow_in_still_air() {
+        use super::{NaturalVentilationInputs, natural_ventilation_flow_m3_s};
+        use crate::NaturalVentilationConfig;
+
+        let nv = NaturalVentilationConfig::from_window_area(24.0);
+        let (_, q_stack, q_wind, _) = natural_ventilation_flow_m3_s(NaturalVentilationInputs {
+            open_area_m2: nv.open_area_m2,
+            t_zone_c: 27.0,
+            t_outdoor_c: 19.0,
+            t_base_c: nv.t_base_c,
+            outdoor_humidity_ratio: 0.009,
+            max_outdoor_humidity_ratio: nv.max_outdoor_humidity_ratio,
+            wind_speed_m_s: 0.0,
+            zone_volume_m3: 340.0,
+            opening_azimuth_deg: nv.opening_azimuth_deg,
+            wind_direction_deg: 180.0,
+            dh_m: nv.dh_m,
+            opening_type: nv.opening_type,
+            zone_height_m: nv.zone_height_m,
+        });
+
+        assert_eq!(q_wind, 0.0, "no wind: the wind term must be zero");
+        assert!(
+            q_stack > 0.0,
+            "default NaturalVentilationConfig must carry a nonzero dh_m so dT=8 K drives stack flow, got q_stack={q_stack}"
+        );
+    }
 }
