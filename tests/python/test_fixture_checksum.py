@@ -7,7 +7,11 @@ import importlib.util
 from pathlib import Path
 from unittest import mock
 
-_SCRIPT = Path(__file__).resolve().parent.parent.parent / "scripts" / "download_resstock_fixtures.py"
+_SCRIPT = (
+    Path(__file__).resolve().parent.parent.parent
+    / "scripts"
+    / "download_resstock_fixtures.py"
+)
 _spec = importlib.util.spec_from_file_location("download_resstock_fixtures", str(_SCRIPT))
 assert _spec is not None and _spec.loader is not None, f"cannot load {_SCRIPT}"
 _script = importlib.util.module_from_spec(_spec)
@@ -108,7 +112,10 @@ class TestVerifyFileAgainstManifest:
         expected_hash = self._hash_of(content)
         manifest = {"rel/path/file.xml": expected_hash}
         mismatches: list[tuple[str, str, str]] = []
-        assert _script._verify_file_against_manifest(f, "rel/path/file.xml", manifest, mismatches) is True
+        assert (
+            _script._verify_file_against_manifest(f, "rel/path/file.xml", manifest, mismatches)
+            is True
+        )
         assert mismatches == []
 
     def test_mismatched_hash_returns_false_and_logs_error(self, tmp_path: Path):
@@ -117,7 +124,10 @@ class TestVerifyFileAgainstManifest:
         expected_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         manifest = {"rel/path/file.xml": expected_hash}
         mismatches: list[tuple[str, str, str]] = []
-        assert _script._verify_file_against_manifest(f, "rel/path/file.xml", manifest, mismatches) is False
+        assert (
+            _script._verify_file_against_manifest(f, "rel/path/file.xml", manifest, mismatches)
+            is False
+        )
         assert len(mismatches) == 1
         assert mismatches[0][0] == "rel/path/file.xml"
         assert mismatches[0][1] == expected_hash
@@ -137,7 +147,10 @@ class TestVerifyFileAgainstManifest:
         f = self._file_with_content(tmp_path, truncated)
         manifest = {"rel/truncated.xml": full_hash}
         mismatches: list[tuple[str, str, str]] = []
-        assert _script._verify_file_against_manifest(f, "rel/truncated.xml", manifest, mismatches) is False
+        assert (
+            _script._verify_file_against_manifest(f, "rel/truncated.xml", manifest, mismatches)
+            is False
+        )
         assert len(mismatches) == 1
 
     def test_new_entry_added_to_manifest(self, tmp_path: Path):
@@ -145,7 +158,10 @@ class TestVerifyFileAgainstManifest:
         f = self._file_with_content(tmp_path, content)
         manifest: dict[str, str] = {}
         mismatches: list[tuple[str, str, str]] = []
-        assert _script._verify_file_against_manifest(f, "new/file.csv", manifest, mismatches) is True
+        assert (
+            _script._verify_file_against_manifest(f, "new/file.csv", manifest, mismatches)
+            is True
+        )
         assert "new/file.csv" in manifest
         assert manifest["new/file.csv"] == self._hash_of(content)
         assert mismatches == []
@@ -157,7 +173,10 @@ class TestVerifyFileAgainstManifest:
         manifest = {"path/file.xml": existing_hash}
         mismatches: list[tuple[str, str, str]] = []
         # File at "path/file.xml" matches? No, content differs.
-        assert _script._verify_file_against_manifest(f, "path/file.xml", manifest, mismatches) is False
+        assert (
+            _script._verify_file_against_manifest(f, "path/file.xml", manifest, mismatches)
+            is False
+        )
         # Manifest should NOT be overwritten — hash must still be the old one.
         assert manifest["path/file.xml"] == existing_hash
 

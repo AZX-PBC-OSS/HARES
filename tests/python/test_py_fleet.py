@@ -1,12 +1,12 @@
 """Tests for the Fleet API."""
 
 import datetime
-import tempfile
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
 from hares import Destination, DwellingConfig, ReportSpec, Selection, SimulationConfig
 from hares import Fleet as PyFleet
 
@@ -81,9 +81,6 @@ def _create_minimal_dwelling_config(tmp_path: Path):
     schedule_file = tmp_path / "schedules.csv"
     schedule_file.write_text(schedule_content)
 
-    weather_content = """Site,Year,,Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec
-TestSite,2019,T Dry Bulb (C),5,6,7,8,10,15,20,19,15,10,7,5
-"""
     weather_file = tmp_path / "weather.epw"
     weather_file.write_text(
         "2024 \n"
@@ -115,7 +112,11 @@ def _build_simulatable_fleet(output_dir: Path, n: int = 1):
                     time_res=60,
                     reports=[
                         ReportSpec("frame", Selection.verbosity(0), Destination.memory()),
-                        ReportSpec("file", Selection.verbosity(0), Destination.csv(str(output_dir / f"fleet_{i + 1}.csv"))),
+                        ReportSpec(
+                            "file",
+                            Selection.verbosity(0),
+                            Destination.csv(str(output_dir / f"fleet_{i + 1}.csv")),
+                        ),
                     ],
                 ),
                 bldg_id=i + 1,
@@ -304,7 +305,7 @@ def test_from_resstock_hpxml_dir_names_buildings_dir(tmp_path: Path) -> None:
     # goes through getattr on purpose. All three required positionals are
     # passed so Python's own missing-argument TypeError cannot satisfy the
     # match before the removed-keys machinery runs.
-    legacy_from_resstock = getattr(PyFleet, "from_resstock")
+    legacy_from_resstock = getattr(PyFleet, "from_resstock")  # noqa: B009
     with pytest.raises(TypeError, match="pass the unpacked buildings directory"):
         legacy_from_resstock(
             str(metadata),
@@ -476,10 +477,10 @@ def test_simulate_fault_tolerant_lists_failed_homes(tmp_path: Path) -> None:
     assert results.n_succeeded == 1
     assert results.n_failed == 1
     homes = results.homes.table()
-    statuses = dict(zip(homes["bldg_id"].to_list(), homes["status"].to_list()))
+    statuses = dict(zip(homes["bldg_id"].to_list(), homes["status"].to_list(), strict=True))
     assert statuses[1] != "failed"
     assert statuses[2] == "failed"
-    reasons = dict(zip(homes["bldg_id"].to_list(), homes["reason"].to_list()))
+    reasons = dict(zip(homes["bldg_id"].to_list(), homes["reason"].to_list(), strict=True))
     assert reasons[2], "the failed home's reason is its message"
 
 
@@ -496,7 +497,12 @@ def test_heterogeneous_equipment_aggregates_the_union_of_columns() -> None:
     schedule = str(EXAMPLES / "BEopt_example_schedule.csv")
     weather = str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw")
 
-    sim_config = SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60, reports=[ReportSpec("frame", Selection.verbosity(1), Destination.memory())])
+    sim_config = SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=3600,
+        time_res=60,
+        reports=[ReportSpec("frame", Selection.verbosity(1), Destination.memory())],
+    )
 
     # The battery dwelling declares the control it tests: `Manual`, the
     # idle battery the column-mismatch scenario was built on.
@@ -532,6 +538,7 @@ def test_heterogeneous_equipment_aggregates_the_union_of_columns() -> None:
         zip(
             results.homes.table()["bldg_id"].to_list(),
             results.homes.table()["status"].to_list(),
+            strict=True,
         )
     )
     assert statuses[1] == "ok", f"home 1 must be ok, got {statuses[1]}"
@@ -593,7 +600,7 @@ def test_zero_ok_weight_raises_with_every_home(tmp_path: Path) -> None:
     assert "0 failed" in message
     # The attribute is set by the binding on the raised instance, so it
     # is read dynamically: the class carries no homes.
-    homes = getattr(info.value, "homes")
+    homes = getattr(info.value, "homes")  # noqa: B009
     assert homes["bldg_id"].to_list() == [1, 2]
     assert homes["status"].to_list() == ["degraded", "degraded"]
     for reason in homes["reason"].to_list():

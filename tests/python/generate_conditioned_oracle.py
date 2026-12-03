@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import TypedDict
 
 import pandas as pd
-
 from ochre_units import register_removed_units
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -30,8 +29,8 @@ OCHRE_ROOT = REPO_ROOT / "vendors" / "OCHRE"
 EXAMPLES = REPO_ROOT / "data" / "examples"
 sys.path.insert(0, str(OCHRE_ROOT))
 
-from ochre import Dwelling  # noqa: E402
 import ochre.utils.units  # noqa: E402
+from ochre import Dwelling  # noqa: E402
 
 # OCHRE's infiltration model converts with a unit name pint 0.25 removed from
 # the default registry; re-register it before any dwelling is built.
@@ -207,7 +206,7 @@ def run_scenario(scenario: Scenario, use_ideal_capacity: bool) -> None:
     df_out.to_csv(csv_path, index=True, float_format="%.6f")
     print(f"  Wrote {len(df_out)} rows x {len(df_out.columns)} columns to {csv_path}")
 
-    print(f"  Columns:")
+    print("  Columns:")
     for col in sorted(df_out.columns):
         vals = df_out[col].dropna()
         if len(vals) > 0:

@@ -377,6 +377,8 @@ jobs:
       - name: Pin the toolchain for uv/maturin
         run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
       - run: uv sync --locked --all-extras --all-groups
+      # Ruff shares this job's uv environment; it gates alongside pyright.
+      - run: uv run --no-sync ruff check .
       - run: uv run --locked --all-extras --all-groups pyright
 
   ochre-python-test:

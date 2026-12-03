@@ -68,6 +68,7 @@ def test_simulate_without_a_memory_report_has_no_frame(tmp_path) -> None:
     result: its table() names the report and its destination (no step
     fallback frame exists)."""
     import pytest
+
     from hares import Destination, Dwelling, ReportSpec, Selection, SimulationConfig
     from hares._hares import HaresSimulationError
 

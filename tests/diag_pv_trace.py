@@ -2,11 +2,12 @@
 import sys
 import tempfile
 from pathlib import Path
+
 sys.path.insert(0, 'python')
-import polars as pl
-import pandas as pd
 import numpy as np
-from hares import Destination, Dwelling, PV, ReportSpec, Selection, SimulationConfig
+import pandas as pd
+
+from hares import PV, Destination, Dwelling, ReportSpec, Selection, SimulationConfig
 from hares.data import fetch_resstock_building
 
 bldg = fetch_resstock_building(1, version='2025.1')
@@ -68,7 +69,9 @@ def perez_bin(epsilon):
     else:
         return 7
 
-def perez_tilted(gwh, dni, dhi, zenith_deg, az_sun_deg, tilt_deg, az_surf_deg, day_of_year, albedo=0.2):
+def perez_tilted(
+    gwh, dni, dhi, zenith_deg, az_sun_deg, tilt_deg, az_surf_deg, day_of_year, albedo=0.2
+):
     """Perez 1990 model, matching hares-physics/src/solar.rs:451-548."""
     if gwh <= 0 and dni <= 0 and dhi <= 0:
         return {'direct': 0.0, 'diffuse': 0.0, 'reflected': 0.0, 'poa': 0.0, 'aoi_deg': 90.0}
@@ -81,11 +84,16 @@ def perez_tilted(gwh, dni, dhi, zenith_deg, az_sun_deg, tilt_deg, az_surf_deg, d
 
     if dhi < 1.0 or zenith_deg > 87.0:
         # Isotropic fallback
-        cos_zenith = np.cos(np.radians(zenith_deg))
         beam = dni * max(cos_aoi, 0)
         diff = dhi * (1 + np.cos(np.radians(tilt_deg))) / 2
         refl = gwh * albedo * (1 - np.cos(np.radians(tilt_deg))) / 2
-        return {'direct': beam, 'diffuse': diff, 'reflected': refl, 'poa': beam+diff+refl, 'aoi_deg': aoi_deg}
+        return {
+            'direct': beam,
+            'diffuse': diff,
+            'reflected': refl,
+            'poa': beam+diff+refl,
+            'aoi_deg': aoi_deg,
+        }
 
     zenith_rad = np.radians(zenith_deg)
     tilt_rad = np.radians(tilt_deg)
@@ -110,14 +118,24 @@ def perez_tilted(gwh, dni, dhi, zenith_deg, az_sun_deg, tilt_deg, az_surf_deg, d
     a = max(np.cos(np.radians(aoi_deg)), 0.0)
     b = max(cos_z, COS_85_DEG)
 
-    diffuse = dhi * ((1-f1)*(1+np.cos(tilt_rad))*ISOTROPIC_VIEW_FACTOR + f1*a/b + f2*np.sin(tilt_rad))
+    diffuse = dhi * (
+        (1-f1)*(1+np.cos(tilt_rad))*ISOTROPIC_VIEW_FACTOR
+        + f1*a/b
+        + f2*np.sin(tilt_rad)
+    )
     diffuse = max(diffuse, 0)
 
     beam = dni * max(np.cos(np.radians(aoi_deg)), 0)
     reflected = gwh * albedo * (1 - np.cos(tilt_rad)) * ISOTROPIC_VIEW_FACTOR
     reflected = max(reflected, 0)
 
-    return {'direct': beam, 'diffuse': diffuse, 'reflected': reflected, 'poa': beam+diffuse+reflected, 'aoi_deg': aoi_deg}
+    return {
+        'direct': beam,
+        'diffuse': diffuse,
+        'reflected': reflected,
+        'poa': beam+diffuse+reflected,
+        'aoi_deg': aoi_deg,
+    }
 
 # --- NON-LUT power calc (matching mod.rs:493-506) ---
 def pv_power(capacity_kw, poa_w_m2, tamb_c, wind_speed_ms, noct_c=45.0, gamma=-0.0047,
@@ -129,7 +147,13 @@ def pv_power(capacity_kw, poa_w_m2, tamb_c, wind_speed_ms, noct_c=45.0, gamma=-0
     dc_before = capacity_kw * (poa_w_m2 / 1000.0) * temp_derate
     dc = dc_before * (1.0 - system_losses)
     ac = dc * inv_eff
-    return {'ac': ac, 'dc_before': dc_before, 'dc': dc, 't_cell': t_cell, 'temp_derate': temp_derate}
+    return {
+        'ac': ac,
+        'dc_before': dc_before,
+        'dc': dc,
+        't_cell': t_cell,
+        'temp_derate': temp_derate,
+    }
 
 # Pick a specific timestep to analyze
 # July 1, noon
@@ -149,10 +173,15 @@ if pd.isna(dhi):
 
 # Need latitude, longitude to compute solar position
 # ResStock building 1 is in... let's find the HPXML
-import xml.etree.ElementTree as ET
+import xml.etree.ElementTree as ET  # noqa: E402
+
 tree = ET.parse(bldg.hpxml_path)
 ns = {'h': 'http://hpxmlonline.com/2019/10'}
-site = tree.find('.//h:Site', ns) or tree.find('.//h:BuildingDetails/h:ClimateandRiskZones', ns) or tree.find('.//h:BuildingSummary/h:Site', ns)
+site = (
+    tree.find('.//h:Site', ns)
+    or tree.find('.//h:BuildingDetails/h:ClimateandRiskZones', ns)
+    or tree.find('.//h:BuildingSummary/h:Site', ns)
+)
 # Try to find lat/lon
 lat_el = tree.find('.//h:Latitude', ns)
 lon_el = tree.find('.//h:Longitude', ns)
@@ -160,14 +189,16 @@ lat = float(lat_el.text) if lat_el is not None and lat_el.text is not None else 
 lon = float(lon_el.text) if lon_el is not None and lon_el.text is not None else -105.0
 tz = -7  # Mountain Standard
 
-print(f"\n--- Manual Analysis ---")
+print("\n--- Manual Analysis ---")
 print(f"Location: lat={lat}, lon={lon}")
 print(f"Weather at {ts}: GHI={ghi}, DNI={dni}, DHI={dhi}")
 print(f"Tamb={row['Dry Bulb Temperature [°C]']}, WS={row['Wind Speed [m/s]']}")
 
 # Solar position at noon
-from datetime import datetime, timezone
-import pytz
+from datetime import datetime  # noqa: E402
+
+import pytz  # noqa: E402
+
 # The weather timestamps are likely local standard time
 local_tz = pytz.FixedOffset(tz * 60)  # UTC-7
 dt_local = local_tz.localize(datetime(2018, 7, 1, 12, 0, 0))
@@ -182,7 +213,10 @@ print(f"Day {day_of_year}, declination = {decl:.2f}°")
 # Hour angle (at noon = 0, at 1pm = 15°)
 for hour in [11, 12, 13, 14]:
     ha = (hour - 12) * 15  # hour angle in degrees
-    cos_zenith = np.sin(np.radians(lat))*np.sin(np.radians(decl)) + np.cos(np.radians(lat))*np.cos(np.radians(decl))*np.cos(np.radians(ha))
+    cos_zenith = (
+        np.sin(np.radians(lat))*np.sin(np.radians(decl))
+        + np.cos(np.radians(lat))*np.cos(np.radians(decl))*np.cos(np.radians(ha))
+    )
     zenith = np.degrees(np.arccos(np.clip(cos_zenith, -1, 1)))
     if abs(ha) < 1e-9:
         az = 180.0  # south
@@ -195,7 +229,16 @@ for hour in [11, 12, 13, 14]:
     print(f"  Hour {hour:2d}:00 — HA={ha:6.1f}°, zenith={zenith:.2f}°, azimuth={az:.1f}°")
 
 # Compute Perez POA at noon for 20° tilt
-zenith_noon = np.degrees(np.arccos(np.clip(np.sin(np.radians(lat))*np.sin(np.radians(decl)) + np.cos(np.radians(lat))*np.cos(np.radians(decl)), -1, 1)))
+zenith_noon = np.degrees(
+    np.arccos(
+        np.clip(
+            np.sin(np.radians(lat))*np.sin(np.radians(decl))
+            + np.cos(np.radians(lat))*np.cos(np.radians(decl)),
+            -1,
+            1,
+        )
+    )
+)
 az_noon = 180.0
 
 if pd.isna(dhi):
@@ -206,7 +249,7 @@ if pd.isna(dhi):
     dhi = dhi_est
 
 result = perez_tilted(ghi, dni, dhi, zenith_noon, az_noon, 20.0, 180.0, day_of_year)
-print(f"\nPerez result for 20° tilt south-facing at noon:")
+print("\nPerez result for 20° tilt south-facing at noon:")
 print(f"  Direct tilted:     {result['direct']:.1f} W/m²")
 print(f"  Diffuse tilted:    {result['diffuse']:.1f} W/m²")
 print(f"  Reflected:         {result['reflected']:.1f} W/m²")
@@ -217,7 +260,7 @@ print(f"  AOI:               {result['aoi_deg']:.1f}°")
 tamb = row['Dry Bulb Temperature [°C]']
 ws = row['Wind Speed [m/s]']
 p = pv_power(10.0, result['poa'], tamb, ws)
-print(f"\nPV Power (non-LUT path, default params):")
+print("\nPV Power (non-LUT path, default params):")
 print(f"  T_cell:            {p['t_cell']:.1f}°C")
 print(f"  Temp derate:       {p['temp_derate']:.4f}")
 print(f"  DC before losses:  {p['dc_before']:.2f} kW")
@@ -225,14 +268,14 @@ print(f"  DC after losses:   {p['dc']:.2f} kW")
 print(f"  AC output:         {p['ac']:.2f} kW")
 
 # Also check with different NOCT
-print(f"\n--- Sensitivity ---")
+print("\n--- Sensitivity ---")
 for noct in [45.0, 49.0]:
     for array_type in ['OpenRack', 'RoofMounted']:
         p = pv_power(10.0, result['poa'], tamb, ws, noct_c=noct)
         print(f"  NOCT={noct} ({array_type}): AC={p['ac']:.2f} kW, Tcell={p['t_cell']:.1f}°C")
 
 # Check at different hours
-print(f"\n--- Power at different hours (20° tilt, south) ---")
+print("\n--- Power at different hours (20° tilt, south) ---")
 for hour in range(9, 17):
     ts_h = f'2018-07-01 {hour:02d}:00:00'
     row_h = w[w['date_time'] == ts_h].iloc[0]
@@ -240,7 +283,10 @@ for hour in range(9, 17):
     dni_h = row_h['Direct Normal Radiation [W/m2]']
 
     ha = (hour - 12) * 15
-    cos_z = np.sin(np.radians(lat))*np.sin(np.radians(decl)) + np.cos(np.radians(lat))*np.cos(np.radians(decl))*np.cos(np.radians(ha))
+    cos_z = (
+        np.sin(np.radians(lat))*np.sin(np.radians(decl))
+        + np.cos(np.radians(lat))*np.cos(np.radians(decl))*np.cos(np.radians(ha))
+    )
     z_h = np.degrees(np.arccos(np.clip(cos_z, -1, 1)))
     az_h = 180.0 if abs(ha) < 1e-3 else 180.0 + (np.sign(ha) * 50)  # approximate
     # Better azimuth calc
@@ -248,7 +294,9 @@ for hour in range(9, 17):
         az_h = 180.0
     else:
         sin_az = -np.cos(np.radians(decl))*np.sin(np.radians(ha))/np.sin(np.radians(z_h))
-        cos_az = (np.sin(np.radians(decl)) - np.sin(np.radians(lat))*np.cos(np.radians(z_h)))/(np.cos(np.radians(lat))*np.sin(np.radians(z_h)))
+        cos_az = (
+            np.sin(np.radians(decl)) - np.sin(np.radians(lat))*np.cos(np.radians(z_h))
+        ) / (np.cos(np.radians(lat))*np.sin(np.radians(z_h)))
         az_h = np.degrees(np.arctan2(sin_az, cos_az)) % 360
 
     if dhi_col:
@@ -260,10 +308,11 @@ for hour in range(9, 17):
     r = perez_tilted(ghi_h, dni_h, dhi_h, z_h, az_h, 20.0, 180.0, day_of_year)
     p_h = pv_power(10.0, r['poa'], row_h['Dry Bulb Temperature [°C]'], row_h['Wind Speed [m/s]'])
     print(f"  {hour:2d}:00 — GHI={ghi_h:6.0f} DNI={dni_h:6.0f} POA={r['poa']:6.0f} "
-          f"Tamb={row_h['Dry Bulb Temperature [°C]']:5.1f}°C Tcell={p_h['t_cell']:5.1f}°C AC={p_h['ac']:.2f} kW")
+          f"Tamb={row_h['Dry Bulb Temperature [°C]']:5.1f}°C "
+          f"Tcell={p_h['t_cell']:5.1f}°C AC={p_h['ac']:.2f} kW")
 
 # Now run the actual simulation and compare
-print(f"\n--- Simulation Comparison ---")
+print("\n--- Simulation Comparison ---")
 with tempfile.TemporaryDirectory() as output_dir:
     dw = Dwelling.from_hpxml(
         str(bldg.hpxml_path), str(bldg.schedule_path), str(bldg.weather_path),

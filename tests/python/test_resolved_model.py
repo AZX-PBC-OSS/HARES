@@ -3,8 +3,7 @@ physics actually uses, readable from the built dwelling as a dict of SI
 floats and strings, before any step runs."""
 
 import pytest
-
-from conftest import HPXML, make_dwelling
+from conftest import make_dwelling
 
 
 def read_back() -> dict:

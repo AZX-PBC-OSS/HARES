@@ -7,6 +7,7 @@ that would fail if the underlying physics or actor logic were broken.
 import polars as pl
 import pytest
 from conftest import make_dwelling
+
 from hares import ReportSpec, SimulationConfig
 
 
@@ -157,7 +158,7 @@ class TestArchetypeTariffIntegration:
         assert len(run1) > 0, "Simulation must produce output"
         # Compare with tolerance -- f64 repr may differ at the last digit
         assert len(run1) == len(run2), "Different number of steps"
-        for i, (a, b) in enumerate(zip(run1, run2)):
+        for i, (a, b) in enumerate(zip(run1, run2, strict=True)):
             assert abs(a - b) < 1e-12, f"Step {i}: {a} != {b}"
 
     def test_phev_archetype_produces_ev_power(self):
@@ -345,7 +346,8 @@ class TestHpxmlDeclaredEv:
     """
 
     def test_hpxml_declared_ev_default_strategy_charges(self, tmp_path):
-        from conftest import HPXML, SCHEDULE, WEATHER, HARES_DEFAULTS
+        from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+
         from hares import Dwelling
 
         xml = open(HPXML).read().replace(
@@ -364,7 +366,20 @@ class TestHpxmlDeclaredEv:
         hpxml_path = tmp_path / "with_ev.xml"
         hpxml_path.write_text(xml)
 
-        dw = Dwelling.from_hpxml(str(hpxml_path), SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3 * 86400, time_res=900, master_seed=42, reports=_frame_report(1)))
+        dw = Dwelling.from_hpxml(
+            str(hpxml_path),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3 * 86400,
+                time_res=900,
+                master_seed=42,
+                reports=_frame_report(1),
+            ),
+        )
         dw.initialize()
         df = dw.simulate().reports[0].table()
 
@@ -710,7 +725,7 @@ class TestDefaultStrategyEv:
             prev = None
             drops = 0
             armed = False
-            for step in range(3 * 96):
+            for _ in range(3 * 96):
                 if set_tariff_mid_trip and armed and drops >= 2:
                     dw.set_electric_tariff(tariff)
                     armed = False
@@ -731,7 +746,7 @@ class TestDefaultStrategyEv:
             f"{len(attack)}); the comparison is meaningless otherwise"
         )
 
-        worst = max(abs(a - c) for a, c in zip(attack, control))
+        worst = max(abs(a - c) for a, c in zip(attack, control, strict=True))
         assert worst < 0.05, (
             f"mid-trip tariff diverged the EV's SOC trajectory from the "
             f"no-tariff control by {worst:.3f} SOC; an Immediate strategy "

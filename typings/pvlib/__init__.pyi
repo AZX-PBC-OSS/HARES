@@ -11,7 +11,6 @@ from datetime import datetime
 
 import pandas as pd
 
-
 class solarposition:
     @staticmethod
     def get_solarposition(

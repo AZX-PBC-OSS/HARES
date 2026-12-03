@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
@@ -279,7 +280,11 @@ def _run_pybamm_efficiency(
                     param["Ambient temperature [K]"] = temp_c + 273.15
                     param["Nominal cell capacity [A.h]"] = capacity_ah
 
-                    current_a = (power_kw * 1000.0) / (v_nominal * n_series) if power_kw != 0 else 0.01
+                    current_a = (
+                        (power_kw * 1000.0) / (v_nominal * n_series)
+                        if power_kw != 0
+                        else 0.01
+                    )
                     param["Current function [A]"] = abs(current_a)
 
                     sim = _pybamm.Simulation(model, parameter_values=param)
@@ -295,7 +300,7 @@ def _run_pybamm_efficiency(
                         eff = max(0.5, min(1.0, abs(eff)))
                     else:
                         eff = _DEFAULT_EFFICIENCY
-                except Exception:
+                except Exception:  # noqa: BLE001 - any PyBaMM solve failure falls back to the default efficiency
                     LOGGER.debug(
                         "PyBaMM solve failed for soc=%.2f power=%.2f temp=%.1f; using default",
                         soc_init,
@@ -386,7 +391,14 @@ def generate_efficiency_lut(
         if _cache_valid(cached_path, content_hash):
             LOGGER.info("Efficiency LUT cache hit: %s", cached_path)
             table = pq.read_table(cached_path)
-            return EfficiencyLut(table=table, metadata={"content_hash": content_hash, "cached": True, "v_nominal": v_nominal})
+            return EfficiencyLut(
+                table=table,
+                metadata={
+                    "content_hash": content_hash,
+                    "cached": True,
+                    "v_nominal": v_nominal,
+                },
+            )
 
     if _pybamm is not None:
         LOGGER.info("Running PyBaMM SPM to generate efficiency LUT for %s", chemistry)
@@ -401,11 +413,27 @@ def generate_efficiency_lut(
             power_range_kw,
             age_cycles,
         )
-        lut = EfficiencyLut(table=table, metadata={"content_hash": content_hash, "cached": False, "source": "pybamm", "v_nominal": v_nominal})
+        lut = EfficiencyLut(
+            table=table,
+            metadata={
+                "content_hash": content_hash,
+                "cached": False,
+                "source": "pybamm",
+                "v_nominal": v_nominal,
+            },
+        )
     else:
         LOGGER.info("PyBaMM not installed; using built-in defaults for efficiency LUT")
         table = _build_default_efficiency_table(soc_range, power_range_kw, temperature_range_c)
-        lut = EfficiencyLut(table=table, metadata={"content_hash": content_hash, "cached": False, "source": "defaults", "v_nominal": v_nominal})
+        lut = EfficiencyLut(
+            table=table,
+            metadata={
+                "content_hash": content_hash,
+                "cached": False,
+                "source": "defaults",
+                "v_nominal": v_nominal,
+            },
+        )
 
     if cache_dir is not None:
         cached_path = Path(cache_dir) / "efficiency_lut.parquet"
@@ -458,7 +486,10 @@ def generate_degradation_params(
                 metadata={"content_hash": content_hash, "cached": True, "source": "builtin"},
             )
 
-    LOGGER.info("Degradation params use built-in defaults; PyBaMM degradation extraction not implemented")
+    LOGGER.info(
+        "Degradation params use built-in defaults; "
+        "PyBaMM degradation extraction not implemented"
+    )
     params = dict(_DEFAULT_DEGRADATION)
 
     result = DegradationParams(
@@ -864,7 +895,7 @@ def _simulate_cc_cv_single(
 
     try:
         sol = sim.solve(initial_soc=soc_start)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - PyBaMM raises its own solve-error hierarchy
         LOGGER.warning(
             "PyBaMM solve failed T=%.0f°C C=%.3fC SOH=%.0f%%: %s",
             T_celsius, c_rate, soh * 100, exc,
@@ -933,7 +964,7 @@ def generate_ocv_curve(
                 sol["X-averaged battery open-circuit potential [V]"].entries[0]
             )
             v_oc = max(v_lower, min(v_upper, v_oc))
-        except Exception:
+        except Exception:  # noqa: BLE001 - fall back to linear interpolation between the bounds
             # Fallback: linear interpolation between bounds
             v_oc = v_lower + soc * (v_upper - v_lower)
         result.append((soc, v_oc))

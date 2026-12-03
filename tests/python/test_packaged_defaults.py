@@ -10,8 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
-from conftest import HPXML, SCHEDULE, WEATHER, HARES_DEFAULTS
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
 
 def _build_dwelling(**kw):
@@ -42,7 +41,9 @@ def test_python_default_defaults_are_the_packaged_tree(tmp_path, monkeypatch):
     assert not (Path.cwd() / "defaults").exists(), "the probe needs a clean working directory"
 
     packaged = hares.defaults_dir()
-    assert Path(packaged).is_dir(), "the packaged defaults directory exists in the installed package"
+    assert Path(packaged).is_dir(), (
+        "the packaged defaults directory exists in the installed package"
+    )
     assert Path(packaged).is_absolute(), "the packaged defaults directory resolves absolutely"
 
     default_dwelling = _build_dwelling()

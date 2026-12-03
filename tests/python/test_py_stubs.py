@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hares
 import hares._hares as _hares
-from hares import SimulationConfig
-
 
 # ---------------------------------------------------------------------------
 # __all__ consistency

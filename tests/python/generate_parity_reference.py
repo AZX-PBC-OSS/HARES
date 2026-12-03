@@ -95,7 +95,6 @@ def _load_ev_config(config_path: Path) -> dict:
 def _run_ochre_for_fixture(fixture_dir: Path) -> pd.DataFrame:
     """Run OCHRE on a fixture and return the minute-resolution output DataFrame."""
     import numpy as np
-
     from ochre import Dwelling as OchreDwelling
 
     config_path = fixture_dir / "config.toml"

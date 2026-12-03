@@ -20,7 +20,6 @@ higher occupancy at a given hour means higher usage of those loads.
 
 import csv
 import sys
-from copy import deepcopy
 
 # CSV columns: Schedule Name, Element, OCHRE Name, OCHRE Element, Values, Data Source
 
@@ -28,7 +27,7 @@ def parse_csv(path):
     rows = []
     with open(path, newline='') as f:
         reader = csv.reader(f)
-        header = next(reader)
+        next(reader)
         for row in reader:
             if len(row) >= 6:
                 rows.append({

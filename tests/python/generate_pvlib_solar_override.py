@@ -154,7 +154,7 @@ def generate_solar_override(scenario: Scenario, out_dir: Path) -> None:
 
     # Build per-surface POA
     rows = []
-    for i, t in enumerate(times):
+    for i, _t in enumerate(times):
         z = float(solpos["zenith"].iloc[i])
         a = float(solpos["azimuth"].iloc[i])
         ghi = float(weather["ghi"].iloc[i])

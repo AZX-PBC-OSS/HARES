@@ -1,8 +1,10 @@
-"""Tests for BmsMode, BmsAction, BmsScheduleWindow, GridExportRule, StormWatchTrigger, and DepartureConstraint bindings."""
+"""Tests for BmsMode, BmsAction, BmsScheduleWindow, GridExportRule,
+StormWatchTrigger, and DepartureConstraint bindings."""
 
 from __future__ import annotations
 
 import pytest
+
 from hares import (
     BmsAction,
     BmsMode,

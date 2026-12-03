@@ -81,14 +81,14 @@ Expected HELICS subscription units
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import logging
 import math
-from itertools import chain
 import sys
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import chain
 from typing import Any, TypedDict
 
 try:
@@ -102,7 +102,12 @@ from hares import ControlSignal, SimulationConfig
 from hares._hares import MAX_TANK_THERMOSTAT_BAND_C
 from hares._hares import Dwelling as PyDwelling
 
-from ._types import HelicsFederateInfoLike, HelicsPublicationLike, HelicsSubscriptionLike, is_json_object
+from ._types import (
+    HelicsFederateInfoLike,
+    HelicsPublicationLike,
+    HelicsSubscriptionLike,
+    is_json_object,
+)
 from .federate import (
     DEFAULT_CONNECT_TIMEOUT_S,
     DEFAULT_GRANT_TIMEOUT_S,
@@ -229,7 +234,10 @@ def _validate_thermal_setpoint_band(
             MAX_TANK_THERMOSTAT_BAND_C,
         )
         return 1
-    if signal_body.get("heating_setpoint_c") is None and signal_body.get("cooling_setpoint_c") is None:
+    if (
+        signal_body.get("heating_setpoint_c") is None
+        and signal_body.get("cooling_setpoint_c") is None
+    ):
         logger.warning(
             "Control signal 'ThermalSetpoint' for equipment '%s' carries deadband_c %r but names "
             "no setpoint; the release form carries no deadband",
@@ -254,8 +262,18 @@ def validate_control_signal(
 
     if signal_type == "ThermalSetpoint":
         for field, label, lo, hi in [
-            ("heating_setpoint_c", "heating_setpoint_c", THERMAL_SETPOINT_HEAT_MIN_C, THERMAL_SETPOINT_HEAT_MAX_C),
-            ("cooling_setpoint_c", "cooling_setpoint_c", THERMAL_SETPOINT_COOL_MIN_C, THERMAL_SETPOINT_COOL_MAX_C),
+            (
+                "heating_setpoint_c",
+                "heating_setpoint_c",
+                THERMAL_SETPOINT_HEAT_MIN_C,
+                THERMAL_SETPOINT_HEAT_MAX_C,
+            ),
+            (
+                "cooling_setpoint_c",
+                "cooling_setpoint_c",
+                THERMAL_SETPOINT_COOL_MIN_C,
+                THERMAL_SETPOINT_COOL_MAX_C,
+            ),
         ]:
             val = signal_body.get(field)
             if val is not None:
@@ -277,7 +295,8 @@ def validate_control_signal(
                 if not math.isfinite(v) or v < lo or v > hi:
                     clamped += 1
                     logger.warning(
-                        "Control signal '%s' %s for equipment '%s' = %.1f outside range [%.0f, %.0f] °C",
+                        "Control signal '%s' %s for equipment '%s' = %.1f "
+                        "outside range [%.0f, %.0f] °C",
                         signal_type,
                         label,
                         equipment,
@@ -303,10 +322,15 @@ def validate_control_signal(
                     DUTY_CYCLE_ON_FRACTION_MAX,
                 )
             else:
-                if not math.isfinite(v) or v < DUTY_CYCLE_ON_FRACTION_MIN or v > DUTY_CYCLE_ON_FRACTION_MAX:
+                if (
+                    not math.isfinite(v)
+                    or v < DUTY_CYCLE_ON_FRACTION_MIN
+                    or v > DUTY_CYCLE_ON_FRACTION_MAX
+                ):
                     clamped += 1
                     logger.warning(
-                        "Control signal '%s' on_fraction for equipment '%s' = %.3f outside range [%.1f, %.1f]",
+                        "Control signal '%s' on_fraction for equipment '%s' = %.3f "
+                        "outside range [%.1f, %.1f]",
                         signal_type,
                         equipment,
                         v,
@@ -330,7 +354,8 @@ def validate_control_signal(
                 if not math.isfinite(v):
                     clamped += 1
                     logger.warning(
-                        "Control signal '%s' active_power_w for equipment '%s' = %.2f is not finite",
+                        "Control signal '%s' active_power_w for equipment '%s' = %.2f "
+                        "is not finite",
                         signal_type,
                         equipment,
                         v,
@@ -409,7 +434,7 @@ def set_publication_info(pub: HelicsPublicationLike, info: str) -> None:
             pub.set_info(info)
         elif hasattr(helics, "helicsPublicationSetInfo"):
             helics.helicsPublicationSetInfo(pub, info)
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort metadata; older wrappers may not expose the API
         pass
 
 
@@ -471,7 +496,11 @@ class HELICSDwelling:
         self._grant_timeout_s = validate_timeout(grant_timeout_s, "grant_timeout_s")
 
         self._start_time, self._period_s = self._peek_timing(dwelling)
-        _LOG.info("HELICS federate %s period %.1fs derived from dwelling timesteps", fed_name, self._period_s)
+        _LOG.info(
+            "HELICS federate %s period %.1fs derived from dwelling timesteps",
+            fed_name,
+            self._period_s,
+        )
 
         self._fed = create_value_federate(
             fed_name, core_type, broker_address, self._connect_timeout_s, self._federate_info
@@ -660,6 +689,14 @@ class HELICSDwelling:
                 must be registered. After entering execution mode, any missing
                 required key is logged as an error.
         """
+        # Re-registration replaces the channel set, so omitted topics must not
+        # leave handles that disagree with the new configuration list.
+        self._sub_voltage = None
+        self._sub_control = None
+        self._sub_price = None
+        self._sub_export_price = None
+        self._sub_ghg_intensity = None
+        self._sub_frequency = None
         configs: list[HELICSSubscriptionConfig] = []
 
         if voltage_topic is not None:
@@ -713,7 +750,9 @@ class HELICSDwelling:
         """
         try:
             if self._pub_power is None or self._pub_reactive is None:
-                raise RuntimeError("Publications are not registered; call register_publications() first")
+                raise RuntimeError(
+                    "Publications are not registered; call register_publications() first"
+                )
 
             self._enter_executing_mode()
             self._verify_registration_completeness()
@@ -743,7 +782,10 @@ class HELICSDwelling:
                         self._step_index,
                         self._time_drift_cumulative_s,
                     )
-                if self._max_time_drift_tolerance_s is not None and self._time_drift_cumulative_s > self._max_time_drift_tolerance_s:
+                if (
+                    self._max_time_drift_tolerance_s is not None
+                    and self._time_drift_cumulative_s > self._max_time_drift_tolerance_s
+                ):
                     raise RuntimeError(
                         f"Time drift {self._time_drift_cumulative_s:.9f}s "
                         f"exceeds tolerance {self._max_time_drift_tolerance_s:.9f}s "
@@ -767,13 +809,15 @@ class HELICSDwelling:
             # disconnect after the default federate timeout (30-120s).
             try:
                 _LOG.info(
-                    "HELICS federate %s signalling completion via request_time(HELICS_TIME_MAXTIME)",
+                    "HELICS federate %s signalling completion via "
+                    "request_time(HELICS_TIME_MAXTIME)",
                     self._fed_name,
                 )
                 self._request_time(helics.HELICS_TIME_MAXTIME)
-            except Exception:
+            except Exception:  # noqa: BLE001 - completion signalling is best-effort; the broker detects the drop
                 _LOG.warning(
-                    "HELICS federate %s request_time(HELICS_TIME_MAXTIME) failed during completion signalling",
+                    "HELICS federate %s request_time(HELICS_TIME_MAXTIME) failed "
+                    "during completion signalling",
                     self._fed_name,
                     exc_info=True,
                 )
@@ -855,7 +899,7 @@ class HELICSDwelling:
                         units,
                     )
                 self._dwelling.set_price_signal({key: value})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - one bad channel must not abort the step
             _LOG.warning("Failed to apply the %s signal: %s", key, exc)
 
     def _read_subscriptions(self) -> None:
@@ -890,10 +934,10 @@ class HELICSDwelling:
             _updates.append(sub_obj.is_updated())
 
         # Map subscription object → its is_updated() result for the business logic.
-        _update_by_sub = dict(zip(_sub_objs, _updates))
+        _update_by_sub = dict(zip(_sub_objs, _updates, strict=True))
 
-        for bit_idx, (config, sub_obj, updated) in enumerate(
-            zip(self._subscription_configs, _sub_objs, _updates)
+        for bit_idx, (config, _sub_obj, updated) in enumerate(
+            zip(self._subscription_configs, _sub_objs, _updates, strict=True)
         ):
             topic = config.key
             if updated:
@@ -938,7 +982,7 @@ class HELICSDwelling:
                         )
                     else:
                         self._dwelling.set_grid_voltage(voltage_pu)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - a rejected voltage must not abort the step
                     _LOG.warning("Failed to apply grid voltage: %s", exc)
 
             if self._sub_price is not None and _update_by_sub.get(self._sub_price, False):
@@ -957,7 +1001,11 @@ class HELICSDwelling:
             if self._sub_frequency is not None and _update_by_sub.get(self._sub_frequency, False):
                 try:
                     frequency_hz = float(self._sub_frequency.double)
-                    if not math.isfinite(frequency_hz) or frequency_hz < FREQUENCY_HZ_MIN or frequency_hz > FREQUENCY_HZ_MAX:
+                    if (
+                        not math.isfinite(frequency_hz)
+                        or frequency_hz < FREQUENCY_HZ_MIN
+                        or frequency_hz > FREQUENCY_HZ_MAX
+                    ):
                         # Unit/corruption guard: a value outside [40, 80] Hz
                         # is not a grid frequency a premise simulation
                         # should be fed, and a non-finite value fails the
@@ -977,7 +1025,7 @@ class HELICSDwelling:
                         )
                     else:
                         self._dwelling.set_frequency(frequency_hz)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - a rejected frequency must not abort the step
                     _LOG.warning("Failed to apply grid frequency: %s", exc)
 
             if self._sub_control is None:
@@ -1064,7 +1112,7 @@ class HELICSDwelling:
         except AttributeError:
             # helicsFederateGetPublicationCount not exposed by this HELICS build
             return
-        except Exception:
+        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
             return
 
         expected_pub_count = len(self._publication_configs)
@@ -1079,7 +1127,7 @@ class HELICSDwelling:
             actual_input_count = helics.helicsFederateGetInputCount(self._fed)
         except AttributeError:
             return
-        except Exception:
+        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
             return
 
         expected_input_count = len(self._subscription_configs)
@@ -1100,7 +1148,9 @@ class HELICSDwelling:
             or self._pub_unserved is None
             or self._pub_excess is None
         ):
-            raise RuntimeError("Publications are not registered; call register_publications() first")
+            raise RuntimeError(
+                "Publications are not registered; call register_publications() first"
+            )
         telemetry = self._dwelling.telemetry()
         self._pub_power.publish(float(telemetry.total_power_w))
         self._pub_reactive.publish(float(telemetry.reactive_power_var))
@@ -1238,7 +1288,8 @@ class HELICSDwelling:
             _LOG.warning(
                 "HELICS period %.1fs derived from dwelling timesteps; "
                 "all federates must use consistent time periods — "
-                "HELICS does not enforce alignment and grants at the minimum period across all federates. "
+                "HELICS does not enforce alignment and grants at the minimum period "
+                "across all federates. "
                 "Mismatched periods cause silent data misalignment.",
                 period_s,
             )
@@ -1365,7 +1416,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "HELICS runner config launches (make_dwelling_federate_config emits it)."
         ),
     )
-    parser.add_argument("--name", required=True, help="The federate's name in the HELICS federation.")
+    parser.add_argument(
+        "--name",
+        required=True,
+        help="The federate's name in the HELICS federation.",
+    )
     parser.add_argument("--hpxml", required=True, help="The HPXML file the dwelling is built from.")
     parser.add_argument("--weather", required=True, help="The EPW weather file path.")
     parser.add_argument("--schedule", required=True, help="The schedule CSV path.")
@@ -1374,9 +1429,17 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="The run's start time, RFC 3339 with offset (local wall-clock).",
     )
-    parser.add_argument("--duration-s", required=True, type=int, help="The run's length in seconds.")
     parser.add_argument(
-        "--time-res-s", required=True, type=int, help="The timestep in seconds (the federation's period)."
+        "--duration-s",
+        required=True,
+        type=int,
+        help="The run's length in seconds.",
+    )
+    parser.add_argument(
+        "--time-res-s",
+        required=True,
+        type=int,
+        help="The timestep in seconds (the federation's period).",
     )
     parser.add_argument("--master-seed", type=int, default=0, help="The run's master RNG seed.")
     parser.add_argument("--bldg-id", type=int, default=0, help="The dwelling's building id.")
@@ -1392,7 +1455,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--time-offset-s",
         type=float,
         default=0.0,
-        help="The HELICS time offset in seconds (a positive offset steps this federate after an aggregator).",
+        help=(
+            "The HELICS time offset in seconds (a positive offset steps "
+            "this federate after an aggregator)."
+        ),
     )
     parser.add_argument(
         "--connect-timeout-s",
@@ -1410,7 +1476,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-time-drift-tolerance-s",
         type=float,
         default=None,
-        help="The cumulative time drift tolerance in seconds; exceeding it raises (default: unbounded).",
+        help=(
+            "The cumulative time drift tolerance in seconds; exceeding it "
+            "raises (default: unbounded)."
+        ),
     )
     return parser
 

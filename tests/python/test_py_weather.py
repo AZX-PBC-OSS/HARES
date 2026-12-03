@@ -107,7 +107,7 @@ class TestParseEpw:
 
 class TestParseWeatherAutoDetect:
     def test_parse_weather_auto_detects_epw(self):
-        from hares import parse_weather, parse_epw
+        from hares import parse_epw, parse_weather
 
         weather_auto = parse_weather(EPW_PATH)
         weather_explicit = parse_epw(EPW_PATH)
@@ -129,8 +129,9 @@ class TestErrorHandling:
 
 class TestParseResStockCsv:
     def test_parse_resstock_csv_requires_all_4_location_params(self):
-        from hares import parse_resstock_csv
         import inspect
+
+        from hares import parse_resstock_csv
 
         sig = inspect.signature(parse_resstock_csv)
         params = list(sig.parameters.keys())

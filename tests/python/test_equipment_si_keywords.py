@@ -8,11 +8,12 @@ parameter is keyword-only, so a positional call cannot silently build a
 config in the wrong unit's magnitude).
 """
 
-from typing import Any, Callable, cast
+from collections.abc import Callable
+from typing import Any, cast
 
 import pytest
 
-from hares import BmsMode, Battery, ChargingStrategy, EV, PV
+from hares import EV, PV, Battery, BmsMode, ChargingStrategy
 
 REMOVED_KEYWORDS: list[tuple[object, str, str]] = [
     (Battery, "capacity_kwh", "BatteryConfig.capacity_j (J)"),
@@ -67,7 +68,9 @@ def _build(constructor: Any, kwargs: dict[str, Any]) -> object:
     if constructor is ChargingStrategy.solar_surplus:
         return ChargingStrategy.solar_surplus(min_charge_rate_w=1400.0, **kwargs)
     if constructor is ChargingStrategy.v2g:
-        return ChargingStrategy.v2g(min_soc=0.2, max_export_w=5000.0, price_threshold=0.25, **kwargs)
+        return ChargingStrategy.v2g(
+            min_soc=0.2, max_export_w=5000.0, price_threshold=0.25, **kwargs
+        )
     raise AssertionError(f"no builder for {constructor}")
 
 

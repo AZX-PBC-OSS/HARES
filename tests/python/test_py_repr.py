@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from hares import SimulationConfig
 
+from hares import SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -20,7 +20,19 @@ SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
 def dwelling():
     from hares import Dwelling as PyDwelling
 
-    dw = PyDwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+    dw = PyDwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=3600,
+            time_res=60,
+            master_seed=0,
+        ),
+    )
     dw.initialize()
     return dw
 

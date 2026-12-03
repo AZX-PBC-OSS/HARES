@@ -181,7 +181,7 @@ incremental state on: run the build through `make` (which pins
 | `make check` | `lint` + `test` — the full pre-PR gate |
 | `make install` | `uv sync --locked --all-extras --all-groups` (builds the extension, installs every gate's deps) |
 | `make dev` | `uv sync --locked --all-extras --all-groups --reinstall-package hares-py` (rebuild after Rust edits) |
-| `make lint` | version sync, workspace lint policy, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, pyright |
+| `make lint` | version sync, workspace lint policy, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, ruff, pyright |
 | `make test` | `test-rust` + `test-py` |
 | `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
@@ -224,6 +224,17 @@ exception (`unfulfilled_lint_expectations`) when the code changes. The
 standalone `tools/panic_hook_gate` workspace forbids `unsafe` outright.
 `make check-workspace-lints` (part of `make lint`) fails a member that drops
 the inheritance, and CI runs its self-test so the rejection is proven.
+
+### Python lint policy
+
+`pyproject.toml` owns the Ruff configuration: `line-length = 100`,
+`target-version = "py312"`, `extend-exclude = ["vendors", "tests/fixtures"]`,
+and the `E`, `W`, `F`, `I`, `B`, `UP`, `BLE`, `RUF022` families with `hares`
+as the isort first-party package. The only `per-file-ignores` are the scoped
+`BLE001` entries for tests that deliberately capture broad exceptions; a
+production catch-all boundary carries a narrow inline `# noqa` instead.
+`make lint` and CI's `pyright` job both run
+`uv run --no-sync ruff check .`.
 
 ### Manual-only maintenance scripts
 

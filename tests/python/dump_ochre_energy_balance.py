@@ -5,15 +5,14 @@ Prints: per-node temperatures, per-surface heat flows, per-zone energy balance.
 
 Usage:
     cd /home/rich/src/HARES
-    PYTHONPATH=vendors/OCHRE vendors/OCHRE/.venv/bin/python tests/python/dump_ochre_energy_balance.py
+    PYTHONPATH=vendors/OCHRE vendors/OCHRE/.venv/bin/python \
+        tests/python/dump_ochre_energy_balance.py
 """
 from __future__ import annotations
 
 import datetime as dt
 import sys
 from pathlib import Path
-
-import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OCHRE_ROOT = REPO_ROOT / "vendors" / "OCHRE"
@@ -62,7 +61,7 @@ def main() -> None:
     print(f"Input names: {env.input_names}")
 
     # Print initial state
-    print(f"\nInitial state vector (temperatures °C):")
+    print("\nInitial state vector (temperatures °C):")
     for i, name in enumerate(env.state_names):
         if name.startswith("T_"):
             print(f"  {name:10s} = {env.states[i]:.4f}°C")
@@ -74,7 +73,6 @@ def main() -> None:
         print(f"{'='*70}")
 
         # Capture inputs before update
-        schedule = dwelling.current_schedule if hasattr(dwelling, 'current_schedule') else {}
 
         # Run one step
         dwelling.update()
@@ -86,7 +84,7 @@ def main() -> None:
                 print(f"  {name:10s} = {env.states[i]:.4f}°C")
 
         # Input vector
-        print(f"\nInput vector:")
+        print("\nInput vector:")
         for i, name in enumerate(env.input_names):
             val = env.inputs[i] if i < len(env.inputs) else 0.0
             if abs(val) > 1e-10:
@@ -137,7 +135,7 @@ def main() -> None:
         # Component loads
         if hasattr(env, 'add_component_loads') and not env.reduced:
             cl = env.add_component_loads()
-            print(f"\nComponent loads (indoor zone):")
+            print("\nComponent loads (indoor zone):")
             for name, val in cl.items():
                 if abs(val) > 0.01:
                     print(f"  {name:45s} = {val:.2f} W")
@@ -147,7 +145,10 @@ def main() -> None:
         t_sky = env.current_schedule.get("Sky Temperature (C)", float('nan'))
         wind = env.current_schedule.get("Wind Speed (m/s)", 0.0)
         t_ground = env.current_schedule.get("Ground Temperature (C)", float('nan'))
-        print(f"\nWeather: T_ext={t_ext:.1f}°C  T_sky={t_sky:.1f}°C  wind={wind:.1f}m/s  T_ground={t_ground:.1f}°C")
+        print(
+            f"\nWeather: T_ext={t_ext:.1f}°C  T_sky={t_sky:.1f}°C  "
+            f"wind={wind:.1f}m/s  T_ground={t_ground:.1f}°C"
+        )
 
 
 if __name__ == "__main__":

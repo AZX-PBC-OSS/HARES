@@ -202,7 +202,10 @@ def test_core_init_timeout_option_renders_milliseconds() -> None:
 def test_core_init_string_names_an_in_process_broker_without_opening_a_port() -> None:
     from hares.helics.federate import core_init_string
 
-    assert core_init_string("inproc", "federation_a", 2.0) == "--broker=federation_a --timeout=2000ms"
+    assert (
+        core_init_string("inproc", "federation_a", 2.0)
+        == "--broker=federation_a --timeout=2000ms"
+    )
 
 
 def test_core_init_string_gives_a_network_core_the_broker_url_and_a_local_port() -> None:
@@ -329,11 +332,15 @@ def federate_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     return federate
 
 
-def _create(module: Any, monkeypatch: pytest.MonkeyPatch, cores: _FakeCores, ports: list[int]) -> Any:
+def _create(
+    module: Any, monkeypatch: pytest.MonkeyPatch, cores: _FakeCores, ports: list[int]
+) -> Any:
     cores.install(monkeypatch, module)
     draws = iter(ports)
     monkeypatch.setattr(module, "allocate_ephemeral_port", lambda: next(draws))
-    return module.create_value_federate("house_1", "zmq", "127.0.0.1:23404", 2.0, lambda name, init: (name, init))
+    return module.create_value_federate(
+        "house_1", "zmq", "127.0.0.1:23404", 2.0, lambda name, init: (name, init)
+    )
 
 
 def _released_in_full(cores: _FakeCores, created: list[str]) -> bool:
@@ -370,7 +377,9 @@ def test_every_failed_core_is_freed_once_even_after_its_object_is_collected(
     assert fed == "federate:house_1"
     assert _released_in_full(cores, cores.created[:2])
     # The federate's own core is freed once too, when its object is collected.
-    assert Counter(core for step, core in cores.released if step == "free") == dict.fromkeys(cores.created, 1)
+    assert Counter(core for step, core in cores.released if step == "free") == dict.fromkeys(
+        cores.created, 1
+    )
 
 
 def test_a_released_helics_core_leaves_its_object_nothing_to_free() -> None:
@@ -557,13 +566,17 @@ def test_a_core_invalidated_on_a_free_port_surfaces_the_connect_failure(
     assert _fully_released(cores)
 
 
-@pytest.mark.parametrize("connect", [False, "[-2] connection failure"], ids=["returned-false", "raised"])
+@pytest.mark.parametrize(
+    "connect", [False, "[-2] connection failure"], ids=["returned-false", "raised"]
+)
 def test_a_release_error_is_reported_with_the_connect_failure_it_followed(
     connect: bool | str, federate_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cores = _FakeCores(connects=[connect], releases={"disconnect": "[-1] disconnect failure"})
 
-    with pytest.raises(ConnectionError, match=r"could not connect.*releasing it failed: \[-1\]") as raised:
+    with pytest.raises(
+        ConnectionError, match=r"could not connect.*releasing it failed: \[-1\]"
+    ) as raised:
         _create(federate_module, monkeypatch, cores, [30000])
 
     cause = str(raised.value.__cause__)
@@ -583,7 +596,9 @@ def test_a_release_error_does_not_mask_the_registration_failure(
     import helics
 
     failure = KeyboardInterrupt() if helics_error is None else helics.HelicsException(helics_error)
-    cores = _FakeCores(connects=[True], releases={"disconnect": "[-1] disconnect failure"}, register=failure)
+    cores = _FakeCores(
+        connects=[True], releases={"disconnect": "[-1] disconnect failure"}, register=failure
+    )
 
     with pytest.raises(type(failure)) as raised:
         _create(federate_module, monkeypatch, cores, [_FREE_PORT])

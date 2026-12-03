@@ -8,17 +8,17 @@ lives here too so ``hares.rl`` can re-export it.
 
 ``StepResult`` uses PEP 728's ``extra_items``, which needs
 ``typing_extensions.TypedDict`` on the supported Pythons (the stdlib
-implementation only gained it in 3.14); the whole module uses
-``typing_extensions`` for consistency. Annotations are evaluated eagerly
+implementation only gained it in 3.14). Annotations are evaluated eagerly
 (no PEP 563 postpone) so ``NotRequired`` keys resolve correctly in the
 runtime's ``__required_keys__``/``__optional_keys__``.
 """
 
 import datetime
-from typing import Any
+from typing import Any, NotRequired, Protocol
 
 import numpy as np
-from typing_extensions import NotRequired, Protocol, TypedDict
+from typing_extensions import TypedDict
+
 
 class StepResult(TypedDict, extra_items=float):
     """Result from ``Dwelling.step()``.

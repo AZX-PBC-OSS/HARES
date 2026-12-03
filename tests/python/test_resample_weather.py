@@ -5,8 +5,8 @@ internal series bitwise."""
 from pathlib import Path
 
 import pytest
-
 from conftest import HARES_DEFAULTS
+
 from hares import (
     Destination,
     Dwelling,
@@ -96,7 +96,7 @@ def test_resample_weather_matches_in_python():
         exposed = frame.get_column(name).to_list()
         internal = run.get_column(name).to_list()
         assert len(exposed) == len(internal)
-        for exposed_value, internal_value in zip(exposed, internal):
+        for exposed_value, internal_value in zip(exposed, internal, strict=True):
             assert exposed_value == internal_value, (
                 f"{name}: the exposed channel equals the run's series on bits"
             )

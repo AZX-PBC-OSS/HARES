@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
 import importlib
 import importlib.util
 import itertools
@@ -13,10 +11,11 @@ import os
 import socket
 import sys
 import threading
-from typing import Any, Self, TYPE_CHECKING
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from typing import TYPE_CHECKING, Any, Self
 
 import pytest
-
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
 if importlib.util.find_spec("helics") is None:  # pragma: no cover - optional dependency
@@ -62,12 +61,16 @@ _GRANT_TIMEOUT_S = 30.0
 _CORE_TYPES = ("inproc", "zmq")
 
 
-def _federate_info(core_type: str, core_name: str, core_init: str, time_res_s: float = _TIME_RES_S) -> Any:
+def _federate_info(
+    core_type: str, core_name: str, core_init: str, time_res_s: float = _TIME_RES_S
+) -> Any:
     fedinfo = helics.helicsCreateFederateInfo()
     helics.helicsFederateInfoSetCoreTypeFromString(fedinfo, core_type)
     helics.helicsFederateInfoSetCoreName(fedinfo, core_name)
     helics.helicsFederateInfoSetCoreInitString(fedinfo, core_init)
-    helics.helicsFederateInfoSetTimeProperty(fedinfo, helics.HELICS_PROPERTY_TIME_PERIOD, time_res_s)
+    helics.helicsFederateInfoSetTimeProperty(
+        fedinfo, helics.HELICS_PROPERTY_TIME_PERIOD, time_res_s
+    )
     return fedinfo
 
 class _FederateThread:
@@ -145,13 +148,17 @@ class _Federation:
 
     _ids = itertools.count()
 
-    def __init__(self, n_federates: int, *, core_type: str = "inproc", port: int | None = None) -> None:
+    def __init__(
+        self, n_federates: int, *, core_type: str = "inproc", port: int | None = None
+    ) -> None:
         self.core_type = core_type
         self._federates: list[Any] = []
         self._threads: list[_FederateThread] = []
         if core_type == "inproc":
             self.address = f"federation_{os.getpid()}_{next(self._ids)}"
-            self._broker = helics.helicsCreateBroker(core_type, self.address, f"--federates={n_federates}")
+            self._broker = helics.helicsCreateBroker(
+                core_type, self.address, f"--federates={n_federates}"
+            )
         else:
             self._broker = create_broker(n_federates, core_type=core_type, port=port)
             self.port = get_broker_port(self._broker)
@@ -183,7 +190,10 @@ class _Federation:
             raise disconnect_errors[0]
 
     def create_federate(
-        self, name: str, time_res_s: float = _TIME_RES_S, connect_timeout_s: float = _CONNECT_TIMEOUT_S
+        self,
+        name: str,
+        time_res_s: float = _TIME_RES_S,
+        connect_timeout_s: float = _CONNECT_TIMEOUT_S,
     ) -> Any:
         """A value federate on its own core, created on (and bound to) the calling thread."""
         return create_value_federate(
@@ -191,7 +201,9 @@ class _Federation:
             self.core_type,
             self.address,
             connect_timeout_s,
-            lambda core_name, core_init: _federate_info(self.core_type, core_name, core_init, time_res_s),
+            lambda core_name, core_init: _federate_info(
+                self.core_type, core_name, core_init, time_res_s
+            ),
         )
 
     def value_federate(self, name: str, time_res_s: float = _TIME_RES_S) -> Any:
@@ -398,15 +410,13 @@ class _FaultyAggregator:
                 self._step_count += 1
                 if self._step_count >= self._fail_step:
                     raise RuntimeError(
-                        "synthetic aggregator failure at step {}".format(
-                            self._fail_step
-                        )
+                        f"synthetic aggregator failure at step {self._fail_step}"
                     )
         except RuntimeError:
             helics.helicsFederateLocalError(
                 self._fed,
                 -1,
-                "synthetic aggregator failure at step {}".format(self._fail_step),
+                f"synthetic aggregator failure at step {self._fail_step}",
             )
             raise
         finally:
@@ -418,13 +428,27 @@ class _FaultyAggregator:
 
 
 def _new_dwelling(*, bldg_id: int = 42) -> Dwelling:
-    dwelling = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=bldg_id, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=_DURATION_S, time_res=int(_TIME_RES_S), master_seed=0))
+    dwelling = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=bldg_id,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=_DURATION_S,
+            time_res=int(_TIME_RES_S),
+            master_seed=0,
+        ),
+    )
     dwelling.initialize()
     return dwelling
 
 
 def _new_fleet(n_dwellings: int = 3) -> SteppableFleet:
-    sim_config = SimulationConfig(start_time="2019-01-01T00:00:00", duration=_DURATION_S, time_res=int(_TIME_RES_S))
+    sim_config = SimulationConfig(
+        start_time="2019-01-01T00:00:00", duration=_DURATION_S, time_res=int(_TIME_RES_S)
+    )
     configs = [
         DwellingConfig(
             hpxml=HPXML,
@@ -446,7 +470,9 @@ def _enter_exec(fed: Any) -> None:
 
 def _request(fed: Any, requested_time_s: float) -> float:
     """Request a time grant with the short test grant timeout."""
-    return request_time_with_timeout(fed, requested_time_s, _GRANT_TIMEOUT_S, fed_name="test-aggregator")
+    return request_time_with_timeout(
+        fed, requested_time_s, _GRANT_TIMEOUT_S, fed_name="test-aggregator"
+    )
 
 
 def _run_single_dwelling_exchange(voltage_pu: float) -> list[float]:
@@ -496,7 +522,9 @@ def _clear_helics_modules() -> None:
 
 
 def test_a_federate_that_fails_before_it_is_ready_fails_the_test_with_its_own_error() -> None:
-    with pytest.raises(ValueError, match="connect_timeout_s"), _Federation(n_federates=2) as federation:
+    with pytest.raises(ValueError, match="connect_timeout_s"), _Federation(
+        n_federates=2
+    ) as federation:
 
         def _run_federate(ready: Callable[[], None]) -> None:
             federation.helics_dwelling(object(), "house_1", connect_timeout_s=-1.0)
@@ -506,7 +534,9 @@ def test_a_federate_that_fails_before_it_is_ready_fails_the_test_with_its_own_er
 
 
 def test_a_federate_that_ends_without_becoming_ready_fails_the_test() -> None:
-    with pytest.raises(AssertionError, match="ended before it was ready"), _Federation(n_federates=1) as federation:
+    with pytest.raises(AssertionError, match="ended before it was ready"), _Federation(
+        n_federates=1
+    ) as federation:
         federation.start(lambda ready: None, name="dwelling-federate").wait_ready()
 
 
@@ -524,7 +554,9 @@ class _RecordingFederate:
 
 def test_federation_teardown_disconnects_every_federate_and_keeps_the_tests_own_error() -> None:
     disconnected: list[str] = []
-    with pytest.raises(ValueError, match="the test's own failure"), _Federation(n_federates=1) as federation:
+    with pytest.raises(ValueError, match="the test's own failure"), _Federation(
+        n_federates=1
+    ) as federation:
         federation._federates += [
             _RecordingFederate("first", disconnected, fails=True),
             _RecordingFederate("second", disconnected),
@@ -555,7 +587,9 @@ def test_single_dwelling_cosim_with_mock_aggregator() -> None:
 
     assert nominal_power, "aggregator should receive dwelling power publications"
     assert low_voltage_power, "aggregator should receive dwelling power publications"
-    assert any(abs(p) > 1e-6 for p in low_voltage_power), "published dwelling power should be non-zero"
+    assert any(abs(p) > 1e-6 for p in low_voltage_power), (
+        "published dwelling power should be non-zero"
+    )
     assert _avg(low_voltage_power) != pytest.approx(
         _avg(nominal_power),
         abs=1e-6,
@@ -616,7 +650,13 @@ def test_control_signal_via_helics() -> None:
     with _Federation(n_federates=2) as federation:
         baseline = _RecordingDwelling(_new_dwelling())
         baseline._dwelling.add_battery(
-            Battery("Battery", capacity_j=48600000, max_charge_w=5000, max_discharge_w=5000, initial_soc=0.4)
+            Battery(
+                "Battery",
+                capacity_j=48600000,
+                max_charge_w=5000,
+                max_discharge_w=5000,
+                initial_soc=0.4,
+            )
         )
 
         def _run_federate(ready: Callable[[], None]) -> None:
@@ -655,7 +695,9 @@ def test_control_signal_via_helics() -> None:
         assert baseline.applied_controls == ["Battery"]
         assert baseline.battery_power_trace_kw, "battery telemetry trace should be captured"
         controlled_power = abs(baseline.battery_power_trace_kw[-1])
-        assert controlled_power > 0.1, "battery should show non-trivial power after control injection"
+        assert controlled_power > 0.1, (
+            "battery should show non-trivial power after control injection"
+        )
 
 
 def test_helics_time_domain_is_simulation_relative() -> None:
@@ -675,7 +717,10 @@ def test_helics_time_domain_is_simulation_relative() -> None:
         # The final request is HELICS_TIME_MAXTIME to signal completion.
         expected.append(helics.HELICS_TIME_MAXTIME)
         assert probe.requested_times == expected
-        assert all(requested <= (_TOTAL_STEPS * _TIME_RES_S) for requested in probe.requested_times[:-1])
+        assert all(
+            requested <= (_TOTAL_STEPS * _TIME_RES_S)
+            for requested in probe.requested_times[:-1]
+        )
 
 
 def test_federate_cleanup_on_exception() -> None:
@@ -717,7 +762,9 @@ def test_malformed_control_payload_does_not_crash_federate(
             _enter_exec(aggregator)
             payloads = [
                 "not json",
-                json.dumps({"unknown_equipment": {"type": "PowerSetpoint", "active_power_w": 3000.0}}),
+                json.dumps(
+                    {"unknown_equipment": {"type": "PowerSetpoint", "active_power_w": 3000.0}}
+                ),
                 json.dumps({"equipment": "Battery", "signal": {"type": "InvalidType"}}),
             ]
             for step_idx in range(_TOTAL_STEPS):
@@ -727,7 +774,10 @@ def test_malformed_control_payload_does_not_crash_federate(
             aggregator.disconnect()
 
         thread.result()
-        assert "Invalid control payload JSON" in caplog.text or "Failed to apply control" in caplog.text
+        assert (
+            "Invalid control payload JSON" in caplog.text
+            or "Failed to apply control" in caplog.text
+        )
         assert sub_power.is_updated() or "publish" in caplog.text
 
 
@@ -768,7 +818,9 @@ def test_stale_broker_raises_timeout_instead_of_hanging() -> None:
     # TimeoutError at all is the proof: a hang never returns.
     with _Federation(n_federates=2) as federation:
         dwelling = _new_dwelling()
-        helics_dwelling = federation.helics_dwelling(dwelling, "house_stale_broker", connect_timeout_s=2.0)
+        helics_dwelling = federation.helics_dwelling(
+            dwelling, "house_stale_broker", connect_timeout_s=2.0
+        )
         helics_dwelling.register_publications()
 
         with pytest.raises(TimeoutError, match="did not enter executing mode within 2.0s"):
@@ -784,7 +836,19 @@ def test_multi_rate_dwelling_steps_only_at_own_period() -> None:
     AGG_STEPS = DWELL_DURATION_S // AGG_TIME_RES_S  # 18
 
     with _Federation(n_federates=2) as federation:
-        dwelling_raw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=99, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=DWELL_DURATION_S, time_res=DWELL_TIME_RES_S, master_seed=0))
+        dwelling_raw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=99,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=DWELL_DURATION_S,
+                time_res=DWELL_TIME_RES_S,
+                master_seed=0,
+            ),
+        )
         dwelling_raw.initialize()
         recording = _RecordingDwelling(dwelling_raw)
 
@@ -822,7 +886,9 @@ def test_multi_rate_dwelling_steps_only_at_own_period() -> None:
         assert len(power_trace) == AGG_STEPS, (
             f"Expected {AGG_STEPS} publications, got {len(power_trace)}"
         )
-        assert any(abs(p) > 1e-6 for p in power_trace), "published dwelling power should be non-zero"
+        assert any(abs(p) > 1e-6 for p in power_trace), (
+            "published dwelling power should be non-zero"
+        )
 
 
 @pytest.mark.parametrize("core_type", _CORE_TYPES)
@@ -1006,7 +1072,19 @@ def test_voltage_in_volts_triggers_out_of_range_warning() -> None:
     act on it.
     """
     with _Federation(n_federates=2) as federation:
-        dwelling_raw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=99, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=300, time_res=60, master_seed=0))
+        dwelling_raw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=99,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dwelling_raw.initialize()
         orchestrator_ref: list[HELICSDwelling] = []
 
@@ -1126,13 +1204,13 @@ def test_mismatched_subscription_topic_logs_stale_warning() -> None:
         row = orch.get_diagnostic_row()
         stale_count = row["helics_stale_subscription_count"]
         assert stale_count >= 1, (
-            "Expected at least one stale subscription after %d steps without data; "
-            "got stale_count=%d, update_mask=%d"
-            % (_TOTAL_STEPS, row["helics_stale_subscription_count"], row["helics_update_mask"])
+            f"Expected at least one stale subscription after {_TOTAL_STEPS} steps "
+            f"without data; got stale_count={row['helics_stale_subscription_count']}, "
+            f"update_mask={row['helics_update_mask']}"
         )
         assert row["helics_update_mask"] == 0, (
-            "No subscription should have received data; got update_mask=%d"
-            % row["helics_update_mask"]
+            f"No subscription should have received data; "
+            f"got update_mask={row['helics_update_mask']}"
         )
 
 
@@ -1147,7 +1225,19 @@ _YEAR_DRIFT_TOLERANCE_S = 8.76e-3  # 1e-6 per step × 8760 steps
 
 
 def _new_year_dwelling(bldg_id: int = 42) -> Dwelling:
-    dwelling = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=bldg_id, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=_YEAR_DURATION_S, time_res=int(_YEAR_TIME_RES_S), master_seed=0))
+    dwelling = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=bldg_id,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=_YEAR_DURATION_S,
+            time_res=int(_YEAR_TIME_RES_S),
+            master_seed=0,
+        ),
+    )
     dwelling.initialize()
     return dwelling
 
@@ -1179,11 +1269,12 @@ def test_year_scale_time_drift() -> None:
 
         expected = [(step + 1) * _YEAR_TIME_RES_S for step in range(_YEAR_TOTAL_STEPS)]
         total_drift = 0.0
-        for step, (granted, exp) in enumerate(zip(step_grants, expected)):
+        for step, (granted, exp) in enumerate(zip(step_grants, expected, strict=True)):
             drift = abs(granted - exp)
             total_drift += drift
             assert drift <= 1e-6 * (step + 1), (
-                f"Per-step drift {drift:.12f}s at step {step} exceeds bound {1e-6 * (step + 1):.12f}s"
+                f"Per-step drift {drift:.12f}s at step {step} exceeds bound "
+                f"{1e-6 * (step + 1):.12f}s"
             )
 
         assert total_drift < _YEAR_DRIFT_TOLERANCE_S, (
@@ -1208,7 +1299,8 @@ def test_year_scale_time_drift() -> None:
 
 @pytest.mark.timeout(600, method="thread")
 def test_year_scale_time_drift_multi_federate() -> None:
-    """Two federates (dwelling + aggregator) run 8760 hourly steps with cross-federate time alignment.
+    """Two federates (dwelling + aggregator) run 8760 hourly steps with
+    cross-federate time alignment.
 
     The dwelling federate uses a ``_FederateProbe`` to record granted times.
     The aggregator federate steps in lockstep, publishing a voltage signal.
@@ -1287,7 +1379,8 @@ def test_year_scale_time_drift_multi_federate() -> None:
             dwelling_drift += drift
 
         assert dwelling_drift < _YEAR_DRIFT_TOLERANCE_S, (
-            f"Dwelling cumulative drift {dwelling_drift:.12f}s exceeds tolerance {_YEAR_DRIFT_TOLERANCE_S}s"
+            f"Dwelling cumulative drift {dwelling_drift:.12f}s exceeds "
+            f"tolerance {_YEAR_DRIFT_TOLERANCE_S}s"
         )
 
         # Cross-federate time alignment
@@ -1299,10 +1392,11 @@ def test_year_scale_time_drift_multi_federate() -> None:
             )
 
         agg_drift = 0.0
-        for granted, exp in zip(agg_granted_times, expected):
+        for granted, exp in zip(agg_granted_times, expected, strict=True):
             agg_drift += abs(float(granted) - exp)
         assert agg_drift < _YEAR_DRIFT_TOLERANCE_S, (
-            f"Aggregator cumulative drift {agg_drift:.12f}s exceeds tolerance {_YEAR_DRIFT_TOLERANCE_S}s"
+            f"Aggregator cumulative drift {agg_drift:.12f}s exceeds "
+            f"tolerance {_YEAR_DRIFT_TOLERANCE_S}s"
         )
 
         assert len(shared_dwelling) == 1
@@ -1340,10 +1434,24 @@ def test_drift_guard_raises_when_cumulative_drift_exceeds_tolerance() -> None:
     _DURATION = _STEPS * int(_TIME_RES)
 
     with _Federation(n_federates=1) as federation:
-        dwelling = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=99, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=_DURATION, time_res=int(_TIME_RES), master_seed=0))
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=99,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=_DURATION,
+                time_res=int(_TIME_RES),
+                master_seed=0,
+            ),
+        )
         dwelling.initialize()
 
-        helics_dwelling = federation.helics_dwelling(dwelling, "drift_guard", max_time_drift_tolerance_s=-1.0)
+        helics_dwelling = federation.helics_dwelling(
+            dwelling, "drift_guard", max_time_drift_tolerance_s=-1.0
+        )
         helics_dwelling.register_publications()
 
         with pytest.raises(RuntimeError, match="drift"):
@@ -1420,8 +1528,8 @@ def test_multi_federate_fault_propagation() -> None:
             )
             assert terminated, (
                 "surviving federate's last request_time() should indicate "
-                "termination; last_request=%.1f last_grant=%.1f"
-                % (last_request, last_grant)
+                f"termination; last_request={last_request:.1f} "
+                f"last_grant={last_grant:.1f}"
             )
 
 
@@ -1496,7 +1604,9 @@ def _drawn_ports(monkeypatch: pytest.MonkeyPatch, first: list[int]) -> list[int]
     return draws
 
 
-def test_a_federate_whose_core_port_is_taken_registers_on_a_fresh_one(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_federate_whose_core_port_is_taken_registers_on_a_fresh_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     with _Federation(n_federates=1, core_type="zmq") as federation, _held_port_pair() as taken:
         draws = _drawn_ports(monkeypatch, [taken])
         fed = federation.value_federate("house_1")
@@ -1547,7 +1657,9 @@ def test_a_duplicate_federate_name_raises_at_once_and_leaves_no_core_behind(
     assert ports_drawn == (0 if core_type == "inproc" else 1)
 
 
-def test_a_federate_whose_broker_is_unreachable_fails_without_retrying(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_federate_whose_broker_is_unreachable_fails_without_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     draws = _drawn_ports(monkeypatch, [])
     unreachable = allocate_ephemeral_port()
 
@@ -1605,7 +1717,10 @@ class _FrequencyRecordingFleet:
         self._fleet.set_frequency(dwelling_index, frequency_hz)
 
     def set_price_signal_all(
-        self, electricity_price: float, export_price: float | None = None, ghg_intensity: float | None = None
+        self,
+        electricity_price: float,
+        export_price: float | None = None,
+        ghg_intensity: float | None = None,
     ) -> None:
         self._fleet.set_price_signal_all(electricity_price, export_price, ghg_intensity)
 
@@ -1675,7 +1790,9 @@ def test_the_fleets_drift_guard_raises_when_the_tolerance_is_exceeded() -> None:
         fleet = _new_fleet(n_dwellings=2)
 
         def _run_federate(ready: Callable[[], None]) -> None:
-            helics_fleet = federation.helics_fleet(fleet, "drift_guard", max_time_drift_tolerance_s=-1.0)
+            helics_fleet = federation.helics_fleet(
+                fleet, "drift_guard", max_time_drift_tolerance_s=-1.0
+            )
             helics_fleet.register_publications()
             ready()
             helics_fleet.run()
@@ -1685,7 +1802,9 @@ def test_the_fleets_drift_guard_raises_when_the_tolerance_is_exceeded() -> None:
             thread.result()
 
 
-def test_the_voltage_topics_zero_carries_the_outage_and_the_publications_witness_the_island() -> None:
+def test_the_voltage_topics_zero_carries_the_outage_and_the_publications_witness_the_island() -> (
+    None
+):
     """The contract end to end: the topic's 0.0 is the outage, the island
     forms, and the published grid-facing topics witness it.
 
@@ -1707,7 +1826,13 @@ def test_the_voltage_topics_zero_carries_the_outage_and_the_publications_witness
     with _Federation(n_federates=2) as federation:
         dwelling = _new_dwelling()
         dwelling.add_battery(
-            Battery("Battery", capacity_j=48600000, max_charge_w=5000, max_discharge_w=5000, initial_soc=0.4)
+            Battery(
+                "Battery",
+                capacity_j=48600000,
+                max_charge_w=5000,
+                max_discharge_w=5000,
+                initial_soc=0.4,
+            )
         )
 
         def _run_federate(ready: Callable[[], None]) -> None:
@@ -1739,7 +1864,9 @@ def test_the_voltage_topics_zero_carries_the_outage_and_the_publications_witness
                 continue
             rows.append({
                 "islanded": float(sub_islanded.double),
-                "interchange": float(sub_interchange.double) if sub_interchange.is_updated() else None,
+                "interchange": (
+                    float(sub_interchange.double) if sub_interchange.is_updated() else None
+                ),
                 "power": float(sub_power.double) if sub_power.is_updated() else None,
                 "unserved": float(sub_unserved.double) if sub_unserved.is_updated() else None,
                 "excess": float(sub_excess.double) if sub_excess.is_updated() else None,
@@ -1759,11 +1886,17 @@ def test_the_voltage_topics_zero_carries_the_outage_and_the_publications_witness
                 "from island formation the published interchange is exactly 0.0, on bits, "
                 f"got {row['interchange']!r}"
             )
-            assert row["power"] is not None and row["unserved"] is not None and row["excess"] is not None, (
+            assert (
+                row["power"] is not None
+                and row["unserved"] is not None
+                and row["excess"] is not None
+            ), (
                 "the premise balance and the island channels continue through the outage"
             )
 
-        dead_bus_rows = [row for row in rows if row["islanded"] == 0.0 and row["interchange"] == 0.0]
+        dead_bus_rows = [
+            row for row in rows if row["islanded"] == 0.0 and row["interchange"] == 0.0
+        ]
         assert dead_bus_rows, (
             "the outage's first step is a dead-bus step: no interchange, no island"
         )
@@ -1773,7 +1906,9 @@ def test_the_voltage_topics_zero_carries_the_outage_and_the_publications_witness
                 f"balance is exactly 0.0, got {row['power']!r}"
             )
 
-        connected_rows = [row for row in rows if row["islanded"] == 0.0 and row["interchange"] != 0.0]
+        connected_rows = [
+            row for row in rows if row["islanded"] == 0.0 and row["interchange"] != 0.0
+        ]
         assert connected_rows, "a connected step's interchange is the meter's net flow"
         for row in connected_rows:
             assert row["interchange"] == row["power"], (
@@ -1824,7 +1959,9 @@ def test_the_fleets_per_dwelling_interchange_reads_zero_through_an_outage() -> N
         sub_aggregate_interchange = aggregator.register_subscription(
             "fleet_1/aggregate_grid_interchange_w", "double"
         )
-        sub_aggregate_power = aggregator.register_subscription("fleet_1/aggregate_power_w", "double")
+        sub_aggregate_power = aggregator.register_subscription(
+            "fleet_1/aggregate_power_w", "double"
+        )
         pub_voltage = aggregator.register_global_publication("grid/voltage", "double")
 
         rows: list[dict[str, Any]] = []
@@ -1835,10 +1972,20 @@ def test_the_fleets_per_dwelling_interchange_reads_zero_through_an_outage() -> N
             if not sub_aggregate_interchange.is_updated():
                 continue
             rows.append({
-                "interchange": [float(sub.double) if sub.is_updated() else None for sub in sub_interchange],
-                "islanded": [float(sub.double) if sub.is_updated() else None for sub in sub_islanded],
+                "interchange": [
+                    float(sub.double) if sub.is_updated() else None
+                    for sub in sub_interchange
+                ],
+                "islanded": [
+                    float(sub.double) if sub.is_updated() else None
+                    for sub in sub_islanded
+                ],
                 "aggregate_interchange": float(sub_aggregate_interchange.double),
-                "aggregate_power": float(sub_aggregate_power.double) if sub_aggregate_power.is_updated() else None,
+                "aggregate_power": (
+                    float(sub_aggregate_power.double)
+                    if sub_aggregate_power.is_updated()
+                    else None
+                ),
             })
         aggregator.disconnect()
 

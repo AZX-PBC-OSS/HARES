@@ -5,6 +5,7 @@ from datetime import datetime
 import polars as pl
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+
 from hares import ASHPCooler, ASHPHeater, Battery, DwellingBlueprint, EndUse
 from hares.simulation_plan import SimulationPlan
 

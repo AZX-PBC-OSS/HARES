@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
-import socket
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-_SCRIPT = Path(__file__).resolve().parent.parent.parent / "scripts" / "download_resstock_fixtures.py"
+_SCRIPT = (
+    Path(__file__).resolve().parent.parent.parent
+    / "scripts"
+    / "download_resstock_fixtures.py"
+)
 _spec = importlib.util.spec_from_file_location("download_resstock_fixtures", str(_SCRIPT))
 assert _spec is not None and _spec.loader is not None, f"cannot load {_SCRIPT}"
 _script = importlib.util.module_from_spec(_spec)
@@ -36,7 +39,7 @@ class TestIsTransientError:
         assert _script._is_transient_error(_HttpStatusError("rate limited", 429)) is True
 
     def test_socket_timeout_is_transient(self):
-        assert _script._is_transient_error(socket.timeout("timed out")) is True
+        assert _script._is_transient_error(TimeoutError("timed out")) is True
 
     def test_connection_reset_is_transient(self):
         assert _script._is_transient_error(ConnectionResetError("reset")) is True
@@ -63,7 +66,7 @@ class TestIsTransientError:
         assert _script._is_transient_error(Exception("generic")) is False
 
     def test_non_transient_wrapping_transient_returns_false(self):
-        inner = socket.timeout("timed out")
+        inner = TimeoutError("timed out")
         outer = ValueError("bad")
         outer.__cause__ = inner
         assert _script._is_transient_error(outer) is False

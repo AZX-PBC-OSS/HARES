@@ -62,7 +62,9 @@ _SOCKET_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"}
 _RESOLVER_EVENTS = frozenset(
     {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"}
 )
-_SPAWN_EVENTS = frozenset({"subprocess.Popen", "os.posix_spawn", "os.spawn", "os.system", "os.exec"})
+_SPAWN_EVENTS = frozenset(
+    {"subprocess.Popen", "os.posix_spawn", "os.spawn", "os.system", "os.exec"}
+)
 _GUARDED_EVENTS = _SOCKET_EVENTS | _RESOLVER_EVENTS | _SPAWN_EVENTS
 _INET_FAMILIES = (2, 10)  # AF_INET, AF_INET6
 

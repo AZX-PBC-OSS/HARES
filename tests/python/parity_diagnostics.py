@@ -9,8 +9,6 @@ Usage:
 
 from __future__ import annotations
 
-from hares import SimulationConfig
-
 import argparse
 import datetime as dt
 import json
@@ -22,8 +20,9 @@ from typing import Any, cast
 
 import matplotlib.pyplot as plt
 import pandas as pd
-
 from ochre_units import register_removed_units
+
+from hares import SimulationConfig
 
 
 @dataclass(frozen=True)
@@ -149,7 +148,10 @@ def parse_args() -> argparse.Namespace:
         "--fixture",
         type=Path,
         default=Path("tests/fixtures/parity/cz4a_ashp_hpwh"),
-        help="Parity fixture directory (contains building.xml/schedule.csv/weather.epw/config.toml).",
+        help=(
+            "Parity fixture directory "
+            "(contains building.xml/schedule.csv/weather.epw/config.toml)."
+        ),
     )
     parser.add_argument(
         "--out-dir",
@@ -234,7 +236,7 @@ def run_ochre(
     try:
         sys.path.insert(0, str(Path("vendors/OCHRE").resolve()))
         from ochre import Dwelling as OchreDwelling
-    except Exception:
+    except Exception:  # noqa: BLE001 - optional live OCHRE import falls back to the recorded parquet
         parquet = reference_parquet or (fixture_dir / "reference_output.parquet")
         return load_reference_parquet(parquet, sim_cfg)
 
@@ -286,8 +288,16 @@ def _extract_equipment_thermal(snapshot: dict[str, Any]) -> dict[str, float]:
         "nonthermal_equipment_latent_w": 0.0,
     }
     for phase_name, sensible_key, latent_key in (
-        ("post_thermal_equipment", "hvac_thermal_equipment_sensible_w", "hvac_thermal_equipment_latent_w"),
-        ("post_nonthermal_equipment", "nonthermal_equipment_sensible_w", "nonthermal_equipment_latent_w"),
+        (
+            "post_thermal_equipment",
+            "hvac_thermal_equipment_sensible_w",
+            "hvac_thermal_equipment_latent_w",
+        ),
+        (
+            "post_nonthermal_equipment",
+            "nonthermal_equipment_sensible_w",
+            "nonthermal_equipment_latent_w",
+        ),
     ):
         phase = snapshot.get(phase_name) or {}
         equipment = phase.get("equipment", []) if isinstance(phase, dict) else []
@@ -311,15 +321,47 @@ def run_hares(
 
     import hares
 
-    dwelling_sim = hares.Dwelling.from_hpxml(str((fixture_dir / "building.xml").resolve()), str((fixture_dir / "schedule.csv").resolve()), str((fixture_dir / "weather.epw").resolve()), defaults=str((Path(__file__).resolve().parents[2] / "python" / "hares" / "defaults").resolve()), config=SimulationConfig(start_time=sim_cfg["start_time_iso"], time_res=sim_cfg["time_res_s"], duration=sim_cfg["duration_s"], verbosity=sim_cfg["verbosity"], master_seed=sim_cfg["master_seed"], csv_path=str(out_dir / "hares_parity_diagnostics.csv")))
+    dwelling_sim = hares.Dwelling.from_hpxml(
+        str((fixture_dir / "building.xml").resolve()),
+        str((fixture_dir / "schedule.csv").resolve()),
+        str((fixture_dir / "weather.epw").resolve()),
+        defaults=str(
+            (Path(__file__).resolve().parents[2] / "python" / "hares" / "defaults").resolve()
+        ),
+        config=SimulationConfig(
+            start_time=sim_cfg["start_time_iso"],
+            time_res=sim_cfg["time_res_s"],
+            duration=sim_cfg["duration_s"],
+            verbosity=sim_cfg["verbosity"],
+            master_seed=sim_cfg["master_seed"],
+            csv_path=str(out_dir / "hares_parity_diagnostics.csv"),
+        ),
+    )
     pdf = dwelling_sim.simulate().reports[0].table().to_pandas()
     pdf = _normalize_time_index(pdf, sim_cfg["start_time"])
 
-    dwelling_obs = hares.Dwelling.from_hpxml(str((fixture_dir / "building.xml").resolve()), str((fixture_dir / "schedule.csv").resolve()), str((fixture_dir / "weather.epw").resolve()), defaults=str((Path(__file__).resolve().parents[2] / "python" / "hares" / "defaults").resolve()), config=SimulationConfig(start_time=sim_cfg["start_time_iso"], time_res=sim_cfg["time_res_s"], duration=sim_cfg["duration_s"], verbosity=sim_cfg["verbosity"], master_seed=sim_cfg["master_seed"], csv_path=str(out_dir / "hares_parity_diagnostics_obs.csv")))
+    dwelling_obs = hares.Dwelling.from_hpxml(
+        str((fixture_dir / "building.xml").resolve()),
+        str((fixture_dir / "schedule.csv").resolve()),
+        str((fixture_dir / "weather.epw").resolve()),
+        defaults=str(
+            (Path(__file__).resolve().parents[2] / "python" / "hares" / "defaults").resolve()
+        ),
+        config=SimulationConfig(
+            start_time=sim_cfg["start_time_iso"],
+            time_res=sim_cfg["time_res_s"],
+            duration=sim_cfg["duration_s"],
+            verbosity=sim_cfg["verbosity"],
+            master_seed=sim_cfg["master_seed"],
+            csv_path=str(out_dir / "hares_parity_diagnostics_obs.csv"),
+        ),
+    )
 
     obs_rows: list[dict[str, Any]] = []
     steps = sim_cfg["duration_s"] // sim_cfg["time_res_s"]
-    has_observer = hasattr(dwelling_obs, "enable_observer") and hasattr(dwelling_obs, "drain_observations")
+    has_observer = hasattr(dwelling_obs, "enable_observer") and hasattr(
+        dwelling_obs, "drain_observations"
+    )
     if has_observer:
         dwelling_obs.enable_observer(int(steps) + 2)
 
@@ -338,7 +380,9 @@ def run_hares(
     return pdf, obs_df
 
 
-def _from_columns_or_components(df: pd.DataFrame, primary: str, components: tuple[str, ...]) -> tuple[pd.Series, bool]:
+def _from_columns_or_components(
+    df: pd.DataFrame, primary: str, components: tuple[str, ...]
+) -> tuple[pd.Series, bool]:
     if primary in df.columns:
         return df[primary].astype(float), True
 
@@ -348,7 +392,9 @@ def _from_columns_or_components(df: pd.DataFrame, primary: str, components: tupl
     return df[present].astype(float).sum(axis=1), True
 
 
-def align_channels(ochre_df: pd.DataFrame, hares_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def align_channels(
+    ochre_df: pd.DataFrame, hares_df: pd.DataFrame
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     index = ochre_df.index.intersection(hares_df.index)
     if index.empty:
         raise ValueError("No overlapping timestamps between OCHRE and HARES results")
@@ -356,8 +402,12 @@ def align_channels(ochre_df: pd.DataFrame, hares_df: pd.DataFrame) -> tuple[pd.D
     metrics_rows: list[dict[str, float | str]] = []
     series = pd.DataFrame(index=index)
     for spec in CHANNEL_SPECS:
-        ochre_series, ochre_present = _from_columns_or_components(ochre_df, spec.ochre_primary, spec.ochre_components)
-        hares_series, hares_present = _from_columns_or_components(hares_df, spec.hares_primary, spec.hares_components)
+        ochre_series, ochre_present = _from_columns_or_components(
+            ochre_df, spec.ochre_primary, spec.ochre_components
+        )
+        hares_series, hares_present = _from_columns_or_components(
+            hares_df, spec.hares_primary, spec.hares_components
+        )
         ochre_series = ochre_series.reindex(index)
         hares_series = hares_series.reindex(index)
         if not (ochre_present and hares_present):
@@ -445,7 +495,7 @@ def plot_key_channels(series: pd.DataFrame, out_dir: Path) -> None:
         ("Outdoor Temperature (C)", "outdoor_temp_c"),
     ]
     fig, axes = plt.subplots(len(plot_specs), 1, figsize=(14, 16), sharex=True)
-    for ax, (title, prefix) in zip(axes, plot_specs):
+    for ax, (title, prefix) in zip(axes, plot_specs, strict=True):
         ochre_col = f"{prefix}_ochre"
         hares_col = f"{prefix}_hares"
         if ochre_col not in series.columns or hares_col not in series.columns:
@@ -516,7 +566,18 @@ def _switch_events(
     eps_kw: float = 1e-6,
 ) -> pd.DataFrame:
     if heat_col is None:
-        return pd.DataFrame(columns=["timestamp", "engine", "event", "heat_kw", "indoor_c", "setpoint_c", "delta_sp_c", "mode"])
+        return pd.DataFrame(
+            columns=[
+                "timestamp",
+                "engine",
+                "event",
+                "heat_kw",
+                "indoor_c",
+                "setpoint_c",
+                "delta_sp_c",
+                "mode",
+            ]
+        )
 
     heat = df[heat_col].astype(float)
     active = heat > eps_kw
@@ -537,7 +598,11 @@ def _switch_events(
                 "heat_kw": float(heat.loc[ts]),
                 "indoor_c": float(indoor.loc[ts]) if ts in indoor.index else float("nan"),
                 "setpoint_c": float(setpoint.loc[ts]) if ts in setpoint.index else float("nan"),
-                "delta_sp_c": float(setpoint.loc[ts] - indoor.loc[ts]) if ts in setpoint.index and ts in indoor.index else float("nan"),
+                "delta_sp_c": (
+                    float(setpoint.loc[ts] - indoor.loc[ts])
+                    if ts in setpoint.index and ts in indoor.index
+                    else float("nan")
+                ),
                 "mode": float(mode.loc[ts]) if ts in mode.index else float("nan"),
             }
         )
@@ -550,14 +615,20 @@ def _switch_events(
                 "heat_kw": float(heat.loc[ts]),
                 "indoor_c": float(indoor.loc[ts]) if ts in indoor.index else float("nan"),
                 "setpoint_c": float(setpoint.loc[ts]) if ts in setpoint.index else float("nan"),
-                "delta_sp_c": float(setpoint.loc[ts] - indoor.loc[ts]) if ts in setpoint.index and ts in indoor.index else float("nan"),
+                "delta_sp_c": (
+                    float(setpoint.loc[ts] - indoor.loc[ts])
+                    if ts in setpoint.index and ts in indoor.index
+                    else float("nan")
+                ),
                 "mode": float(mode.loc[ts]) if ts in mode.index else float("nan"),
             }
         )
     return pd.DataFrame(rows).sort_values(["timestamp", "engine", "event"])
 
 
-def write_hvac_control_diagnostics(ochre_df: pd.DataFrame, hares_df: pd.DataFrame, out_dir: Path) -> None:
+def write_hvac_control_diagnostics(
+    ochre_df: pd.DataFrame, hares_df: pd.DataFrame, out_dir: Path
+) -> None:
     idx = ochre_df.index.intersection(hares_df.index)
     if idx.empty:
         return
@@ -565,7 +636,9 @@ def write_hvac_control_diagnostics(ochre_df: pd.DataFrame, hares_df: pd.DataFram
     h = hares_df.reindex(idx)
 
     o_heat = _first_present(o, ("HVAC Heating Electric Power (kW)",))
-    h_heat = _first_present(h, ("HVAC Heating Electric Power (kW)", "ASHP Heater Electric Power (kW)"))
+    h_heat = _first_present(
+        h, ("HVAC Heating Electric Power (kW)", "ASHP Heater Electric Power (kW)")
+    )
 
     o_indoor = _first_present(o, ("Temperature - Indoor (C)",))
     h_indoor = _first_present(h, ("Temperature - Indoor (C)",))

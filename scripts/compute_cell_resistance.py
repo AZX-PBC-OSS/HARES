@@ -136,9 +136,13 @@ def print_ref_cell_params(
             ct_model = pybamm.lithium_ion.SPMe(name=f"{name}_ct")
             ct_sim = pybamm.Simulation(ct_model, parameter_values=ct_param)
             ct_sol = ct_sim.solve([0, 1])
-            i0_n_avg = float(np.mean(ct_sol["Negative electrode exchange current density [A.m-2]"].entries))
-            i0_p_avg = float(np.mean(ct_sol["Positive electrode exchange current density [A.m-2]"].entries))
-        except Exception:
+            i0_n_avg = float(
+                np.mean(ct_sol["Negative electrode exchange current density [A.m-2]"].entries)
+            )
+            i0_p_avg = float(
+                np.mean(ct_sol["Positive electrode exchange current density [A.m-2]"].entries)
+            )
+        except Exception:  # noqa: BLE001 - any PyBaMM solve failure falls back to ~1 A/m²
             i0_n_avg, i0_p_avg = 1.0, 1.0  # fallback — treat as ~1 A/m²
 
         r_ct_n = R_GAS * T_REF / (FARADAY * i0_n_avg * A_n) if i0_n_avg > 0 and A_n > 0 else 0.0
@@ -152,11 +156,17 @@ def print_ref_cell_params(
     print(f"--- {name} ({source}) ---")
     print(f"  Capacity:             {cap:.3f} Ah")
     print(f"  Electrode area:       {area * 1e4:.1f} cm²")
-    print(f"  Neg electrode:        {t_n * 1e6:.0f} µm (σ = {sigma_n:.1f} S/m, r_p = {r_n*1e9:.0f} nm)")
-    print(f"  Pos electrode:        {t_p * 1e6:.0f} µm (σ = {sigma_p:.3f} S/m, r_p = {r_p*1e9:.0f} nm)")
+    print(
+        f"  Neg electrode:        {t_n * 1e6:.0f} µm "
+        f"(σ = {sigma_n:.1f} S/m, r_p = {r_n*1e9:.0f} nm)"
+    )
+    print(
+        f"  Pos electrode:        {t_p * 1e6:.0f} µm "
+        f"(σ = {sigma_p:.3f} S/m, r_p = {r_p*1e9:.0f} nm)"
+    )
     print(f"  Separator:            {t_sep * 1e6:.0f} µm (ε = {eps_sep:.2f})")
     print(f"  Active surface area:  neg = {A_n:.3f} m², pos = {A_p:.1f} m²")
-    print(f"  Ohmic components (mΩ):")
+    print("  Ohmic components (mΩ):")
     print(f"    R_el_neg:          {r_el_n * 1e3:.3f}")
     print(f"    R_ion_neg:         {r_ion_n * 1e3:.3f}")
     print(f"    R_el_pos:          {r_el_p * 1e3:.3f}")
@@ -166,7 +176,7 @@ def print_ref_cell_params(
         print(f"    R_contact:         {r_contact * 1e3:.3f}")
     print(f"    R_ohmic_total:     {r_ohmic * 1e3:.2f} mΩ")
     print(f"  Area-specific R:      {r_ohmic * area * 1e4:.2f} Ω·cm²")
-    print(f"  Charge-transfer (mΩ):")
+    print("  Charge-transfer (mΩ):")
     print(f"    i0 @50% SOC:       neg = {i0_n_avg:.3f}, pos = {i0_p_avg:.3f} A/m²")
     print(f"    R_ct_neg:          {r_ct_n * 1e3:.3f}")
     print(f"    R_ct_pos:          {r_ct_p * 1e3:.3f}")
@@ -410,7 +420,10 @@ def crosscheck_ohmic(entries: list[dict]) -> None:
     print("=" * 100)
     print("Ohmic efficiency at rated power with R_cell vs sqrt(RTE)")
     print("=" * 100)
-    hdr = f"{'Product':<28} {'V_nom':>6} {'kW_rated':>8} {'RTE':>5} {'R_cell':>10} {'η_ohm':>7} {'√RTE':>7} {'diff':>8}"
+    hdr = (
+        f"{'Product':<28} {'V_nom':>6} {'kW_rated':>8} {'RTE':>5} "
+        f"{'R_cell':>10} {'η_ohm':>7} {'√RTE':>7} {'diff':>8}"
+    )
     print(hdr)
     print("-" * len(hdr))
 
@@ -477,12 +490,15 @@ def main() -> int:
     print("PyBaMM SPMe Pulse DC-IR Simulation (10s 1C discharge, 50% SOC, 25°C)")
     print("=" * 80)
     print()
-    hdr = f"{'Chemistry':<6} {'1C (A)':>7} {'V_start (V)':>11} {'V_end (V)':>10} {'dV (mV)':>8} {'R_pulse (mΩ)':>13}"
+    hdr = (
+        f"{'Chemistry':<6} {'1C (A)':>7} {'V_start (V)':>11} {'V_end (V)':>10} "
+        f"{'dV (mV)':>8} {'R_pulse (mΩ)':>13}"
+    )
     print(hdr)
     print("-" * len(hdr))
 
     pulse_results = {}
-    for name, pset, source, i_1c in ref_specs:
+    for name, pset, _source, i_1c in ref_specs:
         param = pybamm.ParameterValues(pset)
         try:
             r_pulse, v0, v1 = compute_dcir_pulse(param, name, i_1c)
@@ -491,7 +507,7 @@ def main() -> int:
                 f"{name:<6} {i_1c:>7.1f} {v0:>11.4f} {v1:>10.4f} "
                 f"{(v0 - v1)*1e3:>8.2f} {r_pulse*1e3:>12.3f}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - one chemistry's solve failure is reported, not fatal
             pulse_results[name] = None
             print(f"{name:<6} {'—':>7} {'—':>11} {'—':>10} {'—':>8} {'FAILED':>12}")
             print(f"  {type(e).__name__}: {e}")
@@ -501,7 +517,10 @@ def main() -> int:
     print("=" * 100)
     print("Cross-Reference: Physics-based DC-IR vs SPMe Pulse vs Datasheet (all mΩ)")
     print("=" * 100)
-    hdr = f"{'Chemistry':<10} {'R_ohmic':>8} {'R_ct':>9} {'R_pulse':>8} {'R_phys':>8} {'Datasheet':>10} {'Source':>10}"
+    hdr = (
+        f"{'Chemistry':<10} {'R_ohmic':>8} {'R_ct':>9} {'R_pulse':>8} "
+        f"{'R_phys':>8} {'Datasheet':>10} {'Source':>10}"
+    )
     print(hdr)
     print("-" * len(hdr))
 
@@ -574,7 +593,10 @@ def main() -> int:
     r_vals = set(e["r_cell"] for e in lfp_100ah)
     if len(r_vals) == 1:
         r = next(iter(r_vals))
-        print(f"PASS: All {len(lfp_100ah)} products with 100Ah LFP prismatic cells use R_cell = {r:.6f} Ω")
+        print(
+            f"PASS: All {len(lfp_100ah)} products with 100Ah LFP prismatic "
+            f"cells use R_cell = {r:.6f} Ω"
+        )
     else:
         print(f"FAIL: Inconsistent: {r_vals}")
         return 1

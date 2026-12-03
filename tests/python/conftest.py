@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,7 +30,7 @@ if str(PYTHON_SRC) not in sys.path:
 # from libstdc++ and both libraries work. Every worker process imports this
 # conftest before any test module, which fixes the order for the whole run;
 # the defect and its signal are pinned in test_helics_pyarrow_symbol_order.py.
-import pyarrow.parquet  # noqa: F401  (must precede any helics import)
+import pyarrow.parquet  # noqa: E402, F401  (must precede any helics import)
 
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
@@ -72,7 +72,12 @@ REMOVED_SITE_KEYWORD_MESSAGES: dict[str, str] = {
 # A collected module imports OCHRE, so without the ochre dependency group the
 # run fails with a collection error: it never skips.
 OCHRE_MODULES = frozenset(
-    {"test_ochre_parity.py", "test_thermal_trace.py", "test_ashrae_reference.py", "test_ochre_units.py"}
+    {
+        "test_ochre_parity.py",
+        "test_thermal_trace.py",
+        "test_ashrae_reference.py",
+        "test_ochre_units.py",
+    }
 )
 
 

@@ -1,19 +1,22 @@
 """Tests for ControlSignal Python bindings."""
 
+from collections.abc import Callable
+from typing import cast
+
 import pytest
-from typing import Callable, cast
+
 from hares import (
     ControlSignal,
     DispatchRequest,
-    IdealCapacityMode,
-    OperatingMode,
-    Signal,
-    Mode,
-    Priority,
     DRLevel,
-    InverterPriority,
     DutyCycleComponent,
     EvConnectionState,
+    IdealCapacityMode,
+    InverterPriority,
+    Mode,
+    OperatingMode,
+    Priority,
+    Signal,
 )
 
 

@@ -73,7 +73,7 @@ def test_mixed_fleet_per_type_trip_counts() -> None:
         # grouping keys on positions, never on name guesses.
         assert [d.name for d in descriptors] == names
         assert len(flags) == len(names)
-        for descriptor, flag in zip(descriptors, flags):
+        for descriptor, flag in zip(descriptors, flags, strict=True):
             per_type_tripped[descriptor.equipment_type] += int(flag)
 
     assert per_type_tripped["PV"] == 4, (

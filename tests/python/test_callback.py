@@ -13,6 +13,7 @@ from typing import Any, cast
 import polars as pl
 import pytest
 from conftest import make_dwelling
+
 from hares import Destination, ReportSpec, Selection, SimulationConfig
 from hares._hares import HaresCallbackError, HaresSimulationError
 

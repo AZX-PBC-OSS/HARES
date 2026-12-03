@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from botocore.config import Config
 
-
 class S3Client:
     def download_file(self, bucket: str, key: str, filename: str) -> None: ...
 

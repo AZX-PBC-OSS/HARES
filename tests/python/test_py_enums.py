@@ -1,25 +1,26 @@
 """Tests for Python enum and bitflag bindings."""
 
 import pytest
+
 from hares import (
-    EndUse,
-    FuelType,
-    OperatingMode,
-    Mode,
-    ExecutionStage,
-    FluidType,
-    InverterPriority,
-    DutyCycleComponent,
-    SimStatus,
-    ResStockVersion,
-    ControlCapabilities,
-    LutType,
     BatteryChemistry,
     ChargingLevel,
-    VehicleType,
-    EvConnectionState,
-    PlugInPolicy,
     ChargingStrategy,
+    ControlCapabilities,
+    DutyCycleComponent,
+    EndUse,
+    EvConnectionState,
+    ExecutionStage,
+    FluidType,
+    FuelType,
+    InverterPriority,
+    LutType,
+    Mode,
+    OperatingMode,
+    PlugInPolicy,
+    ResStockVersion,
+    SimStatus,
+    VehicleType,
 )
 
 

@@ -7,9 +7,17 @@ dwellings are built: construction from a handle reads no file.
 import shutil
 
 import pytest
-
 from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER
-from hares import Destination, Dwelling, ParsedSchedule, ParsedWeather, ReportSpec, Selection, SimulationConfig
+
+from hares import (
+    Destination,
+    Dwelling,
+    ParsedSchedule,
+    ParsedWeather,
+    ReportSpec,
+    Selection,
+    SimulationConfig,
+)
 
 
 def _frame(dwelling):

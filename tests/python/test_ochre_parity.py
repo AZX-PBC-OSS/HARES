@@ -146,7 +146,6 @@ def _run_hares_simulate(output_dir: Path) -> dict[str, float]:
     warmed HARES state against a cold OCHRE state would measure the two
     initializations against each other, not the physics."""
     from hares import Dwelling as HaresDwelling
-    from hares import SimulationConfig
 
     config = SimulationConfig.from_toml(
         "start_time = \"2023-05-05T13:00:00-07:00\"\n"
@@ -159,7 +158,13 @@ def _run_hares_simulate(output_dir: Path) -> dict[str, float]:
         "selection = { verbosity = 6 }\n"
         "destination = \"memory\"\n"
     )
-    dwelling = HaresDwelling.from_hpxml(HPXML, SCHEDULE, _held_weather(output_dir, TIME_RES_MIN * 60), defaults=str(HARES_DEFAULTS), config=config)
+    dwelling = HaresDwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        _held_weather(output_dir, TIME_RES_MIN * 60),
+        defaults=str(HARES_DEFAULTS),
+        config=config,
+    )
     dwelling.initialize()
     df = dwelling.simulate().reports[0].table()
 
@@ -176,7 +181,6 @@ def _run_hares_simulate_24h(output_dir: Path) -> dict[str, float]:
     window, under the same cold-both-sides premise as the one-hour
     comparison (see `_run_hares_simulate`)."""
     from hares import Dwelling as HaresDwelling
-    from hares import SimulationConfig
 
     config = SimulationConfig.from_toml(
         "start_time = \"2023-05-05T00:00:00-07:00\"\n"
@@ -189,7 +193,13 @@ def _run_hares_simulate_24h(output_dir: Path) -> dict[str, float]:
         "selection = { verbosity = 6 }\n"
         "destination = \"memory\"\n"
     )
-    dwelling = HaresDwelling.from_hpxml(HPXML, SCHEDULE, _held_weather(output_dir, TIME_RES_MIN * 60), defaults=str(HARES_DEFAULTS), config=config)
+    dwelling = HaresDwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        _held_weather(output_dir, TIME_RES_MIN * 60),
+        defaults=str(HARES_DEFAULTS),
+        config=config,
+    )
     dwelling.initialize()
     df = dwelling.simulate().reports[0].table()
 
@@ -212,12 +222,13 @@ pytestmark = pytest.mark.ochre
 
 # OCHRE's infiltration model converts with a unit name pint 0.25 removed from
 # the default registry; re-register it before any dwelling is built.
-from ochre.utils import units as ochre_unit_registry
+from ochre.utils import units as ochre_unit_registry  # noqa: E402
 
 register_removed_units(ochre_unit_registry.ureg)
 
-import pandas as pd
-from hares import SimulationConfig
+import pandas as pd  # noqa: E402
+
+from hares import SimulationConfig  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -467,7 +478,9 @@ def test_parity_24h(
     )
 
 
-def test_parity_24h_records(ochre_results_24h: dict[str, float], hares_results_24h: dict[str, float]) -> None:
+def test_parity_24h_records(
+    ochre_results_24h: dict[str, float], hares_results_24h: dict[str, float]
+) -> None:
     """The 24 h xfail reasons' measured pairs cannot go stale.
 
     These records bind the strict xfails' quoted values: a moved pair more

@@ -10,12 +10,11 @@ behavior; see docs/cosim.md).
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import pytest
-
 from conftest import make_dwelling
+
 from hares import DwellingConfig, SimulationConfig, SteppableFleet
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,7 +99,7 @@ class TestFleetPriceChannel:
 
     def test_fleet_price_signal_all_rejects_non_finite(self):
         fleet = SteppableFleet.from_configs([_fleet_config(1)], n_threads=0)
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             fleet.set_price_signal_all(float("nan"))
 
     def test_fleet_update_price_signal_all_rejects_an_unknown_key(self):

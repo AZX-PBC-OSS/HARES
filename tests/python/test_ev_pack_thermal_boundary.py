@@ -13,8 +13,8 @@ attached", never which layer raised it.
 """
 
 import pytest
-
 from conftest import make_dwelling
+
 from hares import EV
 
 

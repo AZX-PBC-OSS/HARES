@@ -11,14 +11,13 @@ import tomllib
 from typing import Any, cast
 
 import pytest
-
 from conftest import HARES_DEFAULTS, HPXML, REMOVED_SITE_KEYWORD_MESSAGES, SCHEDULE, WEATHER
+
 from hares import (
     Destination,
     Dwelling,
     DwellingBlueprint,
     DwellingConfig,
-    Frequency,
     HealthPolicy,
     ReportSpec,
     Selection,
@@ -193,7 +192,9 @@ class TestSimulationConfig:
 
     def test_weather_year_defaults_to_typical_and_accepts_actual(self):
         cfg = SimulationConfig(start_time=START, duration=3600)
-        assert cfg.weather_year == "typical", "the default is EnergyPlus's (Treat Weather as Actual = No)"
+        assert cfg.weather_year == "typical", (
+            "the default is EnergyPlus's (Treat Weather as Actual = No)"
+        )
         actual = SimulationConfig(start_time=START, duration=3600, weather_year="actual")
         assert actual.weather_year == "actual"
         with pytest.raises(ValueError, match="weather_year must be 'typical' or 'actual'"):
@@ -565,19 +566,25 @@ class TestDwellingConfig:
             "config": SimulationConfig(start_time=START, duration=3600),
         }
         # Control: a finite override value crosses cleanly and constructs.
-        cfg = DwellingConfig(**cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": 15.0}}}))
+        cfg = DwellingConfig(
+            **cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": 15.0}}})
+        )
         assert cfg.overrides is not None
 
         # The defect face: non-finite float values must raise the
         # converter's non-finite rejection, not silently default.
         for bad in (float("nan"), float("inf"), float("-inf")):
             with pytest.raises(ValueError, match="non-finite"):
-                DwellingConfig(**cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": bad}}}))
+                DwellingConfig(
+                    **cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": bad}}})
+                )
 
         # The huge-int face: too large for i64, rejected loudly by the
         # converter's unsupported-type arm — never silently defaulted.
         with pytest.raises((ValueError, TypeError)):
-            DwellingConfig(**cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": 10**400}}}))
+            DwellingConfig(
+                **cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": 10**400}}})
+            )
 
     def test_non_string_overrides_key_fails_loudly(self):
         """A non-string key inside a DwellingConfig `overrides` dict must
@@ -600,7 +607,9 @@ class TestDwellingConfig:
             "config": SimulationConfig(start_time=START, duration=3600),
         }
         # Control: string keys cross cleanly and construct.
-        cfg = DwellingConfig(**cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": 15.0}}}))
+        cfg = DwellingConfig(
+            **cast("dict[str, Any]", base | {"overrides": {"EV": {"battery_temp_c": 15.0}}})
+        )
         assert cfg.overrides is not None
 
         # Nested face: the converter's own dict-arm rejection.

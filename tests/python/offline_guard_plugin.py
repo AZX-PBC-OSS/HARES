@@ -36,7 +36,9 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, object, object]:
-    with offline_guard.scope(allow_network=item.get_closest_marker("network") is not None) as attempts:
+    with offline_guard.scope(
+        allow_network=item.get_closest_marker("network") is not None
+    ) as attempts:
         item.stash[_ATTEMPTS] = attempts
         return (yield)
 
@@ -49,7 +51,9 @@ def pytest_runtest_makereport(
     attempts = item.stash.get(_ATTEMPTS, [])
     if call.when == "teardown" and attempts:
         report.outcome = "failed"
-        report.longrepr = "test is not marked network but reached the network: " + "; ".join(attempts)
+        report.longrepr = (
+            "test is not marked network but reached the network: " + "; ".join(attempts)
+        )
     return report
 
 
@@ -71,7 +75,9 @@ def pytest_testnodedown(node: Any, error: object) -> None:
         node.config.stash[_OUTSIDE_TESTS].extend(str(attempt) for attempt in attempts)
 
 
-def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
+def pytest_terminal_summary(
+    terminalreporter: pytest.TerminalReporter, config: pytest.Config
+) -> None:
     attempts = config.stash[_OUTSIDE_TESTS]
     if attempts:
         terminalreporter.write_line(

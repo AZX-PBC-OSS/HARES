@@ -6,11 +6,11 @@ import builtins
 import importlib
 import logging
 import os
-from pathlib import Path
 import shlex
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -18,7 +18,10 @@ import pytest
 
 # These tests use in-process fakes (no HELICS networking), so any hang is a
 # logic bug; the thread method also catches blocking inside C extensions.
-pytestmark = [pytest.mark.timeout(60, method="thread"), pytest.mark.usefixtures("restore_helics_modules")]
+pytestmark = [
+    pytest.mark.timeout(60, method="thread"),
+    pytest.mark.usefixtures("restore_helics_modules"),
+]
 
 
 class _FakeBroker:
@@ -154,7 +157,9 @@ def test_create_broker_ephemeral_port_path(monkeypatch: pytest.MonkeyPatch) -> N
     assert broker_module.get_broker_port(broker) == 26001
 
 
-def test_create_broker_raises_when_the_broker_cannot_listen(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_broker_raises_when_the_broker_cannot_listen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     broker_module, _, fake_helics = _import_broker_runner_modules(monkeypatch)
     fake_helics.unbindable_ports.add(24567)
 
@@ -211,7 +216,9 @@ def test_allocate_ephemeral_port_needs_the_port_and_the_next_one_free(
     broker_module, _, _ = _import_broker_runner_modules(monkeypatch)
     monkeypatch.setattr(broker_module, "socket", _PortTable({25001, 26000}))
     candidates = iter([25000, 26000, 27000])
-    monkeypatch.setattr(broker_module, "random", SimpleNamespace(randint=lambda _lo, _hi: next(candidates)))
+    monkeypatch.setattr(
+        broker_module, "random", SimpleNamespace(randint=lambda _lo, _hi: next(candidates))
+    )
 
     assert broker_module.allocate_ephemeral_port() == 27000
 
@@ -234,12 +241,16 @@ def test_allocate_ephemeral_port_draws_clear_of_ports_with_other_owners(
     (lo, hi), = bounds
     drawable = range(lo, hi + 2)  # a pair: the port and the next one
     assert lo >= 1024
-    assert hi + 1 < 30000, "the pair must stay below the Kubernetes NodePort and kernel ephemeral ranges"
+    assert hi + 1 < 30000, (
+        "the pair must stay below the Kubernetes NodePort and kernel ephemeral ranges"
+    )
     helics_defaults = (23404, 23405, 23414, 23415, 23500, 23901, 24160)
     assert not any(port in drawable for port in helics_defaults), "HELICS default ports"
 
 
-def test_allocate_ephemeral_port_raises_when_no_pair_is_free(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_allocate_ephemeral_port_raises_when_no_pair_is_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     broker_module, _, _ = _import_broker_runner_modules(monkeypatch)
     monkeypatch.setattr(broker_module, "socket", _PortTable({25000}))
     monkeypatch.setattr(broker_module, "random", SimpleNamespace(randint=lambda _lo, _hi: 25000))
@@ -307,7 +318,9 @@ def test_wait_for_broker_rejects_an_infinite_and_a_nan_timeout(
     assert broker.probes == 0, "no refusal entered the connectivity loop"
 
 
-def test_wait_for_broker_raises_when_connectivity_api_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wait_for_broker_raises_when_connectivity_api_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     broker_module, _, _ = _import_broker_runner_modules(monkeypatch)
 
     class _NoConnectivityHelics:
@@ -482,7 +495,6 @@ def test_the_emitted_dwelling_command_joins_the_federation() -> None:
     every peer waiting out its timeout behind it.
     """
     import helics
-
     from conftest import HPXML, ROOT, SCHEDULE, WEATHER
 
     broker_module = importlib.import_module("hares.helics.broker")

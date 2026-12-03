@@ -79,7 +79,6 @@ def test_ochre_bestest_600_produces_valid_results(tmp_path: Path) -> None:
 def test_ochre_bestest_600_csv_has_expected_columns(tmp_path: Path) -> None:
     """Verify the time-series CSV contains the required output columns."""
     import pandas as pd
-
     from ochre_bestest_600 import run_bestest_600
 
     run_bestest_600(output_dir=tmp_path)

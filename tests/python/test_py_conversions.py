@@ -4,7 +4,16 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from hares import Destination, Dwelling, DwellingConfig, Fleet, ReportSpec, Selection, SimulationConfig
+
+from hares import (
+    Destination,
+    Dwelling,
+    DwellingConfig,
+    Fleet,
+    ReportSpec,
+    Selection,
+    SimulationConfig,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "data" / "examples"
@@ -57,7 +66,11 @@ def fleet(tmp_path: Path):
             time_res=3600,
             reports=[
                 ReportSpec("frame", Selection.verbosity(0), Destination.memory()),
-                ReportSpec("file", Selection.verbosity(0), Destination.csv(str(tmp_path / "fleet_bldg0000002.csv"))),
+                ReportSpec(
+                    "file",
+                    Selection.verbosity(0),
+                    Destination.csv(str(tmp_path / "fleet_bldg0000002.csv")),
+                ),
             ],
             metrics=True,
         ),

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+
 from hares import SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,7 +14,19 @@ CZ2A = ROOT / "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh"
 def _cz2a_dwelling():
     from hares import Dwelling
 
-    dw = Dwelling.from_hpxml(str(CZ2A / "building.xml"), str(CZ2A / "schedule.csv"), str(CZ2A / "weather.epw"), defaults=str(HARES_DEFAULTS), bldg_id=1, config=SimulationConfig(start_time="2023-01-01T00:00:00-07:00", duration=3600, time_res=3600,master_seed=0))
+    dw = Dwelling.from_hpxml(
+        str(CZ2A / "building.xml"),
+        str(CZ2A / "schedule.csv"),
+        str(CZ2A / "weather.epw"),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2023-01-01T00:00:00-07:00",
+            duration=3600,
+            time_res=3600,
+            master_seed=0,
+        ),
+    )
     dw.initialize()
     return dw
 

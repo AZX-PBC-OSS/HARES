@@ -32,7 +32,6 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
-
 from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER
 
 from hares import CalibrationDwelling, Dwelling, SimulationConfig, WarmupConfig
@@ -567,7 +566,7 @@ class TestWarmupResiduals:
         outcomes = run.warmup_residuals()
         assert len(outcomes) == 2
         assert [outcome == result.health.warmup for outcome, result in zip(
-            outcomes, run.results
+            outcomes, run.results, strict=True
         )] == [True, True]
         # The two starts converge over different weather: the outcomes are
         # not one value repeated.

@@ -720,7 +720,8 @@ class TestSharedHttpClient:
     def test_aborting_the_client_ends_a_download_at_any_stage(
         self, stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """A download stalled reading, in its TLS handshake or connecting ends once the client is aborted."""
+        """A download stalled reading, in its TLS handshake or connecting ends once the
+        client is aborted."""
         import threading
 
         pytest.importorskip("httpx")
@@ -811,6 +812,22 @@ class TestResStockVersion:
 
         sig = inspect.signature(fetch_resstock_building)
         assert sig.parameters["version"].default == "2024.2"
+
+    def test_string_representation_is_stable(self):
+        from hares.data.resstock import ResStockVersion
+
+        member = ResStockVersion.V2024_2
+        assert str(member) == "ResStockVersion.V2024_2"
+        assert format(member, ">30") == f"{'ResStockVersion.V2024_2':>30}"
+
+
+class TestWeatherFormat:
+    def test_string_representation_is_stable(self):
+        from hares.data.resstock import WeatherFormat
+
+        member = WeatherFormat.EPW
+        assert str(member) == "WeatherFormat.EPW"
+        assert format(member, ">20") == f"{'WeatherFormat.EPW':>20}"
 
 
 # ---------------------------------------------------------------------------
@@ -927,7 +944,8 @@ class _StallingServer:
 
 
 def _connects_waiting(port: int) -> int:
-    """Loopback sockets the kernel lists as waiting for ``port`` to answer their connect (SYN_SENT)."""
+    """Loopback sockets the kernel lists as waiting for ``port`` to answer their
+    connect (SYN_SENT)."""
     target = f"0100007F:{port:04X}"
     with open("/proc/net/tcp") as table:
         rows = [line.split() for line in table.readlines()[1:]]
@@ -1347,7 +1365,9 @@ class TestFleetResilience:
             mock.patch.object(resstock, "fetch_resstock_building") as fetch,
             pytest.raises(ValueError, match="Unknown ResStock version '2024.99'"),
         ):
-            resstock.fetch_resstock_fleet(meta, bldg_ids=[1, 2, 3], version="2024.99", cache_dir=tmp_path)
+            resstock.fetch_resstock_fleet(
+                meta, bldg_ids=[1, 2, 3], version="2024.99", cache_dir=tmp_path
+            )
 
         fetch.assert_not_called()
 
@@ -1365,7 +1385,14 @@ class TestFleetResilience:
         meta = self._metadata_file(tmp_path, [1, 2, 3, 4])
         with _StallingServer() as server:
             child = subprocess.Popen(
-                [sys.executable, "-c", _FLEET_OF_FOUR_ON_TWO_WORKERS, str(server.port), str(meta), str(tmp_path)],
+                [
+                    sys.executable,
+                    "-c",
+                    _FLEET_OF_FOUR_ON_TWO_WORKERS,
+                    str(server.port),
+                    str(meta),
+                    str(tmp_path),
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

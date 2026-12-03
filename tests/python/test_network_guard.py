@@ -14,8 +14,8 @@ import shutil
 import socket
 import subprocess
 import sys
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 
 import offline_guard
 import pytest
@@ -26,7 +26,10 @@ _MAKE_CONTROL_ENV = ("MAKEFILES", "MAKEFLAGS", "GNUMAKEFLAGS")
 
 
 def _refused(probe: Callable[[], object]) -> list[str]:
-    with offline_guard.scope(allow_network=False) as attempts, pytest.raises(offline_guard.NetworkRefused):
+    with (
+        offline_guard.scope(allow_network=False) as attempts,
+        pytest.raises(offline_guard.NetworkRefused),
+    ):
         probe()
     return attempts
 
@@ -121,7 +124,15 @@ def test_a_python_child_inherits_the_refusal() -> None:
         ["-X", "dev", "-E", "-c", "pass"],
         ["-Wdefault", "-sS", "-c", "pass"],
     ],
-    ids=["isolated", "no-site", "ignore-environment", "clustered-with-c", "clustered", "after-X", "after-W"],
+    ids=[
+        "isolated",
+        "no-site",
+        "ignore-environment",
+        "clustered-with-c",
+        "clustered",
+        "after-X",
+        "after-W",
+    ],
 )
 def test_a_python_child_that_would_skip_the_refusal_is_not_started(options: list[str]) -> None:
     attempts = _refused(lambda: subprocess.run([sys.executable, *options], check=False))
@@ -141,7 +152,9 @@ def test_a_python_child_whose_flags_keep_the_refusal_is_started(options: list[st
 
 def test_a_python_child_given_an_environment_without_the_refusal_is_not_started() -> None:
     bare = {key: value for key, value in os.environ.items() if key != offline_guard.ENV_FLAG}
-    attempts = _refused(lambda: subprocess.run([sys.executable, "-c", "pass"], env=bare, check=False))
+    attempts = _refused(
+        lambda: subprocess.run([sys.executable, "-c", "pass"], env=bare, check=False)
+    )
     assert len(attempts) == 1
 
 
@@ -159,11 +172,16 @@ def test_a_local_command_runs(argv: list[str]) -> None:
 
 
 @pytest.mark.parametrize("argv", LOCAL_COMMAND_LINES)
-def test_another_program_under_a_local_command_line_is_not_started(argv: list[str], tmp_path: Path) -> None:
+def test_another_program_under_a_local_command_line_is_not_started(
+    argv: list[str], tmp_path: Path
+) -> None:
     impostor = tmp_path / argv[0]
     impostor.write_text("#!/bin/sh\n")
     impostor.chmod(0o755)
-    path_first = {**os.environ, "PATH": os.pathsep.join([str(tmp_path), os.environ.get("PATH", "")])}
+    path_first = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(tmp_path), os.environ.get("PATH", "")]),
+    }
 
     assert len(_refused(lambda: subprocess.run(argv, executable="/bin/echo", check=False))) == 1
     assert len(_refused(lambda: subprocess.run(argv, env=path_first, check=False))) == 1
@@ -276,7 +294,10 @@ def test_any_other_subprocess_is_not_started() -> None:
 
 
 def test_loopback_stays_open() -> None:
-    with offline_guard.scope(allow_network=False) as attempts, socket.create_server(("127.0.0.1", 0)) as server:
+    with (
+        offline_guard.scope(allow_network=False) as attempts,
+        socket.create_server(("127.0.0.1", 0)) as server,
+    ):
         port = server.getsockname()[1]
         with socket.create_connection(("127.0.0.1", port), timeout=5.0):
             pass
@@ -354,7 +375,9 @@ def _guarded_session(pytester: pytest.Pytester) -> None:
 
 
 @pytest.mark.parametrize("workers", ["0", "2"])
-def test_an_attempt_outside_any_test_fails_the_session(pytester: pytest.Pytester, workers: str) -> None:
+def test_an_attempt_outside_any_test_fails_the_session(
+    pytester: pytest.Pytester, workers: str
+) -> None:
     _guarded_session(pytester)
     pytester.makepyfile(test_import_time=_IMPORT_TIME_PROBE)
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-n", workers)
@@ -363,7 +386,9 @@ def test_an_attempt_outside_any_test_fails_the_session(pytester: pytest.Pytester
     assert "subprocess" not in result.stdout.str()
 
 
-def test_an_attempt_fails_the_test_that_made_it_even_when_swallowed(pytester: pytest.Pytester) -> None:
+def test_an_attempt_fails_the_test_that_made_it_even_when_swallowed(
+    pytester: pytest.Pytester,
+) -> None:
     _guarded_session(pytester)
     pytester.makepyfile(test_probes=_SESSION_PROBES)
     result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist")

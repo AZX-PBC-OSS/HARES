@@ -13,9 +13,7 @@ from datetime import datetime
 
 import polars as pl
 import pytest
-
 from conftest import make_dwelling
-from hares import SimulationConfig
 
 
 def _num(value: object) -> float:
@@ -55,7 +53,6 @@ class TestConstructionRoundTrip:
         Python None as a misconfigured payload), and a non-object payload
         (a bare string) must fail loudly at the assembly boundary rather
         than silently no-op every override."""
-        from hares import Dwelling
 
         # None → no overrides → builds.
         dw = make_dwelling(overrides=None)
@@ -88,7 +85,7 @@ class TestConstructionRoundTrip:
 
         # Control 2: a finite out-of-range value raises — the field is
         # validated when it arrives as a number.
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             make_dwelling(
                 overrides={"Electric Resistance Water Heater": {"setpoint_c": 200.0}}
             )
@@ -97,7 +94,7 @@ class TestConstructionRoundTrip:
         # value, not be nulled into the field's default.
         for bad in (float("nan"), float("inf"), float("-inf")):
             overrides_key["Electric Resistance Water Heater"]["setpoint_c"] = bad
-            with pytest.raises(Exception):
+            with pytest.raises(ValueError):
                 make_dwelling(overrides=overrides_key)
 
 
@@ -199,7 +196,6 @@ class TestControlInjection:
 
         # Run baseline (default setpoints) and capture final zone temperature
         dw_base = _init_dwelling(duration_s=600, time_res_s=60)
-        name_base = _find_thermal_equipment(dw_base)
         baseline_result = dw_base.step()
         for _ in range(5):
             baseline_result = dw_base.step()
@@ -236,7 +232,9 @@ class TestControlInjection:
         dw = _init_dwelling(
             duration_s=600, time_res_s=60, start_time="2019-07-01T12:00:00"
         )
-        bat = Battery("Bat", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000, initial_soc=0.3)
+        bat = Battery(
+            "Bat", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000, initial_soc=0.3
+        )
         dw.add_battery(bat)
         dw.apply_control("Bat", ControlSignal.soc_target(target=0.9))
         for _ in range(5):
@@ -784,7 +782,9 @@ class TestEvLifecycle:
         }
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
-        ev = EV("EV1", capacity_j=270000000, max_charging_power_w=7680, charging_curve_lut=cc_cv_lut)
+        ev = EV(
+            "EV1", capacity_j=270000000, max_charging_power_w=7680, charging_curve_lut=cc_cv_lut
+        )
         dw.add_ev(ev)
         assert "EV1" in dw.equipment_names()
         assert dw.has_equipment_lut("EV1", LutType.charging_curve())
@@ -801,7 +801,7 @@ class TestEvLifecycle:
 
 class TestEvControlSignals:
     def test_ev_plug_in_disconnected_zero_power(self):
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
         ev = EV("EV1", capacity_j=216000000, max_charging_power_w=7200, initial_soc=0.3)
@@ -813,7 +813,7 @@ class TestEvControlSignals:
         assert tel["power_w"][idx] == 0.0
 
     def test_ev_drive_deducts_soc(self):
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
         # Pack temperature pinned (see test_ev_away_charge_no_residential_power):
@@ -836,7 +836,7 @@ class TestEvControlSignals:
         assert abs(soc - (0.5 - 10.0 / 72.7)) < 0.02
 
     def test_ev_away_charge_no_residential_power(self):
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
         # Pack temperature pinned: the subject is away charging's
@@ -865,7 +865,11 @@ class TestEvControlSignals:
         # Pack temperature pinned (see test_ev_away_charge_no_residential_power):
         # the subject is default home charging, not ambient-aware thermal init.
         ev = EV(
-            "EV1", capacity_j=216000000, max_charging_power_w=7200, initial_soc=0.3, battery_temp_c=20.0
+            "EV1",
+            capacity_j=216000000,
+            max_charging_power_w=7200,
+            initial_soc=0.3,
+            battery_temp_c=20.0,
         )
         dw.add_ev(ev)
         for _ in range(5):
@@ -876,7 +880,7 @@ class TestEvControlSignals:
 
     def test_ev_drive_while_home_plugged_in_raises(self):
         """EvDrive must be rejected when not Disconnected."""
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState
 
         dw = _init_dwelling(duration_s=300, time_res_s=60)
         ev = EV("EV1", capacity_j=216000000, initial_soc=0.5,
@@ -887,7 +891,7 @@ class TestEvControlSignals:
 
     def test_ev_away_charge_while_home_raises(self):
         """EvAwayCharge must be rejected when not AwayPluggedIn."""
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState
 
         dw = _init_dwelling(duration_s=300, time_res_s=60)
         ev = EV("EV1", capacity_j=216000000, initial_soc=0.3,
@@ -986,8 +990,7 @@ class TestDerSimulationExplorer:
     @pytest.mark.slow
     def test_pv_battery_ev_end_to_end(self, tmp_path):
         """End-to-end DER simulation matching the simulation_explorer.py workflow."""
-        from hares import ControlSignal
-        from hares import EV, PV, Battery
+        from hares import EV, PV, Battery, ControlSignal
 
         # 2-week simulation at 15-min resolution
         two_weeks_s = 14 * 24 * 3600

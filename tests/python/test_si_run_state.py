@@ -19,7 +19,10 @@ WEATHER = "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"
 
 BATTERY_OVERRIDE: dict[str, Any] = {
     "Battery": {
-        "bms_mode": '{"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95, "solar_only_charging": false}}'
+        "bms_mode": (
+            '{"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95, '
+            '"solar_only_charging": false}}'
+        )
     }
 }
 

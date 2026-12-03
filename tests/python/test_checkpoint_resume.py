@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
 from hares import SimulationConfig
 
 HARES_ROOT = Path(__file__).resolve().parent.parent.parent

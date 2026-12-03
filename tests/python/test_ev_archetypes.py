@@ -1,10 +1,9 @@
 """Tests for EV archetype presets (DER-010)."""
 
 import pytest
-from hares import EV, EvArchetypeId, VehicleId
-
 from conftest import make_dwelling
 
+from hares import EV, EvArchetypeId, VehicleId
 
 ARCHETYPE_IDS = EvArchetypeId.archetype_catalog()
 
@@ -133,5 +132,6 @@ class TestEvFullDayCycle:
         )
         min_soc = min(soc_values)
         assert min_soc < soc_values[0], (
-            f"SOC never decreased (no driving discharge): min={min_soc:.4f}, initial={soc_values[0]:.4f}"
+            f"SOC never decreased (no driving discharge): min={min_soc:.4f}, "
+            f"initial={soc_values[0]:.4f}"
         )

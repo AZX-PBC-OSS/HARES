@@ -5,7 +5,6 @@ declarations assign type objects instead of annotations, which pyright
 rejects. This stub models the PVWatts v8 API the PV adapter uses.
 """
 
-from typing import Protocol
 
 
 class _SolarResource:

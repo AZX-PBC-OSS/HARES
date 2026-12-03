@@ -69,6 +69,7 @@ lint: check-version check-workspace-lints docs-guards check-no-magic-config chec
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+	uv run --no-sync ruff check .
 	uv run --no-sync pyright
 
 test: test-rust test-py

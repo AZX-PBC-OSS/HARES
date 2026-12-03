@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import builtins
+import importlib
+import json
+import logging
+import sys
 from collections.abc import Iterator
 from datetime import datetime
-import importlib
-import logging
 from types import ModuleType, SimpleNamespace
-import builtins
-import json
-import sys
 from typing import Any
 
 import pytest
 
 # These tests use in-process fakes (no HELICS networking), so any hang is a
 # logic bug; the thread method also catches blocking inside C extensions.
-pytestmark = [pytest.mark.timeout(60, method="thread"), pytest.mark.usefixtures("restore_helics_modules")]
+pytestmark = [
+    pytest.mark.timeout(60, method="thread"),
+    pytest.mark.usefixtures("restore_helics_modules"),
+]
 
 
 class _FakePublication:
@@ -62,7 +65,14 @@ class _FakeSubscription:
 
 
 class _FakeFederate:
-    def __init__(self, fed_name: str, fedinfo: Any, log: list[tuple[Any, ...]], *, raise_on_max_time: bool = False) -> None:
+    def __init__(
+        self,
+        fed_name: str,
+        fedinfo: Any,
+        log: list[tuple[Any, ...]],
+        *,
+        raise_on_max_time: bool = False,
+    ) -> None:
         self.fed_name = fed_name
         self.fedinfo = fedinfo
         self.flags: list[tuple[int, bool]] = []
@@ -369,6 +379,32 @@ def test_helics_dwelling_config_and_registration(monkeypatch: pytest.MonkeyPatch
     ]
 
 
+def test_reregistering_subscriptions_removes_omitted_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+    dwelling = _FakeDwelling(fake_helics.log)
+    orchestrator = module.HELICSDwelling(dwelling, fed_name="house_1")
+    orchestrator.register_subscriptions(
+        voltage_topic="grid/voltage",
+        control_topic="grid/control",
+        price_topic="grid/price",
+        frequency_topic="grid/frequency",
+    )
+    fed = fake_helics.last_fed
+    assert fed is not None
+
+    assert orchestrator.register_subscriptions() == []
+    orchestrator.register_publications()
+    fed.subscriptions["grid/voltage"].push_double(0.95)
+    orchestrator.run()
+
+    assert dwelling.grid_voltage_values == []
+    diagnostics = orchestrator.get_diagnostic_row()
+    assert diagnostics["helics_update_mask"] == 0
+    assert diagnostics["helics_stale_subscription_count"] == 0
+
+
 def test_helics_dwelling_single_timestep_defaults_period_with_warning(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -594,9 +630,17 @@ def test_helics_dwelling_run_does_not_propagate_completion_signal_exception(
 
 
 class _MultiGrantFederate(_FakeFederate):
-    """Fake federate that returns a predefined sequence of granted times on each ``request_time`` call."""
+    """Fake federate that returns a predefined sequence of granted times on
+    each ``request_time`` call."""
 
-    def __init__(self, fed_name: str, fedinfo: Any, log: list[tuple[Any, ...]], *, grant_sequence: list[float] | None = None) -> None:
+    def __init__(
+        self,
+        fed_name: str,
+        fedinfo: Any,
+        log: list[tuple[Any, ...]],
+        *,
+        grant_sequence: list[float] | None = None,
+    ) -> None:
         super().__init__(fed_name, fedinfo, log)
         self._grant_sequence = list(grant_sequence or [])
         self._grant_idx = 0
@@ -674,7 +718,16 @@ def test_helics_dwelling_multi_rate_grants_only_steps_at_requested_time(
     orchestrator.run()
 
     assert dwelling._step_count == 2
-    assert multi_fed.requested_times == [60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 120.0, fake_helics.HELICS_TIME_MAXTIME]
+    assert multi_fed.requested_times == [
+        60.0,
+        60.0,
+        60.0,
+        60.0,
+        60.0,
+        60.0,
+        120.0,
+        fake_helics.HELICS_TIME_MAXTIME,
+    ]
 
     fed = fake_helics.last_fed
     assert fed is not None
@@ -1876,7 +1929,10 @@ def test_helics_publications_are_si_with_their_units(
         bldg_id=1,
         overrides={
             "Battery": {
-                "bms_mode": '{"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95, "solar_only_charging": false}}'
+                "bms_mode": (
+                    '{"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95, '
+                    '"solar_only_charging": false}}'
+                )
             }
         },
     )

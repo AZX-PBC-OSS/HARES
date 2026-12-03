@@ -241,7 +241,7 @@ class TestSpecConformance:
         a = [p[0] for p in pairs]
         b = [p[1] for p in pairs]
         mean_a, mean_b = statistics.fmean(a), statistics.fmean(b)
-        cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b)) / len(a)
+        cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b, strict=True)) / len(a)
         rho = cov / (statistics.pstdev(a) * statistics.pstdev(b))
         assert rho > 0.5, f"the group's members must move together, got rho {rho}"
 
@@ -292,6 +292,7 @@ class TestOverridesRoundTrip:
         overrides, and the built dwelling runs the sampled value (read
         back from the resolved model's equipment read-back, bitwise)."""
         from conftest import HARES_DEFAULTS, HPXML, WEATHER
+
         from hares import Dwelling, SimulationConfig
 
         spec = ScenarioSpec(
@@ -414,7 +415,9 @@ class TestSpecSerializationRoundTrip:
                     "name": "d",
                     "unit": "count",
                     "target": patch,
-                    "distribution": {"discrete": {"values": [2.0, 3.0, 5.0], "weights": [0.2, 0.5, 0.3]}},
+                    "distribution": {
+                        "discrete": {"values": [2.0, 3.0, 5.0], "weights": [0.2, 0.5, 0.3]}
+                    },
                 },
             ],
         }
@@ -502,13 +505,17 @@ class TestSpecValidation:
                         {
                             "name": "ok",
                             "unit": "fraction",
-                            "target": {"override": {"equipment": "MELs", "field": "usage_multiplier"}},
+                            "target": {
+                                "override": {"equipment": "MELs", "field": "usage_multiplier"}
+                            },
                             "distribution": {"uniform": {"low": 0.0, "high": 1.0}},
                         },
                         {
                             "name": "inverted",
                             "unit": "fraction",
-                            "target": {"override": {"equipment": "TV", "field": "usage_multiplier"}},
+                            "target": {
+                                "override": {"equipment": "TV", "field": "usage_multiplier"}
+                            },
                             "distribution": {"uniform": {"low": 5.0, "high": 1.0}},
                         },
                     ],
