@@ -7794,4 +7794,129 @@ mod tests {
             children,
         }
     }
+
+    #[test]
+    fn cooling_only_mini_split_reads_fraction_cool_load_served() {
+        let xml = r#"
+            <HPXML>
+              <Building>
+                <BuildingDetails>
+                  <Systems>
+                    <HVAC>
+                      <HVACPlant>
+                        <CoolingSystem>
+                          <SystemIdentifier id="cs1"/>
+                          <CoolingSystemType>mini-split</CoolingSystemType>
+                          <CoolingSystemFuel>electricity</CoolingSystemFuel>
+                          <CoolingCapacity>12000.0</CoolingCapacity>
+                          <AnnualCoolingEfficiency>
+                            <Units>SEER</Units>
+                            <Value>16.0</Value>
+                          </AnnualCoolingEfficiency>
+                          <FractionCoolLoadServed>0.6</FractionCoolLoadServed>
+                        </CoolingSystem>
+                      </HVACPlant>
+                    </HVAC>
+                  </Systems>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut building = empty_building(vec![conditioned_zone()]);
+        building.details_xml = details.clone();
+        let mut specs = Vec::new();
+        resolve_hvac(
+            &building,
+            None,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_hvac must succeed");
+
+        assert_eq!(specs.len(), 1, "a cooling-only system resolves to one spec");
+        let spec = &specs[0];
+        assert_eq!(spec.name, "MSHP Cooler");
+
+        assert_eq!(
+            spec.parameters
+                .get("fraction_load_served")
+                .and_then(|v| v.as_f64()),
+            Some(0.6)
+        );
+
+        use hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig;
+        let cfg: HeatPumpCoolerConfig = spec
+            .typed_config
+            .clone()
+            .expect("MSHP Cooler must have a typed config")
+            .typed()
+            .expect("typed cooler config");
+
+        assert_eq!(
+            cfg.common.fraction_cooling_load_served,
+            Some(0.6),
+            "FractionCoolLoadServed must reach the typed cooler config"
+        );
+    }
+
+    #[test]
+    fn gas_furnace_reads_fraction_heat_load_served() {
+        let xml = r#"
+            <HPXML>
+              <Building>
+                <BuildingDetails>
+                  <Systems>
+                    <HVAC>
+                      <HVACPlant>
+                        <HeatingSystem>
+                          <SystemIdentifier id="hs1"/>
+                          <HeatingSystemType><Furnace/></HeatingSystemType>
+                          <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                          <HeatingCapacity>60000.0</HeatingCapacity>
+                          <AnnualHeatingEfficiency>
+                            <Units>AFUE</Units>
+                            <Value>0.96</Value>
+                          </AnnualHeatingEfficiency>
+                          <FractionHeatLoadServed>0.6</FractionHeatLoadServed>
+                        </HeatingSystem>
+                      </HVACPlant>
+                    </HVAC>
+                  </Systems>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut building = empty_building(vec![conditioned_zone()]);
+        building.details_xml = details.clone();
+        let mut specs = Vec::new();
+        resolve_hvac(
+            &building,
+            None,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_hvac must succeed");
+
+        let spec = &specs[0];
+        assert_eq!(spec.name, "Gas Furnace");
+        let typed = spec.typed_config.as_ref().expect("typed config");
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &typed.payload else {
+            panic!("Gas Furnace must carry a typed payload");
+        };
+        assert_eq!(
+            data.get("fraction_load_served").and_then(|v| v.as_f64()),
+            Some(0.6),
+            "the typed payload must carry the parsed fraction"
+        );
+    }
 }
