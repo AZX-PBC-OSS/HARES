@@ -2061,4 +2061,75 @@ mod tests {
         serde_json::from_str::<Der1547Settings>(r#"{"category":"IV"}"#)
             .expect_err("an unknown category is an error");
     }
+
+    /// A 50 Hz service's normal operating frequency is exactly nominal.
+    /// With default Category II tables the controller reads 50.0 Hz as a
+    /// deep under-frequency and trips on UF2 (56.5 Hz, 0.16 s).
+    #[test]
+    fn fifty_hz_service_does_not_trip_a_default_category_ii_inverter() {
+        let mut ctrl = controller(&cat2(), 5000.0);
+        let out = one_step(&mut ctrl, 1.0, 50.0, 1.0, 4500.0);
+        assert!(
+            !out.tripped,
+            "50.0 Hz is nominal on a 50 Hz service; tripped with reason {}",
+            out.trip_reason
+        );
+    }
+
+    /// The frequency-Watt deadband is 50.036 Hz on a 50 Hz profile, so a
+    /// curtailed DER at nominal 50.0 Hz must stay at its model output, and
+    /// 50.536 Hz must ramp down by 0.5 / (50 * 0.05) = 0.2 pu.
+    #[test]
+    fn frequency_watt_droop_is_centred_on_the_nominal_frequency_override() {
+        let settings = Der1547Settings {
+            category: Der1547Category::CatII,
+            overrides: Some(Der1547Overrides {
+                uf2_hz: Some(46.5),
+                uf1_hz: Some(48.5),
+                of1_hz: Some(51.2),
+                of2_hz: Some(52.0),
+                es_f_low_hz: Some(49.5),
+                es_f_high_hz: Some(50.1),
+                ..Default::default()
+            }),
+        };
+        let mut ctrl = controller(&settings, 5000.0);
+
+        // Operating at 0.9 pu (one_step sets p_avail = p_model = 4500 W): no droop at nominal.
+        let base = one_step(&mut ctrl, 1.0, 50.0, 900.0, 4500.0);
+        assert_eq!(base.p_ref_w, 4500.0, "no adjustment at nominal frequency");
+        assert_eq!(base.fw_adj_pu, 0.0);
+
+        let out = one_step(&mut ctrl, 1.0, 50.536, 900.0, 4500.0);
+        assert!(!out.tripped);
+        let expected_w = (0.9 - 0.2) * 5000.0;
+        assert!(
+            (out.p_ref_w - expected_w).abs() < 1e-9,
+            "50.536 Hz is 0.5 Hz beyond the 50.036 Hz edge: got {} W, want {expected_w} W",
+            out.p_ref_w
+        );
+        assert!((out.fw_adj_pu + 0.2).abs() < 1e-12);
+    }
+
+    /// A tripped inverter returns to service after the enter-service delay
+    /// while the 50 Hz service holds nominal frequency and voltage.
+    #[test]
+    fn a_tripped_inverter_returns_to_service_on_a_fifty_hz_service() {
+        let mut ctrl = controller(&cat2(), 5000.0);
+        let trip = one_step(&mut ctrl, 1.0, 50.0, 1.0, 4500.0);
+        assert!(trip.tripped, "the first step trips on the 60 Hz UF2 band");
+
+        let back = one_step(&mut ctrl, 1.0, 50.0, 300.0, 4500.0);
+        assert!(
+            !back.tripped,
+            "300 s inside a 50 Hz enter-service window must reconnect; es_s = {}",
+            back.enter_service_s
+        );
+    }
+
+    /// Unconfigured DERs must not flag nominal 50.0 Hz as an excursion on a 50 Hz grid.
+    #[test]
+    fn unconfigured_excursion_detector_respects_nominal_frequency() {
+        assert!(!Der1547Controller::excursion_present(1.0, 50.0));
+    }
 }
