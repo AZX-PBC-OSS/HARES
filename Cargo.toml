@@ -29,22 +29,28 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.89"
+# The pinned toolchain in rust-toolchain.toml is the only compiler this
+# project is built and verified on, so the declared minimum matches it
+# rather than claiming an older, untested compiler.
+rust-version = "1.99"
 license = "BSD-3-Clause"
 repository = "https://github.com/AZX-PBC-OSS/HARES"
 
 [workspace.dependencies]
-# Internal crates
-hares-types = { path = "crates/hares-types" }
-hares-physics = { path = "crates/hares-physics" }
-hares-envelope = { path = "crates/hares-envelope" }
-hares-control = { path = "crates/hares-control" }
-hares-equipment = { path = "crates/hares-equipment" }
-hares-input = { path = "crates/hares-input" }
-hares-output = { path = "crates/hares-output" }
-hares-core = { path = "crates/hares-core" }
-hares-tariff = { path = "crates/hares-tariff" }
-hares-fleet = { path = "crates/hares-fleet" }
+# Internal crates. The version beside each path is what a published consumer
+# would resolve: it keeps the workspace dependency a versioned requirement
+# rather than a bare wildcard (which cargo-deny's bans check denies and
+# crates.io rejects on publish).
+hares-types = { path = "crates/hares-types", version = "0.1.0" }
+hares-physics = { path = "crates/hares-physics", version = "0.1.0" }
+hares-envelope = { path = "crates/hares-envelope", version = "0.1.0" }
+hares-control = { path = "crates/hares-control", version = "0.1.0" }
+hares-equipment = { path = "crates/hares-equipment", version = "0.1.0" }
+hares-input = { path = "crates/hares-input", version = "0.1.0" }
+hares-output = { path = "crates/hares-output", version = "0.1.0" }
+hares-core = { path = "crates/hares-core", version = "0.1.0" }
+hares-tariff = { path = "crates/hares-tariff", version = "0.1.0" }
+hares-fleet = { path = "crates/hares-fleet", version = "0.1.0" }
 
 # External dependencies
 nalgebra = "0.35"

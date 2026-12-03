@@ -328,7 +328,7 @@ cmd_build_binaries() {
     for target in "${BENCH_TARGETS[@]}"; do
         # One cargo invocation per target: a target this tree does not
         # have must not take the other targets' binaries with it.
-        if ! manifest="$(cargo bench --no-run --message-format=json --bench "$target")"; then
+        if ! manifest="$(cargo bench --no-run --message-format=json --bench "$target" --locked)"; then
             echo "::warning::bench target '$target' does not build here: its benchmarks are unpaired" >&2
             continue
         fi

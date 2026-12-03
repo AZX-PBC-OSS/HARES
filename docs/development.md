@@ -187,12 +187,31 @@ incremental state on: run the build through `make` (which pins
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
 | `make fmt` | `cargo fmt` across the workspace and `tools/panic_hook_gate` |
 | `make check-version` | `python3 scripts/check_version_sync.py` |
+| `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features` and `tools/panic_hook_gate`) |
 | `make bench` | `cargo bench --workspace --locked` |
 
 The test runner is `cargo nextest run` when `cargo-nextest` is on `PATH`,
 falling back to `cargo test` otherwise. nextest's `fail-fast`,
 `slow-timeout`, and `test-threads` policy lives in `.config/nextest.toml`,
 which `cargo test` ignores.
+
+### Supply-chain checks
+
+`make deny` runs [cargo-deny](https://embarkstudios.github.io/cargo-deny/) over
+all four checks — licenses, advisories, bans and sources — against the root
+workspace (`--all-features`) and the separate `tools/panic_hook_gate`
+workspace, both governed by the shared `deny.toml`. It is the same command
+CI runs, so a local run reproduces the gate exactly.
+
+`deny.toml` allows a permissive licence set (MIT, Apache-2.0, the LLVM
+exception, BSD-2/3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0) with a single
+crate-scoped exception for `tzf-dist`, which ships its Natural Earth
+timezone polygons under ODbL-1.0. Advisories that are accepted rather than
+fixed carry a written exposure analysis and a revisit trigger; a yanked
+crate fails the check outright. Duplicate dependency versions are reported
+as warnings, and wildcard requirements are denied (publishable runtime path
+requirements carry versions; the private `tools/panic_hook_gate` and dev-only
+`frame_golden` path edges are exempt).
 
 ### Manual-only maintenance scripts
 

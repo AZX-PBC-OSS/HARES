@@ -19,7 +19,7 @@
 //!   Ch. 10 — exponential integral for the infinite line source.
 
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+use std::f64::consts::{EULER_GAMMA, PI};
 use std::sync::RwLock;
 
 use hares_types::EnvironmentState;
@@ -30,10 +30,6 @@ use super::ground::{DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY, kusuda_achenbach_temp};
 // ---------------------------------------------------------------------------
 // Numerical constants
 // ---------------------------------------------------------------------------
-
-/// Euler-Mascheroni constant γ ≈ 0.5772156649.
-/// Used in the asymptotic expansion of the exponential integral E₁.
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 
 /// Maximum number of history entries retained for the g-function convolution.
 /// At 60 s timesteps, 8760 entries × 60 s ≈ 146 hours ≈ 6.1 days of history.

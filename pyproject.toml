@@ -75,6 +75,13 @@ ochre = [
 
 [tool.uv]
 default-groups = ["dev"]
+# Let a freshly published release age before it can enter the lockfile: the
+# hours after a publish are when a compromised maintainer account or build
+# pipeline is caught and the release pulled. 48 hours covers the usual
+# disclosure window while still taking security fixes within a couple of
+# days. Override per package with `exclude-newer-package` only for an
+# actively exploited advisory that needs the newest release immediately.
+exclude-newer = "48 hours"
 
 [tool.maturin]
 python-source = "python"

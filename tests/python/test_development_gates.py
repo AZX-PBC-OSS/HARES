@@ -184,7 +184,7 @@ def test_make_check_si_guard_falls_back_without_nextest(tmp_path: Path) -> None:
         check=True,
     )
 
-    assert done.stdout == "cargo test -p hares-equipment --test si_guard\n"
+    assert done.stdout == "cargo test -p hares-equipment --test si_guard --locked\n"
 
 
 def test_sccache_environment_reaches_recipes(tmp_path: Path) -> None:
@@ -231,3 +231,44 @@ def test_cargo_config_does_not_defeat_sccache() -> None:
 
     cargo = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
     assert cargo["profile"]["dev"]["debug"] == 0
+
+
+@pytest.mark.parametrize(
+    "workflow", [".github/workflows/ci.yml", ".github/workflows/reproducibility.yml"]
+)
+def test_push_concurrency_is_commit_scoped_and_only_prs_cancel(workflow: str) -> None:
+    text = (REPO / workflow).read_text(encoding="utf-8")
+    block = re.search(r"^concurrency:\n(?P<body>(?:  .+\n)+)", text, re.MULTILINE)
+
+    assert block is not None
+    group = re.search(r"^  group:\s*(.+)$", block.group("body"), re.MULTILINE)
+    assert group is not None
+    # A ref-only group still cancels an older pending push when a third push
+    # arrives. PRs coalesce by number; every other run gets its own commit group.
+    assert "github.event.pull_request.number" in group.group(1)
+    assert "|| github.sha" in group.group(1)
+    assert (
+        "cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
+        in block.group("body")
+    )
+
+
+@pytest.mark.parametrize("document", ["README.md", "docs/python.md"])
+def test_documented_rust_minimum_matches_workspace_msrv(document: str) -> None:
+    cargo = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
+    msrv = cargo["workspace"]["package"]["rust-version"]
+    text = (REPO / document).read_text(encoding="utf-8")
+    prerequisite = re.search(
+        r"^\|\s*Rust\s*\|\s*([0-9]+\.[0-9]+)\+\s*\|", text, re.MULTILINE
+    )
+
+    assert prerequisite is not None, f"{document} has no Rust prerequisite row"
+    assert prerequisite.group(1) == msrv
+
+
+def test_bench_gate_build_binaries_enforces_lockfile() -> None:
+    script = (REPO / ".github/scripts/bench-gate.sh").read_text(encoding="utf-8")
+    command = re.search(r'manifest="\$\(cargo bench (?P<args>[^\n]+)\)"', script)
+
+    assert command is not None, "bench-gate's build command was not found"
+    assert "--locked" in command.group("args").split()
