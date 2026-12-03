@@ -425,3 +425,51 @@ mod tests {
         assert_eq!(result[1], DEFAULT_AC_EIR_CURVE);
     }
 }
+
+#[cfg(test)]
+mod repro_multispeed_hvac {
+    use super::*;
+    use crate::ConfigPayload;
+
+    fn typed_config(data: serde_json::Value) -> EquipmentConfig {
+        EquipmentConfig::with_payload(
+            "ac".to_owned(),
+            "Air Conditioner".to_owned(),
+            ConfigPayload::Typed {
+                type_name: "Air Conditioner".to_owned(),
+                version: 1,
+                data,
+            },
+        )
+    }
+
+    #[test]
+    fn typed_per_stage_curves_are_read() {
+        let cfg = typed_config(serde_json::json!({
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]",
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]",
+        }));
+        let curves = load_curve_pair(&cfg, false).expect("curves");
+        assert_eq!(
+            curves.len(),
+            4,
+            "typed per-stage curves were dropped; got the {}-entry default pair",
+            curves.len()
+        );
+        assert_eq!(curves[0][0], 2.0);
+        assert_eq!(curves[3][0], 0.6);
+    }
+
+    #[test]
+    fn typed_eir_plr_coefficients_are_read() {
+        let cfg = typed_config(serde_json::json!({
+            "eir_plr_coefficients": "[0.72, 0.28, 0.0, 0.8, 0.2, 0.0]",
+        }));
+        let plr = super::super::core_config::load_plr_coefficients(&cfg, "eir_plr_coefficients")
+            .expect("parse");
+        assert!(
+            plr.is_some(),
+            "typed eir_plr_coefficients were dropped (get_str reads Raw only)"
+        );
+    }
+}

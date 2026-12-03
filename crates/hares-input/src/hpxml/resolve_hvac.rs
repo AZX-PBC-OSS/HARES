@@ -7795,3 +7795,99 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod repro_multispeed_hvac {
+    use super::*;
+    use hares_equipment::ConfigPayload;
+
+    fn repo_defaults() -> DefaultsStore {
+        let defaults_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("python/hares/defaults");
+        DefaultsStore::load(&defaults_dir).expect("load defaults")
+    }
+
+    #[test]
+    fn multispeed_curve_parameters_do_not_reach_the_typed_central_ac_config() {
+        let defaults = repo_defaults();
+        let mut params = Map::new();
+        params.insert("number_of_speeds".to_string(), json!(2u64));
+        params.insert("efficiency_seer".to_string(), json!(16.0));
+        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+
+        let mut warnings: Vec<Warning> = Vec::new();
+        apply_multispeed_cooling_parameters(
+            &mut params,
+            &defaults,
+            "Air Conditioner",
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for key in [
+            "capacity_biquadratic_coeffs",
+            "eir_biquadratic_coeffs",
+            "eir_plr_coefficients",
+            "cap_ff_coeffs",
+            "eir_ff_coeffs",
+        ] {
+            assert!(params.contains_key(key), "resolver did not insert {key}");
+        }
+
+        let ec = try_build_central_ac_config("Air Conditioner", &params, &DuctDseParams::default())
+            .expect("central AC builder");
+        let ConfigPayload::Typed { data, .. } = &ec.payload else {
+            panic!("typed config expected");
+        };
+        for key in [
+            "capacity_biquadratic_coeffs",
+            "eir_biquadratic_coeffs",
+            "eir_plr_coefficients",
+            "cap_ff_coeffs",
+            "eir_ff_coeffs",
+        ] {
+            assert!(
+                data.get(key).is_some(),
+                "typed CentralAirConditionerConfig dropped {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn eer_is_matched_against_seer_rows_without_conversion() {
+        let defaults = repo_defaults();
+        let mut params = Map::new();
+        params.insert("number_of_speeds".to_string(), json!(2u64));
+        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+        params.insert("cooling_efficiency".to_string(), json!(12.0));
+        params.insert("cooling_efficiency_units".to_string(), json!("EER"));
+
+        let mut warnings: Vec<Warning> = Vec::new();
+        apply_multispeed_cooling_parameters(
+            &mut params,
+            &defaults,
+            "Air Conditioner",
+            &mut warnings,
+        );
+
+        let caps = extract_stage_values(&params, "cooling_capacity_w_stage");
+        let eirs = extract_stage_values(&params, "cooling_eir_stage");
+        match (caps, eirs) {
+            (Some(caps), Some(eirs)) => {
+                let used_16_seer_row = (caps[0] - 7_200.0).abs() < 1e-6
+                    && (eirs[0] - 1.0 / 4.33748).abs() < 1e-9;
+                assert!(
+                    !used_16_seer_row,
+                    "EER 12 was silently matched to the 16 SEER row: caps={caps:?} eirs={eirs:?}"
+                );
+            }
+            _ => assert!(
+                !warnings.is_empty(),
+                "EER 12 produced no stage data and no warning"
+            ),
+        }
+    }
+}
