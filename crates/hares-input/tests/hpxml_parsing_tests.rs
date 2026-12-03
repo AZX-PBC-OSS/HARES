@@ -3572,3 +3572,20 @@ fn hpxml_active_power_kw_extension_is_rejected() {
         "the error must name the element and its replacement, got: {err}"
     );
 }
+
+#[test]
+fn missing_foundations_group_is_a_structured_warning() {
+    // `minimal_xml_with_systems` carries `<Enclosure><Walls /></Enclosure>`
+    // and no `<Foundations>` group, so `building.rs:977-981` takes the
+    // slab-on-grade default.
+    let xml = minimal_xml_with_systems("");
+    let building = parse_building(&xml).expect("parse");
+    assert!(
+        building
+            .parse_warnings
+            .iter()
+            .any(|w| w.message.contains("no <Foundations> group")),
+        "warnings: {:?}",
+        building.parse_warnings
+    );
+}
