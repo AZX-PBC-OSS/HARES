@@ -5595,4 +5595,29 @@ mod tests {
             north.direct_w_m2
         );
     }
+
+    /// Probe: a timestamped CSV whose rows start on the run's own start date
+    /// must read its row 0 at step 0.
+    #[test]
+    fn timestamped_schedule_starting_mid_year_reads_row_zero() {
+        let start = DateTime::parse_from_rfc3339("2023-07-01T00:00:00+00:00").unwrap();
+        let mut schedule = hourly_schedule(8760);
+        for (row, stamp) in schedule.timestamps.iter_mut().enumerate() {
+            *stamp = start + Duration::hours(row as i64);
+        }
+
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .expect("manager");
+
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+        let row = manager.update(&clock, &[]).expect("update").schedule_row;
+        assert_eq!(row, Some(0), "step 0 must read the schedule's own first row");
+    }
 }
