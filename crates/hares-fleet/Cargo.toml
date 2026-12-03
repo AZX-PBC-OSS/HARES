@@ -38,3 +38,6 @@ hares-types = { workspace = true, features = ["profiling"] }
 # dev-dependency above, so this self dev-dependency turns the assertions
 # on for the tests too: no test arm silently drops the invariant.
 hares-fleet = { workspace = true, features = ["profiling"] }
+
+[lints]
+workspace = true

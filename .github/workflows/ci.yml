@@ -42,6 +42,10 @@ jobs:
         run: |
           python3 scripts/check_version_sync.py
           python3 scripts/check_version_sync.py --self-test
+      - name: Workspace lint inheritance
+        run: |
+          python3 scripts/check_workspace_lints.py
+          python3 scripts/check_workspace_lints.py --self-test
       - name: Docs citation guards
         run: |
           bash scripts/check-energyplus-sections.sh

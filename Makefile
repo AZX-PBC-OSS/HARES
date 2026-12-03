@@ -8,7 +8,7 @@
 
 .PHONY: check install dev lint test test-rust test-py fmt check-version bench \
         docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
-        deny
+        check-workspace-lints deny
 
 # Route rustc through sccache when it is on PATH: sccache is a compiler cache
 # that keys on file contents, so it serves clean rebuilds and shares dependency
@@ -62,9 +62,9 @@ install:
 dev:
 	uv sync --locked --all-extras --all-groups --reinstall-package hares-py
 
-# The local lint gate: version sync, the domain guards, docs guards, formatting,
-# clippy, warning-free rustdoc, and pyright.
-lint: check-version docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference
+# The local lint gate: version sync, the workspace lint policy, the domain
+# guards, docs guards, formatting, clippy, warning-free rustdoc, and pyright.
+lint: check-version check-workspace-lints docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference
 	cargo fmt --check --all
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
 	cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -89,6 +89,13 @@ fmt:
 
 check-version:
 	python3 scripts/check_version_sync.py
+
+# Every workspace member must inherit the root's `unsafe_code = "deny"` policy:
+# a member that drops `[lints] workspace = true` silently opts out and could add
+# `unsafe` without an inline justification. The standalone panic_hook_gate
+# workspace is checked for its `forbid` too.
+check-workspace-lints:
+	python3 scripts/check_workspace_lints.py
 
 # The four cargo-deny supply-chain checks. tools/panic_hook_gate is its own
 # workspace with its own lockfile, so it gets an explicit pass against the

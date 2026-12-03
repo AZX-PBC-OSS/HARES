@@ -36,3 +36,6 @@ strum = { workspace = true }
 # run in every test profile while the default build keeps the module
 # out.
 hares-types = { workspace = true, features = ["profiling"] }
+
+[lints]
+workspace = true

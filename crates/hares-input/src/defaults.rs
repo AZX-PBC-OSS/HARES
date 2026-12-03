@@ -3034,23 +3034,62 @@ ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748,1.0,1.0,3.99889,0.71597,0.72878\n",
     /// variable's presence changes nothing.
     #[test]
     fn hares_strict_defaults_env_var_is_ignored() {
+        const CHILD: &str = "HARES_STRICT_DEFAULTS_ENV_TEST_CHILD";
+        const CHILD_DIR: &str = "HARES_STRICT_DEFAULTS_ENV_TEST_DIR";
+
+        if std::env::var_os(CHILD).is_some() {
+            let dir = PathBuf::from(
+                std::env::var_os(CHILD_DIR).expect("the parent supplies the fixture path"),
+            );
+            let error = DefaultsStore::load(&dir).unwrap_err();
+            println!("{error}");
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         write_loadable_tree(dir.path());
         write_complete_ev_mapping(dir.path());
         std::fs::remove_file(dir.path().join("HVAC Multispeed Parameters.csv")).unwrap();
-        // The tree missing the multispeed CSV errors with the variable set.
-        // Safety: nextest runs one test per process and the variable has
-        // no reader in the engine; no concurrent load in this process can
-        // observe the mutation.
-        unsafe { std::env::set_var("HARES_STRICT_DEFAULTS", "1") };
-        let strict = DefaultsStore::load(dir.path()).unwrap_err();
-        // Safety: as above, the variable has no reader; the removal
-        // restores the ambient environment for any later reader.
-        unsafe { std::env::remove_var("HARES_STRICT_DEFAULTS") };
-        let relaxed = DefaultsStore::load(dir.path()).unwrap_err();
+
+        // Command sets each child's environment without mutating this
+        // process's, so the test is sound under nextest and cargo test alike.
+        let run = |value: Option<&str>| {
+            let mut command = std::process::Command::new(
+                std::env::current_exe().expect("this test binary's path"),
+            );
+            command
+                .args([
+                    "--exact",
+                    "defaults::tests::hares_strict_defaults_env_var_is_ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(CHILD_DIR, dir.path());
+            if let Some(value) = value {
+                command.env("HARES_STRICT_DEFAULTS", value);
+            } else {
+                command.env_remove("HARES_STRICT_DEFAULTS");
+            }
+            command.output().expect("spawn the defaults-policy child")
+        };
+        let strict = run(Some("1"));
+        let relaxed = run(None);
+        for output in [&strict, &relaxed] {
+            assert!(
+                output.status.success(),
+                "the child test must pass: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("running 1 test")
+                    && stdout.contains("HVAC Multispeed Parameters.csv"),
+                "the child must run the real assertion, not a zero-test filter: {stdout}"
+            );
+        }
         assert_eq!(
-            strict.to_string(),
-            relaxed.to_string(),
+            String::from_utf8_lossy(&strict.stdout),
+            String::from_utf8_lossy(&relaxed.stdout),
             "the environment variable must not change the load's behaviour"
         );
     }

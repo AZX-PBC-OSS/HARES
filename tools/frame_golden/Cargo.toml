@@ -39,3 +39,6 @@ tempfile = { workspace = true }
 # this dev-dependency turns the feature on for the test targets alone
 # (the tool's own install stays behind the profiling feature).
 hares-types = { workspace = true, features = ["profiling"] }
+
+[lints]
+workspace = true

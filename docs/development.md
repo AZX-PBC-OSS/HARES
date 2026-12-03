@@ -181,12 +181,13 @@ incremental state on: run the build through `make` (which pins
 | `make check` | `lint` + `test` — the full pre-PR gate |
 | `make install` | `uv sync --locked --all-extras --all-groups` (builds the extension, installs every gate's deps) |
 | `make dev` | `uv sync --locked --all-extras --all-groups --reinstall-package hares-py` (rebuild after Rust edits) |
-| `make lint` | version sync, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, pyright |
+| `make lint` | version sync, workspace lint policy, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, pyright |
 | `make test` | `test-rust` + `test-py` |
 | `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
 | `make fmt` | `cargo fmt` across the workspace and `tools/panic_hook_gate` |
 | `make check-version` | `python3 scripts/check_version_sync.py` |
+| `make check-workspace-lints` | `python3 scripts/check_workspace_lints.py` (every member inherits the root `unsafe_code` policy) |
 | `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features` and `tools/panic_hook_gate`) |
 | `make bench` | `cargo bench --workspace --locked` |
 
@@ -212,6 +213,17 @@ crate fails the check outright. Duplicate dependency versions are reported
 as warnings, and wildcard requirements are denied (publishable runtime path
 requirements carry versions; the private `tools/panic_hook_gate` and dev-only
 `frame_golden` path edges are exempt).
+
+### Workspace lint policy
+
+Root `Cargo.toml` owns the one Rust lint policy — `[workspace.lints.rust]
+unsafe_code = "deny"` — and every member opts in with `[lints] workspace =
+true`. Each justified `unsafe` site carries an inline `#[expect(unsafe_code,
+reason = "...")]` naming its soundness invariant, so the compiler retires the
+exception (`unfulfilled_lint_expectations`) when the code changes. The
+standalone `tools/panic_hook_gate` workspace forbids `unsafe` outright.
+`make check-workspace-lints` (part of `make lint`) fails a member that drops
+the inheritance, and CI runs its self-test so the rejection is proven.
 
 ### Manual-only maintenance scripts
 

@@ -93,6 +93,16 @@ proptest = "1"
 strum = { version = "0.28", features = ["derive"] }
 regex = "1"
 
+# The one unsafe-code policy for the workspace: no crate admits `unsafe`
+# silently. Members inherit it with `[lints] workspace = true`, and each
+# justified site carries an inline `#[expect(unsafe_code, reason = "...")]`
+# naming the soundness invariant, so the exception is visible where it is
+# made and `unfulfilled_lint_expectations` retires it when the code moves on.
+# `scripts/check_workspace_lints.py` fails a member that drops the
+# inheritance, so the policy cannot be opted out of crate by crate.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
 # No debug info: it dominates object-file size and link time in the
 # edit/compile/test loop, while stack traces still work (without line
 # numbers). [profile.test] inherits this, so the setting lives here rather
