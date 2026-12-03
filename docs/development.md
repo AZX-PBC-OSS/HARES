@@ -105,6 +105,16 @@ compile but produces optimised binaries. Runtime validation is disabled
 unless you explicitly re-enable it (see [Feature Flags](#feature-flags)
 below).
 
+The root `Cargo.toml`'s `[profile.release]` adds `strip = "symbols"`,
+`lto = "thin"` and `codegen-units = 1`. Two consequences for the local
+workflow: a release artifact carries no symbol table, so `RUST_BACKTRACE=1`,
+`rust-gdb` and `perf report` show addresses instead of function names (use a
+debug build when you need a symbolicated stack), and a release rebuild
+re-links every crate's bitcode, so it stays the slower side of the loop. The
+three settings are gated on the `frame_golden` bitwise digests, as the
+comment at the block records; `panic` stays at its `"unwind"` default because
+PyO3 and the fleet's per-dwelling `catch_unwind` both need it.
+
 ```bash
 cargo build              # debug — fast compile, unoptimised, validation enabled
 cargo build --release    # release — slower compile, optimised, validation disabled
@@ -137,9 +147,10 @@ writes. Bump to 12 for CI, drop to 4 on a hot laptop.
 The file carries no `[profile.dev]`/`[profile.test]` blocks. Profile settings
 in this file outrank the user's `~/.cargo/config.toml`, and a committed
 `incremental = true` there defeats [sccache](https://github.com/mozilla/sccache)
-(it cannot cache incremental units). The one non-default profile setting,
-`debug = 0`, lives in the root `Cargo.toml`'s `[profile.dev]`, which
-`[profile.test]` inherits:
+(it cannot cache incremental units). The non-default profile settings live in
+the root `Cargo.toml` instead: `debug = 0` in `[profile.dev]`, which
+`[profile.test]` inherits, and the release optimizations in the
+`[profile.release]` block above:
 
 ```toml
 [profile.dev]

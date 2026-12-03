@@ -110,3 +110,16 @@ unsafe_code = "deny"
 # user's ~/.cargo/config.toml.
 [profile.dev]
 debug = 0
+
+# panic = "unwind" is deliberately left at its default (and must stay that
+# way): PyO3 propagates Rust panics across the FFI as Python exceptions by
+# unwinding, and hares-fleet catches a dwelling's panic with catch_unwind so
+# one failure does not take the fleet's process down (the panic hook both
+# paths read is the one tools/panic_hook_gate witnesses). abort-on-panic here
+# would turn either into a whole-process abort. Verified against the
+# frame_golden bitwise digests (compare-all, with and without -F dst):
+# lto = "thin" + codegen-units = 1 leave every golden bit identical.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
