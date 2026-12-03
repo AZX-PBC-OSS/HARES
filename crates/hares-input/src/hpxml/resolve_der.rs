@@ -516,4 +516,45 @@ mod tests {
             "the error names the value and the limit, got: {message}"
         );
     }
+
+    #[test]
+    fn ev_22kw_three_phase_ac_is_accepted() {
+        let xml = r#"
+            <HPXML>
+              <Building>
+                <BuildingDetails>
+                  <Systems>
+                    <ElectricVehicles>
+                      <ElectricVehicle>
+                        <SystemIdentifier id="ev1"/>
+                        <BatteryCapacity>
+                          <Units>kWh</Units>
+                          <Value>80</Value>
+                        </BatteryCapacity>
+                        <ChargingLevel>Level 2</ChargingLevel>
+                        <MaxChargingPower>22.0</MaxChargingPower>
+                      </ElectricVehicle>
+                    </ElectricVehicles>
+                  </Systems>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        // On 1d529964 this returns InvalidField: "22000 W" exceeds the 19200 W ceiling.
+        resolve_ev(details, &DefaultsStore::empty(), &mut specs)
+            .expect("22 kW at 400 V / 32 A three-phase is a valid IEC 61851 Mode 3 AC rating");
+
+        let cfg: EvConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed_config must be present")
+            .typed()
+            .expect("must deserialize to EvConfig");
+        assert!((cfg.max_charging_power_w - 22_000.0).abs() < 1e-9);
+    }
 }

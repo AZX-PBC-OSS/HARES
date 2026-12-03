@@ -10569,3 +10569,54 @@ fn grid_connected_charging_is_not_clamped() {
         "grid-connected charging draws the full EVSE rate, got {charge_w} W"
     );
 }
+
+#[test]
+fn l2_15kw_is_not_clamped_to_11_5kw() {
+    let mut raw = base_raw();
+    raw.insert(KEY_CHARGING_LEVEL.to_string(), "L2".into());
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 15_000.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    // On 1d529964 this is 11_500.0 (L2_MAX_POWER_W).
+    assert!(
+        (ev.max_charging_power_w - 15_000.0).abs() < 1e-9,
+        "configured 15 kW L2 must not be rewritten, got {} W",
+        ev.max_charging_power_w
+    );
+}
+
+#[test]
+fn l1_230v_16a_is_not_clamped_to_1_8kw() {
+    let mut raw = base_raw();
+    raw.insert(KEY_CHARGING_LEVEL.to_string(), "L1".into());
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 3_680.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    // On 1d529964 this is 1_800.0 (L1_MAX_POWER_W).
+    assert!(
+        (ev.max_charging_power_w - 3_680.0).abs() < 1e-9,
+        "230 V / 16 A single-phase must not be clamped to the 120 V L1 band, got {} W",
+        ev.max_charging_power_w
+    );
+}
+
+#[test]
+fn l2_2_3kw_is_not_raised_to_3_6kw() {
+    let mut raw = base_raw();
+    raw.insert(KEY_CHARGING_LEVEL.to_string(), "L2".into());
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 2_300.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    // On 1d529964 this is 3_600.0 (L2_MIN_POWER_W).
+    assert!(
+        (ev.max_charging_power_w - 2_300.0).abs() < 1e-9,
+        "a 2.3 kW L2 EVSE must not be raised to the 3.6 kW minimum, got {} W",
+        ev.max_charging_power_w
+    );
+}
