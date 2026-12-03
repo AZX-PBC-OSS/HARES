@@ -86,3 +86,11 @@ crc = "3"
 proptest = "1"
 strum = { version = "0.28", features = ["derive"] }
 regex = "1"
+
+# No debug info: it dominates object-file size and link time in the
+# edit/compile/test loop, while stack traces still work (without line
+# numbers). [profile.test] inherits this, so the setting lives here rather
+# than in a committed .cargo/config.toml, whose profiles would outrank a
+# user's ~/.cargo/config.toml.
+[profile.dev]
+debug = 0

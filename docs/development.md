@@ -123,50 +123,90 @@ comparing against OCHRE.
 
 ### `.cargo/config.toml` — Build & Test Optimizations
 
-The workspace ships a `.cargo/config.toml` tuned for fast iteration
-and low disk pressure. Every setting is explained below.
+The workspace ships a deliberately minimal `.cargo/config.toml`:
 
 ```toml
 [build]
 jobs = 8
-rustc-wrapper = "sccache"
 ```
 
-**`jobs = 8`** — limits parallel `rustc` invocations to 8 (out of 16
-cores). Keeps CPU usage around 50% and prevents SSD overheating from
-thousands of simultaneous file writes. Bump to 12 for CI, drop to 4
-on a hot laptop.
+**`jobs = 8`** — limits parallel `rustc` invocations to 8. Keeps CPU usage
+moderate and prevents SSD overheating from thousands of simultaneous file
+writes. Bump to 12 for CI, drop to 4 on a hot laptop.
 
-**`rustc-wrapper = "sccache"`** — routes all compilation through
-[sccache](https://github.com/mozilla/sccache), a shared compiler cache.
-Cached artifacts survive `cargo clean` and are shared across worktrees.
-Install it once: `brew install sccache` (macOS) or
-`cargo install sccache` (other platforms).
+The file carries no `[profile.dev]`/`[profile.test]` blocks. Profile settings
+in this file outrank the user's `~/.cargo/config.toml`, and a committed
+`incremental = true` there defeats [sccache](https://github.com/mozilla/sccache)
+(it cannot cache incremental units). The one non-default profile setting,
+`debug = 0`, lives in the root `Cargo.toml`'s `[profile.dev]`, which
+`[profile.test]` inherits:
 
 ```toml
 [profile.dev]
-opt-level = 0
 debug = 0
-lto = false
-incremental = true
-codegen-units = 256
 ```
 
-**`[profile.dev]`** is inherited by `[profile.test]` (both use it).
+**`debug = 0`** — no debug info. Dramatically reduces object file size and
+linking time; stack traces on panic still work (just without line numbers).
+Drop to `debug = 1` temporarily if you need line numbers in a backtrace.
 
-| Setting | Value | Why |
-|---------|-------|-----|
-| `opt-level = 0` | No optimization | Fastest compilation — the edit/compile/run loop depends on this |
-| `debug = 0` | No debug info | Dramatically reduces object file size and linking time. Stack traces on panic still work (just no line numbers). Drop to `debug = 1` temporarily if you need line numbers in a backtrace |
-| `lto = false` | No link-time optimization | LTO is expensive and provides no benefit at `opt-level = 0` |
-| `incremental = true` | Re-use unchanged compilation units | Avoids recompiling unchanged code across runs |
-| `codegen-units = 256` | Max codegen parallelism per crate | Rust's default for debug profiles; maximizes within-crate parallelism in the codegen/LLVM phase |
+### sccache
 
-**When to override these:**
-- Need line numbers in panics: `cargo nextest run --profile test-debug` (define a `[profile.test-debug]` with `debug = 1`)
-- Need release-speed tests: `cargo nextest run --release`
-- SSD is overheating: `export CARGO_BUILD_JOBS=4`
-- Cache isn't working: `sccache -s` shows stats; `sccache --zero-stats` resets
+`make` routes all compilation through
+[sccache](https://github.com/mozilla/sccache) when it is on `PATH` — a shared
+compiler cache whose artifacts survive `cargo clean` and are shared across
+worktrees and target directories. The Makefile sets `RUSTC_WRAPPER=sccache`,
+`CARGO_INCREMENTAL=0`, and `SCCACHE_CACHE_SIZE=5G`. The wrapper and cache cap
+are overridable from the environment; the incremental pin deliberately wins
+over a caller's environment because incremental units are not cacheable. All
+wiring is skipped when sccache is not installed. Install it once:
+`brew install sccache` (macOS) or
+`cargo install sccache` (other platforms).
+
+- `sccache --show-stats` shows hit/miss counts and cache size.
+- `sccache --zero-stats` resets the counters.
+- `SCCACHE_CACHE_SIZE` caps the on-disk cache (the Makefile default is `5G`).
+
+If a run reports `Non-cacheable: incremental`, compilation is running with
+incremental state on: run the build through `make` (which pins
+`CARGO_INCREMENTAL=0`) or set `CARGO_INCREMENTAL=0` in the environment.
+
+### Makefile targets
+
+`make` is the canonical task runner. The pre-PR gate is `make check`
+(`lint` + `test`):
+
+| Target | What it runs |
+|--------|--------------|
+| `make check` | `lint` + `test` — the full pre-PR gate |
+| `make install` | `uv sync --locked --all-extras --all-groups` (builds the extension, installs every gate's deps) |
+| `make dev` | `uv sync --locked --all-extras --all-groups --reinstall-package hares-py` (rebuild after Rust edits) |
+| `make lint` | version sync, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, pyright |
+| `make test` | `test-rust` + `test-py` |
+| `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
+| `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
+| `make fmt` | `cargo fmt` across the workspace and `tools/panic_hook_gate` |
+| `make check-version` | `python3 scripts/check_version_sync.py` |
+| `make bench` | `cargo bench --workspace --locked` |
+
+The test runner is `cargo nextest run` when `cargo-nextest` is on `PATH`,
+falling back to `cargo test` otherwise. nextest's `fail-fast`,
+`slow-timeout`, and `test-threads` policy lives in `.config/nextest.toml`,
+which `cargo test` ignores.
+
+### Manual-only maintenance scripts
+
+`scripts/check_os_hpxml_tables.sh` regenerates the OpenStudio-HPXML station
+tables under `crates/hares-input/data` and fails if the committed copies
+differ. It fetches the pinned upstream CSVs over live HTTPS
+(`raw.githubusercontent.com`), so it is **manual/maintainer-only**: it is
+deliberately not wired into the offline `make lint` or CI. Run it by hand
+(with network access) when bumping the OpenStudio-HPXML version:
+
+```bash
+bash scripts/check_os_hpxml_tables.sh          # verify
+bash scripts/check_os_hpxml_tables.sh --write  # regenerate in place
+```
 
 ---
 

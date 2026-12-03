@@ -1,4 +1,106 @@
-.PHONY: check check-no-magic-config check-si-guard check-ocv check-ashrae-reference
+# HARES: development convenience targets.
+#
+# This is the canonical entry point for the local workflow documented in
+# docs/development.md. `make lint` and `make test` cover the core ci.yml checks;
+# `make check` is the full pre-PR gate.
+
+.DEFAULT_GOAL := check
+
+.PHONY: check install dev lint test test-rust test-py fmt check-version bench \
+        docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference
+
+# Route rustc through sccache when it is on PATH: sccache is a compiler cache
+# that keys on file contents, so it serves clean rebuilds and shares dependency
+# artifacts across worktrees and target dirs. The guard keeps the default off
+# for contributors without sccache installed, and `?=` lets an explicit
+# RUSTC_WRAPPER in the caller's environment win. sccache cannot cache
+# incremental units, so CARGO_INCREMENTAL is pinned to 0 here; without that,
+# every local dev/test build would silently miss the cache.
+ifneq ($(shell command -v sccache 2>/dev/null),)
+export RUSTC_WRAPPER ?= sccache
+export CARGO_INCREMENTAL := 0
+SCCACHE_CACHE_SIZE ?= 5G
+export SCCACHE_CACHE_SIZE
+endif
+
+# uv builds the extension from an sdist unpacked in a cache directory outside
+# the repository, where rust-toolchain.toml does not reach and rustup falls back
+# to the developer's default toolchain. Export the pin so every target compiles
+# with the same toolchain; `?=` leaves it overridable, and a cargo that is not a
+# rustup shim simply ignores the variable.
+RUSTUP_TOOLCHAIN ?= $(shell sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+ifneq ($(RUSTUP_TOOLCHAIN),)
+export RUSTUP_TOOLCHAIN
+endif
+
+# cargo-nextest when it is on PATH, plain `cargo test` otherwise, so a
+# contributor without nextest is never broken. nextest's policy (fail-fast off,
+# the slow-test budget, the thread cap) lives in .config/nextest.toml, which
+# cargo test silently ignores.
+ifneq ($(shell command -v cargo-nextest 2>/dev/null),)
+CARGO_TEST := cargo nextest run
+else
+CARGO_TEST := cargo test
+endif
+
+# The full pre-PR gate.
+check: lint test
+
+# Setup: build the extension and install every dependency the local gates
+# read. `--locked` fails instead of quietly rewriting the committed lockfile.
+# The full extras/groups set is what `make lint`'s pyright needs (it checks
+# scripts/, tests/ and notebooks/, which import the ochre, resstock, rl,
+# notebook and sam packages) and what `make test-py` needs (the HELICS tests
+# import the wheel at module level and fail rather than skip without it).
+install:
+	uv sync --locked --all-extras --all-groups
+
+# Rebuild the extension after Rust edits. uv's wheel cache does not key on Rust
+# sources, so a bare sync would leave pytest importing a stale .so;
+# --reinstall-package forces the maturin rebuild.
+dev:
+	uv sync --locked --all-extras --all-groups --reinstall-package hares-py
+
+# The local lint gate: version sync, the domain guards, docs guards, formatting,
+# clippy, warning-free rustdoc, and pyright.
+lint: check-version docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference
+	cargo fmt --check --all
+	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
+	cargo clippy --workspace --all-targets --locked -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+	uv run --no-sync pyright
+
+test: test-rust test-py
+
+# nextest does not run doctests, so the doc tests are a second invocation.
+test-rust:
+	$(CARGO_TEST) --workspace --locked
+	cargo test --doc --workspace --locked
+
+# Depends on `dev` so pytest imports the extension built from the current tree,
+# never a stale wheel.
+test-py: dev
+	uv run --no-sync pytest
+
+fmt:
+	cargo fmt --all
+	cargo fmt --manifest-path tools/panic_hook_gate/Cargo.toml
+
+check-version:
+	python3 scripts/check_version_sync.py
+
+bench:
+	cargo bench --workspace --locked
+
+# The docs/version citation guards. check-ochre-commit.sh reads the vendored
+# submodule, so it needs `git submodule update --init vendors/OCHRE` on a fresh
+# clone (ci.yml initializes it for the docs jobs).
+docs-guards:
+	bash scripts/check-ashrae-chapters.sh
+	bash scripts/check-ashrae-edition.sh
+	bash scripts/check-citations.sh
+	bash scripts/check-energyplus-sections.sh
+	bash scripts/check-ochre-commit.sh
 
 # Fail if any built-in equipment `init*()` method body uses raw config accessors.
 # Custom equipment (Python adapter layer) is excluded from this scan.
@@ -64,8 +166,6 @@ check-no-magic-config:
 	    exit 1; \
 	fi
 
-check: check-no-magic-config check-si-guard check-ocv check-ashrae-reference
-
 # Verify that hardcoded ASHRAE RC reference fixture
 # (tests/fixtures/parity/ashrae_rc_reference.json) matches the output of
 # gen_ashrae_reference.py. Run in CI or locally to detect stale fixtures.
@@ -74,7 +174,7 @@ check-ashrae-reference:
 
 # Verify that imperial-unit markers have not spread into equipment simulation source.
 check-si-guard:
-	bash scripts/check-si-guard.sh
+	$(CARGO_TEST) -p hares-equipment --test si_guard
 
 # Verify that hardcoded OCV/U_neg tables in ocv.rs match the values
 # generated by gen_ocv.py. Run in CI or locally to detect stale tables.

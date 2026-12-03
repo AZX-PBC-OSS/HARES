@@ -4,15 +4,30 @@
 # tests keeps peak memory well inside the machine and the suite fast. Build-job
 # parallelism has no config key; cap it per invocation with --build-jobs when memory
 # is tight.
+#
+# fail-fast is off: the whole suite is the pre-PR gate, so one failure must not
+# mask the rest of the run's signal.
+#
+# slow-timeout marks a test SLOW at the period and terminates it at
+# period x terminate-after. The period is calibrated so a healthy run emits
+# zero SLOW markers: measured over a full `cargo nextest run --workspace`
+# (8863 tests, test-threads = 8), the slowest healthy cells are the hares-core
+# parity suite at ~116s, so 180s carries ~1.5x headroom and a test crossing it
+# is a regression signal, not contention noise. The kill lands at 3x the
+# period (9 min), so a runaway dies loudly instead of hanging the gate.
 [profile.default]
 test-threads = 8
+fail-fast = false
+slow-timeout = { period = "180s", terminate-after = 3 }
 
 [profile.ci]
-# The CI matrix arms override this per invocation with
+# The CI matrix arms override test-threads per invocation with
 # --test-threads "$(nproc)": each arm gets the runner's own logical
 # cores. This bound stays as the fallback for a --profile ci run the
 # override does not cover (and a profile inherits the default profile's
 # test-threads when its own is unset, so deleting the line alone would
 # not land).
 test-threads = 8
+fail-fast = false
+slow-timeout = { period = "180s", terminate-after = 3 }
 junit.path = "nextest-results.xml"

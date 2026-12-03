@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any
 
 SITE_DIR = Path(__file__).resolve().parent / "_offline_site"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 ENV_FLAG = "HARES_TESTS_OFFLINE"
 
 _SOCKET_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
@@ -70,17 +71,48 @@ _INET_FAMILIES = (2, 10)  # AF_INET, AF_INET6
 class _LocalCommand:
     binaries: tuple[str, ...]
     operands: int
+    working_directory: Path | None = None
 
 
 # Commands that cannot reach the network: ``uname -p``, which
-# ``platform.processor()`` runs in every xdist worker at startup, and
-# ``readelf -d`` of one file, which the helics wheel canary reads. A command
-# line is its fixed leading arguments followed by exactly ``operands`` more,
-# and it is allowed only when the program that would run is the system's own
-# binary.
+# ``platform.processor()`` runs in every xdist worker at startup, ``readelf -d``
+# of one file, which the helics wheel canary reads, and the ``make``
+# invocations ``tests/python/test_development_gates.py`` uses to drive the real
+# Makefile (``-pn``/``-n`` only print the database or dry-run a recipe, and the
+# ``--eval`` target runs one ``printf``). Even a dry-run Make evaluates
+# ``$(shell ...)`` while parsing, so these exceptions are confined to the
+# repository directory, a minimal environment with inert values, and a verified
+# system ``sed`` for the Makefile's parse-time read. A command line is its fixed
+# leading arguments followed by exactly ``operands`` more, and it is allowed
+# only when the program that would run is the system's own binary.
+_LOCAL_MAKE = _LocalCommand(
+    ("/usr/bin/make", "/bin/make"), operands=0, working_directory=REPO_ROOT
+)
+_MAKE_ENV_ALLOWED = frozenset(
+    {"PATH", "RUSTC_WRAPPER", "CARGO_INCREMENTAL", "SCCACHE_CACHE_SIZE", "RUSTUP_TOOLCHAIN"}
+)
+_MAKE_ENV_VALUE_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:+,@%=-"
+)
 _LOCAL_COMMANDS: dict[tuple[str, ...], _LocalCommand] = {
     ("uname", "-p"): _LocalCommand(("/usr/bin/uname", "/bin/uname"), operands=0),
     ("readelf", "-d"): _LocalCommand(("/usr/bin/readelf", "/bin/readelf"), operands=1),
+    ("make", "--no-print-directory", "-pn"): _LOCAL_MAKE,
+    ("make", "--no-print-directory", "-n", "test-rust"): _LOCAL_MAKE,
+    ("make", "--no-print-directory", "-n", "check-si-guard"): _LOCAL_MAKE,
+    (
+        "make",
+        "--no-print-directory",
+        '--eval=show-env: ; @printf "%s" "$$RUSTUP_TOOLCHAIN"',
+        "show-env",
+    ): _LOCAL_MAKE,
+    (
+        "make",
+        "--no-print-directory",
+        '--eval=show-env: ; @printf "%s\\n" "RUSTC_WRAPPER=$$RUSTC_WRAPPER" '
+        '"CARGO_INCREMENTAL=$$CARGO_INCREMENTAL" "SCCACHE_CACHE_SIZE=$$SCCACHE_CACHE_SIZE"',
+        "show-env",
+    ): _LOCAL_MAKE,
 }
 
 
@@ -165,8 +197,26 @@ def _guarded_python_child(executable: object, argv: object, env: Mapping[str, st
     return environment.get(ENV_FLAG) == "1" and str(SITE_DIR) in environment.get("PYTHONPATH", "")
 
 
-def _local_command(executable: object, argv: object, env: Mapping[str, str] | None) -> bool:
-    """Whether ``argv`` is an allowed command and the program it would run is that command's binary."""
+def _make_environment_is_safe(environment: Mapping[str, str]) -> bool:
+    """Make expands environment values as Make syntax and then as recipe shell text."""
+    for name, value in environment.items():
+        if not isinstance(name, str) or name not in _MAKE_ENV_ALLOWED:
+            return False
+        if not isinstance(value, str) or any(char not in _MAKE_ENV_VALUE_CHARS for char in value):
+            return False
+    sed = shutil.which("sed", path=environment.get("PATH", os.defpath))
+    return sed is not None and os.path.realpath(sed) in {
+        os.path.realpath(binary) for binary in ("/usr/bin/sed", "/bin/sed")
+    }
+
+
+def _local_command(
+    executable: object,
+    argv: object,
+    env: Mapping[str, str] | None,
+    cwd: object,
+) -> bool:
+    """Whether an allowed command is confined to its audited executable and inputs."""
     if not isinstance(argv, (list, tuple)):
         return False
     words = tuple(_text(a) for a in argv)
@@ -180,6 +230,16 @@ def _local_command(executable: object, argv: object, env: Mapping[str, str] | No
     )
     if command is None:
         return False
+    environment = os.environ if env is None else env
+    if command is _LOCAL_MAKE and not _make_environment_is_safe(environment):
+        return False
+    if command.working_directory is not None:
+        try:
+            actual_cwd = Path.cwd() if cwd is None else Path(_text(cwd))
+            if actual_cwd.resolve() != command.working_directory:
+                return False
+        except (OSError, RuntimeError):
+            return False
     program = _text(executable) or _text(argv[0])
     if os.sep not in program:
         search_path = (os.environ if env is None else env).get("PATH", os.defpath)
@@ -201,11 +261,11 @@ def _violation(event: str, args: tuple[Any, ...]) -> str | None:
         return f"{event}({args[0]!r}) without the offline guard"
     # subprocess.Popen(executable, args, cwd, env); os.posix_spawn and
     # os.exec(path, argv, env); os.spawn(mode, path, argv, env).
-    executable, argv, env = {
-        "subprocess.Popen": lambda: (args[0], args[1], args[3]),
-        "os.spawn": lambda: (args[1], args[2], args[3]),
-    }.get(event, lambda: (args[0], args[1], args[2]))()
-    if _guarded_python_child(executable, argv, env) or _local_command(executable, argv, env):
+    executable, argv, cwd, env = {
+        "subprocess.Popen": lambda: (args[0], args[1], args[2], args[3]),
+        "os.spawn": lambda: (args[1], args[2], None, args[3]),
+    }.get(event, lambda: (args[0], args[1], None, args[2]))()
+    if _guarded_python_child(executable, argv, env) or _local_command(executable, argv, env, cwd):
         return None
     return f"{event}({argv!r}) without the offline guard"
 
