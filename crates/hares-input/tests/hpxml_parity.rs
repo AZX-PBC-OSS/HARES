@@ -2367,3 +2367,169 @@ fn multifamily_fixture_produces_single_conditioned_zone() {
         "conditioned zone should have floor area"
     );
 }
+
+/// Party surfaces must resolve to their adjacent (adiabatic) construction,
+/// not to the same-zone furniture row.
+#[test]
+fn multifamily_party_surfaces_use_the_adjacent_construction() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture parses");
+    let defaults = repo_defaults();
+    let lut = defaults
+        .envelope_lut()
+        .expect("the defaults tree carries the envelope LUT");
+
+    for (id, expected) in [
+        ("Wall2", "Adjacent Wall"),
+        ("Floor1", "Adjacent Floor"),
+        ("Floor2", "Adjacent Ceiling"),
+    ] {
+        let bd = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+        let resolved = bd.lut_boundary_name.as_deref().or_else(|| {
+            lut.resolve_name(
+                &bd.boundary_type,
+                bd.interior_zone.as_ref(),
+                bd.exterior_zone.as_ref(),
+            )
+        });
+        assert_eq!(
+            resolved,
+            Some(expected),
+            "{id} must resolve to {expected}; it currently takes the same-zone furniture row"
+        );
+    }
+}
+
+/// The resolved mass must be the adjacent row's stack, not the furniture row.
+#[test]
+fn multifamily_party_surface_mass_matches_the_adjacent_rows() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture parses");
+    let defaults = repo_defaults();
+    let lut = defaults
+        .envelope_lut()
+        .expect("the defaults tree carries the envelope LUT");
+
+    let capacitance = |id: &str| -> f64 {
+        let bd = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+        let name = bd
+            .lut_boundary_name
+            .clone()
+            .or_else(|| {
+                lut.resolve_name(
+                    &bd.boundary_type,
+                    bd.interior_zone.as_ref(),
+                    bd.exterior_zone.as_ref(),
+                )
+                .map(str::to_string)
+            })
+            .unwrap_or_else(|| panic!("'{id}' resolves a LUT name"));
+        let row = lut
+            .lookup(
+                &name,
+                bd.construction_type.as_deref(),
+                bd.finish_type.as_deref(),
+                bd.insulation_details.as_deref(),
+                bd.assembly_r_value_m2_k_w,
+            )
+            .unwrap_or_else(|| panic!("'{id}' matches a LUT row"));
+        row.layers
+            .iter()
+            .map(|l| l.capacitance_kj_m2_k)
+            .sum::<f64>()
+    };
+
+    let wall = capacitance("Wall2");
+    assert!(
+        (wall - 39.156_757_993).abs() < 1e-6,
+        "party wall mass must be the Adjacent Wall/WoodStud stack (39.156758 kJ/m2K), got {wall}"
+    );
+    let floor = capacitance("Floor1");
+    assert!(
+        (floor - 5.686_386_471).abs() < 1e-6,
+        "party floor mass must be the Adjacent Floor stack (5.686386 kJ/m2K), got {floor}"
+    );
+    let ceiling = capacitance("Floor2");
+    assert!(
+        (ceiling - 3.706_094_118).abs() < 1e-6,
+        "party ceiling mass must be the Adjacent Ceiling stack (3.706094 kJ/m2K), got {ceiling}"
+    );
+}
+
+/// A declared PartitionWallMass AreaFraction must scale the interior wall or
+/// be reported; dropping it silently is the bug.
+#[test]
+fn partition_wall_mass_area_fraction_is_honored_or_reported() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<Enclosure>",
+        "<Enclosure><extension><PartitionWallMass><AreaFraction>0.5</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.25</Thickness></InteriorFinish>\
+         </PartitionWallMass></extension>",
+        1,
+    );
+    let building =
+        parse_building(&xml).expect("fixture with a PartitionWallMass declaration parses");
+    let floor_area = building
+        .zones
+        .iter()
+        .find(|z| z.zone_type == ZoneType::Conditioned)
+        .and_then(|z| z.floor_area_m2)
+        .expect("the conditioned zone carries a floor area");
+    let partition = building
+        .boundaries
+        .iter()
+        .find(|b| b.id == "interior_wall")
+        .expect("the auto-generated interior wall is present");
+    let reported = building
+        .parse_warnings
+        .iter()
+        .any(|w| w.message.contains("PartitionWallMass"));
+
+    assert!(
+        (partition.area_m2 - 0.5 * floor_area).abs() < 1e-9 || reported,
+        "a declared PartitionWallMass AreaFraction of 0.5 must scale the partition area \
+         or be reported; interior_wall area is {} m2 for a {} m2 conditioned floor area \
+         and no warning names PartitionWallMass",
+        partition.area_m2,
+        floor_area
+    );
+}
+
+/// Dropping a genuinely declared Attic/Garage/Foundation zone with no floor area,
+/// no ducts, and no touching surfaces must leave a diagnostic naming it (whereas
+/// non-cavity `<BelowApartment/>` / `<AboveApartment/>` declarations produce no zone
+/// and no warning).
+#[test]
+fn dropped_empty_declared_zone_is_reported() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<BelowApartment/>",
+        "<Attic><Vented>true</Vented></Attic>",
+        1,
+    );
+    let building = parse_building(&xml).expect("fixture with empty Attic parses");
+    assert_eq!(
+        building.zones.len(),
+        1,
+        "only the conditioned zone survives after pruning the empty Attic"
+    );
+
+    let report = building
+        .parse_warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        report.contains("Attic1"),
+        "a declared Attic (<Attic><Vented>true</Vented></Attic>) with no floor area, no ducts \
+         and no touching surfaces was pruned by zones.retain with no diagnostic. warnings: {report:?}"
+    );
+}
