@@ -779,4 +779,36 @@ mod tests {
         assert_eq!(arrays[0].tilt_deg, Some(30.0));
         assert_eq!(arrays[1].tilt_deg, Some(20.0));
     }
+
+    #[test]
+    fn typed_pv_config_can_express_shading() {
+        let json = serde_json::json!({
+            "capacity_w": 400.0,
+            "tilt_deg": 90.0,
+            "azimuth_deg": 180.0,
+            "shading": {
+                "model": "horizon",
+                "points": [[150.0, 20.0], [210.0, 35.0]]
+            }
+        });
+
+        let cfg: PvConfig =
+            serde_json::from_value(json).expect("typed PV config must accept a shading block");
+        let round_tripped = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(round_tripped["shading"]["model"], "horizon");
+    }
+
+    #[test]
+    fn balcony_microinverter_dc_ac_ratios_validate() {
+        for (dc_w, ac_w) in [(400.0, 600.0), (400.0, 800.0), (600.0, 800.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.tilt_deg = Some(90.0);
+            cfg.azimuth_deg = Some(180.0);
+            cfg.inverter_capacity_w = Some(ac_w);
+            if let Err(err) = cfg.validate() {
+                panic!("{dc_w} W DC / {ac_w} W AC rejected: {err}");
+            }
+        }
+    }
 }

@@ -6292,4 +6292,49 @@ mod tests {
         let _r = make_inverter_pv(4000.0);
         eprintln!("DBG ok");
     }
+
+    #[test]
+    fn horizon_shading_blocks_beam_without_zeroing_diffuse() {
+        use super::shading::ShadingModel;
+
+        let sid = surface_id_for_orientation(90.0, 180.0, 5.0).unwrap();
+        let mut env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 120.0,
+                reflected_w_m2: 40.0,
+                angle_of_incidence_rad: 1.4,
+            }],
+            20.0,
+        );
+        env.weather.solar_altitude_deg = 10.0;
+        env.weather.solar_azimuth_deg = 180.0;
+
+        let cfg = EquipmentConfig::from_typed(
+            "PV Vertical".to_string(),
+            "PV".to_string(),
+            PvConfig {
+                capacity_w: 400.0,
+                tilt_deg: Some(90.0),
+                azimuth_deg: Some(180.0),
+                ..base_pv_typed_config()
+            },
+        )
+        .unwrap();
+
+        let mut pv = PV::new(cfg.clone());
+        pv.init(&cfg, &env).unwrap();
+        pv.shading_model = ShadingModel::HorizonProfile {
+            points: vec![(180.0, 30.0)],
+        };
+
+        let mut ports = PortSlots::default();
+        pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        assert!(
+            pv.telemetry().get(tk::AC_POWER_KW).unwrap_or(0.0) > 0.0,
+            "blocked beam must not zero the sky and ground view"
+        );
+    }
 }
