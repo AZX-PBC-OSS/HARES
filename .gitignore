@@ -62,6 +62,11 @@ dwelling_*.parquet
 
 # Compiled binaries
 conditioned_oracle
+
+# Fuzzing: libFuzzer's crash/timeout artifacts and the evolved run corpus are
+# per-run and never committed (the seed corpora under fuzz/corpus/ are).
+fuzz/artifacts/
+fuzz/corpus-run/
 .codex
 
 .shipwright

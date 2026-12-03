@@ -13,6 +13,10 @@ members = [
     "crates/hares-python",
     "tools/frame_golden",
 ]
+# The fuzzing crate is its own workspace: it needs libFuzzer and a nightly
+# toolchain, and neither belongs in a normal `cargo check`/`cargo test`.
+# `make fuzz-quick` and the fuzz CI jobs drive it directly.
+exclude = ["fuzz"]
 default-members = [
     "crates/hares-types",
     "crates/hares-physics",

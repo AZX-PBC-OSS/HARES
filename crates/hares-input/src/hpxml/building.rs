@@ -504,7 +504,15 @@ impl XmlNode {
 }
 
 fn byte_to_line_col(input: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(input.len());
+    // The reader's buffer position can land inside a multi-byte character (a
+    // malformed document, or the UTF-8 BOM's three bytes), and slicing there
+    // would panic. The line/column are diagnostics, so clamp the offset to the
+    // nearest preceding char boundary; the byte offset itself is reported
+    // unchanged.
+    let mut offset = offset.min(input.len());
+    while !input.is_char_boundary(offset) {
+        offset -= 1;
+    }
     let prefix = &input[..offset];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let col = prefix.rfind('\n').map_or(offset + 1, |i| offset - i);
@@ -7527,6 +7535,17 @@ mod tests {
             msg.contains("line 3"),
             "error should include position context, got: {msg}"
         );
+    }
+
+    #[test]
+    fn parse_document_with_bom_and_malformed_bytes_returns_err() {
+        // Fuzzer reproducer: a UTF-8 BOM followed by NUL bytes and a truncated
+        // processing instruction. The reader's buffer position lands inside
+        // the BOM's bytes, so the diagnostic line/column lookup must not slice
+        // at a non-char boundary.
+        let xml = "\u{feff}\0<?x\0war\0\0\0ers";
+        let err = parse_xml_document(xml).expect_err("malformed XML must return Err");
+        assert!(matches!(err, HpxmlError::Parse(_)), "got: {err:?}");
     }
 
     #[test]

@@ -26,6 +26,19 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
+  # The standalone fuzz workspace has its own Cargo.lock too.
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 1
+    groups:
+      rust-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
   # uv owns the Python dependency set (pyproject.toml + uv.lock); the pip
   # ecosystem would ignore the lockfile and re-resolve every run.
   - package-ecosystem: uv

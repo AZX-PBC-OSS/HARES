@@ -63,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo fmt --check --all
+      - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
 
   clippy:
     name: "cargo clippy"
@@ -85,8 +86,8 @@ jobs:
 
   # The four supply-chain checks in one job. `make deny` is the same command
   # the local gate runs, so a contributor reproduces CI exactly. It covers
-  # both the root workspace and tools/panic_hook_gate (a separate workspace
-  # with its own lockfile) against the shared deny.toml.
+  # the root workspace, tools/panic_hook_gate and fuzz (separate workspaces
+  # with their own lockfiles) against the shared deny.toml.
   deny:
     name: "cargo deny (licenses, advisories, bans, sources)"
     runs-on: ubuntu-latest
@@ -97,6 +98,35 @@ jobs:
         with:
           tool: cargo-deny
       - run: make deny
+
+  # Parser fuzzing smoke: each of the six targets gets a short libFuzzer run
+  # on nightly. cargo-fuzz drives nightly-only sanitizer flags and -Zbuild-std,
+  # so this job overrides the repo's pinned stable toolchain for its own cargo
+  # and installs nightly with rust-src. The locked preflight runs first because
+  # cargo-fuzz 0.13.2 rejects --locked; `make fuzz-quick FUZZ_SECONDS=15` runs
+  # the same deterministic checkpoint reachability tests and target loop the
+  # local gate does.
+  fuzz-smoke:
+    name: "fuzz smoke (nightly, 15s/target)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nightly (rust-src for -Zbuild-std)
+        run: rustup toolchain install nightly --component rust-src --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-fuzz
+      - name: Locked dependency preflight
+        run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+      - name: Fuzz smoke
+        run: make fuzz-quick FUZZ_SECONDS=15
 
   build:
     name: "cargo build --release"

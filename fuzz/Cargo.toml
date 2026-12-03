@@ -1,0 +1,75 @@
+# The standalone parser-fuzzing workspace. It is deliberately excluded from
+# the root workspace (see the root `Cargo.toml` `exclude`): a normal
+# `cargo check`/`cargo test` must never build libFuzzer or the nightly-only
+# sanitizer runtime. `make fuzz-quick` and the fuzz CI jobs drive it here, and
+# `fuzz/Cargo.lock` is committed so those runs build a locked dependency set.
+[package]
+name = "hares-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+# Internal input parsers under fuzz. hares-python is intentionally absent
+# (it links PyO3 and is not an input parser); hares-equipment carries the
+# postcard/CRC checkpoint decoder.
+hares-input = { path = "../crates/hares-input" }
+hares-tariff = { path = "../crates/hares-tariff" }
+hares-core = { path = "../crates/hares-core" }
+hares-equipment = { path = "../crates/hares-equipment" }
+hares-types = { path = "../crates/hares-types" }
+# Framing crate so a target can wrap arbitrary bytes in the CRC32 integrity
+# frame the production decoders expect, reaching the inner postcard
+# deserializer instead of being rejected at the checksum gate.
+crc = "3"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+tempfile = "3"
+
+[[bin]]
+name = "parse_hpxml"
+path = "fuzz_targets/parse_hpxml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_weather"
+path = "fuzz_targets/parse_weather.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_schedule_csv"
+path = "fuzz_targets/parse_schedule_csv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_urdb"
+path = "fuzz_targets/parse_urdb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_config_toml"
+path = "fuzz_targets/parse_config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint_decode"
+path = "fuzz_targets/checkpoint_decode.rs"
+test = false
+doc = false
+bench = false

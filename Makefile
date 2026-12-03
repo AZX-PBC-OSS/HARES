@@ -8,7 +8,22 @@
 
 .PHONY: check install dev lint test test-rust test-py fmt check-version bench \
         docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
-        check-workspace-lints deny
+        check-workspace-lints deny fuzz-quick fuzz
+
+# The fuzz targets, in one list so the local and CI loops cannot drift.
+FUZZ_TARGETS := parse_hpxml parse_weather parse_schedule_csv parse_urdb parse_config_toml checkpoint_decode
+# Seconds each target runs under `make fuzz-quick`; CI's smoke job passes 15.
+FUZZ_SECONDS ?= 30
+# The unbounded `make fuzz` helper runs one target at a time.
+FUZZ_TARGET ?= parse_hpxml
+# libFuzzer writes new corpus units into the first corpus directory it is
+# given and reads the rest as seeds, so the committed `fuzz/corpus/` seeds are
+# never mutated and the evolved corpus lands in this gitignored scratch dir.
+FUZZ_CORPUS_DIR := fuzz/corpus-run
+# The full-year TMY3/PSM3 fixtures are larger than libFuzzer's 4096-byte
+# default cap. Only the weather target needs the larger limit; every other
+# target keeps libFuzzer's corpus-derived default.
+FUZZ_WEATHER_MAX_LEN ?= 2000000
 
 # Route rustc through sccache when it is on PATH: sccache is a compiler cache
 # that keys on file contents, so it serves clean rebuilds and shares dependency
@@ -67,6 +82,7 @@ dev:
 lint: check-version check-workspace-lints docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference
 	cargo fmt --check --all
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
+	cargo fmt --check --manifest-path fuzz/Cargo.toml
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 	uv run --no-sync ruff check .
@@ -87,6 +103,7 @@ test-py: dev
 fmt:
 	cargo fmt --all
 	cargo fmt --manifest-path tools/panic_hook_gate/Cargo.toml
+	cargo fmt --manifest-path fuzz/Cargo.toml
 
 check-version:
 	python3 scripts/check_version_sync.py
@@ -105,6 +122,34 @@ check-workspace-lints:
 deny:
 	cargo deny --all-features --locked check licenses advisories bans sources
 	cargo deny --manifest-path tools/panic_hook_gate/Cargo.toml --locked check licenses advisories bans sources
+	cargo deny --manifest-path fuzz/Cargo.toml --locked check licenses advisories bans sources
+
+# Parser fuzzing. cargo-fuzz drives nightly-only sanitizer flags, so the
+# recipes override the repo's pinned RUSTUP_TOOLCHAIN for cargo-fuzz's child
+# cargo processes (every other target inherits the pin exported above).
+# cargo-fuzz 0.13.2 rejects --locked, so a dependency-resolving locked Cargo
+# preflight runs first: `cargo metadata --locked` (no --no-deps, which would
+# skip lockfile resolution) proves the committed fuzz/Cargo.lock still resolves
+# before any fuzzing starts. The deterministic checkpoint reachability tests
+# run first, then each target gets a bounded smoke run; a crash aborts the
+# recipe and leaves its reproducer under fuzz/artifacts/.
+fuzz-quick:
+	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+	cargo test --manifest-path fuzz/Cargo.toml --locked
+	@for target in $(FUZZ_TARGETS); do \
+	    echo "== fuzz $$target ($(FUZZ_SECONDS)s) =="; \
+	    mkdir -p $(FUZZ_CORPUS_DIR)/$$target; \
+	    max_len=0; if [ "$$target" = parse_weather ]; then max_len=$(FUZZ_WEATHER_MAX_LEN); fi; \
+	    RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$$target" $(FUZZ_CORPUS_DIR)/$$target fuzz/corpus/$$target -- -max_total_time=$(FUZZ_SECONDS) -max_len=$$max_len -close_fd_mask=3 || exit $$?; \
+	done
+
+# Local fuzzing without a time bound: run one selected target until interrupted.
+fuzz:
+	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+	@echo "== fuzz $(FUZZ_TARGET) =="
+	@mkdir -p $(FUZZ_CORPUS_DIR)/$(FUZZ_TARGET)
+	@max_len=0; if [ "$(FUZZ_TARGET)" = parse_weather ]; then max_len=$(FUZZ_WEATHER_MAX_LEN); fi; \
+	RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$(FUZZ_TARGET)" $(FUZZ_CORPUS_DIR)/$(FUZZ_TARGET) fuzz/corpus/$(FUZZ_TARGET) -- -max_len=$$max_len
 
 bench:
 	cargo bench --workspace --locked

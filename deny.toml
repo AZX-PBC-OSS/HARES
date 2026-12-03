@@ -52,6 +52,11 @@ version = 2
 # alternative.
 allow = [
     "MIT",
+    # libfuzzer-sys bundles the LLVM libFuzzer runtime, whose University of
+    # Illinois/NCSA licence the crate declares alongside its own MIT OR
+    # Apache-2.0 (`(MIT OR Apache-2.0) AND NCSA`). Only the standalone fuzz
+    # workspace reaches it; no shipped HARES artifact does.
+    "NCSA",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",

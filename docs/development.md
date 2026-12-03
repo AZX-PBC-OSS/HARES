@@ -196,11 +196,13 @@ incremental state on: run the build through `make` (which pins
 | `make test` | `test-rust` + `test-py` |
 | `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
-| `make fmt` | `cargo fmt` across the workspace and `tools/panic_hook_gate` |
+| `make fmt` | `cargo fmt` across the workspace, `tools/panic_hook_gate` and `fuzz` |
 | `make check-version` | `python3 scripts/check_version_sync.py` |
 | `make check-workspace-lints` | `python3 scripts/check_workspace_lints.py` (every member inherits the root `unsafe_code` policy) |
-| `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features` and `tools/panic_hook_gate`) |
+| `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features`, `tools/panic_hook_gate` and `fuzz`) |
 | `make bench` | `cargo bench --workspace --locked` |
+| `make fuzz-quick` | locked preflight, the deterministic checkpoint reachability tests, then a 30 s libFuzzer run per target |
+| `make fuzz` | one `FUZZ_TARGET` with no time bound (default `parse_hpxml`, run until interrupted) |
 
 The test runner is `cargo nextest run` when `cargo-nextest` is on `PATH`,
 falling back to `cargo test` otherwise. nextest's `fail-fast`,
@@ -211,19 +213,21 @@ which `cargo test` ignores.
 
 `make deny` runs [cargo-deny](https://embarkstudios.github.io/cargo-deny/) over
 all four checks — licenses, advisories, bans and sources — against the root
-workspace (`--all-features`) and the separate `tools/panic_hook_gate`
-workspace, both governed by the shared `deny.toml`. It is the same command
-CI runs, so a local run reproduces the gate exactly.
+workspace (`--all-features`), the separate `tools/panic_hook_gate` workspace,
+and the standalone `fuzz` workspace, all governed by the shared `deny.toml`.
+It is the same command CI runs, so a local run reproduces the gate exactly.
 
-`deny.toml` allows a permissive licence set (MIT, Apache-2.0, the LLVM
+`deny.toml` allows a permissive licence set (MIT, NCSA, Apache-2.0, the LLVM
 exception, BSD-2/3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0) with a single
 crate-scoped exception for `tzf-dist`, which ships its Natural Earth
-timezone polygons under ODbL-1.0. Advisories that are accepted rather than
-fixed carry a written exposure analysis and a revisit trigger; a yanked
-crate fails the check outright. Duplicate dependency versions are reported
-as warnings, and wildcard requirements are denied (publishable runtime path
-requirements carry versions; the private `tools/panic_hook_gate` and dev-only
-`frame_golden` path edges are exempt).
+timezone polygons under ODbL-1.0. `NCSA` is the LLVM libFuzzer runtime's
+licence, reached only by the standalone `fuzz` workspace. Advisories that are
+accepted rather than fixed carry a written exposure analysis and a revisit
+trigger; a yanked crate fails the check outright. Duplicate dependency
+versions are reported as warnings, and wildcard requirements are denied
+(publishable runtime path requirements carry versions; the private
+`tools/panic_hook_gate`, dev-only `frame_golden` and standalone `fuzz` path
+edges are exempt).
 
 ### Workspace lint policy
 
@@ -246,6 +250,43 @@ as the isort first-party package. The only `per-file-ignores` are the scoped
 production catch-all boundary carries a narrow inline `# noqa` instead.
 `make lint` and CI's `pyright` job both run
 `uv run --no-sync ruff check .`.
+
+### Parser fuzzing
+
+The `fuzz/` directory is a standalone Cargo workspace (excluded from the root
+`Cargo.toml`) with six [libFuzzer](https://llvm.org/docs/LibFuzzer.html)
+targets over HARES's untrusted inputs: `parse_hpxml`, `parse_weather`,
+`parse_schedule_csv`, `parse_urdb`, `parse_config_toml`, and
+`checkpoint_decode`. Seed corpora live under `fuzz/corpus/<target>/`; crash
+and timeout reproducers land in `fuzz/artifacts/<target>/` (gitignored). The
+TMY3 and PSM3 seeds symlink to the repository's existing full-year fixtures so
+their record-count gates and inner parsers are reachable; the weather target's
+`FUZZ_WEATHER_MAX_LEN` (2 MB) accommodates those inputs without enlarging the
+other targets' default limit.
+
+`cargo-fuzz` builds with nightly-only sanitizer flags and `-Zbuild-std`, so
+the Makefile's `fuzz-quick`/`fuzz` recipes override the repository's pinned
+`RUSTUP_TOOLCHAIN` for cargo-fuzz's own cargo processes. `cargo-fuzz 0.13.2`
+rejects `--locked`, so both `make fuzz-quick` and the CI jobs run a
+dependency-resolving locked preflight (`cargo metadata --locked … --manifest-path
+fuzz/Cargo.toml`, without `--no-deps`) against the committed `fuzz/Cargo.lock`
+first. Install `cargo-fuzz` and a nightly toolchain with `rust-src` to run it
+locally:
+
+```bash
+rustup toolchain install nightly --component rust-src
+cargo install cargo-fuzz --locked
+make fuzz-quick                    # ~30 s per target plus the deterministic tests
+make fuzz FUZZ_TARGET=parse_weather  # unbounded, run until interrupted
+```
+
+`make fuzz-quick` also runs `fuzz/tests/checkpoint_reachability.rs`, which
+proves the `checkpoint_decode` target reaches the inner JSON and postcard
+decoders behind valid SHA-256/CRC32 frames and that corrupt or truncated
+frames return a typed `Err`. CI runs a 15 s-per-target smoke on every push and
+pull request (`fuzz-smoke` in `ci.yml`); `.github/workflows/fuzz.yml` runs a
+60 s-per-target pass weekly and uploads the artifacts and evolved corpus on
+failure.
 
 ### Manual-only maintenance scripts
 
