@@ -127,6 +127,22 @@ jobs:
         run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
       - name: Fuzz smoke
         run: make fuzz-quick FUZZ_SECONDS=15
+      # -close_fd_mask=3 suppresses the fuzzer's own output, so a red smoke
+      # run must preserve the crashing input and the corpus that produced it.
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-smoke-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+      - name: Upload evolved corpus
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-smoke-corpus
+          path: fuzz/corpus-run
+          if-no-files-found: ignore
 
   build:
     name: "cargo build --release"
