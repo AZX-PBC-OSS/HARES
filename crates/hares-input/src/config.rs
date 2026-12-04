@@ -1138,7 +1138,15 @@ mod duration_seconds {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
         let seconds = i64::deserialize(deserializer)?;
-        Ok(Duration::seconds(seconds))
+        // `Duration::seconds` panics past chrono's millisecond bound; every
+        // magnitude later checked in `validate` is reachable only through a
+        // value that fits, so surface the overflow as a deserialization error.
+        Duration::try_seconds(seconds).ok_or_else(|| {
+            serde::de::Error::invalid_value(
+                serde::de::Unexpected::Signed(seconds),
+                &"a duration within ±292 million years",
+            )
+        })
     }
 }
 
@@ -1186,6 +1194,21 @@ mod tests {
             "the simulation config",
         )
         .expect("no removed keys in the simulation config scope");
+    }
+
+    #[test]
+    fn an_out_of_bounds_duration_is_a_deserialization_error_not_a_panic() {
+        // Found by the parse_config_toml fuzzer: `Duration::seconds` panics
+        // past chrono's millisecond bound, so a huge literal must be rejected
+        // through `try_seconds` instead. `i64::MAX` seconds is in bounds for
+        // the TOML integer but out of bounds for the duration.
+        for seconds in [i64::MAX, 66_666_666_666_666_666, i64::MIN] {
+            let text = format!("duration = {seconds}\ntime_res = 2");
+            assert!(
+                SimulationConfig::from_toml(&text).is_err(),
+                "{seconds} seconds must be rejected"
+            );
+        }
     }
 
     #[test]
