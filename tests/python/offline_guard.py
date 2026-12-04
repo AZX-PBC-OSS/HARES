@@ -81,12 +81,19 @@ class _LocalCommand:
 # of one file, which the helics wheel canary reads, and the ``make``
 # invocations ``tests/python/test_development_gates.py`` uses to drive the real
 # Makefile (``-pn``/``-n`` only print the database or dry-run a recipe, and the
-# ``--eval`` target runs one ``printf``). Even a dry-run Make evaluates
-# ``$(shell ...)`` while parsing, so these exceptions are confined to the
-# repository directory, a minimal environment with inert values, and a verified
-# system ``sed`` for the Makefile's parse-time read. A command line is its fixed
-# leading arguments followed by exactly ``operands`` more, and it is allowed
-# only when the program that would run is the system's own binary.
+# ``--eval`` targets run one ``printf``). A dry-run Make still evaluates
+# ``$(shell ...)``: once while parsing, and again while expanding each recipe
+# line it prints. This allowlist therefore trusts the committed Makefile's
+# recipe text -- a recipe-level ``$(shell ...)`` would run inside the offline
+# suite -- so the exceptions are confined to the repository directory, a
+# minimal environment with inert values, and a verified system ``sed``. A
+# command line is its fixed leading arguments followed by exactly ``operands``
+# more, and it is allowed only when the program that would run is the system's
+# own binary.
+_LOCAL_MAKE_DRY_RUNS = (
+    "test-rust",
+    "check-si-guard",
+)
 _LOCAL_MAKE = _LocalCommand(
     ("/usr/bin/make", "/bin/make"), operands=0, working_directory=REPO_ROOT
 )
@@ -100,8 +107,10 @@ _LOCAL_COMMANDS: dict[tuple[str, ...], _LocalCommand] = {
     ("uname", "-p"): _LocalCommand(("/usr/bin/uname", "/bin/uname"), operands=0),
     ("readelf", "-d"): _LocalCommand(("/usr/bin/readelf", "/bin/readelf"), operands=1),
     ("make", "--no-print-directory", "-pn"): _LOCAL_MAKE,
-    ("make", "--no-print-directory", "-n", "test-rust"): _LOCAL_MAKE,
-    ("make", "--no-print-directory", "-n", "check-si-guard"): _LOCAL_MAKE,
+    **{
+        ("make", "--no-print-directory", "-n", target): _LOCAL_MAKE
+        for target in _LOCAL_MAKE_DRY_RUNS
+    },
     (
         "make",
         "--no-print-directory",

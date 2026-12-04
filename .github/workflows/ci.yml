@@ -140,6 +140,13 @@ jobs:
         with:
           shared-key: build-release
       - run: cargo build --workspace --release --locked
+      # The release profile's panic strategy is witnessed by a release-built
+      # binary: cargo ignores it for test-harness targets, and the standalone
+      # panic_hook_gate is its own workspace, so neither can see
+      # [profile.release]. Under panic = "abort" this aborts instead of
+      # catching and the step fails.
+      - name: "Release profile keeps unwinding panics"
+        run: cargo run --release --locked -p hares-fleet --example release_panic_witness
 
   docs-api:
     name: "docs: API docs build without warnings"

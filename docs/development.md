@@ -113,7 +113,10 @@ debug build when you need a symbolicated stack), and a release rebuild
 re-links every crate's bitcode, so it stays the slower side of the loop. The
 three settings are gated on the `frame_golden` bitwise digests, as the
 comment at the block records; `panic` stays at its `"unwind"` default because
-PyO3 and the fleet's per-dwelling `catch_unwind` both need it.
+PyO3 and the fleet's per-dwelling `catch_unwind` both need it. CI's release
+build witnesses that setting with
+`cargo run --release --locked -p hares-fleet --example release_panic_witness`,
+which aborts the step if a release build cannot catch a panic.
 
 ```bash
 cargo build              # debug — fast compile, unoptimised, validation enabled

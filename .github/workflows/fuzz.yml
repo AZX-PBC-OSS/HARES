@@ -14,6 +14,15 @@ on:
 permissions:
   contents: read
 
+# A weekly schedule and a manual dispatch can both target the same commit: the
+# commit-scoped group makes the later run wait so the identical work is not
+# fuzzed twice on two runners, and cancel-in-progress stays false because a
+# pass cut short yields no corpus and no verdict. The job's timeout-minutes
+# bounds a stuck holder.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 

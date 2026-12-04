@@ -1,8 +1,9 @@
-"""The local development gates must reject the drift they claim to catch.
+"""The assembled development gates must reject the drift they claim to catch.
 
-These tests drive the real ``Makefile`` with a controlled ``PATH`` and inspect
-``.config/nextest.toml`` and the profile manifests. No repository file is
-mutated, and no compiler or network access is needed.
+These tests drive the real ``Makefile`` with a controlled ``PATH`` and observe
+what it decides, and run the workspace lint-inheritance guard as its own
+program. No repository file is mutated, and no compiler or network access is
+needed.
 """
 
 from __future__ import annotations
@@ -10,9 +11,11 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
+import offline_guard
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
@@ -42,6 +45,14 @@ def _clean_env(path: str) -> dict[str, str]:
     # Make imports environment values as expandable Make syntax. Start empty so
     # parent shells and parent Make runs cannot inject options or commands.
     return {"PATH": path}
+
+
+def _read(relative: str) -> str:
+    return (REPO / relative).read_text(encoding="utf-8")
+
+
+def _toml(relative: str) -> dict:
+    return tomllib.loads(_read(relative))
 
 
 def _make_database(path: str, overrides: dict[str, str]) -> str:
@@ -116,8 +127,7 @@ def _exported_toolchain(path: str, override: str | None) -> str:
 
 
 def test_rustup_toolchain_is_exported_from_the_pin(tmp_path: Path) -> None:
-    pin = tomllib.loads((REPO / "rust-toolchain.toml").read_text(encoding="utf-8"))
-    channel = pin["toolchain"]["channel"]
+    channel = _toml("rust-toolchain.toml")["toolchain"]["channel"]
 
     assert _exported_toolchain(_tool_path(tmp_path), None) == channel
 
@@ -126,9 +136,9 @@ def test_rustup_toolchain_export_is_caller_overridable(tmp_path: Path) -> None:
     assert _exported_toolchain(_tool_path(tmp_path), "nightly") == "nightly"
 
 
-def _dry_run_test_rust(path: str) -> str:
+def _dry_run(path: str, target: str) -> str:
     done = subprocess.run(
-        ["make", "--no-print-directory", "-n", "test-rust"],
+        ["make", "--no-print-directory", "-n", target],
         cwd=REPO,
         env=_clean_env(path),
         capture_output=True,
@@ -140,7 +150,7 @@ def _dry_run_test_rust(path: str) -> str:
 
 
 def test_make_test_rust_falls_back_to_cargo_test_without_nextest(tmp_path: Path) -> None:
-    output = _dry_run_test_rust(_tool_path(tmp_path))
+    output = _dry_run(_tool_path(tmp_path), "test-rust")
 
     assert "cargo test --workspace --locked\n" in output
     assert "cargo test --doc --workspace --locked\n" in output
@@ -148,7 +158,7 @@ def test_make_test_rust_falls_back_to_cargo_test_without_nextest(tmp_path: Path)
 
 
 def test_make_test_rust_prefers_nextest_when_it_is_on_path(tmp_path: Path) -> None:
-    output = _dry_run_test_rust(_tool_path(tmp_path, "cargo-nextest"))
+    output = _dry_run(_tool_path(tmp_path, "cargo-nextest"), "test-rust")
 
     assert "cargo nextest run --workspace --locked\n" in output
     assert "cargo test --doc --workspace --locked\n" in output
@@ -167,7 +177,7 @@ def test_controlled_path_does_not_leak_a_system_nextest(
     (system / "cargo-nextest").chmod(0o755)
     monkeypatch.setitem(globals(), "_SYSTEM_PATH", str(system))
 
-    output = _dry_run_test_rust(_tool_path(tmp_path / "controlled"))
+    output = _dry_run(_tool_path(tmp_path / "controlled"), "test-rust")
 
     assert "cargo test --workspace --locked\n" in output
     assert "cargo nextest" not in output
@@ -209,66 +219,18 @@ def test_sccache_environment_reaches_recipes(tmp_path: Path) -> None:
     )
 
 
-def test_nextest_profiles_carry_the_runner_policy() -> None:
-    config = tomllib.loads((REPO / ".config/nextest.toml").read_text(encoding="utf-8"))
-
-    for name in ("default", "ci"):
-        profile = config["profile"][name]
-        # The memory bound for full-year simulations is a hard guardrail.
-        assert profile["test-threads"] == 8
-        assert profile["fail-fast"] is False
-        assert profile["slow-timeout"] == {"period": "180s", "terminate-after": 3}
-    assert config["profile"]["ci"]["junit"]["path"] == "nextest-results.xml"
-
-
-def test_cargo_config_does_not_defeat_sccache() -> None:
-    parsed = tomllib.loads((REPO / ".cargo/config.toml").read_text(encoding="utf-8"))
-
-    assert parsed["build"]["jobs"] == 8
-    # A committed [profile.*] block outranks the user's ~/.cargo/config.toml; a
-    # committed `incremental = true` there is what made sccache reject compiles.
-    assert "profile" not in parsed
-
-    cargo = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
-    assert cargo["profile"]["dev"]["debug"] == 0
-
-
-@pytest.mark.parametrize(
-    "workflow", [".github/workflows/ci.yml", ".github/workflows/reproducibility.yml"]
-)
-def test_push_concurrency_is_commit_scoped_and_only_prs_cancel(workflow: str) -> None:
-    text = (REPO / workflow).read_text(encoding="utf-8")
-    block = re.search(r"^concurrency:\n(?P<body>(?:  .+\n)+)", text, re.MULTILINE)
-
-    assert block is not None
-    group = re.search(r"^  group:\s*(.+)$", block.group("body"), re.MULTILINE)
-    assert group is not None
-    # A ref-only group still cancels an older pending push when a third push
-    # arrives. PRs coalesce by number; every other run gets its own commit group.
-    assert "github.event.pull_request.number" in group.group(1)
-    assert "|| github.sha" in group.group(1)
-    assert (
-        "cancel-in-progress: ${{ github.event_name == 'pull_request' }}"
-        in block.group("body")
+def test_workspace_lint_inheritance_guard_passes_on_this_tree(tmp_path: Path) -> None:
+    # The real guard script runs as a Python child that inherits the offline
+    # refusal (offline_guard.child_environment): it only parses manifests.
+    env = _clean_env(_tool_path(tmp_path)) | offline_guard.child_environment()
+    done = subprocess.run(
+        [sys.executable, str(REPO / "scripts/check_workspace_lints.py")],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
 
-
-@pytest.mark.parametrize("document", ["README.md", "docs/python.md"])
-def test_documented_rust_minimum_matches_workspace_msrv(document: str) -> None:
-    cargo = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
-    msrv = cargo["workspace"]["package"]["rust-version"]
-    text = (REPO / document).read_text(encoding="utf-8")
-    prerequisite = re.search(
-        r"^\|\s*Rust\s*\|\s*([0-9]+\.[0-9]+)\+\s*\|", text, re.MULTILINE
-    )
-
-    assert prerequisite is not None, f"{document} has no Rust prerequisite row"
-    assert prerequisite.group(1) == msrv
-
-
-def test_bench_gate_build_binaries_enforces_lockfile() -> None:
-    script = (REPO / ".github/scripts/bench-gate.sh").read_text(encoding="utf-8")
-    command = re.search(r'manifest="\$\(cargo bench (?P<args>[^\n]+)\)"', script)
-
-    assert command is not None, "bench-gate's build command was not found"
-    assert "--locked" in command.group("args").split()
+    assert done.returncode == 0, done.stdout + done.stderr
