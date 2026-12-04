@@ -127,6 +127,9 @@ deny:
 # Parser fuzzing. cargo-fuzz drives nightly-only sanitizer flags, so the
 # recipes override the repo's pinned RUSTUP_TOOLCHAIN for cargo-fuzz's child
 # cargo processes (every other target inherits the pin exported above).
+# Passing --target from nightly rustc's host triple keeps prebuilt musl
+# cargo-fuzz binaries (such as those installed via cargo-binstall in CI) from
+# defaulting to *-musl, which is incompatible with AddressSanitizer.
 # cargo-fuzz 0.13.2 rejects --locked, so a dependency-resolving locked Cargo
 # preflight runs first: `cargo metadata --locked` (no --no-deps, which would
 # skip lockfile resolution) proves the committed fuzz/Cargo.lock still resolves
@@ -136,11 +139,13 @@ deny:
 fuzz-quick:
 	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
 	cargo test --manifest-path fuzz/Cargo.toml --locked
-	@for target in $(FUZZ_TARGETS); do \
+	@host=$$(RUSTUP_TOOLCHAIN=nightly rustc -vV | sed -n 's/^host: //p'); \
+	if [ -z "$$host" ]; then echo "FAIL: could not determine nightly rustc host triple" >&2; exit 1; fi; \
+	for target in $(FUZZ_TARGETS); do \
 	    echo "== fuzz $$target ($(FUZZ_SECONDS)s) =="; \
 	    mkdir -p $(FUZZ_CORPUS_DIR)/$$target; \
 	    max_len=0; if [ "$$target" = parse_weather ]; then max_len=$(FUZZ_WEATHER_MAX_LEN); fi; \
-	    RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$$target" $(FUZZ_CORPUS_DIR)/$$target fuzz/corpus/$$target -- -max_total_time=$(FUZZ_SECONDS) -max_len=$$max_len -close_fd_mask=3 || exit $$?; \
+	    RUSTUP_TOOLCHAIN=nightly cargo fuzz run --target "$$host" "$$target" $(FUZZ_CORPUS_DIR)/$$target fuzz/corpus/$$target -- -max_total_time=$(FUZZ_SECONDS) -max_len=$$max_len -close_fd_mask=3 || exit $$?; \
 	done
 
 # Local fuzzing without a time bound: run one selected target until interrupted.
@@ -148,8 +153,10 @@ fuzz:
 	cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
 	@echo "== fuzz $(FUZZ_TARGET) =="
 	@mkdir -p $(FUZZ_CORPUS_DIR)/$(FUZZ_TARGET)
-	@max_len=0; if [ "$(FUZZ_TARGET)" = parse_weather ]; then max_len=$(FUZZ_WEATHER_MAX_LEN); fi; \
-	RUSTUP_TOOLCHAIN=nightly cargo fuzz run "$(FUZZ_TARGET)" $(FUZZ_CORPUS_DIR)/$(FUZZ_TARGET) fuzz/corpus/$(FUZZ_TARGET) -- -max_len=$$max_len
+	@host=$$(RUSTUP_TOOLCHAIN=nightly rustc -vV | sed -n 's/^host: //p'); \
+	if [ -z "$$host" ]; then echo "FAIL: could not determine nightly rustc host triple" >&2; exit 1; fi; \
+	max_len=0; if [ "$(FUZZ_TARGET)" = parse_weather ]; then max_len=$(FUZZ_WEATHER_MAX_LEN); fi; \
+	RUSTUP_TOOLCHAIN=nightly cargo fuzz run --target "$$host" "$(FUZZ_TARGET)" $(FUZZ_CORPUS_DIR)/$(FUZZ_TARGET) fuzz/corpus/$(FUZZ_TARGET) -- -max_len=$$max_len
 
 bench:
 	cargo bench --workspace --locked
@@ -168,21 +175,21 @@ docs-guards:
 # Custom equipment (Python adapter layer) is excluded from this scan.
 # The scan is intentionally conservative: false negatives are acceptable, but
 # false positives in non-init helpers must be avoided.
-# Exit code 0 from rg = matches found = FAIL.
-# Exit code 1 from rg = no matches = PASS.
-# Any other exit code (rg runtime error) = FAIL to prevent false passes.
+# Exit code 0 from grep = matches found = FAIL.
+# Exit code 1 from grep = no matches = PASS.
+# Any other exit code (grep runtime error) = FAIL to prevent false passes.
 check-no-magic-config:
 	@tmp_file=$$(mktemp); \
 	trap 'rm -f "$$tmp_file"' EXIT; \
-	files=$$(rg --files \
-	    crates/hares-equipment/src/hvac/ \
-	    crates/hares-equipment/src/water_heater/ \
-	    crates/hares-equipment/src/battery/ \
-	    crates/hares-equipment/src/ev/ \
-	    crates/hares-equipment/src/pv/ \
+	files=$$(find \
+	    crates/hares-equipment/src/hvac \
+	    crates/hares-equipment/src/water_heater \
+	    crates/hares-equipment/src/battery \
+	    crates/hares-equipment/src/ev \
+	    crates/hares-equipment/src/pv \
 	    crates/hares-equipment/src/generator.rs \
 	    crates/hares-equipment/src/ventilation.rs \
-	    --glob '!*/tests/*'); \
+	    -type f ! -path '*/tests/*') || exit 1; \
 	for file in $$files; do \
 	    awk ' \
 	        function brace_delta(line,    tmp, open_count, close_count) { \
@@ -216,7 +223,7 @@ check-no-magic-config:
 	        } \
 	    ' "$$file" >> "$$tmp_file"; \
 	done; \
-	rg 'config\.get_f64\(|config\.get_str\(|config\.get_bool\(|first_f64\(' "$$tmp_file"; \
+	grep -E 'config\.get_f64\(|config\.get_str\(|config\.get_bool\(|first_f64\(' "$$tmp_file"; \
 	exit_code=$$?; \
 	if [ "$$exit_code" -eq 0 ]; then \
 	    echo "FAIL: magic-string config access found in built-in equipment"; \
@@ -224,7 +231,7 @@ check-no-magic-config:
 	elif [ "$$exit_code" -eq 1 ]; then \
 	    echo "PASS: no magic-string config access in built-in equipment"; \
 	else \
-	    echo "FAIL: rg returned unexpected exit code $$exit_code"; \
+	    echo "FAIL: grep returned unexpected exit code $$exit_code"; \
 	    exit 1; \
 	fi
 
