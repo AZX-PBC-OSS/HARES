@@ -43,7 +43,10 @@ SKIPPING_MODULE = (
     "def test_x():\n    pass\n"
 )
 SKIPPING_TEST = "import pytest\n\ndef test_x():\n    pytest.skip('absent')\n"
-XFAILING_TEST = "import pytest\n\n@pytest.mark.xfail(strict=True)\ndef test_x():\n    assert False\n"
+XFAILING_TEST = (
+    "import pytest\n\n@pytest.mark.xfail(strict=True)\n"
+    "def test_x():\n    assert False\n"
+)
 PASSING = "def test_x():\n    pass\n"
 
 SERIAL = ("-p", "no:xdist")

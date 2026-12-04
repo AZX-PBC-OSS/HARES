@@ -41,3 +41,6 @@ harness = false
 name = "thermal_step"
 path = "benches/thermal_step.rs"
 harness = false
+
+[lints]
+workspace = true

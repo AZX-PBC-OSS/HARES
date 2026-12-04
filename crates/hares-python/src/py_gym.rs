@@ -155,7 +155,15 @@ fn assert_contiguous_f64(buffer: &PyBuffer<f64>) -> PyResult<()> {
 /// the buffer is writable and C-contiguous, and no other writer touches it
 /// while the batch runs.
 struct SendObsPtr(*mut f64);
+#[expect(
+    unsafe_code,
+    reason = "the PyBuffer export is held alive across the parallel section, the buffer is writable and C-contiguous, and no other writer touches it while the batch runs"
+)]
 unsafe impl Send for SendObsPtr {}
+#[expect(
+    unsafe_code,
+    reason = "as for Send: the buffer export outlives the parallel section and only this batch writes it"
+)]
 unsafe impl Sync for SendObsPtr {}
 
 impl Clone for SendObsPtr {
@@ -176,7 +184,15 @@ impl Copy for SendObsPtr {}
 /// 2. All methods called through this pointer are internally synchronised
 ///    (`step_core` and `observation` both lock `Mutex<Dwelling>`).
 struct SendDwellingPtr(*const PyDwelling);
+#[expect(
+    unsafe_code,
+    reason = "the Py<PyDwelling> handles outlive every use, and step_core/observation lock the internal Mutex<Dwelling> so the pointer is never aliased mutably"
+)]
 unsafe impl Send for SendDwellingPtr {}
+#[expect(
+    unsafe_code,
+    reason = "as for Send: the dwelling outlives the wrapper and its methods are internally synchronised"
+)]
 unsafe impl Sync for SendDwellingPtr {}
 
 /// Build a [`ControlSignal`] from a signal type name and field values.
@@ -761,6 +777,10 @@ pub fn batch_step_py(
     }
     assert_contiguous_f64(&obs_buffer)?;
     let obs_ptr = SendObsPtr(obs_buffer.buf_ptr().cast::<f64>());
+    #[expect(
+        unsafe_code,
+        reason = "the buffer is writable and C-contiguous, holds dwellings.len() * n_fields floats, and the PyBuffer keeps the export alive while the parallel section writes it"
+    )]
     let obs_row = |env_index: usize, ptr: SendObsPtr, width: usize| -> &mut [f64] {
         // SAFETY: the buffer is writable, C-contiguous, holds
         // dwellings.len() * n_fields floats, and the PyBuffer keeps the
@@ -779,6 +799,10 @@ pub fn batch_step_py(
     // the row layout, and the PyBuffer keeps the export alive for the
     // read, which runs on the calling thread with the GIL held, so no
     // writer can touch the floats while they are read.
+    #[expect(
+        unsafe_code,
+        reason = "the typed get guarantees float64 and the contiguity check the row layout; the PyBuffer keeps the export alive for the read, which runs on the calling thread with the GIL held"
+    )]
     let actions_view: Option<&[f64]> = action_buffer.as_ref().map(|buffer| unsafe {
         slice::from_raw_parts(buffer.buf_ptr().cast::<f64>(), buffer.item_count())
     });
@@ -852,6 +876,10 @@ pub fn batch_step_py(
                 // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling> handles keep the
                 // objects alive. step_core() and observation() are GIL-free
                 // (they only lock the internal Mutex<Dwelling>).
+                #[expect(
+                    unsafe_code,
+                    reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and step_core/observation are GIL-free (they lock the internal Mutex<Dwelling>)"
+                )]
                 let dwelling = unsafe { &**ptr };
 
                 let mut info: Vec<(&'static str, f64)> = Vec::new();

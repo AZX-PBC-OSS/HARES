@@ -100,10 +100,13 @@ except ImportError as exc:  # pragma: no cover - exercised via import test
 from hares import ControlSignal
 from hares._hares import SteppableFleet as PySteppableFleet
 
-from ._types import HelicsFederateInfoLike, HelicsPublicationLike, HelicsSubscriptionLike, is_json_object
+from ._types import (
+    HelicsFederateInfoLike,
+    HelicsPublicationLike,
+    HelicsSubscriptionLike,
+    is_json_object,
+)
 from .dwelling import (
-    HELICSPublicationConfig,
-    HELICSSubscriptionConfig,
     DEFAULT_EXPORT_PRICE_TOPIC,
     DEFAULT_GHG_INTENSITY_TOPIC,
     FREQUENCY_HZ_MAX,
@@ -111,6 +114,8 @@ from .dwelling import (
     STALE_SUBSCRIPTION_THRESHOLD,
     VOLTAGE_PU_MAX,
     VOLTAGE_PU_MIN,
+    HELICSPublicationConfig,
+    HELICSSubscriptionConfig,
     handle_time_grant,
     set_publication_info,
     validate_control_signal,
@@ -264,7 +269,9 @@ class HELICSFleet:
         aggregate_reactive_name = "aggregate_reactive_var"
         aggregate_interchange_name = "aggregate_grid_interchange_w"
         self._pub_aggregate_power = self._fed.register_publication(aggregate_power_name, "double")
-        self._pub_aggregate_reactive = self._fed.register_publication(aggregate_reactive_name, "double")
+        self._pub_aggregate_reactive = self._fed.register_publication(
+            aggregate_reactive_name, "double"
+        )
         self._pub_aggregate_interchange = self._fed.register_publication(
             aggregate_interchange_name, "double"
         )
@@ -517,7 +524,9 @@ class HELICSFleet:
         """
         try:
             if self._pub_aggregate_power is None or self._pub_aggregate_reactive is None:
-                raise RuntimeError("Publications are not registered; call register_publications() first")
+                raise RuntimeError(
+                    "Publications are not registered; call register_publications() first"
+                )
 
             self._enter_executing_mode()
             self._verify_registration_completeness()
@@ -578,13 +587,15 @@ class HELICSFleet:
             # disconnect after the default federate timeout (30-120s).
             try:
                 _LOG.info(
-                    "HELICS federate %s signalling completion via request_time(HELICS_TIME_MAXTIME)",
+                    "HELICS federate %s signalling completion via "
+                    "request_time(HELICS_TIME_MAXTIME)",
                     self._fed_name,
                 )
                 self._request_time(helics.HELICS_TIME_MAXTIME)
-            except Exception:
+            except Exception:  # noqa: BLE001 - completion signalling is best-effort; the broker detects the drop
                 _LOG.warning(
-                    "HELICS federate %s request_time(HELICS_TIME_MAXTIME) failed during completion signalling",
+                    "HELICS federate %s request_time(HELICS_TIME_MAXTIME) failed "
+                    "during completion signalling",
                     self._fed_name,
                     exc_info=True,
                 )
@@ -653,7 +664,7 @@ class HELICSFleet:
                         units,
                     )
                 self._fleet.update_price_signal_all({key: value})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - one bad channel must not abort the step
             _LOG.warning("Failed to apply the fleet-wide %s signal: %s", key, exc)
 
     def _read_subscriptions(self) -> None:
@@ -692,10 +703,10 @@ class HELICSFleet:
         for sub_obj in _sub_objs:
             _updates.append(sub_obj.is_updated())
 
-        _update_by_sub = dict(zip(_sub_objs, _updates))
+        _update_by_sub = dict(zip(_sub_objs, _updates, strict=True))
 
-        for bit_idx, (config, sub_obj, updated) in enumerate(
-            zip(self._subscription_configs, _sub_objs, _updates)
+        for bit_idx, (config, _sub_obj, updated) in enumerate(
+            zip(self._subscription_configs, _sub_objs, _updates, strict=True)
         ):
             topic = config.key
             if updated:
@@ -714,7 +725,9 @@ class HELICSFleet:
                         )
         try:
 
-            if self._sub_voltage_all is not None and _update_by_sub.get(self._sub_voltage_all, False):
+            if self._sub_voltage_all is not None and _update_by_sub.get(
+                self._sub_voltage_all, False
+            ):
                 try:
                     voltage_pu = float(self._sub_voltage_all.double)
                     if not voltage_pu_admitted(voltage_pu):
@@ -738,7 +751,7 @@ class HELICSFleet:
                         )
                     else:
                         self._fleet.set_grid_voltage_all(voltage_pu)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - a rejected voltage must not abort the step
                     _LOG.warning("Failed to apply fleet-wide grid voltage: %s", exc)
 
             for dwelling_index, subscription in enumerate(self._sub_voltage_dwelling):
@@ -762,8 +775,12 @@ class HELICSFleet:
                             )
                         else:
                             self._fleet.set_grid_voltage(dwelling_index, voltage_pu)
-                    except Exception as exc:
-                        _LOG.warning("Failed to apply grid voltage for dwelling %d: %s", dwelling_index, exc)
+                    except Exception as exc:  # noqa: BLE001 - a rejected voltage must not abort the step
+                        _LOG.warning(
+                            "Failed to apply grid voltage for dwelling %d: %s",
+                            dwelling_index,
+                            exc,
+                        )
 
             if self._sub_price is not None and _update_by_sub.get(self._sub_price, False):
                 self._apply_price_field_all(self._sub_price, "electricity_price", "currency/kWh")
@@ -781,7 +798,11 @@ class HELICSFleet:
             if self._sub_frequency is not None and _update_by_sub.get(self._sub_frequency, False):
                 try:
                     frequency_hz = float(self._sub_frequency.double)
-                    if not math.isfinite(frequency_hz) or frequency_hz < FREQUENCY_HZ_MIN or frequency_hz > FREQUENCY_HZ_MAX:
+                    if (
+                        not math.isfinite(frequency_hz)
+                        or frequency_hz < FREQUENCY_HZ_MIN
+                        or frequency_hz > FREQUENCY_HZ_MAX
+                    ):
                         # The ONE boundary behavior on the fleet's own
                         # frequency channel: a value outside [40, 80] Hz or
                         # non-finite is flagged, counted and never applied;
@@ -796,7 +817,7 @@ class HELICSFleet:
                         )
                     else:
                         self._fleet.set_frequency_all(frequency_hz)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - a rejected frequency must not abort the step
                     _LOG.warning("Failed to apply grid frequency: %s", exc)
 
             if self._sub_control is None or not _update_by_sub.get(self._sub_control, False):
@@ -816,7 +837,9 @@ class HELICSFleet:
 
             for dwelling_index, equipment_name, signal_dict in controls:
                 if dwelling_index < 0 or dwelling_index >= self._n_dwellings:
-                    _LOG.warning("Control payload references invalid dwelling index %d", dwelling_index)
+                    _LOG.warning(
+                        "Control payload references invalid dwelling index %d", dwelling_index
+                    )
                     continue
                 clamped = validate_control_signal(signal_dict, equipment_name, _LOG)
                 self._control_clamped += clamped
@@ -885,7 +908,7 @@ class HELICSFleet:
             actual_pub_count = helics.helicsFederateGetPublicationCount(self._fed)
         except AttributeError:
             return
-        except Exception:
+        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
             return
 
         expected_pub_count = len(self._publication_configs)
@@ -900,7 +923,7 @@ class HELICSFleet:
             actual_input_count = helics.helicsFederateGetInputCount(self._fed)
         except AttributeError:
             return
-        except Exception:
+        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
             return
 
         expected_input_count = len(self._subscription_configs)
@@ -1001,11 +1024,15 @@ class HELICSFleet:
                         pub.publish(float(modes[ei]))
 
         if self._pub_aggregate_power is None or self._pub_aggregate_reactive is None:
-            raise RuntimeError("Publications are not registered; call register_publications() first")
+            raise RuntimeError(
+                "Publications are not registered; call register_publications() first"
+            )
         self._pub_aggregate_power.publish(aggregate_power_w)
         self._pub_aggregate_reactive.publish(aggregate_reactive_var)
         if self._pub_aggregate_interchange is None:
-            raise RuntimeError("Publications are not registered; call register_publications() first")
+            raise RuntimeError(
+                "Publications are not registered; call register_publications() first"
+            )
         self._pub_aggregate_interchange.publish(aggregate_interchange_w)
 
         _published_count = (
@@ -1146,7 +1173,8 @@ class HELICSFleet:
 
     @property
     def helics_range_violations_total(self) -> int:
-        """Cumulative count of all range violations (voltage, price, frequency, control) across the run."""
+        """Cumulative count of all range violations (voltage, price, frequency,
+        control) across the run."""
         return self._range_violations_total
 
     @property

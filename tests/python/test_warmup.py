@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-
 from conftest import HARES_DEFAULTS
+
 from hares import SimulationConfig, WarmupConfig
 
 START = "2023-01-01T00:00:00-07:00"

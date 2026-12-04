@@ -242,6 +242,10 @@ fn ashp_trace_gate_reads_the_variable_once() {
 /// environment mutation. Run directly by the suite (no sentinel), it is a
 /// no-op pass; the parent test is the real assertion.
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "this test body runs alone in the dedicated child process the parent spawned for the mutation, so no other thread reads the environment concurrently"
+)]
 fn ashp_trace_gate_reads_the_variable_once_child() {
     if std::env::var_os(CHILD_SENTINEL).is_none() {
         return;
@@ -256,8 +260,7 @@ fn ashp_trace_gate_reads_the_variable_once_child() {
     // Safety: this test body runs alone in the dedicated child process
     // the parent test spawned for exactly this mutation, filtered to this
     // one test; no other thread or test in the process reads the
-    // environment concurrently (the same one-test-per-process isolation
-    // the suite's other env-mutating tests rely on).
+    // environment concurrently.
     unsafe { std::env::set_var(TRACE_VAR, "1") };
     let mode_with_var = drive_one_gate_read(&cfg, &env);
 

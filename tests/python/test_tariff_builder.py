@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from conftest import make_dwelling
+
 from hares import ElectricTariff, GasTariff, GasTariffBuilder, TariffBuilder
 
 
@@ -208,7 +209,7 @@ class TestFromDictRoundtrip:
 
         # The defect: non-finite values must raise, not silently default.
         for bad in (float("nan"), float("inf"), float("-inf")):
-            with pytest.raises(Exception):
+            with pytest.raises(ValueError):
                 ElectricTariff.from_dict(dict(base, minimum_charge=bad))
 
     def test_to_dict_has_expected_keys(self) -> None:

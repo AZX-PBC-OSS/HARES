@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from hares._hares import HaresSimulationError
 from hares import DwellingConfig, SimulationConfig, SteppableFleet
+from hares._hares import HaresSimulationError
 from hares._hares_types import FleetStepEntry
 
 ROOT = Path(__file__).resolve().parents[2]

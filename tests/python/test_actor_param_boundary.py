@@ -18,7 +18,6 @@ fixed boundaries already meet.
 """
 
 import pytest
-
 from conftest import make_dwelling
 
 # The fixture dwelling's heating equipment, the thermostat's target.

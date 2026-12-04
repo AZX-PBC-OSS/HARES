@@ -59,7 +59,6 @@ def build(config: Any, **kw: Any):
 def test_python_stepped_finish_equals_simulate() -> None:
     """96 steps then finish() equals simulate() on an identical dwelling:
     the reports' tables, the metrics and the health equal."""
-    from hares import Dwelling
 
     simulated = build(result_config())
     simulated_result = simulated.simulate()
@@ -81,7 +80,9 @@ def test_health_readable_with_no_reports_requested() -> None:
     warm-up outcome the config asked for. The live health needs no report."""
     from hares import SimulationConfig
 
-    dw = build(SimulationConfig(start_time="2023-01-01T00:00:00-07:00", duration=86400, time_res=900))
+    dw = build(
+        SimulationConfig(start_time="2023-01-01T00:00:00-07:00", duration=86400, time_res=900)
+    )
     for _ in range(10):
         dw.step()
 
@@ -127,7 +128,6 @@ def test_health_counts_clamped_gym_actions() -> None:
         )
 
     def make_dwelling():
-        from hares._hares import Dwelling as PyDwelling
 
         dw = PyDwelling.from_hpxml(
             hpxml=HPXML,
@@ -374,7 +374,6 @@ def test_file_report_table_raises_naming_destination(tmp_path) -> None:
 def test_stubs_cover_every_binding() -> None:
     """Every public name of hares._hares is in the stub file and every stub
     name exists."""
-    import hares
     import hares._hares as _hares
 
     def stub_names_of(tree: ast.Module) -> set[str]:
@@ -400,7 +399,9 @@ def test_stubs_cover_every_binding() -> None:
     missing_from_stub = module_names - stub_names
     assert missing_from_stub == set(), f"public classes missing from the stub: {missing_from_stub}"
     missing_from_module = {name for name in stub_names if not hasattr(_hares, name)}
-    assert missing_from_module == set(), f"stub names missing from the module: {missing_from_module}"
+    assert missing_from_module == set(), (
+        f"stub names missing from the module: {missing_from_module}"
+    )
 
 
 def stub_class_names() -> list[str]:
@@ -483,7 +484,11 @@ def test_stub_changes_are_listed() -> None:
     current = ast.parse((ROOT / "python/hares/_hares.pyi").read_text())
 
     def names_of(tree: ast.Module) -> set[str]:
-        return {node.name for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
+        return {
+            node.name
+            for node in tree.body
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+        }
 
     baseline_names = names_of(baseline)
     current_names = names_of(current)
@@ -513,14 +518,20 @@ def test_numeric_changes_name_existing_goldens() -> None:
     for line in section.splitlines():
         for token in line.replace(",", " ").split("`"):
             token = token.strip()
-            if token in manifests or (token.endswith(".golden.json") and token.removesuffix(".golden.json") in manifests):
+            if token in manifests or (
+                token.endswith(".golden.json")
+                and token.removesuffix(".golden.json") in manifests
+            ):
                 named.add(token)
         for manifest in manifests:
             if manifest in line:
                 named.add(manifest)
     assert named, "the numeric changes section names golden fixtures"
     for name in named:
-        assert (golden_dir / f"{name}.golden.json").exists() or (golden_dir / f"{name}.toml").exists(), (
+        assert (
+            (golden_dir / f"{name}.golden.json").exists()
+            or (golden_dir / f"{name}.toml").exists()
+        ), (
             f"the named golden {name} has no manifest"
         )
 

@@ -1,8 +1,8 @@
 """Shared structural protocols and type guards for HELICS Python bindings."""
 
 import math
-from typing import Any, Protocol
 import weakref
+from typing import Any, Protocol
 
 from typing_extensions import TypeIs  # typing.TypeIs is Python 3.13+
 

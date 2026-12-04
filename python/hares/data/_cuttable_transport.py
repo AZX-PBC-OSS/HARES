@@ -199,7 +199,7 @@ class CuttableTransport(httpx.BaseTransport):
         )
         assert isinstance(response.stream, Iterable)
         # httpcore types a response's extensions partly as an untyped dict.
-        extensions = cast("Mapping[str, Any]", getattr(response, "extensions"))
+        extensions = cast("Mapping[str, Any]", getattr(response, "extensions"))  # noqa: B009
         return httpx.Response(
             status_code=response.status,
             headers=response.headers,

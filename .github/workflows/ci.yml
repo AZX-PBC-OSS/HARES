@@ -7,155 +7,236 @@ on:
     branches: [main, initial-implementation]
   workflow_dispatch:
 
+# Least privilege by default. None of these jobs writes to the repository or
+# to pull requests, so every job inherits the read-only token; a job that
+# ever needs more must grant it explicitly rather than relying on the
+# default's wider grant.
+permissions:
+  contents: read
+
+# Cancel a superseded run only for pull requests. PRs share a group by number;
+# every push gets a commit-scoped group so a third push cannot cancel the older
+# pending push even though cancel-in-progress is false.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The six former single-script docs/version jobs collapsed into one fast
+  # job: each was a sub-minute shell script paying its own one-minute billed
+  # floor and runner spin-up on every push. The magic-config guard joins them
+  # so the Makefile target and CI run the same check.
+  static-checks:
+    name: "static checks (docs, version, magic config)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # The OCHRE commit-hash guard reads the vendored submodule.
+      - name: Init OCHRE submodule
+        run: git submodule update --init vendors/OCHRE
+      - name: Version sync
+        run: |
+          python3 scripts/check_version_sync.py
+          python3 scripts/check_version_sync.py --self-test
+      - name: Workspace lint inheritance
+        run: |
+          python3 scripts/check_workspace_lints.py
+          python3 scripts/check_workspace_lints.py --self-test
+      - name: Docs citation guards
+        run: |
+          bash scripts/check-energyplus-sections.sh
+          bash scripts/check-citations.sh
+          bash scripts/check-ashrae-chapters.sh
+          bash scripts/check-ashrae-edition.sh
+          bash scripts/check-ochre-commit.sh
+      - name: No magic config accessors in built-in equipment
+        run: make check-no-magic-config
+
   format:
     name: "cargo fmt --check"
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo fmt --check --all
+      - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
 
   clippy:
     name: "cargo clippy"
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          components: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --workspace --all-targets -F dst -- -D warnings
-      - run: cargo clippy --workspace --all-targets -F profiling -- -D warnings
-      - run: cargo clippy --workspace --all-targets -F observe -- -D warnings
-      - run: cargo clippy --workspace --all-targets -F observe,profiling -- -D warnings
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo clippy --workspace --all-targets --release -- -D warnings
-      - run: cargo clippy --workspace --all-targets --release -F dst -- -D warnings
-      - run: cargo clippy --workspace --all-targets --release -F observe -- -D warnings
+          shared-key: clippy
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -F dst -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -F profiling -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -F observe -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -F observe,profiling -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --release -F dst -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --release -F observe -- -D warnings
 
-  advisories:
-    name: "cargo deny advisories"
+  # The four supply-chain checks in one job. `make deny` is the same command
+  # the local gate runs, so a contributor reproduces CI exactly. It covers
+  # the root workspace, tools/panic_hook_gate and fuzz (separate workspaces
+  # with their own lockfiles) against the shared deny.toml.
+  deny:
+    name: "cargo deny (licenses, advisories, bans, sources)"
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@cargo-deny
-      - run: cargo deny --all-features check advisories
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-deny
+      - run: make deny
 
-  check-si-guard:
-    name: "SI guard (imperial unit markers)"
+  # Parser fuzzing smoke: each of the six targets gets a short libFuzzer run
+  # on nightly. cargo-fuzz drives nightly-only sanitizer flags and -Zbuild-std,
+  # so this job overrides the repo's pinned stable toolchain for its own cargo
+  # and installs nightly with rust-src. The locked preflight runs first because
+  # cargo-fuzz 0.13.2 rejects --locked; `make fuzz-quick FUZZ_SECONDS=15` runs
+  # the same deterministic checkpoint reachability tests and target loop the
+  # local gate does.
+  fuzz-smoke:
+    name: "fuzz smoke (nightly, 15s/target)"
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-nextest
-      - run: bash scripts/check-si-guard.sh
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nightly (rust-src for -Zbuild-std)
+        run: rustup toolchain install nightly --component rust-src --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-fuzz
+      - name: Locked dependency preflight
+        run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null
+      - name: Fuzz smoke
+        run: make fuzz-quick FUZZ_SECONDS=15
+      # -close_fd_mask=3 suppresses the fuzzer's own output, so a red smoke
+      # run must preserve the crashing input and the corpus that produced it.
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-smoke-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+      - name: Upload evolved corpus
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-smoke-corpus
+          path: fuzz/corpus-run
+          if-no-files-found: ignore
 
   build:
     name: "cargo build --release"
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     env:
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --workspace --release
-
-  docs-lint:
-    name: "docs: EnergyPlus section citations"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/check-energyplus-sections.sh
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build-release
+      - run: cargo build --workspace --release --locked
+      # The release profile's panic strategy is witnessed by a release-built
+      # binary: cargo ignores it for test-harness targets, and the standalone
+      # panic_hook_gate is its own workspace, so neither can see
+      # [profile.release]. Under panic = "abort" this aborts instead of
+      # catching and the step fails.
+      - name: "Release profile keeps unwinding panics"
+        run: cargo run --release --locked -p hares-fleet --example release_panic_witness
 
   docs-api:
     name: "docs: API docs build without warnings"
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: docs
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
-  docs-citations:
-    name: "docs: known erroneous citations"
+  check-si-guard:
+    name: "SI guard (imperial unit markers)"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/check-citations.sh
-
-  docs-ashrae-chapters:
-    name: "docs: ASHRAE chapter citations"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/check-ashrae-chapters.sh
-
-  docs-ashrae-edition:
-    name: "docs: ASHRAE HOF edition"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: bash scripts/check-ashrae-edition.sh
-
-  docs-ochre-hash:
-    name: "docs: OCHRE commit hash"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Init OCHRE submodule
-        run: git submodule update --init vendors/OCHRE
-      - run: bash scripts/check-ochre-commit.sh
-
-  check-version-sync:
-    name: "version sync (workspace crates vs pyproject)"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 scripts/check_version_sync.py
-      - run: python3 scripts/check_version_sync.py --self-test
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: si-guard
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-nextest
+      - run: bash scripts/check-si-guard.sh
 
   check-ocv:
     name: "OCV table synchronisation"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.13"
+          enable-cache: true
+      # uv builds the extension from an sdist unpacked outside the repository,
+      # where rust-toolchain.toml does not reach; export the pin so every
+      # cargo/maturin invocation uses the same compiler as CI's Rust jobs.
+      - name: Pin the toolchain for uv/maturin
+        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
       - run: bash scripts/check_ocv.sh
 
   check-ashrae-reference:
     name: "ASHRAE reference fixture sync"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.13"
+          enable-cache: true
+      - name: Pin the toolchain for uv/maturin
+        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
       - run: bash scripts/check_ashrae_reference.sh
 
   bench-check:
     name: "cargo bench --no-run"
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo bench --no-run --workspace
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bench-check
+      - run: cargo bench --no-run --workspace --locked
 
   bench-gate-selftest:
     name: "bench gate statistic self-test"
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # jq and bash only: the gate's statistic (median), its interleaved
       # pairing and its confirmation logic carry their own proof,
       # including the recorded false positive (a runner stall poisoning a
@@ -168,6 +249,7 @@ jobs:
   test:
     name: "cargo nextest run (${{ matrix.features }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       RUSTFLAGS: "-D warnings"
     strategy:
@@ -181,7 +263,7 @@ jobs:
           - features: profiling
             feature-flags: "-F profiling"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Init OCHRE submodule
         run: git submodule update --init vendors/OCHRE
       # The py_gym tests bind the system python and import numpy for their
@@ -192,8 +274,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-numpy
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-${{ matrix.features }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-nextest
       - name: List stray files (before)
         run: |
           mkdir -p target
@@ -207,7 +293,7 @@ jobs:
       # profile's 8 anyway, so removing the ci profile's line alone cannot
       # land). The counter probes hold process-wide mutexes and read
       # thread-local mirrors, so they are correct at any thread count.
-      - run: cargo nextest run --workspace --no-fail-fast --profile ci ${{ matrix.feature-flags }} --test-threads "$(nproc)"
+      - run: cargo nextest run --workspace --locked --no-fail-fast --profile ci ${{ matrix.feature-flags }} --test-threads "$(nproc)"
       - name: Copy JUnit report
         if: success() || failure()
         run: cp target/nextest/ci/nextest-results.xml target/nextest/ci/junit-${{ matrix.features }}.xml
@@ -220,7 +306,13 @@ jobs:
             echo "::error::the test run wrote files into the working tree"
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      # nextest does not run doctests, so the default lane runs them
+      # separately; the feature lanes' doctests build the same examples and
+      # would only add wall time.
+      - name: Doctests
+        if: matrix.features == 'default'
+        run: cargo test --doc --workspace --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
           name: nextest-results-${{ matrix.features }}
@@ -229,55 +321,71 @@ jobs:
   panic-hook-gate:
     name: "panic hook gate (feature matrix)"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       CARGO_TARGET_DIR: target/panic-hook-gate
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The gate is its own workspace with its own Cargo.lock, and its
+          # CARGO_TARGET_DIR is the repo-level target/panic-hook-gate, so the
+          # entry names both the lockfile root and that target directory
+          # (rust-cache resolves the target relative to the workspace root).
+          workspaces: |
+            . -> target
+            tools/panic_hook_gate -> ../../target/panic-hook-gate
+          shared-key: panic-hook-gate
       # The probe is its own workspace, so the main workspace's cargo
       # commands do not cover it: format and lint it here, then run both
       # feature arms. The absence arm is the regression witness (it fails
       # if the leaf's guard installs without the profiling feature).
       - run: cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
-      - run: cargo clippy --manifest-path tools/panic_hook_gate/Cargo.toml -- -D warnings
-      - run: cargo clippy --manifest-path tools/panic_hook_gate/Cargo.toml --features profiling -- -D warnings
+      - run: cargo clippy --manifest-path tools/panic_hook_gate/Cargo.toml --locked -- -D warnings
+      - run: cargo clippy --manifest-path tools/panic_hook_gate/Cargo.toml --features profiling --locked -- -D warnings
       - name: "Without the feature: the hook's machinery is absent"
-        run: cargo run --manifest-path tools/panic_hook_gate/Cargo.toml
+        run: cargo run --manifest-path tools/panic_hook_gate/Cargo.toml --locked
       - name: "With the feature: the hook's machinery is present"
-        run: cargo run --manifest-path tools/panic_hook_gate/Cargo.toml --features profiling
+        run: cargo run --manifest-path tools/panic_hook_gate/Cargo.toml --features profiling --locked
 
   golden:
     name: "frame_golden compare-all"
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: golden
       # The goldens are per-column bit digests, so they must be compared on
       # the rustc release they were captured with. rust-toolchain.toml owns
       # that pin: every job, here included, runs the version it names.
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo run --release -p frame_golden -- compare-all
-      - run: cargo run --release -p frame_golden -F dst -- compare-all
+      - run: cargo run --release --locked -p frame_golden -- compare-all
+      - run: cargo run --release --locked -F dst -p frame_golden -- compare-all
 
   python-test:
     name: "pytest (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: [test]
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The override tests read the OS-HPXML sample documents the vendored
       # reference carries (the HPXML's own samples, inputs the tests use
       # directly); without the submodule the paths do not exist.
       - name: Init OCHRE submodule
         run: git submodule update --init vendors/OCHRE
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --group dev --extra helics
-      - run: uv run maturin develop
+          enable-cache: true
+      - name: Pin the toolchain for uv/maturin
+        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
+      - run: uv sync --locked --group dev --extra helics
+      - run: uv run --locked maturin develop
       - name: List stray files (before)
         run: |
           mkdir -p target
@@ -285,7 +393,7 @@ jobs:
             ':(exclude).venv' ':(exclude)*__pycache__*' ':(exclude)*.pytest_cache*' \
             ':(exclude)*.ruff_cache*' ':(exclude)python/*/_hares*.so' \
             ':(exclude)test-results.xml' | sort > target/stray-before.txt
-      - run: uv run pytest -m "not slow and not ochre" --junitxml=test-results.xml
+      - run: uv run --locked pytest -m "not slow and not ochre" --junitxml=test-results.xml
       - name: Stray check
         run: |
           git status --porcelain --ignored --untracked-files=all -- . ':(exclude)target' \
@@ -296,7 +404,7 @@ jobs:
             echo "::error::the pytest run wrote files into the working tree"
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
           name: pytest-results-${{ matrix.python-version }}
@@ -305,8 +413,9 @@ jobs:
   pyright:
     name: "pyright"
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The vendored OCHRE reference is pyright's `ochre` import: the
       # execution environments point extraPaths at vendors/OCHRE (the
       # ochre extra installs the package's dependencies only), so the
@@ -314,34 +423,41 @@ jobs:
       # resolve.
       - name: Init OCHRE submodule
         run: git submodule update --init vendors/OCHRE
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: "3.13"
+          enable-cache: true
+      - name: Pin the toolchain for uv/maturin
+        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
       - run: uv sync --locked --all-extras --all-groups
+      # Ruff shares this job's uv environment; it gates alongside pyright.
+      - run: uv run --no-sync ruff check .
       - run: uv run --locked --all-extras --all-groups pyright
 
   ochre-python-test:
     name: "pytest OCHRE comparison (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: [test]
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Init OCHRE submodule
         run: git submodule update --init vendors/OCHRE
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --group dev --extra helics --group ochre --extra rl
-      - run: uv run maturin develop --release
+          enable-cache: true
+      - name: Pin the toolchain for uv/maturin
+        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
+      - run: uv sync --locked --group dev --extra helics --group ochre --extra rl
+      - run: uv run --locked maturin develop --release
       # --fail-on-skip (tests/python/skip_gate.py): an OCHRE install that
       # cannot run the comparison fails the job instead of skipping it.
-      - run: uv run pytest -m ochre -rxX --fail-on-skip --junitxml=test-results-ochre.xml
-      - uses: actions/upload-artifact@v4
+      - run: uv run --locked pytest -m ochre -rxX --fail-on-skip --junitxml=test-results-ochre.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
           name: pytest-ochre-results-${{ matrix.python-version }}
@@ -350,23 +466,26 @@ jobs:
   slow-python-test:
     name: "pytest slow (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [test]
     if: github.event_name == 'workflow_dispatch'
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Init OCHRE submodule
         run: git submodule update --init vendors/OCHRE
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --group dev --extra helics --group ochre
-      - run: uv run maturin develop
-      - run: uv run pytest -m "slow and not ochre" --junitxml=test-results-slow.xml
-      - uses: actions/upload-artifact@v4
+          enable-cache: true
+      - name: Pin the toolchain for uv/maturin
+        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
+      - run: uv sync --locked --group dev --extra helics --group ochre
+      - run: uv run --locked maturin develop
+      - run: uv run --locked pytest -m "slow and not ochre" --junitxml=test-results-slow.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
           name: pytest-slow-results-${{ matrix.python-version }}
@@ -375,25 +494,26 @@ jobs:
   coverage:
     name: "coverage"
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
+    timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Init OCHRE submodule
         run: git submodule update --init vendors/OCHRE
       - name: Install numpy for the py_gym tests
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq python3-numpy
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          components: llvm-tools-preview
+          shared-key: coverage
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-llvm-cov
       - name: Generate coverage
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lcov-info
           path: lcov.info
@@ -401,15 +521,30 @@ jobs:
   bench:
     name: "benchmark regression"
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
+    timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bench
+          # critcmp is cached below under a key that names its pinned version;
+          # rust-cache's own ${CARGO_HOME}/bin cache is keyed on the lockfile,
+          # so it would restore a stale critcmp after a version bump and the
+          # install guard below would then skip the new one.
+          cache-bin: false
+      # critcmp is pinned and cached rather than compiled from source on every
+      # PR: an unpinned `cargo install critcmp` re-resolves and rebuilds the
+      # tool on each run, and a newer critcmp export schema would silently
+      # change the gate's input.
+      - name: Cache critcmp
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cargo/bin/critcmp
+          key: critcmp-0.1.8-${{ runner.os }}
       - name: Install critcmp
-        run: cargo install critcmp --quiet
+        run: command -v critcmp >/dev/null || cargo install critcmp --version 0.1.8 --locked
       - name: Resolve baseline commit
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then

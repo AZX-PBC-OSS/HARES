@@ -1,10 +1,11 @@
-"""HELICS runner config helpers: the federate entries and the JSON configuration the external ``helics`` CLI consumes."""
+"""HELICS runner config helpers: the federate entries and the JSON configuration the
+external ``helics`` CLI consumes."""
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
-import shlex
 from typing import Any
 
 from .dwelling import federate_argument_names

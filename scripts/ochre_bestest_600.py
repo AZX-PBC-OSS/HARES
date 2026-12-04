@@ -68,10 +68,10 @@ _TESTS_PYTHON = _ROOT / "tests" / "python"
 if str(_TESTS_PYTHON) not in sys.path:
     sys.path.insert(0, str(_TESTS_PYTHON))
 
+import ochre.utils.units  # noqa: E402
 from ochre.Models.Envelope import Envelope  # noqa: E402
 from ochre.utils import envelope as env_utils  # noqa: E402
 from ochre.utils.schedule import import_weather, resample_and_reindex  # noqa: E402
-import ochre.utils.units  # noqa: E402
 from ochre_units import register_removed_units  # noqa: E402
 
 # OCHRE's infiltration model converts with a unit name pint 0.25 removed from
@@ -267,12 +267,13 @@ Window,WD,EXT,LIV
 # Assembly R Value = material-only R (without film resistances).
 # OCHRE adds film_r (0.9 for most boundaries) during lookup matching.
 # Since each boundary name has exactly one type, matching always succeeds.
-_BOUNDARY_TYPES_CSV = """\
-Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,Received From,Assembly R Value
-Exterior Wall,BESTEST600,,,,BESTEST,1.789
-Roof,BESTEST600,,,,BESTEST,2.994
-Floor,BESTEST600,,,,BESTEST,25.254
-"""
+_BOUNDARY_TYPES_CSV = (
+    "Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,"
+    "Received From,Assembly R Value\n"
+    "Exterior Wall,BESTEST600,,,,BESTEST,1.789\n"
+    "Roof,BESTEST600,,,,BESTEST,2.994\n"
+    "Floor,BESTEST600,,,,BESTEST,25.254\n"
+)
 
 # Material layers from 600.toml:
 #   Wall: 9mm wood siding (k=0.140, rho=530, cp=900)
@@ -285,17 +286,28 @@ Floor,BESTEST600,,,,BESTEST,25.254
 #          + 25mm wood (k=0.140, rho=530, cp=900)
 # Resistance = thickness / conductivity (m2-K/W)
 # Capacitance = thickness * density * specific_heat / 1000 (kJ/m2-K)
-_MATERIALS_CSV = """\
-Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,Material Name,Thickness (m),Conductivity (W/m-K),Density (kg/m^3),Specific Heat (kJ/kg-K),Resistance (m^2-K/W),Capacitance (kJ/m^2-K),Received From,Specific Heat (J/kg-K)
-Exterior Wall,BESTEST600,,,,BESTEST Wood Siding,0.009,0.140,530.0,0.900,0.064286,4.293,BESTEST,900
-Exterior Wall,BESTEST600,,,,BESTEST Wall Insulation,0.066,0.040,12.0,0.840,1.650000,0.665,BESTEST,840
-Exterior Wall,BESTEST600,,,,BESTEST Plasterboard,0.012,0.160,950.0,0.840,0.075000,9.576,BESTEST,840
-Roof,BESTEST600,,,,BESTEST Roof Wood,0.019,0.140,530.0,0.900,0.135714,9.063,BESTEST,900
-Roof,BESTEST600,,,,BESTEST Roof Insulation,0.1118,0.040,12.0,0.840,2.795000,1.127,BESTEST,840
-Roof,BESTEST600,,,,BESTEST Roof Board,0.010,0.160,950.0,0.840,0.062500,7.980,BESTEST,840
-Floor,BESTEST600,,,,BESTEST Floor Insulation,1.003,0.040,12.0,0.840,25.075000,10.110,BESTEST,840
-Floor,BESTEST600,,,,BESTEST Floor Wood,0.025,0.140,530.0,0.900,0.178571,11.925,BESTEST,900
-"""
+_MATERIALS_CSV = (
+    "Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,"
+    "Material Name,Thickness (m),Conductivity (W/m-K),Density (kg/m^3),"
+    "Specific Heat (kJ/kg-K),Resistance (m^2-K/W),Capacitance (kJ/m^2-K),Received From,"
+    "Specific Heat (J/kg-K)\n"
+    "Exterior Wall,BESTEST600,,,,BESTEST Wood Siding,0.009,0.140,530.0,0.900,0.064286,"
+    "4.293,BESTEST,900\n"
+    "Exterior Wall,BESTEST600,,,,BESTEST Wall Insulation,0.066,0.040,12.0,0.840,1.650000,"
+    "0.665,BESTEST,840\n"
+    "Exterior Wall,BESTEST600,,,,BESTEST Plasterboard,0.012,0.160,950.0,0.840,0.075000,"
+    "9.576,BESTEST,840\n"
+    "Roof,BESTEST600,,,,BESTEST Roof Wood,0.019,0.140,530.0,0.900,0.135714,9.063,BESTEST,"
+    "900\n"
+    "Roof,BESTEST600,,,,BESTEST Roof Insulation,0.1118,0.040,12.0,0.840,2.795000,1.127,"
+    "BESTEST,840\n"
+    "Roof,BESTEST600,,,,BESTEST Roof Board,0.010,0.160,950.0,0.840,0.062500,7.980,"
+    "BESTEST,840\n"
+    "Floor,BESTEST600,,,,BESTEST Floor Insulation,1.003,0.040,12.0,0.840,25.075000,"
+    "10.110,BESTEST,840\n"
+    "Floor,BESTEST600,,,,BESTEST Floor Wood,0.025,0.140,530.0,0.900,0.178571,11.925,"
+    "BESTEST,900\n"
+)
 
 
 def _compare_c_wall() -> None:
@@ -617,7 +629,9 @@ def _compare_to_bands(df: pd.DataFrame) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _build_schedule_for_year() -> tuple[pd.DataFrame, dict, dt.datetime, dt.timedelta, dt.timedelta]:
+def _build_schedule_for_year() -> tuple[
+    pd.DataFrame, dict, dt.datetime, dt.timedelta, dt.timedelta
+]:
     """The runner's schedule construction: the weather year, the location's
     film averages, the simulation start, the duration, and the time
     resolution. One construction path for the runner and the preflight

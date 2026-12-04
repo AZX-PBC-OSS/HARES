@@ -14,8 +14,8 @@ import re
 from typing import Any, cast
 
 import pytest
-
 from conftest import REMOVED_SITE_KEYWORD_MESSAGES, make_dwelling
+
 from hares import SimulationConfig, SiteLocationOverride
 
 START = "2019-01-01T00:00:00"

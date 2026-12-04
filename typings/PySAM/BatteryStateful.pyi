@@ -7,7 +7,6 @@ rejects. This stub models the BatteryStateful API the battery adapter uses.
 
 from typing import Protocol
 
-
 class _ParamsCell:
     Vnom_default: float
     resistance: float

@@ -1,7 +1,6 @@
 """Tests for equipment mutation API -- add, remove, replace, update equipment at runtime."""
 
 import pytest
-
 from conftest import make_dwelling
 
 
@@ -22,10 +21,6 @@ class TestAddEquipment:
 
     def test_add_battery_step_succeeds(self):
         from hares import Battery
-
-        dw = _make_dwelling()
-        # Take a baseline step without battery
-        baseline = dw.step()
 
         dw2 = _make_dwelling()
         bat = Battery("TestBat", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000)
@@ -445,7 +440,7 @@ class TestSetEquipmentLut:
 
 class TestMultipleMutations:
     def test_add_battery_and_pv_then_step(self):
-        from hares import Battery, PV
+        from hares import PV, Battery
 
         dw = _make_dwelling()
         dw.add_battery(Battery("Bat1", capacity_j=36000000))
@@ -459,7 +454,7 @@ class TestMultipleMutations:
         assert "timestamp" in result
 
     def test_add_then_remove_then_add_different(self):
-        from hares import Battery, PV
+        from hares import PV, Battery
 
         dw = _make_dwelling()
         dw.add_battery(Battery("Bat1", capacity_j=36000000))
@@ -511,7 +506,12 @@ class TestBatteryConfigParams:
         from hares import Battery
 
         dw = _make_dwelling()
-        bat = Battery("TestBat", capacity_j=36000000, standby_power_w=10.0, self_discharge_pct_per_day=0.05)
+        bat = Battery(
+            "TestBat",
+            capacity_j=36000000,
+            standby_power_w=10.0,
+            self_discharge_pct_per_day=0.05,
+        )
         dw.add_battery(bat)
         result = dw.step()
         assert "timestamp" in result
@@ -519,7 +519,12 @@ class TestBatteryConfigParams:
     def test_standby_and_self_discharge_getters(self):
         from hares import Battery
 
-        bat = Battery("B", capacity_j=36000000, standby_power_w=10.0, self_discharge_pct_per_day=0.05)
+        bat = Battery(
+            "B",
+            capacity_j=36000000,
+            standby_power_w=10.0,
+            self_discharge_pct_per_day=0.05,
+        )
         assert bat.standby_power_w == 10.0
         assert bat.self_discharge_pct_per_day == 0.05
 

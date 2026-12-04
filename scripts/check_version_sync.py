@@ -143,7 +143,8 @@ def self_test() -> bool:
             return False
 
     print(
-        "OK: self-test passed (the agreeing fixture passes, the mismatched fixture fails naming the crate)"
+        "OK: self-test passed (the agreeing fixture passes, the mismatched "
+        "fixture fails naming the crate)"
     )
     return True
 

@@ -75,6 +75,13 @@ ochre = [
 
 [tool.uv]
 default-groups = ["dev"]
+# Let a freshly published release age before it can enter the lockfile: the
+# hours after a publish are when a compromised maintainer account or build
+# pipeline is caught and the release pulled. 48 hours covers the usual
+# disclosure window while still taking security fixes within a couple of
+# days. Override per package with `exclude-newer-package` only for an
+# actively exploited advisory that needs the newest release immediately.
+exclude-newer = "48 hours"
 
 [tool.maturin]
 python-source = "python"
@@ -152,6 +159,34 @@ extraPaths = ["vendors/OCHRE", "tests/python"]
 [[tool.pyright.executionEnvironments]]
 root = "notebooks"
 extraPaths = ["vendors/OCHRE", "tests/python"]
+
+[tool.ruff]
+# Vendored OCHRE/EnergyPlus sources and the frozen parity fixtures are inputs,
+# not first-party code: linting them would either churn vendored files or fight
+# the recorded fixtures. Everything else (python/, scripts/, tests/, typings/,
+# notebooks/) is in scope.
+line-length = 100
+target-version = "py312"
+extend-exclude = ["vendors", "tests/fixtures"]
+
+[tool.ruff.lint]
+# The project's lint families: pycodestyle (E/W), pyflakes (F), isort (I),
+# flake8-bugbear (B), pyupgrade (UP), flake8-blind-except (BLE), and the
+# RUF022 `__all__` sort. The rule set is deliberately kept to families whose
+# findings are actionable here; a wider selection nobody fixes is worse than a
+# narrower one everyone does.
+select = ["E", "W", "F", "I", "B", "UP", "BLE", "RUF022"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["hares"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests that deliberately capture broad exceptions: thread workers record any
+# failure to re-raise it on the main thread, and federation teardown must not
+# mask the test's own error.
+"tests/python/test_helics_integration.py" = ["BLE001"]
+"tests/python/test_py_dwelling_integration.py" = ["BLE001"]
+"tests/python/test_resstock_data.py" = ["BLE001"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]

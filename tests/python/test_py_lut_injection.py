@@ -5,13 +5,12 @@ OCV tables, and UNeg tables can be injected into Battery and EV equipment
 from Python using multiple input formats.
 """
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from pathlib import Path
-
-from hares import Battery, ControlSignal, Dwelling, EV, LutType
-from hares import SimulationConfig
+from hares import EV, Battery, ControlSignal, Dwelling, LutType, SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -27,7 +26,17 @@ SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
 
 def _make_dwelling() -> Dwelling:
     """Create a minimal dwelling for LUT injection testing."""
-    dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60))
+    dw = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=3600,
+            time_res=60,
+        ),
+    )
     dw.initialize()
     return dw
 
@@ -269,18 +278,18 @@ class TestValidation:
         Battery("TestBat", capacity_j=36000000, ocv_table=[(0.0, 3.0)])
 
     def test_invalid_ocv_mismatched_lengths_raises(self):
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             Battery(
-            "TestBat",
-            capacity_j=36000000,
+                "TestBat",
+                capacity_j=36000000,
                 ocv_table={"soc": [0.0, 0.5], "voltage": [3.0]},
             )
 
     def test_invalid_ocv_non_increasing_soc_raises(self):
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError):
             Battery(
-            "TestBat",
-            capacity_j=36000000,
+                "TestBat",
+                capacity_j=36000000,
                 ocv_table=[(0.5, 3.6), (0.3, 3.4), (1.0, 4.2)],
             )
 
@@ -331,8 +340,20 @@ class TestLutBehavior:
             duration_s=300, time_res_s=60, start_time="2019-07-01T12:00:00"
         )
         dw.initialize()
-        bat_default = Battery("Default", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000, initial_soc=0.5)
-        bat_custom = Battery("Custom", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000, initial_soc=0.5)
+        bat_default = Battery(
+            "Default",
+            capacity_j=36000000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            initial_soc=0.5,
+        )
+        bat_custom = Battery(
+            "Custom",
+            capacity_j=36000000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            initial_soc=0.5,
+        )
         dw.add_battery(bat_default)
         dw.add_battery(bat_custom)
 

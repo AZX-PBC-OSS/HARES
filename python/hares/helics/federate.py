@@ -20,15 +20,15 @@ via the core init-string ``--timeout`` option; see
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import itertools
 import logging
 import os
 import socket
 import threading
 import time
-from typing import Any
 import weakref
+from collections.abc import Callable
+from typing import Any
 
 try:
     import helics
@@ -169,7 +169,9 @@ def core_init_string(core_type: str, broker_address: str, connect_timeout_s: flo
     return _core_init(core_type, broker_address, connect_timeout_s, port)
 
 
-def _core_init(core_type: str, broker_address: str, connect_timeout_s: float, port: int | None) -> str:
+def _core_init(
+    core_type: str, broker_address: str, connect_timeout_s: float, port: int | None
+) -> str:
     timeout = core_init_timeout_option(connect_timeout_s)
     if core_type in _IN_PROCESS_CORE_TYPES:
         return f"--broker={broker_address} {timeout}"
@@ -234,13 +236,18 @@ def create_value_federate(
                 # its connect returns, which then raises instead of failing.
                 connected, connect_error = False, exc
             if connected:
-                return helics.helicsCreateValueFederate(fed_name, federate_info(core_name, core_init))
+                return helics.helicsCreateValueFederate(
+                    fed_name, federate_info(core_name, core_init)
+                )
         except BaseException as failure:
             cleanup = _release(core)
             if cleanup is not None:
                 failure.add_note(f"releasing the failed core {core_name} also failed: {cleanup}")
             raise
-        not_connected = f"HELICS core '{core_name}' could not connect to the broker at {broker_address} ({core_init})"
+        not_connected = (
+            f"HELICS core '{core_name}' could not connect to the broker at "
+            f"{broker_address} ({core_init})"
+        )
         cleanup = _release(core)
         if cleanup is not None:
             # A core that may still hold its port proves no bind failure.
@@ -251,7 +258,8 @@ def create_value_federate(
             raise ConnectionError(not_connected) from connect_error
         taken.append(port)
         _LOG.warning(
-            "HELICS core %s could not bind port %d, which another process holds; retrying on a fresh port",
+            "HELICS core %s could not bind port %d, which another process holds; "
+            "retrying on a fresh port",
             core_name,
             port,
         )
@@ -292,7 +300,8 @@ def _release(core: HelicsCoreLike) -> helics.HelicsException | None:
     finalizer: weakref.finalize[..., object] | None = getattr(core, "_finalizer", None)
     if finalizer is None:
         _LOG.warning(
-            "The helics wrapper exposed no _finalizer for a failed core; leaving its handle to the wrapper to free"
+            "The helics wrapper exposed no _finalizer for a failed core; "
+            "leaving its handle to the wrapper to free"
         )
     elif not PYHELICS_FREE_GATE:
         _LOG.warning(
@@ -310,7 +319,9 @@ def _release(core: HelicsCoreLike) -> helics.HelicsException | None:
     return next((failure for failure in failures if failure is not None), None)
 
 
-def _release_step[**P](step: Callable[P, object], *args: P.args, **kwargs: P.kwargs) -> helics.HelicsException | None:
+def _release_step[**P](
+    step: Callable[P, object], *args: P.args, **kwargs: P.kwargs
+) -> helics.HelicsException | None:
     try:
         step(*args, **kwargs)
     except helics.HelicsException as exc:
@@ -445,7 +456,7 @@ def _abort_federate(fed: Any, fed_name: str) -> None:
                 fed.disconnect_async()
             elif hasattr(helics, "helicsFederateDisconnectAsync"):
                 helics.helicsFederateDisconnectAsync(fed)
-        except Exception:
+        except Exception:  # noqa: BLE001 - teardown after an abort must not raise
             # Expected when the federation is torn down while this call is
             # still blocked (e.g. "HELICS system failure" after the broker
             # disconnects); the federate is unusable after an abort anyway.

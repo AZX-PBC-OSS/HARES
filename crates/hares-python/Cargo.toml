@@ -56,3 +56,6 @@ frame_golden = { path = "../../tools/frame_golden" }
 # module: this dev-dependency turns the feature on for the test targets
 # alone (the extension module's production build keeps it out).
 hares-types = { workspace = true, features = ["profiling"] }
+
+[lints]
+workspace = true

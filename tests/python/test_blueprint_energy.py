@@ -1,14 +1,19 @@
 """Validate realistic energy consumption when swapping equipment types."""
 
-import pytest
 from typing import Any
+
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+
 from hares import (
-    Dwelling, DwellingBlueprint, GasFurnace, ASHPHeater, ASHPCooler,
-    AirConditioner, GasWaterHeater, HeatPumpWH, ElectricResistanceWH,
+    ASHPCooler,
+    ASHPHeater,
+    DwellingBlueprint,
+    ElectricResistanceWH,
     EndUse,
+    GasWaterHeater,
+    HeatPumpWH,
+    SimulationConfig,
 )
-from conftest import HPXML, SCHEDULE, WEATHER, HARES_DEFAULTS
-from hares import SimulationConfig
 
 # Run simulations long enough to see meaningful energy use (at least 10 simulation steps)
 DURATION_S = 3600  # 1 hour
@@ -34,7 +39,17 @@ def _make_blueprint(**kw: Any):
     ):
         if name in kw:
             sim[name] = kw.pop(name)
-    return DwellingBlueprint.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(**sim), **kw)
+    return DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            **sim,
+        ),
+        **kw,
+    )
 
 
 def _collect_step_powers(bp, max_steps=None):
@@ -87,13 +102,14 @@ def test_heat_pump_increases_electric_consumption_vs_gas_furnace():
     gas_furnace_gas = any(s["gas_power_w"] > 100 for s in gas_steps)
     hp_gas = any(s["gas_power_w"] > 100 for s in hp_steps)
     assert gas_furnace_gas, "Gas furnace should consume gas for heating"
-    assert not hp_gas, f"ASHP should not consume gas, but saw gas use: {[s['gas_power_w'] for s in hp_steps]}"
+    assert not hp_gas, (
+        f"ASHP should not consume gas, but saw gas use: {[s['gas_power_w'] for s in hp_steps]}"
+    )
 
 
 def test_swap_wh_to_hpwh_does_not_panic():
     """Remove existing water heater and add HPWH - must not crash and must consume electricity."""
     bp = _make_blueprint()
-    initial_names = bp.equipment_names()
 
     # Remove gas equipment (furnace + WH) and replace with electric to isolate WH energy
     bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING, EndUse.HVAC_COOLING, EndUse.WATER_HEATING])
@@ -205,7 +221,8 @@ def test_autosized_heat_pump_produces_reasonable_electric_load():
 
 
 def test_full_swap_gas_to_electric_does_not_panic():
-    """Full electrification: gas furnace+AC+WH → ASHP+HPWH. Must not panic and must consume electricity."""
+    """Full electrification: gas furnace+AC+WH → ASHP+HPWH. Must not panic and must
+    consume electricity."""
     bp = _make_blueprint()
     bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING, EndUse.HVAC_COOLING, EndUse.WATER_HEATING])
 
@@ -267,7 +284,9 @@ def test_results_dataframe_has_expected_columns():
     assert results is not None, "results() returned None"
     columns = list(results.columns)
     assert "Time" in columns, f"Missing Time column in {columns}"
-    assert "Total Electric Power (kW)" in columns, f"Missing Total Electric Power column in {columns}"
+    assert "Total Electric Power (kW)" in columns, (
+        f"Missing Total Electric Power column in {columns}"
+    )
 
 
 def test_gas_furnace_results_show_lower_electric_than_ashp():
@@ -300,7 +319,8 @@ def test_gas_furnace_results_show_lower_electric_than_ashp():
 
 
 def test_gas_wh_vs_electric_wh_energy_comparison():
-    """Electric resistance WH should increase peak electric draw over gas WH, and gas WH adds gas load."""
+    """Electric resistance WH should increase peak electric draw over gas WH, and
+    gas WH adds gas load."""
     # Use a long simulation so WHs have time to need reheat cycles
     DUR = 28800  # 8 hours
     TRES = 600
@@ -329,14 +349,18 @@ def test_gas_wh_vs_electric_wh_energy_comparison():
     # Electric WH should produce higher peak electric draw than gas WH
     gas_max_elec = max(s["net_electric_power_w"] for s in gas_steps)
     elec_max_elec = max(s["net_electric_power_w"] for s in elec_steps)
-    assert elec_max_elec > gas_max_elec, \
-        f"ERWH peak electric {elec_max_elec:.3f} kW not greater than gas WH peak {gas_max_elec:.3f} kW"
+    assert elec_max_elec > gas_max_elec, (
+        f"ERWH peak electric {elec_max_elec:.3f} kW not greater than "
+        f"gas WH peak {gas_max_elec:.3f} kW"
+    )
 
     # Gas WH dwelling should have higher average gas (furnace + gas WH > furnace only)
     gas_avg = sum(s["gas_power_w"] for s in gas_steps) / len(gas_steps)
     elec_gas_avg = sum(s["gas_power_w"] for s in elec_steps) / len(elec_steps)
-    assert gas_avg > elec_gas_avg, \
-        f"Gas WH gas avg {gas_avg:.0f} W not greater than ERWH dwelling gas avg {elec_gas_avg:.0f} W"
+    assert gas_avg > elec_gas_avg, (
+        f"Gas WH gas avg {gas_avg:.0f} W not greater than "
+        f"ERWH dwelling gas avg {elec_gas_avg:.0f} W"
+    )
 
     # Both dwellings should stay within reasonable bounds
     assert gas_max_elec < 15000.0, f"Gas WH peak electric {gas_max_elec:.1f} W unreasonably high"

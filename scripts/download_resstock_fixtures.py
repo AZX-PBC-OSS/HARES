@@ -3,8 +3,10 @@
 integration testing. Stores them in tests/fixtures/resstock/{version}/.
 
 Usage:
-  uv run python scripts/download_resstock_fixtures.py --bldg-ids 2,3,4 [--versions 2024.2,2025.1]
-  uv run python scripts/download_resstock_fixtures.py --stratified [--target 25] [--versions 2024.2,2025.1]
+  uv run python scripts/download_resstock_fixtures.py --bldg-ids 2,3,4 \
+      [--versions 2024.2,2025.1]
+  uv run python scripts/download_resstock_fixtures.py --stratified \
+      [--target 25] [--versions 2024.2,2025.1]
   uv run python scripts/download_resstock_fixtures.py --regenerate-manifest
 
 Each building downloads: home.xml, in.schedules.csv, and weather file.
@@ -112,7 +114,7 @@ def _retry_fetch_resstock_building(
                 cache_dir=None,
             )
             return bldg, retry_count
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - the retry loop classifies transient vs permanent
             if not _is_transient_error(exc):
                 log.error("  [%s] %s FAILED (non-transient): %s", version, bldg_name, exc)
                 return None, retry_count
@@ -425,7 +427,9 @@ def _verify_hpxml_equipment(hpxml_path: Path, dimensions: dict[str, str]) -> lis
 
     # Check heat pump water heater
     if dimensions.get("dimension") == "water_heater" and dimensions.get("value") == "heat pump":
-        wh_elements = root.findall(".//h:WaterHeatingSystem", ns) or root.findall(".//WaterHeatingSystem")
+        wh_elements = root.findall(".//h:WaterHeatingSystem", ns) or root.findall(
+            ".//WaterHeatingSystem"
+        )
         found_hpwh = False
         for wh in wh_elements:
             wtype = wh.find("h:WaterHeaterType", ns)
@@ -509,7 +513,10 @@ def main() -> None:
         "--bldg-ids",
         type=str,
         default=None,
-        help="Comma-separated building IDs to download (required unless --stratified or --regenerate-manifest)",
+        help=(
+            "Comma-separated building IDs to download (required unless "
+            "--stratified or --regenerate-manifest)"
+        ),
     )
     parser.add_argument(
         "--versions",
@@ -531,7 +538,10 @@ def main() -> None:
         "--target",
         type=int,
         default=25,
-        help="Target total building count for --stratified mode (default: 25, distributed across versions)",
+        help=(
+            "Target total building count for --stratified mode (default: 25, "
+            "distributed across versions)"
+        ),
     )
     args = parser.parse_args()
 
@@ -644,7 +654,9 @@ def main() -> None:
             bldg, retries = _retry_fetch_resstock_building(bldg_id, version, bldg_name)
             total_retries += retries
             if bldg is None:
-                failed.append({"bldg_name": bldg_name, "version": version, "reason": "download failed"})
+                failed.append(
+                    {"bldg_name": bldg_name, "version": version, "reason": "download failed"}
+                )
                 continue
 
             if not bldg.schedule_path.exists():
@@ -652,7 +664,13 @@ def main() -> None:
                     "  [%s] %s skipped — %s missing from ResStock data bundle",
                     version, bldg_name, bldg.schedule_path.name,
                 )
-                failed.append({"bldg_name": bldg_name, "version": version, "reason": f"schedule file '{bldg.schedule_path.name}' missing"})
+                failed.append(
+                    {
+                        "bldg_name": bldg_name,
+                        "version": version,
+                        "reason": f"schedule file '{bldg.schedule_path.name}' missing",
+                    }
+                )
                 continue
 
             # Verify source files against manifest before committing
@@ -693,7 +711,13 @@ def main() -> None:
                 log.error(
                     "  [%s] %s SKIPPED — SHA256 verification failed", version, bldg_name,
                 )
-                failed.append({"bldg_name": bldg_name, "version": version, "reason": "SHA256 verification failed"})
+                failed.append(
+                    {
+                        "bldg_name": bldg_name,
+                        "version": version,
+                        "reason": "SHA256 verification failed",
+                    }
+                )
                 continue
 
             dest_dir.mkdir(parents=True, exist_ok=True)

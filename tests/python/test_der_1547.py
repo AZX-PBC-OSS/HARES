@@ -15,6 +15,7 @@ state's end-to-end publication.
 from __future__ import annotations
 
 from conftest import make_dwelling
+
 from hares import PV
 
 
@@ -76,7 +77,7 @@ class TestDer1547Surface:
                     der_1547={"category": "II", "uv3_s": 5.0},
                 )
             )
-        except Exception as err:
+        except ValueError as err:
             assert "uv3_s" in str(err) or "unknown" in str(err).lower(), (
                 f"the error must name the offending key, got: {err}"
             )
@@ -95,8 +96,12 @@ class TestDer1547Surface:
                     der_1547={"category": "IV"},
                 )
             )
-        except Exception as err:
-            assert "IV" in str(err) or "unknown" in str(err).lower() or "variant" in str(err).lower(), (
+        except ValueError as err:
+            assert (
+                "IV" in str(err)
+                or "unknown" in str(err).lower()
+                or "variant" in str(err).lower()
+            ), (
                 f"the error must name the category, got: {err}"
             )
         else:

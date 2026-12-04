@@ -16,3 +16,9 @@ profiling = ["hares-types/profiling"]
 
 [dependencies]
 hares-types = { path = "../../crates/hares-types" }
+
+# This probe exists to witness the leaf's panic-hook install, not to reach
+# for unsafe itself: the crate forbids it outright rather than inheriting
+# the workspace's `deny`, so no justification can ever be added here.
+[lints.rust]
+unsafe_code = "forbid"

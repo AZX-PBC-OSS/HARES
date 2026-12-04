@@ -1,16 +1,10 @@
 [build]
 jobs = 8
 
-[profile.test]
-opt-level = 0
-debug = 0
-lto = false
-incremental = true
-codegen-units = 256
-
-[profile.dev]
-opt-level = 0
-debug = 0
-lto = false
-incremental = true
-codegen-units = 256
+# No [profile.dev]/[profile.test] blocks here on purpose: this file's profile
+# settings outrank the user's ~/.cargo/config.toml, and a committed
+# `incremental = true` there made sccache reject nearly every local compile
+# (it cannot cache incremental units). Leaving the profiles out lets a user's
+# `incremental = false` apply; the Makefile additionally pins
+# CARGO_INCREMENTAL=0 whenever sccache is on PATH. `debug = 0` lives in the
+# root Cargo.toml's [profile.dev], which [profile.test] inherits.

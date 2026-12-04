@@ -15,13 +15,20 @@ from __future__ import annotations
 
 import pytest
 from conftest import make_dwelling
+
 from hares import Battery
 
 
 def _battery_dwelling():
     dw = make_dwelling(duration_s=600, time_res_s=60)
     dw.add_battery(
-        Battery("Battery", capacity_j=10.0 * 3.6e6, max_charge_w=5000.0, max_discharge_w=500.0, initial_soc=0.6)
+        Battery(
+            "Battery",
+            capacity_j=10.0 * 3.6e6,
+            max_charge_w=5000.0,
+            max_discharge_w=500.0,
+            initial_soc=0.6,
+        )
     )
     return dw
 

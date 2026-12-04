@@ -13,12 +13,20 @@ import polars as pl
 
 from ._hares_types import (
     ActorTimingSummary as ActorTimingSummary,
+)
+from ._hares_types import (
     ArrowArrayExportable as ArrowArrayExportable,
+)
+from ._hares_types import (
     ArrowStreamExportable as ArrowStreamExportable,
+)
+from ._hares_types import (
     FleetStepEntry,
     ProfilingSummary,
-    StepResult,
     SteppableBuildError,
+    StepResult,
+)
+from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
 )
 
@@ -784,7 +792,11 @@ class Signal:
     def load_fraction(fraction: float) -> Signal: ...
     @staticmethod
     def power_limit(
-        *, target: str, max_power_w: float, ramp_rate_w_per_s: float | None = ..., priority: Priority | None = ...
+        *,
+        target: str,
+        max_power_w: float,
+        ramp_rate_w_per_s: float | None = ...,
+        priority: Priority | None = ...,
     ) -> Signal: ...
     @staticmethod
     def power_setpoint(
@@ -880,7 +892,11 @@ class DispatchRequest:
     ) -> DispatchRequest: ...
     @staticmethod
     def power_limit(
-        target: str, *, max_power_w: float, ramp_rate_w_per_s: float | None = ..., priority: Priority | None = ...
+        target: str,
+        *,
+        max_power_w: float,
+        ramp_rate_w_per_s: float | None = ...,
+        priority: Priority | None = ...,
     ) -> DispatchRequest: ...
     @staticmethod
     def power_setpoint(
@@ -2566,7 +2582,9 @@ class ScenarioSpec:
     @property
     def name(self) -> str: ...
     def sample(self, master_seed: int, scenario_id: int, bldg_id: int) -> dict[str, Any]: ...
-    def sample_overrides(self, master_seed: int, scenario_id: int, bldg_id: int) -> dict[str, Any]: ...
+    def sample_overrides(
+        self, master_seed: int, scenario_id: int, bldg_id: int
+    ) -> dict[str, Any]: ...
     def sample_record(
         self, master_seed: int, scenario_id: int, bldg_id: int
     ) -> ScenarioSample:
@@ -3471,7 +3489,9 @@ class Dwelling:
     def finish(self) -> RunResult: ...
     def health(self) -> RunHealth: ...
     def step(self) -> StepResult: ...
-    def apply_control(self, name: str, signal: ControlSignal, priority: Priority | None = ...) -> None: ...
+    def apply_control(
+        self, name: str, signal: ControlSignal, priority: Priority | None = ...
+    ) -> None: ...
     def add_actor(self, actor: Actor) -> None: ...
     def add_actor_by_name(
         self,
@@ -3645,7 +3665,9 @@ class CalibrationDwelling:
     and periods reproduce byte-identical IPC."""
     @classmethod
     def from_dwelling(cls, dwelling: Dwelling) -> CalibrationDwelling: ...
-    def attach_callback(self, report: str, fn: Callable[[BatchInfo, ArrowArrayExportable], None]) -> None:
+    def attach_callback(
+        self, report: str, fn: Callable[[BatchInfo, ArrowArrayExportable], None]
+    ) -> None:
         """Attaches the callable as the runs' batch callback, applied to
         every period's dwelling before its steps: the same attachment
         ``Dwelling.attach_callback`` performs. The report must be the

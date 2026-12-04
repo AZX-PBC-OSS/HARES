@@ -1,8 +1,8 @@
 """Tests for the battery product catalog."""
 
 import pytest
-from hares import Battery, BatteryProductId
 
+from hares import Battery, BatteryProductId
 
 PRODUCT_IDS = Battery.product_catalog()
 
@@ -100,8 +100,9 @@ class TestBatteryCatalogFactories:
         Uses July start to ensure cell temperature is above the 0°C charge
         lockout (Denver January ambient is -19°C which blocks charging).
         """
-        from hares import ControlSignal
         from conftest import make_dwelling
+
+        from hares import ControlSignal
 
         dw = make_dwelling(
             duration_s=300, time_res_s=60, start_time="2019-07-01T12:00:00"
@@ -201,8 +202,9 @@ class TestBatteryThermalBehavior:
         gives reliable margin without masking a broken heater (which would
         never cross 0 C at all: passive equilibrium equals ambient).
         """
-        from hares import ControlSignal
         from conftest import make_dwelling
+
+        from hares import ControlSignal
 
         dw = make_dwelling(
             duration_s=10800, time_res_s=60, start_time="2019-01-01T00:00:00"
@@ -238,8 +240,9 @@ class TestBatteryThermalBehavior:
         The IQ 5P has min_charge_temp_c=-20°C, so it should charge even in
         Denver January (-19°C) -- just at a derated rate.
         """
-        from hares import ControlSignal
         from conftest import make_dwelling
+
+        from hares import ControlSignal
 
         dw = make_dwelling(
             duration_s=3600, time_res_s=60, start_time="2019-01-01T00:00:00"

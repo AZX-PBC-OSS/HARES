@@ -10,7 +10,7 @@ from typing import Any
 
 import polars as pl
 
-from hares import Dwelling, DwellingBlueprint, SimulationConfig
+from hares._hares import Dwelling, DwellingBlueprint, SimulationConfig
 
 
 def _noop(_bp: DwellingBlueprint) -> None:
@@ -62,7 +62,7 @@ class SimulationPlan:
             **extra_kwargs,
         }
         if "reports" not in self._sim_kwargs:
-            from hares import Destination, ReportSpec, Selection
+            from hares._hares import Destination, ReportSpec, Selection
 
             self._sim_kwargs["reports"] = [
                 ReportSpec("frame", Selection.verbosity(verbosity), Destination.memory())

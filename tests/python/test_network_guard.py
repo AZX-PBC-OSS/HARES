@@ -10,20 +10,26 @@ from __future__ import annotations
 
 import _socket
 import os
+import shutil
 import socket
 import subprocess
 import sys
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 
 import offline_guard
 import pytest
 
 _REMOTE = ("192.0.2.1", 9)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_MAKE_CONTROL_ENV = ("MAKEFILES", "MAKEFLAGS", "GNUMAKEFLAGS")
 
 
 def _refused(probe: Callable[[], object]) -> list[str]:
-    with offline_guard.scope(allow_network=False) as attempts, pytest.raises(offline_guard.NetworkRefused):
+    with (
+        offline_guard.scope(allow_network=False) as attempts,
+        pytest.raises(offline_guard.NetworkRefused),
+    ):
         probe()
     return attempts
 
@@ -118,7 +124,15 @@ def test_a_python_child_inherits_the_refusal() -> None:
         ["-X", "dev", "-E", "-c", "pass"],
         ["-Wdefault", "-sS", "-c", "pass"],
     ],
-    ids=["isolated", "no-site", "ignore-environment", "clustered-with-c", "clustered", "after-X", "after-W"],
+    ids=[
+        "isolated",
+        "no-site",
+        "ignore-environment",
+        "clustered-with-c",
+        "clustered",
+        "after-X",
+        "after-W",
+    ],
 )
 def test_a_python_child_that_would_skip_the_refusal_is_not_started(options: list[str]) -> None:
     attempts = _refused(lambda: subprocess.run([sys.executable, *options], check=False))
@@ -138,7 +152,9 @@ def test_a_python_child_whose_flags_keep_the_refusal_is_started(options: list[st
 
 def test_a_python_child_given_an_environment_without_the_refusal_is_not_started() -> None:
     bare = {key: value for key, value in os.environ.items() if key != offline_guard.ENV_FLAG}
-    attempts = _refused(lambda: subprocess.run([sys.executable, "-c", "pass"], env=bare, check=False))
+    attempts = _refused(
+        lambda: subprocess.run([sys.executable, "-c", "pass"], env=bare, check=False)
+    )
     assert len(attempts) == 1
 
 
@@ -156,11 +172,16 @@ def test_a_local_command_runs(argv: list[str]) -> None:
 
 
 @pytest.mark.parametrize("argv", LOCAL_COMMAND_LINES)
-def test_another_program_under_a_local_command_line_is_not_started(argv: list[str], tmp_path: Path) -> None:
+def test_another_program_under_a_local_command_line_is_not_started(
+    argv: list[str], tmp_path: Path
+) -> None:
     impostor = tmp_path / argv[0]
     impostor.write_text("#!/bin/sh\n")
     impostor.chmod(0o755)
-    path_first = {**os.environ, "PATH": os.pathsep.join([str(tmp_path), os.environ.get("PATH", "")])}
+    path_first = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(tmp_path), os.environ.get("PATH", "")]),
+    }
 
     assert len(_refused(lambda: subprocess.run(argv, executable="/bin/echo", check=False))) == 1
     assert len(_refused(lambda: subprocess.run(argv, env=path_first, check=False))) == 1
@@ -171,12 +192,112 @@ def test_a_dynamic_section_read_of_more_than_one_file_is_not_started() -> None:
     assert len(_refused(lambda: subprocess.run(argv, check=False, capture_output=True))) == 1
 
 
+def test_make_allowlist_refuses_a_caller_selected_makefile(tmp_path: Path) -> None:
+    marker = tmp_path / "makefile-executed"
+    (tmp_path / "Makefile").write_text(f"$(shell touch {marker})\n", encoding="utf-8")
+
+    attempts = _refused(
+        lambda: subprocess.run(
+            ["make", "--no-print-directory", "-pn"],
+            cwd=tmp_path,
+            env={"PATH": "/usr/bin:/bin"},
+            check=False,
+            capture_output=True,
+        )
+    )
+
+    assert len(attempts) == 1
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("variable", _MAKE_CONTROL_ENV)
+def test_make_allowlist_refuses_make_control_environment(variable: str, tmp_path: Path) -> None:
+    marker = tmp_path / "environment-executed"
+    env = {"PATH": "/usr/bin:/bin"}
+    if variable == "MAKEFILES":
+        injection = tmp_path / "injection.mk"
+        injection.write_text(f"$(shell touch {marker})\n", encoding="utf-8")
+        env[variable] = str(injection)
+    else:
+        env[variable] = f"--eval=$(shell touch {marker})"
+
+    attempts = _refused(
+        lambda: subprocess.run(
+            ["make", "--no-print-directory", "-pn"],
+            cwd=_REPO_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+        )
+    )
+
+    assert len(attempts) == 1
+    assert not marker.exists()
+
+
+def test_make_allowlist_refuses_an_unaudited_parse_time_tool(tmp_path: Path) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    make = shutil.which("make", path="/usr/bin:/bin")
+    assert make is not None
+    (tools / "make").symlink_to(make)
+    marker = tmp_path / "sed-executed"
+    (tools / "sed").write_text(f'#!/bin/sh\nprintf executed > "{marker}"\n', encoding="utf-8")
+    (tools / "sed").chmod(0o755)
+
+    attempts = _refused(
+        lambda: subprocess.run(
+            ["make", "--no-print-directory", "-pn"],
+            cwd=_REPO_ROOT,
+            env={"PATH": str(tools)},
+            check=False,
+            capture_output=True,
+        )
+    )
+
+    assert len(attempts) == 1
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("injection", ["make-function", "shell-syntax"])
+def test_make_allowlist_refuses_executable_variable_values(
+    injection: str, tmp_path: Path
+) -> None:
+    marker = tmp_path / "variable-executed"
+    value = (
+        f"$(shell printf executed > {marker})"
+        if injection == "make-function"
+        else f'"; printf executed > {marker}; #'
+    )
+
+    attempts = _refused(
+        lambda: subprocess.run(
+            [
+                "make",
+                "--no-print-directory",
+                '--eval=show-env: ; @printf "%s" "$$RUSTUP_TOOLCHAIN"',
+                "show-env",
+            ],
+            cwd=_REPO_ROOT,
+            env={"PATH": "/usr/bin:/bin", "RUSTUP_TOOLCHAIN": value},
+            check=False,
+            capture_output=True,
+        )
+    )
+
+    assert len(attempts) == 1
+    assert not marker.exists()
+
+
 def test_any_other_subprocess_is_not_started() -> None:
     assert len(_refused(lambda: subprocess.run(["true"], check=False))) == 1
 
 
 def test_loopback_stays_open() -> None:
-    with offline_guard.scope(allow_network=False) as attempts, socket.create_server(("127.0.0.1", 0)) as server:
+    with (
+        offline_guard.scope(allow_network=False) as attempts,
+        socket.create_server(("127.0.0.1", 0)) as server,
+    ):
         port = server.getsockname()[1]
         with socket.create_connection(("127.0.0.1", port), timeout=5.0):
             pass
@@ -254,7 +375,9 @@ def _guarded_session(pytester: pytest.Pytester) -> None:
 
 
 @pytest.mark.parametrize("workers", ["0", "2"])
-def test_an_attempt_outside_any_test_fails_the_session(pytester: pytest.Pytester, workers: str) -> None:
+def test_an_attempt_outside_any_test_fails_the_session(
+    pytester: pytest.Pytester, workers: str
+) -> None:
     _guarded_session(pytester)
     pytester.makepyfile(test_import_time=_IMPORT_TIME_PROBE)
     result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-n", workers)
@@ -263,7 +386,9 @@ def test_an_attempt_outside_any_test_fails_the_session(pytester: pytest.Pytester
     assert "subprocess" not in result.stdout.str()
 
 
-def test_an_attempt_fails_the_test_that_made_it_even_when_swallowed(pytester: pytest.Pytester) -> None:
+def test_an_attempt_fails_the_test_that_made_it_even_when_swallowed(
+    pytester: pytest.Pytester,
+) -> None:
     _guarded_session(pytester)
     pytester.makepyfile(test_probes=_SESSION_PROBES)
     result = pytester.runpytest_inprocess("-p", "no:cacheprovider", "-p", "no:xdist")

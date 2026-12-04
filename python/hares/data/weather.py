@@ -14,7 +14,11 @@ from pathlib import Path
 
 from hares.data._checksum import (
     remove_cache_with_sidecar as _remove_cache_with_sidecar,
+)
+from hares.data._checksum import (
     validate_cache_integrity as _validate_cache_integrity,
+)
+from hares.data._checksum import (
     write_sha256_sidecar as _write_sha256_sidecar,
 )
 

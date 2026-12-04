@@ -1,10 +1,10 @@
 """Tests for Python-side simulation metrics exposure."""
 
 import math
-
-import pytest
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -14,7 +14,7 @@ HPXML_PV = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml")
 WEATHER = str(ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw")
 SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
 
-from hares import Dwelling, ReportSpec, RunMetrics, RunResult, SimulationConfig
+from hares import Dwelling, ReportSpec, RunMetrics, RunResult, SimulationConfig  # noqa: E402
 
 
 def _run_metrics(result: RunResult) -> RunMetrics:
@@ -55,7 +55,17 @@ def _base_config(
 
 class TestMetrics:
     def test_metrics_after_simulate(self):
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=_base_config(master_seed=0, verbosity=1))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=_base_config(
+                master_seed=0,
+                verbosity=1,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -112,7 +122,15 @@ class TestMetrics:
         )
 
     def test_metrics_repr_works(self):
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=1))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                verbosity=1,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -128,7 +146,18 @@ class TestMetrics:
         is None exactly when SimulationConfig.metrics is not requested."""
         from hares import SimulationConfig
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60, metrics=False))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                metrics=False,
+            ),
+        )
         dw.initialize()
 
         result = dw.simulate()
@@ -138,11 +167,31 @@ class TestMetrics:
         """The envelope loads compute at every verbosity and equal the
         high-verbosity values (the metrics' inputs resolve from the
         producer surface, not the reports' selected columns)."""
-        dw_low = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=_base_config(master_seed=0, verbosity=0))
+        dw_low = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=_base_config(
+                master_seed=0,
+                verbosity=0,
+            ),
+        )
         dw_low.initialize()
         low = _run_metrics(dw_low.simulate()).envelope_loads_kwh
 
-        dw_high = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=_base_config(master_seed=0, verbosity=6))
+        dw_high = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=_base_config(
+                master_seed=0,
+                verbosity=6,
+            ),
+        )
         dw_high.initialize()
         high = _run_metrics(dw_high.simulate()).envelope_loads_kwh
 
@@ -161,7 +210,15 @@ class TestMetrics:
         assert low.duct_loss_kwh == high.duct_loss_kwh
 
     def test_envelope_loads_present_at_high_verbosity(self, tmp_path):
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=6))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                verbosity=6,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -191,7 +248,15 @@ class TestMetrics:
         )
 
     def test_gas_energy_available_when_fuel_type_present(self):
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=1))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                verbosity=1,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -204,7 +269,15 @@ class TestMetrics:
             assert metrics.gas_energy.total_therms > 0
 
     def test_combined_total_energy_kwh(self):
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=1))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                verbosity=1,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -218,7 +291,15 @@ class TestMetrics:
 
     def test_total_energy_kwh_has_expected_properties(self):
         """Verify the renamed/added TotalEnergyKwh properties are accessible."""
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=1))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                verbosity=1,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -240,7 +321,15 @@ class TestMetrics:
 
         For a dwelling without PV, gross_pv_generation_kwh should be zero.
         """
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=1))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                verbosity=1,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -268,7 +357,17 @@ class TestMetrics:
         (kW)\" aggregate column, which is a pre-existing infrastructure gap
         (see T-0326 Known Limitations).
         """
-        dw = Dwelling.from_hpxml(HPXML_PV, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(start_time="2019-07-15T00:00:00Z", duration=86400, time_res=900))
+        dw = Dwelling.from_hpxml(
+            HPXML_PV,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(
+                start_time="2019-07-15T00:00:00Z",
+                duration=86400,
+                time_res=900,
+            ),
+        )
         dw.initialize()
         result = dw.simulate()
 
@@ -287,7 +386,11 @@ class TestMetrics:
         """RunResult.metrics is Some exactly when the run requested them:
         a config without metrics=True carries none, one with it computes."""
         dw = Dwelling.from_hpxml(
-            HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=_base_config(verbosity=0, metrics=False)
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=_base_config(verbosity=0, metrics=False),
         )
         dw.initialize()
         result = dw.simulate()

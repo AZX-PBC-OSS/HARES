@@ -1,0 +1,67 @@
+# Weekly parser fuzzing: a longer libFuzzer pass per target than the per-PR
+# smoke, with the crash artifacts and the evolved corpus uploaded on failure so
+# a finding is reproducible. It drives the same `make fuzz-quick` loop as the
+# local gate and the per-PR smoke, only with a larger per-target budget.
+
+name: Fuzz
+
+on:
+  schedule:
+    # Saturdays at 04:00 UTC.
+    - cron: "0 4 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A weekly schedule and a manual dispatch can both target the same commit: the
+# commit-scoped group makes the later run wait so the identical work is not
+# fuzzed twice on two runners, and cancel-in-progress stays false because a
+# pass cut short yields no corpus and no verdict. The job's timeout-minutes
+# bounds a stuck holder.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: "fuzz (nightly, 60s/target)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # cargo-fuzz drives nightly-only sanitizer flags and -Zbuild-std; the
+      # repository pins stable 1.99.0, so this job overrides the toolchain for
+      # its own cargo processes.
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install nightly (rust-src for -Zbuild-std)
+        run: rustup toolchain install nightly --component rust-src --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-fuzz
+      # cargo-fuzz 0.13.2 rejects --locked, so the Makefile's locked preflight
+      # proves the committed fuzz/Cargo.lock still resolves before fuzzing.
+      - name: Fuzz (60 s per target)
+        run: make fuzz-quick FUZZ_SECONDS=60
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+      - name: Upload evolved corpus
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-corpus
+          path: fuzz/corpus-run
+          if-no-files-found: ignore

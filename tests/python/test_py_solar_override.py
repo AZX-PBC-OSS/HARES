@@ -1,10 +1,12 @@
 """Tests for solar override API in PyDwelling."""
 
+from pathlib import Path
+from typing import Any, cast
+
 import numpy as np
 import polars as pl
 import pytest
-from pathlib import Path
-from typing import Any, cast
+
 from hares import SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +30,19 @@ class TestSurfaceIds:
     def test_surface_ids_returns_list_of_ints(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         ids = dw.surface_ids()
@@ -42,11 +56,22 @@ class TestSolarOverrideNumpy:
     def test_set_solar_override_zero_arrays_produces_zero_pv_output(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         surface_ids = dw.surface_ids()
-        n_surfaces = len(surface_ids)
         n_steps = 10
 
         data = {}
@@ -77,7 +102,19 @@ class TestSolarOverrideNumpy:
         from hares import Dwelling
 
         def make_dwelling():
-            dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+            dw = Dwelling.from_hpxml(
+                HPXML,
+                SCHEDULE,
+                WEATHER,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=42,
+                config=SimulationConfig(
+                    start_time="2019-01-01T00:00:00",
+                    duration=3600,
+                    time_res=60,
+                    master_seed=0,
+                ),
+            )
             dw.initialize()
             return dw
 
@@ -130,7 +167,19 @@ class TestSolarOverrideDataFrame:
     def test_set_solar_override_from_csv_via_dataframe(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         df = pl.read_csv(PVLIB_SOLAR_CSV)
@@ -148,7 +197,19 @@ class TestSolarOverrideParquet:
     def test_set_solar_override_from_parquet_file(self, tmp_path: Path):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         df = pl.read_csv(PVLIB_SOLAR_CSV)
@@ -169,14 +230,25 @@ class TestSolarOverrideClear:
     def test_clear_solar_override_restores_perez_model(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         dw.step()
         step_without_override = dw.step()
 
         surface_ids = dw.surface_ids()
-        n_surfaces = len(surface_ids)
         n_steps = 2
 
         data = {}
@@ -226,14 +298,26 @@ class TestSolarOverrideListOfDicts:
     def test_set_solar_override_from_list_of_dicts(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         surface_ids = dw.surface_ids()
         n_steps = 3
 
         data = []
-        for step_idx in range(n_steps):
+        for _step_idx in range(n_steps):
             step_data = []
             for sid in surface_ids:
                 step_data.append(
@@ -258,7 +342,19 @@ class TestSolarOverrideValidation:
     def test_invalid_input_raises_value_error(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         with pytest.raises(ValueError):
@@ -267,7 +363,19 @@ class TestSolarOverrideValidation:
     def test_invalid_dict_raises_value_error(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         with pytest.raises(ValueError):
@@ -276,14 +384,26 @@ class TestSolarOverrideValidation:
 
 class TestSolarOverridePVProduction:
     def test_solar_override_affects_thermal_gains(self):
-        from hares import Dwelling
         import numpy as np
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-07-15T12:00:00", duration=6 * 3600, time_res=3600,master_seed=0))
+        from hares import Dwelling
+
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-07-15T12:00:00",
+                duration=6 * 3600,
+                time_res=3600,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         surface_ids = dw.surface_ids()
-        n_surfaces = len(surface_ids)
 
         data_zero = {}
         for sid in surface_ids:
@@ -334,7 +454,19 @@ class TestSolarOverridePVProduction:
     def _summer_night_pv_dwelling():
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML_PV, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-07-15T00:00:00", duration=6 * 3600, time_res=3600,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML_PV,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-07-15T00:00:00",
+                duration=6 * 3600,
+                time_res=3600,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
         return dw
 
@@ -380,9 +512,21 @@ class TestSolarOverridePVProduction:
                     )
 
     def test_summer_daytime_with_pv_produces_negative_power(self):
-        from hares import Dwelling, PV
+        from hares import PV, Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-07-15T10:00:00", duration=6 * 3600, time_res=3600,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-07-15T10:00:00",
+                duration=6 * 3600,
+                time_res=3600,
+                master_seed=0,
+            ),
+        )
         pv = PV(name="roof_pv", capacity_w=10000, tilt=30.0, azimuth=180.0)
         dw.add_pv(pv)
         dw.initialize()

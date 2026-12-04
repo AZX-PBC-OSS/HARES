@@ -1,0 +1,3 @@
+timestamp,occupancy,setpoint_heating,setpoint_cooling
+2020-01-01 00:00:00+00:00,1.0,20.0,24.0
+2020-01-01 01:00:00+00:00,0.0,18.0,26.0

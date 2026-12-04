@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field as dataclass_field
+import tomllib
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, TypedDict, cast
-
-import tomllib
 
 try:
     import PySAM.BatteryStateful as _battery_sam
@@ -384,7 +384,10 @@ def extract_cell_params(
             degradation={**base["degradation"]},
         )
 
-    result = CellParams(params=cast(dict[str, Any], typed_params), metadata={"content_hash": content_hash, "cached": False})
+    result = CellParams(
+        params=cast(dict[str, Any], typed_params),
+        metadata={"content_hash": content_hash, "cached": False},
+    )
 
     if cache_dir is not None:
         cached_path = Path(cache_dir) / "cell_params.toml"

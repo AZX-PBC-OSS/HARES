@@ -47,16 +47,17 @@ OCHRE_SEED = 42
 # The ochre dependency group is required: tests/python/conftest.py collects
 # this module only in runs that select the ochre marker, where a broken OCHRE
 # import is a collection error, not a skip.
-import ochre as ochre_mod
+import ochre as ochre_mod  # noqa: E402
 
 # OCHRE's infiltration model converts with a unit name pint 0.25 removed from
 # the default registry; re-register it before any dwelling is built.
-from ochre.utils import units as ochre_unit_registry
+from ochre.utils import units as ochre_unit_registry  # noqa: E402
 
 register_removed_units(ochre_unit_registry.ureg)
 
-import pandas as pd
-from hares import SimulationConfig
+import pandas as pd  # noqa: E402
+
+from hares import SimulationConfig  # noqa: E402
 
 if ochre_mod.__version__ != EXPECTED_OCHRE_VERSION:
     pytest.fail(
@@ -186,7 +187,8 @@ def _divergence_detector(ochre_df: pd.DataFrame, hares_df: pl.DataFrame) -> None
 
     elapsed_min = found_step * TIME_RES_MIN
     print(
-        f"  First divergence > 5% at step {found_step} (t={elapsed_min} min, {elapsed_min // 60:02d}:{elapsed_min % 60:02d})"
+        f"  First divergence > 5% at step {found_step} "
+        f"(t={elapsed_min} min, {elapsed_min // 60:02d}:{elapsed_min % 60:02d})"
     )
     print(f"  Leading divergent column: {found_col}")
     print()
@@ -259,9 +261,22 @@ def ochre_48h() -> pd.DataFrame:
 @pytest.fixture(scope="module")
 def hares_48h(tmp_path_factory: pytest.TempPathFactory) -> pl.DataFrame:
     """Run HARES for 48h and return the per-step polars DataFrame."""
-    from hares import Destination, Dwelling as HaresDwelling, ReportSpec, Selection
+    from hares import Destination, ReportSpec, Selection
+    from hares import Dwelling as HaresDwelling
 
-    dwelling = HaresDwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time=START_HARES, time_res=TIME_RES_MIN * 60, duration=DURATION_H * 3600, master_seed=42, reports=[ReportSpec("frame", Selection.verbosity(8), Destination.memory())]))
+    dwelling = HaresDwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time=START_HARES,
+            time_res=TIME_RES_MIN * 60,
+            duration=DURATION_H * 3600,
+            master_seed=42,
+            reports=[ReportSpec("frame", Selection.verbosity(8), Destination.memory())],
+        ),
+    )
     dwelling.initialize()
     return dwelling.simulate().reports[0].table()
 
@@ -337,7 +352,8 @@ TRACE_WORST_6H_C = 1.7965
 TRACE_MEAN_48H_C = 0.3678
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
-# numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared assembly R now sets the
+# numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
+# assembly R now sets the
 # LUT layers' resistance and the overnight divergence tightened,
 # 1.3706 to 1.2309 C (the mean moved inside its margin, 0.3823 to 0.3753).
 # Re-captured 2026-10-17 for the defrost consolidation: the penalty is
@@ -454,7 +470,8 @@ def test_48h_thermal_trace(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> 
         time_str = f"{elapsed_min // 60:02d}:{elapsed_min % 60:02d}"
         delta = h_temp[step] - o_temp[step]
         print(
-            f"  {step:>5}  {time_str:>6}  {o_temp[step]:>10.3f}  {h_temp[step]:>10.3f}  {delta:>+8.3f}"
+            f"  {step:>5}  {time_str:>6}  {o_temp[step]:>10.3f}  "
+            f"{h_temp[step]:>10.3f}  {delta:>+8.3f}"
         )
 
     print()
@@ -636,7 +653,9 @@ def test_solar_peak(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> None:
 
     if not ratios:
         pytest.fail("No sampled step in the solar peak window carries more than 10 W")
-    check_record("mean window solar gain ratio HARES/OCHRE", float(np.mean(ratios)), SOLAR_MEAN_RATIO)
+    check_record(
+        "mean window solar gain ratio HARES/OCHRE", float(np.mean(ratios)), SOLAR_MEAN_RATIO
+    )
     check_record("worst window solar gain relative error", worst_rel_err, SOLAR_WORST_REL_ERR)
 
     if violations:

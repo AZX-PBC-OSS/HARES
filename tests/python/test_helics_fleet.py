@@ -13,7 +13,10 @@ import pytest
 
 # These tests use in-process fakes (no HELICS networking), so any hang is a
 # logic bug; the thread method also catches blocking inside C extensions.
-pytestmark = [pytest.mark.timeout(60, method="thread"), pytest.mark.usefixtures("restore_helics_modules")]
+pytestmark = [
+    pytest.mark.timeout(60, method="thread"),
+    pytest.mark.usefixtures("restore_helics_modules"),
+]
 
 
 class _FakePublication:
@@ -644,7 +647,14 @@ def test_helics_fleet_per_dwelling_voltage_topics_length_validated(
 class _MultiGrantFederate(_FakeFederate):
     """Fake federate that returns a predefined sequence of granted times."""
 
-    def __init__(self, fed_name: str, fedinfo: Any, log: list[tuple[Any, ...]], *, grant_sequence: list[float] | None = None) -> None:
+    def __init__(
+        self,
+        fed_name: str,
+        fedinfo: Any,
+        log: list[tuple[Any, ...]],
+        *,
+        grant_sequence: list[float] | None = None,
+    ) -> None:
         super().__init__(fed_name, fedinfo, log)
         self._grant_sequence = list(grant_sequence or [])
         self._grant_idx = 0
@@ -684,7 +694,16 @@ def test_helics_fleet_multi_rate_grants_only_steps_at_requested_time(
     orchestrator.run()
 
     assert fleet._step_count == 2
-    assert multi_fed.requested_times == [60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 120.0, fake_helics.HELICS_TIME_MAXTIME]
+    assert multi_fed.requested_times == [
+        60.0,
+        60.0,
+        60.0,
+        60.0,
+        60.0,
+        60.0,
+        120.0,
+        fake_helics.HELICS_TIME_MAXTIME,
+    ]
 
     fed = fake_helics.last_fed
     assert fed is not None
@@ -1594,7 +1613,15 @@ def test_fleet_update_mask_shows_subscription_receipts(
     orchestrator._sub_voltage_all.push_double(0.95)
     assert orchestrator._sub_control is not None
     orchestrator._sub_control.push_string(
-        json.dumps({"HVAC": {"type": "ThermalSetpoint", "heating_setpoint_c": 20.0, "cooling_setpoint_c": 24.0}})
+        json.dumps(
+            {
+                "HVAC": {
+                    "type": "ThermalSetpoint",
+                    "heating_setpoint_c": 20.0,
+                    "cooling_setpoint_c": 24.0,
+                }
+            }
+        )
     )
     orchestrator._read_subscriptions()
     assert orchestrator.get_diagnostic_row()["helics_update_mask"] == 0b11

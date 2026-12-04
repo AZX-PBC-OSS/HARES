@@ -37,3 +37,6 @@ tempfile = { workspace = true }
 # profiling-gated module: this dev-dependency turns the feature on for
 # the test targets alone.
 hares-types = { workspace = true, features = ["profiling"] }
+
+[lints]
+workspace = true

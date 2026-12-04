@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-from concurrent.futures import Future, ThreadPoolExecutor, wait
 import contextvars
 import dataclasses
 import enum
@@ -16,6 +15,7 @@ import urllib.request
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,15 +23,19 @@ from typing_extensions import TypeIs  # typing.TypeIs is Python 3.13+
 
 from hares.data._checksum import (
     remove_cache_with_sidecar as _remove_cache_with_sidecar,
+)
+from hares.data._checksum import (
     validate_cache_integrity as _validate_cache_integrity,
+)
+from hares.data._checksum import (
     write_sha256_sidecar as _write_sha256_sidecar,
 )
 
 if TYPE_CHECKING:
     import httpx
+    import polars as pl
 
     from hares.data._cuttable_transport import Connections
-    import polars as pl
 
 log = logging.getLogger(__name__)
 
@@ -68,13 +72,21 @@ def _is_mapping(value: object) -> TypeIs[dict[str, Any]]:
     return isinstance(value, dict)
 
 
-class ResStockVersion(str, enum.Enum):
+class ResStockVersion(enum.StrEnum):
     V2024_1 = "2024.1"
     V2024_2 = "2024.2"
     V2025_1 = "2025.1"
 
+    def __str__(self) -> str:
+        # Keep the qualified member name used before the StrEnum migration.
+        return f"{type(self).__name__}.{self.name}"
 
-class WeatherFormat(str, enum.Enum):
+    def __format__(self, format_spec: str) -> str:
+        # StrEnum otherwise formats the raw value for non-empty format specs.
+        return enum.Enum.__format__(self, format_spec)
+
+
+class WeatherFormat(enum.StrEnum):
     """Weather file format for ResStock buildings."""
 
     EPW = "epw"
@@ -82,6 +94,14 @@ class WeatherFormat(str, enum.Enum):
 
     CSV = "csv"
     """Simplified 8-column CSV from OEDI S3 (dry bulb, RH, wind, solar only)."""
+
+    def __str__(self) -> str:
+        # Keep the qualified member name used before the StrEnum migration.
+        return f"{type(self).__name__}.{self.name}"
+
+    def __format__(self, format_spec: str) -> str:
+        # StrEnum otherwise formats the raw value for non-empty format specs.
+        return enum.Enum.__format__(self, format_spec)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -387,7 +407,7 @@ def _download_with_retry(
         try:
             _try_download(url, dest)
             return
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - retry wraps any transport failure; the retry policy classifies it
             _raise_if_cancelled()
             _wait_before_retry(_next_retry_delay(exc, attempt, max_attempts, url))
 
@@ -886,7 +906,9 @@ def _weight_column(df: pl.DataFrame) -> str | None:
     return "weight" if "weight" in df.columns else None
 
 
-def _missing_weight_column_error(metadata_path: str | Path, df: pl.DataFrame) -> ResStockMetadataError:
+def _missing_weight_column_error(
+    metadata_path: str | Path, df: pl.DataFrame
+) -> ResStockMetadataError:
     """The error for a metadata parquet with no weight column: it names the
     parquet and the columns searched."""
     return ResStockMetadataError(
@@ -1106,10 +1128,10 @@ def _fetch_fleet(
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
         futures = [pool.submit(fetch, bid) for bid in bldg_ids]
-        for bid, future in zip(bldg_ids, futures):
+        for bid, future in zip(bldg_ids, futures, strict=True):
             try:
                 results.append(_result_interruptibly(future))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - one building's fetch failure must not abort the fleet
                 log.error("ResStock building %d skipped: %s: %s", bid, type(exc).__name__, exc)
     except BaseException:
         cancelled.set()
@@ -1205,7 +1227,7 @@ def fetch_resstock_fleet(
 
     selected_ids: list[int] = df[id_col].to_list()
     weights: dict[int, float] = {}
-    for bid, w in zip(df[id_col].to_list(), df[weight_col].to_list()):
+    for bid, w in zip(df[id_col].to_list(), df[weight_col].to_list(), strict=True):
         weights[int(bid)] = float(w)
 
     base_cache = cache_dir if cache_dir is not None else _default_cache_dir()

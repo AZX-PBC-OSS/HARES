@@ -5,15 +5,15 @@ These helpers centralize broker startup details used by GridLAB-D + HARES runs.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import logging
 import os
 import random
 import socket
 import threading
 import time
-from typing import Any
 import weakref
+from collections.abc import Callable
+from typing import Any
 
 from ._types import validate_timeout
 
@@ -64,7 +64,10 @@ def create_broker(
         >>> config = generate_cosim_config(
         ...     [
         ...         FederateConfig(name="gridlabd", exec_command="gridlabd feeder.glm"),
-        ...         FederateConfig(name="house_1", exec_command=f"python run_house.py --broker=localhost:{broker_port}"),
+        ...         FederateConfig(
+        ...             name="house_1",
+        ...             exec_command=f"python run_house.py --broker=localhost:{broker_port}",
+        ...         ),
         ...     ]
         ... )
         >>> wait_for_broker(broker)
@@ -96,7 +99,7 @@ def create_broker(
                 core_type=core_type,
                 port=allocate_ephemeral_port(),
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any bind failure is retried on a fresh port
             last_error = exc
     raise RuntimeError("Unable to create broker on an ephemeral port") from last_error
 
@@ -159,7 +162,7 @@ def _broker_identity(broker: Any) -> str:
     ):
         try:
             value = getter()
-        except Exception:
+        except Exception:  # noqa: BLE001 - probing optional handle attributes; keep trying
             continue
         if value:
             return value
@@ -194,7 +197,7 @@ def destroy_broker(broker: helics.HelicsBroker) -> None:
                 _broker_identity(broker),
             )
             _count_teardown_failure()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - teardown must not raise; a held port is logged instead
         _LOG.error(
             "The broker %s failed to disconnect: %s. It may keep running and hold its port pair",
             _broker_identity(broker),
@@ -239,7 +242,7 @@ def get_broker_port(broker: helics.HelicsBroker) -> int:
     for getter in address_getters:
         try:
             address = getter()
-        except Exception:
+        except Exception:  # noqa: BLE001 - probing optional address getters; keep trying
             continue
         parsed = _parse_port_from_address(address)
         if parsed is not None:

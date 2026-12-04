@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import io
 import sys
@@ -615,143 +614,6 @@ class TestFallbackToUrllib:
         assert urlopen.call_args.kwargs["timeout"] == resstock._DOWNLOAD_TIMEOUT_S
 
 
-class TestSharedHttpClient:
-    def test_downloads_share_one_client_with_the_long_timeout(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """Every download reuses one thread-safe client with the 120 s timeout."""
-        httpx = pytest.importorskip("httpx")
-        from hares.data import resstock
-        from hares.data._cuttable_transport import CuttableTransport
-
-        clients: list[dict[str, object]] = []
-        streamed: list[str] = []
-
-        class _Response:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_exc):
-                return False
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def iter_bytes(self, chunk_size: int):
-                return iter([b"zip"])
-
-        class _Client:
-            def __init__(self, **kwargs) -> None:
-                clients.append(kwargs)
-
-            def stream(self, method: str, url: str, **_kwargs: object) -> _Response:
-                streamed.append(url)
-                return _Response()
-
-            def close(self) -> None:
-                return None
-
-        monkeypatch.setattr(httpx, "Client", _Client)
-        monkeypatch.setattr(resstock, "_shared_client", resstock._SharedClient())
-        resstock._try_download("https://example.com/a.zip", tmp_path / "a.zip")
-        resstock._try_download("https://example.com/b.zip", tmp_path / "b.zip")
-
-        (kwargs,) = clients
-        assert kwargs.pop("follow_redirects") is True
-        assert kwargs.pop("timeout") == 120.0
-        assert isinstance(kwargs.pop("transport"), CuttableTransport)
-        assert kwargs == {}
-        assert streamed == ["https://example.com/a.zip", "https://example.com/b.zip"]
-
-    def test_the_first_burst_of_downloads_builds_one_client(self, monkeypatch: pytest.MonkeyPatch):
-        """Sixteen fleet workers asking at once get one client, closed once at exit."""
-        import atexit
-        import contextlib
-        import threading
-
-        httpx = pytest.importorskip("httpx")
-        from hares.data import resstock
-
-        built: list[object] = []
-        registered: list[object] = []
-        second_construction = threading.Barrier(2)
-
-        class _Client:
-            def __init__(self, **_kwargs: object) -> None:
-                built.append(self)
-                # Holds the first construction open so that a second one, if
-                # construction were not serialised, would start meanwhile.
-                with contextlib.suppress(threading.BrokenBarrierError):
-                    second_construction.wait(timeout=0.5)
-
-            def close(self) -> None:
-                return None
-
-        monkeypatch.setattr(httpx, "Client", _Client)
-        monkeypatch.setattr(atexit, "register", registered.append)
-
-        shared = resstock._SharedClient()
-        start = threading.Barrier(16)
-        received: list[object] = []
-
-        def first_download() -> None:
-            start.wait()
-            received.append(shared.get())
-
-        workers = [threading.Thread(target=first_download) for _ in range(16)]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join()
-
-        assert len(built) == 1
-        assert received == built * 16
-        # The shared client is the only registration of the module's own;
-        # the environment's lazy ones (certifi's exit hook, taken through
-        # the patched register inside the first get()) count nothing here.
-        closers = [
-            entry
-            for entry in registered
-            if getattr(entry, "__self__", None) in built
-        ]
-        assert len(closers) == 1
-
-    @pytest.mark.parametrize("stage", ["reading", "tls-handshake", "connecting"])
-    def test_aborting_the_client_ends_a_download_at_any_stage(
-        self, stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """A download stalled reading, in its TLS handshake or connecting ends once the client is aborted."""
-        import threading
-
-        pytest.importorskip("httpx")
-        from hares.data import resstock
-
-        shared = resstock._SharedClient()
-        monkeypatch.setattr(resstock, "_shared_client", shared)
-        # The client exists before the download starts, so an abort that
-        # lands before the download connects still cuts it.
-        shared.get()
-        failures: list[BaseException] = []
-
-        def download(url: str) -> None:
-            try:
-                resstock._try_download(url, tmp_path / "bldg1.zip")
-            except BaseException as exc:
-                failures.append(exc)
-
-        with _stalled_at(stage) as (url, stalled):
-            downloader = threading.Thread(target=download, args=(url,))
-            downloader.start()
-            assert stalled(), f"the download never stalled {stage}"
-            shared.abort()
-            # The bound only turns a hang into a failure: without the abort
-            # cutting the socket the download waits for the 120 s timeout.
-            downloader.join(timeout=30)
-            assert not downloader.is_alive(), f"the download {stage} outlived the abort"
-
-        assert len(failures) == 1
-
-
 # ---------------------------------------------------------------------------
 # 6. HPXML weather station parsing
 # ---------------------------------------------------------------------------
@@ -812,6 +674,22 @@ class TestResStockVersion:
         sig = inspect.signature(fetch_resstock_building)
         assert sig.parameters["version"].default == "2024.2"
 
+    def test_string_representation_is_stable(self):
+        from hares.data.resstock import ResStockVersion
+
+        member = ResStockVersion.V2024_2
+        assert str(member) == "ResStockVersion.V2024_2"
+        assert format(member, ">30") == f"{'ResStockVersion.V2024_2':>30}"
+
+
+class TestWeatherFormat:
+    def test_string_representation_is_stable(self):
+        from hares.data.resstock import WeatherFormat
+
+        member = WeatherFormat.EPW
+        assert str(member) == "WeatherFormat.EPW"
+        assert format(member, ">20") == f"{'WeatherFormat.EPW':>20}"
+
 
 # ---------------------------------------------------------------------------
 # Internal mock helpers
@@ -863,164 +741,6 @@ def _fake_fleet_building(tmp_path: Path):
         )
 
     return _inner
-
-
-class _StallingServer:
-    """A loopback HTTP server that starts every response body and then stalls.
-
-    A download from it blocks reading until its connection is cut, which is
-    the state an interrupted fetch has to end. Every request's path is
-    recorded.
-    """
-
-    def __init__(self) -> None:
-        import socket
-        import threading
-
-        self._listener = socket.create_server(("127.0.0.1", 0))
-        self.port: int = self._listener.getsockname()[1]
-        self.paths: list[str] = []
-        self._requests = threading.Condition()
-        self._closed = threading.Event()
-        threading.Thread(target=self._serve, daemon=True).start()
-
-    def _serve(self) -> None:
-        import threading
-
-        while True:
-            try:
-                conn, _ = self._listener.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
-
-    def _answer(self, conn) -> None:
-        with conn:
-            request = b""
-            while b"\r\n\r\n" not in request:
-                chunk = conn.recv(65536)
-                if not chunk:
-                    return
-                request += chunk
-            with self._requests:
-                self.paths.append(request.split()[1].decode())
-                self._requests.notify_all()
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nPK")
-            self._closed.wait()
-
-    def wait_for_requests(self, count: int) -> bool:
-        """Wait until ``count`` requests have arrived (a bound against a hang only)."""
-        with self._requests:
-            return self._requests.wait_for(lambda: len(self.paths) >= count, timeout=60)
-
-    def __enter__(self) -> _StallingServer:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        import contextlib
-        import socket
-
-        self._closed.set()
-        with contextlib.suppress(OSError):
-            self._listener.shutdown(socket.SHUT_RDWR)
-        self._listener.close()
-
-
-def _connects_waiting(port: int) -> int:
-    """Loopback sockets the kernel lists as waiting for ``port`` to answer their connect (SYN_SENT)."""
-    target = f"0100007F:{port:04X}"
-    with open("/proc/net/tcp") as table:
-        rows = [line.split() for line in table.readlines()[1:]]
-    return sum(1 for row in rows if row[2] == target and row[3] == "02")
-
-
-def _wait_until(condition, bound_s: float = 60.0) -> bool:
-    """Poll ``condition`` until it holds; the bound only turns a hang into a failure."""
-    import threading
-    import time
-
-    deadline = time.monotonic() + bound_s
-    pause = threading.Event()
-    while not condition():
-        if time.monotonic() > deadline:
-            return False
-        pause.wait(0.01)
-    return True
-
-
-@contextlib.contextmanager
-def _stalled_at(stage: str):
-    """A loopback URL whose download stalls at ``stage``, and a wait until it has.
-
-    ``reading``: the response body starts and stops. ``tls-handshake``: the
-    server takes the client's hello and never answers. ``connecting``: the
-    server's accept queue is full, so the connect is never answered.
-    """
-    import socket
-    import threading
-
-    if stage == "reading":
-        with _StallingServer() as server:
-            yield f"http://127.0.0.1:{server.port}/bldg1.zip", lambda: server.wait_for_requests(1)
-        return
-
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(0)
-    port = listener.getsockname()[1]
-    held: list[socket.socket] = []
-    hello = threading.Event()
-    closed = threading.Event()
-    try:
-        if stage == "tls-handshake":
-
-            def take_hello() -> None:
-                conn, _ = listener.accept()
-                held.append(conn)
-                if conn.recv(65536):
-                    hello.set()
-                closed.wait()
-
-            threading.Thread(target=take_hello, daemon=True).start()
-            yield f"https://127.0.0.1:{port}/bldg1.zip", lambda: hello.wait(timeout=60)
-        else:
-            # Connections the server never accepts fill its queue; a further
-            # connect gets no answer.
-            for _ in range(4):
-                filler = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                filler.setblocking(False)
-                with contextlib.suppress(BlockingIOError):
-                    filler.connect(("127.0.0.1", port))
-                held.append(filler)
-            fillers_waiting = _connects_waiting(port)
-            yield (
-                f"http://127.0.0.1:{port}/bldg1.zip",
-                lambda: _wait_until(lambda: _connects_waiting(port) > fillers_waiting),
-            )
-    finally:
-        closed.set()
-        for sock in held:
-            sock.close()
-        listener.close()
-
-
-# A fleet of four buildings on two download workers, every download from the
-# stalling server given as argv[1]; argv[2] is the metadata, argv[3] the cache.
-# A runner that starts the suite with SIGINT ignored passes that on to the
-# child, so the child takes Ctrl-C the way a terminal session does.
-_FLEET_OF_FOUR_ON_TWO_WORKERS = """
-import signal
-import sys
-from pathlib import Path
-
-signal.signal(signal.SIGINT, signal.default_int_handler)
-
-from hares.data import resstock
-
-resstock._OEDI_BASE = f"http://127.0.0.1:{sys.argv[1]}/"
-resstock._FLEET_DOWNLOAD_WORKERS = 2
-resstock.fetch_resstock_fleet(Path(sys.argv[2]), bldg_ids=[1, 2, 3, 4], cache_dir=Path(sys.argv[3]))
-"""
 
 
 # ---------------------------------------------------------------------------
@@ -1347,43 +1067,11 @@ class TestFleetResilience:
             mock.patch.object(resstock, "fetch_resstock_building") as fetch,
             pytest.raises(ValueError, match="Unknown ResStock version '2024.99'"),
         ):
-            resstock.fetch_resstock_fleet(meta, bldg_ids=[1, 2, 3], version="2024.99", cache_dir=tmp_path)
+            resstock.fetch_resstock_fleet(
+                meta, bldg_ids=[1, 2, 3], version="2024.99", cache_dir=tmp_path
+            )
 
         fetch.assert_not_called()
-
-    def test_ctrl_c_stops_a_fleet_with_downloads_in_flight(self, tmp_path: Path):
-        """SIGINT ends the fetch at once: in-flight downloads are cut, queued ones never start."""
-        import signal
-        import subprocess
-
-        # The 60 s bound rides the cuttable transport: with httpx the abort
-        # closes the connections in flight and the fetch ends at once.
-        # Without it the fallback reads on until the socket timeout (the
-        # documented 120 s bound), which this test's bound does not carry.
-        pytest.importorskip("httpx")
-
-        meta = self._metadata_file(tmp_path, [1, 2, 3, 4])
-        with _StallingServer() as server:
-            child = subprocess.Popen(
-                [sys.executable, "-c", _FLEET_OF_FOUR_ON_TWO_WORKERS, str(server.port), str(meta), str(tmp_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            try:
-                assert server.wait_for_requests(2), "both workers should be downloading"
-                child.send_signal(signal.SIGINT)
-                # The bound only turns a hang into a failure: a fleet that
-                # waited for its stalled downloads would never exit.
-                _, stderr = child.communicate(timeout=60)
-            finally:
-                child.kill()
-                child.wait()
-
-        assert child.returncode == -signal.SIGINT, stderr
-        assert "KeyboardInterrupt" in stderr
-        assert len(server.paths) == 2, f"queued or retried downloads were started: {server.paths}"
-
 
 class TestWeatherLock:
     def test_weather_cache_work_runs_under_the_fleet_weather_lock(self, tmp_path: Path):

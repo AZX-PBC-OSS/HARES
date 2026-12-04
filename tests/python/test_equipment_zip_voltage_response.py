@@ -26,8 +26,8 @@ These tests pin the observable contract:
 from pathlib import Path
 
 import pytest
-
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
+
 from hares import SimulationConfig
 
 
@@ -123,7 +123,7 @@ class TestRealPowerZipApplicability:
             "Electric Resistance Water Heater": ((1.0, 0.0, 0.0), False),
         }
         zip_dicts: dict[str, dict] = {}
-        for name, (row, as_fitted) in class_rows.items():
+        for name, (row, _as_fitted) in class_rows.items():
             zip_dict = dw.equipment_zip(name)
             assert zip_dict is not None, f"{name} must expose a ZIP dict"
             assert zip_dict["real_power_zip_applies"] is True, (
@@ -361,7 +361,19 @@ class TestScheduleDataIntegrity:
         bad_schedule.write_text("\n".join(lines) + "\n")
 
         with pytest.raises(Exception) as excinfo:
-            Dwelling.from_hpxml(HPXML, str(bad_schedule), WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=600, time_res=60,master_seed=0))
+            Dwelling.from_hpxml(
+                HPXML,
+                str(bad_schedule),
+                WEATHER,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=42,
+                config=SimulationConfig(
+                    start_time="2019-01-01T00:00:00",
+                    duration=600,
+                    time_res=60,
+                    master_seed=0,
+                ),
+            )
         message = str(excinfo.value)
         assert "non-finite" in message, (
             f"the rejection must name the defect, got: {message}"
@@ -407,7 +419,19 @@ class TestZipDataIntegrity:
         zip_toml.write_text(corrupted)
 
         with pytest.raises(Exception) as excinfo:
-            Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(defaults), bldg_id=42, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=600, time_res=60,master_seed=0))
+            Dwelling.from_hpxml(
+                HPXML,
+                SCHEDULE,
+                WEATHER,
+                defaults=str(defaults),
+                bldg_id=42,
+                config=SimulationConfig(
+                    start_time="2019-01-01T00:00:00",
+                    duration=600,
+                    time_res=60,
+                    master_seed=0,
+                ),
+            )
         message = str(excinfo.value).lower()
         assert "non-finite" in message, (
             f"the rejection must name the defect, got: {excinfo.value}"
@@ -433,7 +457,20 @@ class TestZipDataIntegrity:
         from hares import Dwelling
 
         with pytest.raises(Exception) as excinfo:
-            Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, overrides={"Indoor Lighting": {"zip": {"v0": 1e-320}}}, config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=600, time_res=60,master_seed=0))
+            Dwelling.from_hpxml(
+                HPXML,
+                SCHEDULE,
+                WEATHER,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=42,
+                overrides={"Indoor Lighting": {"zip": {"v0": 1e-320}}},
+                config=SimulationConfig(
+                    start_time="2019-01-01T00:00:00",
+                    duration=600,
+                    time_res=60,
+                    master_seed=0,
+                ),
+            )
         message = str(excinfo.value).lower()
         assert "v0" in message, (
             f"the rejection must name the offending field, got: {excinfo.value}"
@@ -478,7 +515,7 @@ class TestDeepSagSteppedResponse:
             names = list(tel_nominal.equipment()["names"])
             powers_nominal = list(tel_nominal.equipment()["power_w"])
             powers_sag = list(tel_sag.equipment()["power_w"])
-            for name, p_nominal, p_sag in zip(names, powers_nominal, powers_sag):
+            for name, p_nominal, p_sag in zip(names, powers_nominal, powers_sag, strict=True):
                 if name != "Indoor Lighting" or p_nominal == 0.0:
                     continue
                 # The same raw draw (bit-identical across the two runs),
@@ -509,7 +546,7 @@ class TestDeepSagShapes:
 
     def _equipment_powers(self, dw):
         tel = dw.telemetry().equipment()
-        return dict(zip(list(tel["names"]), list(tel["power_w"])))
+        return dict(zip(list(tel["names"]), list(tel["power_w"]), strict=True))
 
     def test_resistance_water_heater_element_draws_v_squared_over_r(self):
         """F1's witness: the element's draw evaluates its pure-impedance
@@ -571,7 +608,7 @@ class TestDeepSagShapes:
             "identically-seeded dwellings must run the refrigerator in the "
             "same steps"
         )
-        for a, b, c, d in zip(draws[0.5], draws[0.7], draws[0.85], draws[1.0]):
+        for a, b, c, d in zip(draws[0.5], draws[0.7], draws[0.85], draws[1.0], strict=True):
             assert _f64_bits(a) == _f64_bits(b), (
                 "the refrigerator's draws at 0.5 and 0.7 pu must agree "
                 "bitwise (the row held at its stationary point below the "

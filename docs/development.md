@@ -105,6 +105,19 @@ compile but produces optimised binaries. Runtime validation is disabled
 unless you explicitly re-enable it (see [Feature Flags](#feature-flags)
 below).
 
+The root `Cargo.toml`'s `[profile.release]` adds `strip = "symbols"`,
+`lto = "thin"` and `codegen-units = 1`. Two consequences for the local
+workflow: a release artifact carries no symbol table, so `RUST_BACKTRACE=1`,
+`rust-gdb` and `perf report` show addresses instead of function names (use a
+debug build when you need a symbolicated stack), and a release rebuild
+re-links every crate's bitcode, so it stays the slower side of the loop. The
+three settings are gated on the `frame_golden` bitwise digests, as the
+comment at the block records; `panic` stays at its `"unwind"` default because
+PyO3 and the fleet's per-dwelling `catch_unwind` both need it. CI's release
+build witnesses that setting with
+`cargo run --release --locked -p hares-fleet --example release_panic_witness`,
+which aborts the step if a release build cannot catch a panic.
+
 ```bash
 cargo build              # debug — fast compile, unoptimised, validation enabled
 cargo build --release    # release — slower compile, optimised, validation disabled
@@ -123,50 +136,174 @@ comparing against OCHRE.
 
 ### `.cargo/config.toml` — Build & Test Optimizations
 
-The workspace ships a `.cargo/config.toml` tuned for fast iteration
-and low disk pressure. Every setting is explained below.
+The workspace ships a deliberately minimal `.cargo/config.toml`:
 
 ```toml
 [build]
 jobs = 8
-rustc-wrapper = "sccache"
 ```
 
-**`jobs = 8`** — limits parallel `rustc` invocations to 8 (out of 16
-cores). Keeps CPU usage around 50% and prevents SSD overheating from
-thousands of simultaneous file writes. Bump to 12 for CI, drop to 4
-on a hot laptop.
+**`jobs = 8`** — limits parallel `rustc` invocations to 8. Keeps CPU usage
+moderate and prevents SSD overheating from thousands of simultaneous file
+writes. Bump to 12 for CI, drop to 4 on a hot laptop.
 
-**`rustc-wrapper = "sccache"`** — routes all compilation through
-[sccache](https://github.com/mozilla/sccache), a shared compiler cache.
-Cached artifacts survive `cargo clean` and are shared across worktrees.
-Install it once: `brew install sccache` (macOS) or
-`cargo install sccache` (other platforms).
+The file carries no `[profile.dev]`/`[profile.test]` blocks. Profile settings
+in this file outrank the user's `~/.cargo/config.toml`, and a committed
+`incremental = true` there defeats [sccache](https://github.com/mozilla/sccache)
+(it cannot cache incremental units). The non-default profile settings live in
+the root `Cargo.toml` instead: `debug = 0` in `[profile.dev]`, which
+`[profile.test]` inherits, and the release optimizations in the
+`[profile.release]` block above:
 
 ```toml
 [profile.dev]
-opt-level = 0
 debug = 0
-lto = false
-incremental = true
-codegen-units = 256
 ```
 
-**`[profile.dev]`** is inherited by `[profile.test]` (both use it).
+**`debug = 0`** — no debug info. Dramatically reduces object file size and
+linking time; stack traces on panic still work (just without line numbers).
+Drop to `debug = 1` temporarily if you need line numbers in a backtrace.
 
-| Setting | Value | Why |
-|---------|-------|-----|
-| `opt-level = 0` | No optimization | Fastest compilation — the edit/compile/run loop depends on this |
-| `debug = 0` | No debug info | Dramatically reduces object file size and linking time. Stack traces on panic still work (just no line numbers). Drop to `debug = 1` temporarily if you need line numbers in a backtrace |
-| `lto = false` | No link-time optimization | LTO is expensive and provides no benefit at `opt-level = 0` |
-| `incremental = true` | Re-use unchanged compilation units | Avoids recompiling unchanged code across runs |
-| `codegen-units = 256` | Max codegen parallelism per crate | Rust's default for debug profiles; maximizes within-crate parallelism in the codegen/LLVM phase |
+### sccache
 
-**When to override these:**
-- Need line numbers in panics: `cargo nextest run --profile test-debug` (define a `[profile.test-debug]` with `debug = 1`)
-- Need release-speed tests: `cargo nextest run --release`
-- SSD is overheating: `export CARGO_BUILD_JOBS=4`
-- Cache isn't working: `sccache -s` shows stats; `sccache --zero-stats` resets
+`make` routes all compilation through
+[sccache](https://github.com/mozilla/sccache) when it is on `PATH` — a shared
+compiler cache whose artifacts survive `cargo clean` and are shared across
+worktrees and target directories. The Makefile sets `RUSTC_WRAPPER=sccache`,
+`CARGO_INCREMENTAL=0`, and `SCCACHE_CACHE_SIZE=5G`. The wrapper and cache cap
+are overridable from the environment; the incremental pin deliberately wins
+over a caller's environment because incremental units are not cacheable. All
+wiring is skipped when sccache is not installed. Install it once:
+`brew install sccache` (macOS) or
+`cargo install sccache` (other platforms).
+
+- `sccache --show-stats` shows hit/miss counts and cache size.
+- `sccache --zero-stats` resets the counters.
+- `SCCACHE_CACHE_SIZE` caps the on-disk cache (the Makefile default is `5G`).
+
+If a run reports `Non-cacheable: incremental`, compilation is running with
+incremental state on: run the build through `make` (which pins
+`CARGO_INCREMENTAL=0`) or set `CARGO_INCREMENTAL=0` in the environment.
+
+### Makefile targets
+
+`make` is the canonical task runner. The pre-PR gate is `make check`
+(`lint` + `test`):
+
+| Target | What it runs |
+|--------|--------------|
+| `make check` | `lint` + `test` — the full pre-PR gate |
+| `make install` | `uv sync --locked --all-extras --all-groups` (builds the extension, installs every gate's deps) |
+| `make dev` | `uv sync --locked --all-extras --all-groups --reinstall-package hares-py` (rebuild after Rust edits) |
+| `make lint` | version sync, workspace lint policy, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, ruff, pyright |
+| `make test` | `test-rust` + `test-py` |
+| `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
+| `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
+| `make fmt` | `cargo fmt` across the workspace, `tools/panic_hook_gate` and `fuzz` |
+| `make check-version` | `python3 scripts/check_version_sync.py` |
+| `make check-workspace-lints` | `python3 scripts/check_workspace_lints.py` (every member inherits the root `unsafe_code` policy) |
+| `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features`, `tools/panic_hook_gate` and `fuzz`) |
+| `make bench` | `cargo bench --workspace --locked` |
+| `make fuzz-quick` | locked preflight, the deterministic checkpoint reachability tests, then a 30 s libFuzzer run per target |
+| `make fuzz` | one `FUZZ_TARGET` with no time bound (default `parse_hpxml`, run until interrupted) |
+
+The test runner is `cargo nextest run` when `cargo-nextest` is on `PATH`,
+falling back to `cargo test` otherwise. nextest's `fail-fast`,
+`slow-timeout`, and `test-threads` policy lives in `.config/nextest.toml`,
+which `cargo test` ignores.
+
+### Supply-chain checks
+
+`make deny` runs [cargo-deny](https://embarkstudios.github.io/cargo-deny/) over
+all four checks — licenses, advisories, bans and sources — against the root
+workspace (`--all-features`), the separate `tools/panic_hook_gate` workspace,
+and the standalone `fuzz` workspace, all governed by the shared `deny.toml`.
+It is the same command CI runs, so a local run reproduces the gate exactly.
+
+`deny.toml` allows a permissive licence set (MIT, NCSA, Apache-2.0, the LLVM
+exception, BSD-2/3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0) with a single
+crate-scoped exception for `tzf-dist`, which ships its Natural Earth
+timezone polygons under ODbL-1.0. `NCSA` is the LLVM libFuzzer runtime's
+licence, reached only by the standalone `fuzz` workspace. Advisories that are
+accepted rather than fixed carry a written exposure analysis and a revisit
+trigger; a yanked crate fails the check outright. Duplicate dependency
+versions are reported as warnings, and wildcard requirements are denied
+(publishable runtime path requirements carry versions; the private
+`tools/panic_hook_gate`, dev-only `frame_golden` and standalone `fuzz` path
+edges are exempt).
+
+### Workspace lint policy
+
+Root `Cargo.toml` owns the one Rust lint policy — `[workspace.lints.rust]
+unsafe_code = "deny"` — and every member opts in with `[lints] workspace =
+true`. Each justified `unsafe` site carries an inline `#[expect(unsafe_code,
+reason = "...")]` naming its soundness invariant, so the compiler retires the
+exception (`unfulfilled_lint_expectations`) when the code changes. The
+standalone `tools/panic_hook_gate` workspace forbids `unsafe` outright.
+`make check-workspace-lints` (part of `make lint`) fails a member that drops
+the inheritance, and CI runs its self-test so the rejection is proven.
+
+### Python lint policy
+
+`pyproject.toml` owns the Ruff configuration: `line-length = 100`,
+`target-version = "py312"`, `extend-exclude = ["vendors", "tests/fixtures"]`,
+and the `E`, `W`, `F`, `I`, `B`, `UP`, `BLE`, `RUF022` families with `hares`
+as the isort first-party package. The only `per-file-ignores` are the scoped
+`BLE001` entries for tests that deliberately capture broad exceptions; a
+production catch-all boundary carries a narrow inline `# noqa` instead.
+`make lint` and CI's `pyright` job both run
+`uv run --no-sync ruff check .`.
+
+### Parser fuzzing
+
+The `fuzz/` directory is a standalone Cargo workspace (excluded from the root
+`Cargo.toml`) with six [libFuzzer](https://llvm.org/docs/LibFuzzer.html)
+targets over HARES's untrusted inputs: `parse_hpxml`, `parse_weather`,
+`parse_schedule_csv`, `parse_urdb`, `parse_config_toml`, and
+`checkpoint_decode`. Seed corpora live under `fuzz/corpus/<target>/`; crash
+and timeout reproducers land in `fuzz/artifacts/<target>/` (gitignored). The
+TMY3 and PSM3 seeds symlink to the repository's existing full-year fixtures so
+their record-count gates and inner parsers are reachable; the weather target's
+`FUZZ_WEATHER_MAX_LEN` (2 MB) accommodates those inputs without enlarging the
+other targets' default limit.
+
+`cargo-fuzz` builds with nightly-only sanitizer flags and `-Zbuild-std`, so
+the Makefile's `fuzz-quick`/`fuzz` recipes override the repository's pinned
+`RUSTUP_TOOLCHAIN` for cargo-fuzz's own cargo processes. `cargo-fuzz 0.13.2`
+rejects `--locked`, so both `make fuzz-quick` and the CI jobs run a
+dependency-resolving locked preflight (`cargo metadata --locked … --manifest-path
+fuzz/Cargo.toml`, without `--no-deps`) against the committed `fuzz/Cargo.lock`
+first. Install `cargo-fuzz` and a nightly toolchain with `rust-src` to run it
+locally:
+
+```bash
+rustup toolchain install nightly --component rust-src
+cargo install cargo-fuzz --locked
+make fuzz-quick                    # ~30 s per target plus the deterministic tests
+make fuzz FUZZ_TARGET=parse_weather  # unbounded, run until interrupted
+```
+
+`make fuzz-quick` also runs `fuzz/tests/checkpoint_reachability.rs`, which
+proves the `checkpoint_decode` target reaches the inner JSON and postcard
+decoders behind valid SHA-256/CRC32 frames and that corrupt or truncated
+frames return a typed `Err`. CI runs a 15 s-per-target smoke on every push and
+pull request (`fuzz-smoke` in `ci.yml`); `.github/workflows/fuzz.yml` runs a
+60 s-per-target pass weekly and uploads the artifacts and evolved corpus on
+failure.
+
+### Manual-only maintenance scripts
+
+`scripts/check_os_hpxml_tables.sh` regenerates the OpenStudio-HPXML station
+tables under `crates/hares-input/data` and fails if the committed copies
+differ. It fetches the pinned upstream CSVs over live HTTPS
+(`raw.githubusercontent.com`), so it is **manual/maintainer-only**: it is
+deliberately not wired into the offline `make lint` or CI. Run it by hand
+(with network access) when bumping the OpenStudio-HPXML version:
+
+```bash
+bash scripts/check_os_hpxml_tables.sh          # verify
+bash scripts/check_os_hpxml_tables.sh --write  # regenerate in place
+```
 
 ---
 

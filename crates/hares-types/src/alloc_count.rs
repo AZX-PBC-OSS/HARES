@@ -106,6 +106,10 @@ pub fn thread_allocations() -> Option<u64> {
     )
 }
 
+#[expect(
+    unsafe_code,
+    reason = "transparent GlobalAlloc delegation to System; the caller's layout/pointer invariants are forwarded unchanged"
+)]
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count_allocation(layout.size() as i64);

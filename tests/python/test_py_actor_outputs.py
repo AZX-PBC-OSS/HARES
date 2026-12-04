@@ -142,7 +142,7 @@ def test_python_actor_enum_output_decodes_labels():
 
     values = df[MODE_COLUMN].to_list()
     assert set(values) == {0.0, 1.0, 2.0}, "the published codes are the column's values"
-    for a, b in zip(values, values[1:]):
+    for a, b in zip(values, values[1:], strict=False):
         assert (b - a) % 3 == 1, "the column advances one code per step"
 
 

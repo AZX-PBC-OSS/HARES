@@ -20,6 +20,7 @@ from pathlib import Path
 
 import offline_guard
 import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _GENERATOR = _REPO_ROOT / "tests" / "python" / "generate_pvlib_solar_override.py"
 _FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "freefloat"
@@ -34,7 +35,8 @@ def _fixture_digests() -> dict[Path, bytes]:
 
 
 def _child_environment(first_on_path: Path) -> dict[str, str]:
-    """This process's environment with ``first_on_path`` ahead of the offline guard's site directory."""
+    """This process's environment with ``first_on_path`` ahead of the offline
+    guard's site directory."""
     environment = {**os.environ, **offline_guard.child_environment()}
     environment["PYTHONPATH"] = os.pathsep.join([str(first_on_path), environment["PYTHONPATH"]])
     return environment

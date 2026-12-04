@@ -22,7 +22,6 @@ contract, the raising layer is implementation detail).
 """
 
 import pytest
-
 from conftest import make_dwelling
 
 

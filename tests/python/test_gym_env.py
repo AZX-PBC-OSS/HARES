@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-import struct
-
-from hares import Destination, ReportSpec, Selection, SimulationConfig, SiteLocationOverride
 import math
+import struct
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+
+from hares import Destination, ReportSpec, Selection, SimulationConfig, SiteLocationOverride
 
 # gymnasium ships only in the optional rl extra.
 pytest.importorskip("gymnasium")
@@ -18,10 +18,9 @@ pytest.importorskip("gymnasium")
 import numpy as np
 from gymnasium import spaces
 
-from hares._hares import Dwelling as PyDwelling
-from hares._hares import SimulationConfig
-from hares._hares import batch_step as extension_batch_step
 from hares import Actor
+from hares._hares import Dwelling as PyDwelling
+from hares._hares import batch_step as extension_batch_step
 from hares.rl.gym_env import (
     DwellingGymEnv,
     GymDwellingConfig,
@@ -89,7 +88,18 @@ def _make_env(episode_length: timedelta = timedelta(minutes=5)) -> DwellingGymEn
 
 
 def _make_dwelling(seed: int = 0, duration_s: int = 600) -> PyDwelling:
-    return PyDwelling.from_hpxml(hpxml=HPXML, schedule=SCHEDULE, weather=WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=duration_s, time_res=60, master_seed=seed))
+    return PyDwelling.from_hpxml(
+        hpxml=HPXML,
+        schedule=SCHEDULE,
+        weather=WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=duration_s,
+            time_res=60,
+            master_seed=seed,
+        ),
+    )
 
 
 def test_gym_reset_restores_snapshot_and_reseeds():
@@ -210,7 +220,9 @@ def test_deadband_action_bounds_follow_the_target_thermostat_class():
     assert isinstance(space, spaces.Box)
     bounds = {
         (equipment, field): (low, high)
-        for (equipment, field), low, high in zip(env._action_layout, space.low, space.high)
+        for (equipment, field), low, high in zip(
+            env._action_layout, space.low, space.high, strict=True
+        )
     }
     assert bounds[("Gas Furnace", "deadband_c")] == (
         MIN_THERMOSTAT_BAND_C,
@@ -239,7 +251,9 @@ def test_thermostat_band_range_is_the_target_class():
 
 def test_a_deadband_action_on_equipment_without_a_band_is_rejected():
     dwelling = _make_dwelling()
-    no_band = next(n for n in dwelling.equipment_names() if dwelling.thermostat_band_range(n) is None)
+    no_band = next(
+        n for n in dwelling.equipment_names() if dwelling.thermostat_band_range(n) is None
+    )
     with pytest.raises(ValueError, match="no thermostat band"):
         DwellingGymEnv(
             config=_DWELLING_CONFIG,
@@ -407,11 +421,24 @@ def test_vec_gym_random_policy_100_steps():
     n_dwel = 2
     obs_fields = ["total_power_w", "outdoor_temp"]
     dwellings = [
-        PyDwelling.from_hpxml(hpxml=HPXML, schedule=SCHEDULE, weather=WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=6000, time_res=60, master_seed=i))
+        PyDwelling.from_hpxml(
+            hpxml=HPXML,
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=6000,
+                time_res=60,
+                master_seed=i,
+            ),
+        )
         for i in range(n_dwel)
     ]
     for dw in dwellings:
-        dw.add_battery(Battery("Batt", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000))
+        dw.add_battery(
+            Battery("Batt", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000)
+        )
 
     action_config = {
         "Gas Furnace": ["heat_c"],
@@ -649,12 +676,25 @@ def test_vec_gym_out_of_bounds_actions_no_nan():
     n_dwel = 2
     obs_fields = ["total_power_w", "outdoor_temp"]
     dwellings = [
-        PyDwelling.from_hpxml(hpxml=HPXML, schedule=SCHEDULE, weather=WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=6000, time_res=60, master_seed=i))
+        PyDwelling.from_hpxml(
+            hpxml=HPXML,
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=6000,
+                time_res=60,
+                master_seed=i,
+            ),
+        )
         for i in range(n_dwel)
     ]
     from hares import Battery
     for dw in dwellings:
-        dw.add_battery(Battery("Batt", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000))
+        dw.add_battery(
+            Battery("Batt", capacity_j=36000000, max_charge_w=5000, max_discharge_w=5000)
+        )
 
     action_config = {
         "Gas Furnace": ["heat_c"],
@@ -675,7 +715,9 @@ def test_vec_gym_out_of_bounds_actions_no_nan():
     rng = np.random.default_rng(42)
 
     for step_idx in range(100):
-        actions = rng.uniform(low * scale, high * scale, size=(n_dwel, len(env._action_layout))).astype(np.float64)
+        actions = rng.uniform(
+            low * scale, high * scale, size=(n_dwel, len(env._action_layout))
+        ).astype(np.float64)
         step_obs, rewards, _dones, _truncs, _infos = env.step(actions)
         assert step_obs.shape == (n_dwel, len(obs_fields)), (
             f"obs shape mismatch at step {step_idx}"
@@ -749,7 +791,7 @@ def test_observation_bounds_in_step_info():
 
 def test_normalize_observation_wrapper_no_crash_or_shape_mismatch():
     """NormalizeObservation wrapper does not crash on reset()/step().
-    
+
     gymnasium.wrappers.NormalizeObservation is a documented Known Limitation:
     its obs_rms is contaminated by NaN reset observations. This test exercises
     the wrapper's reset()/step() protocol to catch regressions that would
@@ -970,7 +1012,14 @@ def test_reset_observation_contains_nan_for_uninitialized():
     """After reset(), pre-first-step observation contains NaN for uninitialized fields."""
     env = DwellingGymEnv(
         config=_DWELLING_CONFIG,
-        observation_fields=["total_power_w", "outdoor_temp", "outdoor_humidity_ratio", "time_sin", "time_cos", "equipment_soc[Gas Furnace]"],
+        observation_fields=[
+            "total_power_w",
+            "outdoor_temp",
+            "outdoor_humidity_ratio",
+            "time_sin",
+            "time_cos",
+            "equipment_soc[Gas Furnace]",
+        ],
         action_space_config=_ACTION_CONFIG,
         reward_fn=lambda ctx: -ctx["total_power_w"],
         episode_length=timedelta(minutes=5),
@@ -1014,7 +1063,14 @@ def test_step_observation_all_finite_after_first_step():
     """After the first step(), all observation dimensions must be finite (no lingering NaN)."""
     env = DwellingGymEnv(
         config=_DWELLING_CONFIG,
-        observation_fields=["total_power_w", "outdoor_temp", "outdoor_humidity_ratio", "time_sin", "time_cos", "equipment_soc[Gas Furnace]"],
+        observation_fields=[
+            "total_power_w",
+            "outdoor_temp",
+            "outdoor_humidity_ratio",
+            "time_sin",
+            "time_cos",
+            "equipment_soc[Gas Furnace]",
+        ],
         action_space_config=_ACTION_CONFIG,
         reward_fn=lambda ctx: -ctx["total_power_w"],
         episode_length=timedelta(minutes=5),
@@ -1050,7 +1106,12 @@ def test_initial_observation_warning_emitted_once():
 
     env = DwellingGymEnv(
         config=_DWELLING_CONFIG,
-        observation_fields=["total_power_w", "outdoor_temp", "outdoor_humidity_ratio", "reactive_power_var"],
+        observation_fields=[
+            "total_power_w",
+            "outdoor_temp",
+            "outdoor_humidity_ratio",
+            "reactive_power_var",
+        ],
         action_space_config=_ACTION_CONFIG,
         reward_fn=lambda ctx: -ctx["total_power_w"],
         episode_length=timedelta(minutes=5),
@@ -1064,7 +1125,9 @@ def test_initial_observation_warning_emitted_once():
         warnings.simplefilter("always")
         env.reset(seed=1)
         assert len(w) == 1, f"expected exactly 1 warning, got {len(w)}"
-        assert "NaN" in str(w[0].message), f"warning message should mention NaN, got {w[0].message!r}"
+        assert "NaN" in str(w[0].message), (
+            f"warning message should mention NaN, got {w[0].message!r}"
+        )
         assert issubclass(w[0].category, UserWarning)
 
     # Second reset should NOT emit a second warning
@@ -1077,6 +1140,7 @@ def test_initial_observation_warning_emitted_once():
 def test_vec_gym_reset_observation_nan_and_mask():
     """VecDwellingGymEnv.reset() returns NaN obs with per-env mask and one-time warning."""
     import warnings
+
     import hares.rl.vec_env as ve
 
     dwellings = [_make_dwelling(seed=i) for i in range(4)]
@@ -1129,7 +1193,11 @@ def _no_action(env) -> np.ndarray:
     """The env's zero-width action: the single env steps on a `(0,)`
     array, the vec env on one row per env, `(n_envs, 0)`."""
     n = getattr(env, "num_envs", 1)
-    return np.zeros((n, 0), dtype=np.float64) if n > 1 or isinstance(env, VecDwellingGymEnv) else np.zeros(0, dtype=np.float64)
+    return (
+        np.zeros((n, 0), dtype=np.float64)
+        if n > 1 or isinstance(env, VecDwellingGymEnv)
+        else np.zeros(0, dtype=np.float64)
+    )
 
 
 def _both_envs(observation_fields: list[Any], actors: list[Any] | None = None):
@@ -1629,7 +1697,9 @@ def test_gym_zero_time_res_reaches_validation():
     being replaced by the default."""
     with pytest.raises(ValueError, match="time_res must be positive"):
         DwellingGymEnv(
-            config=_gym_config(SimulationConfig(start_time="2019-01-01T00:00:00", duration=600, time_res=0)),
+            config=_gym_config(
+                SimulationConfig(start_time="2019-01-01T00:00:00", duration=600, time_res=0)
+            ),
             observation_fields=_OBS_FIELDS,
             action_space_config=_ACTION_CONFIG,
             reward_fn=lambda ctx: -ctx["total_power_w"],
@@ -2794,7 +2864,6 @@ def test_the_default_reward_is_bitwise_equal_across_paths_and_envs():
     """`reward_fn=None` pays the same default on the single env and on
     both vec paths: minus the step's net power in kW, on bits, one
     fixture."""
-    dwellings = [_make_dwelling(seed=0), _make_dwelling(seed=0)]
     vec_rewards = []
     for rust_path in (True, False):
         import hares.rl.vec_env as vec_module

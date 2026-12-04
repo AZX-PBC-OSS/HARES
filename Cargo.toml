@@ -13,6 +13,10 @@ members = [
     "crates/hares-python",
     "tools/frame_golden",
 ]
+# The fuzzing crate is its own workspace: it needs libFuzzer and a nightly
+# toolchain, and neither belongs in a normal `cargo check`/`cargo test`.
+# `make fuzz-quick` and the fuzz CI jobs drive it directly.
+exclude = ["fuzz"]
 default-members = [
     "crates/hares-types",
     "crates/hares-physics",
@@ -29,22 +33,28 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.89"
+# The pinned toolchain in rust-toolchain.toml is the only compiler this
+# project is built and verified on, so the declared minimum matches it
+# rather than claiming an older, untested compiler.
+rust-version = "1.99"
 license = "BSD-3-Clause"
 repository = "https://github.com/AZX-PBC-OSS/HARES"
 
 [workspace.dependencies]
-# Internal crates
-hares-types = { path = "crates/hares-types" }
-hares-physics = { path = "crates/hares-physics" }
-hares-envelope = { path = "crates/hares-envelope" }
-hares-control = { path = "crates/hares-control" }
-hares-equipment = { path = "crates/hares-equipment" }
-hares-input = { path = "crates/hares-input" }
-hares-output = { path = "crates/hares-output" }
-hares-core = { path = "crates/hares-core" }
-hares-tariff = { path = "crates/hares-tariff" }
-hares-fleet = { path = "crates/hares-fleet" }
+# Internal crates. The version beside each path is what a published consumer
+# would resolve: it keeps the workspace dependency a versioned requirement
+# rather than a bare wildcard (which cargo-deny's bans check denies and
+# crates.io rejects on publish).
+hares-types = { path = "crates/hares-types", version = "0.1.0" }
+hares-physics = { path = "crates/hares-physics", version = "0.1.0" }
+hares-envelope = { path = "crates/hares-envelope", version = "0.1.0" }
+hares-control = { path = "crates/hares-control", version = "0.1.0" }
+hares-equipment = { path = "crates/hares-equipment", version = "0.1.0" }
+hares-input = { path = "crates/hares-input", version = "0.1.0" }
+hares-output = { path = "crates/hares-output", version = "0.1.0" }
+hares-core = { path = "crates/hares-core", version = "0.1.0" }
+hares-tariff = { path = "crates/hares-tariff", version = "0.1.0" }
+hares-fleet = { path = "crates/hares-fleet", version = "0.1.0" }
 
 # External dependencies
 nalgebra = "0.35"
@@ -86,3 +96,34 @@ crc = "3"
 proptest = "1"
 strum = { version = "0.28", features = ["derive"] }
 regex = "1"
+
+# The one unsafe-code policy for the workspace: no crate admits `unsafe`
+# silently. Members inherit it with `[lints] workspace = true`, and each
+# justified site carries an inline `#[expect(unsafe_code, reason = "...")]`
+# naming the soundness invariant, so the exception is visible where it is
+# made and `unfulfilled_lint_expectations` retires it when the code moves on.
+# `scripts/check_workspace_lints.py` fails a member that drops the
+# inheritance, so the policy cannot be opted out of crate by crate.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+# No debug info: it dominates object-file size and link time in the
+# edit/compile/test loop, while stack traces still work (without line
+# numbers). [profile.test] inherits this, so the setting lives here rather
+# than in a committed .cargo/config.toml, whose profiles would outrank a
+# user's ~/.cargo/config.toml.
+[profile.dev]
+debug = 0
+
+# panic = "unwind" is deliberately left at its default (and must stay that
+# way): PyO3 propagates Rust panics across the FFI as Python exceptions by
+# unwinding, and hares-fleet catches a dwelling's panic with catch_unwind so
+# one failure does not take the fleet's process down (the panic hook both
+# paths read is the one tools/panic_hook_gate witnesses). abort-on-panic here
+# would turn either into a whole-process abort. Verified against the
+# frame_golden bitwise digests (compare-all, with and without -F dst):
+# lto = "thin" + codegen-units = 1 leave every golden bit identical.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

@@ -10,27 +10,26 @@ flow: the declaration and the flow read the same merged config generation.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import timedelta
 
 import pytest
-
 from conftest import HARES_DEFAULTS, ROOT, WEATHER
 
 from hares import (
     ASHPHeater,
     Dwelling,
     DwellingBlueprint,
-    EndUse,
     GasWaterHeater,
+    SimulationConfig,
     TanklessWaterHeater,
 )
 from hares._hares import HaresEquipmentError
-from hares import SimulationConfig
 
 SAMPLES = ROOT / "vendors/OCHRE/test/OS-HPXML Sample Files"
 GAS_BACKUP_SAMPLE = str(
-    SAMPLES / "base-hvac-autosize-dual-fuel-air-to-air-heat-pump-1-speed-sizing-methodology-acca.xml"
+    SAMPLES
+    / "base-hvac-autosize-dual-fuel-air-to-air-heat-pump-1-speed-"
+    "sizing-methodology-acca.xml"
 )
 ELECTRIC_BACKUP_SAMPLE = str(SAMPLES / "base-hvac-air-to-air-heat-pump-1-speed.xml")
 
@@ -38,7 +37,19 @@ START = "2023-01-15T10:00:00-07:00"
 
 
 def make_sample_dwelling(hpxml: str, **kw):
-    dw = Dwelling.from_hpxml(hpxml, None, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=1, config=SimulationConfig(start_time=START, duration=timedelta(hours=24), time_res=900), **kw)
+    dw = Dwelling.from_hpxml(
+        hpxml,
+        None,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time=START,
+            duration=timedelta(hours=24),
+            time_res=900,
+        ),
+        **kw,
+    )
     dw.initialize()
     return dw
 
@@ -124,7 +135,18 @@ class TestTypedSpecBuilderConstructions:
     BASE_SAMPLE = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
 
     def make_blueprint(self, hpxml: str):
-        bp = DwellingBlueprint.from_hpxml(hpxml, None, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=1, config=SimulationConfig(start_time=START, duration=timedelta(hours=24), time_res=900))
+        bp = DwellingBlueprint.from_hpxml(
+            hpxml,
+            None,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            config=SimulationConfig(
+                start_time=START,
+                duration=timedelta(hours=24),
+                time_res=900,
+            ),
+        )
         return bp
 
     def build_and_step(self, hpxml: str, equipment, replace: str | None = None) -> None:

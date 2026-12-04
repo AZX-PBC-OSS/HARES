@@ -8,7 +8,6 @@ from pathlib import Path
 
 import polars as pl
 
-
 # ---------------------------------------------------------------------------
 # Access internal functions from the script
 # ---------------------------------------------------------------------------
@@ -137,7 +136,9 @@ class TestSelectStratifiedIds:
         )
 
         col_map = _sut._discover_columns(df.columns)
-        selected_ids, metadata = _sut._select_stratified_ids(df, col_map, target=10, version="2024.2")
+        selected_ids, metadata = _sut._select_stratified_ids(
+            df, col_map, target=10, version="2024.2"
+        )
 
         assert len(selected_ids) >= 4  # at least climate zone groups
         assert len(metadata) == len(selected_ids)
@@ -312,7 +313,9 @@ class TestSelectStratifiedIds:
             df, col_map, target=3, version="2024.2",
         )
 
-        hpwh_bldgs = {int(m["bldg_id"]) for m in metadata.values() if m.get("dimension") == "water_heater"}
+        hpwh_bldgs = {
+            int(m["bldg_id"]) for m in metadata.values() if m.get("dimension") == "water_heater"
+        }
         assert len(hpwh_bldgs) > 0
         assert hpwh_bldgs == {2}
 
@@ -677,7 +680,11 @@ class TestBuildSummary:
             succeeded=[],
             failed=[
                 {"bldg_name": "bldg0000001", "version": "2024.2", "reason": "download failed"},
-                {"bldg_name": "bldg0000007", "version": "2025.1", "reason": "SHA256 verification failed"},
+                {
+                    "bldg_name": "bldg0000007",
+                    "version": "2025.1",
+                    "reason": "SHA256 verification failed",
+                },
             ],
             total_retries=1,
             mismatch_count=1,

@@ -174,3 +174,6 @@ name = "invariant_cost"
 path = "../../benches/invariant_cost.rs"
 harness = false
 
+
+[lints]
+workspace = true

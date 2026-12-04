@@ -28,7 +28,14 @@ def _constants(Path):
     DEFAULT_WEATHER = HARES_ROOT / "data" / "examples" / "USA_CO_Denver.epw"
     VENDOR_OCHRE = HARES_ROOT / "vendors" / "OCHRE"
 
-    return HARES_ROOT, HARES_DEFAULTS, DEFAULT_HPXML, DEFAULT_SCHEDULE, DEFAULT_WEATHER, VENDOR_OCHRE
+    return (
+        HARES_ROOT,
+        HARES_DEFAULTS,
+        DEFAULT_HPXML,
+        DEFAULT_SCHEDULE,
+        DEFAULT_WEATHER,
+        VENDOR_OCHRE,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +90,10 @@ def _building_resolver(
             mo.stop(
                 True,
                 mo.callout(
-                    mo.md(f"Missing example files: {', '.join(_missing)}. Run `make data` from the repo root."),
+                    mo.md(
+                        f"Missing example files: {', '.join(_missing)}. "
+                        "Run `make data` from the repo root."
+                    ),
                     kind="danger",
                 ),
             )
@@ -364,10 +374,10 @@ def _run_simulation(
     from typing import Any, cast
 
     from hares import (
-        Destination,
         EV,
         PV,
         Battery,
+        Destination,
         Dwelling,
         EvArchetypeId,
         ReportSpec,
@@ -439,7 +449,12 @@ def _run_simulation(
                 candidates = dw.pv_candidates()
                 if candidates:
                     best = candidates[0]
-                    pv_obj = PV("PV", capacity_w=best.max_capacity_w, tilt=best.tilt_deg, azimuth=best.azimuth_deg)
+                    pv_obj = PV(
+                        "PV",
+                        capacity_w=best.max_capacity_w,
+                        tilt=best.tilt_deg,
+                        azimuth=best.azimuth_deg,
+                    )
                     dw.add_pv(pv_obj)
                     pv_info = {
                         "enabled": True,
@@ -483,7 +498,12 @@ def _run_simulation(
                 }
                 bat_name = bat_obj.name
             elif bat_mode_val == "manual":
-                bat_obj = Battery("Battery", capacity_j=bat_kwh * 3.6e6, max_charge_w=bat_max_kw * 1000.0, max_discharge_w=bat_max_kw * 1000.0)
+                bat_obj = Battery(
+                    "Battery",
+                    capacity_j=bat_kwh * 3.6e6,
+                    max_charge_w=bat_max_kw * 1000.0,
+                    max_discharge_w=bat_max_kw * 1000.0,
+                )
                 dw.add_battery(bat_obj)
                 bat_info = {
                     "enabled": True,
@@ -723,7 +743,11 @@ def _visualizations(
                     _sim_end = _sim_start + _dt.timedelta(days=_duration_days)
                     _temps = _wdf["dry_bulb_c"].to_numpy()
                     _w_times = [h for h in _hours if _sim_start <= h < _sim_end]
-                    _w_vals = [float(_temps[i]) for i, h in enumerate(_hours) if _sim_start <= h < _sim_end]
+                    _w_vals = [
+                        float(_temps[i])
+                        for i, h in enumerate(_hours)
+                        if _sim_start <= h < _sim_end
+                    ]
                     if _w_times:
                         fig.add_trace(
                             go.Scatter(
@@ -735,7 +759,7 @@ def _visualizations(
                             ),
                             row=2, col=1,
                         )
-            except Exception:
+            except Exception:  # noqa: BLE001 - optional overlay; a missing channel just drops the trace
                 pass
 
         fig.update_yaxes(title_text="Power (kW)", row=1, col=1)
@@ -985,7 +1009,10 @@ def _visualizations(
         if pv.get("enabled"):
             der_rows.extend([
                 {"Parameter": "PV capacity (kW)", "Value": f"{pv.get('kw', 0):.1f}"},
-                {"Parameter": "PV tilt / azimuth", "Value": f"{pv.get('tilt', 0):.0f} / {pv.get('azimuth', 0):.0f}"},
+                {
+                    "Parameter": "PV tilt / azimuth",
+                    "Value": f"{pv.get('tilt', 0):.0f} / {pv.get('azimuth', 0):.0f}",
+                },
                 {"Parameter": "PV source", "Value": str(pv.get("source", ""))},
             ])
         elif pv.get("reason") == "no viable roof plane":

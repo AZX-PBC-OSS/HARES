@@ -37,7 +37,6 @@ failure).
 """
 
 import pytest
-
 from conftest import make_dwelling
 
 import hares

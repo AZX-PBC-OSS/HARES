@@ -2,20 +2,37 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from datetime import timedelta
 import logging
 import math
 import multiprocessing
 import secrets
-from typing import TYPE_CHECKING, Any
 import warnings
+from collections.abc import Callable, Mapping, Sequence
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from hares._hares import Dwelling as PyDwelling
 from hares._hares import batch_step as _extension_batch_step
 from hares._hares import clip_action
+
+from .gym_env import (
+    RewardContext,
+    action_bounds,
+    build_control_signal,
+    drain_step_warnings,
+    field_bounds,
+    observation_field_bounds,
+    sorted_action_layout,
+    validate_episode_length,
+    validate_reward_fn,
+    validated_auto_reset,
+    validated_bounds_overrides,
+    validated_observation_fields,
+    validated_reset_seed,
+    validated_seed_sequence,
+)
 
 try:
     from gymnasium import spaces
@@ -37,23 +54,6 @@ else:
 # The Gymnasium presence: the base class is the real VectorEnv only when
 # Gymnasium is installed (the fallback keeps the importable surface).
 _HAS_VECTOR_BASE = _VectorEnvBaseRuntime is not object
-
-from .gym_env import (
-    RewardContext,
-    action_bounds,
-    build_control_signal,
-    drain_step_warnings,
-    field_bounds,
-    observation_field_bounds,
-    sorted_action_layout,
-    validate_episode_length,
-    validate_reward_fn,
-    validated_auto_reset,
-    validated_bounds_overrides,
-    validated_observation_fields,
-    validated_reset_seed,
-    validated_seed_sequence,
-)
 
 if TYPE_CHECKING:
     from hares._hares_types import StepResult
@@ -205,7 +205,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
             ((low, high),) = per_dwelling
             action_low.append(low)
             action_high.append(high)
-        self._action_bounds = list(zip(action_low, action_high))
+        self._action_bounds = list(zip(action_low, action_high, strict=True))
 
         action_low_arr = np.asarray(action_low, dtype=np.float64)
         action_high_arr = np.asarray(action_high, dtype=np.float64)
@@ -259,7 +259,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
             }
         self._observation_bounds: dict[str, tuple[float, float]] = {
             field: (float(low), float(high))
-            for field, (low, high) in zip(self._observation_fields, bounds)
+            for field, (low, high) in zip(self._observation_fields, bounds, strict=True)
         }
         self._reward_fn = reward_fn
         self._steps_elapsed = np.zeros(self.num_envs, dtype=np.int64)
@@ -280,7 +280,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
                 else:
                     _time_res = 60.0
                     _fallback = True
-            except Exception:
+            except Exception:  # noqa: BLE001 - a dwelling without a usable config falls back to 60 s
                 _time_res = 60.0
                 _fallback = True
 
@@ -639,7 +639,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
             obs[idx] = self._obs_buffer[idx].copy()
 
     @property
-    def unwrapped(self) -> "VecDwellingGymEnv":
+    def unwrapped(self) -> VecDwellingGymEnv:
         return self
 
     @property

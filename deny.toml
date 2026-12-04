@@ -5,23 +5,92 @@
 
 [advisories]
 version = 2
+# A yanked crate can be removed from crates.io at any moment, so a lockfile
+# that pins one is not reproducible. Fail rather than warn.
+yanked = "deny"
 ignore = [
     # RUSTSEC-2026-0391, -0398, -0403: the zstd crate's three advisories
     # (2026-10-16's batch). The patched zstd is >= 0.14.3, which parquet
     # 60 carries; the engine's parquet is 59.3 because pyo3-arrow 0.20.0
     # (the newest, 2026-10-15) still links arrow-array 59.3, and the two
-    # arrow generations cannot coexist in one type graph. The exposure:
-    # zstd reaches the engine only through parquet's column compression
-    # writing LOCAL frame files the user's own pipeline produced; the
-    # abandoned-context stream reuse (0391) is not in parquet's write
-    # path, the seekable feature (0398) is not enabled, and the frames
-    # are not attacker-supplied inputs in the threat model. REVISIT
+    # arrow generations cannot coexist in one type graph. Parquet uses
+    # zstd's bulk compressor/decompressor API for both reading and writing:
+    # not the affected with_context stream constructors (0391), not the
+    # seekable feature (0398), and not the stream::write::Decoder path whose
+    # legacy-frame failure is covered by 0403. External metadata and LUT
+    # parquet files are inputs, so this acceptance rests on the unaffected
+    # API boundary rather than on treating every frame as trusted. REVISIT
     # TRIGGER: pyo3-arrow's release that links arrow-array 60 (or the
     # parquet 59's line gaining a patched zstd). The moment either
     # lands, bump the arrow/parquet/pyo3-arrow family to the patched
     # zstd and delete these entries.
-    { id = "RUSTSEC-2026-0391", reason = "zstd 0.14 blocked by pyo3-arrow's arrow-array 59; parquet's local-file write path does not reach the with_context stream-reuse bug; revisit at pyo3-arrow's arrow-60 release" },
+    { id = "RUSTSEC-2026-0391", reason = "zstd 0.14 blocked by pyo3-arrow's arrow-array 59; parquet uses the bulk API, not the affected with_context stream constructors; revisit at pyo3-arrow's arrow-60 release" },
     { id = "RUSTSEC-2026-0398", reason = "zstd 0.14 blocked by pyo3-arrow's arrow-array 59; the seekable feature is not enabled in this build; revisit at pyo3-arrow's arrow-60 release" },
-    { id = "RUSTSEC-2026-0403", reason = "zstd 0.14 blocked by pyo3-arrow's arrow-array 59; same exposure analysis as RUSTSEC-2026-0391; revisit at pyo3-arrow's arrow-60 release" },
-    { id = "RUSTSEC-2026-0410", reason = "the wasm32 allocator shim's unchecked allocation failure; this project builds only x86_64-unknown-linux-gnu and aarch64-apple-darwin, so the wasm32 target is unreachable; revisit if a wasm32 target is ever added" },
+    { id = "RUSTSEC-2026-0403", reason = "zstd 0.14 blocked by pyo3-arrow's arrow-array 59; parquet's bulk decompression API is unaffected by the legacy stream::write::Decoder failure; revisit at pyo3-arrow's arrow-60 release" },
+    # RUSTSEC-2026-0543 / RUSTSEC-2026-0555: the chronotope announcement
+    # (#1768) that both crates are unmaintained. These are maintenance
+    # advisories, not vulnerabilities: no CVE, no patched release, and the
+    # advisory itself records "No safe upgrade is available". chrono is a
+    # direct dependency (schedule/checkpoint timestamps) and reaches the
+    # engine transitively through arrow-arith; chrono-tz is direct behind
+    # the `dst` feature and transitive through arrow-array. Both parse and
+    # process civil timestamps from external schedule/weather/checkpoint
+    # files as well as locally produced frame metadata. These advisories
+    # record maintenance status, not a reachable vulnerability. REVISIT
+    # TRIGGER: arrow dropping its chrono/chrono-tz dependencies (the
+    # arrow-60 family is the next candidate), a maintained successor the
+    # ecosystem has moved to, or a CVE assigned against either crate.
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained (chronotope #1768), not vulnerable; no patched release exists; used for external schedule/weather/checkpoint timestamps and pulled transitively by arrow-arith; revisit when arrow drops chrono or a maintained successor lands" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4 is unmaintained (chronotope #1768), not vulnerable; no patched release exists; used behind the dst feature and pulled transitively by arrow-array; revisit when arrow drops chrono-tz or a maintained successor lands" },
 ]
+
+[licenses]
+version = 2
+# Permissive licenses only. A crate whose SPDX expression is an OR is
+# satisfied by any one allowed alternative, so permissively dual-licensed
+# crates (e.g. `Apache-2.0 OR BSL-1.0`, `Unlicense OR MIT`,
+# `MIT OR Apache-2.0 OR LGPL-2.1-or-later`) pass without listing the
+# alternative.
+allow = [
+    "MIT",
+    # libfuzzer-sys bundles the LLVM libFuzzer runtime, whose University of
+    # Illinois/NCSA licence the crate declares alongside its own MIT OR
+    # Apache-2.0 (`(MIT OR Apache-2.0) AND NCSA`). Only the standalone fuzz
+    # workspace reaches it; no shipped HARES artifact does.
+    "NCSA",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+# tzf-dist ships the Natural Earth timezone polygon data under the Open
+# Database License (ODbL-1.0), which is copyleft for the data rather than
+# the code. hares-input's tzf-rs coordinate lookup enables the default
+# `bundled` feature, which embeds the lite database in shipped artifacts.
+# This deliberately admits that dataset for this crate alone; no other
+# crate may ship ODbL data. REVISIT TRIGGER: a tzf-dist release that
+# relicenses the data (e.g. to CC0), or a replacement lookup that removes
+# the dependency.
+[[licenses.exceptions]]
+crate = "tzf-dist"
+allow = ["MIT", "ODbL-1.0"]
+
+[bans]
+# Duplicate versions are visible debt rather than a build failure; the
+# report names them for periodic consolidation.
+multiple-versions = "warn"
+# A `*` requirement resolves to whatever is newest at build time, which is
+# not reproducible. The current version-less path requirements are the
+# private tools/panic_hook_gate workspace's hares-types dependency and
+# hares-python's dev-only frame_golden dependency; publishable runtime
+# requirements carry versions in Cargo.toml.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -76,7 +76,10 @@ def main() -> None:
     n_temp_states = len([n for n in env.state_names if n.startswith("T_")])
     for i in range(n_temp_states):
         tau = -1.0 / env.A_c[i, i] if env.A_c[i, i] != 0 else float("inf")
-        print(f"  A_c[{i:2d},{i:2d}] = {env.A_c[i,i]:+.8e}  tau = {tau/3600:.3f} h  ({env.state_names[i]})")
+        print(
+            f"  A_c[{i:2d},{i:2d}] = {env.A_c[i,i]:+.8e}  "
+            f"tau = {tau/3600:.3f} h  ({env.state_names[i]})"
+        )
 
     # -------------------------------------------------------------------------
     # 3. Full continuous-time A_c off-diagonals (coupling between nodes)
@@ -171,10 +174,10 @@ def main() -> None:
         print(f"  Int zone     : {b.int_zone_label}")
         print(f"  n_nodes      : {b.n_nodes}")
         print(f"  All nodes    : {b.all_nodes}")
-        print(f"  Capacitors (kJ/K):")
+        print("  Capacitors (kJ/K):")
         for node, val in b.capacitors.items():
             print(f"    C[{node}] = {val:.6f} kJ/K  = {val*1000:.2f} J/K")
-        print(f"  Resistors (K/W per unit):")
+        print("  Resistors (K/W per unit):")
         for (n1, n2), val in b.resistors.items():
             print(f"    R[{n1},{n2}] = {val:.8f} K/W")
         ext_s = b.ext_surface

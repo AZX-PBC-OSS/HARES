@@ -106,7 +106,15 @@ class TestSamPvGeneratePvLut:
             )
 
         assert isinstance(lut, sam_pv.PvLut)
-        expected_columns = {"solar_zenith_deg", "solar_azimuth_deg", "ghi", "dni", "dhi", "temp_c", "ac_power_kw"}
+        expected_columns = {
+            "solar_zenith_deg",
+            "solar_azimuth_deg",
+            "ghi",
+            "dni",
+            "dhi",
+            "temp_c",
+            "ac_power_kw",
+        }
         assert set(lut.table.column_names) == expected_columns
 
     def test_save_writes_parquet(self, tmp_path: Path) -> None:

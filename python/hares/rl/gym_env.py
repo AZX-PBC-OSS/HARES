@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import timedelta
 import math
 import numbers
 import secrets
-from typing import TYPE_CHECKING, Any, TypedDict, cast
 import warnings
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
 
 from hares._hares import (
     Actor as PyActor,
+)
+from hares._hares import (
     ControlSignal as PyControlSignal,
+)
+from hares._hares import (
     Dwelling as PyDwelling,
+)
+from hares._hares import (
     SimulationConfig,
     clip_action,
 )
@@ -296,7 +302,10 @@ def sorted_action_layout(
         if not fields:
             raise ValueError(f"action_space_config[{equipment!r}] must not be empty")
         sig_type = _infer_signal_type(fields)
-        if sig_type == "ThermalSetpoint" and not {field.lower() for field in fields} & _SETPOINT_FIELDS:
+        if (
+            sig_type == "ThermalSetpoint"
+            and not {field.lower() for field in fields} & _SETPOINT_FIELDS
+        ):
             raise ValueError(
                 f"action_space_config[{equipment!r}] has deadband_c but no setpoint field: "
                 "a ThermalSetpoint deadband applies only with a named setpoint"
@@ -593,7 +602,7 @@ class DwellingGymEnv(_GYM_BASE):
                     bounds[idx] = (float(override[0]), float(override[1]))
         self._observation_bounds = {
             field: (float(low), float(high))
-            for field, (low, high) in zip(self._observation_fields, bounds)
+            for field, (low, high) in zip(self._observation_fields, bounds, strict=True)
         }
         obs_low = np.asarray([b[0] for b in bounds], dtype=np.float64)
         obs_high = np.asarray([b[1] for b in bounds], dtype=np.float64)

@@ -1,8 +1,8 @@
 """Tests for the EV vehicle catalog."""
 
 import pytest
-from hares import EV, VehicleId
 
+from hares import EV, VehicleId
 
 VEHICLE_IDS = EV.vehicle_catalog()
 

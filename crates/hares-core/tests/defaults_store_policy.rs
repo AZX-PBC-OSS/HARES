@@ -288,15 +288,41 @@ fn envelope_lut_load_failure_is_a_construction_error() {
 /// the strictness.
 #[test]
 fn missing_sub_table_is_a_construction_error() {
-    // Safety: nextest runs one test per process; no concurrent load in
-    // this process can observe the removal.
-    unsafe { std::env::remove_var("HARES_STRICT_DEFAULTS") };
+    // Set the child's environment through Command, which is safe under every
+    // test runner; mutating this process's environment would not be.
+    const CHILD: &str = "HARES_DEFAULTS_STORE_POLICY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("this test binary's path"))
+                .args([
+                    "--exact",
+                    "missing_sub_table_is_a_construction_error",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("HARES_STRICT_DEFAULTS")
+                .output()
+                .expect("spawn the defaults-policy child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the child test must pass: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("running 1 test") && stdout.contains("vehicle_mapping.csv"),
+            "the child must run the real assertion, not a zero-test filter: {stdout}"
+        );
+        return;
+    }
+
     let tree = partial_tree("ev/vehicle_mapping.csv");
     let message = dwelling_defaults_error(tree.path().to_path_buf());
     assert!(
         message.contains("vehicle_mapping.csv"),
         "the error must name the sub-table file, got: {message}"
     );
+    println!("{message}");
 }
 
 /// The shipped defaults build the dwelling: the happy path the failure

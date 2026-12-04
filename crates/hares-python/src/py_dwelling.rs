@@ -750,7 +750,10 @@ pub(crate) static CONSTRUCT_GIL_STATE: std::sync::atomic::AtomicI32 =
 pub(crate) fn construct_detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
     py.detach(|| {
         #[cfg(test)]
-        // Safe: the check only reads the calling thread's GIL state.
+        #[expect(
+            unsafe_code,
+            reason = "PyGILState_Check only reads the calling thread's GIL state and touches no Python object"
+        )]
         CONSTRUCT_GIL_STATE.store(unsafe { pyo3::ffi::PyGILState_Check() }, Ordering::SeqCst);
         f()
     })
@@ -2089,6 +2092,10 @@ impl PyDwelling {
         // SAFETY: the buffer is writable, C-contiguous, holds the plan's
         // field count, and the PyBuffer keeps the export alive for the
         // synchronous write below.
+        #[expect(
+            unsafe_code,
+            reason = "the buffer is writable and C-contiguous and holds the plan's field count; the PyBuffer keeps the export alive for the synchronous write"
+        )]
         let out_slice =
             unsafe { slice::from_raw_parts_mut(buffer.buf_ptr().cast::<f64>(), plan.plan.len()) };
         let dwelling = self.acquire()?;

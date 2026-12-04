@@ -18,14 +18,13 @@ from __future__ import annotations
 import datetime as dt
 import sys
 import tempfile
-
-from hares import SimulationConfig
 import time
 from pathlib import Path
 
 import pandas as pd
-
 from ochre_units import register_removed_units
+
+from hares import SimulationConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 VENDOR_OCHRE = ROOT / "vendors" / "OCHRE"
@@ -147,20 +146,46 @@ def _run_ochre() -> tuple[dict[str, float], float, float]:
 
 def _run_hares(output_dir: Path) -> tuple[dict[str, float], float, float]:
     """Run HARES with PV + Battery for 120 days, writing its output into ``output_dir``."""
-    from hares import Battery, Dwelling as HaresDwelling, PV
+    from hares import PV, Battery
+    from hares import Dwelling as HaresDwelling
 
     t0 = time.perf_counter()
-    dwelling = HaresDwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), config=SimulationConfig(start_time=START_HARES, time_res=TIME_RES_MIN * 60, duration=DURATION_H * 3600, verbosity=6, master_seed=42, csv_path=str(output_dir / "hares_bench_4month_der.csv")))
+    dwelling = HaresDwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time=START_HARES,
+            time_res=TIME_RES_MIN * 60,
+            duration=DURATION_H * 3600,
+            verbosity=6,
+            master_seed=42,
+            csv_path=str(output_dir / "hares_bench_4month_der.csv"),
+        ),
+    )
     dwelling.initialize()
 
-    dwelling.add_pv(PV("PV", capacity_w=PV_CAPACITY_KW * 1000.0, tilt=PV_TILT_DEG, azimuth=PV_AZIMUTH_HARES))
+    dwelling.add_pv(
+        PV("PV", capacity_w=PV_CAPACITY_KW * 1000.0, tilt=PV_TILT_DEG, azimuth=PV_AZIMUTH_HARES)
+    )
     dwelling.add_battery(
-        Battery("Battery", capacity_j=BATTERY_CAPACITY_J, max_charge_w=BATTERY_CAPACITY_W, max_discharge_w=BATTERY_CAPACITY_W)
+        Battery(
+            "Battery",
+            capacity_j=BATTERY_CAPACITY_J,
+            max_charge_w=BATTERY_CAPACITY_W,
+            max_discharge_w=BATTERY_CAPACITY_W,
+        )
     )
     dwelling.add_actor_by_name(
         "BatteryManagement",
         "Battery_bms",
-        {"target": "Battery", "mode": "self_consumption", "grid_export_rule": "unrestricted", "steps_per_day": 86400 // (TIME_RES_MIN * 60)},
+        {
+            "target": "Battery",
+            "mode": "self_consumption",
+            "grid_export_rule": "unrestricted",
+            "steps_per_day": 86400 // (TIME_RES_MIN * 60),
+        },
     )
     init_elapsed = time.perf_counter() - t0
 
@@ -190,9 +215,18 @@ def _print_performance(
         return f"{a / max(b, 1e-9):.1f}x"
 
     print(f"\n  {'':30} {'OCHRE':>10} {'HARES':>10} {'Speedup':>10}")
-    print(f"  {'Init time (s)':30} {ochre_init:10.2f} {hares_init:10.2f} {speedup(ochre_init, hares_init):>10}")
-    print(f"  {'Sim time (s)':30} {ochre_sim:10.2f} {hares_sim:10.2f} {speedup(ochre_sim, hares_sim):>10}")
-    print(f"  {'Total time (s)':30} {total_ochre:10.2f} {total_hares:10.2f} {speedup(total_ochre, total_hares):>10}")
+    print(
+        f"  {'Init time (s)':30} {ochre_init:10.2f} {hares_init:10.2f} "
+        f"{speedup(ochre_init, hares_init):>10}"
+    )
+    print(
+        f"  {'Sim time (s)':30} {ochre_sim:10.2f} {hares_sim:10.2f} "
+        f"{speedup(ochre_sim, hares_sim):>10}"
+    )
+    print(
+        f"  {'Total time (s)':30} {total_ochre:10.2f} {total_hares:10.2f} "
+        f"{speedup(total_ochre, total_hares):>10}"
+    )
     ochre_sps = n_steps / max(ochre_sim, 1e-9)
     hares_sps = n_steps / max(hares_sim, 1e-9)
     print(f"  {'Steps/sec (sim only)':30} {ochre_sps:10.0f} {hares_sps:10.0f} {'':>10}")
@@ -234,7 +268,7 @@ def _print_energy_parity(
             print(f"  {col:<{col_w}} {'--':>10} {v:10.2f}")
 
     if missing:
-        print(f"\n  OCHRE columns with no HARES match (non-zero):")
+        print("\n  OCHRE columns with no HARES match (non-zero):")
         for col in missing:
             print(f"    {col}")
 
@@ -244,11 +278,17 @@ def main() -> None:
     sep = "=" * 90
 
     print(sep)
-    print(f"4-MONTH DER BENCHMARK -- {DURATION_DAYS} days ({n_steps:,} steps at {TIME_RES_MIN}-min resolution)")
+    print(
+        f"4-MONTH DER BENCHMARK -- {DURATION_DAYS} days "
+        f"({n_steps:,} steps at {TIME_RES_MIN}-min resolution)"
+    )
     print(f"HPXML  : {HPXML}")
     print(f"Weather: {WEATHER}")
     print(f"Start  : {START_LOCAL}  Duration: {DURATION_DAYS} days")
-    print(f"DER    : {PV_CAPACITY_KW} kW PV + {BATTERY_CAPACITY_KWH} kWh / {BATTERY_CAPACITY_KW} kW battery")
+    print(
+        f"DER    : {PV_CAPACITY_KW} kW PV + {BATTERY_CAPACITY_KWH} kWh / "
+        f"{BATTERY_CAPACITY_KW} kW battery"
+    )
     print(sep)
 
     print("\nRunning OCHRE ...", flush=True)

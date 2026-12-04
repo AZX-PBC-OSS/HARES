@@ -197,8 +197,11 @@ fn hemisphere_from_months(months: &BTreeSet<u8>) -> &'static str {
 }
 
 /// Compute a simple distance between two pattern keys: sum of absolute differences.
-fn pattern_distance(a: &[u64], b: &[u64]) -> u64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x.abs_diff(*y)).sum()
+fn pattern_distance(a: &[u64], b: &[u64]) -> u128 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| u128::from(x.abs_diff(*y)))
+        .sum()
 }
 
 /// Merge >2 pattern groups into 2 clusters by iterative merging of most similar pairs.
@@ -206,7 +209,7 @@ fn merge_to_two_clusters(mut groups: Vec<(Vec<u64>, Vec<u8>)>) -> Vec<(Vec<u64>,
     while groups.len() > 2 {
         let mut best_i = 0;
         let mut best_j = 1;
-        let mut best_dist = u64::MAX;
+        let mut best_dist = u128::MAX;
 
         for i in 0..groups.len() {
             for j in (i + 1)..groups.len() {
@@ -2015,6 +2018,38 @@ mod tests {
         assert_eq!(det.summer_months.len(), 6);
         assert!(!det.summer_months.contains(&6));
         assert!(!det.summer_months.contains(&7));
+    }
+
+    #[test]
+    fn urdb_max_period_indices_do_not_overflow_clustering() {
+        // A and B are the closest patterns. A and C are farther apart than
+        // u64 can represent; that distance must not overflow before normal
+        // validation rejects the maximum period for having no rate.
+        let a = vec![0; 24];
+        let b = vec![1; 24];
+        let mut c = vec![0; 24];
+        c[0] = u64::MAX;
+        c[1] = 1;
+        let weekday: Schedule = (1..=12)
+            .map(|month| match month {
+                11 | 12 => a.clone(),
+                1 | 2 => b.clone(),
+                _ => c.clone(),
+            })
+            .collect();
+        let json = serde_json::json!({
+            "energyweekdayschedule": weekday,
+            "energyweekendschedule": weekday,
+            "energyratestructure": [[{"rate": 0.10}], [{"rate": 0.0}]]
+        })
+        .to_string();
+
+        let err = parse(&json).expect_err("the unrated maximum period must be rejected");
+        assert!(
+            err.message.contains("'period_18446744073709551615'")
+                && err.message.contains("no energy rate"),
+            "clustering must finish before validation rejects the unrated period: {err}"
+        );
     }
 
     #[test]

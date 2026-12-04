@@ -14,13 +14,12 @@ Covers:
 """
 
 import math
-
-import pytest
+import pathlib
 from typing import Any, TypedDict
 
+import pytest
 from conftest import make_dwelling
 
-import pathlib
 from hares import SimulationConfig
 
 ROOT = __import__("pathlib").Path(__file__).resolve().parents[2]
@@ -46,7 +45,10 @@ def _base_xml_with_cooling_setpoint(tmp_path, setpoint_f=69.0):
     assert marker in xml, "base.xml must carry a heating setpoint"
     patched = xml.replace(
         marker,
-        f"{marker}\n            <SetpointTempCoolingSeason>{setpoint_f}</SetpointTempCoolingSeason>",
+        (
+            f"{marker}\n            <SetpointTempCoolingSeason>"
+            f"{setpoint_f}</SetpointTempCoolingSeason>"
+        ),
     )
     path = tmp_path / "base-cooling-71f.xml"
     path.write_text(patched)
@@ -263,7 +265,7 @@ class TestBatteryReactiveSetpoint:
 
 class TestEvPowerFactorCharging:
     def test_charging_with_pf_0_9_produces_reactive_power_q_positive(self):
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, EvConnectionState
 
         dw = make_dwelling(
             duration_s=600, time_res_s=60, start_time="2019-07-01T12:00:00"
@@ -294,7 +296,7 @@ class TestEvPowerFactorCharging:
         )
 
     def test_core_output_reactive_matches_telemetry(self):
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, EvConnectionState
 
         dw = make_dwelling(
             duration_s=600, time_res_s=60, start_time="2019-07-01T12:00:00"
@@ -413,7 +415,7 @@ class TestEvReactiveSetpoint:
 
 class TestDefaultEvZeroQ:
     def test_default_ev_emits_q_zero_and_real_power_unchanged(self):
-        from hares import ControlSignal, EV, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState
 
         dw = make_dwelling(
             duration_s=600, time_res_s=60, start_time="2019-07-01T12:00:00"
@@ -696,7 +698,18 @@ class TestResolvedZipInspection:
     def test_ashp_heater_resolved_zip_pf_084(self):
         from hares import ASHPHeater, DwellingBlueprint, EndUse
 
-        bp = DwellingBlueprint.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, config=SimulationConfig(duration=600, time_res=60,start_time="2019-01-01T00:00:00"))
+        bp = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                duration=600,
+                time_res=60,
+                start_time="2019-01-01T00:00:00",
+            ),
+        )
         bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING])
         bp.add_equipment(
             ASHPHeater("ASHP", capacity_w=12000, hspf=9.5, backup_capacity_w=5000)
@@ -728,7 +741,20 @@ class TestResolvedZipInspection:
     def test_user_zip_override_pf_09_visible(self):
         from hares import Dwelling
 
-        dw = Dwelling.from_hpxml(HPXML, SCHEDULE, WEATHER, defaults=str(HARES_DEFAULTS), bldg_id=42, overrides={"Air Conditioner": {"zip": {"pf": 0.9}}}, config=SimulationConfig(start_time="2019-07-01T14:00:00", duration=600, time_res=60,master_seed=0))
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            overrides={"Air Conditioner": {"zip": {"pf": 0.9}}},
+            config=SimulationConfig(
+                start_time="2019-07-01T14:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
         dw.initialize()
 
         zip_dict = dw.equipment_zip("Air Conditioner")
