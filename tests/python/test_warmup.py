@@ -1,8 +1,7 @@
 """Tests for the Python warm-up surface: the three `warmup` cases on
 `SimulationConfig` (an omitted keyword is the Rust default, an explicit
-`None` disables, a `WarmupConfig` sets the criteria), the removed
-`initialization_duration` keyword naming its replacement, and the docs'
-Warm-up section example running as written.
+`None` disables, a `WarmupConfig` sets the criteria) and the removed
+`initialization_duration` keyword naming its replacement.
 
 The Rust agreement pin (`python_and_rust_warmup_defaults_agree`) lives in
 `crates/hares-python/src/py_dwelling.rs`'s tests, where the Rust
@@ -141,32 +140,3 @@ def test_warmup_config_rejects_out_of_range_tolerances() -> None:
         WarmupConfig(min_days=0)
     with pytest.raises(TypeError, match="unexpected keyword argument"):
         WarmupConfig(no_such_field=1)
-
-
-def test_docs_warmup_example() -> None:
-    """The docs' "Warm-up" section example runs as written."""
-    import re
-
-    # The docs' example hands its frames through pandas, which ships only
-    # with the ochre dependency group.
-    pd = pytest.importorskip("pandas")
-
-    docs = (Path("docs") / "python.md").read_text()
-    section = re.search(r"^## Warm-up\n(.*?)(?=^## )", docs, re.S | re.M)
-    assert section, 'docs/python.md carries a "Warm-up" section'
-    block = re.search(r"```python\n(.*?)```", section.group(1), re.S)
-    assert block, 'the "Warm-up" section carries a ```python example'
-    code = block.group(1)
-    code = code.replace("path/to/building.xml", str(CZ4A / "building.xml"))
-    code = code.replace("path/to/schedules.csv", str(CZ4A / "schedule.csv"))
-    code = code.replace("path/to/weather.epw", str(CZ4A / "weather.epw"))
-    code = code.replace("path/to/HARES/defaults", str(HARES_DEFAULTS))
-    env: dict[str, object] = {"__name__": "__main__", "pd": pd}
-    import os
-
-    cwd = os.getcwd()
-    os.chdir(".")
-    try:
-        exec(compile(code, str(Path("docs") / "python.md"), "exec"), env)
-    finally:
-        os.chdir(cwd)

@@ -99,9 +99,16 @@ typeCheckingMode = "standard"
 pythonVersion = "3.12"
 include = ["python", "scripts", "tests", "typings", "notebooks"]
 exclude = ["tests/fixtures"]
+# The `python` source root lets pyright resolve `hares` (and the
+# `hares._hares` stub beside it) from files outside the package, so the
+# check never needs the compiled extension on disk. Each execution
+# environment below lists its own extraPaths, which replace this top-level
+# list rather than inheriting it, so every one repeats `python`.
+extraPaths = ["python"]
 
 [[tool.pyright.executionEnvironments]]
 root = "python/hares"
+extraPaths = ["python"]
 strictListInference = true
 strictSetInference = true
 strictDictionaryInference = true
@@ -146,19 +153,19 @@ reportUntypedNamedTuple = "error"
 # helper modules the tests import.
 [[tool.pyright.executionEnvironments]]
 root = "tests"
-extraPaths = ["vendors/OCHRE", "scripts"]
+extraPaths = ["python", "vendors/OCHRE", "scripts"]
 
 # The scripts run OCHRE-based generators against the vendored reference and
 # the shared tests/python helper modules.
 [[tool.pyright.executionEnvironments]]
 root = "scripts"
-extraPaths = ["vendors/OCHRE", "tests/python"]
+extraPaths = ["python", "vendors/OCHRE", "tests/python"]
 
 # The notebook resolves the vendored reference the same way its runtime does
 # (the vendored OCHRE on the import path) and shares the tests' helper modules.
 [[tool.pyright.executionEnvironments]]
 root = "notebooks"
-extraPaths = ["vendors/OCHRE", "tests/python"]
+extraPaths = ["python", "vendors/OCHRE", "tests/python"]
 
 [tool.ruff]
 # Vendored OCHRE/EnergyPlus sources and the frozen parity fixtures are inputs,
@@ -194,7 +201,12 @@ testpaths = ["tests/python"]
 # `ochre` the parity tests import; the `ochre` dependency group installs its
 # dependencies only.
 pythonpath = ["vendors/OCHRE"]
-addopts = "-n 4 -m 'not slow and not ochre'"
+# --max-worker-restart=0 turns a crashed xdist worker into an immediate run
+# failure instead of replacing the worker and continuing the run. -n 4 is
+# pinned explicitly rather than `auto`:
+# xdist resolves `auto` to physical cores (half the logical count when SMT is
+# on), so the worker count would otherwise depend on the runner.
+addopts = "-n 4 --max-worker-restart=0 -m 'not slow and not ochre'"
 # A passing test's tmp_path directory is removed; a failing test's is kept to
 # debug, and only for the last three sessions.
 tmp_path_retention_policy = "failed"

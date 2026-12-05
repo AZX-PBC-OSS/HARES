@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import _socket
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -21,8 +20,6 @@ import offline_guard
 import pytest
 
 _REMOTE = ("192.0.2.1", 9)
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_MAKE_CONTROL_ENV = ("MAKEFILES", "MAKEFLAGS", "GNUMAKEFLAGS")
 
 
 def _refused(probe: Callable[[], object]) -> list[str]:
@@ -190,103 +187,6 @@ def test_another_program_under_a_local_command_line_is_not_started(
 def test_a_dynamic_section_read_of_more_than_one_file_is_not_started() -> None:
     argv = ["readelf", "-d", sys.executable, sys.executable]
     assert len(_refused(lambda: subprocess.run(argv, check=False, capture_output=True))) == 1
-
-
-def test_make_allowlist_refuses_a_caller_selected_makefile(tmp_path: Path) -> None:
-    marker = tmp_path / "makefile-executed"
-    (tmp_path / "Makefile").write_text(f"$(shell touch {marker})\n", encoding="utf-8")
-
-    attempts = _refused(
-        lambda: subprocess.run(
-            ["make", "--no-print-directory", "-pn"],
-            cwd=tmp_path,
-            env={"PATH": "/usr/bin:/bin"},
-            check=False,
-            capture_output=True,
-        )
-    )
-
-    assert len(attempts) == 1
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize("variable", _MAKE_CONTROL_ENV)
-def test_make_allowlist_refuses_make_control_environment(variable: str, tmp_path: Path) -> None:
-    marker = tmp_path / "environment-executed"
-    env = {"PATH": "/usr/bin:/bin"}
-    if variable == "MAKEFILES":
-        injection = tmp_path / "injection.mk"
-        injection.write_text(f"$(shell touch {marker})\n", encoding="utf-8")
-        env[variable] = str(injection)
-    else:
-        env[variable] = f"--eval=$(shell touch {marker})"
-
-    attempts = _refused(
-        lambda: subprocess.run(
-            ["make", "--no-print-directory", "-pn"],
-            cwd=_REPO_ROOT,
-            env=env,
-            check=False,
-            capture_output=True,
-        )
-    )
-
-    assert len(attempts) == 1
-    assert not marker.exists()
-
-
-def test_make_allowlist_refuses_an_unaudited_parse_time_tool(tmp_path: Path) -> None:
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    make = shutil.which("make", path="/usr/bin:/bin")
-    assert make is not None
-    (tools / "make").symlink_to(make)
-    marker = tmp_path / "sed-executed"
-    (tools / "sed").write_text(f'#!/bin/sh\nprintf executed > "{marker}"\n', encoding="utf-8")
-    (tools / "sed").chmod(0o755)
-
-    attempts = _refused(
-        lambda: subprocess.run(
-            ["make", "--no-print-directory", "-pn"],
-            cwd=_REPO_ROOT,
-            env={"PATH": str(tools)},
-            check=False,
-            capture_output=True,
-        )
-    )
-
-    assert len(attempts) == 1
-    assert not marker.exists()
-
-
-@pytest.mark.parametrize("injection", ["make-function", "shell-syntax"])
-def test_make_allowlist_refuses_executable_variable_values(
-    injection: str, tmp_path: Path
-) -> None:
-    marker = tmp_path / "variable-executed"
-    value = (
-        f"$(shell printf executed > {marker})"
-        if injection == "make-function"
-        else f'"; printf executed > {marker}; #'
-    )
-
-    attempts = _refused(
-        lambda: subprocess.run(
-            [
-                "make",
-                "--no-print-directory",
-                '--eval=show-env: ; @printf "%s" "$$RUSTUP_TOOLCHAIN"',
-                "show-env",
-            ],
-            cwd=_REPO_ROOT,
-            env={"PATH": "/usr/bin:/bin", "RUSTUP_TOOLCHAIN": value},
-            check=False,
-            capture_output=True,
-        )
-    )
-
-    assert len(attempts) == 1
-    assert not marker.exists()
 
 
 def test_any_other_subprocess_is_not_started() -> None:

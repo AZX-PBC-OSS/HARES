@@ -855,8 +855,6 @@ impl ActorRegistry {
                 // This closure is the user-facing boundary, so validate here;
                 // BatteryManagementActor::new/with_name stay unvalidated
                 // internal constructors (battery init validates its own path).
-                // NB: no apostrophes around {mode_str} — see the source-scan
-                // sanitizer note on the EvDriver preset error above.
                 bms_mode.validate().map_err(|e| {
                     HaresError::Control(format!("invalid BatteryManagement mode {mode_str}: {e}"))
                 })?;

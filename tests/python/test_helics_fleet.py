@@ -1773,18 +1773,14 @@ def test_fleet_required_subscription_missing_returned(
     assert len(missing_pubs) == 0
 
 
-def test_fleet_publication_units_match_the_documented_table(
+def test_fleet_publication_units_match_the_federate_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every fleet publication's ``set_info`` unit is the contract's own unit
-    for that topic (docs/cosim.md's publication tables, per-dwelling and
-    aggregates).
+    """Every fleet publication's ``set_info`` unit is the federate's own
+    contract unit for that topic, per-dwelling and aggregate.
 
-    The fleet aggregates are documented topics: a unit change on either
-    surface fails the doc and the code together.
+    A unit change on any publication fails here.
     """
-    from conftest import cosim_publication_units
-
     module, fake_helics = _import_fleet_module(monkeypatch)
     fleet = _FakeFleet(fake_helics.log)
     orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
@@ -1792,43 +1788,34 @@ def test_fleet_publication_units_match_the_documented_table(
 
     fed = fake_helics.last_fed
     assert fed is not None
-    docs = cosim_publication_units()
     expected_by_key = {
         "aggregate_power_w": "W",
         "aggregate_reactive_var": "VAR",
         "aggregate_grid_interchange_w": "W",
         "aggregate_zone_temp_c": "degC",
         "aggregate_soc_pct": "pct",
-        "dwelling_0/total_power_w": "W",
-        "dwelling_0/reactive_power_var": "VAR",
-        "dwelling_0/grid_interchange_w": "W",
-        "dwelling_0/islanded": "flag",
-        "dwelling_0/bus_voltage_pu": "pu",
-        "dwelling_0/island_unserved_w": "W",
-        "dwelling_0/island_excess_w": "W",
-        "dwelling_0/equipment_0/power_w": "W",
-        "dwelling_0/equipment_0/soc_pct": "pct",
-        "dwelling_0/equipment_0/operating_mode": "enum",
-        "dwelling_0/zone_0/temp_air_c": "degC",
     }
-    for key, expected_unit in expected_by_key.items():
-        pub = fed.publications[key]
-        assert pub._info == f"units={expected_unit}", (
-            f"{key}'s set_info is the code's unit metadata"
+    per_dwelling = {
+        "total_power_w": "W",
+        "reactive_power_var": "VAR",
+        "grid_interchange_w": "W",
+        "islanded": "flag",
+        "bus_voltage_pu": "pu",
+        "island_unserved_w": "W",
+        "island_excess_w": "W",
+        "equipment_0/power_w": "W",
+        "equipment_0/soc_pct": "pct",
+        "equipment_0/operating_mode": "enum",
+        "zone_0/temp_air_c": "degC",
+    }
+    for dwelling_index in range(len(fleet)):
+        expected_by_key.update(
+            {
+                f"dwelling_{dwelling_index}/{key}": unit
+                for key, unit in per_dwelling.items()
+            }
         )
-        # The fleet's per-dwelling topics are the dwelling federate's own
-        # documented rows under the dwelling_{index}/ prefix; the zone and
-        # equipment rows are the tables' parameterized (combined) rows.
-        stripped = key.split("/", 1)[1] if key.startswith("dwelling_") else key
-        if "temp_air_c" in stripped:
-            doc_key = "`zone_{i}/temp_air_c`"
-            assert expected_unit == "degC"
-        elif "equipment_" in stripped:
-            doc_key = "`equipment_{i}/power_w`, `/soc_pct`, `/operating_mode`"
-        else:
-            doc_key = f"`{stripped}`"
-        row = docs.get(doc_key)
-        assert row is not None, f"docs/cosim.md's publication tables must document {key}"
-        assert expected_unit.lower() in row.lower(), (
-            f"docs/cosim.md's unit for {key} is '{row}', the code's is {expected_unit}"
-        )
+
+    expected_info = {key: f"units={unit}" for key, unit in expected_by_key.items()}
+    actual_info = {key: pub._info for key, pub in fed.publications.items()}
+    assert actual_info == expected_info

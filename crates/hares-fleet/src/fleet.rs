@@ -2619,8 +2619,10 @@ mod tests {
     use std::fs;
     use std::num::NonZeroU32;
     use std::path::PathBuf;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex, PoisonError};
     use std::thread;
+    use std::time::{Duration as StdDuration, Instant};
 
     use arrow::array::{
         Array, ArrayRef, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
@@ -3018,13 +3020,88 @@ mod tests {
         );
     }
 
+    /// How long the progress rendezvous waits for a second worker before
+    /// declaring the run serialized.
+    const PROGRESS_RENDEZVOUS_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+    /// The bounded rendezvous `thread_count_configuration_and_global_pool_path_work`
+    /// uses to prove two distinct Rayon workers run the progress callback at
+    /// once: the first callback to arrive waits for a peer, the second records
+    /// the overlap and releases both. The wait is bounded so a serialized run
+    /// (a regression) fails the witness on timeout instead of hanging, and one
+    /// timeout disarms it so the remaining homes run without waiting. Every
+    /// callback also records its thread so the single-thread run can assert one.
+    struct ProgressRendezvous {
+        armed: AtomicBool,
+        overlapped: AtomicBool,
+        inside: Mutex<HashSet<thread::ThreadId>>,
+        gate: Condvar,
+        seen: Mutex<HashSet<thread::ThreadId>>,
+    }
+
+    impl ProgressRendezvous {
+        fn new() -> Self {
+            Self {
+                armed: AtomicBool::new(false),
+                overlapped: AtomicBool::new(false),
+                inside: Mutex::new(HashSet::new()),
+                gate: Condvar::new(),
+                seen: Mutex::new(HashSet::new()),
+            }
+        }
+
+        fn arm(&self) {
+            self.overlapped.store(false, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn seen_threads(&self) -> usize {
+            self.seen.lock().expect("lock seen threads").len()
+        }
+
+        fn overlapped(&self) -> bool {
+            self.overlapped.load(Ordering::SeqCst)
+        }
+
+        fn record(&self) {
+            let id = thread::current().id();
+            self.seen.lock().expect("lock seen threads").insert(id);
+            if !self.armed.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut inside = self.inside.lock().expect("lock inside threads");
+            inside.insert(id);
+            if inside.len() >= 2 {
+                self.overlapped.store(true, Ordering::SeqCst);
+                self.armed.store(false, Ordering::SeqCst);
+                self.gate.notify_all();
+                inside.remove(&id);
+                return;
+            }
+            let deadline = Instant::now() + PROGRESS_RENDEZVOUS_TIMEOUT;
+            while inside.len() < 2 && self.armed.load(Ordering::SeqCst) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.armed.store(false, Ordering::SeqCst);
+                    self.gate.notify_all();
+                    break;
+                }
+                let (guard, _) = self
+                    .gate
+                    .wait_timeout(inside, remaining)
+                    .expect("lock inside threads");
+                inside = guard;
+            }
+            inside.remove(&id);
+            self.gate.notify_all();
+        }
+    }
+
     #[test]
     fn thread_count_configuration_and_global_pool_path_work() {
         let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let thread_ids = Arc::new(Mutex::new(HashSet::new()));
-        let thread_ids_for_callback = Arc::clone(&thread_ids);
 
         // Keep each unit of work non-trivial so Rayon has time to
         // schedule across workers: the homes run one real hour each. An
@@ -3040,57 +3117,38 @@ mod tests {
                 }
             }
         }
+        let rendezvous = Arc::new(ProgressRendezvous::new());
+        let rendezvous_cb = Arc::clone(&rendezvous);
         let fleet = Fleet::from_buildings(configs)
             .expect("the configs carry no reserved report or shared destination")
-            .with_progress(move |_done, _total| {
-                let id = thread::current().id();
-                thread_ids_for_callback
-                    .lock()
-                    .expect("lock thread id set")
-                    .insert(id);
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            });
+            .with_progress(move |_done, _total| rendezvous_cb.record());
 
         let chunk = std::num::NonZeroUsize::new(8).expect("8");
         let report = test_report();
+
         let sequential = fleet
             .simulate(&report, 1, chunk)
             .expect("the fleet completes");
         assert_eq!(sequential.homes.len(), 64);
-        let sequential_threads = thread_ids
-            .lock()
-            .expect("lock thread ids after sequential run")
-            .len();
-        assert_eq!(sequential_threads, 1);
+        assert_eq!(
+            rendezvous.seen_threads(),
+            1,
+            "n_threads=1 must run every home on one worker thread"
+        );
 
-        // Retry a few times and assert on the max observed thread usage to
-        // avoid scheduler timing flakes.
-        let mut max_parallel_threads = 0usize;
-        for _ in 0..3 {
-            thread_ids
-                .lock()
-                .expect("lock thread id set for clear")
-                .clear();
-
-            let parallel = fleet
-                .simulate(&report, 4, chunk)
-                .expect("the fleet completes");
-            assert_eq!(parallel.homes.len(), 64);
-
-            let parallel_threads = thread_ids
-                .lock()
-                .expect("lock thread ids after parallel run")
-                .len();
-            max_parallel_threads = max_parallel_threads.max(parallel_threads);
-
-            if max_parallel_threads > 1 {
-                break;
-            }
-        }
-
+        // The parallel run's exact witness: two workers must be inside the
+        // progress callback at once. The rendezvous only completes then, so
+        // a serialized run (a regression) times out and the assertion fails
+        // rather than the test sleeping and hoping.
+        rendezvous.arm();
+        let parallel = fleet
+            .simulate(&report, 4, chunk)
+            .expect("the fleet completes");
+        assert_eq!(parallel.homes.len(), 64);
         assert!(
-            max_parallel_threads > 1,
-            "expected >1 worker thread with n_threads=4, observed {max_parallel_threads}"
+            rendezvous.overlapped(),
+            "n_threads=4 must run the progress callback on at least two worker \
+             threads at once; the rendezvous timed out, so the run was serialized"
         );
 
         let global_pool = fleet

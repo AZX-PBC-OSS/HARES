@@ -302,10 +302,6 @@ impl EvDriverParams {
                     .map(|a| a.to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                // NB: no apostrophes around {id} - the core
-                // source-scan test's sanitizer pairs apostrophes
-                // naively, and an inserted pair shifts the pairing
-                // file-wide (see no_string_telemetry_reads_in_core).
                 HaresError::Control(format!(
                     "unknown EvDriver preset {id}: valid presets are {valid}"
                 ))
@@ -317,8 +313,6 @@ impl EvDriverParams {
                     ConfigValue::Bool(_) => "bool",
                     ConfigValue::FloatArray(_) => "float array",
                 };
-                // NB: no apostrophes around {other} - see the
-                // source-scan sanitizer note on the preset error above.
                 return Err(HaresError::Control(format!(
                     "EvDriver preset must be a string id, got {actual}: {other}"
                 )));

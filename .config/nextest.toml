@@ -12,16 +12,16 @@
 # period x terminate-after. On 4-vCPU CI runners, the heaviest ordinary
 # integration tests (parity, fleet fold) take ~4-5.5 min, so 180s x 4 (12 min)
 # carries ~2x headroom while still killing a genuine hang loudly.
-# regression_full_suite runs the full regression corpus in one test (~19.5 min
-# on ubuntu-24.04 under default/dst/profiling) and gets its own 35-min cap
-# below, inherited by both default and ci profiles.
+# regression_fleet_scale is the heaviest split regression test (1000
+# dwellings) and gets its own 35-min cap below, inherited by both default
+# and ci profiles.
 [profile.default]
 test-threads = 8
 fail-fast = false
 slow-timeout = { period = "180s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'package(hares-core) and binary(regression) and test(=regression_full_suite)'
+filter = 'package(hares-core) and binary(regression) and test(=regression_fleet_scale)'
 slow-timeout = { period = "300s", terminate-after = 7 }
 
 [profile.ci]
@@ -35,3 +35,13 @@ test-threads = 8
 fail-fast = false
 slow-timeout = { period = "180s", terminate-after = 4 }
 junit.path = "nextest-results.xml"
+
+[profile.coverage]
+# LLVM coverage instrumentation (-C instrument-coverage) slows the heaviest
+# integration tests (parity, fleet fold) beyond the uninstrumented 12-min CI
+# cap and does not upload JUnit XML. Give instrumented tests a 30-min cap
+# while still killing a genuine hang; regression_fleet_scale inherits the
+# 35-min override from [profile.default].
+test-threads = 8
+fail-fast = false
+slow-timeout = { period = "300s", terminate-after = 6 }

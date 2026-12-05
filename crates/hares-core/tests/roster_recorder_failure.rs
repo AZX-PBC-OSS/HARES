@@ -10,6 +10,7 @@ use chrono::{Duration, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 use hares_equipment::{ElectricBoilerConfig, Equipment, EquipmentConfig, EquipmentRegistry};
 use hares_types::{FluidType, HaresError};
+use std::time::SystemTime;
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -141,8 +142,17 @@ fn a_rejected_roster_change_leaves_the_live_output_file_untouched() {
             metadata.modified().expect("modification time"),
         )
     };
+    // Backdate the partial's mtime so any write during the rejected
+    // roster change advances it by a wide margin, whatever the
+    // filesystem's timestamp granularity: the invariance check no longer
+    // waits for a clock tick.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
+        .expect("open the partial output file")
+        .set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
+        .expect("backdate the partial output file's mtime");
     let before = file_state();
-    std::thread::sleep(std::time::Duration::from_millis(20));
 
     let glycol = boiler_on_loop_7("Boiler-Glycol", FluidType::Glycol, &dwelling);
     dwelling

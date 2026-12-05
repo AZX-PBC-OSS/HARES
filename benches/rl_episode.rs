@@ -1,7 +1,7 @@
 mod common;
 
 use std::hint::black_box;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -22,6 +22,14 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 
 fn alloc_snapshot() -> u64 {
     thread_allocations().expect("the bench installs the counting allocator")
+}
+
+/// Whether the sequential allocation-printing pass is requested
+/// (`HARES_BENCH_PRINT_ALLOCS=1`). The pass steps a whole episode again on
+/// the bench thread, so it is off unless asked for; the real allocation
+/// regressions are gated by the dedicated allocation tests.
+fn print_allocs_requested() -> bool {
+    std::env::var("HARES_BENCH_PRINT_ALLOCS").as_deref() == Ok("1")
 }
 
 // ---------------------------------------------------------------------------
@@ -68,12 +76,17 @@ const EPISODE_8760: usize = 8760;
 
 // The bench's synthetic fixture is the shared one (benches/common.rs); its
 // one construction path is exercised by the bench_construction suite test.
-use common::synthetic_toml;
-
-fn make_dwelling(dir: &Path, duration_s: i64, time_res_s: i64) -> Dwelling {
-    let path = common::numbered_path(dir, "hares-bench-rl-episode", "toml");
+// Each fixture is written once, outside every timed and setup region, so no
+// iteration pays a disk write; `dwelling_at` constructs from the written
+// file, the work the bench measures.
+fn write_episode_fixture(dir: &Path, tag: &str, duration_s: i64, time_res_s: i64) -> PathBuf {
+    let path = common::numbered_path(dir, &format!("hares-bench-rl-episode-{tag}"), "toml");
     std::fs::write(&path, common::synthetic_toml(duration_s, time_res_s)).expect("write TOML");
-    Dwelling::from_toml_config_with_reports(&path, Some(Vec::new())).expect("create dwelling")
+    path
+}
+
+fn dwelling_at(path: &Path) -> Dwelling {
+    Dwelling::from_toml_config_with_reports(path, Some(Vec::new())).expect("create dwelling")
 }
 
 // ---------------------------------------------------------------------------
@@ -98,18 +111,14 @@ fn bench_reset(c: &mut Criterion, dir: &Path) {
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(3));
 
+    let reset_fixture = write_episode_fixture(dir, "reset", 86_400, 60);
     group.bench_function("from_toml_config", |b| {
-        b.iter_batched(
-            || common::numbered_path(dir, "hares-bench-rl-reset", "toml"),
-            |path| {
-                std::fs::write(&path, synthetic_toml(86_400, 60)).expect("write TOML");
-                black_box(
-                    Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
-                        .expect("create dwelling"),
-                );
-            },
-            criterion::BatchSize::SmallInput,
-        );
+        b.iter(|| {
+            black_box(
+                Dwelling::from_toml_config_with_reports(&reset_fixture, Some(Vec::new()))
+                    .expect("create dwelling"),
+            );
+        });
     });
 
     group.finish();
@@ -123,7 +132,8 @@ fn bench_observation_vec(c: &mut Criterion, dir: &Path) {
     group.measurement_time(Duration::from_secs(2));
     group.throughput(Throughput::Elements(1));
 
-    let mut dwelling = make_dwelling(dir, 86_400, 60);
+    let observation_fixture = write_episode_fixture(dir, "observation", 86_400, 60);
+    let mut dwelling = dwelling_at(&observation_fixture);
     dwelling.step().expect("step");
     let telemetry = dwelling.telemetry().unwrap();
 
@@ -188,26 +198,23 @@ fn bench_episode_single(c: &mut Criterion, dir: &Path) {
         };
 
         let sample_size = 10;
-        let warm_up = if num_steps == EPISODE_96 {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(10)
-        };
+        let warm_up = Duration::from_secs(2);
         let measure = if num_steps == EPISODE_96 {
             Duration::from_secs(5)
         } else {
-            Duration::from_secs(30)
+            Duration::from_secs(6)
         };
         group.sample_size(sample_size);
         group.warm_up_time(warm_up);
         group.measurement_time(measure);
 
+        let fixture = write_episode_fixture(dir, label, duration_s, time_res_s);
         group.bench_function(label, |b| {
             b.iter_custom(|iters| {
                 let before_alloc = alloc_snapshot();
                 let start = std::time::Instant::now();
                 for _ in 0..iters {
-                    let mut dwelling = make_dwelling(dir, duration_s, time_res_s);
+                    let mut dwelling = dwelling_at(&fixture);
                     for _ in 0..num_steps {
                         dwelling.step().expect("step");
                         let t = dwelling.telemetry().unwrap();
@@ -221,11 +228,18 @@ fn bench_episode_single(c: &mut Criterion, dir: &Path) {
                     }
                 }
                 let elapsed = start.elapsed();
-                let after_alloc = alloc_snapshot();
-                let allocs_per_episode = (after_alloc.saturating_sub(before_alloc)) / iters;
-                eprintln!(
-                    "rl_episode/episode_single/{label}: ~{allocs_per_episode} allocs/episode"
-                );
+                // The allocations-per-episode figure is a diagnostic, not a
+                // gate: the real allocation regressions are gated by the
+                // dedicated allocation tests, so it is off unless
+                // HARES_BENCH_PRINT_ALLOCS=1 asks for it and the timed
+                // closure carries no stderr write by default.
+                if print_allocs_requested() {
+                    let allocs_per_episode =
+                        (alloc_snapshot().saturating_sub(before_alloc)) / iters;
+                    eprintln!(
+                        "rl_episode/episode_single/{label}: ~{allocs_per_episode} allocs/episode"
+                    );
+                }
                 elapsed
             });
         });
@@ -237,8 +251,10 @@ fn bench_episode_single(c: &mut Criterion, dir: &Path) {
 /// Benchmark: full episode lifecycle for a vector of dwellings.
 ///
 /// Each episode: create N dwellings → step all N times (in parallel)
-/// → collect observations from all.  Measured at 16, 64, 256 dwellings at
-/// both 96-step and 8 760-step lengths.
+/// → collect observations from all.  The 16, 64 and 256 dwelling 96-step
+/// episodes and the 16-dwelling year episode run on every PR; the
+/// redundant multi-minute 64-dwelling and 256-dwelling year stress combos
+/// are gated behind `HARES_BENCH_FULL_SCALE=1`.
 ///
 /// Note: `to_observation_vec` is called once per dwelling after all steps complete
 /// (not per-step). This measures episode-end observation overhead rather than
@@ -247,11 +263,15 @@ fn bench_episode_single(c: &mut Criterion, dir: &Path) {
 fn bench_episode_vec(c: &mut Criterion, dir: &Path) {
     let mut group = c.benchmark_group("rl_episode/episode_vec");
 
-    let configs: &[(usize, i64, i64, &str)] = &[
+    // The 16, 64 and 256 dwelling 96-step episodes and the 16-dwelling
+    // year episode run on every PR; the redundant multi-minute
+    // 64-dwelling and 256-dwelling year stress combos are gated behind
+    // HARES_BENCH_FULL_SCALE=1.
+    let mut configs: Vec<(usize, i64, i64, &str)> = vec![
         (16, 900, 86_400, "16d_96s_15min"),
         (64, 900, 86_400, "64d_96s_15min"),
         (256, 900, 86_400, "256d_96s_15min"),
-        // The 8760-step year episodes: the 366-day duration (not 365) is
+        // The 8760-step year episode: the 366-day duration (not 365) is
         // the boundary fix the single-episode bench's comment carries:
         // the leap-year start's Feb 29 is skipped under the typical
         // weather rule, so 365 days holds 8,736 steps and the 8,760th
@@ -264,42 +284,47 @@ fn bench_episode_vec(c: &mut Criterion, dir: &Path) {
             common::YEAR_EPISODE_DURATION_S,
             "16d_8760s_1hr",
         ),
-        (
+    ];
+    if common::full_scale_requested() {
+        configs.push((
             64,
             common::YEAR_EPISODE_TIME_RES_S,
             common::YEAR_EPISODE_DURATION_S,
             "64d_8760s_1hr",
-        ),
-        (
+        ));
+        configs.push((
             256,
             common::YEAR_EPISODE_TIME_RES_S,
             common::YEAR_EPISODE_DURATION_S,
             "256d_8760s_1hr",
-        ),
-    ];
+        ));
+    }
 
-    for &(num_dwellings, time_res_s, duration_s, label) in configs {
-        let is_large = num_dwellings > 16 && duration_s > 100_000;
+    for &(num_dwellings, time_res_s, duration_s, label) in &configs {
         group.throughput(Throughput::Elements(num_dwellings as u64));
         group.sample_size(10);
-        group.warm_up_time(Duration::from_secs(if is_large { 10 } else { 3 }));
-        group.measurement_time(Duration::from_secs(if is_large { 30 } else { 10 }));
+        group.warm_up_time(Duration::from_secs(2));
+        group.measurement_time(Duration::from_secs(5));
 
-        // Per-thread counting cannot see allocations on rayon worker
-        // threads, so the allocations-per-episode figure comes from a
-        // separate counting pass that steps the same dwellings sequentially
-        // with `iter_mut()` on the bench thread, outside the timed loop.
-        // The timed loop below stays parallel and uncounted.
         let num_steps: usize = if duration_s == 86_400 {
             EPISODE_96
         } else {
             EPISODE_8760
         };
-        let allocs_per_episode = {
+        let fixture = write_episode_fixture(dir, label, duration_s, time_res_s);
+
+        // Per-thread counting cannot see allocations on rayon worker
+        // threads, so the allocations-per-episode figure comes from a
+        // separate counting pass that steps the same dwellings sequentially
+        // with `iter_mut()` on the bench thread, outside the timed loop.
+        // The 2.24M-step 256-dwelling year pass is minutes long, so it is
+        // off unless HARES_BENCH_PRINT_ALLOCS=1 asks for it; the real
+        // allocation regressions are gated by the dedicated allocation
+        // tests, and the timed loop below stays parallel and uncounted.
+        if print_allocs_requested() {
             let before_alloc = alloc_snapshot();
-            let mut dwellings: Vec<Dwelling> = (0..num_dwellings)
-                .map(|_| make_dwelling(dir, duration_s, time_res_s))
-                .collect();
+            let mut dwellings: Vec<Dwelling> =
+                (0..num_dwellings).map(|_| dwelling_at(&fixture)).collect();
             for _ in 0..num_steps {
                 dwellings.iter_mut().for_each(|dwelling| {
                     dwelling.step().expect("step");
@@ -315,11 +340,11 @@ fn bench_episode_vec(c: &mut Criterion, dir: &Path) {
                     .expect("obs"),
                 );
             }
-            alloc_snapshot().saturating_sub(before_alloc)
-        };
-        eprintln!(
-            "rl_episode/episode_vec/{label}: ~{allocs_per_episode} allocs/episode (counted on the sequential pass outside the timed loop)"
-        );
+            let allocs_per_episode = alloc_snapshot().saturating_sub(before_alloc);
+            eprintln!(
+                "rl_episode/episode_vec/{label}: ~{allocs_per_episode} allocs/episode (counted on the sequential pass outside the timed loop)"
+            );
+        }
 
         group.bench_with_input(
             BenchmarkId::new("full_episode", label),
@@ -328,9 +353,8 @@ fn bench_episode_vec(c: &mut Criterion, dir: &Path) {
                 b.iter_custom(|iters| {
                     let start = std::time::Instant::now();
                     for _ in 0..iters {
-                        let mut dwellings: Vec<Dwelling> = (0..num_dwellings)
-                            .map(|_| make_dwelling(dir, duration_s, time_res_s))
-                            .collect();
+                        let mut dwellings: Vec<Dwelling> =
+                            (0..num_dwellings).map(|_| dwelling_at(&fixture)).collect();
                         for _ in 0..num_steps {
                             dwellings.par_iter_mut().for_each(|dwelling| {
                                 dwelling.step().expect("step");
@@ -366,6 +390,7 @@ fn bench_batch_step(c: &mut Criterion, dir: &Path) {
 
     let time_res_s = 900;
     let duration_s = 86_400;
+    let batch_fixture = write_episode_fixture(dir, "batch", duration_s, time_res_s);
 
     for &num_dwellings in &[16usize, 64, 256] {
         group.throughput(Throughput::Elements(num_dwellings as u64));
@@ -380,7 +405,7 @@ fn bench_batch_step(c: &mut Criterion, dir: &Path) {
                 b.iter_batched(
                     || {
                         (0..num_dwellings)
-                            .map(|_| make_dwelling(dir, duration_s, time_res_s))
+                            .map(|_| dwelling_at(&batch_fixture))
                             .collect::<Vec<_>>()
                     },
                     |mut dwellings| {
@@ -427,13 +452,16 @@ fn bench_rl_boundary(c: &mut Criterion, dir: &Path) {
         deadband_c: Some(2.0),
     };
     for &n_envs in &[8usize, 16] {
-        for &(time_res_s, label) in &[(900i64, "res900s"), (60i64, "res60s")] {
+        for &(time_res_s, label, warm_up_s, measure_s) in &[
+            (900i64, "res900s", 1u64, 4u64),
+            (60i64, "res60s", 2u64, 6u64),
+        ] {
             let n_steps = (86_400i64 / time_res_s) as usize;
+            let boundary_fixture = write_episode_fixture(dir, label, 86_400, time_res_s);
             group.throughput(Throughput::Elements((n_envs * n_steps) as u64));
-            let year_long = time_res_s == 60;
             group.sample_size(10);
-            group.warm_up_time(Duration::from_secs(if year_long { 5 } else { 2 }));
-            group.measurement_time(Duration::from_secs(if year_long { 20 } else { 8 }));
+            group.warm_up_time(Duration::from_secs(warm_up_s));
+            group.measurement_time(Duration::from_secs(measure_s));
             group.bench_function(
                 BenchmarkId::new("fixed_policy_day", format!("{n_envs}envs_{label}")),
                 |b| {
@@ -443,7 +471,7 @@ fn bench_rl_boundary(c: &mut Criterion, dir: &Path) {
                                 NARROW_FIELDS.iter().map(|s| (*s).to_string()).collect();
                             (0..n_envs)
                                 .map(|_| {
-                                    let dwelling = make_dwelling(dir, 86_400, time_res_s);
+                                    let dwelling = dwelling_at(&boundary_fixture);
                                     let plan = dwelling
                                         .observation_plan(&fields)
                                         .expect("the narrow fields resolve");

@@ -41,6 +41,13 @@ pub fn repo_defaults_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults")
 }
 
+/// Whether the full-scale stress sizes are requested
+/// (`HARES_BENCH_FULL_SCALE=1`): the multi-minute fleet and year-episode
+/// combos the PR gate skips and a full-scale sitting runs.
+pub fn full_scale_requested() -> bool {
+    std::env::var("HARES_BENCH_FULL_SCALE").as_deref() == Ok("1")
+}
+
 pub fn write_schedule_csv(path: &PathBuf) {
     // The canonical schedule column names the resolver's mapping table
     // reads: every event appliance the HPXML fixture declares needs its
@@ -316,20 +323,37 @@ pub const INVARIANT_COST_LARGE_DURATION_S: i64 = 172_800;
 pub const INVARIANT_COST_SMALL_ARM_STEPS: u64 = 480;
 pub const INVARIANT_COST_LARGE_ARM_STEPS: u64 = 96;
 
-/// The invariant-cost bench's small-roster dwelling: the shared synthetic
-/// TOML through `from_toml_config_with_reports`, no reports, at the
-/// bench's 26-hour run length.
-pub fn invariant_cost_small_dwelling(dir: &Path) -> Dwelling {
+/// The invariant-cost bench's small-roster fixture: the shared synthetic
+/// TOML written once, outside every timed and setup region. The bench
+/// builds a fresh dwelling from the returned path per iteration.
+pub fn invariant_cost_small_fixture(dir: &Path) -> PathBuf {
     let path = numbered_path(dir, "hares-bench-invariant-small", "toml");
     synthetic_toml_case(&path, INVARIANT_COST_SMALL_DURATION_S);
-    Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+    path
+}
+
+/// A small-roster dwelling from the prepared fixture path: the shared
+/// synthetic TOML through `from_toml_config_with_reports`, no reports, at
+/// the bench's 26-hour run length.
+pub fn invariant_cost_small_dwelling_at(path: &Path) -> Dwelling {
+    Dwelling::from_toml_config_with_reports(path, Some(Vec::new()))
         .expect("the invariant-cost bench's small dwelling builds")
 }
 
-/// The invariant-cost bench's large-roster dwelling: the shared HPXML
-/// fixture through `build_dwelling_config` at the fleet shape (no own
-/// reports, 900 s steps) at the bench's 48-hour run length.
-pub fn invariant_cost_large_dwelling(dir: &Path, bldg_id: i64) -> Dwelling {
+/// The invariant-cost bench's small-roster dwelling: the fixture written
+/// and one dwelling built from it, the witness and the bench_construction
+/// suite's convenience.
+pub fn invariant_cost_small_dwelling(dir: &Path) -> Dwelling {
+    invariant_cost_small_dwelling_at(&invariant_cost_small_fixture(dir))
+}
+
+/// The invariant-cost bench's large-roster dwelling config: the schedule
+/// and weather fixtures written once, the shared HPXML fixture resolved
+/// through `build_dwelling_config` at the fleet shape (no own reports,
+/// 900 s steps) at the bench's 48-hour run length. The bench builds this
+/// once outside the timed region and clones it per iteration, so no
+/// iteration pays a fixture write.
+pub fn invariant_cost_large_config(dir: &Path, bldg_id: i64) -> DwellingConfig {
     let schedule_path = numbered_path(dir, "hares-bench-invariant-schedule", "csv");
     let weather_path = numbered_path(dir, "hares-bench-invariant-weather", "epw");
     write_schedule_csv(&schedule_path);
@@ -344,7 +368,15 @@ pub fn invariant_cost_large_dwelling(dir: &Path, bldg_id: i64) -> Dwelling {
     );
     config.settings.sim_config.reports.clear();
     config.settings.sim_config.time_res = Duration::seconds(900);
-    Dwelling::from_config(config).expect("the invariant-cost bench's large dwelling builds")
+    config
+}
+
+/// The invariant-cost bench's large-roster dwelling: one dwelling from
+/// the prepared config, the witness and the bench_construction suite's
+/// convenience.
+pub fn invariant_cost_large_dwelling(dir: &Path, bldg_id: i64) -> Dwelling {
+    Dwelling::from_config(invariant_cost_large_config(dir, bldg_id))
+        .expect("the invariant-cost bench's large dwelling builds")
 }
 
 /// The validation bench's witness equipment: an electric
@@ -790,7 +822,7 @@ pub fn assert_checkpoint_round_trip(
     // restored side where the continuous side lacks it (at most one
     // registration: a second would be some other equipment's shr, not
     // the named divergence), and the two actor-facing maps otherwise
-    // compare in full — any other key registered, any value differing,
+    // compare in full - any other key registered, any value differing,
     // fails, as does an equipment entry present on one side only. The
     // committed state the checkpoint carries (the equipment blobs, the
     // thermal, humidity and fluid state, the RNG, the electrical
