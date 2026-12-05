@@ -27,12 +27,25 @@ fi
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
+# The generator imports xmltodict only, never `hares`, so it needs no
+# compiled Rust extension. An isolated project environment outside the
+# repository (removed by the trap) skips building `hares-py` and never
+# mutates a developer's `.venv`.
+export UV_PROJECT_ENVIRONMENT="$TMPDIR/venv"
+
 echo "Running gen_ashrae_reference.py..."
 cd "$REPO_ROOT"
 
 GENERATED_FIXTURE="$TMPDIR/generated_ashrae_rc_reference.json"
 
-uv run --locked --extra ochre python "$GEN_SCRIPT" --output "$GENERATED_FIXTURE" > "$TMPDIR/gen_output.txt" 2>&1 || {
+uv sync --locked --no-dev --no-install-project --extra ochre \
+    > "$TMPDIR/sync_output.txt" 2>&1 || {
+    echo "ERROR: uv sync failed"
+    cat "$TMPDIR/sync_output.txt"
+    exit 1
+}
+
+uv run --no-sync python "$GEN_SCRIPT" --output "$GENERATED_FIXTURE" > "$TMPDIR/gen_output.txt" 2>&1 || {
     echo "ERROR: gen_ashrae_reference.py failed"
     cat "$TMPDIR/gen_output.txt"
     exit 1

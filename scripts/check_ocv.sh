@@ -27,11 +27,24 @@ fi
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
+# The generator imports pybamm/numpy only, never `hares`, so it needs no
+# compiled Rust extension. An isolated project environment outside the
+# repository (removed by the trap) skips building `hares-py` and never
+# mutates a developer's `.venv`.
+export UV_PROJECT_ENVIRONMENT="$TMPDIR/venv"
+
 # --- Generate the Rust output ---
 echo "Running gen_ocv.py..."
 cd "$REPO_ROOT"
 
-uv run --locked --extra pybamm python "$GEN_OCV_PY" --toml-dir "$TMPDIR/ocv_tables" \
+uv sync --locked --no-dev --no-install-project --extra pybamm \
+    > "$TMPDIR/sync_output.txt" 2>&1 || {
+    echo "ERROR: uv sync failed"
+    cat "$TMPDIR/sync_output.txt"
+    exit 1
+}
+
+uv run --no-sync python "$GEN_OCV_PY" --toml-dir "$TMPDIR/ocv_tables" \
     > "$TMPDIR/gen_ocv_output.txt" 2>&1 || {
     echo "ERROR: gen_ocv.py failed"
     cat "$TMPDIR/gen_ocv_output.txt"

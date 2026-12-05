@@ -199,11 +199,6 @@ jobs:
         with:
           python-version: "3.13"
           enable-cache: true
-      # uv builds the extension from an sdist unpacked outside the repository,
-      # where rust-toolchain.toml does not reach; export the pin so every
-      # cargo/maturin invocation uses the same compiler as CI's Rust jobs.
-      - name: Pin the toolchain for uv/maturin
-        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
       - run: bash scripts/check_ocv.sh
 
   check-ashrae-reference:
@@ -216,8 +211,6 @@ jobs:
         with:
           python-version: "3.13"
           enable-cache: true
-      - name: Pin the toolchain for uv/maturin
-        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
       - run: bash scripts/check_ashrae_reference.sh
 
   bench-check:
@@ -367,7 +360,6 @@ jobs:
     name: "pytest (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [test]
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -382,10 +374,22 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+      # Cache the Rust artifacts across runs: maturin builds hares-py in this
+      # job, and without a cache every Python job recompiles the workspace
+      # from scratch. The shared key separates the dev-profile build here and
+      # in slow-python-test from the release-profile build in
+      # ochre-python-test.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: py-dev-${{ matrix.python-version }}
       - name: Pin the toolchain for uv/maturin
         run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
-      - run: uv sync --locked --group dev --extra helics
-      - run: uv run --locked maturin develop
+      # --no-install-project installs only the dependencies, so `maturin
+      # develop` below is the one and only build of the extension in this job.
+      # A bare `uv sync` builds it first and the later `uv run` rebuilds it,
+      # doubling the Rust compile time.
+      - run: uv sync --locked --no-install-project --group dev --extra helics
+      - run: uv run --no-sync maturin develop
       - name: List stray files (before)
         run: |
           mkdir -p target
@@ -393,7 +397,7 @@ jobs:
             ':(exclude).venv' ':(exclude)*__pycache__*' ':(exclude)*.pytest_cache*' \
             ':(exclude)*.ruff_cache*' ':(exclude)python/*/_hares*.so' \
             ':(exclude)test-results.xml' | sort > target/stray-before.txt
-      - run: uv run --locked pytest -m "not slow and not ochre" --junitxml=test-results.xml
+      - run: uv run --no-sync pytest -n 4 --max-worker-restart=0 -m "not slow and not ochre" --junitxml=test-results.xml
       - name: Stray check
         run: |
           git status --porcelain --ignored --untracked-files=all -- . ':(exclude)target' \
@@ -427,18 +431,18 @@ jobs:
         with:
           python-version: "3.13"
           enable-cache: true
-      - name: Pin the toolchain for uv/maturin
-        run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
-      - run: uv sync --locked --all-extras --all-groups
+      # The stubbed `hares` package resolves from `python/` (extraPaths in
+      # pyproject.toml), so pyright never needs the compiled extension:
+      # --no-install-project skips the maturin build.
+      - run: uv sync --locked --no-install-project --all-extras --all-groups
       # Ruff shares this job's uv environment; it gates alongside pyright.
       - run: uv run --no-sync ruff check .
-      - run: uv run --locked --all-extras --all-groups pyright
+      - run: uv run --no-sync pyright
 
   ochre-python-test:
     name: "pytest OCHRE comparison (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [test]
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
@@ -450,13 +454,21 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+      # This job builds the extension with `maturin develop --release`, so its
+      # cache key is distinct from the dev-profile jobs'.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: py-release-${{ matrix.python-version }}
       - name: Pin the toolchain for uv/maturin
         run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
-      - run: uv sync --locked --group dev --extra helics --group ochre --extra rl
-      - run: uv run --locked maturin develop --release
+      # --no-install-project keeps the dependency sync from compiling the
+      # extension, so the `maturin develop --release` below is the single
+      # build.
+      - run: uv sync --locked --no-install-project --group dev --extra helics --group ochre --extra rl
+      - run: uv run --no-sync maturin develop --release
       # --fail-on-skip (tests/python/skip_gate.py): an OCHRE install that
       # cannot run the comparison fails the job instead of skipping it.
-      - run: uv run --locked pytest -m ochre -rxX --fail-on-skip --junitxml=test-results-ochre.xml
+      - run: uv run --no-sync pytest -n 4 --max-worker-restart=0 -m ochre -rxX --fail-on-skip --junitxml=test-results-ochre.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
@@ -467,7 +479,6 @@ jobs:
     name: "pytest slow (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    needs: [test]
     if: github.event_name == 'workflow_dispatch'
     strategy:
       matrix:
@@ -480,11 +491,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: py-dev-${{ matrix.python-version }}
       - name: Pin the toolchain for uv/maturin
         run: echo "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *\"\(.*\)\"/\1/p' rust-toolchain.toml)" >> "$GITHUB_ENV"
-      - run: uv sync --locked --group dev --extra helics --group ochre
-      - run: uv run --locked maturin develop
-      - run: uv run --locked pytest -m "slow and not ochre" --junitxml=test-results-slow.xml
+      - run: uv sync --locked --no-install-project --group dev --extra helics --group ochre
+      - run: uv run --no-sync maturin develop
+      - run: uv run --no-sync pytest -n 4 --max-worker-restart=0 -m "slow and not ochre" --junitxml=test-results-slow.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: success() || failure()
         with:
@@ -506,12 +520,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: coverage
-      - name: Install cargo-llvm-cov
+      - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov,cargo-nextest
+      # Coverage runs the unit and integration tests in parallel through
+      # cargo-nextest on the pinned stable toolchain. Doctests are unstable
+      # to instrument and run separately in the `test` job's default lane.
       - name: Generate coverage
-        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+        run: cargo llvm-cov nextest --workspace --locked --lcov --output-path lcov.info --profile coverage --test-threads "$(nproc)"
       - name: Upload coverage artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

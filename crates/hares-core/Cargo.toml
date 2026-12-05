@@ -56,8 +56,6 @@ hares-fleet = { workspace = true }
 rayon = { workspace = true }
 tempfile = { workspace = true }
 libc = "0.2"
-syn = { version = "3", features = ["full", "visit"] }
-proc-macro2 = { version = "1", features = ["span-locations"] }
 serde-reflection = "0.6.0"
 # The test builds' allocation witnesses read the leaf's counting
 # allocator, which the leaf's profiling feature gates: this

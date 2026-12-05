@@ -8,31 +8,6 @@ fn fixture_root() -> PathBuf {
 }
 
 #[test]
-fn curated_fixture_files_exist() {
-    let root = fixture_root();
-    let expected = [
-        "base.xml",
-        "base-enclosure-garage.xml",
-        "base-enclosure-windows-physical-properties.xml",
-        "base-foundation-basement-garage.xml",
-        "base-pv.xml",
-        "base-battery.xml",
-        "base-pv-battery.xml",
-        "base-lighting-mixed.xml",
-        "base-appliances-dehumidifier.xml",
-        "base-misc-loads-large-uncommon.xml",
-        "base-hvac-multiple.xml",
-        "base-dhw-multiple.xml",
-        "base-bldgtype-multifamily.xml",
-        "base-bldgtype-multifamily-shared-boiler-only-baseboard.xml",
-    ];
-
-    for file in expected {
-        assert!(root.join(file).exists(), "missing fixture: {file}");
-    }
-}
-
-#[test]
 fn curated_fixtures_are_well_formed_hpxml_v4() {
     let root = fixture_root();
     let files = [

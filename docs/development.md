@@ -86,6 +86,11 @@ uv run pytest -m ""          # run everything (fast + slow)
 uv run pytest -n0            # disable parallelism (easier to read output)
 ```
 
+The default `addopts` pins `-n 4` rather than `-n auto` (xdist resolves
+`auto` to physical cores, so the worker count depends on the machine) and sets
+`--max-worker-restart=0`, so a crashed worker fails the run immediately
+instead of being replaced while the rest of the run continues.
+
 > **Note:** Python tests require the Rust extension to be built first.
 > Run `uv run maturin develop` before `uv run pytest`.
 
@@ -93,12 +98,16 @@ uv run pytest -n0            # disable parallelism (easier to read output)
 
 ## Build Profiles
 
-Rust has two build profiles: **debug** and **release**.
+Rust's everyday build profiles are **debug** and **release**. Criterion
+benchmarks use the separate **bench** profile described below.
 
 **Debug** is the default when you run `cargo build` or `cargo nextest run`. It
-compiles quickly but produces unoptimised binaries. HARES enables extra
-runtime validation in debug mode (energy balance checks, temperature
-bounds) so that physics bugs surface immediately during development.
+compiles quickly and enables extra runtime validation (energy balance checks,
+temperature bounds) so that physics bugs surface immediately during
+development. The root `Cargo.toml`'s `[profile.dev]` trades a little compile
+time for a lot of test run time: workspace crates build at `opt-level = 1`
+while their dependencies, which change rarely, build at `opt-level = 2`, with
+debug assertions and overflow checks left explicitly enabled.
 
 **Release** is enabled with the `--release` flag. It takes longer to
 compile but produces optimised binaries. Runtime validation is disabled
@@ -119,8 +128,8 @@ build witnesses that setting with
 which aborts the step if a release build cannot catch a panic.
 
 ```bash
-cargo build              # debug — fast compile, unoptimised, validation enabled
-cargo build --release    # release — slower compile, optimised, validation disabled
+cargo build              # debug: fast compile, lightly optimised, validation enabled
+cargo build --release    # release: slower compile, fully optimised, validation disabled
 ```
 
 The same applies to Python builds via Maturin:
@@ -151,18 +160,36 @@ The file carries no `[profile.dev]`/`[profile.test]` blocks. Profile settings
 in this file outrank the user's `~/.cargo/config.toml`, and a committed
 `incremental = true` there defeats [sccache](https://github.com/mozilla/sccache)
 (it cannot cache incremental units). The non-default profile settings live in
-the root `Cargo.toml` instead: `debug = 0` in `[profile.dev]`, which
-`[profile.test]` inherits, and the release optimizations in the
-`[profile.release]` block above:
+the root `Cargo.toml` instead: the dev profile below, which `[profile.test]`
+inherits, the release optimizations in the `[profile.release]` block above,
+and the `[profile.bench]` block the [Benchmarking](#benchmarking) section
+describes:
 
 ```toml
 [profile.dev]
+opt-level = 1
 debug = 0
+debug-assertions = true
+overflow-checks = true
+
+[profile.dev.package."*"]
+opt-level = 2
 ```
+
+**`opt-level = 1`** on the workspace crates and **`opt-level = 2`** on their
+dependencies speed up the simulation-heavy test suite and `maturin develop`
+without making the crates under active edit expensive to rebuild. The `"*"`
+wildcard does not match workspace members, so workspace crates keep
+`opt-level = 1` rather than inheriting the dependency setting.
 
 **`debug = 0`** — no debug info. Dramatically reduces object file size and
 linking time; stack traces on panic still work (just without line numbers).
 Drop to `debug = 1` temporarily if you need line numbers in a backtrace.
+
+**`debug-assertions = true`** and **`overflow-checks = true`** stay
+explicitly on: they arm the simulation's debug-only invariant checks, and the
+tests gated on `debug_assertions` are compiled in. Do not disable them to make
+a test faster; that silently removes the debug profile's runtime validation.
 
 ### sccache
 
@@ -460,8 +487,8 @@ and schedules individual tests across available cores.
 
 ### Python tests
 
-By default `uv run pytest` runs fast tests in parallel across all CPU
-cores (via pytest-xdist). Slow tests (marked `@pytest.mark.slow`) are
+By default `uv run pytest` runs fast tests in parallel across four
+pytest-xdist workers. Slow tests (marked `@pytest.mark.slow`) are
 excluded — these include ResStock network fetches and PyBaMM model
 generation.
 
@@ -483,7 +510,7 @@ uv run pytest -n0 -s                            # sequential, show print output
 ```bash
 cargo nextest run --test-threads=1     # run tests sequentially (easier to read output)
 RUST_BACKTRACE=1 cargo nextest run     # show backtraces on panic
-RUST_BACKTRACE=full cargo nextest run  # show full backtraces with line numbers
+RUST_BACKTRACE=full cargo nextest run  # full backtrace; debug = 1 adds line numbers
 cargo nextest run --release            # run tests with optimisation (faster for integration tests)
 ```
 
@@ -501,7 +528,9 @@ pre-allocated buffers, and feature-gated code.
 ## Benchmarking
 
 HARES includes [Criterion](https://bheisler.github.io/criterion.rs/book/)
-benchmarks. Criterion builds in release mode automatically.
+benchmarks. They build under the root `Cargo.toml`'s `[profile.bench]`, which
+inherits `[profile.release]` and raises `codegen-units` to 16 so the bench
+build's codegen runs across the machine's cores instead of serialising on one.
 
 ```bash
 cargo bench -p hares-envelope        # envelope solver microbenchmarks
@@ -510,10 +539,24 @@ cargo bench --bench fleet            # parallel multi-dwelling fleet
 cargo bench --bench rl_step          # RL environment step
 ```
 
+The sizes and diagnostics the PR gate skips are opt-in, so an ordinary
+`cargo bench` stays inside the gate's wall time:
+
+- `HARES_BENCH_FULL_SCALE=1` adds the 10,000-home `fleet_fold` stress size and
+  the 64- and 256-dwelling year episodes to `rl_episode`.
+- `HARES_BENCH_PRINT_ALLOCS=1` restores `rl_episode`'s allocations-per-episode
+  reporting, including the untimed sequential counting pass that per-thread
+  counters cannot see (the rayon-timed loop stays parallel and uncounted).
+- `HARES_FLEET_FOLD_ONCE=<chunk_size>/<homes>` replaces the `fleet` bench's two
+  Criterion groups with one run of a single fleet fold in a fresh process,
+  printing its wall seconds and the kernel's own peak resident set (`VmHWM`).
+  One workload per process is what makes that reading the fold's own rather
+  than an inherited high-water mark.
+
 When comparing HARES against OCHRE, build HARES in release mode without
-extra feature flags to match production configuration. Debug builds
-include runtime checks and disabled optimisations not present in
-production.
+extra feature flags to match production configuration. Debug builds use
+lower optimisation and additional debug assertions, so they are not
+representative of production performance.
 
 ---
 

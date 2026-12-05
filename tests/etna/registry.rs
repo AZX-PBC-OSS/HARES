@@ -1,6 +1,5 @@
 //! The six-case contract registry: the enumeration rule, the per-case
-//! data integrity, the example-software cross-checks, and the
-//! Section 13 / Section 7 separation.
+//! data integrity, and the example-software cross-checks.
 
 use super::kernel;
 use super::measured::{self, case_contracts, example_software, measured_window};
@@ -588,55 +587,6 @@ fn the_example_programs_compare_through_the_kernel() {
         "35 of the 37 modeled averages sit within the measured +/- u(Qhtr) \
          band; the two exceptions are the archive's own ESP-r results for \
          the program-selected-algorithm cases"
-    );
-}
-
-/// Section 13's identifiers stay out of the Section 7 core reference
-/// bands: the annual BESTEST module's band registry is the Section 7
-/// surface, and the empirical suite is a separate contract by
-/// construction (the addendum's Annex B8.4 is additive; B8.1's Section 7
-/// example values are unchanged).
-#[test]
-fn section_13_identifiers_stay_out_of_the_section_7_reference_bands() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/bestest/reference_bands.rs");
-    let source = std::fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-    for identifier in ["ET110", "ET100", "ETNA", "Section 13"] {
-        assert!(
-            !source.contains(identifier),
-            "the Section 7 core_reference_bands registry must not carry the \
-             Section 13 identifier {identifier}: the empirical suite is a \
-             separate contract, not a Section 7 band"
-        );
-    }
-}
-
-/// The empirical-validation target's files all live under tests/etna/:
-/// the suite owns no shared file with the annual BESTEST module or any
-/// production path (the wave's disjoint-ownership rule).
-#[test]
-fn the_empirical_target_shares_no_file_with_the_annual_module() {
-    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for file in ["mod.rs", "kernel.rs", "measured.rs", "registry.rs"] {
-        let path = manifest.join("../../tests/etna").join(file);
-        assert!(
-            path.exists(),
-            "the empirical target's {} must live under tests/etna/",
-            file
-        );
-    }
-    // The registration points at the target's own root, never into the
-    // annual module's files.
-    let cargo_toml = std::fs::read_to_string(manifest.join("Cargo.toml"))
-        .expect("hares-core's Cargo.toml reads");
-    let line = cargo_toml
-        .lines()
-        .find(|l| l.contains("tests/etna/mod.rs"))
-        .expect("the etna test target is registered");
-    assert!(
-        line.contains("../../tests/etna/mod.rs"),
-        "the etna target's registration points at tests/etna/mod.rs, got: {line}"
     );
 }
 

@@ -107,13 +107,29 @@ regex = "1"
 [workspace.lints.rust]
 unsafe_code = "deny"
 
-# No debug info: it dominates object-file size and link time in the
-# edit/compile/test loop, while stack traces still work (without line
-# numbers). [profile.test] inherits this, so the setting lives here rather
-# than in a committed .cargo/config.toml, whose profiles would outrank a
-# user's ~/.cargo/config.toml.
+# The dev/test profile trades a little compile time for a lot of run time:
+# the simulation-heavy tests spend most of their wall clock inside the
+# workspace crates and their dependencies, and an unoptimized build dominates
+# both the local `cargo nextest` loop and `maturin develop`. Workspace crates
+# build at opt-level 1 (fast incremental rebuilds) and dependencies, which
+# change rarely, at opt-level 2. debug = 0 drops debug info, which dominates
+# object-file size and link time without affecting stack traces (they lose
+# line numbers). debug-assertions and overflow-checks stay explicitly on:
+# they arm the simulation's debug-only invariant checks, and the tests gated
+# on `debug_assertions` are compiled in. [profile.test] inherits this table.
+# The setting lives here rather than in a committed .cargo/config.toml, whose
+# profiles would outrank a user's ~/.cargo/config.toml.
 [profile.dev]
+opt-level = 1
 debug = 0
+debug-assertions = true
+overflow-checks = true
+
+# External dependencies only: the `"*"` wildcard does not match workspace
+# members, so the crates under active edit keep the opt-level 1 above while
+# the dependency graph, rebuilt rarely, gets the larger speedup.
+[profile.dev.package."*"]
+opt-level = 2
 
 # panic = "unwind" is deliberately left at its default (and must stay that
 # way): PyO3 propagates Rust panics across the FFI as Python exceptions by
@@ -127,3 +143,15 @@ debug = 0
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
+
+# The benchmark profile inherits the release profile (strip, panic =
+# "unwind", lto = "thin") and raises codegen-units so `cargo bench`'s
+# codegen runs across the runner's cores instead of serializing on one.
+# lto stays "thin": a paired screen of the no-LTO candidate against the
+# release profile measured ratios up to 1.18x on the rc_solver benches,
+# past the 1.15x bar that would justify disabling it. [profile.release]
+# is untouched.
+[profile.bench]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

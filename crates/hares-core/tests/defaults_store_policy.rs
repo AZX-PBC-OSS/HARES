@@ -285,33 +285,40 @@ fn envelope_lut_load_failure_is_a_construction_error() {
 /// A defaults tree without the EV vehicle mapping fails the dwelling's
 /// construction naming it, with `HARES_STRICT_DEFAULTS` unset: every
 /// sub-table the loader reads is required, no environment variable gates
-/// the strictness.
+/// the strictness. The test reruns itself as a child so the environment is
+/// set through `Command` (safe under every runner) rather than mutating
+/// this process's; the child writes the construction error to a
+/// per-invocation file, proving it ran the real assertion rather than a
+/// zero-test filter.
 #[test]
 fn missing_sub_table_is_a_construction_error() {
-    // Set the child's environment through Command, which is safe under every
-    // test runner; mutating this process's environment would not be.
     const CHILD: &str = "HARES_DEFAULTS_STORE_POLICY_CHILD";
+    const CHILD_OUT: &str = "HARES_DEFAULTS_STORE_POLICY_CHILD_OUT";
     if std::env::var_os(CHILD).is_none() {
+        let out_dir = tempfile::tempdir().expect("create the child output dir");
+        let out_path = out_dir.path().join("missing-sub-table.txt");
         let output =
             std::process::Command::new(std::env::current_exe().expect("this test binary's path"))
-                .args([
-                    "--exact",
-                    "missing_sub_table_is_a_construction_error",
-                    "--nocapture",
-                ])
+                .args(["--exact", "missing_sub_table_is_a_construction_error"])
                 .env(CHILD, "1")
+                .env(CHILD_OUT, &out_path)
                 .env_remove("HARES_STRICT_DEFAULTS")
                 .output()
                 .expect("spawn the defaults-policy child");
-        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
             "the child test must pass: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let message = std::fs::read_to_string(&out_path).unwrap_or_else(|e| {
+            panic!(
+                "the child must run the real assertion and write its error ({e}): {}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
         assert!(
-            stdout.contains("running 1 test") && stdout.contains("vehicle_mapping.csv"),
-            "the child must run the real assertion, not a zero-test filter: {stdout}"
+            message.contains("vehicle_mapping.csv"),
+            "the child must name the sub-table file, got: {message}"
         );
         return;
     }
@@ -322,7 +329,11 @@ fn missing_sub_table_is_a_construction_error() {
         message.contains("vehicle_mapping.csv"),
         "the error must name the sub-table file, got: {message}"
     );
-    println!("{message}");
+    std::fs::write(
+        std::env::var_os(CHILD_OUT).expect("the parent supplies the output path"),
+        &message,
+    )
+    .expect("write the child's construction error");
 }
 
 /// The shipped defaults build the dwelling: the happy path the failure

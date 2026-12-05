@@ -45,7 +45,11 @@
 #   build-binaries <out-dir>
 #       Build every benchmark target and copy each executable into
 #       <out-dir> under its target name. Run from the tree whose
-#       binaries are wanted; a target the tree cannot build is a warning
+#       binaries are wanted. One parallel workspace build is attempted
+#       first, so codegen and linking run across the machine's cores;
+#       only when that build fails does it fall back to one build per
+#       target (so one unbuildable target cannot take the others'
+#       binaries with it). A target the tree cannot build is a warning
 #       (the base's own fixtures may predate it) and its benchmarks are
 #       reported unpaired, never silently compared.
 #   rounds <first> <count> [filter]
@@ -56,11 +60,11 @@
 #       and head-r<k> and exports them to
 #       target/bench-rounds/{base,head}-r<k>.json. The optional filter is
 #       criterion's positional FILTER (the confirmation re-runs only the
-#       flagged ids). A side whose binary is missing or fails to run is a
-#       warning and its benchmarks are unpaired this round; an export
-#       that records no benchmark data is an error, never a completed
-#       round. Run from the workspace root: critcmp reads
-#       ./target/criterion, where the binaries write.
+#       flagged ids). A base-side binary may be absent or fail on an older
+#       tree, leaving its benchmarks unpaired; a missing or failed head-side
+#       binary fails the gate. An export that records no benchmark data is
+#       an error, never a completed round. Run from the workspace root:
+#       critcmp reads ./target/criterion, where the binaries write.
 #   paired <base-1.json> <head-1.json> [<base-2.json> <head-2.json> ...]
 #       Emit {"statistic", "threshold_ratio", "rounds", "regressions",
 #       "unpaired"}: for every benchmark present in every round, the
@@ -321,18 +325,17 @@ cmd_paired() {
     run_paired "$@"
 }
 
-cmd_build_binaries() {
-    local out="${1:?build-binaries needs an output directory}"
-    mkdir -p "$out"
-    local target manifest copied=0
-    for target in "${BENCH_TARGETS[@]}"; do
-        # One cargo invocation per target: a target this tree does not
-        # have must not take the other targets' binaries with it.
-        if ! manifest="$(cargo bench --no-run --message-format=json --bench "$target" --locked)"; then
-            echo "::warning::bench target '$target' does not build here: its benchmarks are unpaired" >&2
-            continue
-        fi
-        local exe
+# Extract the executable each named target's bench compiler-artifact
+# record carries from one cargo JSON message stream and copy it into
+# <out> under the target's name. A target the stream does not carry is a
+# warning (the tree may predate it) and its benchmarks are reported
+# unpaired, never silently compared. Echoes the number of binaries
+# copied.
+copy_bench_binaries() {
+    local manifest="$1" out="$2"
+    shift 2
+    local copied=0 target exe
+    for target in "$@"; do
         exe="$(jq -r --arg t "$target" '
             select(.reason == "compiler-artifact"
                    and .executable != null
@@ -343,9 +346,57 @@ cmd_build_binaries() {
             echo "::warning::bench target '$target' produced no executable: its benchmarks are unpaired" >&2
             continue
         fi
-        cp -f "$exe" "$out/$target"
+        if ! cp -f "$exe" "$out/$target"; then
+            echo "::error::failed to copy bench target '$target' into $out" >&2
+            return 1
+        fi
         copied=$((copied + 1))
     done
+    printf '%s' "$copied"
+}
+
+cmd_build_binaries() {
+    local out="${1:?build-binaries needs an output directory}"
+    mkdir -p "$out"
+
+    # The output directory can be restored from a target cache. Remove every
+    # managed name up front so a target this tree does not produce stays
+    # unpaired instead of running an earlier tree's executable.
+    local target
+    for target in "${BENCH_TARGETS[@]}"; do
+        if ! rm -f "$out/$target"; then
+            echo "failed to clear the old bench target '$target' from $out" >&2
+            return 1
+        fi
+    done
+
+    # Fast path: one parallel workspace build. cargo benches every target
+    # in one invocation, so LLVM codegen and the link steps run across the
+    # machine's cores instead of once per target serially.
+    local manifest copied=0
+    if manifest="$(cargo bench --workspace --no-run --message-format=json --locked)"; then
+        if ! copied="$(copy_bench_binaries "$manifest" "$out" "${BENCH_TARGETS[@]}")"; then
+            return 1
+        fi
+    else
+        # Fallback: a workspace build one target's failure takes down (an
+        # older base tree's fixture, say) must not take the other targets'
+        # binaries with it. Build and extract one target at a time; a
+        # target that does not build is a warning and its benchmarks are
+        # reported unpaired.
+        local target_copied
+        for target in "${BENCH_TARGETS[@]}"; do
+            if ! manifest="$(cargo bench --no-run --message-format=json --bench "$target" --locked)"; then
+                echo "::warning::bench target '$target' does not build here: its benchmarks are unpaired" >&2
+                continue
+            fi
+            if ! target_copied="$(copy_bench_binaries "$manifest" "$out" "$target")"; then
+                return 1
+            fi
+            copied=$((copied + target_copied))
+        done
+    fi
+
     if [ "$copied" -eq 0 ]; then
         echo "no benchmark binaries built into $out" >&2
         return 1
@@ -365,6 +416,17 @@ cmd_rounds() {
     mkdir -p "$out"
 
     local k r side target
+    # rust-cache restores target/criterion. Remove only the baselines this
+    # invocation owns so a missing or failed run cannot export an earlier
+    # sitting's numbers; unrelated local baselines stay untouched.
+    for r in $(seq "$first" $((first + count - 1))); do
+        if [ -d target/criterion ]; then
+            find target/criterion -type d \
+                \( -name "base-r$r" -o -name "head-r$r" \) \
+                -prune -exec rm -rf -- {} +
+        fi
+    done
+
     for k in $(seq "$first" $((first + count - 1))); do
         for target in "${BENCH_TARGETS[@]}"; do
             # Odd rounds run base then head, even rounds the reverse: a
@@ -412,10 +474,13 @@ run_round() {
     local side="$1" target="$2" round="$3" filter="${4:-}"
     local bin="target/$side-bench/$target"
     if [ ! -x "$bin" ]; then
-        # A side without a binary (a base tree that predates the target)
-        # still runs its opposite: the half pair reports as unpaired
-        # instead of the target vanishing from the gate.
-        echo "::warning::$side/$target has no binary: its benchmarks are unpaired this round" >&2
+        # An older base tree may predate the target; the current tree must
+        # always run every managed benchmark or the gate is not evidence.
+        if [ "$side" = head ]; then
+            echo "::error::head/$target has no binary: the current benchmark did not run" >&2
+            return 1
+        fi
+        echo "::warning::base/$target has no binary: its benchmarks are unpaired this round" >&2
         return 0
     fi
     local args=(--bench --save-baseline "$side-r$round")
@@ -424,7 +489,11 @@ run_round() {
     fi
     echo "== round $round $side/$target"
     if ! "$bin" "${args[@]}"; then
-        echo "::warning::$side/$target failed in round $round: its benchmarks are unpaired this round" >&2
+        if [ "$side" = head ]; then
+            echo "::error::head/$target failed in round $round: the current benchmark did not run" >&2
+            return 1
+        fi
+        echo "::warning::base/$target failed in round $round: its benchmarks are unpaired this round" >&2
     fi
 }
 
@@ -664,11 +733,8 @@ cmd_test() {
         printf '#!/bin/sh\nexit 0\n' > "$stub/target/head-bench/$target"
         chmod +x "$stub/target/base-bench/$target" "$stub/target/head-bench/$target"
     done
-    # The base tree predates one target (a PR's new bench); the head's
-    # same target crashes at startup.
+    # The base tree predates one target (a PR's new bench).
     rm "$stub/target/base-bench/fleet"
-    printf '#!/bin/sh\nexit 1\n' > "$stub/target/head-bench/fleet"
-    chmod +x "$stub/target/head-bench/fleet"
     local stub_rc
     stub_rc=0
     ( cd "$stub" && bash "$SCRIPT_DIR/bench-gate.sh" rounds 1 1 ) \
@@ -677,8 +743,6 @@ cmd_test() {
     stub_err="$(cat "$scratch/stub-err")"
     check "a side without a binary warns that its benchmarks are unpaired" 1 \
         "$(grep -c 'base/fleet has no binary' <<<"$stub_err")"
-    check "a binary that fails to run warns that its benchmarks are unpaired" 1 \
-        "$(grep -c 'head/fleet failed in round 1' <<<"$stub_err")"
     check "a round with no export data is an error" 1 \
         "$(grep -c 'no base benchmark data was recorded for round 1' <<<"$stub_err")"
     check "a round with no export data fails the gate" 1 "$stub_rc"
@@ -695,6 +759,34 @@ cmd_test() {
         "$(grep -c 'no base benchmark data was recorded for round 1' \
             <<<"$(cat "$scratch/empty-err")")"
     check "an export with no benchmark data fails the gate" 1 "$stub_rc"
+
+    # A current-tree benchmark that crashes must fail even when a restored
+    # cache gives critcmp plausible data to export. The managed round's stale
+    # baseline directories must be cleared without deleting unrelated ones.
+    printf '#!/bin/sh\nexit 1\n' > "$stub/target/head-bench/fleet"
+    chmod +x "$stub/target/head-bench/fleet"
+    mkdir -p "$stub/target/criterion/single_building/simulate/16/base-r1" \
+        "$stub/target/criterion/single_building/simulate/16/head-r1" \
+        "$stub/target/criterion/single_building/simulate/16/new"
+    cat > "$scratch/bin/critcmp" <<'STUB'
+#!/bin/sh
+cat "$STUB_CRITCMP_EXPORT"
+STUB
+    chmod +x "$scratch/bin/critcmp"
+    stub_rc=0
+    ( cd "$stub" && PATH="$scratch/bin:$PATH" \
+        STUB_CRITCMP_EXPORT="$fx/clean-baseline.json" \
+        bash "$SCRIPT_DIR/bench-gate.sh" rounds 1 1 ) \
+        >/dev/null 2>"$scratch/head-failure-err" || stub_rc=$?
+    check "a failed head benchmark fails even with restored exports" 1 "$stub_rc"
+    check "the failed head benchmark names the failing side and target" 1 \
+        "$(grep -c 'head/fleet failed in round 1' "$scratch/head-failure-err")"
+    check "the round's stale base and head baselines are removed" 0 \
+        "$(find "$stub/target/criterion" -type d \( -name base-r1 -o -name head-r1 \) | wc -l)"
+    check "an unrelated Criterion baseline survives the cleanup" 1 \
+        "$(test -d "$stub/target/criterion/single_building/simulate/16/new" && echo 1 || echo 0)"
+    printf '#!/bin/sh\nexit 0\n' > "$stub/target/head-bench/fleet"
+    chmod +x "$stub/target/head-bench/fleet"
 
     # 11. The flip schedule: odd rounds run the base side first, even
     #     rounds the head side, so a positional effect lands on the second
@@ -773,6 +865,145 @@ cmd_test() {
     check "accepted ceiling: the same 1.5x shape under a default group flags" 3 \
         "$(run_flag "$scratch/mr-ceiling-baseline.json" \
             "$scratch/mr-ceiling-pass-current.json" median | count)"
+
+    # 14. build-binaries: the parallel workspace fast path and the
+    #     per-target fallback. A stub cargo stands in for the real build:
+    #     the workspace invocation emits one compiler-artifact record per
+    #     BENCH_TARGETS entry, and each per-target invocation emits one.
+    #     jq and bash only: no Rust build. The fast-path case fails every
+    #     per-target invocation, so it passes only when the one workspace
+    #     build produced the binaries; the fallback case fails the
+    #     workspace build, so it passes only when the per-target loop ran.
+    local build_execs="$scratch/build-execs"
+    mkdir -p "$build_execs"
+    local target
+    for target in "${BENCH_TARGETS[@]}"; do
+        printf '#!/bin/sh\nexit 0\n' > "$build_execs/$target"
+        chmod +x "$build_execs/$target"
+    done
+    cat > "$scratch/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+workspace=0
+bench_target=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --workspace) workspace=1 ;;
+        --bench) shift; bench_target="$1" ;;
+    esac
+    shift
+done
+emit() {
+    printf '{"reason":"compiler-artifact","executable":"%s/%s","target":{"name":"%s","kind":["bench"]}}\n' \
+        "$STUB_CARGO_EXEC_DIR" "$1" "$1"
+}
+if [ "$workspace" -eq 1 ]; then
+    if [ "${STUB_CARGO_WORKSPACE_OK:-0}" != "1" ]; then
+        echo "stub cargo: the workspace build fails" >&2
+        exit 1
+    fi
+    for t in $STUB_CARGO_TARGETS; do
+        if [ "${STUB_CARGO_SKIP_TARGET:-}" != "$t" ]; then emit "$t"; fi
+    done
+else
+    if [ "${STUB_CARGO_FAIL_BENCH:-0}" = "1" ]; then
+        echo "stub cargo: the per-target build is not the fast path" >&2
+        exit 1
+    fi
+    if [ "${STUB_CARGO_FAIL_TARGET:-}" = "$bench_target" ]; then
+        echo "stub cargo: $bench_target fails" >&2
+        exit 1
+    fi
+    emit "$bench_target"
+fi
+STUB
+    chmod +x "$scratch/bin/cargo"
+
+    local build_out="$scratch/build-out" build_rc
+    local targets_line="${BENCH_TARGETS[*]}"
+
+    # Fast path: the workspace build succeeds and every per-target build
+    # fails, so the binaries exist only if the one parallel build made them.
+    rm -rf "$build_out"
+    build_rc=0
+    (
+        export PATH="$scratch/bin:$PATH"
+        export STUB_CARGO_EXEC_DIR="$build_execs"
+        export STUB_CARGO_TARGETS="$targets_line"
+        export STUB_CARGO_WORKSPACE_OK=1
+        export STUB_CARGO_FAIL_BENCH=1
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>&1 || build_rc=$?
+    check "build-binaries: the workspace fast path succeeds" 0 "$build_rc"
+    check "build-binaries: the fast path copies every target" "${#BENCH_TARGETS[@]}" \
+        "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+
+    # Fallback: the workspace build fails, so the per-target loop builds
+    # and extracts one target at a time and every target still lands.
+    rm -rf "$build_out"
+    build_rc=0
+    (
+        export PATH="$scratch/bin:$PATH"
+        export STUB_CARGO_EXEC_DIR="$build_execs"
+        export STUB_CARGO_TARGETS="$targets_line"
+        export STUB_CARGO_WORKSPACE_OK=0
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>&1 || build_rc=$?
+    check "build-binaries: the per-target fallback succeeds" 0 "$build_rc"
+    check "build-binaries: the fallback copies every target" "${#BENCH_TARGETS[@]}" \
+        "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+
+    # The fallback's reason: one target that fails to build must not take
+    # the other targets' binaries with it.
+    rm -rf "$build_out"
+    build_rc=0
+    (
+        export PATH="$scratch/bin:$PATH"
+        export STUB_CARGO_EXEC_DIR="$build_execs"
+        export STUB_CARGO_TARGETS="$targets_line"
+        export STUB_CARGO_WORKSPACE_OK=0
+        export STUB_CARGO_FAIL_TARGET="fleet"
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>&1 || build_rc=$?
+    check "build-binaries: the fallback tolerates one unbuildable target" 0 "$build_rc"
+    check "build-binaries: the unbuildable target is the only one missing" \
+        "$(( ${#BENCH_TARGETS[@]} - 1 ))" "$(find "$build_out" -maxdepth 1 -type f | wc -l)"
+
+    # A restored target directory can carry an earlier run's executable.
+    # A target absent from this build must be unpaired, not run stale code.
+    rm -rf "$build_out"
+    mkdir -p "$build_out"
+    printf 'stale executable\n' > "$build_out/fleet"
+    chmod +x "$build_out/fleet"
+    build_rc=0
+    (
+        export PATH="$scratch/bin:$PATH"
+        export STUB_CARGO_EXEC_DIR="$build_execs"
+        export STUB_CARGO_TARGETS="$targets_line"
+        export STUB_CARGO_WORKSPACE_OK=1
+        export STUB_CARGO_SKIP_TARGET="fleet"
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>&1 || build_rc=$?
+    check "build-binaries: a missing artifact does not leave a stale binary" 0 "$build_rc"
+    local stale_fleet=0
+    if [ -e "$build_out/fleet" ]; then stale_fleet=1; fi
+    check "build-binaries: the missing target's stale binary is removed" 0 "$stale_fleet"
+
+    # cp runs inside a command substitution, where bash does not inherit
+    # errexit by default. A failed copy must still fail the build explicitly.
+    printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/cp"
+    chmod +x "$scratch/bin/cp"
+    rm -rf "$build_out"
+    build_rc=0
+    (
+        export PATH="$scratch/bin:$PATH"
+        export STUB_CARGO_EXEC_DIR="$build_execs"
+        export STUB_CARGO_TARGETS="$targets_line"
+        export STUB_CARGO_WORKSPACE_OK=1
+        export STUB_CARGO_SKIP_TARGET=""
+        cmd_build_binaries "$build_out"
+    ) >/dev/null 2>&1 || build_rc=$?
+    check "build-binaries: an executable copy failure fails the build" 1 "$build_rc"
 
     echo ""
     if [ "$failures" -gt 0 ]; then

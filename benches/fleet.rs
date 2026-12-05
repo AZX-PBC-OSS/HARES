@@ -19,7 +19,7 @@ fn chunk(size: usize) -> NonZeroUsize {
     NonZeroUsize::new(size).expect("nonzero chunk size")
 }
 
-/// The peak resident set, read once after the timed region: the kernel's
+/// The peak resident set, read once after a one-shot run: the kernel's
 /// own high-water mark for the process (`VmHWM`, `/proc/self/status`),
 /// which `getrusage`'s max RSS equals on Linux.
 fn peak_rss_kb() -> Option<u64> {
@@ -138,17 +138,17 @@ fn bench_fleet(c: &mut Criterion) {
     group.finish();
 }
 
-/// The streaming fold's memory and wall shape: copies of the base
-/// fixture at 24 h and 900 s steps, folded at the hour, one group per
-/// home count. Run one benchmark (one chunk size at one fleet size) per
-/// fresh process, so no other chunking's footprint precedes the reading:
-/// `cargo bench -p hares-core --bench fleet -- fleet_fold/chunk_64/10000`
-/// and its siblings. The group prints the process's peak RSS (VmHWM)
-/// after each run: the fold's high-water mark at that fleet size and
-/// chunking. The chunk size rides the benchmark id (`chunk_64`, the
-/// Python default, against `chunk_1000`, the one-chunk shape the parent
-/// commit's collect ran), so the same fleet's two chunkings measure what
-/// each chunk's wait for its slowest home costs.
+/// The streaming fold's wall shape: copies of the base fixture at 24 h
+/// and 900 s steps, folded at the hour, one group per home count. The
+/// 100 and 1,000 home sizes run on every PR; the 10,000 home stress size
+/// is gated behind `HARES_BENCH_FULL_SCALE=1`. The fold's memory shape is
+/// measured separately by the one-shot mode (`HARES_FLEET_FOLD_ONCE`):
+/// one fleet run per fresh process, so the process's peak RSS (VmHWM) is
+/// that one workload's own, never another benchmarking's inherited peak.
+/// The chunk size rides the benchmark id (`chunk_64`, the Python default,
+/// against `chunk_1000`, the one-chunk shape the parent commit's collect
+/// ran), so the same fleet's two chunkings measure what each chunk's wait
+/// for its slowest home costs.
 fn bench_fleet_fold(c: &mut Criterion) {
     if one_shot_requested() {
         run_fleet_fold_once();
@@ -161,61 +161,51 @@ fn bench_fleet_fold(c: &mut Criterion) {
     common::write_schedule_csv(&schedule_path);
     common::write_weather_epw(&weather_path);
 
-    // The home counts the measurement log records; keep the largest
-    // fleet in its own process (its RSS is the slope's point).
+    let mut fleet_sizes = vec![100usize, 1000usize];
+    if common::full_scale_requested() {
+        fleet_sizes.push(10_000);
+    }
+
     let mut group = c.benchmark_group("fleet_fold");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(5));
+    group.measurement_time(Duration::from_secs(3));
 
-    for n in [100usize, 1000usize, 10_000usize] {
+    for n in fleet_sizes {
         for (chunk_label, chunk_size) in [("chunk_64", 64usize), ("chunk_1000", 1000usize)] {
-            group.bench_with_input(
-                BenchmarkId::new(chunk_label, n),
-                &n,
-                |b, &n| {
-                    b.iter_batched(
-                        || {
-                            let configs = (0..n)
-                                .map(|idx| {
-                                    let mut config = common::build_dwelling_config(
-                                        dir,
-                                        idx as i64 + 1,
-                                        schedule_path.clone(),
-                                        weather_path.clone(),
-                                        common::repo_defaults_path(),
-                                        chrono::Duration::hours(24),
-                                    );
-                                    // The production fleet shape: the homes write
-                                    // no own files, so the fleet report is the
-                                    // only report and the fold reads only it.
-                                    config.settings.sim_config.reports.clear();
-                                    config.settings.sim_config.time_res = chrono::Duration::seconds(900);
-                                    config
-                                })
-                                .collect::<Vec<_>>();
-                            Fleet::from_buildings(configs)
-                                .expect("no reserved report or shared destination")
-                        },
-                        |fleet| {
-                            let started = std::time::Instant::now();
-                            let results =
-                                fleet.simulate(&fold_report(Frequency::Hourly), 8, chunk(chunk_size));
-                            let wall = started.elapsed();
-                            std::hint::black_box(&results);
-                            let homes = results.map_or(0, |r| r.homes.len());
-                            let rss = match peak_rss_kb() {
-                                Some(kb) => format!("{kb} kB"),
-                                None => "unavailable".to_string(),
-                            };
-                            eprintln!(
-                                "fleet_fold/{chunk_label}/{n}: {homes} homes folded in {wall:.1?}, peak RSS (VmHWM) {rss}"
-                            );
-                        },
-                        criterion::BatchSize::LargeInput,
-                    );
-                },
-            );
+            group.bench_with_input(BenchmarkId::new(chunk_label, n), &n, |b, &n| {
+                b.iter_batched(
+                    || {
+                        let configs = (0..n)
+                            .map(|idx| {
+                                let mut config = common::build_dwelling_config(
+                                    dir,
+                                    idx as i64 + 1,
+                                    schedule_path.clone(),
+                                    weather_path.clone(),
+                                    common::repo_defaults_path(),
+                                    chrono::Duration::hours(24),
+                                );
+                                // The production fleet shape: the homes write
+                                // no own files, so the fleet report is the
+                                // only report and the fold reads only it.
+                                config.settings.sim_config.reports.clear();
+                                config.settings.sim_config.time_res =
+                                    chrono::Duration::seconds(900);
+                                config
+                            })
+                            .collect::<Vec<_>>();
+                        Fleet::from_buildings(configs)
+                            .expect("no reserved report or shared destination")
+                    },
+                    |fleet| {
+                        let results =
+                            fleet.simulate(&fold_report(Frequency::Hourly), 8, chunk(chunk_size));
+                        std::hint::black_box(&results);
+                    },
+                    criterion::BatchSize::LargeInput,
+                );
+            });
         }
     }
 

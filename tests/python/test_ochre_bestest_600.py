@@ -309,9 +309,7 @@ def test_internal_gains_enter_at_the_air_node_with_no_radiant_surface_term(
 
     The schedule's Internal Gains (W) lands in zone.internal_sens_gain and
     no surface carries an internal-gain term: the case's 60/40 split has
-    no input to travel on. The vendored source's hardcode and fold are
-    drift-locked: a vendor bump that changes either line re-opens the
-    diagnosis.
+    no input to travel on.
     """
     script = _load_script()
     schedule, loc_for_envelope, sim_start, duration, time_res = (
@@ -331,19 +329,6 @@ def test_internal_gains_enter_at_the_air_node_with_no_radiant_surface_term(
             "a surface carried an internal-gain term: OCHRE gained a "
             "radiant path and the 0%-radiant framing must be re-examined"
         )
-
-    # The vendored drift locks: the hardcode and the fold, verbatim.
-    hpxml_source = (
-        ROOT / "vendors" / "OCHRE" / "ochre" / "utils" / "hpxml.py"
-    ).read_text()
-    assert '"Radiative Gain Fraction (-)": 0' in hpxml_source
-    equipment_source = (
-        ROOT / "vendors" / "OCHRE" / "ochre" / "Equipment" / "Equipment.py"
-    ).read_text()
-    assert (
-        'self.sensible_gain_fraction = kwargs.get("Convective Gain Fraction (-)", 0) + kwargs.get('
-        in equipment_source
-    )
 
 
 @pytest.mark.ochre

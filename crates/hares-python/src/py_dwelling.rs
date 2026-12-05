@@ -737,6 +737,170 @@ pub(crate) fn step_result_to_py_dict(
 pub(crate) static CONSTRUCT_GIL_STATE: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
 
+/// The bounded rendezvous `concurrent_construction_scales` arms to prove
+/// two detached constructions run inside the GIL-released section at once.
+/// Only that test's registered threads enter it; unrelated detached work
+/// returns without waiting or changing the high-water mark. The wait is
+/// bounded so a GIL-holding regression fails the witness on timeout instead
+/// of hanging the runner, and the entry guard
+/// leaves the active set on every exit path, panics included. Test-only,
+/// so production carries none of it.
+#[cfg(test)]
+pub(crate) mod construction_probe {
+    use std::collections::HashSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    /// How long a construction waits for a peer before declaring the
+    /// section serialized: far above the rendezvous latency on an idle
+    /// machine, far below a runner's hang timeout.
+    const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct ProbeState {
+        active: usize,
+        high_water: usize,
+        armed: bool,
+        witness_threads: HashSet<ThreadId>,
+    }
+
+    pub(crate) struct Probe {
+        state: Mutex<ProbeState>,
+        entered: Condvar,
+    }
+
+    /// The one process-global probe. The exclusivity lock serializes the
+    /// tests that arm it, while the thread set keeps unrelated detached
+    /// work from other in-process tests out of the armed rendezvous.
+    static PROBE: LazyLock<Probe> = LazyLock::new(|| Probe {
+        state: Mutex::new(ProbeState {
+            active: 0,
+            high_water: 0,
+            armed: false,
+            witness_threads: HashSet::new(),
+        }),
+        entered: Condvar::new(),
+    });
+
+    impl Probe {
+        fn lock(&self) -> std::sync::MutexGuard<'_, ProbeState> {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn arm(&self) {
+            let mut state = self.lock();
+            state.active = 0;
+            state.high_water = 0;
+            state.witness_threads.clear();
+            state.armed = true;
+        }
+
+        fn disarm(&self) {
+            let mut state = self.lock();
+            state.armed = false;
+            state.active = 0;
+            state.witness_threads.clear();
+            self.entered.notify_all();
+        }
+
+        fn expect_current_thread(&self) {
+            self.lock()
+                .witness_threads
+                .insert(std::thread::current().id());
+        }
+
+        fn high_water(&self) -> usize {
+            self.lock().high_water
+        }
+
+        fn enter(&self) -> Option<EnterGuard<'_>> {
+            let tid = std::thread::current().id();
+            let mut state = self.lock();
+            if !state.armed || !state.witness_threads.contains(&tid) {
+                return None;
+            }
+            state.active += 1;
+            state.high_water = state.high_water.max(state.active);
+            if state.active >= 2 {
+                // Overlap proved: disarm so the peer wakes immediately even if
+                // this guard drops before the peer re-acquires the mutex.
+                state.armed = false;
+                self.entered.notify_all();
+                return Some(EnterGuard { probe: self });
+            }
+            let deadline = Instant::now() + RENDEZVOUS_TIMEOUT;
+            while state.high_water < 2 && state.armed {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    // Disarm on timeout so a serialized regression does not
+                    // stall the second thread for a second full timeout.
+                    state.armed = false;
+                    self.entered.notify_all();
+                    break;
+                }
+                let (guard, _) = self
+                    .entered
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = guard;
+            }
+            drop(state);
+            Some(EnterGuard { probe: self })
+        }
+    }
+
+    /// The construction's probe entry: it leaves the active set when the
+    /// detached section ends, whether the construction returned or
+    /// panicked.
+    pub(crate) struct EnterGuard<'a> {
+        probe: &'a Probe,
+    }
+
+    impl Drop for EnterGuard<'_> {
+        fn drop(&mut self) {
+            let mut state = self.probe.lock();
+            state.active = state.active.saturating_sub(1);
+            self.probe.entered.notify_all();
+        }
+    }
+
+    /// Enter the probe only on a thread the witness registered. Unrelated
+    /// detached work never waits or contributes to the overlap.
+    pub(crate) fn enter() -> Option<EnterGuard<'static>> {
+        PROBE.enter()
+    }
+
+    /// Mark the calling thread as one of the witness's construction
+    /// threads before it enters the Python constructor.
+    pub(crate) fn expect_current_thread() {
+        PROBE.expect_current_thread();
+    }
+
+    /// Arm the witness for one test and reset it when the guard drops.
+    pub(crate) fn arm() -> DisarmOnDrop {
+        PROBE.arm();
+        DisarmOnDrop
+    }
+
+    /// Disarms and clears the probe when dropped, on the success path and
+    /// on a panic alike.
+    pub(crate) struct DisarmOnDrop;
+
+    impl Drop for DisarmOnDrop {
+        fn drop(&mut self) {
+            PROBE.disarm();
+        }
+    }
+
+    /// The overlap the last armed run observed: 0 or 1 mean the
+    /// constructions never ran inside the section together.
+    pub(crate) fn high_water() -> usize {
+        PROBE.high_water()
+    }
+}
+
 /// The one detached construction the Python-facing dwelling constructors
 /// share: the expensive parse+resolve runs with the GIL released, so
 /// parallel callers construct concurrently. Argument extraction stays
@@ -749,6 +913,8 @@ pub(crate) static CONSTRUCT_GIL_STATE: std::sync::atomic::AtomicI32 =
 /// re-acquires the GIL itself at delivery.
 pub(crate) fn construct_detached<T: Send>(py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
     py.detach(|| {
+        #[cfg(test)]
+        let _probe = construction_probe::enter();
         #[cfg(test)]
         #[expect(
             unsafe_code,
@@ -4857,7 +5023,6 @@ mod construction_gil_tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::Instant;
 
     use arrow::array::{Float64Array, RecordBatch};
     use pyo3::Python;
@@ -4865,13 +5030,9 @@ mod construction_gil_tests {
 
     use crate::py_blueprint::PyDwellingBlueprint;
     use crate::py_config::{PySimulationConfig, WholeSeconds};
-    use crate::py_dwelling::{CONSTRUCT_GIL_STATE, PyDwelling};
-
-    const THREADS: usize = 4;
-    /// Timed repetitions per scenario; the minimum is compared, so a loaded
-    /// machine inflates both sides and the comparison stays about the
-    /// construction cost, not scheduler noise.
-    const ATTEMPTS: usize = 3;
+    use crate::py_dwelling::{
+        CONSTRUCT_GIL_STATE, PyDwelling, construct_detached, construction_probe,
+    };
 
     fn fixture_paths() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -4911,6 +5072,7 @@ mod construction_gil_tests {
     }
 
     fn construct_one() {
+        construction_probe::expect_current_thread();
         let (hpxml, schedule, weather, defaults) = fixture_paths();
         Python::attach(|py| {
             let cls = py.get_type::<PyDwelling>();
@@ -4930,60 +5092,71 @@ mod construction_gil_tests {
         });
     }
 
-    /// The concurrent-construction probe: N threads each constructing one
-    /// dwelling, against the wall time the same N constructions take
-    /// serially. While construction holds the GIL throughout, the threads
-    /// serialise and the parallel wall time is the serial one (the recorded
-    /// RED: 1.02x at the base); the assertion pins the speedup the release
-    /// buys, above scheduler noise.
+    /// The concurrent-construction witness: two threads each construct a
+    /// dwelling and rendezvous inside the detached Rust construction
+    /// section. The rendezvous can only complete when both run with the GIL
+    /// released; a GIL-holding regression blocks the second at
+    /// `Python::attach`, so the first times out (bounded) and the recorded
+    /// high-water mark stays 1. Deterministic and independent of machine
+    /// load, unlike the wall-clock probe it replaces.
     #[test]
     fn concurrent_construction_scales() {
         let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Warm the file cache once, untimed, so the probe times parse+resolve.
-        construct_one();
+        let _probe = construction_probe::arm();
 
-        let mut serial_best = std::time::Duration::MAX;
-        for _ in 0..ATTEMPTS {
-            let start = Instant::now();
-            for _ in 0..THREADS {
-                construct_one();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(construct_one);
             }
-            serial_best = serial_best.min(start.elapsed());
-        }
+        });
 
-        let mut parallel_best = std::time::Duration::MAX;
-        for _ in 0..ATTEMPTS {
-            let start = Instant::now();
-            std::thread::scope(|scope| {
-                for _ in 0..THREADS {
-                    scope.spawn(construct_one);
-                }
-            });
-            parallel_best = parallel_best.min(start.elapsed());
-        }
-
-        let speedup = serial_best.as_secs_f64() / parallel_best.as_secs_f64();
-        eprintln!(
-            "concurrent construction: serial (best of {ATTEMPTS}) {serial_best:?}, \
-             parallel {THREADS} threads (best of {ATTEMPTS}) {parallel_best:?}, \
-             speedup {speedup:.2}x"
-        );
-        // The GIL-release contract's exact witness is
-        // `construction_runs_detached` (the hook records the state the
-        // construction runs under). This timing probe is the secondary
-        // witness: the released GIL lets the threads overlap, so parallel
-        // is not slower than serial. The runner's other tests contend for
-        // the cores while both legs run, which compresses the ratio (a
-        // GIL-holding regression reads ~1.0x, a released one 1.2-3x) — the
-        // probe asserts the direction, not a calibrated factor.
+        let high_water = construction_probe::high_water();
         assert!(
-            speedup > 1.0,
-            "concurrent construction must not be slower than the serial wall \
-             time while the GIL is released across the parse+resolve: serial \
-             {serial_best:?}, parallel {parallel_best:?}, speedup {speedup:.2}x"
+            high_water >= 2,
+            "two detached constructions must overlap inside the GIL-released \
+             section; a GIL-holding regression serializes them and times out \
+             the rendezvous (observed high-water mark {high_water})"
         );
+    }
+
+    /// Other detached work in the same process is not part of the two-thread
+    /// witness and must neither block on its rendezvous nor raise its
+    /// high-water mark. In-process runners can execute other crate tests
+    /// through this seam while the witness is armed.
+    #[test]
+    fn unrelated_detached_work_does_not_join_the_construction_witness() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let probe = construction_probe::arm();
+            scope.spawn(|| {
+                Python::attach(|py| construct_detached(py, || ()));
+                done_tx.send(()).expect("report unrelated work completion");
+            });
+
+            let completed = done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+            let joined_witness = construction_probe::high_water() != 0;
+
+            // Release a broken implementation's waiter before asserting, so
+            // the failure is bounded and the scoped thread always finishes.
+            drop(probe);
+            assert!(
+                completed,
+                "unrelated detached work must complete without waiting for the \
+                 construction witness or reaching its probe"
+            );
+            assert!(
+                !joined_witness,
+                "unrelated detached work must not raise the witness high-water mark"
+            );
+        });
     }
 
     /// The entry's acceptance test: each of the four construction entry

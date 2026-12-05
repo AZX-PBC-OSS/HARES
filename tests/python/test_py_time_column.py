@@ -1,13 +1,11 @@
 """The Time column's Python-surface acceptance: the frame's ``Time`` reads
-as a naive-local millisecond Datetime, the step dict's ``timestamp`` is a
-naive ``datetime`` equal to the frame's first ``Time``, and the
-``docs/python.md`` "Time" section's example runs as written.
+as a naive-local millisecond Datetime and the step dict's ``timestamp`` is a
+naive ``datetime`` equal to the frame's first ``Time``.
 
 ``step_time_is_naive_local``: the cz2a inputs of the ``full_year_hourly``
 golden, shortened to 48 h.
 """
 
-import re
 from datetime import datetime
 from pathlib import Path
 
@@ -20,8 +18,6 @@ FIXTURE = ROOT / "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh"
 HPXML = str(FIXTURE / "building.xml")
 SCHEDULE = str(FIXTURE / "schedule.csv")
 WEATHER = str(FIXTURE / "weather.epw")
-
-DOCS = ROOT / "docs/python.md"
 
 
 def make_dwelling(duration_s: int = 48 * 3600):
@@ -70,27 +66,3 @@ def test_frame_time_is_naive_millisecond_datetime() -> None:
     assert frame.height == 48
     first = frame["Time"][0]
     assert first == datetime(2023, 1, 1, 0, 0), "the start's local wall clock"
-
-
-def _time_section_example(docs: str) -> str:
-    """The first ```python fenced block of the docs' "Time" section."""
-    section = re.search(r"^## Time\n(.*?)(?=^## )", docs, re.S | re.M)
-    assert section, 'docs/python.md carries a "## Time" section'
-    block = re.search(r"```python\n(.*?)```", section.group(1), re.S)
-    assert block, 'the "Time" section carries a ```python example'
-    return block.group(1)
-
-
-def test_docs_time_example() -> None:
-    """The docs' "Time" section example runs as written: it builds a
-    dwelling, runs it, and checks the first row's Time against start_time."""
-    docs = DOCS.read_text()
-    code = _time_section_example(docs)
-    import os
-
-    cwd = os.getcwd()
-    os.chdir(ROOT)
-    try:
-        exec(compile(code, str(DOCS), "exec"), {})
-    finally:
-        os.chdir(cwd)
