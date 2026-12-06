@@ -1454,17 +1454,17 @@ not, the secondary's row is unchanged whenever the unit's pf is
 nonzero, so no energized 1.0 pu fixture moves and no committed golden
 moves.
 
-## The frequency channel is read by nothing (the named gap)
+## Residential load models do not read grid frequency (the named gap)
 
 The grid-signal channel's frequency input is accepted, validated and
 stored: `set_frequency` admits a finite value in [40, 80] Hz, rejects
 and counts out-of-band values at the boundary, and stores it in
-`GridState::frequency_hz` for the step. No production code reads it.
+`GridState::frequency_hz` for the step. No residential load model reads it.
 The brownout round's B4d probe held a 59 Hz excursion beside a 0.7 pu
 sag and a pure 58 Hz excursion: every state channel (per-equipment
 power, zone temperatures, SOC, modes, the meter total, the reactive
-flows) was bitwise identical to the sag-only run. The channel composes
-with nothing.
+flows) was bitwise identical to the sag-only run. No residential load
+composes with it.
 
 The absence is deliberate and recorded: nothing in the recorded
 decisions or the reference stack supports a frequency response
@@ -1483,21 +1483,25 @@ the toolchain. A frequency-dependent motor response (flux, slip,
 speed-cubed fan affinity) would be new behavior with no reference in
 the toolchain, exactly the class the stall decision records as a
 non-model rather than silently absent: it is recorded here the same
-way. The named gap: a frequency-excursion study reads zero response by
-construction, and the channel's only consumers are the setters, the
-validators and the test constructors; a study needing one must land the
-coefficient source and the record first, and retire this entry.
+way. The named gap: a frequency-excursion study reads zero load response
+by construction; when the gap was recorded, the channel's only consumers
+were the setters, the validators and the test constructors. A load-response
+study needing one must land the coefficient source and the record first,
+and retire this entry.
 
 Scope update, the DER response layer's landing: the gap's load-side
-statement stands (no residential load class reads the channel), but the
-channel is no longer read by nothing - the inverter-based DER equipment
-(the PV, the battery's inverter, the EV's export leg) reads
+statement stands (no residential load class reads the channel), but DER
+equipment now reads it. The inverter-based DER equipment (the PV, the
+battery's inverter, the EV's export leg) reads
 `GridState::frequency_hz` for its IEEE 1547 frequency trip tables and
 frequency-droop function when a `der_1547` block configures them, per
 the entry "The DER inverters answer the grid signals per IEEE 1547 when
 configured" (the coefficient source the gap demanded, landed and cited
-there). The unconfigured DER classes still read nothing, exactly as
-this entry records.
+there). Unconfigured DERs also read the declared nominal and
+instantaneous frequencies to evaluate the scaled excursion watch band,
+but still have no frequency-driven power response. Telemetry and
+observations publish both channels; named reports publish the
+instantaneous channel.
 
 ## The MSHP pan heater runs on ambient temperature alone
 
@@ -1693,9 +1697,9 @@ The brownout round's F8 finding: the PV at a sustained 0.5 pu sag held
 only voltage dependence a DER inverter had was the de-energized bus
 (`inverter_online = bus_energized()`), and at restoration from an island
 the PV was immediately back at full output with no reconnection timer.
-The frequency channel's own gap entry (above) records the channel being
-read by nothing. This entry records the DER response layer that closes
-both, for the inverter-based DER classes (the PV, the stationary
+The frequency channel's own gap entry (above) records the load-side
+frequency-response gap. This entry records the DER response layer that
+closes both, for the inverter-based DER classes (the PV, the stationary
 battery's inverter, the EV's V2L/V2G export inverter).
 
 The form: an explicit per-equipment configuration surface, `der_1547`,
@@ -1705,9 +1709,18 @@ excursion as a pinned source and only a de-energized bus stops it - and
 the layer is not silent about it: the first grid excursion the layer
 declines to govern is warned once per equipment (naming the equipment,
 the excursion and the `der_1547` key) and every excursion event is
-counted in `der1547_unconfigured_excursions` telemetry. **Configured:**
+counted in `der1547_unconfigured_excursions` telemetry. The excursion
+watch band scales with the declared service: the 60 Hz default band
+[58.5, 61.2] Hz is scaled proportionally to
+`simulation.grid.frequency_hz`, so a 50 Hz service watches
+[48.75, 51.0] Hz and nominal operation is not flagged. **Configured:**
 the block states the DER's assigned abnormal-performance category (I, II
-or III) and optionally overrides any parameter. The category selects the
+or III) and optionally overrides any parameter, including the profile's
+own `nominal_freq_hz` (default 60 Hz). A non-60 Hz nominal is a
+different grid code, so every frequency threshold and enter-service
+bound must be declared explicitly, and the resolved profile must match
+the declared service `simulation.grid.frequency_hz`: a 60 Hz profile
+cannot be attached to a 50 Hz service. The category selects the
 standard's default settings; the overrides are the operator-settable
 surface (each parameter maps to one of the standard's setting names, and
 an out-of-range or non-finite override is a configuration error naming
@@ -1750,7 +1763,7 @@ conducts) until the enter-service delay completes inside the
 enter-service windows. The frequency-droop function adjusts active power
 in injection space: inside the deadband, nothing; beyond it, a linear
 ramp from the pre-disturbance output latched on engagement, at
-1/(60 x k) pu per Hz - over-frequency down toward the injection floor
+1/(nominal x k) pu per Hz - over-frequency down toward the injection floor
 (zero for a generation-only inverter, the negative charge limit for the
 battery), under-frequency up toward the available injection, the same
 reference equations OpenDER uses (Eq. 3.7.1-12/13/14). With the default

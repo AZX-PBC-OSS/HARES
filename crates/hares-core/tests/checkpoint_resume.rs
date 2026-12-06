@@ -39,6 +39,7 @@ fn start() -> DateTime<FixedOffset> {
 
 fn sim_config() -> SimulationConfig {
     let config = SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

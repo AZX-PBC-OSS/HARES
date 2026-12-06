@@ -3,10 +3,10 @@
 //! `Dwelling::set_frequency` is the frequency channel's input surface,
 //! the companion of `set_grid_voltage`. Two defects closed here: the
 //! frequency did not exist as an input at all, and `set_grid_voltage`
-//! overwrote `frequency_hz` with the 60 Hz constant on every call. The
-//! contract: the override is stored beside the voltage override and is
-//! never overwritten by it; the 60 Hz constant is the fallback when no
-//! override was given, never an overwrite of a set value; out-of-band
+//! overwrote `frequency_hz` with the default on every call. The contract:
+//! the override is stored beside the voltage override and is never
+//! overwritten by it; the declared service frequency is the fallback when
+//! no override was given, never an overwrite of a set value; out-of-band
 //! values are rejected with a typed error naming the value and the band,
 //! leaving the stored grid state untouched.
 
@@ -78,8 +78,8 @@ fn build_dwelling(tag: &str) -> Dwelling {
 
 /// The pass-through witness: a set frequency reaches the simulation's
 /// grid state at the next step, and it survives a later voltage call
-/// (the overwrite defect's regression witness: the 60 Hz constant is the
-/// fallback, never an overwrite).
+/// (the overwrite defect's regression witness: the declared service
+/// frequency is the fallback, never an overwrite).
 #[test]
 fn set_frequency_reaches_the_grid_state_and_survives_a_voltage_call() {
     let mut dwelling = build_dwelling("frequency-passthrough");
@@ -107,9 +107,9 @@ fn frequency_only_override_keeps_the_default_voltage() {
     assert_eq!(grid.voltage_pu, 1.0);
 }
 
-/// Without an override the 60 Hz constant falls back.
+/// Without an override the declared service frequency falls back.
 #[test]
-fn without_an_override_the_60hz_constant_falls_back() {
+fn without_an_override_the_declared_frequency_falls_back() {
     let mut dwelling = build_dwelling("frequency-default");
     dwelling.step().expect("a nominal step");
     assert_eq!(dwelling.latest_env().grid.frequency_hz, 60.0);
@@ -156,18 +156,18 @@ fn out_of_contract_frequencies_are_rejected() {
 }
 
 /// The recorded non-model's contract witness (docs/PHYSICS_DECISIONS.md,
-/// "The frequency channel is read by nothing"): the frequency channel is
-/// accepted, validated and stored, and read by no load class: no
-/// coefficient source exists in the toolchain (the OCHRE ZIP table's
-/// columns are voltage-only; EnergyPlus supplies no supply-frequency
+/// "Residential load models do not read grid frequency (the named gap)"):
+/// the frequency channel is accepted, validated and stored, and read by no
+/// load class: no coefficient source exists in the toolchain (the OCHRE ZIP
+/// table's columns are voltage-only; EnergyPlus supplies no supply-frequency
 /// physics for zone or plant equipment). The brownout round's B4d probe
 /// held a 59 Hz excursion beside a 0.7 pu sag and a pure 58 Hz excursion
-/// and every state channel was bitwise identical. This test pins that
-/// side-effect-freeness as the documented contract: when a frequency
-/// response model lands, this assertion fails and forces the record's
+/// and every load state channel was bitwise identical. This test pins that
+/// load-side effect-freeness as the documented contract: when a residential
+/// load response model lands, this assertion fails and forces the record's
 /// retirement with it.
 #[test]
-fn in_band_frequency_excursions_change_no_state_channel() {
+fn in_band_frequency_excursions_change_no_load_state() {
     let build = |tag: &str| {
         let mut dwelling = build_dwelling(tag);
         dwelling
@@ -193,7 +193,7 @@ fn in_band_frequency_excursions_change_no_state_channel() {
             let other = dw.latest_env();
             assert_eq!(
                 base.zones, other.zones,
-                "{tag}: the zone channels must be bitwise identical (the recorded non-model: the frequency read by nothing)"
+                "{tag}: the zone channels must be bitwise identical (the recorded load non-model)"
             );
             let base_core = base.equipment_core.get(&hares_types::EquipmentId(1));
             let other_core = other.equipment_core.get(&hares_types::EquipmentId(1));

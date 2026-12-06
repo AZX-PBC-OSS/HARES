@@ -256,6 +256,65 @@ impl ScheduleDiversity {
     }
 }
 
+/// The declared grid service: the nominal frequency and baseline voltage
+/// of the utility the simulation is connected to.
+///
+/// This is the single source of truth for the service's nominal
+/// frequency: [`hares_types::GridState::nominal_frequency_hz`] carries it
+/// at runtime, and the instantaneous frequency a disturbance sets never
+/// overwrites it. The two nominal services of IEC 60038 (50 Hz and 60 Hz)
+/// are the accepted values; a non-standard nominal is not a service a
+/// premise simulation should be fed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GridServiceConfig {
+    /// Declared nominal grid service frequency (Hz): 50.0 or 60.0.
+    /// Default: 60.0.
+    pub frequency_hz: f64,
+    /// Declared baseline utility service voltage (pu) in `[0.5, 1.5]`.
+    /// Default: 1.0.
+    pub voltage_pu: f64,
+}
+
+impl Default for GridServiceConfig {
+    fn default() -> Self {
+        Self {
+            frequency_hz: 60.0,
+            voltage_pu: 1.0,
+        }
+    }
+}
+
+impl GridServiceConfig {
+    /// Every check on the declared grid service, run by
+    /// [`SimulationConfig::validate`] so the service is validated on every
+    /// surface that validates a config.
+    ///
+    /// # Errors
+    ///
+    /// A `frequency_hz` that is not exactly 50.0 or 60.0 Hz (the IEC 60038
+    /// nominal services), or a `voltage_pu` that is not finite and in
+    /// `[0.5, 1.5]` pu.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.frequency_hz != 50.0 && self.frequency_hz != 60.0 {
+            return Err(ConfigError::Validation(format!(
+                "simulation.grid.frequency_hz must be exactly 50.0 or 60.0 Hz (the IEC 60038 \
+                 nominal services), got {}: an off-nominal disturbance is a runtime event, set \
+                 it with Dwelling::set_frequency()",
+                self.frequency_hz
+            )));
+        }
+        if !(self.voltage_pu.is_finite() && (0.5..=1.5).contains(&self.voltage_pu)) {
+            return Err(ConfigError::Validation(format!(
+                "simulation.grid.voltage_pu must be finite and in [0.5, 1.5] pu, got {}: a \
+                 utility outage is a runtime event, set it with Dwelling::set_grid_voltage(0.0)",
+                self.voltage_pu
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Simulation configuration controlling temporal loop, output, and RNG.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -405,6 +464,11 @@ pub struct SimulationConfig {
     /// extremes and daily peak HVAC delivery day over day.
     #[serde(default)]
     pub warmup: Warmup,
+    /// The declared grid service: the nominal frequency and baseline
+    /// voltage the environment's grid state derives from. Default: the
+    /// 60 Hz / 1.0 pu service.
+    #[serde(default)]
+    pub grid: GridServiceConfig,
 }
 
 /// Default for [`SimulationConfig::max_consecutive_step_failures`]: one
@@ -446,6 +510,7 @@ impl hares_types::DescribeFields for SimulationConfig {
             first_hour_interpolation: FirstHour::default(),
             weather_year: WeatherYear::default(),
             warmup: Warmup::default(),
+            grid: GridServiceConfig::default(),
         };
         let mut fields = describe(
             &sample,
@@ -607,6 +672,16 @@ impl hares_types::DescribeFields for SimulationConfig {
                             "the run's warm-up: \"disabled\", or a [warmup] table of the \
                              EnergyPlus convergence criteria (temperature_tolerance_c, \
                              loads_tolerance, min_days, max_days); the default converges",
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "grid",
+                    FieldMeta {
+                        description: Some(
+                            "the declared grid service: nominal frequency (50.0 or 60.0 Hz) and \
+                             baseline voltage in [0.5, 1.5] pu",
                         ),
                         ..Default::default()
                     },
@@ -993,7 +1068,8 @@ impl SimulationConfig {
     /// A duration or resolution that is not positive, a resolution the
     /// duration is not a multiple of, a resolution outside the `u32` seconds
     /// range the metrics calculators require, an out-of-range verbosity or
-    /// deadband, or an out-of-range site-location field.
+    /// deadband, an out-of-range site-location field, or an invalid declared
+    /// grid service.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let duration_secs = self.duration.num_seconds();
         if duration_secs <= 0 {
@@ -1091,6 +1167,8 @@ impl SimulationConfig {
         self.time_res_secs_u32()?;
 
         self.site_location.validate()?;
+
+        self.grid.validate()?;
 
         self.warmup
             .config()
@@ -1604,6 +1682,158 @@ utc_offset_h = -7.0
     }
 
     #[test]
+    fn grid_service_defaults_to_the_60hz_service() {
+        let cfg = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("parse minimal config");
+        assert_eq!(cfg.grid, GridServiceConfig::default());
+        assert_eq!(cfg.grid.frequency_hz, 60.0);
+        assert_eq!(cfg.grid.voltage_pu, 1.0);
+    }
+
+    #[test]
+    fn grid_service_toml_round_trip() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00+00:00"
+duration = 3600
+
+[grid]
+frequency_hz = 50.0
+voltage_pu = 0.96
+"#;
+        let cfg = SimulationConfig::from_toml(toml).expect("parse config with a grid service");
+        assert_eq!(
+            cfg.grid,
+            GridServiceConfig {
+                frequency_hz: 50.0,
+                voltage_pu: 0.96,
+            }
+        );
+        let serialized = cfg.to_toml().expect("serialize the config");
+        let round_tripped =
+            SimulationConfig::from_toml(&serialized).expect("re-parse the serialized config");
+        assert_eq!(round_tripped.grid, cfg.grid);
+    }
+
+    #[test]
+    fn grid_service_partial_toml_uses_field_defaults() {
+        let frequency_only = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600\n\
+             [grid]\nfrequency_hz = 50.0",
+        )
+        .expect("a partial grid table defaults its voltage");
+        assert_eq!(frequency_only.grid.frequency_hz, 50.0);
+        assert_eq!(frequency_only.grid.voltage_pu, 1.0);
+
+        let voltage_only = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600\n\
+             [grid]\nvoltage_pu = 0.96",
+        )
+        .expect("a partial grid table defaults its frequency");
+        assert_eq!(voltage_only.grid.frequency_hz, 60.0);
+        assert_eq!(voltage_only.grid.voltage_pu, 0.96);
+    }
+
+    #[test]
+    fn grid_service_rejects_unknown_fields() {
+        let err = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600\n\
+             [grid]\nfrequency_hz = 50.0\nfrequency = 50.0",
+        )
+        .expect_err("an unknown grid field must not be silently ignored");
+        assert!(
+            err.to_string().contains("frequency"),
+            "the error names the unknown field: {err}"
+        );
+    }
+
+    #[test]
+    fn grid_service_accepts_standard_frequencies_and_voltage_band_edges() {
+        let base = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("base config");
+        for frequency_hz in [50.0, 60.0] {
+            for voltage_pu in [0.5, 1.0, 1.5] {
+                let mut cfg = base.clone();
+                cfg.grid = GridServiceConfig {
+                    frequency_hz,
+                    voltage_pu,
+                };
+                cfg.validate().unwrap_or_else(|err| {
+                    panic!("{frequency_hz} Hz at {voltage_pu} pu is in contract: {err}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn grid_service_rejects_off_nominal_frequency() {
+        let base = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("base config");
+        for invalid in [58.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = base.clone();
+            cfg.grid.frequency_hz = invalid;
+            let err = cfg
+                .validate()
+                .expect_err("a non-standard nominal frequency must fail validation");
+            let message = err.to_string();
+            assert!(
+                message.contains("frequency_hz"),
+                "the error names the invalid parameter ({invalid}): {message}"
+            );
+            assert!(
+                message.contains("set_frequency()"),
+                "the error directs off-nominal disturbance tests to set_frequency ({invalid}): {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_service_rejects_off_nominal_frequency_from_toml() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00+00:00"
+duration = 3600
+
+[grid]
+frequency_hz = 58.0
+"#;
+        let err = SimulationConfig::from_toml(toml)
+            .expect_err("a non-standard nominal frequency is rejected on the TOML path too");
+        assert!(
+            err.to_string().contains("frequency_hz"),
+            "the error names the invalid parameter: {err}"
+        );
+    }
+
+    #[test]
+    fn grid_service_rejects_out_of_band_voltage() {
+        let base = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("base config");
+        for invalid in [0.0, 0.4, 1.6, f64::NAN, f64::INFINITY] {
+            let mut cfg = base.clone();
+            cfg.grid.voltage_pu = invalid;
+            let err = cfg
+                .validate()
+                .expect_err("an out-of-band baseline voltage must fail validation");
+            let message = err.to_string();
+            assert!(
+                message.contains("voltage_pu"),
+                "the error names the invalid parameter ({invalid}): {message}"
+            );
+            assert!(
+                message.contains("[0.5, 1.5]"),
+                "the error names the required band ({invalid}): {message}"
+            );
+        }
+    }
+
+    #[test]
     fn simulation_config_rejects_unknown_key() {
         let toml = r#"
 start_time = "2024-01-01T00:00:00+00:00"
@@ -1726,6 +1956,7 @@ max_evictions = 0
     #[test]
     fn time_res_beyond_u32_seconds_is_an_error() {
         let cfg = SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -1787,6 +2018,7 @@ destination = { csv = { path = "/tmp/sim_output.csv" } }
         let toml_err = SimulationConfig::from_toml(toml)
             .expect_err("a duplicate report path is a validate error on the TOML path too");
         let built = SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -1836,6 +2068,7 @@ latitude_deg = 95.0
         let toml_err = SimulationConfig::from_toml(toml)
             .expect_err("an out-of-range site coordinate is a validate error on the TOML path too");
         let built = SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -2274,6 +2507,7 @@ utc_offset_h = -7.0
         };
         fn config_for_warmup(warmup: WarmupConfig) -> SimulationConfig {
             SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

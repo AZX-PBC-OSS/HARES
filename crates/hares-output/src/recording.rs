@@ -558,6 +558,8 @@ pub struct DwellingColumns {
     pub ghi_w_m2: Option<usize>,
     pub dni_w_m2: Option<usize>,
     pub dhi_w_m2: Option<usize>,
+    /// The grid service's instantaneous frequency (Hz), written every step.
+    pub grid_frequency_hz: Option<usize>,
     /// Position of the first HVAC or water-heater equipment, whose
     /// telemetry feeds the setpoint chain columns.
     pub first_hvac: Option<usize>,
@@ -589,6 +591,7 @@ fn build_dwelling_columns(
         ghi_w_m2: resolve("GHI (W/m2)"),
         dni_w_m2: resolve("DNI (W/m2)"),
         dhi_w_m2: resolve("DHI (W/m2)"),
+        grid_frequency_hz: resolve("Grid Frequency (Hz)"),
         first_hvac,
         scheduled_heating_setpoint: resolve(SCHEDULED_HEATING_SETPOINT_COL),
         scheduled_cooling_setpoint: resolve(SCHEDULED_COOLING_SETPOINT_COL),
@@ -816,6 +819,7 @@ fn claimed_slots(
     claimed.extend(dwelling.total_electric);
     claimed.extend(dwelling.total_gas);
     claimed.extend(dwelling.total_reactive);
+    claimed.extend(dwelling.grid_frequency_hz);
     for cols in equipment {
         claimed.extend(cols.electric_power);
         claimed.extend(cols.gas_power);

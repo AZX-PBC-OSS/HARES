@@ -15,7 +15,7 @@ fn controller() -> Der1547Controller {
         category: Der1547Category::CatII,
         overrides: None,
     };
-    Der1547Controller::new(&settings, 5000.0, "TestDER").expect("valid controller")
+    Der1547Controller::new(&settings, 5000.0, "TestDER", 60.0).expect("valid controller")
 }
 
 /// A poisoned reading trips with the fail-safe's own code and the trip

@@ -760,6 +760,7 @@ impl PV {
                     settings,
                     p_max_w,
                     &self.descriptor.name,
+                    env.grid.nominal_frequency_hz,
                 )?)
             }
             None => None,
@@ -1219,8 +1220,8 @@ impl Equipment for PV {
             None => {
                 let v = env.grid.bus_voltage_pu();
                 let f = env.grid.frequency_hz;
-                let excursion =
-                    env.grid.bus_energized() && Der1547Controller::excursion_present(v, f);
+                let excursion = env.grid.bus_energized()
+                    && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
                     if !self.der1547_unconfigured_warned {
@@ -1828,6 +1829,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,

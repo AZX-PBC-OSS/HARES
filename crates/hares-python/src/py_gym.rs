@@ -1433,6 +1433,7 @@ mod tests {
             "hour24",
             "typical",
             None,
+            None,
         )
         .expect("the sim config builds");
         let mut dwelling = PyDwelling::from_hpxml(

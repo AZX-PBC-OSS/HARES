@@ -1,15 +1,16 @@
 //! Row 34: the config validation runs on the Rust construction path too.
 
 use hares_core::DwellingSettings;
-use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use hares_input::{DefaultsSource, InputSource, ParsedInputs, WeatherInput};
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, FixedOffset, TimeZone};
-use hares_core::dwelling::DwellingBlueprint;
+use hares_core::dwelling::{DwellingBlueprint, DwellingBlueprintBuilder};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 
 fn sim_config(duration_secs: i64, time_res_secs: i64) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),
@@ -71,6 +72,34 @@ fn validate_runs_for_rust_built_config() {
     assert!(
         message.contains("divisible"),
         "the message is the divisibility check's, got: {message}"
+    );
+}
+
+/// The pre-parsed builder is a public construction path used by fleet and
+/// handle-sharing callers. It must apply the same grid-service validation as
+/// the config-parsing path instead of publishing an invalid nominal service.
+#[test]
+fn pre_parsed_blueprint_builder_rejects_invalid_grid_service() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut sim = sim_config(3600, 60);
+    sim.grid.frequency_hz = 58.0;
+    let config = dwelling_config(&root, sim);
+    let inputs = ParsedInputs::parse(
+        &config.hpxml,
+        config.schedule.as_ref(),
+        &config.weather,
+        &config.defaults,
+        None,
+    )
+    .expect("the valid input files parse");
+
+    let Err(err) = DwellingBlueprintBuilder::new(inputs, config.settings) else {
+        panic!("the pre-parsed builder must refuse a non-standard nominal frequency");
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("frequency_hz") && message.contains("set_frequency()"),
+        "the error names the invalid field and the disturbance setter: {message}"
     );
 }
 

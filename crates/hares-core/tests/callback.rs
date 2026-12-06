@@ -65,6 +65,7 @@ impl BatchCallback for Collecting {
 
 fn config(retain_batches: bool, output_path: &std::path::Path) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

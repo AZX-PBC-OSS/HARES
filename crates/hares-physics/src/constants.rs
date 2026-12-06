@@ -397,10 +397,13 @@ pub const COOLING_DISABLED_SETPOINT_C: f64 = 999.0;
 
 // --- IEEE 1547-2018 DER abnormal-condition response ---
 
-/// Nominal frequency the IEEE 1547 tables are written against, in Hz. The
-/// engine's grid-frequency channel is 60 Hz-nominal (the UFLS bands its
-/// validation band spans are the 60 Hz ones), so the standard's 60 Hz-based
-/// deadbands and droop slopes apply as published.
+/// Nominal frequency the IEEE 1547 default profile is written against, in
+/// Hz: the 60 Hz service the standard's default tables and droop slopes are
+/// published for. A resolved profile carries its own
+/// `Der1547Tables::nominal_freq_hz` (60 Hz unless the operator overrides
+/// it), and this constant supplies that default and anchors the unconfigured
+/// DERs' 60 Hz watch band. It is never read by `Der1547Controller::step`,
+/// whose deadbands and droop denominators come from the resolved profile.
 pub const IEEE1547_NOMINAL_FREQ_HZ: f64 = 60.0;
 
 /// Over-voltage must-trip point OV2's voltage, in per unit. IEEE 1547-2018 default

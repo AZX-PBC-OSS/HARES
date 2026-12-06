@@ -11,8 +11,10 @@ use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use hares_core::replay;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, RunResult, derive_dwelling_rng, rng};
-use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherFormat, WeatherInput};
-use hares_types::{HaresError, ReplayBlocker};
+use hares_input::{
+    DefaultsSource, GridServiceConfig, InputSource, SimulationConfig, WeatherFormat, WeatherInput,
+};
+use hares_types::{GridState, HaresError, ReplayBlocker};
 use serde_json::json;
 
 fn repo_root() -> PathBuf {
@@ -386,6 +388,57 @@ fn replay_export_writes_dwelling_settings() {
             number_of_bedrooms: Some(3.0)
         }),
         "the patches round trip"
+    );
+}
+
+/// `replay_manifest_round_trips_the_declared_grid_service`: a run's
+/// `[simulation.grid]` service is written to `replay.toml` and read back
+/// unchanged, so a replayed dwelling builds on the same declared service.
+#[test]
+fn replay_manifest_round_trips_the_declared_grid_service() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let mut config = consumer_shape_config(inputs.path(), 4 * 3600, false);
+    config.settings.sim_config.grid = GridServiceConfig {
+        frequency_hz: 50.0,
+        voltage_pu: 0.96,
+    };
+    let original = run(config);
+
+    let export = tempfile::tempdir().expect("the export directory");
+    original
+        .export_replay(export.path())
+        .expect("the export writes");
+
+    let replayed = replay::load(export.path(), &repo_root().join("python/hares/defaults"))
+        .expect("the export loads");
+    assert_eq!(
+        replayed.config.settings.sim_config.grid,
+        GridServiceConfig {
+            frequency_hz: 50.0,
+            voltage_pu: 0.96,
+        },
+        "the declared grid service round-trips through replay.toml"
+    );
+
+    let mut replayed_dwelling = replayed.build().expect("the replayed dwelling builds");
+    let expected = GridState {
+        voltage_pu: 0.96,
+        frequency_hz: 50.0,
+        nominal_frequency_hz: 50.0,
+        island_bus_voltage_pu: None,
+    };
+    assert_eq!(
+        replayed_dwelling.latest_env().grid,
+        expected,
+        "the replayed construction publishes the declared service"
+    );
+    replayed_dwelling
+        .step()
+        .expect("the replayed dwelling steps");
+    assert_eq!(
+        replayed_dwelling.latest_env().grid,
+        expected,
+        "the replayed construction retains the declared service while stepping"
     );
 }
 

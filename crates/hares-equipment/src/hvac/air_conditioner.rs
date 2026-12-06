@@ -2743,6 +2743,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -6509,6 +6510,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -7499,6 +7501,7 @@ mod dr_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -8124,6 +8127,7 @@ mod crankcase_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -8222,6 +8226,7 @@ mod crankcase_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -8543,6 +8548,7 @@ mod ideal_capacity_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -9004,6 +9010,7 @@ mod defaults_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -9049,6 +9056,7 @@ mod defaults_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -9381,6 +9389,7 @@ mod speed_selection_parity_tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,

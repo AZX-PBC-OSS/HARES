@@ -948,6 +948,7 @@
 {"aggregation":"mean","kind":"state","name":"actor:ev_driver:range_anxiety_active","nullable":true,"sampling":"instant_at_end","unit":"-"},
 {"aggregation":"mean","kind":"ratio","name":"actor:ev_driver:soc","nullable":true,"sampling":"instant_at_end","unit":"-"},
 {"aggregation":"mean","kind":"state","name":"actor:ev_driver:soc_gate_charging_allowed","nullable":true,"sampling":"instant_at_end","unit":"-"},
+{"across_homes":"mean","aggregation":"mean","kind":"quantity","name":"Grid Frequency (Hz)","nullable":false,"sampling":"instant_at_end","unit":"Hz"},
 {"aggregation":"mean","kind":"ratio","name":"Outdoor Humidity Ratio (kg/kg)","nullable":true,"sampling":"instant_at_end","unit":"kg/kg"},
 {"across_homes":"mean","aggregation":"mean","kind":"quantity","name":"Outdoor Pressure (kPa)","nullable":true,"sampling":"instant_at_end","unit":"kPa"},
 {"across_homes":"mean","aggregation":"mean","kind":"quantity","name":"Wind Speed (m/s)","nullable":true,"sampling":"instant_at_end","unit":"m/s"},

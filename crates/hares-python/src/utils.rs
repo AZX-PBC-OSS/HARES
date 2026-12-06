@@ -22,6 +22,7 @@ const SIM_CONFIG_FIELD_KEYWORDS: &[&str] = &[
     "master_seed",
     "civil_timezone",
     "site_location",
+    "grid",
     "max_consecutive_step_failures",
     "warmup",
 ];

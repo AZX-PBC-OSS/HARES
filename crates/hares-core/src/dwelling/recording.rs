@@ -544,6 +544,9 @@ impl RecordingLayer {
         if let Some(idx) = dwelling_columns.dhi_w_m2 {
             writer.write(idx, inputs.env.weather.dhi_w_m2);
         }
+        if let Some(idx) = dwelling_columns.grid_frequency_hz {
+            writer.write(idx, inputs.env.grid.frequency_hz);
+        }
 
         // Setpoint chain: dwelling-level context columns for control auditing.
         // Read from the first HVAC equipment that publishes these keys; setpoint

@@ -48,6 +48,9 @@ impl ObservationSource {
             | ObservationKind::EquipmentPower { .. } => hares_types::Unit::Watt,
             ObservationKind::ReactivePowerKvar => hares_types::Unit::VoltAmpereReactive,
             ObservationKind::Islanded => hares_types::Unit::Boolean,
+            ObservationKind::GridFrequencyHz | ObservationKind::NominalFrequencyHz => {
+                hares_types::Unit::Hertz
+            }
             ObservationKind::BusVoltagePu
             | ObservationKind::TimeSin
             | ObservationKind::TimeCos
@@ -80,6 +83,12 @@ pub(crate) enum ObservationKind {
     GridInterchangeKw,
     Islanded,
     BusVoltagePu,
+    /// The instantaneous grid frequency (Hz): the service frequency or a
+    /// runtime disturbance's value.
+    GridFrequencyHz,
+    /// The declared nominal grid service frequency (Hz), invariant under
+    /// runtime disturbances.
+    NominalFrequencyHz,
     /// The zone at `position` in the sorted-zone-id order; `id` is the
     /// zone's own id, so the dwelling executor finds it without sorting.
     ZoneTemperature {
@@ -304,6 +313,12 @@ fn resolve_field(
     if field == "bus_voltage_pu" {
         return Ok(ObservationKind::BusVoltagePu);
     }
+    if field == "grid_frequency_hz" {
+        return Ok(ObservationKind::GridFrequencyHz);
+    }
+    if field == "nominal_frequency_hz" {
+        return Ok(ObservationKind::NominalFrequencyHz);
+    }
 
     let zone_bracket = |prefix: &str| -> Option<Result<(ZoneId, usize), HaresError>> {
         bracket_name(field, prefix).map(|name| {
@@ -527,6 +542,8 @@ fn telemetry_read(
         ObservationKind::GridInterchangeKw => telemetry.grid_interchange_w,
         ObservationKind::Islanded => telemetry.islanded as u8 as f64,
         ObservationKind::BusVoltagePu => telemetry.bus_voltage_pu,
+        ObservationKind::GridFrequencyHz => telemetry.grid_frequency_hz,
+        ObservationKind::NominalFrequencyHz => telemetry.nominal_frequency_hz,
         ObservationKind::ZoneTemperature { position, .. } => {
             telemetry.zone_temperatures_c[*position]
         }

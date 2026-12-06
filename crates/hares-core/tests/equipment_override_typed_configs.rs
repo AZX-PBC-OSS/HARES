@@ -46,6 +46,7 @@ fn config(hpxml: &Path, overrides: Option<Value>, start_hour: u32) -> DwellingCo
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

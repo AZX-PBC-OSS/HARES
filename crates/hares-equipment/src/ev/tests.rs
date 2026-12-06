@@ -99,6 +99,7 @@ fn sample_env() -> EnvironmentState {
         grid: GridState {
             voltage_pu: 1.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         },
         schedule_row: None,
@@ -10427,6 +10428,7 @@ fn outage_island_env() -> EnvironmentState {
     env.grid = GridState {
         voltage_pu: 0.0,
         frequency_hz: 60.0,
+        nominal_frequency_hz: 60.0,
         island_bus_voltage_pu: Some(1.0),
     };
     env

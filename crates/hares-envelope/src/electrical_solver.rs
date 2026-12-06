@@ -254,6 +254,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: v,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -710,6 +711,7 @@ mod tests {
         let up = GridState {
             voltage_pu: 0.95,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         };
         assert!((solver.effective_load_scale(&up) - solver.zip_load_scale(0.95)).abs() <= 1e-12);
@@ -719,6 +721,7 @@ mod tests {
         let islanded = GridState {
             voltage_pu: 0.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(1.0),
         };
         assert!((solver.effective_load_scale(&islanded) - 1.0).abs() <= 1e-12);
@@ -728,6 +731,7 @@ mod tests {
         let dead = GridState {
             voltage_pu: 0.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         };
         assert_eq!(solver.effective_load_scale(&dead), 1.0);

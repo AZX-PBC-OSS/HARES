@@ -56,11 +56,17 @@ replacement.
   with `category` ("I", "II" or "III") selecting the standard's default
   abnormal-condition settings and an optional `overrides` dict
   parameterizing the trip tables, the frequency-droop function and the
-  enter-service criteria. Absent (the default) leaves the layer
-  unconfigured: the pre-1547 behavior with the run's first grid
-  excursion warned and every excursion counted. The per-DER trip state
-  (0.0 online, 1.0 tripped) reads on the telemetry surface's
-  `equipment()` dict under `der1547_tripped`, aligned with `names`.
+  enter-service criteria. The `overrides` dict carries the profile's
+  `nominal_freq_hz` (default 60 Hz): a non-60 Hz nominal requires every
+  frequency threshold and enter-service bound explicitly, and the
+  resolved profile must match the service declared on
+  `SimulationConfig.grid`, so a 60 Hz profile cannot attach to a 50 Hz
+  service. Absent (the default) leaves the layer unconfigured: the
+  pre-1547 behavior with the run's first grid excursion warned and every
+  excursion counted, watched on a band scaled to the declared service
+  frequency. The per-DER trip state (0.0 online, 1.0 tripped) reads on
+  the telemetry surface's `equipment()` dict under `der1547_tripped`,
+  aligned with `names`.
 
 - Added: `EnergyClosureReport` (with `system`, `zones`,
   `residual_ppm_of_gross`), `ClosureRow` (with `stored_delta_wh`,

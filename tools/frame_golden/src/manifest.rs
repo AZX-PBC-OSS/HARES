@@ -295,6 +295,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "first_hour_interpolation",
     "weather_year",
     "warmup",
+    "grid",
 ];
 
 /// The feature set the running binary was built with. The tool's features
@@ -655,6 +656,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
+            grid: Default::default(),
         };
         let text = cfg.to_toml().expect("serialise the config");
         let table: toml::Table = toml::from_str(&text).expect("parse the TOML back");

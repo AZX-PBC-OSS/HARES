@@ -481,6 +481,7 @@ fn dwelling_config_resstock(time_res_s: u64, days: u64) -> DwellingConfig {
         ),
         settings: DwellingSettings::new(
             SimulationConfig {
+                grid: Default::default(),
                 scenario_seed: None,
                 schedule_diversity: Default::default(),
                 start_time: chrono::FixedOffset::east_opt(10 * 3600)

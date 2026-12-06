@@ -44,6 +44,13 @@ pub struct DwellingTelemetry {
     /// voltage when the utility is up, the island-formed bus voltage
     /// during an outage with an island source, 0.0 on a de-energized bus.
     pub bus_voltage_pu: f64,
+    /// The instantaneous grid frequency (Hz): the utility service
+    /// frequency, or the value a runtime `set_frequency` disturbance sets.
+    pub grid_frequency_hz: f64,
+    /// The declared nominal grid service frequency (Hz): the service's own
+    /// frequency, invariant under runtime disturbances (distinct from
+    /// [`DwellingTelemetry::grid_frequency_hz`]).
+    pub nominal_frequency_hz: f64,
     /// Load (W) the island sources failed to cover during islanded operation
     /// (would-be phantom grid import). Always 0.0 when not islanded.
     pub island_unserved_w: f64,
@@ -217,6 +224,8 @@ mod tests {
             grid_interchange_w: 1.2,
             islanded: false,
             bus_voltage_pu: 1.0,
+            grid_frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_unserved_w: 0.0,
             island_excess_w: 0.0,
             outdoor_temp_c: 10.0,
@@ -623,6 +632,8 @@ mod tests {
         "grid_interchange_w",
         "islanded",
         "bus_voltage_pu",
+        "grid_frequency_hz",
+        "nominal_frequency_hz",
         "schedule_row",
         "occupants_present",
         "clock_hour",

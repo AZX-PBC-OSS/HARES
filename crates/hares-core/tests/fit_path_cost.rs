@@ -29,6 +29,7 @@ fn sim_config() -> SimulationConfig {
         .single()
         .expect("start");
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

@@ -9,8 +9,8 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Timelike};
 use hares_input::forcing::{ForcingKey, ForcingRow, ForcingTable};
 use hares_input::hpxml::building::{BoundaryType, ZoneType};
 use hares_input::{
-    Building, ParsedWeather, ScheduleTimeSeries, SiteLocation, WeatherAddressing, WeatherInput,
-    WeatherMeta, WeatherTimeSeries, monthly_day_counts,
+    Building, GridServiceConfig, ParsedWeather, ScheduleTimeSeries, SiteLocation,
+    WeatherAddressing, WeatherInput, WeatherMeta, WeatherTimeSeries, monthly_day_counts,
 };
 use hares_input::{schedule::ScheduleError, weather::WeatherError, weather::WeatherField};
 use hares_physics::{
@@ -36,9 +36,6 @@ use thiserror::Error;
 
 use crate::SimClock;
 use crate::ambient_air::{MoistAir, scheduled_space_air};
-
-const DEFAULT_GRID_VOLTAGE_PU: f64 = 1.0;
-const DEFAULT_GRID_FREQUENCY_HZ: f64 = 60.0;
 
 /// How many times this process computed the surface-independent forcing
 /// (the humidity ratio, wet bulb, enthalpy, day of year, solar position and
@@ -1077,6 +1074,10 @@ pub struct EnvironmentInitOptions<'a> {
     /// "Treat Weather as Actual" = No). It changes which records a step
     /// reads, so it joins the forcing key and the Feb 29 skip rule.
     pub weather_year: hares_input::WeatherYear,
+    /// The declared grid service: the nominal frequency and baseline
+    /// voltage the manager's `base_grid` derives from. Default: the 60 Hz
+    /// / 1.0 pu service.
+    pub grid: GridServiceConfig,
 }
 
 /// Produces a complete [`EnvironmentState`] at each timestep.
@@ -1101,6 +1102,12 @@ pub struct EnvironmentManager {
     /// computed each step, and only theirs.
     ambient_locations: Vec<AmbientLocation>,
     surfaces: Vec<SurfaceGeometry>,
+    /// The declared grid service state: the baseline voltage and both the
+    /// instantaneous and nominal frequency the environment publishes when
+    /// no runtime override is active. A runtime override replaces the
+    /// voltage and instantaneous frequency only; the nominal frequency is
+    /// always stamped from here.
+    base_grid: GridState,
     grid_override: Option<GridState>,
     zones: Vec<ZoneState>,
     /// Raw (pre-clamp) water mains temperature in °F for the current step.
@@ -1461,6 +1468,12 @@ impl EnvironmentManager {
 
         let num_surfaces = surfaces.len();
         let num_schedule_cols = schedule.columns.len();
+        let base_grid = GridState {
+            voltage_pu: options.grid.voltage_pu,
+            frequency_hz: options.grid.frequency_hz,
+            nominal_frequency_hz: options.grid.frequency_hz,
+            island_bus_voltage_pu: None,
+        };
 
         Ok(Self {
             schedule,
@@ -1470,6 +1483,7 @@ impl EnvironmentManager {
             ambient_locations: Vec::new(),
             surfaces,
             unavailable_flags,
+            base_grid,
             grid_override: None,
             zones,
             #[cfg(feature = "observe")]
@@ -1590,20 +1604,15 @@ impl EnvironmentManager {
         self.pv_roof_coverage.get(&surface_id).copied()
     }
 
-    /// Override default grid state for subsequent updates.
+    /// Override the declared grid service for subsequent updates. A runtime
+    /// override replaces the voltage and instantaneous frequency only:
+    /// the nominal frequency is always stamped from the declared service
+    /// (`base_grid`), so a disturbance cannot overwrite it.
     pub fn set_grid_override(&mut self, grid: GridState) {
         self.grid_override = Some(grid);
     }
 
-    /// The active grid override, mutable: a caller composing one
-    /// override channel (frequency) into another's stored state uses
-    /// this instead of rebuilding the whole [`GridState`]. `None` when
-    /// no override is active (the defaults rule).
-    pub fn grid_override_mut(&mut self) -> Option<&mut GridState> {
-        self.grid_override.as_mut()
-    }
-
-    /// Clear any active grid override and restore defaults.
+    /// Clear any active grid override and restore the declared grid service.
     pub fn clear_grid_override(&mut self) {
         self.grid_override = None;
     }
@@ -2023,12 +2032,17 @@ impl EnvironmentManager {
             pressure_pa,
         )?;
 
-        // Step 5: grid defaults / overrides
-        state.grid = self.grid_override.clone().unwrap_or(GridState {
-            voltage_pu: DEFAULT_GRID_VOLTAGE_PU,
-            frequency_hz: DEFAULT_GRID_FREQUENCY_HZ,
-            island_bus_voltage_pu: None,
-        });
+        // Step 5: grid defaults / overrides. A runtime override replaces
+        // the voltage and instantaneous frequency only; the declared
+        // nominal frequency is always stamped from `base_grid`, so a
+        // disturbance can never overwrite the service's nominal.
+        state.grid = match &self.grid_override {
+            Some(over) => GridState {
+                nominal_frequency_hz: self.base_grid.nominal_frequency_hz,
+                ..over.clone()
+            },
+            None => self.base_grid.clone(),
+        };
 
         // Step 6: domain slots -- the schedule and mains payloads are
         // written in place into their slots' retained vectors, so a
@@ -2120,11 +2134,7 @@ impl EnvironmentManager {
         let mut state = EnvironmentState {
             zones: Vec::new(),
             weather: WeatherState::default(),
-            grid: GridState {
-                voltage_pu: 1.0,
-                frequency_hz: 60.0,
-                island_bus_voltage_pu: None,
-            },
+            grid: self.base_grid.clone(),
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -3880,6 +3890,7 @@ mod tests {
         manager.set_grid_override(GridState {
             voltage_pu: 0.95,
             frequency_hz: 59.8,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         });
         let env_override = manager.update(&clock(), &[]).unwrap();
@@ -3889,6 +3900,57 @@ mod tests {
         manager.clear_grid_override();
         let env_cleared = manager.update(&clock(), &[]).unwrap();
         assert_eq!(env_cleared.grid.voltage_pu, 1.0);
+    }
+
+    #[test]
+    fn declared_grid_service_sets_the_baseline_and_survives_a_disturbance() {
+        let mut manager = EnvironmentManager::new_with_options(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(60),
+            utc_offset().with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap(),
+            EnvironmentInitOptions {
+                grid: GridServiceConfig {
+                    frequency_hz: 50.0,
+                    voltage_pu: 0.96,
+                },
+                ..EnvironmentInitOptions::default()
+            },
+        )
+        .expect("manager");
+
+        let baseline = manager.update(&clock(), &[]).unwrap();
+        assert_eq!(
+            baseline.grid,
+            GridState {
+                voltage_pu: 0.96,
+                frequency_hz: 50.0,
+                nominal_frequency_hz: 50.0,
+                island_bus_voltage_pu: None,
+            }
+        );
+
+        // A runtime disturbance replaces the voltage and instantaneous
+        // frequency only: the declared nominal frequency is stamped from
+        // the service, so the override's own nominal cannot overwrite it.
+        manager.set_grid_override(GridState {
+            voltage_pu: 0.85,
+            frequency_hz: 49.2,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+        });
+        let disturbed = manager.update(&clock(), &[]).unwrap();
+        assert_eq!(disturbed.grid.voltage_pu, 0.85);
+        assert_eq!(disturbed.grid.frequency_hz, 49.2);
+        assert_eq!(disturbed.grid.nominal_frequency_hz, 50.0);
+
+        manager.clear_grid_override();
+        let cleared = manager.update(&clock(), &[]).unwrap();
+        assert_eq!(
+            cleared.grid, baseline.grid,
+            "clearing the disturbance restores the declared service, not a hardcoded default"
+        );
     }
 
     #[test]

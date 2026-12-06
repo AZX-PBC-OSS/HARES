@@ -39,6 +39,7 @@ fn dwelling_config(hpxml: &Path) -> DwellingConfig {
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

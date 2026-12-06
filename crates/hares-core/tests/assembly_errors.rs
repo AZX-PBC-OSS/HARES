@@ -23,6 +23,7 @@ fn cz2a_config(defaults: PathBuf) -> DwellingConfig {
         defaults: DefaultsSource::directory(defaults),
         settings: DwellingSettings::new(
             SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

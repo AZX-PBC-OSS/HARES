@@ -2171,6 +2171,7 @@ mod tests {
 
     fn test_config(deadband: Option<f64>) -> SimulationConfig {
         SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -2206,6 +2207,7 @@ mod tests {
             HOURS_PER_YEAR as i64
         };
         SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),

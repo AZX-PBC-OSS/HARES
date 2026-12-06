@@ -50,6 +50,7 @@ fn sim_config(
     civil_timezone: Option<&str>,
 ) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

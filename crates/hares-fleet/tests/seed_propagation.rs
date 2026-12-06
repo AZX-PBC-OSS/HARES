@@ -35,6 +35,7 @@ fn cz5a_config(master_seed: u64, bldg_id: i64) -> DwellingConfig {
         ),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                grid: Default::default(),
                 scenario_seed: None,
                 schedule_diversity: Default::default(),
                 start_time: DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")

@@ -2339,6 +2339,7 @@ fn resstock_sim_config(
     master_seed: u64,
 ) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),
@@ -2749,6 +2750,7 @@ mod tests {
 
     fn simulation_config(csv_path: PathBuf) -> SimulationConfig {
         SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -5192,6 +5194,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -5570,6 +5573,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -5867,6 +5871,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -6006,6 +6011,7 @@ mod tests {
                 defaults: DefaultsSource::directory(repo_defaults_path()),
                 settings: DwellingSettings::new(
                     SimulationConfig {
+                        grid: Default::default(),
                         max_memory_rows: None,
                         scenario_seed: None,
                         schedule_diversity: Default::default(),
@@ -6261,6 +6267,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -6321,6 +6328,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -6640,6 +6648,7 @@ mod tests {
                 defaults: DefaultsSource::directory(repo_defaults_path()),
                 settings: DwellingSettings::new(
                     SimulationConfig {
+                        grid: Default::default(),
                         max_memory_rows: None,
                         scenario_seed: None,
                         schedule_diversity: Default::default(),
@@ -6873,6 +6882,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -7099,6 +7109,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -7193,6 +7204,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -7681,6 +7693,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -7880,6 +7893,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -8044,6 +8058,7 @@ mod tests {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),

@@ -328,9 +328,16 @@ impl DwellingBlueprintBuilder {
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the site cannot be resolved or the equipment
-    /// resolution fails.
+    /// [`HaresError`] when the simulation config is invalid, the site cannot
+    /// be resolved, or the equipment resolution fails.
     pub fn new(inputs: ParsedInputs, settings: DwellingSettings) -> Result<Self, HaresError> {
+        // Pre-parsed callers bypass `from_config`, so this is their validation
+        // boundary too. Reject before schedule generation or assembly can
+        // publish an invalid runtime configuration.
+        settings
+            .sim_config
+            .validate()
+            .map_err(|err| HaresError::Io(err.to_string()))?;
         let inputs = diversify_generated_schedule(inputs, &settings)?;
         let building = inputs.hpxml.building();
         let site_location = resolve_site_location(

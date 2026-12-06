@@ -37,6 +37,7 @@ fn sim_config(
     chunk: usize,
 ) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

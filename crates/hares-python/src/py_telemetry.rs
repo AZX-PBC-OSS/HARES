@@ -148,6 +148,20 @@ impl PyTelemetry {
         self.inner.bus_voltage_pu
     }
 
+    /// The instantaneous grid frequency [Hz] the step ran at: the declared
+    /// service frequency or a runtime `set_frequency` disturbance.
+    #[getter]
+    pub fn grid_frequency_hz(&self) -> f64 {
+        self.inner.grid_frequency_hz
+    }
+
+    /// The declared nominal service frequency [Hz]: invariant under runtime
+    /// frequency disturbances.
+    #[getter]
+    pub fn nominal_frequency_hz(&self) -> f64 {
+        self.inner.nominal_frequency_hz
+    }
+
     /// Surplus on-site generation [W] the island could not absorb during
     /// islanded operation (would-be phantom grid export). 0.0 when not
     /// islanded.
