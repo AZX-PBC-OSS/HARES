@@ -3,9 +3,12 @@
 use std::fmt;
 
 use chrono::{DateTime, Duration, FixedOffset};
+use hares_physics::solar::{ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K, MAX_WINDOW_U_W_M2_K};
+use hares_physics::units as conv;
 
-use super::building::{Building, ZoneType, parse_xml_document};
+use super::building::{Building, Window, ZoneType, parse_xml_document};
 use super::elements::*;
+use super::hvac_values::EfficiencyMetric;
 use crate::schedule::{ScheduleTimeSeries, normalize_column_name};
 use crate::weather::{WeatherMeta, WeatherTimeSeries};
 
@@ -332,31 +335,16 @@ pub fn validate_building_ranges(building: &Building) -> ValidationReport {
         ));
     }
 
-    if let Some(capacity_w) = building.hvac_capacity_w
-        && !(293.0..=58_614.0).contains(&capacity_w)
-    {
-        report.errors.push(ValidationError::new(
-            "HVACCapacity",
-            format!("must be in [293, 58614] W (1-200 kBtu/h), got {capacity_w:.1}"),
-        ));
-    }
-
-    if let Some(seer2) = building.seer2
-        && !(10.0..=40.0).contains(&seer2)
-    {
-        report.errors.push(ValidationError::new(
-            "SEER2",
-            format!("must be in [10, 40], got {seer2:.3}"),
-        ));
-    }
-
-    if let Some(hspf2) = building.hspf2
-        && !(6.0..=15.0).contains(&hspf2)
-    {
-        report.errors.push(ValidationError::new(
-            "HSPF2",
-            format!("must be in [6, 15], got {hspf2:.3}"),
-        ));
+    match super::hvac_values::extract_hvac_systems(&building.details_xml) {
+        Ok(systems) if !systems.is_empty() => validate_hvac_systems(&mut report, &systems),
+        // A synthetic or manually constructed `Building` carries no
+        // `Systems/HVAC`; validate its scalar projections instead.
+        Ok(_) => validate_hvac_scalars(&mut report, building),
+        // A malformed `details_xml` on a manually constructed `Building`
+        // must surface as a validation error, not a panic.
+        Err(err) => report
+            .errors
+            .push(ValidationError::new("HVAC", err.to_string())),
     }
 
     if let Some(setpoint_c) = building.water_heater_setpoint_c {
@@ -396,40 +384,269 @@ pub fn validate_building_ranges(building: &Building) -> ValidationReport {
         }
     }
 
-    // Window and Skylight U-factor and SHGC presence — every <Window> and
-    // <Skylight> must carry both <UFactor> and <SHGC> per HPXML §6.5 "Windows".
-    // A silent solver-layer default produces catastrophic heat transfer bias
-    // with no diagnostic.
-    for win in building.windows.iter().chain(building.skylights.iter()) {
-        let fen_type = if building.skylights.iter().any(|s| s.id == win.id) {
-            "skylight"
-        } else {
-            "window"
-        };
-        if win.u_factor_w_m2_k.is_none() {
-            report.errors.push(ValidationError::new(
-                "WindowUFactor",
-                format!(
-                    "{fen_type} '{}': <UFactor> element is required per HPXML §6.5; \
-                     supply the NFRC-rated whole-product U-factor in Btu/(h·ft²·°F) \
-                     or SI units",
-                    win.id
-                ),
-            ));
-        }
-        if win.shgc.is_none() {
-            report.errors.push(ValidationError::new(
-                "WindowSHGC",
-                format!(
-                    "{fen_type} '{}': <SHGC> element is required per HPXML §6.5; \
-                     supply the NFRC-rated whole-product solar heat gain coefficient",
-                    win.id
-                ),
-            ));
-        }
+    // Window and Skylight U-factor and SHGC: every <Window> and <Skylight>
+    // must carry both a physically valid <UFactor> and <SHGC> per HPXML §6.5
+    // "Windows". A silent solver-layer default produces catastrophic heat
+    // transfer bias with no diagnostic, and a U-factor above the EnergyPlus
+    // Simple Window Model Step 1 ceiling has no representable glass resistance.
+    for win in &building.windows {
+        validate_fenestration(&mut report, FenestrationKind::Window, win);
+    }
+    for skylight in &building.skylights {
+        validate_fenestration(&mut report, FenestrationKind::Skylight, skylight);
     }
 
     report
+}
+
+/// Validate the scalar HVAC projections of a `Building` that carries no
+/// `Systems/HVAC` in its retained `details_xml` (the synthetic and manually
+/// constructed paths).
+fn validate_hvac_scalars(report: &mut ValidationReport, building: &Building) {
+    let (min_capacity_w, max_capacity_w) = hvac_capacity_bounds_w();
+    if let Some(capacity_w) = building.hvac_capacity_w
+        && !capacity_in_range(capacity_w, min_capacity_w, max_capacity_w)
+    {
+        report.errors.push(ValidationError::new(
+            "HVACCapacity",
+            format!(
+                "whole-building capacity must be in [{min_capacity_w:.1}, \
+                 {max_capacity_w:.1}] W (1-200 kBtu/h), got {capacity_w:.1}"
+            ),
+        ));
+    }
+    for (metric, value) in [
+        (EfficiencyMetric::Seer2, building.seer2),
+        (EfficiencyMetric::Hspf2, building.hspf2),
+    ] {
+        if let Some(value) = value {
+            validate_hvac_efficiency(report, "whole-building", "unknown", metric, value);
+        }
+    }
+}
+
+/// The primary-capacity domain: 1 kBtu/h to 200 kBtu/h expressed in watts.
+fn hvac_capacity_bounds_w() -> (f64, f64) {
+    (
+        conv::power_btu_h_to_w(1_000.0),
+        conv::power_btu_h_to_w(200_000.0),
+    )
+}
+
+fn capacity_in_range(value: f64, min: f64, max: f64) -> bool {
+    value.is_finite() && (min..=max).contains(&value)
+}
+
+/// Validate every space-conditioning system's primary and backup capacities
+/// and every raw efficiency rating it declares.
+fn validate_hvac_systems(
+    report: &mut ValidationReport,
+    systems: &[super::hvac_values::HvacSystem],
+) {
+    let (min_capacity_w, max_capacity_w) = hvac_capacity_bounds_w();
+    for system in systems {
+        let label = system.kind.label();
+        let id = system.id.as_deref().unwrap_or("unknown");
+        for (axis, capacity_w) in [
+            ("heating", system.heating_capacity_w),
+            ("cooling", system.cooling_capacity_w),
+        ] {
+            let Some(capacity_w) = capacity_w else {
+                continue;
+            };
+            if !capacity_in_range(capacity_w, min_capacity_w, max_capacity_w) {
+                report.errors.push(ValidationError::new(
+                    "HVACCapacity",
+                    format!(
+                        "{label} '{id}' {axis} capacity must be in \
+                         [{min_capacity_w:.1}, {max_capacity_w:.1}] W (1-200 kBtu/h), \
+                         got {capacity_w:.1}"
+                    ),
+                ));
+            }
+        }
+        if let Some(capacity_w) = system.backup_heating_capacity_w
+            && !capacity_in_range(capacity_w, 0.0, max_capacity_w)
+        {
+            report.errors.push(ValidationError::new(
+                "BackupHeatingCapacity",
+                format!(
+                    "{label} '{id}' backup heating capacity must be in \
+                     [0, {max_capacity_w:.1}] W, got {capacity_w:.1}"
+                ),
+            ));
+        }
+        for rating in &system.efficiencies {
+            validate_hvac_efficiency(report, label, id, rating.metric, rating.value);
+        }
+    }
+}
+
+/// Validate one raw efficiency rating against its metric's sanity bounds.
+/// The bounds apply to the raw HPXML value, before any `SEER2`/`HSPF2`/`EER2`
+/// conversion.
+fn validate_hvac_efficiency(
+    report: &mut ValidationReport,
+    label: &str,
+    id: &str,
+    metric: EfficiencyMetric,
+    value: f64,
+) {
+    use super::hvac_values::EfficiencyMetric::*;
+    let field = metric.error_field();
+    let unit = metric.unit_label();
+    match metric {
+        Seer if !(5.0..=50.0).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[5, 50]");
+        }
+        Seer2 if !(10.0..=45.0).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[10, 45]");
+        }
+        Eer | Eer2 | Ceer if !(5.0..=35.0).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[5, 35]");
+        }
+        Hspf if !(5.0..=20.0).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[5, 20]");
+        }
+        Hspf2 if !(6.0..=20.0).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[6, 20]");
+        }
+        Cop if !(1.0..=10.0).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[1, 10]");
+        }
+        KwPerTon if !(0.30..=3.50).contains(&value) => {
+            reject_efficiency(report, field, label, id, unit, value, "[0.30, 3.50]");
+        }
+        Afue if !(value.is_finite() && value > 0.0 && value <= 1.0) => {
+            reject_efficiency(report, field, label, id, unit, value, "(0, 1]");
+        }
+        Percent => validate_hvac_percent(report, label, id, value),
+        Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Hspf | Hspf2 | Afue | Cop => {}
+    }
+}
+
+fn reject_efficiency(
+    report: &mut ValidationReport,
+    field: &'static str,
+    label: &str,
+    id: &str,
+    unit: &str,
+    value: f64,
+    range: &str,
+) {
+    report.errors.push(ValidationError::new(
+        field,
+        format!("{label} '{id}' {unit} efficiency {value} must be in {range}"),
+    ));
+}
+
+/// Validate a `Percent` efficiency rating.
+///
+/// `(0, 1]` is the conventional fraction form and is accepted silently;
+/// `[20, 100]` is the percent-out-of-100 form and is accepted with a warning;
+/// everything else (including the `1.2` and `10.0` typos that previously
+/// divided into sub-percent fractions) is rejected.
+fn validate_hvac_percent(report: &mut ValidationReport, label: &str, id: &str, value: f64) {
+    if !value.is_finite() || value <= 0.0 || value > 100.0 || (value > 1.0 && value < 20.0) {
+        report.errors.push(ValidationError::new(
+            "HeatingEfficiency",
+            format!("{label} '{id}' Percent efficiency {value} must be in (0, 1] or [20, 100]"),
+        ));
+    } else if value > 1.0 {
+        report.warnings.push(ValidationWarning::new(
+            "HeatingEfficiency",
+            format!(
+                "{label} '{id}' Percent efficiency {value} is in percent-out-of-100 form; \
+                 normalized to {:.3}",
+                value / 100.0
+            ),
+        ));
+    }
+}
+
+/// The two fenestration surfaces that share U-factor and SHGC validation.
+/// The label names the surface in diagnostics.
+#[derive(Clone, Copy)]
+enum FenestrationKind {
+    Window,
+    Skylight,
+}
+
+impl FenestrationKind {
+    fn label(self) -> &'static str {
+        match self {
+            FenestrationKind::Window => "window",
+            FenestrationKind::Skylight => "skylight",
+        }
+    }
+}
+
+/// Validate one window or skylight's U-factor and SHGC.
+///
+/// U-factor errors on a missing, non-finite, non-positive, or above-ceiling
+/// value; a value in `(ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K,
+/// MAX_WINDOW_U_W_M2_K]` is representable but outside the EnergyPlus
+/// flat-glazing guideline, so it warns. SHGC errors on a missing, non-finite,
+/// or out-of-range value (strict HPXML `(0.0, 1.0)`).
+fn validate_fenestration(report: &mut ValidationReport, kind: FenestrationKind, win: &Window) {
+    let fen_type = kind.label();
+    match win.u_factor_w_m2_k {
+        None => report.errors.push(ValidationError::new(
+            "WindowUFactor",
+            format!(
+                "{fen_type} '{}': <UFactor> element is required per HPXML §6.5; \
+                 supply the NFRC-rated whole-product U-factor in Btu/(h·ft²·°F) \
+                 or SI units",
+                win.id
+            ),
+        )),
+        Some(u) if !u.is_finite() || u <= 0.0 => report.errors.push(ValidationError::new(
+            "WindowUFactor",
+            format!(
+                "{fen_type} '{}': <UFactor> must be a finite, positive value, got {u}",
+                win.id
+            ),
+        )),
+        Some(u) if u > MAX_WINDOW_U_W_M2_K => report.errors.push(ValidationError::new(
+            "WindowUFactor",
+            format!(
+                "{fen_type} '{}': <UFactor> {u:.4} W/(m²·K) exceeds the EnergyPlus Simple \
+                 Window Model Step 1 ceiling {MAX_WINDOW_U_W_M2_K:.6} W/(m²·K)",
+                win.id
+            ),
+        )),
+        Some(u) if u > ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K => {
+            report.warnings.push(ValidationWarning::new(
+                "WindowUFactor",
+                format!(
+                    "{fen_type} '{}': <UFactor> {u:.4} W/(m²·K) is above the EnergyPlus \
+                     flat-glazing guideline {ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K:.1} W/(m²·K)",
+                    win.id
+                ),
+            ));
+        }
+        Some(_) => {}
+    }
+    match win.shgc {
+        None => report.errors.push(ValidationError::new(
+            "WindowSHGC",
+            format!(
+                "{fen_type} '{}': <SHGC> element is required per HPXML §6.5; \
+                 supply the NFRC-rated whole-product solar heat gain coefficient",
+                win.id
+            ),
+        )),
+        Some(shgc) if !(shgc.is_finite() && shgc > 0.0 && shgc < 1.0) => {
+            report.errors.push(ValidationError::new(
+                "WindowSHGC",
+                format!(
+                    "{fen_type} '{}': <SHGC> must be in the open interval (0, 1), got {shgc}",
+                    win.id
+                ),
+            ));
+        }
+        Some(_) => {}
+    }
 }
 
 pub fn validate_cross_inputs(
@@ -642,7 +859,10 @@ fn haversine_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f
 
 #[cfg(test)]
 mod tests {
-    use super::{ValidationWarning, validate_building_ranges, validate_hpxml_schema};
+    use super::{
+        ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K, MAX_WINDOW_U_W_M2_K, ValidationWarning,
+        validate_building_ranges, validate_hpxml_schema,
+    };
     use crate::hpxml::building::parse_building;
 
     const BASE_XML: &str = r#"
@@ -941,5 +1161,575 @@ mod tests {
             (cap_w - 73.27).abs() < 0.1,
             "250 BTU/h should be ~73.27 W, got {cap_w:.2}"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Window and skylight U-factor and SHGC domain bounds
+    // ---------------------------------------------------------------------------
+
+    /// Minimal valid HPXML 4.0 with one conditioned zone, one wall, one roof,
+    /// and the given `<Windows>`/`<Skylights>` block. It declares no `Systems`,
+    /// so `validate_building_ranges` reports only fenestration findings.
+    fn fenestration_document(fenestration: &str) -> String {
+        format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site>
+          <Elevation units="ft">100</Elevation>
+          <SiteType>suburban</SiteType>
+          <ShieldingofHome>normal</ShieldingofHome>
+        </Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea units="ft2">1800</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="ft3">14400</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure>
+        <Walls>
+          <Wall>
+            <SystemIdentifier id="Wall1"/>
+            <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="ft2">100</Area>
+          </Wall>
+        </Walls>
+        <Roofs>
+          <Roof>
+            <SystemIdentifier id="Roof1"/>
+            <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="ft2">900</Area>
+            <Pitch>6</Pitch>
+          </Roof>
+        </Roofs>
+        {fenestration}
+      </Enclosure>
+      <AirInfiltration>
+        <AirInfiltrationMeasurement><AirLeakage>35</AirLeakage></AirInfiltrationMeasurement>
+      </AirInfiltration>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+        )
+    }
+
+    fn window_xml(u_factor: &str, shgc: &str) -> String {
+        format!(
+            r#"<Windows>
+             <Window>
+               <SystemIdentifier id="Window1"/>
+               <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+               <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+               <Area units="ft2">35</Area>
+               <UFactor units="w/m2-k">{u_factor}</UFactor>
+               <SHGC>{shgc}</SHGC>
+             </Window>
+           </Windows>"#
+        )
+    }
+
+    fn has_field_error(report: &super::ValidationReport, field: &str) -> bool {
+        report.errors.iter().any(|e| e.field == field)
+    }
+
+    /// U = 12 W/(m²·K) is outside the EnergyPlus Simple Window Model Step 1
+    /// correlation and must fail domain validation rather than surfacing later
+    /// as a negative `r_glass` physics error during dwelling construction.
+    #[test]
+    fn window_u_factor_above_energyplus_ceiling_is_rejected() {
+        let xml = fenestration_document(&window_xml("12.0", "0.25"));
+        let building = parse_building(&xml).expect("valid HPXML");
+        let report = validate_building_ranges(&building);
+        assert!(
+            has_field_error(&report, "WindowUFactor"),
+            "U=12 must fail WindowUFactor validation: {report:?}"
+        );
+    }
+
+    /// The ceiling itself is representable (`r_glass == 0`); the next binary64
+    /// value above it is not. Non-finite and non-positive U-factors are also
+    /// rejected. Non-finite values cannot arrive through XML because the
+    /// parser filters them, so the parsed window is mutated directly.
+    #[test]
+    fn window_u_factor_bounds_reject_nonpositive_nonfinite_and_above_ceiling() {
+        let xml = fenestration_document(&window_xml("2.0", "0.25"));
+
+        let mut at_ceiling = parse_building(&xml).expect("valid HPXML");
+        at_ceiling.windows[0].u_factor_w_m2_k = Some(MAX_WINDOW_U_W_M2_K);
+        let report = validate_building_ranges(&at_ceiling);
+        assert!(
+            !has_field_error(&report, "WindowUFactor"),
+            "U at the Step 1 ceiling must be representable: {report:?}"
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.field == "WindowUFactor"),
+            "the Step 1 ceiling is above the guideline and must warn: {report:?}"
+        );
+
+        for invalid in [
+            MAX_WINDOW_U_W_M2_K.next_up(),
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            let mut building = parse_building(&xml).expect("valid HPXML");
+            building.windows[0].u_factor_w_m2_k = Some(invalid);
+            let report = validate_building_ranges(&building);
+            assert!(
+                has_field_error(&report, "WindowUFactor"),
+                "U={invalid} must fail WindowUFactor validation: {report:?}"
+            );
+        }
+    }
+
+    /// A U-factor above the EnergyPlus flat-glazing guideline but within the
+    /// Step 1 ceiling is representable, so it warns instead of erroring; the
+    /// guideline value itself does not warn.
+    #[test]
+    fn window_u_factor_above_guideline_warns_within_ceiling() {
+        let xml = fenestration_document(&window_xml("8.0", "0.25"));
+        let building = parse_building(&xml).expect("valid HPXML");
+        let report = validate_building_ranges(&building);
+        assert!(
+            !has_field_error(&report, "WindowUFactor"),
+            "U=8 is representable and must not error: {report:?}"
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.field == "WindowUFactor"),
+            "U=8 is above the guideline and must warn: {report:?}"
+        );
+
+        let mut at_guideline = parse_building(&xml).expect("valid HPXML");
+        at_guideline.windows[0].u_factor_w_m2_k = Some(ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K);
+        let report = validate_building_ranges(&at_guideline);
+        assert!(
+            !report.warnings.iter().any(|w| w.field == "WindowUFactor"),
+            "the guideline value itself must not warn: {report:?}"
+        );
+    }
+
+    /// A window that omits `<UFactor>` and `<SHGC>` is rejected on both fields.
+    #[test]
+    fn window_missing_u_factor_and_shgc_are_rejected() {
+        let xml = fenestration_document(
+            r#"<Windows>
+             <Window>
+               <SystemIdentifier id="Window1"/>
+               <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+               <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+               <Area units="ft2">35</Area>
+             </Window>
+           </Windows>"#,
+        );
+        let building = parse_building(&xml).expect("valid HPXML");
+        let report = validate_building_ranges(&building);
+        assert!(
+            has_field_error(&report, "WindowUFactor"),
+            "a missing U-factor must be rejected: {report:?}"
+        );
+        assert!(
+            has_field_error(&report, "WindowSHGC"),
+            "a missing SHGC must be rejected: {report:?}"
+        );
+    }
+
+    /// SHGC is strict HPXML `(0.0, 1.0)`: both endpoints and non-finite values
+    /// are rejected.
+    #[test]
+    fn window_shgc_outside_open_unit_interval_is_rejected() {
+        let xml = fenestration_document(&window_xml("2.0", "0.25"));
+        for invalid in [0.0_f64, -0.1, 1.0, 1.5, f64::NAN] {
+            let mut building = parse_building(&xml).expect("valid HPXML");
+            building.windows[0].shgc = Some(invalid);
+            let report = validate_building_ranges(&building);
+            assert!(
+                has_field_error(&report, "WindowSHGC"),
+                "SHGC={invalid} must fail WindowSHGC validation: {report:?}"
+            );
+        }
+    }
+
+    /// Skylights share the window bounds through the explicit-kind helper and
+    /// are labelled as skylights in diagnostics.
+    #[test]
+    fn skylight_bounds_match_window_bounds_with_skylight_label() {
+        let skylight = r#"<Skylights>
+             <Skylight>
+               <SystemIdentifier id="Sky1"/>
+               <AttachedToRoof idref="Roof1"/>
+               <Area units="ft2">15</Area>
+               <UFactor units="w/m2-k">12.0</UFactor>
+               <SHGC>1.2</SHGC>
+             </Skylight>
+           </Skylights>"#;
+        let building = parse_building(&fenestration_document(skylight)).expect("valid HPXML");
+        let report = validate_building_ranges(&building);
+
+        let u_error = report
+            .errors
+            .iter()
+            .find(|e| e.field == "WindowUFactor")
+            .expect("skylight U-factor error expected");
+        assert!(
+            u_error.message.contains("skylight 'Sky1'"),
+            "the U-factor error must name the skylight: {}",
+            u_error.message
+        );
+        let shgc_error = report
+            .errors
+            .iter()
+            .find(|e| e.field == "WindowSHGC")
+            .expect("skylight SHGC error expected");
+        assert!(
+            shgc_error.message.contains("skylight 'Sky1'"),
+            "the SHGC error must name the skylight: {}",
+            shgc_error.message
+        );
+    }
+
+    /// Domain validation warnings are forwarded into `Building.parse_warnings`
+    /// (not only the tracing log), mirroring the schema-warning path.
+    #[test]
+    fn parse_hpxml_str_forwards_domain_validation_warnings() {
+        let xml = fenestration_document(&window_xml("8.0", "0.25"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("U=8 is valid HPXML");
+        let warning = building
+            .parse_warnings
+            .iter()
+            .find(|w| w.message.contains("WindowUFactor"))
+            .expect("the domain validation warning must reach Building.parse_warnings");
+        assert_eq!(warning.source.as_ref(), "hpxml");
+        assert_eq!(warning.step_index, None);
+        assert!(
+            warning.message.contains("window 'Window1'")
+                && warning.message.contains("8.0000 W/(m²·K)"),
+            "the forwarded warning must retain the surface and value: {}",
+            warning.message
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // HVAC capacity and efficiency domain bounds
+    // ---------------------------------------------------------------------------
+
+    /// A minimal valid building wrapper for a `<Systems>` block, with no
+    /// windows or skylights so only HVAC findings appear.
+    fn systems_document(systems_xml: &str) -> String {
+        format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType></Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure><Walls /></Enclosure>
+      {systems_xml}
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+        )
+    }
+
+    fn report_for(systems_xml: &str) -> super::ValidationReport {
+        let building = parse_building(&systems_document(systems_xml)).expect("valid document");
+        validate_building_ranges(&building)
+    }
+
+    fn heating_with(capacity: &str) -> String {
+        format!(
+            "<Systems><HVAC><HeatingSystem><SystemIdentifier id=\"H1\"/>\
+             <HeatingCapacity>{capacity}</HeatingCapacity></HeatingSystem></HVAC></Systems>"
+        )
+    }
+
+    fn efficiency_report(cooling: bool, units: &str, value: &str) -> super::ValidationReport {
+        let (kind, annual, id) = if cooling {
+            ("CoolingSystem", "AnnualCoolingEfficiency", "C1")
+        } else {
+            ("HeatingSystem", "AnnualHeatingEfficiency", "H1")
+        };
+        report_for(&format!(
+            "<Systems><HVAC><{kind}><SystemIdentifier id=\"{id}\"/>\
+             <{annual}><Units>{units}</Units><Value>{value}</Value></{annual}>\
+             </{kind}></HVAC></Systems>"
+        ))
+    }
+
+    /// The primary capacity domain is the closed interval from 1 kBtu/h to
+    /// 200 kBtu/h; both endpoints are accepted at their exact values.
+    #[test]
+    fn hvac_capacity_bounds_are_inclusive() {
+        for capacity in ["1000", "200000"] {
+            let report = report_for(&heating_with(capacity));
+            assert!(
+                !has_field_error(&report, "HVACCapacity"),
+                "{capacity} Btu/h is on the inclusive boundary: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hvac_capacity_outside_bounds_is_rejected() {
+        for capacity in ["999", "200001"] {
+            let report = report_for(&heating_with(capacity));
+            let error = report
+                .errors
+                .iter()
+                .find(|e| e.field == "HVACCapacity")
+                .unwrap_or_else(|| panic!("{capacity} Btu/h must be rejected: {report:?}"));
+            assert!(
+                error.message.contains("HeatingSystem 'H1'") && error.message.contains("heating"),
+                "the capacity error must name the system kind, id and axis: {}",
+                error.message
+            );
+        }
+    }
+
+    /// Backup capacity allows an explicit zero and rejects negatives and
+    /// values above the ceiling.
+    #[test]
+    fn backup_capacity_bounds() {
+        let backup = |capacity: &str| {
+            format!(
+                "<Systems><HVAC><HeatPump><SystemIdentifier id=\"HP1\"/>\
+                 <BackupHeatingCapacity>{capacity}</BackupHeatingCapacity></HeatPump></HVAC></Systems>"
+            )
+        };
+        for accepted in ["0", "200000"] {
+            let report = report_for(&backup(accepted));
+            assert!(
+                !has_field_error(&report, "BackupHeatingCapacity"),
+                "{accepted} Btu/h is on an inclusive backup boundary: {report:?}"
+            );
+        }
+        for capacity in ["-100", "200001"] {
+            let report = report_for(&backup(capacity));
+            assert!(
+                has_field_error(&report, "BackupHeatingCapacity"),
+                "{capacity} Btu/h backup capacity must be rejected: {report:?}"
+            );
+        }
+    }
+
+    /// Every system is validated, so an invalid second system is caught.
+    #[test]
+    fn every_hvac_system_is_validated() {
+        let report = report_for(
+            r#"<Systems><HVAC>
+                 <HeatingSystem><SystemIdentifier id="H1"/><HeatingCapacity>40000</HeatingCapacity></HeatingSystem>
+                 <HeatingSystem><SystemIdentifier id="H2"/><HeatingCapacity>500</HeatingCapacity></HeatingSystem>
+               </HVAC></Systems>"#,
+        );
+        let error = report
+            .errors
+            .iter()
+            .find(|e| e.field == "HVACCapacity")
+            .expect("the second system's capacity must be validated");
+        assert!(
+            error.message.contains("HeatingSystem 'H2'"),
+            "the error must name the failing system: {}",
+            error.message
+        );
+    }
+
+    /// Every raw metric uses its own inclusive bounds, including shipped
+    /// values inside the interval and values immediately outside both ends.
+    #[test]
+    fn raw_efficiency_bounds_cover_every_metric() {
+        let cases = [
+            (true, "SEER", "SEER", &["5", "42", "50"], &["4.9", "50.1"]),
+            (true, "SEER2", "SEER2", &["10", "42", "45"], &["9", "45.1"]),
+            (true, "EER", "EER", &["5", "8.5", "35"], &["4.9", "35.1"]),
+            (true, "EER2", "EER2", &["5", "12", "35"], &["4.9", "35.1"]),
+            (true, "CEER", "CEER", &["5", "10", "35"], &["4.9", "35.1"]),
+            (
+                true,
+                "kW/ton",
+                "CoolingEfficiency",
+                &["0.30", "0.8", "3.50"],
+                &["0.29", "3.51"],
+            ),
+            (false, "HSPF", "HSPF", &["5", "8.5", "20"], &["4.9", "20.1"]),
+            (false, "HSPF2", "HSPF2", &["6", "18", "20"], &["5", "20.1"]),
+            (false, "COP", "COP", &["1", "3.5", "10"], &["0.9", "10.1"]),
+        ];
+        for (cooling, units, field, accepted, rejected) in cases {
+            for value in accepted {
+                let report = efficiency_report(cooling, units, value);
+                assert!(
+                    !has_field_error(&report, field),
+                    "{units}={value} must be accepted: {report:?}"
+                );
+            }
+            for value in rejected {
+                let report = efficiency_report(cooling, units, value);
+                let error = report
+                    .errors
+                    .iter()
+                    .find(|error| error.field == field)
+                    .unwrap_or_else(|| panic!("{units}={value} must be rejected: {report:?}"));
+                let id = if cooling { "C1" } else { "H1" };
+                assert!(
+                    error.message.contains(units) && error.message.contains(id),
+                    "the error must name the unit and system: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    /// Range checking covers every entry on every system, not only the first
+    /// system or the metric selected for the legacy Building projection.
+    #[test]
+    fn every_efficiency_entry_on_every_system_is_validated() {
+        let report = report_for(
+            r#"<Systems><HVAC>
+                 <CoolingSystem><SystemIdentifier id="C1"/>
+                   <AnnualCoolingEfficiency><Units>SEER2</Units><Value>14</Value></AnnualCoolingEfficiency>
+                 </CoolingSystem>
+                 <CoolingSystem><SystemIdentifier id="C2"/>
+                   <AnnualCoolingEfficiency><Units>SEER2</Units><Value>14</Value></AnnualCoolingEfficiency>
+                   <AnnualCoolingEfficiency><Units>SEER</Units><Value>4</Value></AnnualCoolingEfficiency>
+                 </CoolingSystem>
+               </HVAC></Systems>"#,
+        );
+        let error = report
+            .errors
+            .iter()
+            .find(|error| error.field == "SEER")
+            .expect("the second system's non-projected SEER entry must be checked");
+        assert!(error.message.contains("CoolingSystem 'C2'"), "{error}");
+        assert!(!has_field_error(&report, "SEER2"), "{report:?}");
+    }
+
+    /// The `Percent` normalization warning is forwarded into
+    /// `Building.parse_warnings` by `parse_hpxml_str`, not just logged.
+    #[test]
+    fn percent_warning_reaches_building_parse_warnings() {
+        let xml = systems_document(
+            r#"<Systems><HVAC><HeatingSystem><SystemIdentifier id="H1"/>
+                 <AnnualHeatingEfficiency><Units>Percent</Units><Value>95</Value>
+                 </AnnualHeatingEfficiency></HeatingSystem></HVAC></Systems>"#,
+        );
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("Percent=95 is valid");
+        assert!(
+            building.parse_warnings.iter().any(|w| {
+                w.message.contains("HeatingEfficiency") && w.message.contains("0.950")
+            }),
+            "the percent normalization warning must reach Building.parse_warnings: {:?}",
+            building.parse_warnings
+        );
+    }
+
+    /// `Percent` accepts the conventional fraction silently, accepts the
+    /// percent-out-of-100 form with a warning, and rejects the typos that
+    /// previously divided into sub-percent fractions.
+    #[test]
+    fn percent_efficiency_form_is_validated() {
+        let heating = |value: &str| {
+            format!(
+                "<Systems><HVAC><HeatingSystem><SystemIdentifier id=\"H1\"/>\
+                 <AnnualHeatingEfficiency><Units>Percent</Units><Value>{value}</Value>\
+                 </AnnualHeatingEfficiency></HeatingSystem></HVAC></Systems>"
+            )
+        };
+
+        for value in ["0.95", "1.0"] {
+            let fraction = report_for(&heating(value));
+            assert!(
+                !has_field_error(&fraction, "HeatingEfficiency")
+                    && !fraction
+                        .warnings
+                        .iter()
+                        .any(|w| w.field == "HeatingEfficiency"),
+                "{value} is conventional fraction form: {fraction:?}"
+            );
+        }
+
+        for value in ["20", "95", "100"] {
+            let percent = report_for(&heating(value));
+            assert!(
+                !has_field_error(&percent, "HeatingEfficiency"),
+                "{value} is accepted in percent-out-of-100 form: {percent:?}"
+            );
+            assert!(
+                percent
+                    .warnings
+                    .iter()
+                    .any(|w| w.field == "HeatingEfficiency"),
+                "{value} must warn with its normalized fraction: {percent:?}"
+            );
+        }
+
+        for invalid in ["-1", "0.0", "1.2", "10.0", "101", "150"] {
+            let report = report_for(&heating(invalid));
+            assert!(
+                has_field_error(&report, "HeatingEfficiency"),
+                "{invalid} is neither a fraction nor a percent and must be rejected: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn afue_bounds() {
+        let heating = |value: &str| {
+            format!(
+                "<Systems><HVAC><HeatingSystem><SystemIdentifier id=\"H1\"/>\
+                 <AnnualHeatingEfficiency><Units>AFUE</Units><Value>{value}</Value>\
+                 </AnnualHeatingEfficiency></HeatingSystem></HVAC></Systems>"
+            )
+        };
+        for valid in ["0.92", "1.0"] {
+            assert!(!has_field_error(&report_for(&heating(valid)), "AFUE"));
+        }
+        for invalid in ["-0.1", "0.0", "1.5"] {
+            assert!(
+                has_field_error(&report_for(&heating(invalid)), "AFUE"),
+                "AFUE={invalid} must be rejected"
+            );
+        }
+    }
+
+    /// A `Building` whose retained `details_xml` carries a malformed capacity
+    /// (only reachable on a manually constructed struct, since parsing fails
+    /// fast) reports a validation error rather than panicking.
+    #[test]
+    fn malformed_details_xml_becomes_a_validation_error() {
+        let mut building =
+            parse_building(&systems_document(&heating_with("40000"))).expect("valid document");
+        building.details_xml = crate::hpxml::building::parse_xml_document(
+            r#"<BuildingDetails><Systems><HVAC><HeatingSystem>
+                 <HeatingCapacity>abc</HeatingCapacity>
+               </HeatingSystem></HVAC></Systems></BuildingDetails>"#,
+        )
+        .expect("synthetic details parse");
+        let report = validate_building_ranges(&building);
+        assert!(
+            has_field_error(&report, "HVAC"),
+            "a malformed details tree must surface as a validation error: {report:?}"
+        );
+    }
+
+    /// A `Building` with no `Systems/HVAC` validates its scalar projections.
+    #[test]
+    fn scalar_hvac_fallback_validates_when_no_systems_exist() {
+        let mut building = parse_building(&systems_document(""))
+            .expect("a building with no mechanical systems parses");
+        building.hvac_capacity_w = Some(100.0);
+        building.seer2 = Some(9.0);
+        building.hspf2 = Some(5.0);
+        let report = validate_building_ranges(&building);
+        assert!(has_field_error(&report, "HVACCapacity"), "{report:?}");
+        assert!(has_field_error(&report, "SEER2"), "{report:?}");
+        assert!(has_field_error(&report, "HSPF2"), "{report:?}");
     }
 }

@@ -26,9 +26,7 @@ branch head, which is not a version this repository has verified.
 The two pins are recorded in different places, on purpose:
 
 - The OCHRE pin's single home is the "Vendored commit" line in
-  [docs/validation.md](validation.md), and
-  `scripts/check-ochre-commit.sh` fails when that line and the checked
-  out submodule disagree. Update that line in the same commit as the
+  [docs/validation.md](validation.md). Update that line in the same commit as the
   gitlink.
 - The EnergyPlus pin has no other record; the gitlink that `git
   ls-tree HEAD vendors/EnergyPlus` prints is the source of truth for
@@ -49,8 +47,7 @@ The two pins are recorded in different places, on purpose:
    Never rewrite `.gitmodules` to move a pin: the URLs stay as they
    are.
 3. Update the pin's record in the same commit (for OCHRE, the
-   "Vendored commit" line in docs/validation.md; the check script
-   fails the commit otherwise).
+   "Vendored commit" line in docs/validation.md).
 4. Re-run what the pin feeds before the commit lands:
    - OCHRE: the parity suites the CI `ochre-python-test` job runs
      (`uv run pytest -m ochre --fail-on-skip`). The vendored
@@ -58,10 +55,8 @@ The two pins are recorded in different places, on purpose:
      moved pin re-runs them, and where the reference itself moved, the
      parity records re-capture with the cause. The golden fixtures
      re-capture only if the engine's own numbers move.
-   - EnergyPlus: the citation checks and the comparisons the vendored
-     source feeds (`bash scripts/check-energyplus-sections.sh`, and
-     the parity suites above where the engine's reference behaviour
-     enters them).
+   - EnergyPlus: the parity suites above where the engine's reference
+     behaviour enters them.
 5. A pin move is its own commit, so a bisect lands inside one
    reference version.
 

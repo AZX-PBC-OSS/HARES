@@ -180,7 +180,7 @@ fn hvac_capacity_above_upper_bound_produces_error() {
 
 #[test]
 fn hvac_capacity_at_upper_bound_is_valid() {
-    // 200 kBtu/h = 200000 BTU/h → 58614 W → exactly at boundary
+    // 200 kBtu/h = 200000 BTU/h -> 58614.214 W, exactly the inclusive ceiling.
     let xml = minimal_xml_with_systems(
         r#"<Systems><HVAC>
             <HeatingSystem><HeatingCapacity>200000</HeatingCapacity></HeatingSystem>
@@ -188,17 +188,140 @@ fn hvac_capacity_at_upper_bound_is_valid() {
     );
     let building = parse_building(&xml).expect("should parse");
     let capacity_w = building.hvac_capacity_w.unwrap();
-    // 200000 * 0.293_071_07 = 58614.214 → within [293, 58614]
-    // The range check is !(293.0..=58_614.0).contains(&capacity_w)
-    // 58614.214 > 58614.0 → just barely outside
-    // This verifies the boundary behavior is correct per the code.
-    let _report = validate_building_ranges(&building);
-    // The exact boundary depends on floating-point precision; the test
-    // verifies the capacity is computed correctly.
     assert!(
         (capacity_w - 58_614.214).abs() < 1.0,
         "200000 BTU/h should be ~58614 W, got {capacity_w:.2}"
     );
+    let report = validate_building_ranges(&building);
+    assert!(
+        !report.errors.iter().any(|e| e.field == "HVACCapacity"),
+        "exactly 200 kBtu/h must be accepted at the inclusive ceiling: {report:?}"
+    );
+}
+
+#[test]
+fn water_heater_capacity_is_not_space_conditioning_capacity() {
+    for capacity in [
+        r#"<HeatingCapacity units="Btu/h">250000</HeatingCapacity>"#,
+        r#"<HeatingCapacity units="W">18000</HeatingCapacity>"#,
+    ] {
+        let xml = minimal_xml_with_systems(&format!(
+            r#"<Systems><WaterHeating><WaterHeatingSystem>
+                 <SystemIdentifier id="WH1"/>{capacity}
+               </WaterHeatingSystem></WaterHeating></Systems>"#
+        ));
+        let building = parse_building(&xml).expect("water-heater-only HPXML is valid");
+        assert_eq!(
+            building.hvac_capacity_w, None,
+            "a water heater's capacity is not a space-conditioning capacity"
+        );
+        let report = validate_building_ranges(&building);
+        assert!(
+            !report.errors.iter().any(|e| e.field == "HVACCapacity"),
+            "a heater-less building must not fail capacity validation: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn annual_cooling_efficiency_is_range_checked() {
+    let xml = minimal_xml_with_systems(
+        r#"<Systems><HVAC><CoolingSystem>
+             <SystemIdentifier id="Cool1"/>
+             <AnnualCoolingEfficiency><Units>SEER2</Units><Value>55</Value></AnnualCoolingEfficiency>
+           </CoolingSystem></HVAC></Systems>"#,
+    );
+    let building = parse_building(&xml).expect("valid HPXML");
+    assert_eq!(
+        building.seer2,
+        Some(55.0),
+        "the standard AnnualCoolingEfficiency must populate the value the range check reads"
+    );
+    let report = validate_building_ranges(&building);
+    assert!(
+        report.errors.iter().any(|e| e.field == "SEER2"),
+        "SEER2 = 55 must be rejected: {report:?}"
+    );
+}
+
+#[test]
+fn annual_efficiency_is_not_overwritten_by_legacy_direct_element() {
+    let xml = minimal_xml_with_systems(
+        r#"<Systems><HVAC><CoolingSystem>
+             <SystemIdentifier id="Cool1"/>
+             <AnnualCoolingEfficiency><Units>SEER2</Units><Value>55</Value></AnnualCoolingEfficiency>
+             <SEER2>15</SEER2>
+           </CoolingSystem></HVAC></Systems>"#,
+    );
+    let building = parse_building(&xml).expect("valid HPXML");
+    assert_eq!(
+        building.seer2,
+        Some(55.0),
+        "the standard annual element must take precedence over the legacy direct child"
+    );
+    let report = validate_building_ranges(&building);
+    assert!(
+        report.errors.iter().any(|e| e.field == "SEER2"),
+        "validation must reject the standard rating, not the valid legacy fallback: {report:?}"
+    );
+}
+
+#[test]
+fn annual_heating_efficiency_projects_hspf2() {
+    let xml = minimal_xml_with_systems(
+        r#"<Systems><HVAC><HeatPump>
+             <SystemIdentifier id="HP1"/>
+             <AnnualHeatingEfficiency><Units>HSPF2</Units><Value>18</Value></AnnualHeatingEfficiency>
+             <HSPF2>7</HSPF2>
+           </HeatPump></HVAC></Systems>"#,
+    );
+    let building = parse_building(&xml).expect("valid HPXML");
+    assert_eq!(
+        building.hspf2,
+        Some(18.0),
+        "the standard AnnualHeatingEfficiency must take precedence over the legacy HSPF2"
+    );
+    let report = validate_building_ranges(&building);
+    assert!(
+        !report.errors.iter().any(|e| e.field == "HSPF2"),
+        "HSPF2 = 18 is in band: {report:?}"
+    );
+}
+
+/// Efficiency syntax and unit errors fail during structural extraction through
+/// the public parser, rather than being deferred or misreported as range errors.
+#[test]
+fn invalid_hvac_efficiency_fields_fail_the_public_parse() {
+    let cooling_cases = [
+        r#"<AnnualCoolingEfficiency><Units>SEER3</Units><Value>16</Value></AnnualCoolingEfficiency>"#,
+        r#"<AnnualCoolingEfficiency><Units>SEER</Units><Value>NaN</Value></AnnualCoolingEfficiency>"#,
+        r#"<AnnualCoolingEfficiency><Units>SEER</Units><Value>16</Value></AnnualCoolingEfficiency>
+           <AnnualCoolingEfficiency><Units>SEER</Units><Value>17</Value></AnnualCoolingEfficiency>"#,
+        r#"<SEER2>14</SEER2><SEER2>15</SEER2>"#,
+    ];
+    let mut documents: Vec<String> = cooling_cases
+        .into_iter()
+        .map(|inner| {
+            minimal_xml_with_systems(&format!(
+                r#"<Systems><HVAC><CoolingSystem><SystemIdentifier id="C1"/>
+                     {inner}</CoolingSystem></HVAC></Systems>"#
+            ))
+        })
+        .collect();
+    documents.push(minimal_xml_with_systems(
+        r#"<Systems><HVAC><HeatingSystem><SystemIdentifier id="H1"/>
+             <AnnualHeatingEfficiency><Units>SEER</Units><Value>16</Value></AnnualHeatingEfficiency>
+           </HeatingSystem></HVAC></Systems>"#,
+    ));
+
+    for xml in documents {
+        let err = hares_input::hpxml::parse_hpxml_str(&xml)
+            .expect_err("an invalid efficiency field must fail the public parse");
+        assert!(
+            matches!(err, hares_input::hpxml::HpxmlError::InvalidField { .. }),
+            "the efficiency error variant must survive the public wiring: {err}"
+        );
+    }
 }
 
 // ===========================================================================
@@ -896,41 +1019,149 @@ fn validation_detects_missing_column_even_with_spacing() {
 // ===========================================================================
 
 #[test]
-fn hvac_capacity_equipment_resolution_stores_kbtu_h() {
-    let xml = minimal_xml_with_systems(
-        r#"<Systems><HVAC>
+fn hvac_capacity_equipment_resolution_honours_declared_units() {
+    for (units, value, expected_w) in [
+        ("W", "18000", 18_000.0),
+        ("kW", "18", 18_000.0),
+        ("kBtu/h", "18", 5_275.279_26),
+        ("Btu/h", "18000", 5_275.279_26),
+    ] {
+        let xml = minimal_xml_with_systems(&format!(
+            r#"<Systems><HVAC>
             <HeatingSystem>
                 <HeatingSystemType><Furnace/></HeatingSystemType>
                 <HeatingSystemFuel>natural gas</HeatingSystemFuel>
-                <HeatingCapacity>36000</HeatingCapacity>
+                <HeatingCapacity units="{units}">{value}</HeatingCapacity>
                 <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
             </HeatingSystem>
-        </HVAC></Systems>"#,
-    );
-    let building = parse_building(&xml).expect("should parse");
-    let specs = resolve_equipment(
-        &building,
-        building.climate_zone_iecc.as_deref(),
-        None,
-        &DefaultsStore::empty(),
-        None,
-        &mut Vec::new(),
-    )
-    .expect("resolve_equipment");
+        </HVAC></Systems>"#
+        ));
+        let building = parse_building(&xml).expect("should parse");
+        let specs = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect("resolve_equipment");
 
-    let furnace = specs
-        .iter()
-        .find(|s| s.name == "Gas Furnace")
-        .expect("should emit Gas Furnace");
+        let furnace = specs
+            .iter()
+            .find(|s| s.name == "Gas Furnace")
+            .expect("should emit Gas Furnace");
 
-    // 36000 BTU/h * 0.001 = 36.0 kBtu/h
-    let cap = furnace.parameters["heatingcapacity_kbtu_h"]
-        .as_f64()
-        .expect("should have capacity");
-    assert!(
-        (cap - 36.0).abs() < 0.01,
-        "36000 BTU/h should be stored as 36.0 kBtu/h, got {cap}"
-    );
+        let cap_w = furnace.parameters["heating_capacity_w"]
+            .as_f64()
+            .expect("should have capacity");
+        assert!(
+            (cap_w - expected_w).abs() < 0.01,
+            "HeatingCapacity units=\"{units}\" value={value} must resolve to {expected_w} W, got {cap_w}"
+        );
+    }
+}
+
+#[test]
+fn invalid_capacity_readings_fail_at_the_owning_boundary() {
+    let furnace = |capacity: &str| {
+        format!(
+            r#"<Systems><HVAC>
+                <HeatingSystem>
+                    <SystemIdentifier id="hs1"/>
+                    <HeatingSystemType><Furnace/></HeatingSystemType>
+                    <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                    {capacity}
+                    <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+                </HeatingSystem>
+            </HVAC></Systems>"#
+        )
+    };
+    let water_heater = |capacity: &str| {
+        format!(
+            r#"<Systems><WaterHeating>
+                <WaterHeatingSystem>
+                    <SystemIdentifier id="wh1"/>
+                    <FuelType>electricity</FuelType>
+                    <WaterHeaterType>heat pump water heater</WaterHeaterType>
+                    <TankVolume>50</TankVolume>
+                    <UniformEnergyFactor>3.75</UniformEnergyFactor>
+                    {capacity}
+                </WaterHeatingSystem>
+            </WaterHeating></Systems>"#
+        )
+    };
+
+    // A space-conditioning capacity is scoped and validated at parse time:
+    // the shared `Systems/HVAC` read fails fast before equipment resolution.
+    for (systems, unknown_unit) in [
+        (furnace("<HeatingCapacity>abc</HeatingCapacity>"), false),
+        (furnace("<HeatingCapacity>NaN</HeatingCapacity>"), false),
+        (
+            furnace("<HeatingCapacity units=\"ton\">3</HeatingCapacity>"),
+            true,
+        ),
+    ] {
+        let err = parse_building(&minimal_xml_with_systems(&systems))
+            .expect_err("an invalid HVAC capacity must fail the parse");
+        if unknown_unit {
+            assert!(
+                matches!(
+                    &err,
+                    hares_input::hpxml::HpxmlError::UnrecognisedUnit { .. }
+                ),
+                "unknown capacity unit must retain its error variant: {err}"
+            );
+        } else {
+            assert!(
+                matches!(&err, hares_input::hpxml::HpxmlError::Parse(_)),
+                "malformed capacity must retain its error variant: {err}"
+            );
+        }
+    }
+
+    // A water-heater capacity is read by the water-heater resolver, which
+    // propagates the same errors to the caller.
+    for (systems, unknown_unit) in [
+        (
+            water_heater("<HeatingCapacity>abc</HeatingCapacity>"),
+            false,
+        ),
+        (
+            water_heater("<HeatingCapacity>NaN</HeatingCapacity>"),
+            false,
+        ),
+        (
+            water_heater("<HeatingCapacity units=\"ton\">3</HeatingCapacity>"),
+            true,
+        ),
+    ] {
+        let building = parse_building(&minimal_xml_with_systems(&systems))
+            .expect("the structural parse must preserve the invalid water-heater capacity");
+        let err = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect_err("invalid capacity must reach the caller as an error");
+        if unknown_unit {
+            assert!(
+                matches!(
+                    &err,
+                    hares_input::hpxml::HpxmlError::UnrecognisedUnit { .. }
+                ),
+                "unknown capacity unit must retain its error variant: {err}"
+            );
+        } else {
+            assert!(
+                matches!(&err, hares_input::hpxml::HpxmlError::Parse(_)),
+                "malformed capacity must retain its error variant: {err}"
+            );
+        }
+    }
 }
 
 #[test]

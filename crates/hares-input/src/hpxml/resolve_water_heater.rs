@@ -10,7 +10,7 @@ use hares_equipment::{
 };
 use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
-use super::building::{Building, XmlNode};
+use super::building::{Building, XmlNode, parse_power_reading};
 use super::data_patches::HpxmlDataPatches;
 use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
@@ -226,7 +226,7 @@ pub(super) fn resolve_water_heaters(
         let uniform_energy_factor = child_f64(wh, &UNIFORM_ENERGY_FACTOR);
         let tank_volume_rated_gal = child_f64(wh, &TANK_VOLUME);
         let first_hour_rating_gal = child_f64(wh, &FIRST_HOUR_RATING);
-        let heating_capacity_input = child_f64(wh, &HEATING_CAPACITY);
+        let heating_capacity = parse_power_reading(wh.child(&HEATING_CAPACITY))?;
         let recovery_efficiency = child_f64(wh, &RECOVERY_EFFICIENCY);
 
         let volume_correction = if fuel == FuelType::Electric {
@@ -241,8 +241,8 @@ pub(super) fn resolve_water_heaters(
         // rather than having the IO layer silently substitute 4 ft here.
         let tank_height_m = child_f64(wh, &TANK_HEIGHT).map(conv::length_ft_to_m);
         let first_hour_rating_m3 = first_hour_rating_gal.map(conv::volume_gal_to_m3);
-        let heating_capacity_btu_hr = heating_capacity_input;
-        let heating_capacity_w = heating_capacity_input.map(conv::power_btu_h_to_w);
+        let heating_capacity_btu_hr = heating_capacity.map(|reading| reading.btu_per_hour);
+        let heating_capacity_w = heating_capacity.map(|reading| reading.watts);
 
         // HPXML JacketRValue is in hr·ft²·°F/Btu; convert to SI m²·K/W.
         let jacket_r_value_m2_k_w = wh
@@ -2651,6 +2651,34 @@ mod tests {
         );
     }
 
+    fn gas_wh_xml_with_capacity(capacity: &str) -> String {
+        format!(
+            r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <WaterHeating>
+                    <WaterHeatingSystem>
+                      <SystemIdentifier id="wh1"/>
+                      <FuelType>natural gas</FuelType>
+                      <WaterHeaterType>storage water heater</WaterHeaterType>
+                      <TankVolume>40</TankVolume>
+                      <EnergyFactor>0.59</EnergyFactor>
+                      {capacity}
+                    </WaterHeatingSystem>
+                  </WaterHeating>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#
+        )
+    }
+
     fn gas_wh_xml_with_ignition(ignition_type: Option<&str>) -> String {
         let ignition_elem = ignition_type
             .map(|v| format!("                      <IgnitionType>{v}</IgnitionType>\n"))
@@ -2705,6 +2733,46 @@ mod tests {
             .expect("typed config expected")
             .typed()
             .expect("typed GasWaterHeaterConfig")
+    }
+
+    #[test]
+    fn gas_water_heater_default_and_explicit_btu_h_preserve_ua_bits() {
+        let default = parse_gas_wh_config(&gas_wh_xml_with_capacity(
+            "<HeatingCapacity>250000</HeatingCapacity>",
+        ));
+        let explicit = parse_gas_wh_config(&gas_wh_xml_with_capacity(
+            "<HeatingCapacity units=\"Btu/h\">250000</HeatingCapacity>",
+        ));
+
+        assert_eq!(default.heating_capacity_w, explicit.heating_capacity_w);
+        assert_eq!(default.ua_w_per_k, explicit.ua_w_per_k);
+        assert_eq!(
+            default.conversion_efficiency,
+            explicit.conversion_efficiency
+        );
+    }
+
+    #[test]
+    fn gas_water_heater_watt_capacity_feeds_the_same_ua_as_native_btu_h() {
+        let watts = parse_gas_wh_config(&gas_wh_xml_with_capacity(
+            "<HeatingCapacity units=\"W\">18000</HeatingCapacity>",
+        ));
+        let kilowatts = parse_gas_wh_config(&gas_wh_xml_with_capacity(
+            "<HeatingCapacity units=\"kW\">18</HeatingCapacity>",
+        ));
+        let native_equivalent = parse_gas_wh_config(&gas_wh_xml_with_capacity(&format!(
+            "<HeatingCapacity>{}</HeatingCapacity>",
+            conv::power_w_to_btu_h(18_000.0)
+        )));
+
+        assert_eq!(watts.heating_capacity_w, Some(18_000.0));
+        assert_eq!(kilowatts.heating_capacity_w, watts.heating_capacity_w);
+        assert_eq!(kilowatts.ua_w_per_k, watts.ua_w_per_k);
+        assert_eq!(watts.ua_w_per_k, native_equivalent.ua_w_per_k);
+        assert_eq!(
+            watts.conversion_efficiency,
+            native_equivalent.conversion_efficiency
+        );
     }
 
     #[test]
@@ -2956,6 +3024,108 @@ mod tests {
         assert!(
             (actual_w - expected_w).abs() < 1e-6,
             "expected {expected_w} W, got {actual_w} W (HeatingCapacity must be converted from Btu/h)"
+        );
+    }
+
+    /// An explicit `units="W"` capacity must reach the resolved equipment as
+    /// 18000 W, not be mis-scaled as Btu/h (which would read it as ~5275 W).
+    #[test]
+    fn hpwh_heating_capacity_with_watt_units_resolves_to_watts() {
+        let xml = r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <WaterHeating>
+                    <WaterHeatingSystem>
+                      <SystemIdentifier id="wh1"/>
+                      <FuelType>electricity</FuelType>
+                      <WaterHeaterType>heat pump water heater</WaterHeaterType>
+                      <TankVolume>50</TankVolume>
+                      <HotWaterTemperature>125</HotWaterTemperature>
+                      <UniformEnergyFactor>3.75</UniformEnergyFactor>
+                      <HeatingCapacity units="W">18000</HeatingCapacity>
+                    </WaterHeatingSystem>
+                  </WaterHeating>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("xml must parse");
+        let building = building_for_test(&root);
+        let mut specs = Vec::new();
+        resolve_water_heaters(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            &DefaultsStore::empty(),
+            &mut specs,
+            None,
+            &mut Vec::new(),
+        )
+        .expect("water heaters must resolve");
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Heat Pump Water Heater")
+            .expect("HPWH spec must be emitted");
+        let cfg: HeatPumpWaterHeaterConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config expected")
+            .typed()
+            .expect("typed HeatPumpWaterHeaterConfig");
+        assert_eq!(
+            cfg.backup_element_power_w,
+            Some(18_000.0),
+            "an explicit units=\"W\" capacity must not be re-scaled as Btu/h"
+        );
+    }
+
+    /// A present but malformed capacity is an error, not a silent fallback to
+    /// autosizing.
+    #[test]
+    fn water_heater_malformed_heating_capacity_is_an_error() {
+        let xml = r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <WaterHeating>
+                    <WaterHeatingSystem>
+                      <SystemIdentifier id="wh1"/>
+                      <FuelType>electricity</FuelType>
+                      <WaterHeaterType>heat pump water heater</WaterHeaterType>
+                      <TankVolume>50</TankVolume>
+                      <HotWaterTemperature>125</HotWaterTemperature>
+                      <UniformEnergyFactor>3.75</UniformEnergyFactor>
+                      <HeatingCapacity>abc</HeatingCapacity>
+                    </WaterHeatingSystem>
+                  </WaterHeating>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("xml must parse");
+        let building = building_for_test(&root);
+        let err = resolve_water_heaters(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect_err("a malformed capacity must fail, not autosize");
+        assert!(
+            matches!(err, crate::hpxml::HpxmlError::Parse(_)),
+            "got: {err}"
         );
     }
 

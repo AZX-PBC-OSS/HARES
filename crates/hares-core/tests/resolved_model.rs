@@ -488,6 +488,229 @@ fn resolved_parameters_read_back_the_input_value_and_the_cited_default() {
     );
 }
 
+// ===========================================================================
+// The HPXML domain changes observed through the real Dwelling construction
+// ===========================================================================
+
+/// Write `xml` to a fresh temporary `home.xml` and return the file with
+/// the directory that owns it: the caller keeps the directory alive for
+/// the build, which reads the file once at construction.
+fn write_hpxml(xml: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("home.xml");
+    std::fs::write(&path, xml).expect("the HPXML writes");
+    (dir, path)
+}
+
+/// `xml` with its first `<element>...</element>` block removed, the tags
+/// matched by name (no fixture carries a nested block of the same name).
+fn without_element(xml: &str, element: &str) -> String {
+    let open = format!("<{element}>");
+    let close = format!("</{element}>");
+    let start = xml.find(&open).expect("the element opens");
+    let end = xml[start..].find(&close).expect("the element closes") + start + close.len();
+    format!("{}{}", &xml[..start], &xml[end..])
+}
+
+/// A home's declared SI capacity reaches the built furnace unchanged:
+/// `HeatingCapacity units="W"` routes through the units-aware power read
+/// to the resolved `rated_capacity_w` the physics uses, not the Btu/h
+/// default conversion the unit-blind read applied.
+#[test]
+fn unit_tagged_heating_capacity_reaches_the_built_furnace() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = base.replacen(
+        "<HeatingCapacity>36000.0</HeatingCapacity>",
+        "<HeatingCapacity units=\"W\">18000</HeatingCapacity>",
+        1,
+    );
+    assert_ne!(base, edited, "the furnace capacity anchor must match");
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let dwelling = Dwelling::from_config(config(&hpxml_path)).expect("the edited dwelling builds");
+    let capacity = parameter(dwelling.resolved_model(), "Gas Furnace", "rated_capacity_w");
+    assert_eq!(
+        capacity.value, 18_000.0,
+        "units=\"W\" must reach the built furnace unchanged, not be re-scaled as Btu/h"
+    );
+}
+
+/// The standard cooling efficiency reaches the built air conditioner's EIR
+/// even when a legacy direct child sits beside it: the shared reader reads
+/// the legacy `SEER` only as a fallback, so the built dwelling's cooling EIR
+/// equals the baseline's and the legacy value never wins.
+#[test]
+fn standard_cooling_efficiency_wins_over_legacy_child_in_the_built_dwelling() {
+    let baseline_dwelling =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("the baseline builds");
+    let baseline_eir = parameter(
+        baseline_dwelling.resolved_model(),
+        "Air Conditioner",
+        "rated_eir",
+    )
+    .value;
+
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = base.replacen(
+        "<SensibleHeatFraction>0.73</SensibleHeatFraction>",
+        "<SEER>25.0</SEER>\n              <SensibleHeatFraction>0.73</SensibleHeatFraction>",
+        1,
+    );
+    assert_ne!(base, edited, "the cooling-system anchor must match");
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let edited_dwelling =
+        Dwelling::from_config(config(&hpxml_path)).expect("the edited dwelling builds");
+    let edited_eir = parameter(
+        edited_dwelling.resolved_model(),
+        "Air Conditioner",
+        "rated_eir",
+    )
+    .value;
+    assert_eq!(
+        edited_eir, baseline_eir,
+        "the standard AnnualCoolingEfficiency must win over the legacy direct <SEER>"
+    );
+}
+
+/// A room AC's CEER rating reaches the built cooler's EIR through the real
+/// resolver, and the conversion warning travels with the equipment warnings
+/// rather than being dropped after resolution.
+#[test]
+fn room_ac_ceer_reaches_the_built_cooler_and_warning_log() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let room_ac = base.replacen(
+        "<CoolingSystemType>central air conditioner</CoolingSystemType>",
+        "<CoolingSystemType>room air conditioner</CoolingSystemType>",
+        1,
+    );
+    assert_ne!(base, room_ac, "the cooling-system type anchor must match");
+    let edited = room_ac.replacen(
+        "<Units>SEER</Units>\n                <Value>13.0</Value>",
+        "<Units>CEER</Units>\n                <Value>11.0</Value>",
+        1,
+    );
+    assert_ne!(room_ac, edited, "the cooling efficiency anchor must match");
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let mut dwelling = Dwelling::from_config(config(&hpxml_path)).expect("the room AC builds");
+    let rated_eir = parameter(dwelling.resolved_model(), "Room AC", "rated_eir").value;
+    let expected_eir = hares_physics::constants::BTU_PER_HR_PER_W / (11.0 * 1.01);
+    assert!(
+        (rated_eir - expected_eir).abs() < 1e-12,
+        "CEER 11 must reach the built Room AC as EIR {expected_eir}, got {rated_eir}"
+    );
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.source.as_ref() == "hpxml" && warning.message.contains("CEER")),
+        "the resolver's CEER conversion warning must reach the dwelling log, got {warnings:?}"
+    );
+}
+
+/// A home with no space conditioning still builds, and its unit-tagged
+/// water-heater capacity reaches the built water heater: scoping a water
+/// heater out of the space-conditioning capacity must not drop the water
+/// heater's own `HeatingCapacity` from its resolution.
+#[test]
+fn water_heater_only_unit_tagged_capacity_reaches_the_built_water_heater() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let without_hvac = without_element(&base, "HVAC");
+    let edited = without_hvac.replacen(
+        "<HeatingCapacity>18767.0</HeatingCapacity>",
+        "<HeatingCapacity units=\"W\">18000</HeatingCapacity>",
+        1,
+    );
+    assert_ne!(
+        without_hvac, edited,
+        "the water-heater capacity anchor must match"
+    );
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let dwelling =
+        Dwelling::from_config(config(&hpxml_path)).expect("a water-heater-only home builds");
+    let capacity = parameter(
+        dwelling.resolved_model(),
+        "Electric Resistance Water Heater",
+        "heating_capacity_w",
+    );
+    assert_eq!(
+        capacity.value, 18_000.0,
+        "units=\"W\" on the water heater's HeatingCapacity must reach the built heater"
+    );
+}
+
+/// A window above the EnergyPlus Step 1 ceiling is refused at the parse
+/// boundary with the window diagnostic, before the decomposition's
+/// physics backstop the corrupted-TOML construction exercises: the domain
+/// check and the decomposition share one ceiling.
+#[test]
+fn window_above_the_step1_ceiling_fails_construction_with_the_window_diagnostic() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    // 1.8 Btu/(h*ft2*F) ~ 10.2 W/(m2*K), above the 9.6616 ceiling.
+    let edited = base.replacen("<UFactor>0.33</UFactor>", "<UFactor>1.8</UFactor>", 1);
+    assert_ne!(base, edited, "the window U-factor anchor must match");
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let err = match Dwelling::from_config(config(&hpxml_path)) {
+        Err(err) => err,
+        Ok(_) => panic!("a window above the ceiling must fail construction"),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("WindowUFactor"),
+        "the construction error must name the window U-factor domain check, got: {msg}"
+    );
+}
+
+/// A window above the flat-glazing guideline but below the ceiling builds,
+/// and its domain warning reaches the built dwelling's warning log: the
+/// validation warning survives the parse-to-run wiring instead of being
+/// dropped between the two.
+#[test]
+fn window_above_the_guideline_builds_and_forwards_the_warning() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    // 1.4 Btu/(h*ft2*F) ~ 7.95 W/(m2*K), above the 7.0 guideline and below
+    // the 9.6616 ceiling.
+    let edited = base.replacen("<UFactor>0.33</UFactor>", "<UFactor>1.4</UFactor>", 1);
+    assert_ne!(base, edited, "the window U-factor anchor must match");
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let mut dwelling =
+        Dwelling::from_config(config(&hpxml_path)).expect("a guideline-band window builds");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings.iter().any(|w| w.message.contains("WindowUFactor")),
+        "the window U-factor warning must reach the built dwelling's log, got {warnings:?}"
+    );
+}
+
+/// The exact Step 1 ceiling remains valid through public parsing and dwelling
+/// construction, where its zero glass resistance reaches the RC and solar
+/// paths. The next binary64 value is already covered as a rejection.
+#[test]
+fn window_at_the_step1_ceiling_builds_and_forwards_the_guideline_warning() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = base.replacen(
+        "<UFactor>0.33</UFactor>",
+        "<UFactor units=\"w/m2-k\">9.661626816420373</UFactor>",
+        1,
+    );
+    assert_ne!(base, edited, "the window U-factor anchor must match");
+
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let mut dwelling = Dwelling::from_config(config(&hpxml_path))
+        .expect("the exact Step 1 ceiling is representable and must build");
+    assert!(
+        dwelling
+            .take_warnings()
+            .iter()
+            .any(|warning| warning.message.contains("WindowUFactor")),
+        "the exact ceiling is above the flat-glazing guideline and must warn"
+    );
+}
+
 /// The minimal furnace fixture, verbatim from `autosize_from_config.rs`'s
 /// builder so the read-back and the autosize row describe one input: no
 /// HeatingCapacity, no HVACControl, one wall, one roof, one window.

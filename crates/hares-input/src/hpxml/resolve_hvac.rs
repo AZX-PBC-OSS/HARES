@@ -19,8 +19,14 @@ use hares_equipment::{EquipmentConfig, SetpointReconciliation};
 use hares_types::{FuelType, HaresError, ScheduleSourceConfig, Warning};
 
 use super::HpxmlError;
-use super::building::{Boundary, BoundaryType, Building, DuctLocation, XmlNode, Zone, ZoneType};
+use super::building::{
+    Boundary, BoundaryType, Building, DuctLocation, ValueKind, XmlNode, Zone, ZoneType,
+    parse_value_with_units,
+};
 use super::equipment::{EquipmentSpec, build_spec};
+use super::hvac_values::{
+    EfficiencyChannel, EfficiencyMetric, HvacEfficiency, HvacSystem, HvacSystemKind,
+};
 use super::validation::ValidationError;
 use super::xml_helpers::{child_f64, child_text, descendants_named, element_id};
 use hares_physics::constants::{
@@ -60,6 +66,11 @@ const HSPF2_TO_HSPF_FACTOR_DUCTLESS: f64 = 1.0 / 0.90;
 /// value for a room AC in HPXML is likely a central-AC metric misapplied; the conversion
 /// is still applied rather than silently discarding the value.
 const EER2_TO_EER_FACTOR: f64 = 1.0 / 0.96;
+/// CEER to EER factor for room air conditioners.
+/// OpenStudio-HPXML converts a CEER rating to an EER rating as
+/// `EER = CEER * 1.01`. CEER folds standby and off-mode power into the
+/// rating, so the converted EER slightly overstates full-load efficiency.
+const CEER_TO_EER_FACTOR: f64 = 1.01;
 
 fn zone_id_from_params(params: &Map<String, Value>) -> Option<u16> {
     params
@@ -1351,22 +1362,22 @@ fn cooling_capacity_w_from_params(
 ///
 /// `HpxmlError::MissingField` naming `CoolingSystem/CoolingCapacity` when
 /// the cooling capacity is absent or `CoolingSystem/AnnualCoolingEfficiency`
-/// (EER) when the efficiency is absent, or a `from_typed` failure naming
-/// the equipment and the config type.
+/// (EER or CEER) when the efficiency is absent, or a `from_typed` failure
+/// naming the equipment and the config type.
 fn try_build_room_ac_config(
     name: &str,
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = cooling_capacity_w_from_params(params, name, "Room AC")?;
-    // Room ACs are rated with EER, not SEER. SEER cannot be substituted for EER
+    // Room ACs are rated with EER or CEER, not SEER. SEER cannot be substituted
     // because the test conditions and cycling correction factors differ; treating
     // SEER as EER would overestimate efficiency by ~10–15%.
     let eer = eer_from_params(params).ok_or_else(|| HpxmlError::MissingField {
         path: "CoolingSystem/AnnualCoolingEfficiency",
         system_kind: "Room AC",
         system_id: name.to_string(),
-        reason: "Room ACs are rated with EER, not SEER; provide AnnualCoolingEfficiency \
-                 with Units='EER'",
+        reason: "Room ACs are rated with EER or CEER, not SEER; provide \
+                 AnnualCoolingEfficiency with Units='EER' or 'CEER'",
     })?;
     let eir = BTU_PER_HR_PER_W / eer.max(1e-6);
 
@@ -1690,7 +1701,19 @@ fn try_build_heat_pump_cooler_config(
         n_speeds_from_params(params)
     };
     let heating_eir = hspf_from_params(params).map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6));
-    let cooling_eir = seer_from_params(params).map(|seer| BTU_PER_HR_PER_W / seer.max(1e-6));
+    let stage_cooling_eirs = extract_stage_values(params, "cooling_eir_stage");
+    let cooling_eir = seer_from_params(params)
+        .or_else(|| {
+            // Multi-speed EER systems retain their stage-EIR representation.
+            // Without stage EIRs, EER and converted COP or kW/ton ratings need
+            // the same direct conversion that SEER receives.
+            if stage_cooling_eirs.is_none() {
+                eer_from_params(params)
+            } else {
+                None
+            }
+        })
+        .map(|efficiency| BTU_PER_HR_PER_W / efficiency.max(1e-6));
     let shr = params.get("shr").and_then(Value::as_f64);
     let fan_power_w = fan_power_from_params(params);
     let backup_capacity_w = params.get("backup_capacity_w").and_then(Value::as_f64);
@@ -1758,7 +1781,7 @@ fn try_build_heat_pump_cooler_config(
             cooling_capacity_w,
             cooling_eir,
             stage_cooling_capacities_w: extract_stage_values(params, "cooling_capacity_w_stage"),
-            stage_cooling_eirs: extract_stage_values(params, "cooling_eir_stage"),
+            stage_cooling_eirs,
             fraction_cooling_load_served,
             number_of_speeds: n_speeds,
             is_mini_split,
@@ -2113,7 +2136,8 @@ pub(super) fn resolve_hvac(
 
     let starting_spec_count = specs.len();
 
-    for heating in descendants_named(hvac, &HEATING_SYSTEM) {
+    for heating in super::hvac_values::system_nodes(details, HvacSystemKind::HeatingSystem) {
+        let system = super::hvac_values::extract_system(heating, HvacSystemKind::HeatingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(heating, &HEATING_SYSTEM_FUEL)
                 .as_deref()
@@ -2130,22 +2154,25 @@ pub(super) fn resolve_hvac(
         };
         let name = canonical_hvac_heating_name(&system_type, fuel)?;
         let mut params = Map::new();
-        insert_capacity_kbtu_h(&mut params, heating, &HEATING_CAPACITY);
-        insert_capacity_w(
+        insert_capacity_param(&mut params, system.heating_capacity_w, "heating_capacity_w");
+        insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
+        insert_efficiency_params(
             &mut params,
-            heating,
-            &HEATING_CAPACITY,
-            "heating_capacity_w",
-        );
-        insert_capacity_w(
-            &mut params,
-            heating,
-            &COOLING_CAPACITY,
-            "cooling_capacity_w",
-        );
-        insert_annual_efficiency(&mut params, heating, true, false);
+            &system,
+            EfficiencyChannel::Heating,
+            false,
+            &name,
+            warnings,
+        )?;
         if name == "Ideal HVAC" {
-            insert_annual_efficiency(&mut params, heating, false, false);
+            insert_efficiency_params(
+                &mut params,
+                &system,
+                EfficiencyChannel::Cooling,
+                false,
+                &name,
+                warnings,
+            )?;
         }
         params.insert("system_type".to_string(), Value::String(system_type));
 
@@ -2191,7 +2218,7 @@ pub(super) fn resolve_hvac(
                 params.insert("heating_airflow_cfm".to_string(), json!(v));
             }
         }
-        insert_autosizing_params(&mut params, heating, true, false, false);
+        insert_autosizing_params(&mut params, heating, true, false, false)?;
         for (k, v) in &setpoint_params {
             params.insert(k.clone(), v.clone());
         }
@@ -2312,7 +2339,8 @@ pub(super) fn resolve_hvac(
     #[cfg(feature = "observe")]
     let heating_loop_end = specs.len();
 
-    for cooling in descendants_named(hvac, &COOLING_SYSTEM) {
+    for cooling in super::hvac_values::system_nodes(details, HvacSystemKind::CoolingSystem) {
+        let system = super::hvac_values::extract_system(cooling, HvacSystemKind::CoolingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(cooling, &COOLING_SYSTEM_FUEL)
                 .as_deref()
@@ -2342,14 +2370,16 @@ pub(super) fn resolve_hvac(
             }
         };
         let mut params = Map::new();
-        insert_capacity_kbtu_h(&mut params, cooling, &COOLING_CAPACITY);
-        insert_capacity_w(
+        insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
+        let is_ductless = matches!(name.as_str(), "MSHP Cooler" | "Room AC");
+        insert_efficiency_params(
             &mut params,
-            cooling,
-            &COOLING_CAPACITY,
-            "cooling_capacity_w",
-        );
-        insert_annual_efficiency(&mut params, cooling, false, false);
+            &system,
+            EfficiencyChannel::Cooling,
+            is_ductless,
+            &name,
+            warnings,
+        )?;
         params.insert("system_type".to_string(), Value::String(system_type));
         insert_mode_and_speed_metadata(
             &mut params,
@@ -2402,7 +2432,7 @@ pub(super) fn resolve_hvac(
         if let Some(w) = crankcase_w {
             params.insert("crankcase_heater_w".to_string(), json!(w));
         }
-        insert_autosizing_params(&mut params, cooling, false, true, false);
+        insert_autosizing_params(&mut params, cooling, false, true, false)?;
         for (k, v) in &setpoint_params {
             params.insert(k.clone(), v.clone());
         }
@@ -2464,7 +2494,8 @@ pub(super) fn resolve_hvac(
 
     let cooling_start = specs.len();
 
-    for heat_pump in descendants_named(hvac, &HEAT_PUMP) {
+    for heat_pump in super::hvac_values::system_nodes(details, HvacSystemKind::HeatPump) {
+        let system = super::hvac_values::extract_system(heat_pump, HvacSystemKind::HeatPump)?;
         let heat_pump_type = child_text(heat_pump, &HEAT_PUMP_TYPE)
             .ok_or_else(|| {
                 HpxmlError::Parse("HeatPump is missing required HeatPumpType element".into())
@@ -2490,28 +2521,16 @@ pub(super) fn resolve_hvac(
         };
 
         let mut params = Map::new();
-        insert_capacity_kbtu_h(&mut params, heat_pump, &HEATING_CAPACITY);
-        insert_capacity_kbtu_h(&mut params, heat_pump, &COOLING_CAPACITY);
-        insert_capacity_w(
-            &mut params,
-            heat_pump,
-            &HEATING_CAPACITY,
-            "heating_capacity_w",
-        );
-        insert_capacity_w(
-            &mut params,
-            heat_pump,
-            &COOLING_CAPACITY,
-            "cooling_capacity_w",
-        );
+        insert_capacity_param(&mut params, system.heating_capacity_w, "heating_capacity_w");
+        insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
         // HPXML MinimumCapacity → min_compressor_fraction when HeatingCapacity is available.
         // MinimumCapacity is the lowest compressor output; min_compressor_fraction = MinimumCapacity / HeatingCapacity.
-        if let Some(min_btu_h) = child_f64(heat_pump, &MINIMUM_CAPACITY)
+        if let Some(min_w) =
+            parse_value_with_units(heat_pump.child(&MINIMUM_CAPACITY), ValueKind::Power)?
             && let Some(Value::Number(cap_n)) = params.get("heating_capacity_w")
             && let Some(heat_w) = cap_n.as_f64()
             && heat_w > 0.0
         {
-            let min_w = conv::power_btu_h_to_w(min_btu_h);
             let raw_frac = min_w / heat_w;
             let frac = raw_frac.clamp(0.1, 0.5);
             if (frac - raw_frac).abs() > f64::EPSILON {
@@ -2525,8 +2544,22 @@ pub(super) fn resolve_hvac(
             params.insert("min_compressor_fraction".to_string(), json!(frac));
         }
         let is_mini_split = heat_pump_type == "mini-split";
-        insert_annual_efficiency(&mut params, heat_pump, true, is_mini_split);
-        insert_annual_efficiency(&mut params, heat_pump, false, is_mini_split);
+        insert_efficiency_params(
+            &mut params,
+            &system,
+            EfficiencyChannel::Heating,
+            is_mini_split,
+            heater_name,
+            warnings,
+        )?;
+        insert_efficiency_params(
+            &mut params,
+            &system,
+            EfficiencyChannel::Cooling,
+            is_mini_split,
+            cooler_name,
+            warnings,
+        )?;
         params.insert(
             "heat_pump_type".to_string(),
             Value::String(heat_pump_type.clone()),
@@ -2535,11 +2568,11 @@ pub(super) fn resolve_hvac(
         // HeatingCapacity17F: AHRI 210/240 H3 low-ambient rating point at 17°F (-8.33°C).
         // Stores capacity_ratio_at_17f = HeatingCapacity17F / HeatingCapacity (both in W)
         // so the biquadratic curve can be validated against the manufacturer spec.
-        if let Some(cap_17f_btu) = child_f64(heat_pump, &HEATING_CAPACITY_17_F)
+        if let Some(cap_17f_w) =
+            parse_value_with_units(heat_pump.child(&HEATING_CAPACITY_17_F), ValueKind::Power)?
             && let Some(cap_w) = params.get("heating_capacity_w").and_then(Value::as_f64)
             && cap_w > 0.0
         {
-            let cap_17f_w = conv::power_btu_h_to_w(cap_17f_btu);
             params.insert(
                 "capacity_ratio_at_17f".to_string(),
                 json!(cap_17f_w / cap_w),
@@ -2552,11 +2585,8 @@ pub(super) fn resolve_hvac(
         // (a) a backup system exists but capacity is omitted for autosizing,
         // and (b) no backup system exists at all.
         // Gate autosizing on evidence that a backup system is declared.
-        if let Some(cap_btu) = child_f64(heat_pump, &BACKUP_HEATING_CAPACITY) {
-            params.insert(
-                "backup_capacity_w".to_string(),
-                json!(conv::power_btu_h_to_w(cap_btu)),
-            );
+        if let Some(cap_w) = system.backup_heating_capacity_w {
+            params.insert("backup_capacity_w".to_string(), json!(cap_w));
         } else if child_text(heat_pump, &BACKUP_SYSTEM_FUEL).is_some()
             || child_text(heat_pump, &BACKUP_TYPE).is_some()
         {
@@ -2569,51 +2599,7 @@ pub(super) fn resolve_hvac(
         // backup). For ASHP, init_from_typed will return Err if a required
         // backup capacity is missing, guarding against a genuinely incomplete
         // HPXML rather than silently inferring an absent backup system.
-        if let Some(eff_node) = heat_pump.child(&BACKUP_ANNUAL_HEATING_EFFICIENCY)
-            && let Some(val) = child_f64(eff_node, &VALUE)
-        {
-            let units_raw = child_text(eff_node, &UNITS).unwrap_or_default();
-            let units = units_raw.to_ascii_uppercase();
-            let eir =
-                match units.as_str() {
-                    "PERCENT" if val > 1.0 => {
-                        // Value expressed as percent-out-of-100 (e.g. 95 → 95%).
-                        // Divide by 100 before inverting so 100% efficiency yields EIR = 1.0.
-                        // OpenStudio-HPXML (NREL reference implementation) treats Percent
-                        // values as fractions 0–1, but HARES guards against the
-                        // percent-out-of-100 form to be robust to all valid HPXML inputs.
-                        100.0 / val.max(0.01)
-                    }
-                    "PERCENT" => {
-                        // Value is already a fraction (0-1): the conventional HPXML form.
-                        1.0 / val.max(0.01)
-                    }
-                    // AFUE is always a fraction (0–1). Absent units default to fraction
-                    // form per HPXML convention.
-                    "AFUE" | "" => 1.0 / val.max(0.01),
-                    // COP is already a COP; EIR = 1/COP.
-                    "COP" => 1.0 / val.max(0.01),
-                    // HSPF and HSPF2 are seasonal metrics valid per the HPXML XSD
-                    // HeatingEfficiencyUnits_simple type, but they do not apply to a
-                    // backup resistance or gas strip. Reject loudly.
-                    "HSPF" | "HSPF2" => {
-                        return Err(HpxmlError::Parse(format!(
-                            "BackupAnnualHeatingEfficiency: '{units_raw}' is a seasonal metric, \
-                             not supported for backup heating"
-                        ).into()));
-                    }
-                    _ => {
-                        return Err(HpxmlError::Parse(
-                            format!(
-                                "BackupAnnualHeatingEfficiency: unrecognized or unsupported units \
-                             '{units_raw}'"
-                            )
-                            .into(),
-                        ));
-                    }
-                };
-            params.insert("backup_eir".to_string(), json!(eir));
-        }
+        insert_backup_eir(&mut params, &system)?;
         if let Some(fuel) = child_text(heat_pump, &BACKUP_SYSTEM_FUEL) {
             params.insert("backup_fuel".to_string(), Value::String(fuel));
         }
@@ -2713,7 +2699,7 @@ pub(super) fn resolve_hvac(
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
-        insert_autosizing_params(&mut params, heat_pump, true, true, true);
+        insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
         for (k, v) in &setpoint_params {
             params.insert(k.clone(), v.clone());
         }
@@ -2971,41 +2957,30 @@ fn canonical_hvac_cooling_name(
     Ok(name.to_string())
 }
 
-fn insert_capacity_kbtu_h(
-    params: &mut Map<String, Value>,
-    node: &XmlNode,
-    element: &'static super::elements::HpxmlElement,
-) {
-    if let Some(cap) = child_f64(node, element) {
-        params.insert(
-            format!("{}_kbtu_h", element.name.to_ascii_lowercase()),
-            json!(conv::power_btu_h_to_kbtu_h(cap)),
-        );
-    }
-}
-
-fn insert_capacity_w(
-    params: &mut Map<String, Value>,
-    node: &XmlNode,
-    element: &'static super::elements::HpxmlElement,
-    key: &str,
-) {
-    if let Some(cap_btu_h) = child_f64(node, element) {
-        params.insert(key.to_string(), json!(conv::power_btu_h_to_w(cap_btu_h)));
-    } else {
-        // Mark for autosizing: capacity was omitted from HPXML.
-        // The dwelling builder will back-calculate the required capacity
-        // from the building envelope model and design weather conditions.
-        // No placeholder is inserted — the absent capacity triggers a loud
-        // error in the typed-config builder, which the resolver catches when
-        // autosizing is flagged and assigns None typed_config until autosizing
-        // computes the real capacity.
-        let autosize_key = if key.contains("heating") {
-            "autosize_heating"
-        } else {
-            "autosize_cooling"
-        };
-        params.insert(autosize_key.to_string(), json!(true));
+/// Store an extracted primary capacity in SI watts under `key`, or mark the
+/// axis for autosizing when the HPXML omitted it. The scoped reader has
+/// already rejected a malformed or non-finite value or an unrecognised unit,
+/// so a present capacity is always a finite wattage here.
+fn insert_capacity_param(params: &mut Map<String, Value>, capacity_w: Option<f64>, key: &str) {
+    match capacity_w {
+        Some(capacity_w) => {
+            params.insert(key.to_string(), json!(capacity_w));
+        }
+        None => {
+            // Mark for autosizing: capacity was omitted from HPXML.
+            // The dwelling builder will back-calculate the required capacity
+            // from the building envelope model and design weather conditions.
+            // No placeholder is inserted: the absent capacity triggers a loud
+            // error in the typed-config builder, which the resolver catches when
+            // autosizing is flagged and assigns None typed_config until autosizing
+            // computes the real capacity.
+            let autosize_key = if key.contains("heating") {
+                "autosize_heating"
+            } else {
+                "autosize_cooling"
+            };
+            params.insert(autosize_key.to_string(), json!(true));
+        }
     }
 }
 
@@ -3024,7 +2999,7 @@ fn insert_autosizing_params(
     has_heating: bool,
     has_cooling: bool,
     has_backup: bool,
-) {
+) -> Result<(), HpxmlError> {
     // Helper: read a factor from direct child, then extension child.
     // Direct children take precedence (HPXML 4.x schema native location).
     let read_factor = |params: &mut Map<String, Value>,
@@ -3066,7 +3041,7 @@ fn insert_autosizing_params(
     // Parse `<AutosizingLimits>` specifying min/max capacity bounds.
     // Supports direct child and extension child.
     // Child element names match the OpenStudio-HPXML convention:
-    // `<MinCapacity>` and `<MaxCapacity>` (value in Btu/h).
+    // `<MinCapacity>` and `<MaxCapacity>` (power, default Btu/h).
     let limits_node = node.child(&AUTOSIZING_LIMITS).or_else(|| {
         node.child(&EXTENSION)
             .and_then(|ext| ext.child(&AUTOSIZING_LIMITS))
@@ -3075,67 +3050,261 @@ fn insert_autosizing_params(
     if let Some(limits) = limits_node {
         let insert_limit = |params: &mut Map<String, Value>,
                             child_element: &'static super::elements::HpxmlElement,
-                            key: &str| {
-            if let Some(val_btu_h) = child_f64(limits, child_element) {
-                params.insert(key.to_string(), json!(conv::power_btu_h_to_w(val_btu_h)));
+                            key: &str|
+         -> Result<(), HpxmlError> {
+            if let Some(capacity_w) =
+                parse_value_with_units(limits.child(child_element), ValueKind::Power)?
+            {
+                params.insert(key.to_string(), json!(capacity_w));
             }
+            Ok(())
         };
 
         if has_heating {
-            insert_limit(params, &MIN_CAPACITY, "autosize_heating_min_w");
-            insert_limit(params, &MAX_CAPACITY, "autosize_heating_max_w");
+            insert_limit(params, &MIN_CAPACITY, "autosize_heating_min_w")?;
+            insert_limit(params, &MAX_CAPACITY, "autosize_heating_max_w")?;
         }
         if has_cooling {
-            insert_limit(params, &MIN_CAPACITY, "autosize_cooling_min_w");
-            insert_limit(params, &MAX_CAPACITY, "autosize_cooling_max_w");
+            insert_limit(params, &MIN_CAPACITY, "autosize_cooling_min_w")?;
+            insert_limit(params, &MAX_CAPACITY, "autosize_cooling_max_w")?;
         }
+    }
+    Ok(())
+}
+
+/// Map one system's extracted efficiency ratings for one axis onto the
+/// parameter keys the typed config builders consume.
+///
+/// The scoped reader has already resolved standard-over-legacy precedence and
+/// collected every `Annual*Efficiency` entry, so this step only folds the `*2`
+/// transition metrics onto their legacy base, applies the equipment-specific
+/// cooling conversions, and routes each metric to its channel. A `CEER` rating
+/// is a room-AC metric: it converts through `CEER * 1.01` with a warning on a
+/// room AC and is rejected on every other cooling system.
+fn insert_efficiency_params(
+    params: &mut Map<String, Value>,
+    system: &HvacSystem,
+    channel: EfficiencyChannel,
+    is_ductless: bool,
+    equipment_name: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), HpxmlError> {
+    let ratings: Vec<&HvacEfficiency> = system
+        .efficiencies
+        .iter()
+        .filter(|rating| rating.channel == channel)
+        .collect();
+    if ratings.is_empty() {
+        return Ok(());
+    }
+    if equipment_name != "Room AC"
+        && ratings
+            .iter()
+            .any(|rating| rating.metric == EfficiencyMetric::Ceer)
+    {
+        return Err(HpxmlError::InvalidField {
+            path: match system.kind {
+                HvacSystemKind::HeatPump => "HeatPump/AnnualCoolingEfficiency",
+                _ => "CoolingSystem/AnnualCoolingEfficiency",
+            },
+            system_kind: system.kind.label(),
+            system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
+            value_received: EfficiencyMetric::Ceer.unit_label().to_string(),
+            reason: "CEER applies only to room air conditioners; central and \
+                     mini-split equipment must state SEER, EER, kW/ton, or COP",
+        });
+    }
+
+    // Read every metric into its own slot first, then resolve the effective
+    // value with an order-independent precedence. A `*2` transition metric
+    // wins over its legacy base, an explicit EER/EER2 wins over `kW/ton` and a
+    // cooling COP, and CEER is only the room-AC fallback.
+    let mut seer = None;
+    let mut seer2 = None;
+    let mut eer = None;
+    let mut eer2 = None;
+    let mut ceer = None;
+    let mut kw_per_ton = None;
+    let mut cop_cooling = None;
+    let mut hspf = None;
+    let mut hspf2 = None;
+    let mut afue = None;
+    let mut cop_heating = None;
+    let mut percent = None;
+    for rating in &ratings {
+        let value = convert_rating(rating.metric, rating.value, is_ductless);
+        match rating.metric {
+            EfficiencyMetric::Seer => seer = Some(value),
+            EfficiencyMetric::Seer2 => seer2 = Some(value),
+            EfficiencyMetric::Eer => eer = Some(value),
+            EfficiencyMetric::Eer2 => eer2 = Some(value),
+            EfficiencyMetric::Ceer => ceer = Some(value * CEER_TO_EER_FACTOR),
+            EfficiencyMetric::KwPerTon => {
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(HpxmlError::InvalidField {
+                        path: match system.kind {
+                            HvacSystemKind::HeatPump => "HeatPump/AnnualCoolingEfficiency",
+                            _ => "CoolingSystem/AnnualCoolingEfficiency",
+                        },
+                        system_kind: system.kind.label(),
+                        system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
+                        value_received: format!("{value} kW/ton"),
+                        reason: "kW/ton efficiency must be finite and greater than 0",
+                    });
+                }
+                kw_per_ton = Some(12.0 / value);
+            }
+            EfficiencyMetric::Hspf => hspf = Some(value),
+            EfficiencyMetric::Hspf2 => hspf2 = Some(value),
+            EfficiencyMetric::Afue => afue = Some(value),
+            EfficiencyMetric::Percent => percent = Some(value),
+            EfficiencyMetric::Cop => {
+                if channel == EfficiencyChannel::Cooling {
+                    cop_cooling = Some(value * BTU_PER_HR_PER_W);
+                } else {
+                    cop_heating = Some(value);
+                }
+            }
+        }
+    }
+    let seer = seer2.or(seer);
+    let hspf = hspf2.or(hspf);
+    let cop = cop_heating;
+    let mut eer = eer2.or(eer).or(kw_per_ton).or(cop_cooling);
+    if eer.is_none()
+        && let Some(ceer_eer) = ceer
+    {
+        warnings.push(Warning::new(
+            "hpxml",
+            format!(
+                "Room AC '{}' states CEER without EER/EER2; converted to EER as \
+                 CEER * {CEER_TO_EER_FACTOR}. CEER folds standby and off-mode power into \
+                 the rating, so the converted \
+                 EER slightly overstates full-load efficiency.",
+                system.id.as_deref().unwrap_or("unknown"),
+            ),
+        ));
+        eer = Some(ceer_eer);
+    }
+
+    for (key, value) in [
+        ("efficiency_seer", seer),
+        ("efficiency_eer", eer),
+        ("efficiency_hspf", hspf),
+        ("efficiency_afue", afue),
+        ("efficiency_cop", cop),
+    ] {
+        if let Some(value) = value {
+            params.insert(key.to_string(), json!(value));
+        }
+    }
+
+    // The generic channel carries the system's primary stated metric for the
+    // ideal-HVAC heating input and the speed and startup-degradation fallbacks.
+    // A standard `Annual*Efficiency` entry is primary; a legacy direct child is
+    // the fallback only when no standard entry exists on the axis.
+    let primary = ratings
+        .iter()
+        .find(|rating| !rating.is_legacy_direct)
+        .or_else(|| ratings.first());
+    if let Some(primary) = primary {
+        let canonical = match primary.metric {
+            EfficiencyMetric::Seer | EfficiencyMetric::Seer2 => seer.map(|v| ("SEER", v)),
+            EfficiencyMetric::Eer
+            | EfficiencyMetric::Eer2
+            | EfficiencyMetric::KwPerTon
+            | EfficiencyMetric::Ceer => eer.map(|v| ("EER", v)),
+            EfficiencyMetric::Hspf | EfficiencyMetric::Hspf2 => hspf.map(|v| ("HSPF", v)),
+            EfficiencyMetric::Afue => afue.map(|v| ("AFUE", v)),
+            EfficiencyMetric::Percent => percent.map(|v| ("PERCENT", v)),
+            EfficiencyMetric::Cop => {
+                if channel == EfficiencyChannel::Cooling {
+                    eer.map(|v| ("EER", v))
+                } else {
+                    cop.map(|v| ("COP", v))
+                }
+            }
+        };
+        if let Some((units, value)) = canonical {
+            let (value_key, units_key) = if channel == EfficiencyChannel::Cooling {
+                ("cooling_efficiency", "cooling_efficiency_units")
+            } else {
+                ("heating_efficiency", "heating_efficiency_units")
+            };
+            params.insert(units_key.to_string(), Value::String(units.to_string()));
+            params.insert(value_key.to_string(), json!(value));
+        }
+    }
+    Ok(())
+}
+
+/// Compute the backup heating EIR from the extracted
+/// `BackupAnnualHeatingEfficiency` rating. The scoped reader has already
+/// rejected seasonal and unrecognized units with `HpxmlError::InvalidField`, so
+/// this step only folds a `Percent` fraction and inverts a positive efficiency.
+fn insert_backup_eir(
+    params: &mut Map<String, Value>,
+    system: &HvacSystem,
+) -> Result<(), HpxmlError> {
+    let Some(rating) = system
+        .efficiencies
+        .iter()
+        .find(|rating| rating.channel == EfficiencyChannel::BackupHeating)
+    else {
+        return Ok(());
+    };
+    let efficiency = match rating.metric {
+        EfficiencyMetric::Percent => percent_to_fraction(rating.value),
+        EfficiencyMetric::Afue | EfficiencyMetric::Cop => rating.value,
+        // Unreachable through the reader's channel gate, which admits only
+        // Percent, AFUE, and COP on the backup channel.
+        _ => {
+            return Err(HpxmlError::InvalidField {
+                path: "HeatPump/BackupAnnualHeatingEfficiency",
+                system_kind: system.kind.label(),
+                system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
+                value_received: rating.metric.unit_label().to_string(),
+                reason: "backup heating efficiency must be Percent, AFUE, or COP",
+            });
+        }
+    };
+    if !efficiency.is_finite() || efficiency <= 0.0 {
+        return Err(HpxmlError::InvalidField {
+            path: "HeatPump/BackupAnnualHeatingEfficiency",
+            system_kind: system.kind.label(),
+            system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
+            value_received: format!("{}", rating.value),
+            reason: "backup heating efficiency must be positive before inversion to EIR",
+        });
+    }
+    params.insert("backup_eir".to_string(), json!(1.0 / efficiency));
+    Ok(())
+}
+
+/// The `*2` transition and `Percent` conversion of one rating, keeping the
+/// metric for the caller's axis routing.
+fn convert_rating(metric: EfficiencyMetric, value: f64, is_ductless: bool) -> f64 {
+    normalize_efficiency_units(metric.unit_label(), value, is_ductless).1
+}
+
+fn seer2_to_seer_factor(is_ductless: bool) -> f64 {
+    if is_ductless {
+        1.0
+    } else {
+        SEER2_TO_SEER_FACTOR
     }
 }
 
-fn insert_annual_efficiency(
-    params: &mut Map<String, Value>,
-    node: &XmlNode,
-    is_heating: bool,
-    is_ductless: bool,
-) {
-    let annual_tag: &'static super::elements::HpxmlElement = if is_heating {
-        &ANNUAL_HEATING_EFFICIENCY
+fn hspf2_to_hspf_factor(is_ductless: bool) -> f64 {
+    if is_ductless {
+        HSPF2_TO_HSPF_FACTOR_DUCTLESS
     } else {
-        &ANNUAL_COOLING_EFFICIENCY
-    };
-
-    if let Some(annual) = node.child(annual_tag)
-        && let (Some(units), Some(value)) = (child_text(annual, &UNITS), child_f64(annual, &VALUE))
-    {
-        let (normalized_units, normalized_value) =
-            normalize_efficiency_units(&units, value, is_ductless);
-        params.insert(
-            if is_heating {
-                "heating_efficiency_units".to_string()
-            } else {
-                "cooling_efficiency_units".to_string()
-            },
-            Value::String(normalized_units),
-        );
-        params.insert(
-            if is_heating {
-                "heating_efficiency".to_string()
-            } else {
-                "cooling_efficiency".to_string()
-            },
-            json!(normalized_value),
-        );
+        HSPF2_TO_HSPF_FACTOR
     }
+}
 
-    for element in [&SEER, &SEER_2, &EER, &EER_2, &HSPF, &HSPF_2, &AFUE, &COP] {
-        if let Some(value) = child_f64(node, element) {
-            let (units, normalized) = normalize_efficiency_units(element.name, value, is_ductless);
-            params.insert(
-                format!("efficiency_{}", units.to_ascii_lowercase()),
-                json!(normalized),
-            );
-        }
-    }
+fn percent_to_fraction(value: f64) -> f64 {
+    if value > 1.0 { value / 100.0 } else { value }
 }
 
 fn normalize_efficiency_units(units: &str, value: f64, is_ductless: bool) -> (String, f64) {
@@ -3143,20 +3312,23 @@ fn normalize_efficiency_units(units: &str, value: f64, is_ductless: bool) -> (St
         // Ductless/mini-split units: the AHRI 210/240-2023 test-procedure change
         // primarily affects external static pressure in ducted systems. Ductless
         // SEER2 = SEER (factor 1.0) per RESNET MINHERS Addendum 71f.
-        "SEER2" if is_ductless => ("SEER".to_string(), value),
-        "SEER2" => ("SEER".to_string(), value * SEER2_TO_SEER_FACTOR),
+        "SEER2" => (
+            "SEER".to_string(),
+            value * seer2_to_seer_factor(is_ductless),
+        ),
         // Ductless HSPF2→HSPF ratio ≈ 0.90 (≈10% reduction) per MINHERS Addendum 71f,
         // milder than the ducted 0.85 because ductless units have no external static
         // pressure duct penalty.
-        "HSPF2" if is_ductless => ("HSPF".to_string(), value * HSPF2_TO_HSPF_FACTOR_DUCTLESS),
-        "HSPF2" => ("HSPF".to_string(), value * HSPF2_TO_HSPF_FACTOR),
+        "HSPF2" => (
+            "HSPF".to_string(),
+            value * hspf2_to_hspf_factor(is_ductless),
+        ),
         "EER2" => ("EER".to_string(), value * EER2_TO_EER_FACTOR),
         // PERCENT values in HPXML are conventionally fractions (0–1), but some
         // sources supply percent-out-of-100 form. Normalize to fraction 0–1 by
         // dividing values > 1.0 by 100. Values ≤ 1.0 (including exactly 1.0)
         // are already in fraction form — 1.0 is unambiguous (100% = 1.0).
-        "PERCENT" if value > 1.0 => ("PERCENT".to_string(), value / 100.0),
-        "PERCENT" => ("PERCENT".to_string(), value),
+        "PERCENT" => ("PERCENT".to_string(), percent_to_fraction(value)),
         "SEER" | "EER" | "HSPF" | "AFUE" | "COP" => (units.trim().to_ascii_uppercase(), value),
         other => (other.to_string(), value),
     }
@@ -7003,7 +7175,7 @@ mod tests {
         );
     }
 
-    // ---- BackupAnnualHeatingEfficiency Units element ignored ----
+    // ---- BackupAnnualHeatingEfficiency unit handling ----
 
     /// Helper: build a minimal HeatPump XML fragment with the given backup efficiency
     /// units and value, run resolve_hvac, and return the `backup_eir` from the heater
@@ -7170,13 +7342,14 @@ mod tests {
         Ok(heater.parameters.get("backup_eir").and_then(Value::as_f64))
     }
 
-    /// Unrecognized units (e.g. "Joules") must produce a loud parse error, not a silent default.
+    /// Unrecognized units (e.g. "Joules") must produce a loud invalid-field error, not a
+    /// silent default.
     #[test]
-    fn backup_eir_unknown_units_produces_parse_error() {
+    fn backup_eir_unknown_units_produces_invalid_field() {
         let err = resolve_backup_eir_result("Joules", 1.0).unwrap_err();
         assert!(
-            matches!(err, HpxmlError::Parse(_)),
-            "unrecognized units must produce HpxmlError::Parse, got {err:?}"
+            matches!(err, HpxmlError::InvalidField { .. }),
+            "unrecognized units must produce HpxmlError::InvalidField, got {err:?}"
         );
         let msg = err.to_string();
         assert!(
@@ -7187,13 +7360,13 @@ mod tests {
 
     /// HSPF and HSPF2 are valid HeatingEfficiencyUnits per the HPXML XSD, but are seasonal
     /// metrics that do not apply to a backup resistance or gas strip. They must be rejected
-    /// with a loud parse error.
+    /// with a loud invalid-field error.
     #[test]
     fn backup_eir_hspf_rejected_for_backup_strip() {
         let err = resolve_backup_eir_result("HSPF", 8.5).unwrap_err();
         assert!(
-            matches!(err, HpxmlError::Parse(_)),
-            "HSPF for backup must produce HpxmlError::Parse, got {err:?}"
+            matches!(err, HpxmlError::InvalidField { .. }),
+            "HSPF for backup must produce HpxmlError::InvalidField, got {err:?}"
         );
         let msg = err.to_string();
         assert!(
@@ -7793,5 +7966,687 @@ mod tests {
             text: String::new(),
             children,
         }
+    }
+
+    // ---- Units-aware capacity routing ----
+
+    /// Resolve HVAC specs from a `<Systems>` fragment wrapped in the minimal
+    /// building skeleton, returning the resolver's result.
+    fn resolve_systems(systems: &str) -> Result<Vec<EquipmentSpec>, HpxmlError> {
+        resolve_systems_with_warnings(systems).map(|(specs, _)| specs)
+    }
+
+    fn gas_furnace_systems(capacity_element: &str) -> String {
+        format!(
+            r#"<HVAC><HeatingSystem>
+                <SystemIdentifier id="hs1"/>
+                <HeatingSystemType><Furnace/></HeatingSystemType>
+                <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                {capacity_element}
+                <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+            </HeatingSystem></HVAC>"#
+        )
+    }
+
+    fn gas_furnace_capacity_w(specs: &[EquipmentSpec]) -> f64 {
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Gas Furnace")
+            .expect("Gas Furnace spec");
+        let cfg: GasFurnaceConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("GasFurnaceConfig");
+        cfg.capacity_w
+    }
+
+    #[test]
+    fn heating_capacity_declared_units_are_converted_to_watts() {
+        for (units, value, expected_w) in [
+            ("W", "18000", 18_000.0),
+            ("kW", "18", 18_000.0),
+            ("kBtu/h", "18", 5_275.279_26),
+            ("Btu/h", "18000", 5_275.279_26),
+        ] {
+            let systems = gas_furnace_systems(&format!(
+                "<HeatingCapacity units=\"{units}\">{value}</HeatingCapacity>"
+            ));
+            let specs = resolve_systems(&systems).expect("valid capacity resolves");
+            let cap_w = gas_furnace_capacity_w(&specs);
+            assert!(
+                (cap_w - expected_w).abs() < 0.01,
+                "units={units} value={value} must resolve to {expected_w} W, got {cap_w}"
+            );
+        }
+    }
+
+    #[test]
+    fn cooling_capacity_declared_units_are_converted_to_watts() {
+        let systems = r#"<HVAC><CoolingSystem>
+                <SystemIdentifier id="cs1"/>
+                <CoolingSystemType>central air conditioner</CoolingSystemType>
+                <CoolingCapacity units="kW">7</CoolingCapacity>
+                <AnnualCoolingEfficiency><Units>SEER2</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+            </CoolingSystem></HVAC>"#;
+        let specs = resolve_systems(systems).expect("valid cooling capacity resolves");
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Air Conditioner")
+            .expect("Air Conditioner spec");
+        let cfg: CentralAirConditionerConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("CentralAirConditionerConfig");
+        assert_eq!(
+            cfg.capacity_w, 7_000.0,
+            "CoolingCapacity 7 kW must be read as 7000 W"
+        );
+    }
+
+    #[test]
+    fn heating_capacity_without_units_stays_bit_exact_btu_h() {
+        let systems = gas_furnace_systems("<HeatingCapacity>36000</HeatingCapacity>");
+        let specs = resolve_systems(&systems).expect("valid capacity resolves");
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Gas Furnace")
+            .expect("Gas Furnace spec");
+        let cap_w = spec.parameters["heating_capacity_w"]
+            .as_f64()
+            .expect("capacity");
+        assert_eq!(cap_w, conv::power_btu_h_to_w(36_000.0));
+    }
+
+    #[test]
+    fn malformed_heating_capacity_is_an_error_not_autosizing() {
+        for text in ["abc", "NaN"] {
+            let systems =
+                gas_furnace_systems(&format!("<HeatingCapacity>{text}</HeatingCapacity>"));
+            let err = resolve_systems(&systems)
+                .expect_err("a present but malformed capacity must fail, not autosize");
+            assert!(
+                matches!(err, HpxmlError::Parse(_)),
+                "capacity text {text:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_capacity_unit_is_an_error() {
+        let systems = gas_furnace_systems("<HeatingCapacity units=\"ton\">3</HeatingCapacity>");
+        let err = resolve_systems(&systems).expect_err("an ambiguous unit must fail, not autosize");
+        assert!(
+            matches!(err, HpxmlError::UnrecognisedUnit { .. }),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn malformed_capacity_on_a_second_system_is_caught() {
+        let systems = r#"<HVAC>
+                <HeatingSystem>
+                    <SystemIdentifier id="hs1"/>
+                    <HeatingSystemType><Furnace/></HeatingSystemType>
+                    <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                    <HeatingCapacity>36000</HeatingCapacity>
+                    <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+                </HeatingSystem>
+                <HeatingSystem>
+                    <SystemIdentifier id="hs2"/>
+                    <HeatingSystemType><Furnace/></HeatingSystemType>
+                    <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                    <HeatingCapacity>not-a-number</HeatingCapacity>
+                    <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+                </HeatingSystem>
+            </HVAC>"#;
+        let err = resolve_systems(systems)
+            .expect_err("the second system's malformed capacity must be caught");
+        assert!(matches!(err, HpxmlError::Parse(_)), "got: {err}");
+    }
+
+    #[test]
+    fn autosizing_limit_capacity_units_are_converted_to_watts() {
+        let systems = r#"<HVAC><HeatingSystem>
+                <SystemIdentifier id="hs1"/>
+                <HeatingSystemType><Furnace/></HeatingSystemType>
+                <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+                <AutosizingLimits>
+                    <MinCapacity units="W">5000</MinCapacity>
+                    <MaxCapacity units="kW">20</MaxCapacity>
+                </AutosizingLimits>
+            </HeatingSystem></HVAC>"#;
+        let specs = resolve_systems(systems).expect("an autosized furnace stays pending");
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Gas Furnace")
+            .expect("Gas Furnace spec");
+        assert!(
+            spec.typed_config.is_none(),
+            "an absent capacity leaves the typed config pending autosizing"
+        );
+        assert_eq!(
+            spec.parameters["autosize_heating_min_w"].as_f64(),
+            Some(5_000.0)
+        );
+        assert_eq!(
+            spec.parameters["autosize_heating_max_w"].as_f64(),
+            Some(20_000.0)
+        );
+    }
+
+    fn heat_pump_systems(extra: &str) -> String {
+        format!(
+            r#"<HVAC><HVACPlant><HeatPump>
+                <SystemIdentifier id="hp1"/>
+                <HeatPumpType>air-to-air</HeatPumpType>
+                <HeatPumpFuel>electricity</HeatPumpFuel>
+                <HeatingCapacity>36000</HeatingCapacity>
+                <CoolingCapacity>36000</CoolingCapacity>
+                {extra}
+                <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+                <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+                <BackupType>integrated</BackupType>
+                <BackupSystemFuel>electricity</BackupSystemFuel>
+                <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+            </HeatPump></HVACPlant></HVAC>"#
+        )
+    }
+
+    fn heat_pump_heater_config(specs: &[EquipmentSpec]) -> HeatPumpHeaterConfig {
+        let spec = specs
+            .iter()
+            .find(|s| s.name.contains("Heater"))
+            .expect("heat-pump heater spec");
+        spec.typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("HeatPumpHeaterConfig")
+    }
+
+    #[test]
+    fn minimum_capacity_units_scale_the_compressor_fraction() {
+        // 3 kW of 36000 Btu/h (10550.56 W) is 0.284; read as Btu/h it would
+        // be 879 W and clamp to the 0.1 floor, so the units are observable.
+        let systems = heat_pump_systems("<MinimumCapacity units=\"kW\">3</MinimumCapacity>");
+        let specs = resolve_systems(&systems).expect("valid heat pump resolves");
+        let cfg = heat_pump_heater_config(&specs);
+        let frac = cfg.common.min_compressor_fraction.expect("min fraction");
+        assert!(
+            (frac - 3_000.0 / conv::power_btu_h_to_w(36_000.0)).abs() < 1e-9,
+            "MinimumCapacity 3 kW must be read as 3000 W, got fraction {frac}"
+        );
+    }
+
+    #[test]
+    fn heating_capacity_17f_units_scale_the_capacity_ratio() {
+        let systems =
+            heat_pump_systems("<HeatingCapacity17F units=\"W\">5000</HeatingCapacity17F>");
+        let specs = resolve_systems(&systems).expect("valid heat pump resolves");
+        let cfg = heat_pump_heater_config(&specs);
+        let ratio = cfg.capacity_ratio_at_17f.expect("17F ratio");
+        assert!(
+            (ratio - 5_000.0 / conv::power_btu_h_to_w(36_000.0)).abs() < 1e-9,
+            "HeatingCapacity17F 5000 W must be read as 5000 W, got ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn backup_heating_capacity_units_are_converted_to_watts() {
+        let systems =
+            heat_pump_systems("<BackupHeatingCapacity units=\"kW\">5</BackupHeatingCapacity>");
+        let specs = resolve_systems(&systems).expect("valid heat pump resolves");
+        let cfg = heat_pump_heater_config(&specs);
+        assert_eq!(
+            cfg.common.backup_capacity_w,
+            Some(5_000.0),
+            "BackupHeatingCapacity 5 kW must be read as 5000 W"
+        );
+    }
+
+    #[test]
+    fn zero_backup_heating_capacity_reaches_the_typed_config() {
+        let systems = heat_pump_systems("<BackupHeatingCapacity>0</BackupHeatingCapacity>");
+        let specs = resolve_systems(&systems).expect("an explicit zero backup capacity resolves");
+        let heater = specs
+            .iter()
+            .find(|spec| spec.name == "ASHP Heater")
+            .expect("ASHP Heater spec");
+        assert!(
+            !heater.parameters.contains_key("autosize_backup"),
+            "an explicit zero must not be treated as an omitted capacity"
+        );
+        assert_eq!(
+            heat_pump_heater_config(&specs).common.backup_capacity_w,
+            Some(0.0),
+            "the typed heater must retain the declared zero backup capacity"
+        );
+    }
+
+    #[test]
+    fn malformed_backup_heating_capacity_is_an_error_not_autosizing() {
+        let systems = heat_pump_systems("<BackupHeatingCapacity>NaN</BackupHeatingCapacity>");
+        let err = resolve_systems(&systems)
+            .expect_err("a malformed backup capacity must fail, not autosize");
+        assert!(matches!(err, HpxmlError::Parse(_)), "got: {err}");
+    }
+
+    // ---- Efficiency precedence and unit conversion in resolution ----
+
+    /// Resolve a `<Systems>` fragment and return both the specs and the
+    /// warnings the resolver collected.
+    fn resolve_systems_with_warnings(
+        systems: &str,
+    ) -> Result<(Vec<EquipmentSpec>, Vec<Warning>), HpxmlError> {
+        let xml = format!(
+            r#"<HPXML><Building><BuildingDetails>
+                <Systems>{systems}</Systems>
+            </BuildingDetails></Building></HPXML>"#
+        );
+        let root = parse_xml_document(&xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist")
+            .clone();
+        let mut building = empty_building(vec![conditioned_zone()]);
+        building.details_xml = details;
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        resolve_hvac(
+            &building,
+            None,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut warnings,
+        )?;
+        Ok((specs, warnings))
+    }
+
+    fn cooling_systems(inner: &str) -> String {
+        format!(
+            r#"<HVAC><CoolingSystem>
+                <SystemIdentifier id="cs1"/>
+                {inner}
+            </CoolingSystem></HVAC>"#
+        )
+    }
+
+    fn spec_params<'a>(specs: &'a [EquipmentSpec], name: &str) -> &'a Map<String, Value> {
+        &specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .unwrap_or_else(|| panic!("missing spec {name}"))
+            .parameters
+    }
+
+    /// The standard `AnnualCoolingEfficiency` must win over a legacy direct
+    /// `SEER2` child when the resolver reads the system's rating.
+    #[test]
+    fn annual_efficiency_takes_precedence_over_legacy_direct_child_in_resolution() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>SEER2</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+               <SEER2>22.0</SEER2>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid cooling system resolves");
+        let seer = spec_params(&specs, "Air Conditioner")["efficiency_seer"]
+            .as_f64()
+            .expect("SEER");
+        let expected = 15.0 / 0.95;
+        assert!(
+            (seer - expected).abs() < 1e-9,
+            "the standard SEER2 must win over the legacy direct child: expected {expected}, got {seer}"
+        );
+    }
+
+    /// `AnnualCoolingEfficiency` is `maxOccurs="unbounded"`; distinct metrics
+    /// on one system all reach the parameter channels.
+    #[test]
+    fn multi_entry_annual_efficiency_keeps_distinct_metrics_in_resolution() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>EER</Units><Value>11.0</Value></AnnualCoolingEfficiency>
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid cooling system resolves");
+        let params = spec_params(&specs, "Air Conditioner");
+        assert_eq!(params["efficiency_eer"].as_f64(), Some(11.0));
+        assert_eq!(params["efficiency_seer"].as_f64(), Some(16.0));
+    }
+
+    /// A transition-era pair resolves with the newer `SEER2` metric winning.
+    #[test]
+    fn transition_pair_prefers_seer2_in_resolution() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+               <AnnualCoolingEfficiency><Units>SEER2</Units><Value>14.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid cooling system resolves");
+        let seer = spec_params(&specs, "Air Conditioner")["efficiency_seer"]
+            .as_f64()
+            .expect("SEER");
+        assert!(
+            (seer - 14.0 / 0.95).abs() < 1e-9,
+            "SEER2 must take precedence over SEER, got {seer}"
+        );
+    }
+
+    /// A cooling-only mini-split is ductless, so its `SEER2` is not converted.
+    #[test]
+    fn cooling_only_mini_split_seer2_uses_ductless_factor() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>mini-split</CoolingSystemType>
+               <CoolingCapacity>12000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>SEER2</Units><Value>14.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid mini-split resolves");
+        let seer = spec_params(&specs, "MSHP Cooler")["efficiency_seer"]
+            .as_f64()
+            .expect("SEER");
+        assert!(
+            (seer - 14.0).abs() < 1e-9,
+            "a ductless SEER2 must pass through unchanged, got {seer}"
+        );
+    }
+
+    /// A room AC's `CEER` converts to EER through the 1.01 factor and warns
+    /// that standby and off-mode power are folded into the rating.
+    #[test]
+    fn room_ac_ceer_converts_to_eer_with_warning() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>room air conditioner</CoolingSystemType>
+               <CoolingCapacity>12000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>CEER</Units><Value>11.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let (specs, warnings) =
+            resolve_systems_with_warnings(&systems).expect("valid room AC resolves");
+        let eer = spec_params(&specs, "Room AC")["efficiency_eer"]
+            .as_f64()
+            .expect("EER");
+        let expected = 11.0 * 1.01;
+        assert!(
+            (eer - expected).abs() < 1e-9,
+            "CEER 11 must convert to EER {expected}, got {eer}"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the CEER conversion must warn: {warnings:?}"
+        );
+        assert!(
+            warnings[0].message.contains("CEER"),
+            "the warning must name CEER: {}",
+            warnings[0].message
+        );
+    }
+
+    /// An explicit `EER` or `EER2` on a room AC takes precedence over
+    /// `CEER`, and the conversion warning is not emitted.
+    #[test]
+    fn room_ac_ceer_prefers_explicit_eer_family() {
+        for (units, value, expected_eer) in [
+            ("EER", 10.5, 10.5),
+            ("EER2", 10.0, 10.0 * EER2_TO_EER_FACTOR),
+        ] {
+            let systems = cooling_systems(&format!(
+                r#"<CoolingSystemType>room air conditioner</CoolingSystemType>
+                   <CoolingCapacity>12000</CoolingCapacity>
+                   <AnnualCoolingEfficiency><Units>{units}</Units><Value>{value}</Value></AnnualCoolingEfficiency>
+                   <AnnualCoolingEfficiency><Units>CEER</Units><Value>11.0</Value></AnnualCoolingEfficiency>"#
+            ));
+            let (specs, warnings) =
+                resolve_systems_with_warnings(&systems).expect("valid room AC resolves");
+            let eer = spec_params(&specs, "Room AC")["efficiency_eer"]
+                .as_f64()
+                .expect("EER");
+            assert!(
+                (eer - expected_eer).abs() < 1e-12,
+                "explicit {units} must win over CEER: expected {expected_eer}, got {eer}"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .all(|warning| !warning.message.contains("CEER")),
+                "explicit {units} must suppress the CEER conversion warning: {warnings:?}"
+            );
+        }
+    }
+
+    /// `CEER` is a room-AC metric and is rejected on central equipment.
+    #[test]
+    fn ceer_on_central_ac_is_rejected() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>CEER</Units><Value>11.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let err = resolve_systems(&systems).expect_err("CEER on a central AC must be rejected");
+        assert!(matches!(err, HpxmlError::InvalidField { .. }), "got: {err}");
+    }
+
+    /// `kW/ton` converts to EER as `EER = 12 / value`.
+    #[test]
+    fn cooling_kw_per_ton_converts_to_eer() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>kW/ton</Units><Value>0.8</Value></AnnualCoolingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid cooling system resolves");
+        let eer = spec_params(&specs, "Air Conditioner")["efficiency_eer"]
+            .as_f64()
+            .expect("EER");
+        assert!(
+            (eer - 15.0).abs() < 1e-9,
+            "kW/ton 0.8 must convert to EER 15.0, got {eer}"
+        );
+    }
+
+    /// Zero or negative `kW/ton` fails with `InvalidField` before inverting.
+    #[test]
+    fn non_positive_kw_per_ton_is_rejected_with_invalid_field() {
+        for raw in ["0.0", "-0.5"] {
+            let systems = cooling_systems(&format!(
+                r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+                   <CoolingCapacity>36000</CoolingCapacity>
+                   <AnnualCoolingEfficiency><Units>kW/ton</Units><Value>{raw}</Value></AnnualCoolingEfficiency>"#
+            ));
+            let err = resolve_systems(&systems)
+                .expect_err("non-positive kW/ton must fail resolution with InvalidField");
+            assert!(
+                matches!(err, HpxmlError::InvalidField { .. }),
+                "kW/ton {raw} must return InvalidField, got: {err}"
+            );
+        }
+    }
+
+    /// An explicit `EER` wins over `kW/ton` regardless of document order.
+    #[test]
+    fn explicit_eer_wins_over_kw_per_ton_regardless_of_order() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>kW/ton</Units><Value>0.8</Value></AnnualCoolingEfficiency>
+               <AnnualCoolingEfficiency><Units>EER</Units><Value>11.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid cooling system resolves");
+        let eer = spec_params(&specs, "Air Conditioner")["efficiency_eer"]
+            .as_f64()
+            .expect("EER");
+        assert_eq!(eer, 11.0, "explicit EER must win over kW/ton, got {eer}");
+    }
+
+    /// A cooling `COP` converts to EER as `EER = COP * BTU_PER_HR_PER_W`.
+    #[test]
+    fn cooling_cop_converts_to_eer() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>COP</Units><Value>3.5</Value></AnnualCoolingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid cooling system resolves");
+        let eer = spec_params(&specs, "Air Conditioner")["efficiency_eer"]
+            .as_f64()
+            .expect("EER");
+        let expected = 3.5 * BTU_PER_HR_PER_W;
+        assert!(
+            (eer - expected).abs() < 1e-9,
+            "cooling COP 3.5 must convert to EER {expected}, got {eer}"
+        );
+    }
+
+    /// A heat pump rated by cooling COP must carry the converted efficiency
+    /// into the typed cooler's EIR, not just an unused resolver parameter.
+    #[test]
+    fn heat_pump_cooling_cop_reaches_typed_cooling_eir() {
+        let systems = r#"<HVAC><HVACPlant><HeatPump>
+                <SystemIdentifier id="hp-cop"/>
+                <HeatPumpType>air-to-air</HeatPumpType>
+                <HeatPumpFuel>electricity</HeatPumpFuel>
+                <HeatingCapacity>36000</HeatingCapacity>
+                <CoolingCapacity>36000</CoolingCapacity>
+                <CompressorType>single stage</CompressorType>
+                <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+                <AnnualCoolingEfficiency><Units>COP</Units><Value>3.5</Value></AnnualCoolingEfficiency>
+                <BackupType>integrated</BackupType>
+                <BackupSystemFuel>electricity</BackupSystemFuel>
+                <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+                <BackupHeatingCapacity>10000</BackupHeatingCapacity>
+            </HeatPump></HVACPlant></HVAC>"#;
+        let specs = resolve_systems(systems).expect("a COP-rated heat pump resolves");
+        let cooler = specs
+            .iter()
+            .find(|spec| spec.name == "ASHP Cooler")
+            .expect("ASHP Cooler spec");
+        let config: HeatPumpCoolerConfig = cooler
+            .typed_config
+            .as_ref()
+            .expect("typed cooler config")
+            .typed()
+            .expect("HeatPumpCoolerConfig");
+        let cooling_eir = config
+            .common
+            .cooling_eir
+            .expect("the cooling COP must supply the typed cooler's EIR");
+        assert!(
+            (cooling_eir - 1.0 / 3.5).abs() < 1e-12,
+            "cooling COP 3.5 must produce EIR 1/3.5, got {cooling_eir}"
+        );
+    }
+
+    /// A duplicate identical metric on the same axis is rejected with
+    /// `HpxmlError::InvalidField` before any equipment is built.
+    #[test]
+    fn duplicate_annual_efficiency_metric_fails_resolution() {
+        let systems = cooling_systems(
+            r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+               <CoolingCapacity>36000</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>17.0</Value></AnnualCoolingEfficiency>"#,
+        );
+        let err = resolve_systems(&systems).expect_err("a duplicate metric must fail");
+        assert!(matches!(err, HpxmlError::InvalidField { .. }), "got: {err}");
+    }
+
+    /// A channel-mismatched unit (a cooling metric on `AnnualHeatingEfficiency`)
+    /// is rejected with `HpxmlError::InvalidField`.
+    #[test]
+    fn channel_mismatched_annual_efficiency_fails_resolution() {
+        let systems = r#"<HVAC><HeatingSystem>
+            <SystemIdentifier id="hs1"/>
+            <HeatingSystemType><Furnace/></HeatingSystemType>
+            <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+            <HeatingCapacity>36000</HeatingCapacity>
+            <AnnualHeatingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualHeatingEfficiency>
+        </HeatingSystem></HVAC>"#;
+        let err = resolve_systems(systems).expect_err("a channel-mismatched unit must fail");
+        assert!(matches!(err, HpxmlError::InvalidField { .. }), "got: {err}");
+    }
+
+    /// A mini-split heat pump is ductless on both axes, so its `SEER2` passes
+    /// through unchanged while its `HSPF2` uses the milder ductless factor.
+    #[test]
+    fn mini_split_heat_pump_uses_ductless_transition_factors() {
+        let systems = r#"<HVAC><HVACPlant><HeatPump>
+                <SystemIdentifier id="hp1"/>
+                <HeatPumpType>mini-split</HeatPumpType>
+                <HeatPumpFuel>electricity</HeatPumpFuel>
+                <HeatingCapacity>12000</HeatingCapacity>
+                <CoolingCapacity>12000</CoolingCapacity>
+                <AnnualHeatingEfficiency><Units>HSPF2</Units><Value>9.0</Value></AnnualHeatingEfficiency>
+                <AnnualCoolingEfficiency><Units>SEER2</Units><Value>20.0</Value></AnnualCoolingEfficiency>
+            </HeatPump></HVACPlant></HVAC>"#;
+        let specs = resolve_systems(systems).expect("valid mini-split heat pump resolves");
+        let params = spec_params(&specs, "MSHP Heater");
+        let hspf = params["efficiency_hspf"].as_f64().expect("HSPF");
+        assert!(
+            (hspf - 9.0 / 0.90).abs() < 1e-9,
+            "a ductless HSPF2 must use the 1/0.90 factor, got {hspf}"
+        );
+        assert_eq!(
+            params["efficiency_seer"].as_f64(),
+            Some(20.0),
+            "a ductless SEER2 must pass through unchanged"
+        );
+    }
+
+    /// A transition-era heat-pump pair resolves with the newer `HSPF2` winning.
+    #[test]
+    fn heat_pump_transition_pair_prefers_hspf2() {
+        let systems = heat_pump_systems(
+            r#"<AnnualHeatingEfficiency><Units>HSPF2</Units><Value>8.0</Value></AnnualHeatingEfficiency>"#,
+        );
+        let specs = resolve_systems(&systems).expect("valid heat pump resolves");
+        let hspf = spec_params(&specs, "ASHP Heater")["efficiency_hspf"]
+            .as_f64()
+            .expect("HSPF");
+        assert!(
+            (hspf - 8.0 / 0.85).abs() < 1e-9,
+            "HSPF2 must take precedence over HSPF, got {hspf}"
+        );
+    }
+
+    /// A standard low-HSPF rating must drive heating startup degradation;
+    /// the former generic-only channel silently selected the 8.0 fallback.
+    #[test]
+    fn standard_low_hspf_drives_heat_pump_startup_degradation() {
+        let systems = heat_pump_systems("<CompressorType>single stage</CompressorType>")
+            .replace("HSPF</Units><Value>8.5", "HSPF</Units><Value>6.5");
+        let specs = resolve_systems(&systems).expect("valid heat pump resolves");
+        assert_eq!(
+            spec_params(&specs, "ASHP Heater")["startup_cd"].as_f64(),
+            Some(0.20),
+            "HSPF 6.5 must select the low-efficiency single-speed coefficient"
+        );
+    }
+
+    /// A zero backup efficiency is rejected as an invalid field instead of
+    /// being masked by a `max(0.01)` floor.
+    #[test]
+    fn backup_efficiency_zero_is_rejected() {
+        let err = resolve_backup_eir_result("Percent", 0.0)
+            .expect_err("a zero backup efficiency must fail");
+        assert!(matches!(err, HpxmlError::InvalidField { .. }), "got: {err}");
+    }
+
+    /// A `Percent` backup rating in percent-out-of-100 form normalizes before
+    /// inversion: 95 -> 0.95 -> EIR = 1 / 0.95.
+    #[test]
+    fn backup_efficiency_percent_95_normalizes() {
+        let backup_eir = resolve_backup_eir("Percent", 95.0).expect("backup_eir");
+        let expected = 1.0 / 0.95;
+        assert!(
+            (backup_eir - expected).abs() < 1e-9,
+            "Percent 95 must normalize to 0.95 before inversion: expected {expected}, got {backup_eir}"
+        );
     }
 }

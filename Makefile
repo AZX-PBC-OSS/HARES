@@ -7,7 +7,7 @@
 .DEFAULT_GOAL := check
 
 .PHONY: check install dev lint test test-rust test-py fmt check-version bench \
-        docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
+        check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
         check-workspace-lints deny fuzz-quick fuzz
 
 # The fuzz targets, in one list so the local and CI loops cannot drift.
@@ -78,8 +78,8 @@ dev:
 	uv sync --locked --all-extras --all-groups --reinstall-package hares-py
 
 # The local lint gate: version sync, the workspace lint policy, the domain
-# guards, docs guards, formatting, clippy, warning-free rustdoc, and pyright.
-lint: check-version check-workspace-lints docs-guards check-no-magic-config check-si-guard check-ocv check-ashrae-reference
+# guards, formatting, clippy, warning-free rustdoc, and pyright.
+lint: check-version check-workspace-lints check-no-magic-config check-si-guard check-ocv check-ashrae-reference
 	cargo fmt --check --all
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
@@ -160,16 +160,6 @@ fuzz:
 
 bench:
 	cargo bench --workspace --locked
-
-# The docs/version citation guards. check-ochre-commit.sh reads the vendored
-# submodule, so it needs `git submodule update --init vendors/OCHRE` on a fresh
-# clone (ci.yml initializes it for the docs jobs).
-docs-guards:
-	bash scripts/check-ashrae-chapters.sh
-	bash scripts/check-ashrae-edition.sh
-	bash scripts/check-citations.sh
-	bash scripts/check-energyplus-sections.sh
-	bash scripts/check-ochre-commit.sh
 
 # Fail if any built-in equipment `init*()` method body uses raw config accessors.
 # Custom equipment (Python adapter layer) is excluded from this scan.

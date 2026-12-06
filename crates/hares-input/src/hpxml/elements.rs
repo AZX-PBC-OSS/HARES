@@ -83,8 +83,48 @@ mod tests {
         // later moves its elements out of this list.
         let optional_reads: &[(&str, &str)] = &[
             (
+                "AFUE",
+                "a legacy direct-child heating efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualHeatingEfficiency, and no fixture does",
+            ),
+            (
                 "Aext",
                 "the AIM-2 wind-side extension factor; no fixture declares one",
+            ),
+            (
+                "COP",
+                "a legacy direct-child COP; the scoped reader reads it only when the system \
+                 declares no Annual*Efficiency on its axis, and no fixture does",
+            ),
+            (
+                "EER",
+                "a legacy direct-child cooling efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualCoolingEfficiency, and no fixture does",
+            ),
+            (
+                "EER2",
+                "a legacy direct-child cooling efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualCoolingEfficiency, and no fixture does",
+            ),
+            (
+                "HSPF",
+                "a legacy direct-child heating efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualHeatingEfficiency, and no fixture does",
+            ),
+            (
+                "HSPF2",
+                "a legacy direct-child heating efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualHeatingEfficiency, and no fixture does",
+            ),
+            (
+                "SEER",
+                "a legacy direct-child cooling efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualCoolingEfficiency, and no fixture does",
+            ),
+            (
+                "SEER2",
+                "a legacy direct-child cooling efficiency; the scoped reader reads it only \
+                 when the system declares no AnnualCoolingEfficiency, and no fixture does",
             ),
             (
                 "AnnualConsumptionkBtu",

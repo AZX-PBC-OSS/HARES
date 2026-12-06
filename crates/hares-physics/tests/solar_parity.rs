@@ -413,7 +413,10 @@ fn extraterrestrial_irradiance_peaks_near_perihelion() {
 
 // ── Window U-factor decomposition (EnergyPlus Simple Window Model Step 1) ──
 
-use hares_physics::solar::window_u_factor_decomposition;
+use hares_physics::solar::{
+    ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K, MAX_WINDOW_U_W_M2_K, window_interior_film_r,
+    window_u_factor_decomposition,
+};
 
 /// BEopt example window: U=2.1 W/m²K (low-e double-pane).
 /// E+ Step 1: Ri,w = 1/(0.359073·ln(U) + 6.949915), Ro,w = 1/(0.025342·U + 29.163853).
@@ -630,5 +633,119 @@ fn window_u_0_5_round_trip_to_2_0() {
     assert!(
         (r_total - 2.0).abs() < 1e-10,
         "U=0.5 must round-trip to R=2.000; got {r_total:.10}"
+    );
+}
+
+/// The exported ceiling is the first binary64 U-factor at which the Step 1
+/// residual `1/U - Ri(U) - Ro(U)` stops being strictly positive, i.e. the
+/// binary64 root where the computed `r_glass` is `+0.0`.
+#[test]
+fn max_window_u_is_the_step1_residual_binary64_root() {
+    let residual = |u: f64| 1.0 / u - window_interior_film_r(u) - 1.0 / (0.025342 * u + 29.163853);
+
+    let (mut lo, mut hi) = (5.85_f64, 20.0_f64);
+    assert!(
+        residual(lo) > 0.0,
+        "residual must be positive below the root"
+    );
+    assert!(
+        residual(hi) < 0.0,
+        "residual must be negative above the root"
+    );
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
+        if residual(mid) > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    assert_eq!(
+        hi, MAX_WINDOW_U_W_M2_K,
+        "the exported ceiling must be the first binary64 where the Step 1 residual is not positive"
+    );
+    let (r_glass, _, _) = window_u_factor_decomposition(MAX_WINDOW_U_W_M2_K)
+        .expect("the ceiling itself must remain representable");
+    assert_eq!(
+        r_glass, 0.0,
+        "the glass resistance at the ceiling must be exactly zero"
+    );
+    assert!(
+        r_glass.is_sign_positive(),
+        "the glass resistance at the ceiling must be +0.0"
+    );
+    assert!(
+        window_u_factor_decomposition(MAX_WINDOW_U_W_M2_K.next_up()).is_err(),
+        "the first binary64 above the ceiling must fail"
+    );
+}
+
+/// The interior film uses the logarithmic EnergyPlus branch strictly below
+/// 5.85 W/(m²·K). The two branches differ at the cut, so matching the log
+/// value proves the branch was selected.
+#[test]
+fn window_interior_film_uses_log_branch_below_threshold() {
+    for &u in &[5.0_f64, 5.5, 5.8499] {
+        let log_branch = 1.0 / (0.359073 * u.ln() + 6.949915);
+        let linear_branch = 1.0 / (1.788041 * u - 2.886625);
+        assert!(
+            (log_branch - linear_branch).abs() > 1e-4,
+            "the branches must differ at U={u} for this test to be meaningful"
+        );
+        assert!(
+            (window_interior_film_r(u) - log_branch).abs() < 1e-12,
+            "U={u} must use the log branch: {} vs {log_branch}",
+            window_interior_film_r(u)
+        );
+        let previous_expression = 1.0 / (0.359073 * libm::log(u) + 6.949915);
+        assert_eq!(
+            window_interior_film_r(u).to_bits(),
+            previous_expression.to_bits(),
+            "extracting the logarithmic branch must preserve its binary64 result at U={u}"
+        );
+    }
+}
+
+/// At and above 5.85 W/(m²·K) the interior film uses the linear EnergyPlus
+/// branch.
+#[test]
+fn window_interior_film_uses_linear_branch_at_and_above_threshold() {
+    for &u in &[5.85_f64, 6.5, 8.0, 9.5] {
+        let linear_branch = 1.0 / (1.788041 * u - 2.886625);
+        assert!(
+            (window_interior_film_r(u) - linear_branch).abs() < 1e-12,
+            "U={u} must use the linear branch: {} vs {linear_branch}",
+            window_interior_film_r(u)
+        );
+    }
+}
+
+/// The decomposition fails immediately above the ceiling, naming the ceiling
+/// constant and `r_glass`.
+#[test]
+fn window_decomposition_above_ceiling_names_ceiling_and_r_glass() {
+    let err = window_u_factor_decomposition(MAX_WINDOW_U_W_M2_K.next_up())
+        .expect_err("the first value above the ceiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("MAX_WINDOW_U_W_M2_K"),
+        "must name the ceiling: {msg}"
+    );
+    assert!(msg.contains("r_glass"), "must name r_glass: {msg}");
+    assert!(msg.contains("EnergyPlus"), "must name EnergyPlus: {msg}");
+}
+
+/// The EnergyPlus flat-glazing guideline is the documented 7.0 W/(m²·K) and
+/// lies inside the Step 1 correlation.
+#[test]
+fn energyplus_flat_glazing_guideline_is_seven() {
+    assert_eq!(ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K, 7.0);
+    assert!(
+        window_u_factor_decomposition(ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K).is_ok(),
+        "the guideline must be representable by the Step 1 correlation"
     );
 }

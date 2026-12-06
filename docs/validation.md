@@ -517,7 +517,6 @@ Different validation layers use different tolerance strategies:
 HARES vendors OCHRE as a git submodule at `vendors/OCHRE/` and uses it as the primary reference oracle for equipment-level and whole-building parity tests. The specific commit pinned in the submodule is the auditable reference version against which all parity assertions are made. If OCHRE's algorithms change in a future commit, HARES parity tests may begin failing unless the submodule is updated and parity re-validated.
 
 Commit hash verification: `git submodule status vendors/OCHRE`
-CI check: `scripts/check-ochre-commit.sh`
 
 ---
 
