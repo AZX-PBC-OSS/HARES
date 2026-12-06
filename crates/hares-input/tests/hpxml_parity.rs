@@ -233,9 +233,9 @@ fn single_stage_compressor_gives_one_speed() {
 //   SEER > 15 → 2 speeds (two-speed)
 //   else      → 1 speed  (single-speed)
 //
-// apply_default_hvac_speed_fallback() checks "efficiency_seer" (bare <SEER> tag)
-// first, then falls back to "cooling_efficiency" when "cooling_efficiency_units"
-// is "SEER" (HPXML 4.x AnnualCoolingEfficiency path).
+// apply_default_hvac_speed_fallback() reads the resolved "efficiency_seer"
+// channel first, then falls back to "cooling_efficiency" when
+// "cooling_efficiency_units" is "SEER".
 // ---------------------------------------------------------------------------
 
 #[test]

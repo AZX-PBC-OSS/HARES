@@ -846,6 +846,42 @@ pub fn window_iam(theta_rad: f64, curve: GlazingCurve) -> f64 {
     (raw / curve.normal_incidence_raw()).clamp(0.0, 1.0)
 }
 
+/// Algebraic ceiling of the EnergyPlus Simple Window Model Step 1 fit: the
+/// first binary64 value at which the computed residual `1/U - Ri(U) - Ro(U)`
+/// stops being strictly positive, i.e. where the glass-only resistance
+/// `r_glass` is exactly `+0.0`. At and above this point the Step 1 film
+/// correlations have exhausted the whole-product resistance, so no higher
+/// U-factor is representable. Validation rejects window and skylight
+/// U-factors above this ceiling before the physics layer is reached.
+pub const MAX_WINDOW_U_W_M2_K: f64 = 9.661_626_816_420_373;
+
+/// EnergyPlus Engineering Reference guideline for flat glazing: whole-product
+/// U-factors above 7.0 W/(m²·K) lie outside the range the Simple Window Model
+/// Step 1 fit was derived for. HARES still evaluates them up to
+/// [`MAX_WINDOW_U_W_M2_K`], but domain validation warns.
+pub const ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K: f64 = 7.0;
+
+/// EnergyPlus Simple Window Model Step 1 interior film resistance Ri,w.
+///
+/// `Ri,w = 1/(0.359073·ln(U) + 6.949915)` for `U < 5.85`, and
+/// `Ri,w = 1/(1.788041·U - 2.886625)` for `U >= 5.85`. This is the single
+/// source of truth for both `window_u_factor_decomposition` and the thermal
+/// solver's window longwave coupling. Callers must pass a validated finite,
+/// positive U-factor; this low-level correlation does not perform domain
+/// validation.
+///
+/// # References
+/// - EnergyPlus Engineering Reference, Window Calculation Module, Step 1.
+///   <https://bigladdersoftware.com/epx/docs/9-5/engineering-reference/window-calculation-module.html>
+#[must_use]
+pub fn window_interior_film_r(u_factor_w_m2_k: f64) -> f64 {
+    if u_factor_w_m2_k < 5.85 {
+        1.0 / (0.359073 * libm::log(u_factor_w_m2_k) + 6.949915)
+    } else {
+        1.0 / (1.788041 * u_factor_w_m2_k - 2.886625)
+    }
+}
+
 /// EnergyPlus Simple Window Model Step 1: decompose U-factor into glass and film R.
 ///
 /// Returns `(r_glass, r_film_interior, r_film_exterior)` in m²·K/W.
@@ -861,6 +897,11 @@ pub fn window_iam(theta_rad: f64, curve: GlazingCurve) -> f64 {
 /// into r_glass; separating it enables accurate solar parameter computation
 /// in `calculate_window_parameters`, which requires the true glass-only R.
 ///
+/// # Errors
+/// Returns [`HaresError::Physics`] when `U` is not finite and positive, when
+/// `U > `[`MAX_WINDOW_U_W_M2_K`], when the computed glass resistance is
+/// negative, or when either film resistance is non-positive.
+///
 /// # References
 /// - EnergyPlus Engineering Reference, Window Calculation Module, Step 1.
 ///   <https://bigladdersoftware.com/epx/docs/9-5/engineering-reference/window-calculation-module.html>
@@ -872,15 +913,21 @@ pub fn window_u_factor_decomposition(u_factor_w_m2_k: f64) -> Result<(f64, f64, 
             "window U-factor must be finite and positive, got {u_factor_w_m2_k:.6e}"
         )));
     }
-    let r_int = if u_factor_w_m2_k < 5.85 {
-        1.0 / (0.359073 * libm::log(u_factor_w_m2_k) + 6.949915)
-    } else {
-        1.0 / (1.788041 * u_factor_w_m2_k - 2.886625)
-    };
+    if u_factor_w_m2_k > MAX_WINDOW_U_W_M2_K {
+        return Err(HaresError::Physics(format!(
+            "window U-factor {u_factor_w_m2_k:.4} W/m²·K exceeds the EnergyPlus Simple Window \
+             Model Step 1 ceiling MAX_WINDOW_U_W_M2_K ({MAX_WINDOW_U_W_M2_K:.6} W/m²·K): \
+             r_glass would be negative"
+        )));
+    }
+    let r_int = window_interior_film_r(u_factor_w_m2_k);
     // Exterior film per EnergyPlus Ro,w correlation (standard winter conditions).
     // Ro,w ≈ 0.034 m²·K/W across the full U-factor range.
     let r_ext = 1.0 / (0.025342 * u_factor_w_m2_k + 29.163853);
     let r_glass = 1.0 / u_factor_w_m2_k - r_int - r_ext;
+    // Numerical backstop: the ceiling check above rejects the known
+    // out-of-range values, but keep this so a future correlation edit cannot
+    // silently return a negative resistance.
     if r_glass < 0.0 {
         return Err(HaresError::Physics(format!(
             "r_glass is negative ({r_glass:.6e}): film resistances exceed 1/U; \

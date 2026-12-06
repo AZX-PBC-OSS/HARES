@@ -291,22 +291,49 @@ Interior walls (same zone on both sides) represent internal thermal mass:
 
 ## 6. Windows: Separate Path
 
-**Source**: `crates/hares-core/src/dwelling/solver_builder.rs`
+**Source**: `crates/hares-core/src/dwelling/conversions.rs`,
+`crates/hares-core/src/dwelling/solver_builder.rs`, and
+`crates/hares-physics/src/solar.rs`
 
-Windows do NOT enter the RC network. They are handled as pure resistive links with specialized solar properties:
+Windows do NOT enter the RC network. They are handled as pure resistive links
+with specialized solar properties. The glass resistance is decomposed with the
+EnergyPlus Simple Window Model Step 1 correlation, whose interior film has a
+single source of truth in `hares_physics::solar::window_interior_film_r`:
 
-```rust
-let u_factor = win.u_factor_w_m2_k.unwrap_or(5.0);
-let effective_shgc = win.shgc.unwrap_or(0.4) * win.interior_shading_fraction;
-
-// Glass resistance from U-factor (subtract film resistances)
-let r_total = 1.0 / u_factor.max(0.01);
-let r_glass = (r_total - r_film_interior - r_film_exterior).max(0.0);
+```
+Ri,w = 1/(0.359073·ln(U) + 6.949915)   for U < 5.85 W/(m²·K)
+Ri,w = 1/(1.788041·U - 2.886625)       for U >= 5.85 W/(m²·K)
+Ro,w = 1/(0.025342·U + 29.163853)      (standard winter exterior film)
+Rl,w = 1/U - Ri,w - Ro,w               (glass-only resistance)
 ```
 
-Window solar properties stored in `ThermalSolverConfig`:
-- `shgc`: effective SHGC after interior shading
-- `transmittance`: fraction of solar transmitted through glazing
+`window_u_factor_decomposition` returns `(r_glass, r_film_interior,
+r_film_exterior)` and `building_to_boundary_inputs` stores them on the
+fenestration `BoundaryInput` (`fallback_r_m2_k_w` plus the two film fields). A
+missing or non-positive U-factor is a hard `HaresError::Dwelling`; a value above
+`MAX_WINDOW_U_W_M2_K` (`9.6616 W/(m²·K)`, the first binary64 value where the
+Step 1 residual `1/U - Ri - Ro` is not strictly positive) is rejected as
+`HaresError::Physics` because the correlation has no representable glass
+resistance there. Domain validation
+(`crates/hares-input/src/hpxml/validation.rs`) rejects the same inputs before
+the solver is built and warns for U-factors above
+`ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K` (`7.0 W/(m²·K)`, the EnergyPlus
+flat-glazing guideline).
+
+The conversion and solver paths reuse the stored `r_glass` rather than
+recomputing it from film resistances. The longwave split derives from the
+shared interior film:
+
+```rust
+let r_total = diag.map(|d| d.r_total_m2_k_w).unwrap_or(0.5);
+let u_window = if r_total > 1e-9 { 1.0 / r_total } else { 2.0 };
+let res_int = hares_physics::solar::window_interior_film_r(u_window);
+let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
+```
+
+Window solar properties stored in `ThermalSolverConfig::window_properties` (`WindowSolarProperties`, populated from `solver_builder::WindowSolarData`):
+- `shgc` / `winter_shgc`: effective SHGC after interior and exterior shading (`base_shgc * interior_shading_fraction * exterior_shading_summer` and `base_shgc * winter_shading_fraction * exterior_shading_winter`)
+- `transmittance` / `winter_transmittance`: fraction of solar transmitted through glazing (`calculate_window_parameters`)
 - `radiation_frac`: fraction of absorbed solar reaching interior
 - Solar gain routing uses EnergyPlus IAM (incident angle modifier) correction per glazing
 

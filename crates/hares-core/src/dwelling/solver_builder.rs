@@ -1190,14 +1190,15 @@ pub(crate) fn build_default_solvers(
                     // The 0.84 value is the NFRC glass thermal emissivity for U-factor
                     // rating only; for interior LWR exchange ASHRAE 140 specifies 0.9.
                     // Surface temp driven by outdoor conduction.
-                    // radiation_frac from E+ interior film decomposition:
-                    //   res_int = 1 / (0.359073 × ln(U) + 6.949915)
+                    // radiation_frac from the E+ interior film decomposition
+                    // (`hares_physics::solar::window_interior_film_r`):
+                    //   res_int = Ri,w(U)
                     //   radiation_frac = res_int / (1/U)
                     const WINDOW_EMISSIVITY: f64 = 0.9;
                     let diag = diag_by_idx.get(&sb.surface_idx);
                     let r_total = diag.map(|d| d.r_total_m2_k_w).unwrap_or(0.5);
                     let u_window = if r_total > 1e-9 { 1.0 / r_total } else { 2.0 };
-                    let res_int = 1.0 / (0.359073 * libm::log(u_window) + 6.949915);
+                    let res_int = hares_physics::solar::window_interior_film_r(u_window);
                     let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
                     // Exact eliminated-skin resistance for the window
                     // interior film — the shared derivation
@@ -4217,6 +4218,79 @@ mod tests {
              receive direct beam — got tilt {} (floor): the conditioned \
              zone's ceiling is sun-lit as a floor",
             boundaries[0].tilt_deg
+        );
+    }
+
+    /// A high-U window uses the linear Step 1 interior-film branch in the
+    /// longwave coupling emitted into the thermal solver configuration.
+    #[test]
+    fn high_u_window_longwave_split_uses_linear_film_branch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let toml_path = dir.path().join("high-u-window.toml");
+        std::fs::write(
+            &toml_path,
+            r#"building_id = 999
+[simulation]
+start_time = "2024-01-15T00:00:00Z"
+time_res = 60
+duration = 120
+output_chunk_size = 1000
+master_seed = 0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "Furnace"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+
+[[windows]]
+id = "Win1"
+area_m2 = 4.0
+azimuth_deg = 180
+u_factor_w_m2_k = 6.5
+shgc = 0.6
+
+[weather]
+outdoor_temp_c = -10.0
+dew_point_c = -5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 1.0
+"#,
+        )
+        .expect("write synthetic TOML");
+
+        let dwelling = crate::dwelling::Dwelling::from_toml_config(&toml_path)
+            .expect("U=6.5 is inside the Step 1 domain");
+        let window_surface = dwelling
+            .thermal_solver()
+            .config()
+            .interior_solar_zones
+            .iter()
+            .flat_map(|zone| &zone.surfaces)
+            .find(|surface| {
+                surface.solar_absorptance == 0.0 && (surface.area_m2 - 4.0).abs() < 1e-12
+            })
+            .expect("the window must have an interior longwave coupling");
+
+        let u_factor = 6.5_f64;
+        let linear_film_r = 1.0 / (1.788041 * u_factor - 2.886625);
+        let expected_rad_frac = linear_film_r * u_factor;
+        assert!(
+            (window_surface.radiation_frac - expected_rad_frac).abs() < 1e-12,
+            "the emitted window split must use the linear film: got {}, expected {expected_rad_frac}",
+            window_surface.radiation_frac
         );
     }
 

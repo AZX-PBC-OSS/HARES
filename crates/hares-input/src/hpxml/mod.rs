@@ -11,6 +11,7 @@ pub mod climate_zone;
 pub mod data_patches;
 pub mod elements;
 pub mod equipment;
+mod hvac_values;
 pub mod infiltration_geometry;
 mod resolve_der;
 pub mod resolve_hvac;
@@ -241,6 +242,15 @@ pub fn parse_hpxml_str(xml: &str) -> Result<Building> {
     );
 
     let report = validate_building_ranges(&building);
+    for w in &report.warnings {
+        tracing::warn!(field = %w.field, message = %w.message, "HPXML domain validation warning");
+    }
+    building.parse_warnings.extend(
+        report
+            .warnings
+            .iter()
+            .map(|w| Warning::new("hpxml", format!("{}: {}", w.field, w.message))),
+    );
     if report.has_errors() {
         let errors: Vec<String> = report.errors.iter().map(|e| e.to_string()).collect();
         return Err(HpxmlError::DomainValidation {

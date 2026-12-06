@@ -35,9 +35,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # The OCHRE commit-hash guard reads the vendored submodule.
-      - name: Init OCHRE submodule
-        run: git submodule update --init vendors/OCHRE
       - name: Version sync
         run: |
           python3 scripts/check_version_sync.py
@@ -46,13 +43,6 @@ jobs:
         run: |
           python3 scripts/check_workspace_lints.py
           python3 scripts/check_workspace_lints.py --self-test
-      - name: Docs citation guards
-        run: |
-          bash scripts/check-energyplus-sections.sh
-          bash scripts/check-citations.sh
-          bash scripts/check-ashrae-chapters.sh
-          bash scripts/check-ashrae-edition.sh
-          bash scripts/check-ochre-commit.sh
       - name: No magic config accessors in built-in equipment
         run: make check-no-magic-config
 

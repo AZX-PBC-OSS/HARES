@@ -28,9 +28,6 @@ Source: <https://www.ashrae.org/technical-resources/ashrae-handbook/table-of-con
 
 ## Topic → Correct Chapter (for Citation Verification)
 
-These mappings are used by `scripts/check-ashrae-chapters.sh` to flag
-chapter citations that are known to be wrong for the claimed topic.
-
 | Topic / Keyword | Correct Chapter | Known Wrong Chapters |
 |---|---|---|
 | Psychrometrics, saturation pressure, humidity ratio, h_fg, ρ_da | 1 | — |

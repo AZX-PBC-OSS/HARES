@@ -607,13 +607,6 @@ All code citations to "ASHRAE 2017" for these domains are superseded.
 Citations for standards where editions are independently meaningful (e.g.
 ASHRAE 140-2023 for BESTEST reference bands) are unaffected.
 
-A helper script at `scripts/check-ashrae-edition.sh` can be run locally
-to check for remaining "ASHRAE 2017" references in `crates/` and fails if
-any are found — excluding intentionally pinned references like ASHRAE 140-2017.
-
-A CI check at `scripts/check-energyplus-sections.sh` greps for remaining
-§-style EnergyPlus references and fails if any are found.
-
 When referencing EnergyPlus object names or field names, use the **specific
 object name** (e.g., `Coil:Heating:DX:SingleSpeed`) and **field name** (e.g.,
 `Defrost Strategy`), not just the section title. The I/O Reference is the

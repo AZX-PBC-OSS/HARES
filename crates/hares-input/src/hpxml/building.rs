@@ -286,8 +286,21 @@ pub struct Building {
     /// Constant infiltration rate in ACH (bypasses AIM-2 wind/stack model).
     /// Used by BESTEST/ASHRAE 140 synthetic cases that specify a fixed ACH.
     pub infiltration_constant_ach: Option<f64>,
+    /// The legacy whole-building space-conditioning capacity in watts: the
+    /// first primary heating capacity declared under `Systems/HVAC`, or the
+    /// first primary cooling capacity when no heating capacity is declared.
+    /// It excludes backup capacities and every non-space-conditioning
+    /// system, and feeds the dwelling solver's duct-leakage fan-flow estimate
+    /// (`solver_builder.rs`). `None` when no space-conditioning capacity is
+    /// declared; prefer typed equipment resolution for anything else.
     pub hvac_capacity_w: Option<f64>,
+    /// The first effective `SEER2` cooling rating under `Systems/HVAC`, with
+    /// a standard `AnnualCoolingEfficiency` taking precedence over a legacy
+    /// direct `SEER2` child.
     pub seer2: Option<f64>,
+    /// The first effective `HSPF2` heating rating under `Systems/HVAC`, with
+    /// a standard `AnnualHeatingEfficiency` taking precedence over a legacy
+    /// direct `HSPF2` child.
     pub hspf2: Option<f64>,
     pub water_heater_setpoint_c: Option<f64>,
     /// HVAC thermostat setpoints: 24 hourly values in °C (weekday/weekend).
@@ -363,8 +376,8 @@ pub struct Building {
     /// Empty on the HPXML document path and when the fixture's schedule
     /// carries no non-zero rate.
     pub ventilation_flow_schedule_values: Vec<f64>,
-    /// Schema warnings the parse raised (for example the HPXML 3.x
-    /// deprecated-`EnergyFactor` notice), carried to the run instead of
+    /// Warnings raised while parsing and validating the input, including
+    /// schema and domain-validation notices, carried to the run instead of
     /// living only as `tracing` lines.
     pub parse_warnings: Vec<Warning>,
 }
@@ -811,6 +824,11 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         .ok_or_else(|| HpxmlError::Parse("missing BuildingSummary".into()))?;
 
     let site = extract_site(root)?;
+
+    // The strictly scoped `Systems/HVAC` read: malformed capacities or
+    // efficiency units fail the parse here, and the `Building` projections
+    // below derive from the same extraction the domain validation uses.
+    let hvac_systems = super::hvac_values::extract_hvac_systems(details)?;
 
     let conditioned_floor_area_m2 = parse_value_with_units(
         summary.path(&[&BUILDING_CONSTRUCTION, &CONDITIONED_FLOOR_AREA]),
@@ -1439,13 +1457,15 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         infiltration_constant_ach: None,
         infiltration_ach_natural,
         infiltration_ach50,
-        hvac_capacity_w: {
-            let heating = find_descendant_f64(details, &HEATING_CAPACITY, ValueKind::Raw)?;
-            let cooling = find_descendant_f64(details, &COOLING_CAPACITY, ValueKind::Raw)?;
-            heating.or(cooling).map(conv::power_btu_h_to_w)
-        },
-        seer2: find_descendant_f64(details, &SEER_2, ValueKind::Raw)?,
-        hspf2: find_descendant_f64(details, &HSPF_2, ValueKind::Raw)?,
+        hvac_capacity_w: super::hvac_values::legacy_whole_building_capacity_w(&hvac_systems),
+        seer2: super::hvac_values::first_metric_value(
+            &hvac_systems,
+            super::hvac_values::EfficiencyMetric::Seer2,
+        ),
+        hspf2: super::hvac_values::first_metric_value(
+            &hvac_systems,
+            super::hvac_values::EfficiencyMetric::Hspf2,
+        ),
         water_heater_setpoint_c: match details.first_descendant(&WATER_HEATING_SYSTEM) {
             Some(wh) => find_descendant_f64(wh, &HOT_WATER_TEMPERATURE, ValueKind::Temperature)?,
             None => None,
@@ -3372,6 +3392,7 @@ pub(super) enum ValueKind {
     SpecificHeat,
     Temperature,
     Volume,
+    Power,
 }
 
 pub(super) fn parse_value_with_units(
@@ -3380,13 +3401,16 @@ pub(super) fn parse_value_with_units(
 ) -> Result<Option<f64>, HpxmlError> {
     let Some(node) = node else { return Ok(None) };
     let Some(value) = node.text_as_f64() else {
-        return Ok(None);
+        // A present power element with unparseable or non-finite text fails
+        // closed instead of silently falling back to autosizing. The other
+        // kinds keep their existing treat-as-absent behaviour.
+        return if matches!(kind, ValueKind::Power) {
+            Err(malformed_power_error(node))
+        } else {
+            Ok(None)
+        };
     };
-    let units = node
-        .attrs
-        .get("units")
-        .or_else(|| node.attrs.get("unit"))
-        .map(|s| normalize_ascii(s));
+    let units = units_attr(node);
 
     match kind {
         ValueKind::Raw => Ok(Some(value)),
@@ -3401,7 +3425,93 @@ pub(super) fn parse_value_with_units(
         }
         ValueKind::Temperature => convert_temperature_to_c(value, units.as_deref()).map(Some),
         ValueKind::Volume => convert_volume_to_m3(value, units.as_deref()).map(Some),
+        ValueKind::Power => {
+            convert_power_to_w(value, units.as_deref()).map(|reading| Some(reading.watts))
+        }
     }
+}
+
+/// A power reading: the SI watts plus the HPXML-native Btu/h equivalent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PowerReading {
+    pub(super) watts: f64,
+    pub(super) btu_per_hour: f64,
+}
+
+/// Parse a power element into SI watts and its HPXML-native Btu/h value.
+///
+/// The Btu/h channel carries the exact declared value for a default or
+/// Btu/h unit and a single watt conversion for a W/kW unit, so a caller
+/// that needs the imperial value (the water-heater UA derivation) never
+/// round-trips it through watts. An absent element yields `None`; a
+/// present element with unparseable or non-finite text, or an unrecognised
+/// or ambiguous unit, is an error.
+pub(super) fn parse_power_reading(
+    node: Option<&XmlNode>,
+) -> Result<Option<PowerReading>, HpxmlError> {
+    let Some(node) = node else { return Ok(None) };
+    let Some(value) = node.text_as_f64() else {
+        return Err(malformed_power_error(node));
+    };
+    convert_power_to_w(value, units_attr(node).as_deref()).map(Some)
+}
+
+/// The `units` attribute of an element (or its legacy `unit` alias),
+/// ASCII-normalized for comparison against the conversion tables.
+fn units_attr(node: &XmlNode) -> Option<String> {
+    node.attrs
+        .get("units")
+        .or_else(|| node.attrs.get("unit"))
+        .map(|s| normalize_ascii(s))
+}
+
+fn malformed_power_error(node: &XmlNode) -> HpxmlError {
+    HpxmlError::Parse(
+        format!(
+            "power element '{}' has malformed or non-finite value '{}'",
+            node.name,
+            node.text.trim()
+        )
+        .into(),
+    )
+}
+
+fn convert_power_to_w(value: f64, units: Option<&str>) -> Result<PowerReading, HpxmlError> {
+    let (watts, btu_per_hour) = match units {
+        Some("btu/h") | Some("btu/hr") | Some("btuh") | Some("btu/hour") => {
+            (conv::power_btu_h_to_w(value), value)
+        }
+        Some("kbtu/h") | Some("kbtu/hr") | Some("kbtuh") | Some("kbtu/hour") => {
+            let btu_per_hour = value * 1000.0;
+            (conv::power_btu_h_to_w(btu_per_hour), btu_per_hour)
+        }
+        Some("w") | Some("watt") | Some("watts") => (value, conv::power_w_to_btu_h(value)),
+        Some("kw") | Some("kilowatt") | Some("kilowatts") => {
+            let watts = value * 1000.0;
+            (watts, conv::power_w_to_btu_h(watts))
+        }
+        Some(unit) => {
+            return Err(HpxmlError::UnrecognisedUnit {
+                value,
+                unit: unit.to_string(),
+                context: "power".to_string(),
+            });
+        }
+        None => (conv::power_btu_h_to_w(value), value),
+    };
+    if !watts.is_finite() || !btu_per_hour.is_finite() {
+        return Err(HpxmlError::Parse(
+            format!(
+                "power value '{}' overflows finite range after unit conversion",
+                value
+            )
+            .into(),
+        ));
+    }
+    Ok(PowerReading {
+        watts,
+        btu_per_hour,
+    })
 }
 
 fn convert_area_to_m2(value: f64, units: Option<&str>) -> Result<f64, HpxmlError> {
@@ -7006,6 +7116,121 @@ mod tests {
     fn convert_specific_heat_kj_to_j() {
         let val = super::convert_specific_heat_to_j_kg_k(1.0, Some("kj/(kg*k)")).unwrap();
         assert!((val - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn convert_power_absent_and_btu_h_units_are_identical() {
+        let native = super::convert_power_to_w(18_000.0, None).unwrap();
+        assert_eq!(native.btu_per_hour, 18_000.0);
+        assert!((native.watts - 18_000.0 * 0.293_071_07).abs() < 1e-9);
+        for alias in ["btu/h", "btu/hr", "btuh", "btu/hour"] {
+            let reading = super::convert_power_to_w(18_000.0, Some(alias)).unwrap();
+            assert_eq!(reading.watts, native.watts, "alias {alias}");
+            assert_eq!(reading.btu_per_hour, 18_000.0, "alias {alias}");
+        }
+    }
+
+    #[test]
+    fn convert_power_kbtu_h_units_scale_by_a_thousand() {
+        let expected = super::convert_power_to_w(18_000.0, None).unwrap();
+        for alias in ["kbtu/h", "kbtu/hr", "kbtuh", "kbtu/hour"] {
+            let reading = super::convert_power_to_w(18.0, Some(alias)).unwrap();
+            assert_eq!(reading.watts, expected.watts, "alias {alias}");
+            assert_eq!(reading.btu_per_hour, 18_000.0, "alias {alias}");
+        }
+    }
+
+    #[test]
+    fn convert_power_watt_units_pass_through_and_derive_btu_h() {
+        for alias in ["w", "watt", "watts"] {
+            let reading = super::convert_power_to_w(18_000.0, Some(alias)).unwrap();
+            assert_eq!(reading.watts, 18_000.0, "alias {alias}");
+            assert!(
+                (reading.btu_per_hour - 18_000.0 / 0.293_071_07).abs() < 1e-6,
+                "alias {alias}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_power_kilowatt_units_scale_by_a_thousand() {
+        for alias in ["kw", "kilowatt", "kilowatts"] {
+            let reading = super::convert_power_to_w(18.0, Some(alias)).unwrap();
+            assert_eq!(reading.watts, 18_000.0, "alias {alias}");
+        }
+    }
+
+    #[test]
+    fn convert_power_ambiguous_and_unknown_units_are_rejected() {
+        for unit in ["ton", "tons", "hp", "btu"] {
+            let err = super::convert_power_to_w(1.0, Some(unit)).unwrap_err();
+            assert!(
+                matches!(err, HpxmlError::UnrecognisedUnit { .. }),
+                "unit {unit}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_power_rejects_scaled_overflow() {
+        for (value, unit) in [(1e306, Some("kw")), (1e306, Some("kbtu/h"))] {
+            let err = super::convert_power_to_w(value, unit)
+                .expect_err("overflow after unit scaling must return Parse error");
+            assert!(
+                matches!(err, HpxmlError::Parse(_)),
+                "overflow for {value} {unit:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_power_reading_rejects_malformed_and_non_finite_text() {
+        for text in ["abc", "", "NaN", "inf"] {
+            let root = parse_xml_document(&format!("<HeatingCapacity>{text}</HeatingCapacity>"))
+                .expect("the document must parse");
+            let err = super::parse_power_reading(Some(&root))
+                .expect_err("present but unparseable power text must be an error");
+            assert!(matches!(err, HpxmlError::Parse(_)), "text {text:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_power_reading_preserves_exact_btu_h_without_a_watt_round_trip() {
+        // 250,000 Btu/h does not survive a watts round trip bit-for-bit.
+        let root = parse_xml_document("<HeatingCapacity units=\"Btu/h\">250000</HeatingCapacity>")
+            .expect("the document must parse");
+        let reading = super::parse_power_reading(Some(&root))
+            .expect("valid power text")
+            .expect("present element");
+        assert_eq!(reading.btu_per_hour, 250_000.0);
+    }
+
+    #[test]
+    fn parse_power_reading_absent_element_yields_none() {
+        assert!(super::parse_power_reading(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_value_with_units_power_converts_watts_and_rejects_malformed() {
+        let root = parse_xml_document("<HeatingCapacity units=\"W\">18000</HeatingCapacity>")
+            .expect("the document must parse");
+        let watts = super::parse_value_with_units(Some(&root), super::ValueKind::Power)
+            .unwrap()
+            .expect("present element");
+        assert_eq!(watts, 18_000.0);
+
+        let bad = parse_xml_document("<HeatingCapacity>abc</HeatingCapacity>")
+            .expect("the document must parse");
+        assert!(
+            super::parse_value_with_units(Some(&bad), super::ValueKind::Power).is_err(),
+            "a malformed power value must not fall back to None"
+        );
+        assert!(
+            super::parse_value_with_units(None, super::ValueKind::Power)
+                .unwrap()
+                .is_none(),
+            "an absent element must yield None"
+        );
     }
 
     #[test]
