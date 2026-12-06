@@ -2763,6 +2763,7 @@ impl PyDwelling {
         dict.set_item("mains_temp_c", env.weather.mains_temp_c)?;
         dict.set_item("grid_voltage_pu", env.grid.voltage_pu)?;
         dict.set_item("grid_frequency_hz", env.grid.frequency_hz)?;
+        dict.set_item("nominal_frequency_hz", env.grid.nominal_frequency_hz)?;
         // The price signal the step resolved with: the environment view
         // the price consumers read (the EV driver's V2G and price logic
         // among them). `None` for a field no source set.
@@ -4022,6 +4023,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -4824,6 +4826,7 @@ mod profiling_summary_tests {
                 "hour24",
                 "typical",
                 None,
+                None,
             )
             .expect("the sim config builds");
 
@@ -4957,6 +4960,7 @@ mod profiling_summary_tests {
                 "hour24",
                 "typical",
                 None,
+                None,
             )
             .expect("the sim config builds");
 
@@ -5066,6 +5070,7 @@ mod construction_gil_tests {
             crate::py_config::PyWarmupArg::Absent,
             "hour24",
             "typical",
+            None,
             None,
         )
         .expect("the sim config builds")
@@ -5278,6 +5283,7 @@ mod construction_gil_tests {
                 crate::py_config::PyWarmupArg::Absent,
                 "hour24",
                 "typical",
+                None,
                 None,
             )
             .expect("the sim config builds");
@@ -5513,6 +5519,7 @@ mod blueprint_readback_tests {
             "hour24",
             "typical",
             None,
+            None,
         )
         .expect("the sim config builds")
     }
@@ -5687,6 +5694,7 @@ mod blueprint_readback_tests {
             "hour24",
             "typical",
             None,
+            None,
         )
         .expect("the sim config builds");
         let mut dwelling = PyDwelling::from_hpxml(
@@ -5787,6 +5795,7 @@ mod blueprint_readback_tests {
                 crate::py_config::PyWarmupArg::Absent,
                 "hour24",
                 "typical",
+                None,
                 None,
             )
             .expect("the sim config builds");

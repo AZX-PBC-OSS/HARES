@@ -906,6 +906,7 @@ mod tests {
             "hour24",
             "typical",
             None,
+            None,
         )
         .expect("the sim config builds");
         let defaults = root.join("python/hares/defaults");

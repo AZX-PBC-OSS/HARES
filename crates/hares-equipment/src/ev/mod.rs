@@ -514,6 +514,7 @@ impl Ev {
                     settings,
                     p_max_w,
                     &self.descriptor.name,
+                    env.grid.nominal_frequency_hz,
                 )?)
             }
             None => None,
@@ -1683,7 +1684,11 @@ impl Ev {
                     let v = env.grid.bus_voltage_pu();
                     let f = env.grid.frequency_hz;
                     let excursion = env.grid.bus_energized()
-                        && crate::der1547::Der1547Controller::excursion_present(v, f);
+                        && crate::der1547::Der1547Controller::excursion_present(
+                            v,
+                            f,
+                            env.grid.nominal_frequency_hz,
+                        );
                     if excursion && !self.der1547_unconfigured_in_excursion {
                         self.der1547_unconfigured_excursions += 1;
                         if !self.der1547_unconfigured_warned {

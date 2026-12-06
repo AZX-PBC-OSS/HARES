@@ -374,7 +374,19 @@ impl WeatherState {
 pub struct GridState {
     /// Utility service voltage (pu). Exactly `0.0` = utility outage.
     pub voltage_pu: f64,
+    /// Instantaneous grid frequency (Hz): the value a runtime disturbance
+    /// sets. Distinct from [`GridState::nominal_frequency_hz`].
     pub frequency_hz: f64,
+    /// Declared nominal grid service frequency (Hz).
+    ///
+    /// The service's nominal frequency, distinct from the instantaneous
+    /// [`GridState::frequency_hz`]: a runtime disturbance changes the
+    /// instantaneous frequency only, so downstream controllers can tell a
+    /// 50 Hz service from a 50 Hz disturbance on a 60 Hz service. Defaults
+    /// to 60.0 so serialized snapshots and checkpoints written before the
+    /// nominal/instantaneous split deserialize unchanged.
+    #[serde(default = "default_nominal_frequency_hz")]
+    pub nominal_frequency_hz: f64,
     /// Island-formed bus voltage (pu) during a utility outage.
     ///
     /// `Some(v)` when an on-site island-capable source (battery with usable
@@ -389,6 +401,24 @@ pub struct GridState {
     /// or frequency physics is modeled.
     #[serde(default)]
     pub island_bus_voltage_pu: Option<f64>,
+}
+
+/// The nominal grid service frequency a `GridState` carries when none is
+/// declared: the legacy 60 Hz assumption, kept for backward compatibility
+/// with serialized snapshots and checkpoints that predate the field.
+fn default_nominal_frequency_hz() -> f64 {
+    60.0
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        Self {
+            voltage_pu: 1.0,
+            frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+        }
+    }
 }
 
 impl GridState {
@@ -769,6 +799,7 @@ mod tests {
         let up = GridState {
             voltage_pu: 0.97,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         };
         assert!(!up.grid_outage());
@@ -780,6 +811,7 @@ mod tests {
         let dead = GridState {
             voltage_pu: 0.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         };
         assert!(dead.grid_outage());
@@ -791,6 +823,7 @@ mod tests {
         let islanded = GridState {
             voltage_pu: 0.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(1.0),
         };
         assert!(islanded.grid_outage());
@@ -803,6 +836,7 @@ mod tests {
         let stale = GridState {
             voltage_pu: 1.02,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(1.0),
         };
         assert_eq!(stale.bus_voltage_pu(), 1.02);
@@ -810,13 +844,32 @@ mod tests {
     }
 
     #[test]
-    fn grid_state_island_field_defaults_on_deserialize() {
-        // Old serialized payloads (checkpoints) lack the island field.
+    fn grid_state_island_and_nominal_fields_default_on_deserialize() {
+        // Old serialized payloads (checkpoints) lack the island and nominal
+        // frequency fields: both default, the island to `None`, the nominal
+        // to the legacy 60 Hz assumption.
         let decoded: GridState =
             serde_json::from_str(r#"{ "voltage_pu": 1.0, "frequency_hz": 60.0 }"#)
                 .expect("deserialize legacy GridState");
         assert_eq!(decoded.island_bus_voltage_pu, None);
+        assert_eq!(
+            decoded.nominal_frequency_hz, 60.0,
+            "a payload without the field keeps the legacy 60 Hz nominal"
+        );
         assert!(decoded.bus_energized());
+    }
+
+    #[test]
+    fn grid_state_default_is_the_60hz_nominal_service() {
+        assert_eq!(
+            GridState::default(),
+            GridState {
+                voltage_pu: 1.0,
+                frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: None,
+            }
+        );
     }
 
     #[test]
@@ -828,6 +881,7 @@ mod tests {
         let nan = GridState {
             voltage_pu: f64::NAN,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         };
         assert!(nan.bus_voltage_pu().is_nan());
@@ -838,6 +892,7 @@ mod tests {
         let nan_island = GridState {
             voltage_pu: 0.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(f64::NAN),
         };
         assert!(!nan_island.bus_energized());
@@ -887,6 +942,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -937,6 +993,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,

@@ -405,6 +405,10 @@ def observation_field_bounds(field: str) -> tuple[float, float]:
         return (-100_000.0, 100_000.0)
     if key == "reactive_power_var":
         return (-100_000.0, 100_000.0)
+    if key == "grid_frequency_hz":
+        return (40.0, 80.0)
+    if key == "nominal_frequency_hz":
+        return (50.0, 60.0)
     if _bracket_name(key, "zone_temp") is not None:
         return (-80.0, 50.0)
     if _bracket_name(key, "setpoint_heat") is not None:

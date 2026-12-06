@@ -18,6 +18,7 @@ from hares import (
     Dwelling,
     DwellingBlueprint,
     DwellingConfig,
+    GridServiceConfig,
     HealthPolicy,
     ReportSpec,
     Selection,
@@ -416,6 +417,86 @@ class TestSimulationConfig:
         cfg.validate()
         cfg.time_res = 600
         cfg.validate()
+
+
+class TestGridServiceConfig:
+    """The declarative grid service: the nominal frequency and baseline
+    voltage the simulation is connected to, validated on every construction
+    path and attached through ``SimulationConfig.grid``."""
+
+    def test_defaults_match_the_60hz_service(self):
+        grid = GridServiceConfig()
+        assert grid.frequency_hz == 60.0
+        assert grid.voltage_pu == 1.0
+        assert repr(grid) == "GridServiceConfig(frequency_hz=60, voltage_pu=1)"
+
+    def test_accepts_standard_frequencies_and_voltage_band_edges(self):
+        for frequency_hz in (50.0, 60.0):
+            for voltage_pu in (0.5, 1.0, 1.5):
+                grid = GridServiceConfig(frequency_hz=frequency_hz, voltage_pu=voltage_pu)
+                assert grid.frequency_hz == frequency_hz
+                assert grid.voltage_pu == voltage_pu
+
+    def test_rejects_off_nominal_frequency_naming_the_remediation(self):
+        for invalid in (58.0, 0.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="frequency_hz") as exc:
+                GridServiceConfig(frequency_hz=invalid)
+            assert "set_frequency()" in str(exc.value), (
+                "an off-nominal disturbance is directed to the runtime setter"
+            )
+
+    def test_rejects_out_of_band_voltage_naming_the_range(self):
+        for invalid in (0.0, 0.4, 1.6, float("nan")):
+            with pytest.raises(ValueError, match="voltage_pu") as exc:
+                GridServiceConfig(voltage_pu=invalid)
+            assert "[0.5, 1.5]" in str(exc.value), "the error states the required band"
+
+    def test_attaches_to_the_config_and_round_trips_through_toml(self):
+        grid = GridServiceConfig(frequency_hz=50.0, voltage_pu=0.96)
+        cfg = SimulationConfig(**required_kwargs(), grid=grid)
+        assert cfg.grid == grid
+        round_tripped = SimulationConfig.from_toml(cfg.to_toml())
+        assert round_tripped.grid == grid
+        # The TOML path carries the same default when the table is absent.
+        default = SimulationConfig.from_toml(
+            f'start_time = "{START}"\nduration = 3600\n'
+        )
+        assert default.grid == GridServiceConfig()
+
+    def test_config_defaults_to_the_60hz_service(self):
+        cfg = SimulationConfig(**required_kwargs())
+        assert cfg.grid == GridServiceConfig()
+        assert cfg.grid.frequency_hz == 60.0
+
+    def test_property_setter_replaces_the_grid_service(self):
+        cfg = SimulationConfig(**required_kwargs(), grid=GridServiceConfig(frequency_hz=50.0))
+
+        cfg.grid = GridServiceConfig(frequency_hz=60.0, voltage_pu=0.9)
+
+        assert cfg.grid.frequency_hz == 60.0
+        assert cfg.grid.voltage_pu == 0.9
+
+    def test_property_setter_rejects_a_wrong_type_without_mutation(self):
+        cfg = SimulationConfig(**required_kwargs(), grid=GridServiceConfig(frequency_hz=50.0))
+
+        with pytest.raises(TypeError):
+            cfg.grid = cast("GridServiceConfig", object())
+
+        assert cfg.grid == GridServiceConfig(frequency_hz=50.0)
+
+    def test_grid_keyword_on_a_dwelling_names_the_typed_config(self):
+        """The grid service is a config field, not a dwelling keyword: the
+        unexpected-keyword guidance names ``SimulationConfig(grid=...)``."""
+        cfg = SimulationConfig(**required_kwargs())
+        with pytest.raises(TypeError, match=r"SimulationConfig\(grid=\.\.\.\)") as exc:
+            Dwelling.from_hpxml(
+                HPXML,
+                SCHEDULE,
+                WEATHER,
+                config=cfg,
+                grid=GridServiceConfig(),
+            )
+        assert "grid" in str(exc.value)
 
 
 class TestDwellingConfig:

@@ -96,6 +96,7 @@ fn sim_config_from_manifest(manifest: &toml::Value) -> SimulationConfig {
         .and_then(|v| v.as_integer())
         .expect("time_res seconds");
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),
@@ -301,6 +302,7 @@ fn a_microwave_column_on_an_os_hpxml_building_counts_only_the_residual_mels() {
 fn bldg0176775_dwelling(schedule_path: &Path) -> Dwelling {
     let bldg = project_root().join("tests/fixtures/resstock/2025.1/bldg0176775");
     let sim = SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

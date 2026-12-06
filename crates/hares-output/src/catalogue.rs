@@ -2492,6 +2492,27 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
         7,
         false,
     ),
+    // The grid service's instantaneous frequency: in no verbosity preset
+    // (no preset's schema carries it, so no golden moves), selected by
+    // name. Written unconditionally every step, so a runtime
+    // `set_frequency` disturbance is recorded.
+    (
+        "Grid Frequency (Hz)",
+        VariableDef {
+            name: Cow::Borrowed("Grid Frequency (Hz)"),
+            unit: Unit::Hertz,
+            kind: VariableKind::Quantity {
+                across_homes: AcrossHomes::Mean,
+            },
+            aggregation: Aggregation::Mean,
+            sampling: Sampling::InstantAtEnd,
+            nullable: false,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed("Instantaneous grid frequency"),
+        },
+        9,
+        false,
+    ),
     // The engine's per-step weather channels (the resample_weather row):
     // in no verbosity preset (no preset's schema carries them, so no
     // golden moves), selected by name.

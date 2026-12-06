@@ -148,6 +148,7 @@ pub fn build_dwelling_config(
         defaults: DefaultsSource::directory(defaults_path),
         settings: DwellingSettings::new(
             SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

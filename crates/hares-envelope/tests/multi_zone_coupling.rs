@@ -69,6 +69,7 @@ fn two_zone_env(zone1_temp_c: f64, zone2_temp_c: f64, outdoor_temp_c: f64) -> En
         grid: GridState {
             voltage_pu: 1.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         },
         schedule_row: None,

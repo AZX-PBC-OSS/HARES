@@ -754,6 +754,8 @@ def test_observation_field_bounds_all_finite():
         "ev_soc",
         "time_sin",
         "time_cos",
+        "grid_frequency_hz",
+        "nominal_frequency_hz",
         "unknown_field",
     ]
     for field in fields:
@@ -852,6 +854,31 @@ def test_observation_field_bounds_case_insensitive():
         assert low == expected[0] and high == expected[1], (
             f"{field!r}: expected {expected}, got ({low}, {high})"
         )
+
+
+def test_observation_field_bounds_grid_frequency():
+    """The frequency observation channels carry their own service bands: the
+    instantaneous frequency spans the hard `[40, 80] Hz` override envelope,
+    and the nominal frequency spans the two IEC 60038 services."""
+    assert observation_field_bounds("grid_frequency_hz") == (40.0, 80.0)
+    assert observation_field_bounds("nominal_frequency_hz") == (50.0, 60.0)
+
+
+def test_grid_frequency_observations_are_nan_before_the_first_step():
+    """The frequency channels follow the plan's initialization contract: the
+    pre-step row is NaN, and the first step reads the declared service
+    frequency."""
+    env = DwellingGymEnv(
+        config=_DWELLING_CONFIG,
+        observation_fields=["grid_frequency_hz", "nominal_frequency_hz"],
+        action_space_config={},
+        reward_fn=lambda ctx: -ctx["total_power_w"],
+        episode_length=timedelta(minutes=5),
+    )
+    obs, _info = env.reset(seed=0)
+    assert np.all(np.isnan(obs)), f"expected NaN on reset, got {obs}"
+    obs, _r, _term, _trunc, _info = env.step(np.zeros(0, dtype=np.float64))
+    assert obs.tolist() == pytest.approx([60.0, 60.0])
 
 
 def test_observation_field_bounds_broad_fallback_is_finite():
@@ -1241,6 +1268,8 @@ def test_env_resolves_every_bounds_table_key():
         "grid_interchange_w",
         "islanded",
         "bus_voltage_pu",
+        "grid_frequency_hz",
+        "nominal_frequency_hz",
         "zone_temp[Indoor]",
         "setpoint_heat[Indoor]",
         "setpoint_cool[Indoor]",

@@ -8,7 +8,9 @@
 
 use chrono::Duration;
 use hares_core::DwellingConfig;
-use hares_input::{HealthPolicy, ReportSpec, SimulationConfig, SiteLocationOverride};
+use hares_input::{
+    GridServiceConfig, HealthPolicy, ReportSpec, SimulationConfig, SiteLocationOverride,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyType};
@@ -169,6 +171,64 @@ fn opt_f64(value: Option<f64>) -> String {
     match value {
         Some(v) => format!("{v}"),
         None => "None".to_string(),
+    }
+}
+
+/// The declared grid service, a frozen pyclass over
+/// [`hares_input::GridServiceConfig`]: the nominal service frequency and
+/// baseline voltage. Its constructor runs the same validation
+/// `SimulationConfig::validate` runs and raises that message as
+/// `ValueError`.
+#[pyclass(name = "GridServiceConfig", frozen, from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyGridServiceConfig(pub GridServiceConfig);
+
+#[pymethods]
+impl PyGridServiceConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        frequency_hz = GridServiceConfig::default().frequency_hz,
+        voltage_pu = GridServiceConfig::default().voltage_pu,
+        **unexpected
+    ))]
+    pub fn new(
+        frequency_hz: f64,
+        voltage_pu: f64,
+        unexpected: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        if let Some(unexpected) = unexpected {
+            unexpected_keyword_error("GridServiceConfig", unexpected, &[])?;
+        }
+        let inner = GridServiceConfig {
+            frequency_hz,
+            voltage_pu,
+        };
+        inner
+            .validate()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self(inner))
+    }
+
+    #[getter]
+    pub fn frequency_hz(&self) -> f64 {
+        self.0.frequency_hz
+    }
+
+    #[getter]
+    pub fn voltage_pu(&self) -> f64 {
+        self.0.voltage_pu
+    }
+
+    pub fn __eq__(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "GridServiceConfig(frequency_hz={}, voltage_pu={})",
+            self.0.frequency_hz, self.0.voltage_pu,
+        )
     }
 }
 
@@ -414,6 +474,7 @@ impl PySimulationConfig {
         warmup = PyWarmupArg::Absent,
         first_hour_interpolation = "hour24",
         weather_year = "typical",
+        grid = None,
         **unexpected
     ))]
     // PyO3 #[new] with kwargs maps 1:1 to Python kwargs; builder adds no value here.
@@ -438,6 +499,7 @@ impl PySimulationConfig {
         warmup: PyWarmupArg,
         first_hour_interpolation: &str,
         weather_year: &str,
+        grid: Option<PyGridServiceConfig>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if let Some(unexpected) = unexpected {
@@ -524,6 +586,7 @@ impl PySimulationConfig {
             warmup: warmup.into_warmup(),
             first_hour_interpolation: first_hour,
             weather_year,
+            grid: grid.map(|g| g.0).unwrap_or_default(),
         };
         inner
             .validate()
@@ -783,6 +846,17 @@ impl PySimulationConfig {
     pub fn set_site_location(&mut self, value: PySiteLocationOverride) -> PyResult<()> {
         let site = value.0;
         self.assign(move |cfg| cfg.site_location = site)
+    }
+
+    #[getter]
+    pub fn grid(&self) -> PyGridServiceConfig {
+        PyGridServiceConfig(self.0.grid)
+    }
+
+    #[setter]
+    pub fn set_grid(&mut self, value: PyGridServiceConfig) -> PyResult<()> {
+        let grid = value.0;
+        self.assign(move |cfg| cfg.grid = grid)
     }
 
     #[getter]
@@ -1142,6 +1216,7 @@ mod tests {
             "hour24",
             "typical",
             None,
+            None,
         )?;
         Ok(cfg.0)
     }
@@ -1209,6 +1284,7 @@ mod tests {
                     PyWarmupArg::Absent,
                     "hour24",
                     "typical",
+                    None,
                     Some(&dict),
                 )
                 .expect_err("a removed keyword is an error");
@@ -1244,6 +1320,7 @@ mod tests {
                 PyWarmupArg::Absent,
                 "hour24",
                 "typical",
+                None,
                 Some(&dict),
             )
             .expect_err("an unknown keyword is an error");
@@ -1281,6 +1358,7 @@ mod tests {
                 PyWarmupArg::Absent,
                 "hour24",
                 "typical",
+                None,
                 Some(&dict),
             )
             .expect_err("duration_s is a removed keyword");

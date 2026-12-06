@@ -61,6 +61,7 @@ fn make_env(zone_temp: f64, outdoor_temp: f64, ground_temp: f64) -> EnvironmentS
         grid: GridState {
             voltage_pu: 1.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         },
         schedule_row: None,
@@ -808,6 +809,7 @@ fn kusuda_depth_corrected_ground_temp_used_at_2_4m_minneapolis_january() {
         grid: GridState {
             voltage_pu: 1.0,
             frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
         },
         schedule_row: None,

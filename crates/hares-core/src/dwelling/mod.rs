@@ -150,13 +150,6 @@ use synthetic::{
     build_synthetic_weather,
 };
 
-const DEFAULT_GRID_FREQUENCY_HZ: f64 = 60.0;
-
-/// The utility voltage the environment's grid state carries when no
-/// voltage override was set (the same constant the environment manager's
-/// no-override path uses).
-const DEFAULT_GRID_VOLTAGE_PU: f64 = 1.0;
-
 /// The admitted grid-frequency override band, in Hz.
 ///
 /// The band spans both nominal frequencies' governing event ranges with
@@ -1547,11 +1540,17 @@ pub struct Dwelling {
     /// The run's grid-frequency override, the value `set_frequency`
     /// stored. Composed into the environment's grid state beside the
     /// voltage override: `set_grid_voltage` must never overwrite a set
-    /// frequency (the 60 Hz constant is the fallback when no override
-    /// was given, never an overwrite). Not checkpointed, matching the
-    /// voltage override's treatment: the overrides are run
+    /// frequency (the declared service frequency is the fallback when no
+    /// override was given, never an overwrite). Not checkpointed, matching
+    /// the voltage override's treatment: the overrides are run
     /// configuration the driving scenario re-applies after a restore.
     grid_frequency_override_hz: Option<f64>,
+    /// The run's grid-voltage override, the value `set_grid_voltage`
+    /// stored. Composed onto the declared `sim_config.grid` beside the
+    /// frequency override, so `set_frequency` never overwrites a set
+    /// voltage and a voltage call never clobbers the declared service
+    /// frequency. Not checkpointed, like the frequency override.
+    grid_voltage_override_pu: Option<f64>,
     /// The observation dispatch's per-run warn-once gates (the
     /// actor-telemetry fallbacks): the run's own state, fresh with the
     /// dwelling, never a process global shared across runs or threads.
@@ -1711,6 +1710,7 @@ impl Dwelling {
             weather_path,
         } = inputs;
         let sim_config = SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -2250,6 +2250,7 @@ fn assemble_from_blueprint_with_seed(
             )?),
             first_hour_interpolation: config.sim_config.first_hour_interpolation,
             weather_year: config.sim_config.weather_year,
+            grid: config.sim_config.grid,
         },
         Some(&bp.per_surface_irradiance),
     )
@@ -3107,6 +3108,7 @@ fn assemble_from_blueprint_with_seed(
         island_excess_w: 0.0,
         island_unserved_warned: false,
         grid_frequency_override_hz: None,
+        grid_voltage_override_pu: None,
         observation_warn_once: ObservationWarnOnce::default(),
         reports: config.sim_config.reports.clone(),
         diagnostics: config.sim_config.diagnostics,
@@ -3964,16 +3966,8 @@ impl Dwelling {
                  exactly 0.0 (a utility outage) or a finite value in [0.5, 1.5] pu is required"
             )));
         }
-        self.environment.set_grid_override(GridState {
-            voltage_pu,
-            // The stored frequency override survives a voltage call: the
-            // 60 Hz constant is the fallback when no frequency was set,
-            // never an overwrite of a set value.
-            frequency_hz: self
-                .grid_frequency_override_hz
-                .unwrap_or(DEFAULT_GRID_FREQUENCY_HZ),
-            island_bus_voltage_pu: None,
-        });
+        self.grid_voltage_override_pu = Some(voltage_pu);
+        self.apply_grid_overrides();
         self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         Ok(())
     }
@@ -3987,8 +3981,11 @@ impl Dwelling {
     /// ranges (60 Hz UFLS 57.0-60.5, 50 Hz 47.5-52.0) with transient
     /// headroom while rejecting the unit-mixup and corruption classes.
     /// The environment's grid state carries the frequency every step
-    /// (60 Hz when no override was given); equipment reading
-    /// `GridState::frequency_hz` sees the set value at the next step.
+    /// (the declared service frequency when no override was given);
+    /// equipment reading `GridState::frequency_hz` sees the set value at
+    /// the next step. A deviation from the declared nominal frequency by
+    /// more than 5.0 Hz emits a structured warning (the disturbance is
+    /// accepted, but it is far enough from nominal to be worth flagging).
     ///
     /// # Errors
     ///
@@ -4004,25 +4001,40 @@ impl Dwelling {
                  is required"
             )));
         }
-        self.grid_frequency_override_hz = Some(frequency_hz);
-        match self.environment.grid_override_mut() {
-            // A frequency-only run composes the override with the default
-            // utility voltage: the override replaces the grid state
-            // wholesale, so the voltage it carries must be the same
-            // default the no-override path would have used.
-            Some(grid) => grid.frequency_hz = frequency_hz,
-            None => self.environment.set_grid_override(GridState {
-                voltage_pu: DEFAULT_GRID_VOLTAGE_PU,
-                frequency_hz,
-                island_bus_voltage_pu: None,
-            }),
+        let nominal_frequency_hz = self.sim_config.grid.frequency_hz;
+        if (frequency_hz - nominal_frequency_hz).abs() > 5.0 {
+            tracing::warn!(
+                requested_frequency_hz = frequency_hz,
+                nominal_frequency_hz,
+                "grid frequency override deviates from the declared nominal service frequency"
+            );
         }
+        self.grid_frequency_override_hz = Some(frequency_hz);
+        self.apply_grid_overrides();
         self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         Ok(())
     }
 
+    /// Composes the run's grid overrides onto the declared
+    /// `sim_config.grid` and publishes the result through the environment
+    /// manager. Each override field falls back to the declared service
+    /// value, so a voltage call preserves a set frequency and a frequency
+    /// call preserves a set voltage; the nominal frequency is always the
+    /// declared service frequency, never an override.
+    fn apply_grid_overrides(&mut self) {
+        let service = self.sim_config.grid;
+        self.environment.set_grid_override(GridState {
+            voltage_pu: self.grid_voltage_override_pu.unwrap_or(service.voltage_pu),
+            frequency_hz: self
+                .grid_frequency_override_hz
+                .unwrap_or(service.frequency_hz),
+            nominal_frequency_hz: service.frequency_hz,
+            island_bus_voltage_pu: None,
+        });
+    }
+
     /// Returns the active grid-frequency override, `None` when the run
-    /// runs the 60 Hz constant (the fallback).
+    /// runs the declared service frequency (the fallback).
     #[must_use]
     pub fn grid_frequency_override_hz(&self) -> Option<f64> {
         self.grid_frequency_override_hz
@@ -4310,6 +4322,8 @@ impl Dwelling {
             },
             islanded: self.latest_env.grid.islanded(),
             bus_voltage_pu: self.latest_env.grid.bus_voltage_pu(),
+            grid_frequency_hz: self.latest_env.grid.frequency_hz,
+            nominal_frequency_hz: self.latest_env.grid.nominal_frequency_hz,
             island_unserved_w: self.island_unserved_w,
             island_excess_w: self.island_excess_w,
             outdoor_temp_c: self.latest_env.weather.outdoor_temp_c,
@@ -4432,6 +4446,8 @@ impl Dwelling {
             }
             ObservationKind::Islanded => self.latest_env.grid.islanded() as u8 as f64,
             ObservationKind::BusVoltagePu => self.latest_env.grid.bus_voltage_pu(),
+            ObservationKind::GridFrequencyHz => self.latest_env.grid.frequency_hz,
+            ObservationKind::NominalFrequencyHz => self.latest_env.grid.nominal_frequency_hz,
             ObservationKind::ZoneTemperature { id, .. } => self.zone_temperature_c(*id)?,
             ObservationKind::SetpointHeat { id, .. } => {
                 self.zone_setpoint_c(*id, SetpointSide::Heat)?
@@ -7021,6 +7037,7 @@ destination = "memory"
             defaults: DefaultsSource::directory(shipped_defaults_dir()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),
@@ -12219,6 +12236,7 @@ occupancy = 1.0
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -12412,6 +12430,7 @@ occupancy = 1.0
                 grid: GridState {
                     voltage_pu: 1.0,
                     frequency_hz: 60.0,
+                    nominal_frequency_hz: 60.0,
                     island_bus_voltage_pu: None,
                 },
                 schedule_row: None,
@@ -18681,6 +18700,7 @@ latent_gain_fraction = 0.08
             ),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
                     schedule_diversity: Default::default(),

@@ -40,6 +40,7 @@ fn base_xml_config() -> DwellingConfig {
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),
@@ -77,6 +78,8 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
         "outdoor_humidity_ratio",
         "total_power_w",
         "reactive_power_var",
+        "grid_frequency_hz",
+        "nominal_frequency_hz",
         "time_sin",
         "time_cos",
     ]
@@ -109,7 +112,10 @@ fn base_observation_fields(dwelling: &Dwelling) -> Vec<String> {
 /// nothing on the counting allocator.
 #[test]
 fn observe_into_allocates_nothing_after_the_first_step() {
-    let dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling
+        .step()
+        .expect("step past the uninitialized NaN row");
     let fields = base_observation_fields(&dwelling);
 
     let plan = dwelling

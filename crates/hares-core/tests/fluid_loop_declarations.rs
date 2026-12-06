@@ -34,6 +34,7 @@ fn fixture_dir() -> PathBuf {
 
 fn sim_config(duration: Duration) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

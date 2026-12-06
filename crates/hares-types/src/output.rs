@@ -46,6 +46,8 @@ pub enum Unit {
     Degree,
     /// Volts.
     Volt,
+    /// Hertz (a frequency).
+    Hertz,
     /// Amperes.
     Ampere,
     /// Ampere-hours.
@@ -113,6 +115,7 @@ impl Unit {
         Self::Minute,
         Self::Degree,
         Self::Volt,
+        Self::Hertz,
         Self::Ampere,
         Self::AmpereHour,
         Self::JoulePerKilogramKelvin,
@@ -166,6 +169,7 @@ impl Unit {
             Self::Minute => "min",
             Self::Degree => "deg",
             Self::Volt => "V",
+            Self::Hertz => "Hz",
             Self::Ampere => "A",
             Self::AmpereHour => "Ah",
             Self::JoulePerKilogramKelvin => "J/(kg*K)",
@@ -1001,6 +1005,7 @@ mod tests {
         assert_eq!(Unit::Minute.symbol(), "min");
         assert_eq!(Unit::Degree.symbol(), "deg");
         assert_eq!(Unit::Volt.symbol(), "V");
+        assert_eq!(Unit::Hertz.symbol(), "Hz");
         assert_eq!(Unit::Ampere.symbol(), "A");
         assert_eq!(Unit::AmpereHour.symbol(), "Ah");
         assert_eq!(Unit::JoulePerKilogramKelvin.symbol(), "J/(kg*K)");
@@ -1022,6 +1027,18 @@ mod tests {
         }
         assert_eq!(Unit::from_symbol("furlongs"), None);
         assert_eq!(Unit::from_symbol(""), Some(Unit::None));
+    }
+
+    #[test]
+    fn hertz_is_an_identity_si_unit() {
+        assert!(Unit::ALL.contains(&Unit::Hertz));
+        assert_eq!(Unit::from_symbol("Hz"), Some(Unit::Hertz));
+        for value in [0.0, 50.0, 60.0, 49.2, -1.0] {
+            assert_eq!(Unit::Hertz.from_si(value), value);
+            assert_eq!(Unit::Hertz.to_si(value), value);
+        }
+        assert!(!Unit::Hertz.is_power());
+        assert!(!Unit::Hertz.is_energy());
     }
 
     #[test]

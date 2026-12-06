@@ -118,6 +118,10 @@ pub struct TripPoint {
 /// [`Der1547Settings::resolve_tables`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Der1547Tables {
+    /// The declared nominal service frequency the profile's frequency
+    /// thresholds, droop deadbands and droop slope denominators are written
+    /// against, in Hz. 60 Hz unless the operator overrides it.
+    pub nominal_freq_hz: f64,
     /// Under-voltage point 1: trip when V < `uv1_v` sustained `uv1_t` s
     /// (the sustained-sag ride-through window).
     pub uv1: TripPoint,
@@ -158,12 +162,13 @@ pub struct Der1547Tables {
     pub es_delay_s: f64,
 }
 
-/// The operator-settable IEEE 1547 surface for one DER. Every field names
-/// the standard's parameter it overrides; a field left `None` takes the
-/// assigned category's default. Values are validated at resolution
-/// ([`Der1547Settings::resolve_tables`]): an out-of-range or non-finite
-/// override is a configuration error naming the parameter, never a silent
-/// clamp.
+/// The operator-settable IEEE 1547 surface for one DER. Most fields name
+/// the standard's parameter they override; `nominal_freq_hz` declares the
+/// grid code the profile is written against. A field left `None` takes the
+/// assigned category's default (a 60 Hz nominal). Values are validated at
+/// resolution ([`Der1547Settings::resolve_tables`]): an out-of-range or
+/// non-finite override is a configuration error naming the parameter, never
+/// a silent clamp.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Der1547Overrides {
@@ -175,6 +180,11 @@ pub struct Der1547Overrides {
     pub ov1_s: Option<f64>,
     pub ov2_v: Option<f64>,
     pub ov2_s: Option<f64>,
+    /// The declared nominal service frequency the profile is written
+    /// against, in Hz. `None` takes the 60 Hz default. A non-60 Hz nominal
+    /// requires every frequency threshold and enter-service bound to be
+    /// declared explicitly.
+    pub nominal_freq_hz: Option<f64>,
     pub uf1_hz: Option<f64>,
     pub uf1_s: Option<f64>,
     pub uf2_hz: Option<f64>,
@@ -217,7 +227,11 @@ impl Der1547Settings {
     /// non-finite or outside the value's physical range (a voltage
     /// threshold must be positive; a clearing time or delay must be
     /// non-negative; a droop slope must be positive; the enter-service
-    /// window's low bound must not exceed its high bound).
+    /// window's low bound must not exceed its high bound), when the nominal
+    /// frequency is outside `[40.0, 80.0] Hz` or a non-60 Hz nominal leaves
+    /// any frequency threshold or enter-service bound at its 60 Hz default,
+    /// or when the resolved frequency thresholds and enter-service window do
+    /// not satisfy the profile's ordering invariants.
     pub fn resolve_tables(&self, owner: &str) -> crate::Result<Der1547Tables> {
         let o = self.overrides.as_ref();
         let pick = |override_value: Option<f64>, default: f64| override_value.unwrap_or(default);
@@ -247,6 +261,7 @@ impl Der1547Settings {
         };
 
         let tables = Der1547Tables {
+            nominal_freq_hz: pick(o.and_then(|x| x.nominal_freq_hz), IEEE1547_NOMINAL_FREQ_HZ),
             uv1: TripPoint {
                 threshold: pick(o.and_then(|x| x.uv1_v), uv1_v_d),
                 clearing_s: pick(o.and_then(|x| x.uv1_s), uv1_t_d),
@@ -289,13 +304,17 @@ impl Der1547Settings {
             es_f_high: pick(o.and_then(|x| x.es_f_high_hz), IEEE1547_ES_F_HIGH_HZ),
             es_delay_s: pick(o.and_then(|x| x.es_delay_s), IEEE1547_ES_DELAY_S),
         };
-        tables.validate(owner)?;
+        tables.validate(owner, o)?;
         Ok(tables)
     }
 }
 
 impl Der1547Tables {
-    fn validate(&self, owner: &str) -> crate::Result<()> {
+    /// Every check on a resolved profile, run once at resolution. `overrides`
+    /// is the raw operator surface the tables were resolved from, so the
+    /// partial-override check can name the frequency fields the operator left
+    /// unset.
+    fn validate(&self, owner: &str, overrides: Option<&Der1547Overrides>) -> crate::Result<()> {
         let points: [(&str, f64, bool); 25] = [
             ("uv1_v", self.uv1.threshold, self.uv1.threshold > 0.0),
             ("uv1_s", self.uv1.clearing_s, self.uv1.clearing_s >= 0.0),
@@ -337,11 +356,97 @@ impl Der1547Tables {
                 self.es_v_low, self.es_v_high
             )));
         }
+        if !(self.nominal_freq_hz.is_finite() && (40.0..=80.0).contains(&self.nominal_freq_hz)) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 nominal_freq_hz {} is not a valid value in \
+                 [40.0, 80.0] Hz",
+                self.nominal_freq_hz
+            )));
+        }
+        // A non-60 Hz nominal is a different grid code, not a tweak of the
+        // 60 Hz defaults: the frequency thresholds and enter-service bounds
+        // default to 60 Hz values, so leaving any of them unset would mix a
+        // 50 Hz nominal with 60 Hz trip points. Fail closed and name every
+        // field the operator still has to declare before running cross-field
+        // ordering checks against defaulted 60 Hz anchors.
+        if (self.nominal_freq_hz - IEEE1547_NOMINAL_FREQ_HZ).abs() > 1e-6 {
+            let declared = [
+                ("uf2_hz", overrides.and_then(|o| o.uf2_hz)),
+                ("uf1_hz", overrides.and_then(|o| o.uf1_hz)),
+                ("of1_hz", overrides.and_then(|o| o.of1_hz)),
+                ("of2_hz", overrides.and_then(|o| o.of2_hz)),
+                ("es_f_low_hz", overrides.and_then(|o| o.es_f_low_hz)),
+                ("es_f_high_hz", overrides.and_then(|o| o.es_f_high_hz)),
+            ];
+            let missing: Vec<&str> = declared
+                .iter()
+                .filter(|(_, value)| value.is_none())
+                .map(|(name, _)| *name)
+                .collect();
+            if !missing.is_empty() {
+                return Err(HaresError::Equipment(format!(
+                    "{owner}: der_1547 nominal_freq_hz {} requires explicit \
+                     frequency overrides; missing: {}",
+                    self.nominal_freq_hz,
+                    missing.join(", ")
+                )));
+            }
+        }
         if self.es_f_low > self.es_f_high {
             return Err(HaresError::Equipment(format!(
                 "{owner}: der_1547 override es_f_low_hz ({}) must not exceed \
                  es_f_high_hz ({})",
                 self.es_f_low, self.es_f_high
+            )));
+        }
+        // Cross-field ordering. The outer-stage inequalities are non-strict so
+        // single-stage grid codes (uf2 == uf1, of1 == of2) are representable.
+        if !(self.uf2.threshold <= self.uf1.threshold
+            && self.uf1.threshold < self.nominal_freq_hz
+            && self.nominal_freq_hz < self.of1.threshold
+            && self.of1.threshold <= self.of2.threshold)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 frequency trip thresholds must satisfy \
+                 uf2_hz ({}) <= uf1_hz ({}) < nominal_freq_hz ({}) < \
+                 of1_hz ({}) <= of2_hz ({})",
+                self.uf2.threshold,
+                self.uf1.threshold,
+                self.nominal_freq_hz,
+                self.of1.threshold,
+                self.of2.threshold
+            )));
+        }
+        if self.uf1.threshold > self.nominal_freq_hz - self.fw_db_uf {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 under-frequency deadband must keep \
+                 nominal_freq_hz ({}) - fw_db_uf_hz ({}) at or above \
+                 uf1_hz ({})",
+                self.nominal_freq_hz, self.fw_db_uf, self.uf1.threshold
+            )));
+        }
+        if self.nominal_freq_hz + self.fw_db_of > self.of1.threshold {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 over-frequency deadband must keep \
+                 nominal_freq_hz ({}) + fw_db_of_hz ({}) at or below \
+                 of1_hz ({})",
+                self.nominal_freq_hz, self.fw_db_of, self.of1.threshold
+            )));
+        }
+        if !(self.uf1.threshold <= self.es_f_low
+            && self.es_f_low < self.nominal_freq_hz
+            && self.nominal_freq_hz < self.es_f_high
+            && self.es_f_high <= self.of1.threshold)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 enter-service frequency window must satisfy \
+                 uf1_hz ({}) <= es_f_low_hz ({}) < nominal_freq_hz ({}) < \
+                 es_f_high_hz ({}) <= of1_hz ({})",
+                self.uf1.threshold,
+                self.es_f_low,
+                self.nominal_freq_hz,
+                self.es_f_high,
+                self.of1.threshold
             )));
         }
         Ok(())
@@ -432,21 +537,42 @@ pub struct Der1547Controller {
 impl Der1547Controller {
     /// Builds a controller from a settings block and the inverter's
     /// active-power rating, in W at unity power factor (the droop's per-unit
-    /// base). The rating must be positive.
+    /// base). The rating must be positive. `service_nominal_freq_hz` is the
+    /// declared nominal service frequency the dwelling is connected to
+    /// (`env.grid.nominal_frequency_hz`): the profile's own `nominal_freq_hz`
+    /// must match it, so a 60 Hz profile cannot be attached to a 50 Hz
+    /// service.
     ///
     /// # Errors
     ///
-    /// `HaresError::Equipment` when the tables fail validation or the
-    /// rating is not a positive finite value.
-    pub fn new(settings: &Der1547Settings, p_max_w: f64, owner: &str) -> crate::Result<Self> {
+    /// `HaresError::Equipment` when the tables fail validation, the rating is
+    /// not a positive finite value, or the profile's nominal frequency does
+    /// not match the service's.
+    pub fn new(
+        settings: &Der1547Settings,
+        p_max_w: f64,
+        owner: &str,
+        service_nominal_freq_hz: f64,
+    ) -> crate::Result<Self> {
         if !p_max_w.is_finite() || p_max_w <= 0.0 {
             return Err(HaresError::Equipment(format!(
                 "{owner}: der_1547 requires a positive active-power rating, \
                  got {p_max_w} W"
             )));
         }
+        let tables = settings.resolve_tables(owner)?;
+        if !(service_nominal_freq_hz.is_finite()
+            && (tables.nominal_freq_hz - service_nominal_freq_hz).abs() <= 1e-6)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: der_1547 profile nominal_freq_hz {} does not match \
+                 the grid service simulation.grid.frequency_hz \
+                 {service_nominal_freq_hz}",
+                tables.nominal_freq_hz
+            )));
+        }
         Ok(Self {
-            tables: settings.resolve_tables(owner)?,
+            tables,
             p_max_w,
             state: Der1547State::default(),
         })
@@ -480,13 +606,23 @@ impl Der1547Controller {
     /// True when the bus voltage or the grid frequency sits in a band the
     /// trip tables govern under any category's defaults: the widest
     /// watch band across the categories (under Cat III's UV1 0.88 pu and
-    /// over the shared OV1 1.10 pu; below UF1's 58.5 Hz or above OF1's
-    /// 61.2 Hz). The unconfigured layer's excursion detector uses it.
-    pub fn excursion_present(v_pu: f64, f_hz: f64) -> bool {
+    /// over the shared OV1 1.10 pu; below the under-frequency watch bound or
+    /// above the over-frequency one). The unconfigured layer's excursion
+    /// detector uses it.
+    ///
+    /// The frequency watch band is the 60 Hz default band scaled
+    /// proportionally to the service's declared `nominal_freq_hz`, computed
+    /// ratio-first so the boundaries are exact IEEE-754 binary64 values:
+    /// `[58.5, 61.2] Hz` at 60 Hz and `[48.75, 51.0] Hz` at 50 Hz. This is
+    /// the unconfigured watch-band heuristic, not a configured grid-code
+    /// profile: a DER with a `der_1547` block uses its own resolved tables.
+    pub fn excursion_present(v_pu: f64, f_hz: f64, nominal_freq_hz: f64) -> bool {
+        let uf_limit = (IEEE1547_UF1_TRIP_F_HZ / IEEE1547_NOMINAL_FREQ_HZ) * nominal_freq_hz;
+        let of_limit = (IEEE1547_OF1_TRIP_F_HZ / IEEE1547_NOMINAL_FREQ_HZ) * nominal_freq_hz;
         v_pu < IEEE1547_CAT3_UV1_TRIP_V_PU
             || v_pu > IEEE1547_OV1_TRIP_V_PU
-            || f_hz < IEEE1547_UF1_TRIP_F_HZ
-            || f_hz > IEEE1547_OF1_TRIP_F_HZ
+            || f_hz < uf_limit
+            || f_hz > of_limit
     }
 
     /// Steps the controller. `v_pu` is the voltage the inverter's
@@ -759,12 +895,12 @@ impl Der1547Controller {
             } else {
                 // Frequency-droop (frequency-Watt): no adjustment inside
                 // the deadband; beyond it a linear ramp from the
-                // pre-disturbance output at 1/(60·k) pu per Hz (EPRI
+                // pre-disturbance output at 1/(nominal·k) pu per Hz (EPRI
                 // OpenDER Eq. 3.7.1-13/14). Over-frequency ramps down
                 // toward the injection floor; under-frequency ramps up
                 // toward the available injection.
-                let over = f_hz > IEEE1547_NOMINAL_FREQ_HZ + self.tables.fw_db_of;
-                let under = f_hz < IEEE1547_NOMINAL_FREQ_HZ - self.tables.fw_db_uf;
+                let over = f_hz > self.tables.nominal_freq_hz + self.tables.fw_db_of;
+                let under = f_hz < self.tables.nominal_freq_hz - self.tables.fw_db_uf;
                 let (p_ref_pu, fw_adj_pu) = if !over && !under {
                     self.state.fw_p_pre_pu = None;
                     self.state.last_fw_adj_pu = 0.0;
@@ -784,12 +920,12 @@ impl Der1547Controller {
                         }
                     };
                     let p_ref = if under {
-                        let delta = (IEEE1547_NOMINAL_FREQ_HZ - self.tables.fw_db_uf - f_hz)
-                            / (IEEE1547_NOMINAL_FREQ_HZ * self.tables.fw_k_uf);
+                        let delta = (self.tables.nominal_freq_hz - self.tables.fw_db_uf - f_hz)
+                            / (self.tables.nominal_freq_hz * self.tables.fw_k_uf);
                         (p_pre + delta).min(p_avail_pu)
                     } else {
-                        let delta = (f_hz - IEEE1547_NOMINAL_FREQ_HZ - self.tables.fw_db_of)
-                            / (IEEE1547_NOMINAL_FREQ_HZ * self.tables.fw_k_of);
+                        let delta = (f_hz - self.tables.nominal_freq_hz - self.tables.fw_db_of)
+                            / (self.tables.nominal_freq_hz * self.tables.fw_k_of);
                         // The down-ramp's reference stays inside the
                         // deliverable window: the floor below, the
                         // available injection above. The anchor is the
@@ -840,8 +976,32 @@ mod tests {
         }
     }
 
+    /// The operator surface of a 50 Hz service: a non-60 Hz nominal plus
+    /// every frequency override it requires. The voltage and time fields
+    /// keep their Category II defaults.
+    fn fifty_hz_overrides() -> Der1547Overrides {
+        Der1547Overrides {
+            nominal_freq_hz: Some(50.0),
+            uf2_hz: Some(46.5),
+            uf1_hz: Some(48.5),
+            of1_hz: Some(51.2),
+            of2_hz: Some(52.0),
+            es_f_low_hz: Some(49.5),
+            es_f_high_hz: Some(50.1),
+            ..Default::default()
+        }
+    }
+
+    fn fifty_hz_settings() -> Der1547Settings {
+        Der1547Settings {
+            category: Der1547Category::CatII,
+            overrides: Some(fifty_hz_overrides()),
+        }
+    }
+
     fn controller(settings: &Der1547Settings, p_max_w: f64) -> Der1547Controller {
-        Der1547Controller::new(settings, p_max_w, OWNER).expect("valid controller")
+        Der1547Controller::new(settings, p_max_w, OWNER, IEEE1547_NOMINAL_FREQ_HZ)
+            .expect("valid controller")
     }
 
     /// One grid-connected step at the given voltage and frequency for a
@@ -967,12 +1127,12 @@ mod tests {
                 category: Der1547Category::CatII,
                 overrides: Some(bad),
             };
-            let err = Der1547Controller::new(&settings, 5000.0, OWNER)
+            let err = Der1547Controller::new(&settings, 5000.0, OWNER, IEEE1547_NOMINAL_FREQ_HZ)
                 .expect_err("an invalid override is a configuration error");
             assert!(err.to_string().contains("der_1547"), "{err}");
         }
 
-        let err = Der1547Controller::new(&cat2(), -1.0, OWNER)
+        let err = Der1547Controller::new(&cat2(), -1.0, OWNER, IEEE1547_NOMINAL_FREQ_HZ)
             .expect_err("a nonpositive rating is a configuration error");
         assert!(err.to_string().contains("active-power rating"), "{err}");
     }
@@ -2017,22 +2177,41 @@ mod tests {
 
     #[test]
     fn excursion_detector_matches_the_widest_watch_band() {
+        let n = IEEE1547_NOMINAL_FREQ_HZ;
         // Inside every category's continuous band: no excursion.
-        assert!(!Der1547Controller::excursion_present(1.0, 60.0));
-        assert!(!Der1547Controller::excursion_present(0.95, 60.0));
-        assert!(!Der1547Controller::excursion_present(1.05, 59.0));
+        assert!(!Der1547Controller::excursion_present(1.0, 60.0, n));
+        assert!(!Der1547Controller::excursion_present(0.95, 60.0, n));
+        assert!(!Der1547Controller::excursion_present(1.05, 59.0, n));
 
         // Below Cat III's UV1 (0.88): the widest undervoltage watch.
-        assert!(Der1547Controller::excursion_present(0.87, 60.0));
-        assert!(Der1547Controller::excursion_present(0.5, 60.0));
+        assert!(Der1547Controller::excursion_present(0.87, 60.0, n));
+        assert!(Der1547Controller::excursion_present(0.5, 60.0, n));
         // Above OV1 (1.10).
-        assert!(Der1547Controller::excursion_present(1.11, 60.0));
-        // Frequency: below UF1's 58.5, above OF1's 61.2.
-        assert!(Der1547Controller::excursion_present(1.0, 58.4));
-        assert!(Der1547Controller::excursion_present(1.0, 61.3));
-        // 58.5 Hz exactly is not below 58.5; 61.2 exactly is not above it.
-        assert!(!Der1547Controller::excursion_present(1.0, 58.5));
-        assert!(!Der1547Controller::excursion_present(1.0, 61.2));
+        assert!(Der1547Controller::excursion_present(1.11, 60.0, n));
+        // Frequency: 58.5 Hz and 61.2 Hz are the exact watch bounds at 60 Hz.
+        assert!(!Der1547Controller::excursion_present(1.0, 58.5, n));
+        assert!(!Der1547Controller::excursion_present(1.0, 61.2, n));
+        assert!(Der1547Controller::excursion_present(1.0, 58.49, n));
+        assert!(Der1547Controller::excursion_present(1.0, 61.21, n));
+    }
+
+    /// The unconfigured watch band scales with the declared nominal
+    /// frequency: on a 50 Hz service the exact boundaries are 48.75 Hz and
+    /// 51.0 Hz, computed ratio-first so no rounding artifact pushes 51.0 Hz
+    /// to 51.00000000000001 and flags nominal operation as an excursion.
+    #[test]
+    fn excursion_detector_scales_the_watch_band_to_the_nominal_frequency() {
+        // 50.0 Hz nominal is well inside the scaled band: no excursion.
+        assert!(!Der1547Controller::excursion_present(1.0, 50.0, 50.0));
+        // The exact boundaries are inside the band.
+        assert!(!Der1547Controller::excursion_present(1.0, 48.75, 50.0));
+        assert!(!Der1547Controller::excursion_present(1.0, 51.0, 50.0));
+        // Just outside them is an excursion.
+        assert!(Der1547Controller::excursion_present(1.0, 48.74, 50.0));
+        assert!(Der1547Controller::excursion_present(1.0, 51.01, 50.0));
+        // The voltage watch band is nominal-independent.
+        assert!(Der1547Controller::excursion_present(0.87, 50.0, 50.0));
+        assert!(Der1547Controller::excursion_present(1.11, 50.0, 50.0));
     }
 
     #[test]
@@ -2047,6 +2226,7 @@ mod tests {
             category: Der1547Category::CatIII,
             overrides: Some(Der1547Overrides {
                 uv1_s: Some(50.0),
+                nominal_freq_hz: Some(50.0),
                 ..Default::default()
             }),
         };
@@ -2060,5 +2240,337 @@ mod tests {
         assert!(err.to_string().contains("unknown"), "{err}");
         serde_json::from_str::<Der1547Settings>(r#"{"category":"IV"}"#)
             .expect_err("an unknown category is an error");
+    }
+
+    // -- The nominal-frequency-aware profile: a 50 Hz service. --
+
+    /// A 50 Hz profile rides its own nominal, ramps down around its own
+    /// deadband edge, trips on under-frequency, and reconnects inside its own
+    /// enter-service window. The same profile on the hardcoded 60 Hz tables
+    /// would read 50.0 Hz as a deep under-frequency and trip immediately.
+    #[test]
+    fn a_fifty_hz_profile_rides_droops_trips_and_reconnects_around_fifty_hz() {
+        let mut ctrl = Der1547Controller::new(&fifty_hz_settings(), 5000.0, OWNER, 50.0)
+            .expect("a 50 Hz profile on a 50 Hz service");
+
+        // Nominal: no trip, no droop.
+        let nominal = one_step(&mut ctrl, 1.0, 50.0, 900.0, 4500.0);
+        assert!(!nominal.tripped, "50.0 Hz is nominal on a 50 Hz service");
+        assert_eq!(nominal.p_ref_w, 4500.0, "no droop inside the deadband");
+        assert_eq!(nominal.fw_adj_pu, 0.0);
+
+        // 50.536 Hz is 0.5 Hz beyond the 50.036 Hz edge: 0.5 / (50 * 0.05) =
+        // 0.2 pu down from the 4500 W anchor.
+        let droop = one_step(&mut ctrl, 1.0, 50.536, 900.0, 4500.0);
+        assert!(!droop.tripped, "50.536 Hz is inside OF1's 51.2 Hz band");
+        assert!(
+            (droop.p_ref_w - 3500.0).abs() < 1e-9,
+            "0.2 pu down from the 4500 W anchor: got {} W",
+            droop.p_ref_w
+        );
+        assert!((droop.fw_adj_pu + 0.2).abs() < 1e-12);
+
+        // Below uf1's 48.5 Hz the profile trips UF1 (a 900 s step clears the
+        // default 300 s window).
+        let trip = one_step(&mut ctrl, 1.0, 47.0, 900.0, 4500.0);
+        assert!(
+            trip.tripped,
+            "47.0 Hz is below the 50 Hz profile's 48.5 Hz uf1"
+        );
+        assert_eq!(trip.trip_reason, trip_reason::UF1);
+
+        // 300 s inside the 49.5..50.1 Hz enter-service window reconnects.
+        let back = one_step(&mut ctrl, 1.0, 50.0, 300.0, 4500.0);
+        assert!(!back.tripped, "300 s inside the 50 Hz enter-service window");
+        assert_eq!(back.p_ref_w, 4500.0, "the reconnected step produces");
+    }
+
+    /// The under-frequency leg uses the same declared nominal: 49.464 Hz is
+    /// 0.5 Hz beyond the 49.964 Hz deadband edge, so a curtailed DER ramps up
+    /// by exactly 0.2 pu rather than using the 60 Hz slope denominator.
+    #[test]
+    fn a_fifty_hz_profile_droops_up_around_its_own_under_frequency_deadband() {
+        let mut ctrl = Der1547Controller::new(&fifty_hz_settings(), 5000.0, OWNER, 50.0)
+            .expect("a 50 Hz profile on a 50 Hz service");
+        let out = ctrl
+            .step(1.0, 49.464, 900.0, true, 2500.0, 5000.0, 0.0)
+            .expect("valid step");
+        assert!(!out.tripped, "49.464 Hz is above UF1's 48.5 Hz band");
+        assert!(
+            (out.p_ref_w - 3500.0).abs() < 1e-9,
+            "0.2 pu up from the 2500 W anchor: got {} W",
+            out.p_ref_w
+        );
+        assert!((out.fw_adj_pu - 0.2).abs() < 1e-12);
+    }
+
+    /// The 60 Hz Category II profile keeps the standard behavior: a 50.0 Hz
+    /// disturbance on a 60 Hz service is a deep under-frequency, so the
+    /// inverter trips UF2. The nominal-frequency work must not loosen this.
+    #[test]
+    fn a_sixty_hz_profile_still_trips_uf2_on_a_fifty_hz_disturbance() {
+        let mut ctrl = controller(&cat2(), 5000.0);
+        let out = one_step(&mut ctrl, 1.0, 50.0, 900.0, 4500.0);
+        assert!(
+            out.tripped,
+            "50.0 Hz is a deep under-frequency on a 60 Hz service"
+        );
+        assert_eq!(out.trip_reason, trip_reason::UF2);
+    }
+
+    /// A non-60 Hz nominal is a different grid code, so every frequency
+    /// threshold must be declared explicitly. The error names the owner, the
+    /// declared nominal, and every field the operator left at its 60 Hz
+    /// default.
+    #[test]
+    fn a_non_sixty_hz_nominal_requires_every_frequency_override() {
+        let settings = Der1547Settings {
+            category: Der1547Category::CatII,
+            overrides: Some(Der1547Overrides {
+                nominal_freq_hz: Some(50.0),
+                ..Default::default()
+            }),
+        };
+        let err = Der1547Controller::new(&settings, 5000.0, OWNER, 50.0)
+            .expect_err("a 50 Hz nominal with no frequency overrides fails closed");
+        let message = err.to_string();
+        assert!(message.contains(OWNER), "{message}");
+        assert!(message.contains("50"), "{message}");
+        for field in [
+            "uf2_hz",
+            "uf1_hz",
+            "of1_hz",
+            "of2_hz",
+            "es_f_low_hz",
+            "es_f_high_hz",
+        ] {
+            assert!(
+                message.contains(field),
+                "the error must name {field}: {message}"
+            );
+        }
+
+        // Only the fields still missing are named: dropping one from the
+        // complete 50 Hz profile names exactly that one.
+        let settings = Der1547Settings {
+            category: Der1547Category::CatII,
+            overrides: Some(Der1547Overrides {
+                es_f_high_hz: None,
+                ..fifty_hz_overrides()
+            }),
+        };
+        let err = Der1547Controller::new(&settings, 5000.0, OWNER, 50.0)
+            .expect_err("the one missing frequency override fails closed");
+        let message = err.to_string();
+        assert!(message.contains("es_f_high_hz"), "{message}");
+        assert!(
+            !message.contains("es_f_low_hz"),
+            "a declared field is not listed as missing: {message}"
+        );
+
+        // Dropping es_f_low_hz (which otherwise defaults to 59.5 > 50.1) must
+        // report the missing override rather than a misleading es_f_low > es_f_high error.
+        let settings = Der1547Settings {
+            category: Der1547Category::CatII,
+            overrides: Some(Der1547Overrides {
+                es_f_low_hz: None,
+                ..fifty_hz_overrides()
+            }),
+        };
+        let err = Der1547Controller::new(&settings, 5000.0, OWNER, 50.0)
+            .expect_err("omitting es_f_low_hz on a 50 Hz profile must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("missing") && message.contains("es_f_low_hz"),
+            "omitting es_f_low_hz must list it as missing: {message}"
+        );
+        assert!(
+            !message.contains("es_f_high_hz"),
+            "a declared field is not listed as missing: {message}"
+        );
+    }
+
+    /// The cross-field ordering invariants. Single-stage profiles are
+    /// representable (uf2 == uf1 and of1 == of2, as AS/NZS 4777.2 and IEC
+    /// 61727 specify); inverted thresholds, deadbands that reach past the
+    /// shallower trip point, and a nominal outside the enter-service window
+    /// all fail closed, as does a nominal outside [40, 80] Hz.
+    #[test]
+    fn frequency_ordering_invariants_fail_closed() {
+        // Single-stage profiles are representable.
+        let single_stage = Der1547Settings {
+            category: Der1547Category::CatII,
+            overrides: Some(Der1547Overrides {
+                nominal_freq_hz: Some(50.0),
+                uf2_hz: Some(48.0),
+                uf1_hz: Some(48.0),
+                of1_hz: Some(52.0),
+                of2_hz: Some(52.0),
+                fw_db_uf_hz: Some(2.0),
+                fw_db_of_hz: Some(2.0),
+                es_f_low_hz: Some(48.0),
+                es_f_high_hz: Some(52.0),
+                ..Default::default()
+            }),
+        };
+        Der1547Controller::new(&single_stage, 5000.0, OWNER, 50.0)
+            .expect("single-stage frequency thresholds are representable");
+
+        let invalid = [
+            // uf1 must not fall below uf2.
+            (
+                "inverted under-frequency thresholds",
+                Der1547Overrides {
+                    uf1_hz: Some(46.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            // of2 must not fall below of1.
+            (
+                "inverted over-frequency thresholds",
+                Der1547Overrides {
+                    of2_hz: Some(51.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            // nominal - fw_db_uf must stay at or above uf1.
+            (
+                "under-frequency deadband past uf1",
+                Der1547Overrides {
+                    fw_db_uf_hz: Some(2.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            // nominal + fw_db_of must stay at or below of1.
+            (
+                "over-frequency deadband past of1",
+                Der1547Overrides {
+                    fw_db_of_hz: Some(2.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            // The nominal must sit strictly inside the enter-service window.
+            (
+                "enter-service high bound at nominal",
+                Der1547Overrides {
+                    es_f_high_hz: Some(50.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            (
+                "enter-service low bound at nominal",
+                Der1547Overrides {
+                    es_f_low_hz: Some(50.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            (
+                "under-frequency trip at nominal",
+                Der1547Overrides {
+                    uf1_hz: Some(50.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            (
+                "over-frequency trip at nominal",
+                Der1547Overrides {
+                    of1_hz: Some(50.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            (
+                "enter-service low bound below uf1",
+                Der1547Overrides {
+                    es_f_low_hz: Some(48.0),
+                    ..fifty_hz_overrides()
+                },
+            ),
+            (
+                "enter-service high bound above of1",
+                Der1547Overrides {
+                    es_f_high_hz: Some(51.5),
+                    ..fifty_hz_overrides()
+                },
+            ),
+        ];
+        for (case, overrides) in invalid {
+            let settings = Der1547Settings {
+                category: Der1547Category::CatII,
+                overrides: Some(overrides),
+            };
+            let err = Der1547Controller::new(&settings, 5000.0, OWNER, 50.0).expect_err(case);
+            assert!(err.to_string().contains(OWNER), "{case}: {err}");
+        }
+
+        // Both ends of the nominal range are accepted with a coherent profile.
+        for nominal in [40.0, 80.0] {
+            let at_range_boundary = Der1547Settings {
+                category: Der1547Category::CatII,
+                overrides: Some(Der1547Overrides {
+                    nominal_freq_hz: Some(nominal),
+                    uf2_hz: Some(nominal - 3.5),
+                    uf1_hz: Some(nominal - 1.5),
+                    of1_hz: Some(nominal + 1.2),
+                    of2_hz: Some(nominal + 2.0),
+                    es_f_low_hz: Some(nominal - 0.5),
+                    es_f_high_hz: Some(nominal + 0.1),
+                    ..Default::default()
+                }),
+            };
+            Der1547Controller::new(&at_range_boundary, 5000.0, OWNER, nominal)
+                .expect("the nominal range includes its bounds");
+        }
+
+        // Just outside the range, or a non-finite nominal, fails closed.
+        for nominal in [39.0, 80.1, 90.0, f64::NAN, f64::INFINITY] {
+            let out_of_range = Der1547Settings {
+                category: Der1547Category::CatII,
+                overrides: Some(Der1547Overrides {
+                    nominal_freq_hz: Some(nominal),
+                    ..fifty_hz_overrides()
+                }),
+            };
+            let err = Der1547Controller::new(&out_of_range, 5000.0, OWNER, nominal)
+                .expect_err("a nominal outside [40, 80] Hz fails closed");
+            assert!(
+                err.to_string().contains("nominal_freq_hz"),
+                "{nominal}: {err}"
+            );
+        }
+    }
+
+    /// A profile's nominal frequency must match the declared service's: a
+    /// 60 Hz profile cannot attach to a 50 Hz service and vice versa, and the
+    /// error names the owner, the profile's nominal, and the service field.
+    #[test]
+    fn a_profile_nominal_must_match_the_service_nominal() {
+        let err = Der1547Controller::new(&cat2(), 5000.0, OWNER, 50.0)
+            .expect_err("a 60 Hz profile cannot attach to a 50 Hz service");
+        let message = err.to_string();
+        assert!(message.contains(OWNER), "{message}");
+        assert!(message.contains("60"), "{message}");
+        assert!(
+            message.contains("simulation.grid.frequency_hz"),
+            "{message}"
+        );
+
+        let err = Der1547Controller::new(&fifty_hz_settings(), 5000.0, OWNER, 60.0)
+            .expect_err("a 50 Hz profile cannot attach to a 60 Hz service");
+        let message = err.to_string();
+        assert!(message.contains("50"), "{message}");
+        assert!(
+            message.contains("simulation.grid.frequency_hz"),
+            "{message}"
+        );
+
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = Der1547Controller::new(&cat2(), 5000.0, OWNER, non_finite)
+                .expect_err("non-finite service nominal frequency must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains("simulation.grid.frequency_hz"),
+                "{non_finite}: {message}"
+            );
+        }
     }
 }

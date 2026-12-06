@@ -22,6 +22,7 @@ fn project_root() -> PathBuf {
 
 fn sim_config(csv_path: PathBuf) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

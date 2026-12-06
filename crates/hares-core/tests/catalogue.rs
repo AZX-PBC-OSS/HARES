@@ -441,6 +441,7 @@ fn every_quantity_declares_across_homes_and_power_units_are_power() {
                 | Unit::Second
                 | Unit::Minute
                 | Unit::Volt
+                | Unit::Hertz
                 | Unit::JoulePerKilogramKelvin
                 | Unit::KilowattHourPerMile
                 | Unit::Degree => AcrossHomes::Mean,

@@ -75,7 +75,8 @@ Expected HELICS subscription units
     event ranges with transient headroom). A value out of range or
     non-finite triggers a diagnostic warning and is not applied; the
     dwelling keeps its last valid frequency. Without a frequency
-    subscription the engine runs the 60 Hz constant.
+    subscription the engine runs the declared service frequency (60 Hz
+    by default).
 """
 
 from __future__ import annotations

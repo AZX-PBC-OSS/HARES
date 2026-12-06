@@ -2232,6 +2232,7 @@ mod tests {
         let env = env_with_zone_temps(&[21.0]);
 
         let sim_config = hares_input::SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -2306,6 +2307,7 @@ mod tests {
         let env = env_with_zone_temps(&[21.0]);
 
         let sim_config = hares_input::SimulationConfig {
+            grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
             schedule_diversity: Default::default(),
@@ -3702,6 +3704,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -3915,6 +3918,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -4173,6 +4177,7 @@ mod tests {
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -4490,6 +4495,7 @@ occupancy = 1.0
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -4795,6 +4801,7 @@ occupancy = 1.0
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -5079,6 +5086,7 @@ occupancy = 1.0
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,
@@ -5356,6 +5364,7 @@ occupancy = 1.0
             grid: GridState {
                 voltage_pu: 1.0,
                 frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
             },
             schedule_row: None,

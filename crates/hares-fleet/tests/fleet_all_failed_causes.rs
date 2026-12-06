@@ -49,6 +49,7 @@ fn config_with_schedule_source(bldg_id: i64, schedule_path: Option<PathBuf>) -> 
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
+                grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),
@@ -133,6 +134,31 @@ fn all_failed_error_carries_each_dwelling_cause() {
         }
         other => panic!("expected AllSteppableDwellingsFailed, got {other:?}"),
     }
+}
+
+/// A directly constructed Rust config reaches the fleet through the
+/// pre-parsed blueprint builder. Its declarative grid service must still be
+/// validated: an invalid home fails construction instead of running with a
+/// baseline the schema forbids, while a healthy home still joins the fleet.
+#[test]
+fn invalid_declared_grid_service_fails_only_that_dwelling() {
+    let mut invalid = config_with_schedule_source(7, None);
+    invalid.settings.sim_config.grid.voltage_pu = 0.4;
+    let healthy = config_with_schedule_source(8, None);
+
+    let (fleet, build_errors) = SteppableFleet::from_configs(vec![invalid, healthy], 0)
+        .expect("the healthy dwelling still builds");
+
+    assert_eq!(fleet.len(), 1);
+    assert_eq!(fleet.bldg_id(0), Some(8));
+    assert_eq!(build_errors.len(), 1);
+    assert_eq!(build_errors[0].bldg_id, 7);
+    assert!(
+        build_errors[0].message.contains("voltage_pu")
+            && build_errors[0].message.contains("[0.5, 1.5]"),
+        "the construction error names the rejected grid baseline: {}",
+        build_errors[0].message
+    );
 }
 
 /// When one dwelling builds, the error is not returned: the fleet holds the

@@ -1139,6 +1139,17 @@ class Telemetry:
     @property
     def bus_voltage_pu(self) -> float: ...
     @property
+    def grid_frequency_hz(self) -> float:
+        """The instantaneous grid frequency [Hz] the step ran at: the
+        declared service frequency or a runtime ``set_frequency``
+        disturbance."""
+        ...
+    @property
+    def nominal_frequency_hz(self) -> float:
+        """The declared nominal service frequency [Hz], invariant under
+        runtime frequency disturbances."""
+        ...
+    @property
     def island_unserved_w(self) -> float: ...
     @property
     def island_excess_w(self) -> float: ...
@@ -2613,6 +2624,29 @@ class ScenarioSample:
         ``apply_sample`` surface."""
         ...
 
+class GridServiceConfig:
+    """The declared grid service: the nominal service frequency and
+    baseline voltage of the utility the simulation is connected to. The
+    two IEC 60038 nominal services (50.0 and 60.0 Hz) are the accepted
+    frequencies; an off-nominal disturbance is a runtime event set with
+    ``Dwelling.set_frequency``. The baseline voltage is a finite value in
+    ``[0.5, 1.5]`` pu; an outage is a runtime event set with
+    ``Dwelling.set_grid_voltage(0.0)``."""
+
+    def __init__(
+        self,
+        *,
+        frequency_hz: float = ...,
+        voltage_pu: float = ...,
+        **unexpected: object,
+    ) -> None: ...
+    @property
+    def frequency_hz(self) -> float: ...
+    @property
+    def voltage_pu(self) -> float: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
 class SimulationConfig:
     """The one simulation config. The `warmup` keyword has three cases:
     an omitted keyword warms up by the Rust default (the EnergyPlus
@@ -2643,6 +2677,7 @@ class SimulationConfig:
         warmup: WarmupConfig | None = ...,
         first_hour_interpolation: str = ...,
         weather_year: str = ...,
+        grid: GridServiceConfig | None = ...,
         **unexpected: object,
     ) -> None: ...
     @property
@@ -2701,6 +2736,10 @@ class SimulationConfig:
     def weather_year(self) -> str: ...
     @weather_year.setter
     def weather_year(self, value: str) -> None: ...
+    @property
+    def grid(self) -> GridServiceConfig: ...
+    @grid.setter
+    def grid(self, value: GridServiceConfig) -> None: ...
     @property
     def site_location(self) -> SiteLocationOverride: ...
     @site_location.setter

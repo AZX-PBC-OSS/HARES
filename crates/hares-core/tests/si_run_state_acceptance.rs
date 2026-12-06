@@ -24,6 +24,7 @@ const BATTERY_OVERRIDE: &str =
 
 fn sim_config() -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),

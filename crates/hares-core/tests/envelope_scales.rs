@@ -35,6 +35,7 @@ fn start_at() -> DateTime<FixedOffset> {
 
 fn sim_config(duration_s: i64, step_s: i64) -> SimulationConfig {
     SimulationConfig {
+        grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
         schedule_diversity: Default::default(),
