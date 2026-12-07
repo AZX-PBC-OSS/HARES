@@ -63,8 +63,8 @@ pub fn building_to_zone_inputs(building: &Building, n_zones: usize) -> Vec<ZoneI
 /// Convert building boundaries to envelope-crate BoundaryInput with pre-resolved zone indices.
 ///
 /// When the defaults store contains an envelope LUT, attempts to resolve each
-/// boundary to OCHRE pre-computed RC layers. Falls through to raw material
-/// layers on LUT miss.
+/// boundary to OCHRE pre-computed RC layers. Non-same-zone boundaries retain
+/// the existing fallback on a LUT miss; same-zone opaque misses fail closed.
 pub fn building_to_boundary_inputs(
     building: &Building,
     n_zones: usize,
@@ -239,9 +239,20 @@ pub fn building_to_boundary_inputs(
                                     &bd.boundary_type,
                                     bd.interior_zone.as_ref(),
                                     bd.exterior_zone.as_ref(),
+                                    bd.floor_or_ceiling,
                                 )
                                 .map(str::to_string)
                             });
+                        // A same-zone (adiabatic) opaque surface must resolve a
+                        // construction; a silent empty layer stack would drop
+                        // its thermal mass without a trace. Fenestration takes
+                        // its own U-factor path and is exempt.
+                        let is_same_zone = bd.interior_zone.is_some()
+                            && bd.interior_zone == bd.exterior_zone
+                            && !matches!(
+                                bd.boundary_type,
+                                BoundaryType::Window | BoundaryType::Skylight
+                            );
                         match boundary_name {
                             Some(boundary_name) => {
                                 // A declared R at or below the convention film
@@ -320,11 +331,30 @@ pub fn building_to_boundary_inputs(
                                             r_value = ?r_value,
                                             "envelope LUT lookup miss"
                                         );
+                                        if is_same_zone {
+                                            return Err(HaresError::Dwelling(format!(
+                                                "boundary '{}': no envelope LUT construction \
+                                                 matches '{boundary_name}' for a same-zone \
+                                                 (adiabatic) surface; the surface would \
+                                                 silently drop to an empty layer stack",
+                                                bd.id
+                                            )));
+                                        }
                                         Vec::new()
                                     }
                                 }
                             }
-                            None => Vec::new(),
+                            None => {
+                                if is_same_zone {
+                                    return Err(HaresError::Dwelling(format!(
+                                        "boundary '{}': a same-zone (adiabatic) opaque surface \
+                                         resolves no envelope construction name, so it would \
+                                         silently drop to an empty layer stack",
+                                        bd.id
+                                    )));
+                                }
+                                Vec::new()
+                            }
                         }
                     }
                     None => Vec::new(),
@@ -7181,5 +7211,290 @@ mod tests {
             &json!({"EV": {"charging_strategy": strategy}}),
         )
         .expect("the SI strategy spelling merges");
+    }
+
+    // ── Same-zone fail-closed conversion ───────────────────────────────
+
+    fn test_zone(zone_type: ZoneType) -> Zone {
+        Zone {
+            zone_type,
+            floor_area_m2: Some(50.0),
+            volume_m3: Some(120.0),
+            height_m: None,
+            hpxml_location: None,
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+        }
+    }
+
+    fn same_zone_wall(
+        id: &str,
+        zone: ZoneType,
+        lut_boundary_name: Option<&str>,
+        material_layers: Vec<hares_input::hpxml::MaterialLayer>,
+    ) -> Boundary {
+        Boundary {
+            id: id.to_string(),
+            boundary_type: BoundaryType::Wall,
+            area_m2: 20.0,
+            azimuth_deg: None,
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior_zone: Some(zone.clone()),
+            exterior_zone: Some(zone),
+            material_layers,
+            framing_factor: None,
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            tilt_deg: Some(90.0),
+            lut_boundary_name: lut_boundary_name.map(str::to_string),
+            floor_or_ceiling: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+        }
+    }
+
+    /// A same-zone opaque boundary whose LUT name does not resolve must fail
+    /// closed, naming the boundary: the silent empty layer stack dropped its
+    /// thermal mass without a trace.
+    #[test]
+    fn same_zone_opaque_boundary_without_a_resolved_name_fails_closed() {
+        let building = hares_input::Building {
+            boundaries: vec![same_zone_wall(
+                "party-attic-wall",
+                ZoneType::Attic,
+                None,
+                Vec::new(),
+            )],
+            ..minimal_building(vec![test_zone(ZoneType::Attic)], Vec::new())
+        };
+        let store = load_defaults_store();
+        let err = building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            .expect_err("a same-zone opaque boundary with no resolved construction must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("party-attic-wall"),
+            "the error must name the boundary, got: {msg}"
+        );
+    }
+
+    /// A same-zone opaque boundary whose resolved LUT name misses the
+    /// construction table must fail closed, naming both the boundary and the
+    /// name.
+    #[test]
+    fn same_zone_opaque_boundary_with_a_lut_lookup_miss_fails_closed() {
+        let building = hares_input::Building {
+            boundaries: vec![same_zone_wall(
+                "party-garage-wall",
+                ZoneType::Garage,
+                Some("Adjacent Garage Wall"),
+                Vec::new(),
+            )],
+            ..minimal_building(vec![test_zone(ZoneType::Garage)], Vec::new())
+        };
+        let store = load_defaults_store();
+        let err = building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            .expect_err("a same-zone opaque boundary whose LUT lookup misses must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("party-garage-wall") && msg.contains("Adjacent Garage Wall"),
+            "the error must name the boundary and the missing construction, got: {msg}"
+        );
+    }
+
+    /// A same-zone opaque boundary with explicit material layers takes the
+    /// material-layer path and is exempt from the LUT fail-closure.
+    #[test]
+    fn same_zone_opaque_boundary_with_explicit_layers_is_exempt() {
+        let layers = vec![hares_input::hpxml::MaterialLayer {
+            thickness_m: 0.1,
+            conductivity_w_m_k: 0.5,
+            density_kg_m3: 800.0,
+            specific_heat_j_kg_k: 900.0,
+            area_m2: 20.0,
+        }];
+        let building = hares_input::Building {
+            boundaries: vec![same_zone_wall(
+                "party-attic-wall",
+                ZoneType::Attic,
+                None,
+                layers,
+            )],
+            ..minimal_building(vec![test_zone(ZoneType::Attic)], Vec::new())
+        };
+        let store = load_defaults_store();
+        building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            .expect("explicit material layers are exempt from the same-zone fail-closure");
+    }
+
+    /// A same-zone fenestration boundary takes its own U-factor path and is
+    /// exempt from the same-zone LUT fail-closure.
+    #[test]
+    fn same_zone_window_is_exempt_from_the_lut_fail_closure() {
+        let building = hares_input::Building {
+            boundaries: vec![Boundary {
+                id: "interior-window".to_string(),
+                boundary_type: BoundaryType::Window,
+                area_m2: 4.0,
+                azimuth_deg: None,
+                assembly_r_value_m2_k_w: None,
+                r_value_layers_m2_k_w: Vec::new(),
+                interior_zone: Some(ZoneType::Conditioned),
+                exterior_zone: Some(ZoneType::Conditioned),
+                material_layers: Vec::new(),
+                framing_factor: None,
+                construction_type: None,
+                finish_type: None,
+                insulation_details: None,
+                has_radiant_barrier: false,
+                solar_absorptance: None,
+                emittance: None,
+                tilt_deg: Some(90.0),
+                lut_boundary_name: None,
+                floor_or_ceiling: None,
+                perimeter_m: None,
+                perimeter_insulation_r_m2_k_w: None,
+                foundation_depth_m: None,
+            }],
+            windows: vec![Window {
+                id: "interior-window".to_string(),
+                area_m2: 4.0,
+                azimuth_deg: None,
+                u_factor_w_m2_k: Some(3.0),
+                shgc: Some(0.6),
+                interior_shading_fraction: 1.0,
+                winter_shading_fraction: 1.0,
+                fraction_operable: 0.0,
+                exterior_shading_summer: 1.0,
+                exterior_shading_winter: 1.0,
+                attached_to_wall_id: None,
+            }],
+            ..minimal_building(vec![test_zone(ZoneType::Conditioned)], Vec::new())
+        };
+        let store = load_defaults_store();
+        building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            .expect("a same-zone window takes its U-factor path, not the LUT fail-closure");
+    }
+
+    /// The garage party-wall fixture with Wall1's exterior adjacency changed
+    /// from outside to another housing unit, so Wall1 becomes an adiabatic
+    /// garage party wall.
+    fn garage_party_wall_building() -> hares_input::Building {
+        let base = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml"),
+        )
+        .expect("the garage fixture reads");
+        let anchor = "<SystemIdentifier id='Wall1'/>\n            \
+                      <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            \
+                      <InteriorAdjacentTo>garage</InteriorAdjacentTo>";
+        assert_eq!(
+            base.matches(anchor).count(),
+            1,
+            "the garage party-wall anchor must match exactly one wall"
+        );
+        let edited = base.replacen(
+            anchor,
+            "<SystemIdentifier id='Wall1'/>\n            \
+             <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>\n            \
+             <InteriorAdjacentTo>garage</InteriorAdjacentTo>",
+            1,
+        );
+        hares_input::hpxml::building::parse_building(&edited)
+            .expect("the edited garage fixture parses")
+    }
+
+    /// The shipped defaults carry no `Adjacent Garage Wall` construction, so
+    /// the garage party wall must fail closed naming the boundary and the
+    /// missing construction.
+    #[test]
+    fn garage_party_wall_fails_closed_without_backing_rows() {
+        let building = garage_party_wall_building();
+        let n_zones = building.zones.len();
+        let store = load_defaults_store();
+        let err = building_to_boundary_inputs(&building, n_zones, &store, 2.0, 10.0, 10.0)
+            .expect_err("the shipped defaults carry no Adjacent Garage Wall construction");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Wall1") && msg.contains("Adjacent Garage Wall"),
+            "the error must name the boundary and the missing construction, got: {msg}"
+        );
+    }
+
+    /// A defaults overlay that supplies the `Adjacent Garage Wall` backing
+    /// rows resolves the garage party wall.
+    #[cfg(unix)]
+    #[test]
+    fn garage_party_wall_resolves_with_backing_rows() {
+        let building = garage_party_wall_building();
+        let n_zones = building.zones.len();
+        let (_dir, store) = defaults_store_with_garage_party_backing();
+        building_to_boundary_inputs(&building, n_zones, &store, 2.0, 10.0, 10.0)
+            .expect("the overlay's Adjacent Garage Wall rows back the party wall");
+    }
+
+    /// A defaults store whose envelope LUT carries the `Adjacent Garage Wall`
+    /// rows the shipped tree deliberately omits. The tree symlinks every
+    /// shipped file and replaces the two envelope CSVs with copies carrying
+    /// the missing rows, so the load reads the real tables.
+    #[cfg(unix)]
+    fn defaults_store_with_garage_party_backing() -> (tempfile::TempDir, hares_input::DefaultsStore)
+    {
+        use std::os::unix::fs::symlink;
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../python/hares/defaults");
+        let dir = tempfile::tempdir().expect("temp dir");
+        for entry in std::fs::read_dir(&base).expect("the defaults tree reads") {
+            let entry = entry.expect("entry");
+            if entry.file_name().to_str() == Some("envelope") {
+                continue;
+            }
+            symlink(entry.path(), dir.path().join(entry.file_name()))
+                .expect("symlink the defaults entry");
+        }
+        let envelope = dir.path().join("envelope");
+        std::fs::create_dir(&envelope).expect("create the envelope dir");
+        for entry in std::fs::read_dir(base.join("envelope")).expect("the envelope dir reads") {
+            let entry = entry.expect("entry");
+            let name = entry.file_name();
+            let src = entry.path();
+            match name.to_str() {
+                Some("Envelope Boundary Types.csv") => {
+                    let mut content =
+                        std::fs::read_to_string(&src).expect("the boundary types CSV reads");
+                    content.push_str(
+                        "Adjacent Garage Wall,WoodStud,,WoodStud,,res3.1_national_300 - \
+                         bldg0000007,0.4648516039\n",
+                    );
+                    std::fs::write(envelope.join(&name), content)
+                        .expect("the boundary types CSV writes");
+                }
+                Some("Envelope Materials.csv") => {
+                    let mut content =
+                        std::fs::read_to_string(&src).expect("the materials CSV reads");
+                    content.push_str(
+                        "Adjacent Garage Wall,WoodStud,,,,OSB SHEATHING 0.5 IN.,0.0127,0.115,512.64,,0.11,7.905278413,,1214.23\n\
+                         Adjacent Garage Wall,WoodStud,,,,WALL STUD AND CAVITY,0.1397,0.506894,139.054,,0.2756,22.7328606,,1170.238\n\
+                         Adjacent Garage Wall,WoodStud,,,,GYPSUM BOARD,0.0127,0.16,801,,0.07923,8.51861898,,837.4\n",
+                    );
+                    std::fs::write(envelope.join(&name), content)
+                        .expect("the materials CSV writes");
+                }
+                _ => {
+                    symlink(&src, envelope.join(&name)).expect("symlink the envelope entry");
+                }
+            }
+        }
+        let store = hares_input::DefaultsStore::load(dir.path()).expect("the custom defaults load");
+        (dir, store)
     }
 }

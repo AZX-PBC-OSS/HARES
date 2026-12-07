@@ -737,6 +737,14 @@ Maturin builds against the Python in the active virtualenv. Verify with
 Every number a commit moves is recorded here: what moved, why, and the
 golden fixtures re-captured.
 
+- 2026-12-07: multifamily party surfaces and party-wall doors resolve to
+  their `Adjacent*` / `Door` constructions instead of the same-zone
+  `Indoor Furniture` mass. The affected homes take the actual
+  construction's interior-half thermal mass, including the CMU party-wall
+  mass increase. Re-captured: `fleet_mixed_offset` and
+  `resstock_2025_fleet`; the other ten goldens are bitwise identical in
+  the default and DST comparisons.
+
 - 2026-10-17: the heat pump's defrost penalty is applied by one model
   selected by the defrost config: with the discrete frost cycle (the
   default) `evaluate_defrost` feeds only the frost accumulator and the

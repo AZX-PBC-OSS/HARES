@@ -2537,3 +2537,279 @@ fn multifamily_fixture_produces_single_conditioned_zone() {
         "conditioned zone should have floor area"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Multifamily party surfaces and party-wall doors
+// ---------------------------------------------------------------------------
+
+/// Load a committed ResStock building fixture by building id.
+fn resstock_fixture_xml(bldg_id: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("resstock")
+        .join("2025.1")
+        .join(bldg_id)
+        .join("home.xml");
+    std::fs::read_to_string(path).expect("fixture should be readable")
+}
+
+/// The LUT name a boundary resolves to: its explicit stamp when the parser
+/// classified it, else the 4-argument resolver against the defaults' LUT.
+fn resolved_boundary_name(
+    building: &hares_input::Building,
+    defaults: &DefaultsStore,
+    id: &str,
+) -> Option<String> {
+    let lut = defaults
+        .envelope_lut()
+        .expect("the defaults tree carries the envelope LUT");
+    let bd = building
+        .boundaries
+        .iter()
+        .find(|b| b.id == id)
+        .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+    bd.lut_boundary_name.clone().or_else(|| {
+        lut.resolve_name(
+            &bd.boundary_type,
+            bd.interior_zone.as_ref(),
+            bd.exterior_zone.as_ref(),
+            bd.floor_or_ceiling,
+        )
+        .map(str::to_string)
+    })
+}
+
+/// Party surfaces must resolve to their adjacent (adiabatic) construction,
+/// not to the same-zone furniture row.
+#[test]
+fn multifamily_party_surfaces_use_the_adjacent_construction() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture parses");
+    let defaults = repo_defaults();
+
+    for (id, expected) in [
+        ("Wall2", "Adjacent Wall"),
+        ("Floor1", "Adjacent Floor"),
+        ("Floor2", "Adjacent Ceiling"),
+    ] {
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, id).as_deref(),
+            Some(expected),
+            "{id} must resolve to {expected}; it currently takes the same-zone furniture row"
+        );
+    }
+}
+
+/// The resolved mass must be the adjacent row's stack, not the furniture row.
+#[test]
+fn multifamily_party_surface_mass_matches_the_adjacent_rows() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture parses");
+    let defaults = repo_defaults();
+    let lut = defaults
+        .envelope_lut()
+        .expect("the defaults tree carries the envelope LUT");
+
+    let capacitance = |id: &str| -> f64 {
+        let bd = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+        let name = resolved_boundary_name(&building, &defaults, id)
+            .unwrap_or_else(|| panic!("'{id}' resolves a LUT name"));
+        let row = lut
+            .lookup(
+                &name,
+                bd.construction_type.as_deref(),
+                bd.finish_type.as_deref(),
+                bd.insulation_details.as_deref(),
+                bd.assembly_r_value_m2_k_w,
+            )
+            .unwrap_or_else(|| panic!("'{id}' matches a LUT row"));
+        row.layers
+            .iter()
+            .map(|l| l.capacitance_kj_m2_k)
+            .sum::<f64>()
+    };
+
+    let wall = capacitance("Wall2");
+    assert!(
+        (wall - 39.156_757_993).abs() < 1e-6,
+        "party wall mass must be the Adjacent Wall/WoodStud stack (39.156758 kJ/m2K), got {wall}"
+    );
+    let floor = capacitance("Floor1");
+    assert!(
+        (floor - 5.686_386_471).abs() < 1e-6,
+        "party floor mass must be the Adjacent Floor stack (5.686386 kJ/m2K), got {floor}"
+    );
+    let ceiling = capacitance("Floor2");
+    assert!(
+        (ceiling - 3.706_094_118).abs() < 1e-6,
+        "party ceiling mass must be the Adjacent Ceiling stack (3.706094 kJ/m2K), got {ceiling}"
+    );
+}
+
+/// A same-label modelled-zone surface (both sides naming the same attic or
+/// crawlspace) is an adiabatic party surface and takes the adjacent row.
+#[test]
+fn same_label_multifamily_surfaces_resolve_to_adjacent_constructions() {
+    let xml = resstock_fixture_xml("bldg0000013");
+    let building = parse_building(&xml).expect("bldg0000013 parses");
+    let defaults = repo_defaults();
+
+    for (id, expected) in [
+        ("Wall5", "Adjacent Attic Wall"),
+        ("Wall6", "Adjacent Attic Wall"),
+        ("FoundationWall2", "Adjacent Foundation Wall"),
+        ("FoundationWall4", "Adjacent Foundation Wall"),
+        ("RimJoist2", "Adjacent Rim Joist"),
+        ("RimJoist4", "Adjacent Rim Joist"),
+    ] {
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, id).as_deref(),
+            Some(expected),
+            "same-label surface {id} must resolve to {expected}"
+        );
+    }
+}
+
+/// A door attached to a party wall is a party door: it takes the Door row,
+/// not the same-zone furniture row.
+#[test]
+fn party_wall_doors_resolve_to_the_door_construction() {
+    let defaults = repo_defaults();
+    for bldg_id in ["bldg0000004", "bldg0019694", "bldg0162486"] {
+        let xml = resstock_fixture_xml(bldg_id);
+        let building = parse_building(&xml).expect("fixture parses");
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, "Door1").as_deref(),
+            Some("Door"),
+            "{bldg_id} Door1 is attached to a party wall and must resolve to Door"
+        );
+    }
+}
+
+/// A door attached to a garage party wall takes the Garage Door row.
+#[test]
+fn garage_party_wall_doors_resolve_to_the_garage_door_construction() {
+    let base = ochre_fixture_xml("base-enclosure-garage.xml");
+    let anchor = "<SystemIdentifier id='Wall1'/>\n            \
+                  <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            \
+                  <InteriorAdjacentTo>garage</InteriorAdjacentTo>";
+    assert_eq!(
+        base.matches(anchor).count(),
+        1,
+        "the garage party-wall anchor must match exactly one wall"
+    );
+    let edited = base.replacen(
+        anchor,
+        "<SystemIdentifier id='Wall1'/>\n            \
+         <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>\n            \
+         <InteriorAdjacentTo>garage</InteriorAdjacentTo>",
+        1,
+    );
+    let building = parse_building(&edited).expect("the edited garage fixture parses");
+    let defaults = repo_defaults();
+
+    assert_eq!(
+        resolved_boundary_name(&building, &defaults, "Wall1").as_deref(),
+        Some("Adjacent Garage Wall"),
+        "the garage party wall must resolve to Adjacent Garage Wall"
+    );
+    assert_eq!(
+        resolved_boundary_name(&building, &defaults, "Door2").as_deref(),
+        Some("Garage Door"),
+        "the door attached to the garage party wall must resolve to Garage Door"
+    );
+}
+
+/// A door that states its own same-zone adjacency needs no attached-wall
+/// inheritance to select the party door construction.
+#[test]
+fn explicitly_same_zone_door_resolves_to_the_door_construction() {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let anchor = "<SystemIdentifier id='Door1'/>\n            \
+                  <AttachedToWall idref='Wall1'/>\n            \
+                  <Area>20.0</Area>";
+    assert_eq!(base.matches(anchor).count(), 1);
+    let edited = base.replacen(
+        anchor,
+        "<SystemIdentifier id='Door1'/>\n            \
+         <InteriorAdjacentTo>living space</InteriorAdjacentTo>\n            \
+         <ExteriorAdjacentTo>living space</ExteriorAdjacentTo>\n            \
+         <Area>20.0</Area>",
+        1,
+    );
+    let building = parse_building(&edited).expect("the same-zone door parses");
+
+    assert_eq!(
+        resolved_boundary_name(&building, &repo_defaults(), "Door1").as_deref(),
+        Some("Door")
+    );
+}
+
+/// An adiabatic party floor must declare its orientation: the floor and
+/// ceiling constructions face opposite ways.
+#[test]
+fn adiabatic_floor_without_floor_or_ceiling_is_rejected() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<FloorOrCeiling>floor</FloorOrCeiling>",
+        "",
+        1,
+    );
+    let err =
+        parse_building(&xml).expect_err("an adiabatic floor without FloorOrCeiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Floor/FloorOrCeiling") && msg.contains("Floor1"),
+        "the error must name Floor/FloorOrCeiling and the boundary id, got: {msg}"
+    );
+}
+
+/// The orientation requirement also applies when same-label modelled zones,
+/// rather than an Adjacent pseudo-zone, make the floor adiabatic.
+#[test]
+fn same_label_floor_without_floor_or_ceiling_is_rejected() {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let anchor = "<SystemIdentifier id='Floor1'/>\n            \
+                  <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>";
+    assert_eq!(base.matches(anchor).count(), 1);
+    let edited = base
+        .replacen(
+            anchor,
+            "<SystemIdentifier id='Floor1'/>\n            \
+             <ExteriorAdjacentTo>living space</ExteriorAdjacentTo>",
+            1,
+        )
+        .replacen("<FloorOrCeiling>floor</FloorOrCeiling>", "", 1);
+    let err = parse_building(&edited)
+        .expect_err("a same-label adiabatic floor without FloorOrCeiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Floor/FloorOrCeiling") && msg.contains("Floor1"),
+        "the error must name Floor/FloorOrCeiling and the boundary id, got: {msg}"
+    );
+}
+
+/// An unrecognized `<FloorOrCeiling>` value is a parse error, not a silent
+/// default to no orientation.
+#[test]
+fn unrecognized_floor_or_ceiling_is_rejected() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<FloorOrCeiling>floor</FloorOrCeiling>",
+        "<FloorOrCeiling>sideways</FloorOrCeiling>",
+        1,
+    );
+    let err = parse_building(&xml).expect_err("an unrecognized FloorOrCeiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("sideways"),
+        "the error must name the unrecognized value, got: {msg}"
+    );
+}

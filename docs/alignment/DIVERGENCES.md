@@ -1562,7 +1562,14 @@ the references' differing scopes.
   space" acts as same-zone thermal mass and a surface to "other housing
   unit" is treated conditioned only when its neighbor on the boundary is
   (the rewrite landing it there, as the multifamily fixture's party
-  walls do). The skylight's conditioned-seating rule consequently reads
+  walls do). The party surface's construction is stamped before the
+  rewrite: an adiabatic opaque surface resolves to its `Adjacent*` row
+  (`Adjacent Wall`, `Adjacent Attic Wall`, `Adjacent Garage Wall`,
+  `Adjacent Floor`, `Adjacent Ceiling`, `Adjacent Foundation Wall`,
+  `Adjacent Rim Joist`) and a door attached to a party wall to the
+  `Door` row (or `Garage Door` for a garage party wall), never to the
+  same-zone `Indoor Furniture` mass the flattened pair would otherwise
+  select. The skylight's conditioned-seating rule consequently reads
   the REWRITTEN adjacency: its comment lists only the labels the OS-HPXML
   list holds that survive the rewrite as conditioned, and no Adjacent
   survives to it (the parse_boundaries invariant).
@@ -1580,12 +1587,17 @@ the references' differing scopes.
 - **Measured impact:** committed inputs carry the family
   (`base-bldgtype-multifamily.xml`'s party walls name "other housing
   unit"; resstock homes name it and "other heated space", the fleet's
-  bldg0000004/6/7 among them), and the committed goldens carry the
-  resulting physics unchanged.
+  bldg0000004/6/7 among them). The construction correction re-captured
+  `fleet_mixed_offset` and `resstock_2025_fleet`; the other ten goldens
+  are bitwise unchanged.
 - **Pinning tests:** `crates/hares-input/src/hpxml/building.rs`'s rewrite
   tests (the "other housing unit" adjacency pair collapsing to its
   neighbor, the both-sides case to conditioned) pin the OCHRE rewrite
-  the treatment stands on.
+  the treatment stands on. The `Adjacent*` / `Door` resolution is pinned
+  by `crates/hares-input/tests/hpxml_parity.rs` (party surfaces, same-label
+  surfaces, and party-wall doors) and by
+  `crates/hares-core/tests/resolved_model.rs` (the assembled capacitance
+  the party constructions produce).
 ## D-034: Schedule addressing is cyclic past the table's span
 
 - **Quantity:** the environment's schedule table read past the table's own

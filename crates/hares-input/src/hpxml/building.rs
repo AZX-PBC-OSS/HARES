@@ -20,6 +20,7 @@ use super::HpxmlError;
 use super::ParseError;
 use super::elements::*;
 use super::xml_helpers::{element_id, xs_boolean};
+use crate::envelope_lut::resolve_boundary_name;
 
 /// HPXML `<SiteType>` -- the terrain class of the building's surroundings.
 ///
@@ -91,7 +92,7 @@ pub enum BoundaryType {
     Other(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FloorOrCeiling {
     Floor,
     Ceiling,
@@ -142,10 +143,10 @@ pub struct Boundary {
     /// radiant barriers.  Ref: OCHRE `Envelope.py:222`.
     /// Valid range: 0.0–1.0.
     pub emittance: Option<f64>,
-    /// Override for LUT boundary name resolution. When set, `resolve_boundary_name`
-    /// is bypassed and this name is used directly for LUT lookup. Used for
-    /// auto-generated boundaries (interior walls, furniture) whose LUT name
-    /// can't be derived from zone types alone.
+    /// Override for LUT boundary name resolution. When set, zone-based name
+    /// resolution is bypassed and this name is used directly for LUT lookup.
+    /// Used for auto-generated boundaries (interior walls, furniture) and for
+    /// party surfaces and doors classified before their adjacency is rewritten.
     pub lut_boundary_name: Option<String>,
     /// HPXML `<FloorOrCeiling>` -- distinguishes adjacent floors from ceilings.
     pub floor_or_ceiling: Option<FloorOrCeiling>,
@@ -1652,6 +1653,18 @@ fn parse_boundaries(
                      parent surface's boundary condition, as OS-HPXML does)"
                 );
             }
+            // A door attached to a party wall inherits the wall's rewritten
+            // same-zone pair: its construction is the party door row, not the
+            // standard exterior door.
+            if bd.lut_boundary_name.is_none()
+                && let Some(name) = door_lut_name(
+                    &bd.boundary_type,
+                    bd.interior_zone.as_ref(),
+                    bd.exterior_zone.as_ref(),
+                )
+            {
+                bd.lut_boundary_name = Some(name);
+            }
         }
     }
 
@@ -2161,19 +2174,22 @@ fn parse_boundary(
     let interior_zone = parse_zone_ref(node.child(&INTERIOR_ADJACENT_TO));
     let exterior_zone = parse_zone_ref(node.child(&EXTERIOR_ADJACENT_TO))
         .or_else(|| infer_exterior_zone(&boundary_type));
-    let floor_or_ceiling = node.child(&FLOOR_OR_CEILING).and_then(|n| {
-        match n.text.trim().to_ascii_lowercase().as_str() {
+    let floor_or_ceiling = match node.child(&FLOOR_OR_CEILING) {
+        Some(n) => match n.text.trim().to_ascii_lowercase().as_str() {
             "floor" => Some(FloorOrCeiling::Floor),
             "ceiling" => Some(FloorOrCeiling::Ceiling),
             other => {
-                tracing::warn!(
-                    floor_or_ceiling = other,
-                    "Unrecognized FloorOrCeiling value; defaulting to None"
-                );
-                None
+                return Err(HpxmlError::Parse(
+                    format!(
+                        "boundary '{id}': unrecognized <FloorOrCeiling> value '{other}'; \
+                         expected 'floor' or 'ceiling'"
+                    )
+                    .into(),
+                ));
             }
-        }
-    });
+        },
+        None => None,
+    };
 
     let tilt_deg = match boundary_type {
         BoundaryType::Roof => {
@@ -2259,7 +2275,50 @@ fn parse_boundary(
         );
     }
 
+    // Pre-rewrite adiabatic party-surface classification: an opaque surface
+    // whose two sides name the same modelled thermal zone, or either of which
+    // is the adiabatic `Adjacent` pseudo-zone, is a multifamily party surface.
+    // Its construction is the `Adjacent*` row, not the same-zone furniture
+    // row, so stamp the party name before `rewrite_adjacent_zone_pair`
+    // collapses the pair to a same-zone key.
+    let party_name = match adiabatic_party_zone(
+        &boundary_type,
+        interior_zone.as_ref(),
+        exterior_zone.as_ref(),
+    ) {
+        Some(zone) => {
+            if boundary_type == BoundaryType::Floor && floor_or_ceiling.is_none() {
+                return Err(HpxmlError::MissingField {
+                    path: "Floor/FloorOrCeiling",
+                    system_kind: "Floor",
+                    system_id: id.clone(),
+                    reason: "an adiabatic party floor must declare whether it is a floor or \
+                             a ceiling: the two face opposite ways and take different \
+                             constructions",
+                });
+            }
+            resolve_boundary_name(
+                &boundary_type,
+                Some(&zone),
+                Some(&ZoneType::Adjacent),
+                floor_or_ceiling,
+            )
+            .map(str::to_string)
+        }
+        None => None,
+    };
+
     let (interior_zone, exterior_zone) = rewrite_adjacent_zone_pair(interior_zone, exterior_zone);
+
+    // A door whose (stated or rewritten) zones match takes the party door
+    // construction rather than the standard exterior door.
+    let lut_boundary_name = party_name.or_else(|| {
+        door_lut_name(
+            &boundary_type,
+            interior_zone.as_ref(),
+            exterior_zone.as_ref(),
+        )
+    });
 
     Ok(Boundary {
         id,
@@ -2279,12 +2338,89 @@ fn parse_boundary(
         solar_absorptance,
         emittance,
         tilt_deg,
-        lut_boundary_name: None,
+        lut_boundary_name,
         floor_or_ceiling,
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
     })
+}
+
+/// The modelled thermal zone of an adiabatic party surface: the non-adjacent
+/// zone when either side is `Adjacent`, or the shared zone when both sides
+/// name the same modelled thermal zone. `None` for an ordinary surface.
+fn adiabatic_party_zone(
+    boundary_type: &BoundaryType,
+    interior_zone: Option<&ZoneType>,
+    exterior_zone: Option<&ZoneType>,
+) -> Option<ZoneType> {
+    if !matches!(
+        boundary_type,
+        BoundaryType::Wall
+            | BoundaryType::Floor
+            | BoundaryType::Roof
+            | BoundaryType::FoundationWall
+            | BoundaryType::RimJoist
+    ) {
+        return None;
+    }
+    match (interior_zone, exterior_zone) {
+        (Some(interior), Some(exterior)) => {
+            if *interior == ZoneType::Adjacent || *exterior == ZoneType::Adjacent {
+                let other = if *interior == ZoneType::Adjacent {
+                    exterior
+                } else {
+                    interior
+                };
+                Some(if *other == ZoneType::Adjacent {
+                    ZoneType::Conditioned
+                } else {
+                    other.clone()
+                })
+            } else if interior == exterior && is_modelled_thermal_zone(interior) {
+                Some(interior.clone())
+            } else {
+                None
+            }
+        }
+        (Some(zone), None) | (None, Some(zone)) if *zone == ZoneType::Adjacent => {
+            Some(ZoneType::Conditioned)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a zone is a modelled thermal zone whose two-sided surface is an
+/// adiabatic party surface (the pseudo-zones Ground, Outdoor and Adjacent are
+/// not).
+fn is_modelled_thermal_zone(zone: &ZoneType) -> bool {
+    matches!(
+        zone,
+        ZoneType::Conditioned | ZoneType::Attic | ZoneType::Garage | ZoneType::Foundation
+    )
+}
+
+/// The LUT name for a same-zone door: `Garage Door` in a garage, `Door`
+/// otherwise. A door with different zones is an ordinary door and takes its
+/// name from the LUT's standard resolution.
+fn door_lut_name(
+    boundary_type: &BoundaryType,
+    interior_zone: Option<&ZoneType>,
+    exterior_zone: Option<&ZoneType>,
+) -> Option<String> {
+    if *boundary_type != BoundaryType::Door {
+        return None;
+    }
+    match (interior_zone, exterior_zone) {
+        (Some(interior), Some(exterior)) if interior == exterior => Some(
+            match interior {
+                ZoneType::Garage => "Garage Door",
+                _ => "Door",
+            }
+            .to_string(),
+        ),
+        _ => None,
+    }
 }
 
 /// Compute the assembly-level framing fraction from stud geometry per

@@ -139,6 +139,7 @@ fn wall1_row(r_ip: f64) -> Wall1Row {
             &BoundaryType::Wall,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         )
         .expect("the wall's LUT name resolves");
     let films = lut.convention_films(name);

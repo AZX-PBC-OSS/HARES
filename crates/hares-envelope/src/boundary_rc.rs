@@ -2385,7 +2385,11 @@ impl RcGraphState {
         // Envelope.py:404-405) to make the cut-surface layer closest to the zone.
         // HARES keeps the interior half directly, matching the material-path
         // convention (`build_layered_boundary` lines 1388-1398), and skips the
-        // reversal — the two approaches are topologically equivalent.
+        // reversal. The two cuts coincide for a symmetric layer stack. For an
+        // asymmetric stack they differ: the kept layers are the interior
+        // `ceil(n/2)` here against OCHRE's reversed exterior `floor(n/2)`, so
+        // the cut-surface layer and its half-resistor differ. The asymmetric
+        // two-layer case is pinned by the characterization tests below.
         if params.same_zone {
             let new_nodes = nodes / 2;
             if nodes.is_multiple_of(2) {
@@ -4457,6 +4461,83 @@ mod tests {
             g_inter_layer > 0.0,
             "inter-layer coupling between inner and outer nodes must be positive, \
              got {g_inter_layer}"
+        );
+    }
+
+    /// An asymmetric same-zone stack keeps its interior layer, not a symmetric
+    /// half. HARES's interior-half cut and OCHRE's exterior-half-plus-reverse
+    /// cut are topologically equivalent for symmetric stacks only; this pins
+    /// the asymmetric 2-layer case on both build paths.
+    #[test]
+    fn asymmetric_same_zone_stack_keeps_the_interior_layer() {
+        let zones = vec![ZoneInput {
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+        }];
+        let caps =
+            derive_zone_capacitances(&zones, hares_physics::constants::SEA_LEVEL_PRESSURE_PA)
+                .unwrap();
+        let area = 25.0;
+        let zone_node_id = 1u32;
+
+        // Precomputed path: an exterior layer of 15 kJ/(m2*K) over an interior
+        // layer of 8 kJ/(m2*K).
+        let precomputed = vec![
+            PrecomputedRCLayer {
+                resistance_m2_k_w: 0.5,
+                capacitance_kj_m2_k: 15.0,
+            },
+            PrecomputedRCLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 8.0,
+            },
+        ];
+        let pre = make_precomputed_boundary(area, 0, ExteriorTarget::Zone(0), precomputed, 2.5);
+        let (rc_pre, _) =
+            assemble_building_rc(&[pre], 1, &caps, InteriorLwrMethod::ScriptF).unwrap();
+        let info = &rc_pre.layer_info[&0];
+        assert_eq!(
+            info.inner_node, info.outer_node,
+            "a 2-layer same-zone fin keeps a single node"
+        );
+        let wired_pre: f64 = rc_pre
+            .node_capacitances
+            .iter()
+            .filter(|(node, _)| node.0 != zone_node_id)
+            .map(|(_, cap)| cap)
+            .sum();
+        assert!(
+            (wired_pre - 8.0 * 1000.0 * area).abs() < 1e-6,
+            "the wired capacitance must be the interior layer's ({}), not the \
+             exterior layer's or their sum, got {wired_pre}",
+            8.0 * 1000.0 * area
+        );
+
+        // Material path: the same asymmetry, as two material layers.
+        let material = make_boundary(
+            area,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![
+                make_layer(0.1, 1.0, 150.0, 1000.0, 0.0),
+                make_layer(0.1, 1.0, 80.0, 1000.0, 0.0),
+            ],
+            2.5,
+        );
+        let (rc_mat, _) =
+            assemble_building_rc(&[material], 1, &caps, InteriorLwrMethod::ScriptF).unwrap();
+        let wired_mat: f64 = rc_mat
+            .node_capacitances
+            .iter()
+            .filter(|(node, _)| node.0 != zone_node_id)
+            .map(|(_, cap)| cap)
+            .sum();
+        assert!(
+            (wired_mat - wired_pre).abs() < 1e-6,
+            "the material and precomputed paths must wire the same interior-layer \
+             capacitance for an asymmetric stack, got material {wired_mat} vs \
+             precomputed {wired_pre}"
         );
     }
 

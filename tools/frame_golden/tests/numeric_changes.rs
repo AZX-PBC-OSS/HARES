@@ -26,6 +26,18 @@ fn named_goldens(docs: &str, section: &str) -> Vec<String> {
         // A golden's name: a lowercase snake_case token that is not a path
         // or a unit and is named as a fixture in the section's own prose
         // ("captured", "identical", "re-captured").
+        let has_golden_suffix = part.ends_with("_900s")
+            || part.ends_with("_3600s")
+            || part.ends_with("_hourly")
+            || part.ends_with("_300s")
+            || part.ends_with("_dst");
+        let is_named_golden = matches!(
+            part,
+            "resstock_2025_fleet"
+                | "fleet_mixed_offset"
+                | "der_pv_battery_900s"
+                | "der_pv_battery_ev_900s"
+        );
         let is_name = !part.is_empty()
             && !part.contains('/')
             && !part.contains('(')
@@ -33,14 +45,7 @@ fn named_goldens(docs: &str, section: &str) -> Vec<String> {
             && part
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
-            && part.ends_with("_900s")
-            || part.ends_with("_3600s")
-            || part.ends_with("_hourly")
-            || part.ends_with("_300s")
-            || part.ends_with("_dst")
-            || part == "resstock_2025_fleet"
-            || part == "der_pv_battery_900s"
-            || part == "der_pv_battery_ev_900s";
+            && (has_golden_suffix || is_named_golden);
         if is_name && !names.iter().any(|n: &String| n == part) {
             names.push(part.to_string());
         }
@@ -77,4 +82,20 @@ fn golden_toml(name: &str) -> PathBuf {
     let root = project_root();
     let dir: &Path = Path::new("tests/fixtures/golden");
     root.join(dir).join(format!("{name}.toml"))
+}
+
+/// The parser recognizes a golden name with no `_900s`-style suffix when
+/// the prose names it, so `fleet_mixed_offset` is not silently dropped from
+/// the gate. A regression here would let a stale golden name pass unnoticed.
+#[test]
+fn named_goldens_recognizes_the_bare_fleet_mixed_offset_name() {
+    let docs = "## Numeric changes\n\nThe goldens re-captured: `fleet_mixed_offset`, \
+                `resstock_2025_fleet`, and `full_year_hourly` (identical).\n";
+    let names = named_goldens(docs, "## Numeric changes");
+    assert!(
+        names.iter().any(|name| name == "fleet_mixed_offset"),
+        "fleet_mixed_offset must be recognized, got {names:?}"
+    );
+    assert!(names.iter().any(|name| name == "resstock_2025_fleet"));
+    assert!(names.iter().any(|name| name == "full_year_hourly"));
 }

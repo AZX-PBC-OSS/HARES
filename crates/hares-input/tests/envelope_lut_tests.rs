@@ -1,7 +1,9 @@
 use std::path::Path;
 
-use hares_input::envelope_lut::{EnvelopeLookup, EnvelopeLutError, resolve_boundary_name};
-use hares_input::hpxml::building::{BoundaryType, ZoneType};
+use hares_input::envelope_lut::{
+    BoundarySurfaceClass, EnvelopeLookup, EnvelopeLutError, resolve_boundary_name,
+};
+use hares_input::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
 
 fn defaults_envelope_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -149,6 +151,7 @@ fn wall_conditioned_outdoor_resolves_to_exterior_wall() {
             &BoundaryType::Wall,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Exterior Wall")
     );
@@ -161,6 +164,7 @@ fn wall_attic_outdoor_resolves_to_attic_wall() {
             &BoundaryType::Wall,
             Some(&ZoneType::Attic),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Attic Wall")
     );
@@ -173,6 +177,7 @@ fn roof_attic_outdoor_resolves_to_attic_roof() {
             &BoundaryType::Roof,
             Some(&ZoneType::Attic),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Attic Roof")
     );
@@ -186,6 +191,7 @@ fn roof_missing_exterior_defaults_to_outdoor() {
             &BoundaryType::Roof,
             Some(&ZoneType::Attic),
             None, // missing
+            None,
         ),
         Some("Attic Roof")
     );
@@ -198,6 +204,7 @@ fn floor_conditioned_attic_resolves_to_attic_floor() {
             &BoundaryType::Floor,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Attic),
+            None,
         ),
         Some("Attic Floor")
     );
@@ -210,6 +217,7 @@ fn floor_conditioned_foundation_resolves_to_foundation_ceiling() {
             &BoundaryType::Floor,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Foundation),
+            None,
         ),
         Some("Foundation Ceiling")
     );
@@ -222,6 +230,7 @@ fn slab_foundation_resolves_to_foundation_floor() {
             &BoundaryType::Slab,
             Some(&ZoneType::Foundation),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Foundation Floor")
     );
@@ -230,7 +239,7 @@ fn slab_foundation_resolves_to_foundation_floor() {
 #[test]
 fn slab_missing_exterior_defaults_correctly() {
     assert_eq!(
-        resolve_boundary_name(&BoundaryType::Slab, Some(&ZoneType::Foundation), None,),
+        resolve_boundary_name(&BoundaryType::Slab, Some(&ZoneType::Foundation), None, None),
         Some("Foundation Floor")
     );
 }
@@ -242,6 +251,7 @@ fn rim_joist_resolves() {
             &BoundaryType::RimJoist,
             Some(&ZoneType::Foundation),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Rim Joist")
     );
@@ -254,6 +264,7 @@ fn foundation_wall_resolves() {
             &BoundaryType::FoundationWall,
             Some(&ZoneType::Foundation),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Foundation Wall")
     );
@@ -266,6 +277,7 @@ fn window_returns_none() {
             &BoundaryType::Window,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         None
     );
@@ -278,6 +290,7 @@ fn garage_wall_resolves() {
             &BoundaryType::Wall,
             Some(&ZoneType::Garage),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Garage Wall")
     );
@@ -290,6 +303,7 @@ fn garage_attached_wall_resolves() {
             &BoundaryType::Wall,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Garage),
+            None,
         ),
         Some("Garage Attached Wall")
     );
@@ -299,7 +313,7 @@ fn garage_attached_wall_resolves() {
 fn both_zones_missing_uses_defaults() {
     // Wall with no zones → defaults to Conditioned interior, Outdoor exterior
     assert_eq!(
-        resolve_boundary_name(&BoundaryType::Wall, None, None,),
+        resolve_boundary_name(&BoundaryType::Wall, None, None, None),
         Some("Exterior Wall")
     );
 }
@@ -560,6 +574,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::Wall,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Exterior Wall")
     );
@@ -568,6 +583,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::Roof,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Roof")
     );
@@ -576,6 +592,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::Slab,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Ground),
+            None,
         ),
         Some("Floor")
     );
@@ -584,6 +601,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::FoundationWall,
             Some(&ZoneType::Foundation),
             Some(&ZoneType::Ground),
+            None,
         ),
         Some("Foundation Wall")
     );
@@ -592,6 +610,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::RimJoist,
             Some(&ZoneType::Foundation),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Rim Joist")
     );
@@ -600,6 +619,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::Wall,
             Some(&ZoneType::Attic),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Attic Wall")
     );
@@ -608,6 +628,7 @@ fn envelope_boundaries_csv_loads_successfully() {
             &BoundaryType::Floor,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Raised Floor")
     );
@@ -654,9 +675,13 @@ fn csv_names_match_hardcoded_names() {
         }
         for int in &all_zones {
             for ext in &all_zones {
-                let csv_name = lut.resolve_name(bt, Some(int), Some(ext));
-                let hc_name =
-                    hares_input::envelope_lut::resolve_boundary_name(bt, Some(int), Some(ext));
+                let csv_name = lut.resolve_name(bt, Some(int), Some(ext), None);
+                let hc_name = hares_input::envelope_lut::resolve_boundary_name(
+                    bt,
+                    Some(int),
+                    Some(ext),
+                    None,
+                );
                 match (csv_name, hc_name) {
                     (Some(c), Some(h)) if c != h => {
                         mismatches.push(format!(
@@ -715,6 +740,7 @@ Garage Wall,GW,EXT,GAR
             &BoundaryType::Wall,
             Some(&ZoneType::Garage),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Garage Wall")
     );
@@ -734,9 +760,35 @@ Attic Wall,AW,EXT,GAR
             &BoundaryType::Wall,
             Some(&ZoneType::Garage),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Attic Wall"),
         "CSV edit should change the resolved name"
+    );
+}
+
+/// A party mapping loaded from the CSV takes precedence over the hardcoded
+/// party name, just as an ordinary mapping does.
+#[test]
+fn party_csv_mapping_precedes_the_hardcoded_party_name() {
+    let dir = defaults_envelope_dir();
+    let path = dir.join("Envelope Boundaries.csv");
+    let content = "\
+Boundary Name,Boundary Label,Exterior Zone Label,Interior Zone Label
+Adjacent Attic Wall,party,LIV,LIV
+";
+    let lut = EnvelopeLookup::load_with_swap(&dir, Some((&path, content)))
+        .expect("the swapped boundaries CSV loads");
+
+    assert_eq!(
+        lut.resolve_name(
+            &BoundaryType::Wall,
+            Some(&ZoneType::Conditioned),
+            Some(&ZoneType::Adjacent),
+            None,
+        ),
+        Some("Adjacent Attic Wall"),
+        "the CSV's party-class mapping must win over the Adjacent Wall fallback"
     );
 }
 
@@ -751,39 +803,130 @@ fn resolve_name_returns_window_from_csv() {
             &BoundaryType::Window,
             Some(&ZoneType::Conditioned),
             Some(&ZoneType::Outdoor),
+            None,
         ),
         Some("Window")
     );
 }
 
-/// Verify that `resolve_name` returns furniture names for same-zone combinations.
+/// Verify that `resolve_name` no longer takes a same-zone furniture
+/// shortcut: only the conditioned partition wall resolves, every other
+/// same-zone pair fails closed (the furniture masses carry explicit names).
 #[test]
-fn resolve_name_returns_furniture_for_same_zone() {
+fn resolve_name_same_zone_pairs_resolve_only_the_partition_wall() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).expect("load LUT");
+    let conditioned = Some(&ZoneType::Conditioned);
     assert_eq!(
-        lut.resolve_name(
-            &BoundaryType::Wall,
-            Some(&ZoneType::Conditioned),
-            Some(&ZoneType::Conditioned),
-        ),
-        Some("Indoor Furniture")
+        lut.resolve_name(&BoundaryType::Wall, conditioned, conditioned, None),
+        Some("Interior Wall")
     );
-    assert_eq!(
-        lut.resolve_name(
-            &BoundaryType::Floor,
-            Some(&ZoneType::Foundation),
-            Some(&ZoneType::Foundation),
+    for zone in [
+        ZoneType::Conditioned,
+        ZoneType::Attic,
+        ZoneType::Garage,
+        ZoneType::Foundation,
+        ZoneType::Outdoor,
+        ZoneType::Ground,
+        ZoneType::Other("shared space".to_string()),
+    ] {
+        let z = Some(&zone);
+        for boundary_type in [
+            BoundaryType::Wall,
+            BoundaryType::Floor,
+            BoundaryType::Roof,
+            BoundaryType::Window,
+            BoundaryType::Skylight,
+            BoundaryType::Door,
+            BoundaryType::FoundationWall,
+            BoundaryType::RimJoist,
+            BoundaryType::Slab,
+            BoundaryType::Other("other".to_string()),
+        ] {
+            if boundary_type == BoundaryType::Wall && zone == ZoneType::Conditioned {
+                continue;
+            }
+            assert_eq!(
+                lut.resolve_name(&boundary_type, z, z, None),
+                None,
+                "a same-zone {boundary_type:?} {zone:?} pair must fail closed, not take a \
+                 furniture row"
+            );
+        }
+    }
+}
+
+/// Every party row participates in duplicate-key detection. This proves the
+/// rows are indexed rather than merely obtaining the same names from the
+/// hardcoded resolver fallback.
+#[test]
+fn duplicate_keys_are_rejected_for_every_party_boundary_row() {
+    let dir = defaults_envelope_dir();
+    let path = dir.join("Envelope Boundaries.csv");
+    for (name, exterior, interior, boundary_type, orientation) in [
+        ("Adjacent Wall", "LIV", "LIV", BoundaryType::Wall, None),
+        (
+            "Adjacent Attic Wall",
+            "ATC",
+            "ATC",
+            BoundaryType::Wall,
+            None,
         ),
-        Some("Foundation Furniture")
-    );
-    assert_eq!(
-        lut.resolve_name(
-            &BoundaryType::Roof,
-            Some(&ZoneType::Garage),
-            Some(&ZoneType::Garage),
+        (
+            "Adjacent Garage Wall",
+            "GAR",
+            "GAR",
+            BoundaryType::Wall,
+            None,
         ),
-        Some("Garage Furniture")
-    );
+        (
+            "Adjacent Floor",
+            "LIV",
+            "LIV",
+            BoundaryType::Floor,
+            Some(FloorOrCeiling::Floor),
+        ),
+        (
+            "Adjacent Ceiling",
+            "LIV",
+            "LIV",
+            BoundaryType::Floor,
+            Some(FloorOrCeiling::Ceiling),
+        ),
+        (
+            "Adjacent Foundation Wall",
+            "FND",
+            "FND",
+            BoundaryType::FoundationWall,
+            None,
+        ),
+        (
+            "Adjacent Rim Joist",
+            "FND",
+            "FND",
+            BoundaryType::RimJoist,
+            None,
+        ),
+    ] {
+        let content = format!(
+            "Boundary Name,Boundary Label,Exterior Zone Label,Interior Zone Label\n\
+             {name},row-one,{exterior},{interior}\n\
+             {name},row-two,{exterior},{interior}\n"
+        );
+        let err = EnvelopeLookup::load_with_swap(&dir, Some((&path, &content)))
+            .expect_err("a duplicate party key must fail the load");
+        match err {
+            EnvelopeLutError::DuplicateBoundaryKey {
+                key, previous, new, ..
+            } => {
+                assert_eq!(key.class, BoundarySurfaceClass::Party, "{name}");
+                assert_eq!(key.boundary_type, boundary_type, "{name}");
+                assert_eq!(key.floor_or_ceiling, orientation, "{name}");
+                assert_eq!(previous, name);
+                assert_eq!(new, name);
+            }
+            other => panic!("expected a duplicate key for {name}, got {other:?}"),
+        }
+    }
 }
 
 /// Verify that `Envelope Boundary Types.csv` contains Window assembly rows
@@ -1141,6 +1284,7 @@ fn foundation_wall_walkout_resolves_correct_boundary_name() {
         &BoundaryType::Wall,
         Some(&ZoneType::Foundation),
         Some(&ZoneType::Outdoor),
+        None,
     );
     assert_eq!(name, Some("Foundation Wall (Walkout)"));
 }
@@ -1281,7 +1425,7 @@ fn csv_boundaries_no_wildcard_fallthrough_for_defined_entries() {
             None => continue,
         };
 
-        let resolved = resolve_boundary_name(&bt, Some(&int), Some(&ext));
+        let resolved = resolve_boundary_name(&bt, Some(&int), Some(&ext), None);
         assert_eq!(
             resolved,
             Some(boundary_name),

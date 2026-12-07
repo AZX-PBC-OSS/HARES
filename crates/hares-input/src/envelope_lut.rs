@@ -1,12 +1,14 @@
 //! Envelope LUT parser for loading OCHRE's pre-computed RC values from CSV files.
 //!
 //! Parses CSV files from the `defaults/envelope/` directory:
-//! - `Envelope Boundaries.csv` -- zone label mappings for `(BoundaryType, ZoneType, ZoneType) → boundary name`
+//! - `Envelope Boundaries.csv` -- boundary name mappings keyed by
+//!   [`BoundaryLookupKey`] (surface class, boundary type, zone pair,
+//!   floor/ceiling orientation)
 //! - `Envelope Boundary Types.csv` -- construction variants with assembly R-values
 //! - `Envelope Materials.csv` -- per-layer resistance and capacitance values
 //!
-//! If `Envelope Boundaries.csv` is absent, boundary name resolution falls back to
-//! a built-in hardcoded mapping (see `resolve_boundary_name`).
+//! Boundary name resolution consults the CSV-derived map first and falls back
+//! to the built-in hardcoded mapping (see `resolve_boundary_name`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::hpxml::building::{BoundaryType, ZoneType};
+use crate::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
 
 // ── Error type ──────────────────────────────────────────────────────────────
 
@@ -51,6 +53,48 @@ pub enum EnvelopeLutError {
     },
     #[error("missing envelope CSV: {0}")]
     MissingFile(PathBuf),
+    #[error("duplicate boundary key in {path}: {key:?} maps to both '{previous}' and '{new}'")]
+    DuplicateBoundaryKey {
+        path: PathBuf,
+        /// Boxed to keep the error small enough to return by value.
+        key: Box<BoundaryLookupKey>,
+        previous: String,
+        new: String,
+    },
+}
+
+// ── Boundary key space ──────────────────────────────────────────────────────
+
+/// Which family of `Envelope Boundaries.csv` rows a key belongs to.
+///
+/// OCHRE's CSV uses the same `(BoundaryType, interior, exterior)` shape for
+/// three distinct families that collide when flattened together: the ordinary
+/// zone-pair constructions, the multifamily party constructions (whose CSV
+/// rows carry the *same* modelled zone on both sides, e.g. `Adjacent Wall` at
+/// `LIV/LIV`), and the same-zone furniture masses (`Indoor Furniture` at
+/// `LIV/LIV`). The class keeps the key space collision-free so no row can
+/// silently overwrite another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundarySurfaceClass {
+    /// An ordinary zone-pair construction (`Exterior Wall`, `Attic Floor`, ...).
+    Standard,
+    /// A multifamily party construction (`Adjacent Wall`, `Adjacent Ceiling`, ...).
+    Party,
+    /// A same-zone furniture mass (`Indoor Furniture`, ...).
+    Furniture,
+}
+
+/// The collision-free lookup key for one `Envelope Boundaries.csv` row.
+///
+/// `floor_or_ceiling` separates `Adjacent Floor` from `Adjacent Ceiling`,
+/// which share `(Party, Floor, LIV, LIV)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BoundaryLookupKey {
+    pub class: BoundarySurfaceClass,
+    pub boundary_type: BoundaryType,
+    pub interior_zone: ZoneType,
+    pub exterior_zone: ZoneType,
+    pub floor_or_ceiling: Option<FloorOrCeiling>,
 }
 
 // ── Public types ────────────────────────────────────────────────────────────
@@ -135,31 +179,25 @@ fn boundary_type_from_boundary_name(name: &str) -> Option<BoundaryType> {
         | "Interior Wall"
         | "Attic Wall"
         | "Garage Wall"
-        | "Garage Attached Wall"
-        | "Adjacent Wall"
-        | "Adjacent Attic Wall"
-        | "Adjacent Garage Wall" => Some(BoundaryType::Wall),
+        | "Garage Attached Wall" => Some(BoundaryType::Wall),
         // Roof boundaries
-        "Roof" | "Attic Roof" | "Garage Roof" | "Adjacent Ceiling" => Some(BoundaryType::Roof),
+        "Roof" | "Attic Roof" | "Garage Roof" => Some(BoundaryType::Roof),
         // Floor boundaries (horizontal, exposed to unconditioned spaces)
         "Raised Floor"
         | "Attic Floor"
         | "Foundation Ceiling"
         | "Garage Interior Ceiling"
-        | "Garage Ceiling"
-        | "Adjacent Floor" => Some(BoundaryType::Floor),
+        | "Garage Ceiling" => Some(BoundaryType::Floor),
         // Slab boundaries (on-grade, ground contact)
         "Floor" | "Foundation Floor" | "Garage Floor" => Some(BoundaryType::Slab),
         "Window" => Some(BoundaryType::Window),
         "Skylight" => Some(BoundaryType::Skylight),
         "Door" | "Garage Door" => Some(BoundaryType::Door),
-        "Foundation Wall" | "Adjacent Foundation Wall" => Some(BoundaryType::FoundationWall),
+        "Foundation Wall" => Some(BoundaryType::FoundationWall),
         "Foundation Wall (Walkout)" => Some(BoundaryType::Wall),
-        "Rim Joist" | "Adjacent Rim Joist" => Some(BoundaryType::RimJoist),
-        // Same-zone furniture entries — not real boundary types
-        "Indoor Furniture" | "Foundation Furniture" | "Attic Furniture" | "Garage Furniture" => {
-            None
-        }
+        "Rim Joist" => Some(BoundaryType::RimJoist),
+        // The `Adjacent*` and `* Furniture` families are owned by
+        // `classify_boundary_row`, which keeps them in their own key classes.
         _ => None,
     }
 }
@@ -220,9 +258,9 @@ pub struct EnvelopeLookup {
     boundary_types: HashMap<String, Vec<BoundaryTypeRow>>,
     /// Material rows grouped by (boundary_name, boundary_type).
     materials: HashMap<(String, String), Vec<MaterialRow>>,
-    /// CSV-derived boundary name map: `(BoundaryType, interior_zone, exterior_zone) → boundary_name`.
-    /// Populated from `Envelope Boundaries.csv`. Empty when the file is absent.
-    boundary_names: HashMap<(BoundaryType, ZoneType, ZoneType), String>,
+    /// CSV-derived boundary name map, keyed by the collision-free
+    /// [`BoundaryLookupKey`]. Populated from `Envelope Boundaries.csv`.
+    boundary_names: HashMap<BoundaryLookupKey, String>,
 }
 
 impl EnvelopeLookup {
@@ -313,81 +351,137 @@ impl EnvelopeLookup {
     /// Resolve a boundary name from the CSV-derived lookup table.
     ///
     /// When `Envelope Boundaries.csv` was loaded, this returns the boundary
-    /// name for the given `(BoundaryType, ZoneType, ZoneType)` triple.
-    /// Falls back to the hardcoded `resolve_boundary_name()` when the CSV
-    /// does not contain a matching entry or was not loaded.
+    /// name for the given boundary type and zone pair. Falls back to the
+    /// hardcoded [`resolve_boundary_name`] when the CSV does not contain a
+    /// matching entry.
+    ///
+    /// `floor_or_ceiling` separates an adjacent `Floor` from an adjacent
+    /// `Ceiling`, which share the party key `(Party, Floor, LIV, LIV)`.
     pub fn resolve_name(
         &self,
         boundary_type: &BoundaryType,
         interior_zone: Option<&ZoneType>,
         exterior_zone: Option<&ZoneType>,
+        floor_or_ceiling: Option<FloorOrCeiling>,
     ) -> Option<&str> {
         let default_int = ZoneType::Conditioned;
-        let default_ext = match boundary_type {
-            BoundaryType::Roof
-            | BoundaryType::Wall
-            | BoundaryType::Door
-            | BoundaryType::RimJoist => ZoneType::Outdoor,
-            BoundaryType::Slab | BoundaryType::FoundationWall => ZoneType::Ground,
-            BoundaryType::Floor => ZoneType::Attic,
-            _ => ZoneType::Outdoor,
-        };
+        let default_ext = default_exterior_zone(boundary_type);
         let int = interior_zone.unwrap_or(&default_int);
         let ext = exterior_zone.unwrap_or(&default_ext);
 
-        // Same-zone → furniture (thermal mass). These are not in the CSV's
-        // boundary_name map because they don't correspond to a single boundary type.
-        if int == ext {
-            return match int {
-                ZoneType::Conditioned => Some("Indoor Furniture"),
-                ZoneType::Foundation => Some("Foundation Furniture"),
-                ZoneType::Garage => Some("Garage Furniture"),
-                _ => None,
-            };
-        }
-
-        // Adjacent (adiabatic) boundaries — multifamily party walls/floors.
+        // Adjacent (adiabatic) boundaries first, before any same-zone check:
+        // the CSV party rows carry the modelled zone on both sides, so the
+        // non-adjacent zone is the key's zone. Consult the party class first,
+        // then the hardcoded party mapping.
         if *int == ZoneType::Adjacent || *ext == ZoneType::Adjacent {
             let other = if *int == ZoneType::Adjacent { ext } else { int };
-            return match (boundary_type, other) {
-                (BoundaryType::Wall, ZoneType::Attic) => Some("Adjacent Attic Wall"),
-                (BoundaryType::Wall, ZoneType::Garage) => Some("Adjacent Wall"),
-                (BoundaryType::Wall, _) => Some("Adjacent Wall"),
-                (BoundaryType::Floor, _) => Some("Adjacent Floor"),
-                (BoundaryType::Roof, _) => Some("Adjacent Ceiling"),
-                (BoundaryType::FoundationWall, _) => Some("Adjacent Foundation Wall"),
-                (BoundaryType::RimJoist, _) => Some("Adjacent Rim Joist"),
-                _ => None,
+            let key_zone = if *other == ZoneType::Adjacent {
+                &ZoneType::Conditioned
+            } else {
+                other
             };
-        }
-
-        // Try CSV-derived lookup first (the single source of truth when available).
-        if !self.boundary_names.is_empty() {
-            let key = (boundary_type.clone(), int.clone(), ext.clone());
-            if let Some(name) = self.boundary_names.get(&key) {
-                return Some(name.as_str());
+            if let Some(name) = self.party_boundary_name(boundary_type, key_zone, floor_or_ceiling)
+            {
+                return Some(name);
             }
+            return resolve_boundary_name(boundary_type, Some(int), Some(ext), floor_or_ceiling);
         }
 
-        // Fall back to hardcoded mapping.
-        resolve_boundary_name(boundary_type, Some(int), Some(ext))
+        // Remaining same-zone pairs: only the conditioned partition wall has
+        // a construction. Every other same-zone pair fails closed here; the
+        // furniture masses always carry an explicit `lut_boundary_name`.
+        if int == ext {
+            if *boundary_type == BoundaryType::Wall && *int == ZoneType::Conditioned {
+                if let Some(name) = self.standard_boundary_name(boundary_type, int, ext) {
+                    return Some(name);
+                }
+                return resolve_boundary_name(
+                    boundary_type,
+                    Some(int),
+                    Some(ext),
+                    floor_or_ceiling,
+                );
+            }
+            return None;
+        }
+
+        // Ordinary zone pair: CSV-derived lookup first (the single source of
+        // truth when available), then the hardcoded fallback.
+        if let Some(name) = self.standard_boundary_name(boundary_type, int, ext) {
+            return Some(name);
+        }
+        resolve_boundary_name(boundary_type, Some(int), Some(ext), floor_or_ceiling)
+    }
+
+    /// The CSV name for an ordinary zone pair, keyed by the `Standard` class.
+    fn standard_boundary_name(
+        &self,
+        boundary_type: &BoundaryType,
+        interior_zone: &ZoneType,
+        exterior_zone: &ZoneType,
+    ) -> Option<&str> {
+        let key = BoundaryLookupKey {
+            class: BoundarySurfaceClass::Standard,
+            boundary_type: boundary_type.clone(),
+            interior_zone: interior_zone.clone(),
+            exterior_zone: exterior_zone.clone(),
+            floor_or_ceiling: None,
+        };
+        self.boundary_names.get(&key).map(String::as_str)
+    }
+
+    /// The CSV name for a party construction, keyed by the `Party` class:
+    /// the CSV row carries the modelled zone on both sides, so `zone` fills
+    /// both key slots.
+    fn party_boundary_name(
+        &self,
+        boundary_type: &BoundaryType,
+        zone: &ZoneType,
+        floor_or_ceiling: Option<FloorOrCeiling>,
+    ) -> Option<&str> {
+        let key = BoundaryLookupKey {
+            class: BoundarySurfaceClass::Party,
+            boundary_type: boundary_type.clone(),
+            interior_zone: zone.clone(),
+            exterior_zone: zone.clone(),
+            floor_or_ceiling,
+        };
+        self.boundary_names.get(&key).map(String::as_str)
     }
 
     /// Verify CSV-derived boundary names match the hardcoded mapping.
     ///
-    /// Returns one finding per `(BoundaryType, ZoneType, ZoneType)` triple
-    /// where the CSV name and the hardcoded name disagree. Test-only: the
-    /// shipped LUT is static and the property is pinned by a unit test.
+    /// Returns one finding per `Standard` or `Party` key where the CSV name
+    /// and the hardcoded name disagree. The map holds no `Furniture` keys
+    /// (`load_boundaries` skips them); the arm is kept for exhaustiveness.
+    /// Test-only: the shipped LUT is static and the property is pinned by a
+    /// unit test.
     #[cfg(test)]
     fn check_csv_vs_hardcoded_consistency(&self) -> Vec<String> {
         let mut findings = Vec::new();
-        for ((bt, int, ext), csv_name) in &self.boundary_names {
-            if let Some(hardcoded_name) = resolve_boundary_name(bt, Some(int), Some(ext))
+        for (key, csv_name) in &self.boundary_names {
+            let hardcoded_name = match key.class {
+                BoundarySurfaceClass::Furniture => continue,
+                BoundarySurfaceClass::Standard => resolve_boundary_name(
+                    &key.boundary_type,
+                    Some(&key.interior_zone),
+                    Some(&key.exterior_zone),
+                    key.floor_or_ceiling,
+                ),
+                BoundarySurfaceClass::Party => resolve_boundary_name(
+                    &key.boundary_type,
+                    Some(&key.interior_zone),
+                    Some(&ZoneType::Adjacent),
+                    key.floor_or_ceiling,
+                ),
+            };
+            if let Some(hardcoded_name) = hardcoded_name
                 && csv_name != hardcoded_name
             {
                 findings.push(format!(
                     "boundary name mismatch between CSV and hardcoded mapping: \
-                     {bt:?} {int:?}/{ext:?}: csv='{csv_name}' hardcoded='{hardcoded_name}'"
+                     {:?} {:?}/{:?}: csv='{csv_name}' hardcoded='{hardcoded_name}'",
+                    key.boundary_type, key.interior_zone, key.exterior_zone
                 ));
             }
         }
@@ -731,14 +825,14 @@ impl EnvelopeLookup {
         Ok(map)
     }
 
-    /// Parse `Envelope Boundaries.csv` into a `(BoundaryType, ZoneType, ZoneType) → boundary_name` map.
+    /// Parse `Envelope Boundaries.csv` into a [`BoundaryLookupKey`] to boundary-name map.
     fn load_boundaries(
         path: &Path,
         swap: Option<(&Path, &str)>,
-    ) -> Result<HashMap<(BoundaryType, ZoneType, ZoneType), String>, EnvelopeLutError> {
+    ) -> Result<HashMap<BoundaryLookupKey, String>, EnvelopeLutError> {
         let mut rdr = csv_reader(path, swap)?;
 
-        let mut map: HashMap<(BoundaryType, ZoneType, ZoneType), String> = HashMap::new();
+        let mut map: HashMap<BoundaryLookupKey, String> = HashMap::new();
         for result in rdr.deserialize() {
             let row: BoundaryRow = result.map_err(|e| EnvelopeLutError::CsvParse {
                 path: path.to_path_buf(),
@@ -767,46 +861,82 @@ impl EnvelopeLookup {
                     continue;
                 }
             };
-            let bt = match boundary_type_from_boundary_name(&row.boundary_name) {
-                Some(b) => b,
-                None => {
-                    // Furniture and other non-boundary entries are expected
-                    // and deliberately excluded from the lookup table.
-                    continue;
-                }
-            };
+            let (class, boundary_type, floor_or_ceiling) =
+                match classify_boundary_row(&row.boundary_name) {
+                    Some(classified) => classified,
+                    None => continue,
+                };
 
-            // Adjacent zone resolution is handled by the hardcoded path
-            // (resolve_name / resolve_boundary_name), not the CSV-derived map.
-            // The Adjacent rows in the CSV use same-zone pairs (LIV/LIV, FND/FND etc.)
-            // because OCHRE's CSV schema has no Adjacent zone label. Inserting them
-            // as (BoundaryType, ZoneType, ZoneType) entries would silently overwrite
-            // interior/conditioned-space entries with no observable effect (the
-            // early-return guards in resolve_name intercept every Adjacent key before
-            // the CSV map is consulted). Skip them explicitly so the map accurately
-            // reflects the architecture: the CSV handles non-adjacent boundaries;
-            // the hardcoded path handles adjacent ones.
-            if row.boundary_name.starts_with("Adjacent") {
-                tracing::debug!(
-                    boundary = %row.boundary_name,
-                    "skipping Adjacent boundary row; adjacent zone resolution is handled by the hardcoded path, not the CSV"
-                );
+            // The furniture masses are not resolved through the map (the
+            // parser stamps their names explicitly); the `Furniture` class
+            // exists so their names never shadow the same-zone `Standard`
+            // rows. Only the resolvable Standard and Party rows are indexed.
+            if class == BoundarySurfaceClass::Furniture {
                 continue;
             }
 
-            // Key ordering matches resolve_boundary_name: (boundary_type, interior, exterior).
-            let key = (bt.clone(), int.clone(), ext.clone());
-            if let Some(previous) = map.insert(key, row.boundary_name.clone()) {
-                tracing::warn!(
-                    key = ?(bt, int, ext),
-                    previous = %previous,
-                    new = %row.boundary_name,
-                    "boundary name collision in Envelope Boundaries.csv; overwriting entry"
-                );
+            let key = BoundaryLookupKey {
+                class,
+                boundary_type,
+                interior_zone: int,
+                exterior_zone: ext,
+                floor_or_ceiling,
+            };
+            if let Some(previous) = map.insert(key.clone(), row.boundary_name.clone()) {
+                return Err(EnvelopeLutError::DuplicateBoundaryKey {
+                    path: path.to_path_buf(),
+                    key: Box::new(key),
+                    previous,
+                    new: row.boundary_name.clone(),
+                });
             }
         }
         Ok(map)
     }
+}
+
+/// Classify one `Envelope Boundaries.csv` boundary name into its surface
+/// class, HPXML boundary type, and floor/ceiling orientation.
+///
+/// Party rows carry the modelled zone on both CSV sides, so they are keyed
+/// by the `Party` class (the modelled zone is the key's zone on both slots)
+/// rather than colliding with the ordinary `Interior Wall` row. Furniture
+/// rows are keyed by the `Furniture` class so they never shadow the ordinary
+/// `Interior Wall` entry. Everything else is `Standard` with the type its
+/// name implies.
+fn classify_boundary_row(
+    name: &str,
+) -> Option<(BoundarySurfaceClass, BoundaryType, Option<FloorOrCeiling>)> {
+    let classified = match name {
+        "Adjacent Wall" | "Adjacent Attic Wall" | "Adjacent Garage Wall" => {
+            (BoundarySurfaceClass::Party, BoundaryType::Wall, None)
+        }
+        "Adjacent Floor" => (
+            BoundarySurfaceClass::Party,
+            BoundaryType::Floor,
+            Some(FloorOrCeiling::Floor),
+        ),
+        "Adjacent Ceiling" => (
+            BoundarySurfaceClass::Party,
+            BoundaryType::Floor,
+            Some(FloorOrCeiling::Ceiling),
+        ),
+        "Adjacent Foundation Wall" => (
+            BoundarySurfaceClass::Party,
+            BoundaryType::FoundationWall,
+            None,
+        ),
+        "Adjacent Rim Joist" => (BoundarySurfaceClass::Party, BoundaryType::RimJoist, None),
+        "Indoor Furniture" | "Foundation Furniture" | "Attic Furniture" | "Garage Furniture" => {
+            (BoundarySurfaceClass::Furniture, BoundaryType::Wall, None)
+        }
+        other => (
+            BoundarySurfaceClass::Standard,
+            boundary_type_from_boundary_name(other)?,
+            None,
+        ),
+    };
+    Some(classified)
 }
 
 // ── Boundary name resolution ────────────────────────────────────────────────
@@ -814,48 +944,38 @@ impl EnvelopeLookup {
 /// Map HPXML boundary type + zone info to OCHRE boundary name.
 ///
 /// Returns `None` for unmapped combinations (e.g. Window, which has its own
-/// U-factor path).
+/// U-factor path). An adjacent (adiabatic) party surface resolves through
+/// [`adjacent_boundary_name`]; `floor_or_ceiling` separates an adjacent
+/// `Floor` from an adjacent `Ceiling`. Same-zone pairs resolve only for the
+/// conditioned partition wall; every other same-zone pair fails closed
+/// because the furniture masses carry explicit names.
 pub fn resolve_boundary_name(
     boundary_type: &BoundaryType,
     interior_zone: Option<&ZoneType>,
     exterior_zone: Option<&ZoneType>,
+    floor_or_ceiling: Option<FloorOrCeiling>,
 ) -> Option<&'static str> {
     // Use sensible defaults when zones are missing -- OCHRE infers these
     // from boundary type conventions.
     let default_int = ZoneType::Conditioned;
-    let default_ext = match boundary_type {
-        BoundaryType::Roof | BoundaryType::Wall | BoundaryType::Door | BoundaryType::RimJoist => {
-            ZoneType::Outdoor
-        }
-        BoundaryType::Slab | BoundaryType::FoundationWall => ZoneType::Ground,
-        BoundaryType::Floor => ZoneType::Attic,
-        _ => ZoneType::Outdoor,
-    };
+    let default_ext = default_exterior_zone(boundary_type);
     let int = interior_zone.unwrap_or(&default_int);
     let ext = exterior_zone.unwrap_or(&default_ext);
 
-    // Same-zone boundaries: furniture (thermal mass) or adjacent (adiabatic).
-    // OCHRE hpxml.py:763-777 (furniture), 374-380 (adjacent).
-    if int == ext {
-        return match int {
-            ZoneType::Conditioned => Some("Indoor Furniture"),
-            ZoneType::Foundation => Some("Foundation Furniture"),
-            ZoneType::Garage => Some("Garage Furniture"),
-            _ => None,
-        };
-    }
-
     // Adjacent (adiabatic) boundaries -- multifamily party walls/floors.
+    // Checked before the same-zone guard so an Adjacent/Adjacent pair still
+    // resolves as a party surface rather than taking the same-zone branch.
     if *int == ZoneType::Adjacent || *ext == ZoneType::Adjacent {
         let other = if *int == ZoneType::Adjacent { ext } else { int };
-        return match (boundary_type, other) {
-            (BoundaryType::Wall, ZoneType::Attic) => Some("Adjacent Attic Wall"),
-            (BoundaryType::Wall, ZoneType::Garage) => Some("Adjacent Wall"),
-            (BoundaryType::Wall, _) => Some("Adjacent Wall"),
-            (BoundaryType::Floor, _) => Some("Adjacent Floor"),
-            (BoundaryType::Roof, _) => Some("Adjacent Ceiling"),
-            (BoundaryType::FoundationWall, _) => Some("Adjacent Foundation Wall"),
-            (BoundaryType::RimJoist, _) => Some("Adjacent Rim Joist"),
+        return adjacent_boundary_name(boundary_type, other, floor_or_ceiling);
+    }
+
+    // Same-zone boundaries: the conditioned partition wall is the only
+    // construction the CSV carries for a modelled-zone pair; furniture and
+    // every other same-zone pair fail closed.
+    if int == ext {
+        return match (boundary_type, int) {
+            (BoundaryType::Wall, ZoneType::Conditioned) => Some("Interior Wall"),
             _ => None,
         };
     }
@@ -863,7 +983,6 @@ pub fn resolve_boundary_name(
     match boundary_type {
         BoundaryType::Wall => match (int, ext) {
             (ZoneType::Conditioned, ZoneType::Outdoor) => Some("Exterior Wall"),
-            (ZoneType::Conditioned, ZoneType::Conditioned) => Some("Interior Wall"),
             (ZoneType::Attic, ZoneType::Outdoor) => Some("Attic Wall"),
             (ZoneType::Garage, ZoneType::Outdoor) => Some("Garage Wall"),
             (ZoneType::Garage, ZoneType::Conditioned)
@@ -913,6 +1032,42 @@ pub fn resolve_boundary_name(
     }
 }
 
+/// OCHRE's inferred exterior zone for a boundary type whose HPXML omits
+/// `<ExteriorAdjacentTo>`.
+fn default_exterior_zone(boundary_type: &BoundaryType) -> ZoneType {
+    match boundary_type {
+        BoundaryType::Roof | BoundaryType::Wall | BoundaryType::Door | BoundaryType::RimJoist => {
+            ZoneType::Outdoor
+        }
+        BoundaryType::Slab | BoundaryType::FoundationWall => ZoneType::Ground,
+        BoundaryType::Floor => ZoneType::Attic,
+        _ => ZoneType::Outdoor,
+    }
+}
+
+/// The OCHRE party construction for an adiabatic surface, given the
+/// non-adjacent modelled zone (`other`) and the surface orientation.
+fn adjacent_boundary_name(
+    boundary_type: &BoundaryType,
+    other: &ZoneType,
+    floor_or_ceiling: Option<FloorOrCeiling>,
+) -> Option<&'static str> {
+    match (boundary_type, other) {
+        (BoundaryType::Wall, ZoneType::Attic) => Some("Adjacent Attic Wall"),
+        (BoundaryType::Wall, ZoneType::Garage) => Some("Adjacent Garage Wall"),
+        (BoundaryType::Wall, _) => Some("Adjacent Wall"),
+        (BoundaryType::Floor, _) => match floor_or_ceiling {
+            Some(FloorOrCeiling::Floor) => Some("Adjacent Floor"),
+            Some(FloorOrCeiling::Ceiling) => Some("Adjacent Ceiling"),
+            None => None,
+        },
+        (BoundaryType::Roof, _) => Some("Adjacent Ceiling"),
+        (BoundaryType::FoundationWall, _) => Some("Adjacent Foundation Wall"),
+        (BoundaryType::RimJoist, _) => Some("Adjacent Rim Joist"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,6 +1080,7 @@ mod tests {
                 &BoundaryType::Floor,
                 Some(&ZoneType::Conditioned),
                 Some(&ZoneType::Outdoor),
+                None,
             ),
             Some("Raised Floor")
         );
@@ -937,6 +1093,7 @@ mod tests {
                 &BoundaryType::Floor,
                 Some(&ZoneType::Conditioned),
                 Some(&ZoneType::Attic),
+                None,
             ),
             Some("Attic Floor")
         );
@@ -949,6 +1106,7 @@ mod tests {
                 &BoundaryType::Floor,
                 Some(&ZoneType::Conditioned),
                 Some(&ZoneType::Foundation),
+                None,
             ),
             Some("Foundation Ceiling")
         );
@@ -961,6 +1119,7 @@ mod tests {
                 &BoundaryType::Slab,
                 Some(&ZoneType::Conditioned),
                 Some(&ZoneType::Ground),
+                None,
             ),
             Some("Floor")
         );
@@ -973,6 +1132,7 @@ mod tests {
                 &BoundaryType::FoundationWall,
                 Some(&ZoneType::Foundation),
                 Some(&ZoneType::Ground),
+                None,
             ),
             Some("Foundation Wall")
         );
@@ -985,6 +1145,7 @@ mod tests {
                 &BoundaryType::Window,
                 Some(&ZoneType::Conditioned),
                 Some(&ZoneType::Outdoor),
+                None,
             ),
             None
         );
@@ -999,6 +1160,7 @@ mod tests {
                 &BoundaryType::Skylight,
                 Some(&ZoneType::Conditioned),
                 Some(&ZoneType::Outdoor),
+                None,
             ),
             None
         );
@@ -1008,17 +1170,17 @@ mod tests {
                 &BoundaryType::Skylight,
                 Some(&ZoneType::Attic),
                 Some(&ZoneType::Outdoor),
+                None,
             ),
             None
         );
     }
 
     /// The shipped LUT's CSV-derived boundary names must agree with the
-    /// hardcoded mapping on every triple the CSV carries (the runtime check
-    /// moved here: the shipped data is static). The one known exception is
-    /// pinned: the CSV carries an Interior Wall entry for the
-    /// Conditioned/Conditioned triple, which `resolve_name` never reaches
-    /// because the same-zone furniture path short-circuits first.
+    /// hardcoded mapping on every `Standard` and `Party` key the CSV carries
+    /// (the runtime check moved here: the shipped data is static). The party
+    /// rows are the seven `Adjacent*` constructions; the conditioned
+    /// partition wall is the one same-zone `Standard` entry.
     #[test]
     fn shipped_lut_names_match_hardcoded_mapping() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1030,17 +1192,127 @@ mod tests {
             .join("envelope");
         let lut = EnvelopeLookup::load(&dir).expect("shipped envelope LUT loads");
         let findings = lut.check_csv_vs_hardcoded_consistency();
-        assert_eq!(
-            findings.len(),
-            1,
-            "shipped envelope LUT name disagreements changed: {findings:?}"
-        );
         assert!(
-            findings[0].contains("Conditioned/Conditioned")
-                && findings[0].contains("Interior Wall"),
-            "the pinned mismatch is the Interior Wall same-zone entry, got: {}",
-            findings[0]
+            findings.is_empty(),
+            "shipped envelope LUT names must match the hardcoded mapping: {findings:?}"
         );
+    }
+
+    /// The party rows resolve from the CSV through the `Party` class, and the
+    /// adjacent floor/ceiling rows stay distinct by `floor_or_ceiling`.
+    #[test]
+    fn adjacent_rows_resolve_through_the_party_class() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("python/hares/defaults")
+            .join("envelope");
+        let lut = EnvelopeLookup::load(&dir).expect("shipped envelope LUT loads");
+        let conditioned = Some(&ZoneType::Conditioned);
+        let attic = Some(&ZoneType::Attic);
+        let garage = Some(&ZoneType::Garage);
+        let foundation = Some(&ZoneType::Foundation);
+        assert_eq!(
+            lut.resolve_name(
+                &BoundaryType::Wall,
+                conditioned,
+                Some(&ZoneType::Adjacent),
+                None,
+            ),
+            Some("Adjacent Wall")
+        );
+        assert_eq!(
+            lut.resolve_name(&BoundaryType::Wall, attic, Some(&ZoneType::Adjacent), None),
+            Some("Adjacent Attic Wall")
+        );
+        assert_eq!(
+            lut.resolve_name(&BoundaryType::Wall, garage, Some(&ZoneType::Adjacent), None,),
+            Some("Adjacent Garage Wall")
+        );
+        assert_eq!(
+            lut.resolve_name(
+                &BoundaryType::Floor,
+                conditioned,
+                Some(&ZoneType::Adjacent),
+                Some(FloorOrCeiling::Floor),
+            ),
+            Some("Adjacent Floor")
+        );
+        assert_eq!(
+            lut.resolve_name(
+                &BoundaryType::Floor,
+                conditioned,
+                Some(&ZoneType::Adjacent),
+                Some(FloorOrCeiling::Ceiling),
+            ),
+            Some("Adjacent Ceiling")
+        );
+        // An adjacent Floor without its orientation cannot name a
+        // construction: the caller must fail closed, not guess.
+        assert_eq!(
+            lut.resolve_name(
+                &BoundaryType::Floor,
+                conditioned,
+                Some(&ZoneType::Adjacent),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            lut.resolve_name(
+                &BoundaryType::FoundationWall,
+                foundation,
+                Some(&ZoneType::Adjacent),
+                None,
+            ),
+            Some("Adjacent Foundation Wall")
+        );
+        assert_eq!(
+            lut.resolve_name(
+                &BoundaryType::RimJoist,
+                foundation,
+                Some(&ZoneType::Adjacent),
+                None,
+            ),
+            Some("Adjacent Rim Joist")
+        );
+    }
+
+    /// A duplicate CSV key is a hard error naming the path and both rows,
+    /// never a silent overwrite.
+    #[test]
+    fn duplicate_boundary_key_is_an_error() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let env_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("python/hares/defaults")
+            .join("envelope");
+        for file_name in &["Envelope Boundary Types.csv", "Envelope Materials.csv"] {
+            std::fs::copy(env_dir.join(file_name), dir.path().join(file_name))
+                .expect("copy required CSV");
+        }
+        let boundaries = "\
+Boundary Name,Boundary Label,Exterior Zone Label,Interior Zone Label
+Exterior Wall,EW,EXT,LIV
+Exterior Wall,EW2,EXT,LIV
+";
+        std::fs::write(dir.path().join("Envelope Boundaries.csv"), boundaries).expect("write CSV");
+        let err = EnvelopeLookup::load(dir.path()).expect_err("a duplicate key must fail the load");
+        match err {
+            EnvelopeLutError::DuplicateBoundaryKey {
+                previous, new, key, ..
+            } => {
+                assert_eq!(previous, "Exterior Wall");
+                assert_eq!(new, "Exterior Wall");
+                assert_eq!(key.class, BoundarySurfaceClass::Standard);
+            }
+            other => panic!("expected DuplicateBoundaryKey, got {other:?}"),
+        }
     }
 
     /// The shipped materials LUT must keep its known per-layer property set:

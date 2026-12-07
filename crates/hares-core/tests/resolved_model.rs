@@ -843,3 +843,200 @@ fn furnace_without_heating_capacity_hpxml() -> &'static str {
   </Building>
 </HPXML>"#
 }
+
+// ===========================================================================
+// Multifamily party-surface capacitance through the real assembly
+// ===========================================================================
+
+/// One boundary's capacitances through the real conversion and RC assembly:
+/// the full LUT stack per area, and the capacitance the same-zone cut
+/// actually leaves wired into the network, both in kJ/(m2*K).
+struct BoundaryCapacitance {
+    id: String,
+    area_m2: f64,
+    full_kj_m2k: f64,
+    wired_kj_m2k: f64,
+}
+
+impl BoundaryCapacitance {
+    fn wired_kj_k(&self) -> f64 {
+        self.wired_kj_m2k * self.area_m2
+    }
+}
+
+/// Assemble `xml`'s RC network the way the dwelling does: the real
+/// `building_to_boundary_inputs` conversion and `assemble_building_rc`.
+/// The full-stack capacitance is the diagnostic's record (every LUT layer);
+/// the wired capacitance is the sum of the boundary's own node
+/// capacitances, the mass the same-zone cut leaves in the network.
+fn assembled_boundary_capacitances(xml: &str) -> Vec<BoundaryCapacitance> {
+    use hares_core::dwelling::{building_to_boundary_inputs, building_to_zone_inputs};
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    let n_zones = building.zones.len();
+    let zone_inputs = building_to_zone_inputs(&building, n_zones);
+    let boundary_inputs =
+        building_to_boundary_inputs(&building, n_zones, &defaults, 2.0, 10.0, 10.0)
+            .expect("the boundary inputs resolve");
+    let zone_caps = derive_zone_capacitances(
+        &zone_inputs,
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .expect("the zone capacitances derive");
+    let (rc, diagnostics) = assemble_building_rc(
+        &boundary_inputs,
+        n_zones,
+        &zone_caps,
+        InteriorLwrMethod::StarMesh,
+    )
+    .expect("the RC network assembles");
+
+    let full_by_idx: std::collections::HashMap<usize, f64> = diagnostics
+        .boundaries
+        .iter()
+        .map(|d| (d.boundary_idx, d.capacitance_j_k))
+        .collect();
+
+    building
+        .boundaries
+        .iter()
+        .enumerate()
+        .map(|(idx, bd)| {
+            let full_j_k = full_by_idx.get(&idx).copied().unwrap_or(0.0);
+            let wired_j_k = rc
+                .layer_info
+                .get(&idx)
+                .map(|info| {
+                    let lo = info.inner_node.0.min(info.outer_node.0);
+                    let hi = info.inner_node.0.max(info.outer_node.0);
+                    rc.node_capacitances
+                        .iter()
+                        .filter(|(node, _)| node.0 >= lo && node.0 <= hi)
+                        .map(|(_, cap)| cap)
+                        .sum::<f64>()
+                })
+                .unwrap_or(0.0);
+            BoundaryCapacitance {
+                id: bd.id.clone(),
+                area_m2: bd.area_m2,
+                full_kj_m2k: full_j_k / bd.area_m2 / 1000.0,
+                wired_kj_m2k: wired_j_k / bd.area_m2 / 1000.0,
+            }
+        })
+        .collect()
+}
+
+fn capacitance_of<'a>(caps: &'a [BoundaryCapacitance], id: &str) -> &'a BoundaryCapacitance {
+    caps.iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("'{id}' is in the assembled network"))
+}
+
+/// The multifamily fixture's party surfaces take the adjacent construction:
+/// the full stack is the Adjacent row's, and the wired network keeps the
+/// interior half the same-zone cut leaves.
+#[test]
+fn multifamily_party_surface_assembly_capacitance() {
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the fixture reads");
+    let caps = assembled_boundary_capacitances(&xml);
+
+    let wall = capacitance_of(&caps, "Wall2");
+    assert!(
+        (wall.full_kj_m2k - 39.156_757_993).abs() < 1e-6,
+        "Wall2's full stack must be the Adjacent Wall/WoodStud row, got {}",
+        wall.full_kj_m2k
+    );
+    let floor = capacitance_of(&caps, "Floor1");
+    assert!(
+        (floor.full_kj_m2k - 5.686_386_471).abs() < 1e-6,
+        "Floor1's full stack must be the Adjacent Floor row, got {}",
+        floor.full_kj_m2k
+    );
+    let ceiling = capacitance_of(&caps, "Floor2");
+    assert!(
+        (ceiling.full_kj_m2k - 3.706_094_118).abs() < 1e-6,
+        "Floor2's full stack must be the Adjacent Ceiling row, got {}",
+        ceiling.full_kj_m2k
+    );
+
+    let wired_total: f64 = ["Wall2", "Floor1", "Floor2"]
+        .iter()
+        .map(|id| capacitance_of(&caps, id).wired_kj_k())
+        .sum();
+    assert!(
+        (wired_total - 760.65).abs() < 0.01,
+        "the party surfaces' wired RC capacitance must be 760.65 kJ/K, got {wired_total}"
+    );
+
+    // The real Dwelling's read-back reports the same full stacks the raw
+    // assembly does, so the party constructions reach the built dwelling.
+    let dwelling = Dwelling::from_config(config(&fixture("base-bldgtype-multifamily.xml")))
+        .expect("the multifamily dwelling builds");
+    let model = dwelling.resolved_model();
+    let full_kj_m2k = |id: &str| {
+        let boundary = model
+            .boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the read-back"));
+        boundary.c_j_k / boundary.area_m2 / 1000.0
+    };
+    assert!((full_kj_m2k("Wall2") - 39.156_757_993).abs() < 1e-6);
+    assert!((full_kj_m2k("Floor1") - 5.686_386_471).abs() < 1e-6);
+    assert!((full_kj_m2k("Floor2") - 3.706_094_118).abs() < 1e-6);
+}
+
+/// The CMU multifamily fixture's party walls and attached door take the
+/// adjacent constructions: the CMU stack's full mass is wired at half for
+/// the wall, the party floor keeps its floor-covering half, and the party
+/// door takes the Door row.
+#[test]
+fn resstock_cmu_party_surface_assembly_capacitance() {
+    let path = project_root().join("tests/fixtures/resstock/2025.1/bldg0162486/home.xml");
+    let xml = std::fs::read_to_string(path).expect("the fixture reads");
+    let caps = assembled_boundary_capacitances(&xml);
+
+    for id in ["Wall2", "Wall3", "Wall4"] {
+        let wall = capacitance_of(&caps, id);
+        assert!(
+            (wall.full_kj_m2k - 243.764_588_2).abs() < 1e-4,
+            "{id}'s full CMU stack must be the Adjacent Wall/ConcreteMasonryUnit row, got {}",
+            wall.full_kj_m2k
+        );
+        assert!(
+            (wall.wired_kj_m2k - 122.580_7).abs() < 1e-3,
+            "{id}'s wired CMU mass must be the interior half, got {}",
+            wall.wired_kj_m2k
+        );
+    }
+
+    let floor = capacitance_of(&caps, "Floor1");
+    assert!(
+        (floor.full_kj_m2k - 5.686_386_471).abs() < 1e-6,
+        "Floor1's full stack must be the Adjacent Floor row, got {}",
+        floor.full_kj_m2k
+    );
+    assert!(
+        (floor.wired_kj_m2k - 0.926_825_745).abs() < 1e-6,
+        "Floor1's wired mass must be the floor-covering half, got {}",
+        floor.wired_kj_m2k
+    );
+
+    let door = capacitance_of(&caps, "Door1");
+    assert!(
+        (door.full_kj_m2k - 27.699_597_59).abs() < 1e-6,
+        "Door1's full stack must be the Door row, got {}",
+        door.full_kj_m2k
+    );
+    assert!(
+        (door.wired_kj_m2k - 13.849_798_795).abs() < 1e-6,
+        "Door1's wired mass must be the party door's half, got {}",
+        door.wired_kj_m2k
+    );
+}
