@@ -2,8 +2,11 @@
 
 use std::collections::HashMap;
 
-use hares_equipment::{BatteryConfig, EvConfig, GeneratorConfig, PvConfig};
-use hares_types::{FuelType, Warning};
+use hares_equipment::ev::parse_charging_level;
+use hares_equipment::{
+    BatteryConfig, EV_AC_MAX_CHARGING_POWER_W, EvConfig, GeneratorConfig, PvConfig,
+};
+use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
 use super::HpxmlError;
 use super::building::XmlNode;
@@ -15,9 +18,6 @@ use crate::defaults::DefaultsStore;
 
 /// kBtu → kWh: 1 kBtu(IT) = 0.293_071_07 kWh exactly.
 const KBTU_TO_KWH: f64 = 0.293_071_07;
-
-/// SAE J1772 AC Level 2 maximum charging power (kW): 80 A at 240 V.
-const EV_AC_LEVEL_2_MAX_W: f64 = 19200.0;
 
 /// The array azimuth: `ArrayAzimuth`, or else the azimuth OS-HPXML derives
 /// from `ArrayOrientation` (`defaults.rb` `apply_pv_systems` through
@@ -266,34 +266,72 @@ pub(super) fn resolve_ev(
             }
         })?;
         // MaxChargingPower enters in kW (the document's declared unit)
-        // and is converted once, with uom, where it is read.
-        let max_charging_power_w = child_f64(ev, &MAX_CHARGING_POWER)
-            .map(|kw| uom::si::f64::Power::new::<uom::si::power::kilowatt>(kw).get::<uom::si::power::watt>())
-            .ok_or_else(|| HpxmlError::MissingField {
+        // and is converted once, with uom, where it is read. A present but
+        // malformed or non-finite value is an invalid field, not a missing
+        // one: reporting it as absent would misdirect the operator, and a
+        // non-finite value must never reach the equipment boundary.
+        let max_power_node = ev.child(&MAX_CHARGING_POWER).ok_or_else(|| {
+            HpxmlError::MissingField {
                 path: "ElectricVehicle/MaxChargingPower",
                 system_kind: "EV",
                 system_id: ev_id.clone(),
                 reason:
                     "maximum charging power (kW) is required to size the EVSE; no silent default permitted",
-            })?;
-        // SAE J1772 AC Level 2 tops out at 19.2 kW; anything above is DC
-        // power (or a W/kW unit mixup) misread as an AC level, which would
-        // size an EVSE the vehicle can never draw.
-        if max_charging_power_w > EV_AC_LEVEL_2_MAX_W {
+            }
+        })?;
+        let received = max_power_node.text.trim();
+        let Some(max_charging_power_kw) = parse_trimmed_f64(received) else {
+            return Err(HpxmlError::InvalidField {
+                path: "ElectricVehicle/MaxChargingPower",
+                system_kind: "EV",
+                system_id: ev_id,
+                value_received: received.to_string(),
+                reason: "maximum charging power (kW) must be a finite number within the \
+                         model-supported AC EVSE envelope of 43650 W",
+            });
+        };
+        let max_charging_power_w =
+            uom::si::f64::Power::new::<uom::si::power::kilowatt>(max_charging_power_kw)
+                .get::<uom::si::power::watt>();
+        // The shared AC envelope is the single source of truth for the
+        // accepted range; a rating above it is outside the modelled AC
+        // charging range (or a W/kW unit mixup) and would size an EVSE the
+        // vehicle can never draw. The error names the received watt value
+        // and the envelope so the operator can act on it directly.
+        if !(max_charging_power_w.is_finite()
+            && max_charging_power_w > 0.0
+            && max_charging_power_w <= EV_AC_MAX_CHARGING_POWER_W)
+        {
             return Err(HpxmlError::InvalidField {
                 path: "ElectricVehicle/MaxChargingPower",
                 system_kind: "EV",
                 system_id: ev_id,
                 value_received: format!("{max_charging_power_w} W"),
-                reason: "exceeds the SAE J1772 AC Level 2 maximum of 19200 W; \
-                         a charging power above it is DC (or a unit mixup) and \
-                         cannot size an AC EVSE",
+                reason: "maximum charging power must be finite, > 0 and at most the \
+                         model-supported AC EVSE envelope of 43650 W",
+            });
+        }
+        // A present ChargingLevel is validated at the untrusted boundary
+        // through the shared parser rather than forwarded for equipment
+        // initialization to reject later: an unrecognised spelling must
+        // fail here, naming the field and value.
+        let charging_level = child_text(ev, &CHARGING_LEVEL);
+        if let Some(level) = charging_level.as_deref()
+            && parse_charging_level(level).is_err()
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "ElectricVehicle/ChargingLevel",
+                system_kind: "EV",
+                system_id: ev_id,
+                value_received: level.to_string(),
+                reason: "unknown charging level; expected L1, Level 1, 1, L2, Level 2 or 2 \
+                         (case/whitespace/underscore-insensitive)",
             });
         }
         let cfg = EvConfig {
             equipment_id: None,
             capacity_j,
-            charging_level: child_text(ev, &CHARGING_LEVEL),
+            charging_level,
             max_charging_power_w,
             charging_efficiency: None,
             l1_current_a: None,
@@ -475,12 +513,17 @@ mod tests {
         );
     }
 
-    /// A charging power above the SAE J1772 AC Level 2 maximum is an error
-    /// naming the value and the kW unit: DC fast charge power read as an AC
-    /// level would silently size an EVSE the vehicle can never draw.
-    #[test]
-    fn ev_max_charging_power_above_level_2_is_rejected() {
-        let xml = r#"
+    /// Resolve one HPXML ElectricVehicle with the given `MaxChargingPower`
+    /// (kW) and optional `ChargingLevel` spelling, returning its typed config.
+    fn resolve_one_ev(
+        max_charging_power_kw: &str,
+        charging_level: Option<&str>,
+    ) -> std::result::Result<Vec<EquipmentSpec>, HpxmlError> {
+        let level = charging_level
+            .map(|l| format!("<ChargingLevel>{l}</ChargingLevel>"))
+            .unwrap_or_default();
+        let xml = format!(
+            r#"
             <HPXML>
               <Building>
                 <BuildingDetails>
@@ -492,28 +535,160 @@ mod tests {
                           <Units>kWh</Units>
                           <Value>80</Value>
                         </BatteryCapacity>
-                        <MaxChargingPower>11500</MaxChargingPower>
+                        {level}
+                        <MaxChargingPower>{max_charging_power_kw}</MaxChargingPower>
                       </ElectricVehicle>
                     </ElectricVehicles>
                   </Systems>
                 </BuildingDetails>
               </Building>
             </HPXML>
-        "#;
-        let root = parse_xml_document(xml).expect("XML must parse");
+        "#
+        );
+        let root = parse_xml_document(&xml).expect("XML must parse");
         let details = root
             .path(&[&BUILDING, &BUILDING_DETAILS])
             .expect("details must exist");
         let mut specs = Vec::new();
-        let err = resolve_ev(details, &DefaultsStore::empty(), &mut specs)
-            .expect_err("a charging power above the AC Level 2 maximum is rejected");
-        // The document's 11500 kW enters converted once (11500000 W);
-        // the error names the W value, the 19200 W limit and the
-        // replacement's unit.
-        let message = err.to_string();
-        assert!(
-            message.contains("11500000 W") && message.contains("19200 W"),
-            "the error names the value and the limit, got: {message}"
-        );
+        resolve_ev(details, &DefaultsStore::empty(), &mut specs)?;
+        Ok(specs)
+    }
+
+    fn ev_typed_config(specs: &[EquipmentSpec]) -> EvConfig {
+        specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed_config must be present")
+            .typed()
+            .expect("must deserialize to EvConfig")
+    }
+
+    /// A three-phase 22 kW AC EVSE (400 V / 32 A) and the envelope boundary
+    /// 43.65 kW are valid AC ratings and reach the typed config at their
+    /// exact watt values, unclamped by any level-specific band.
+    #[test]
+    fn ev_accepts_22kw_and_envelope_boundary_at_exact_watts() {
+        for (kw, expected_w) in [("22.0", 22_000.0), ("43.65", 43_650.0)] {
+            let specs = resolve_one_ev(kw, Some("Level 2"))
+                .unwrap_or_else(|e| panic!("{kw} kW is a valid AC rating, got {e}"));
+            let cfg = ev_typed_config(&specs);
+            assert!(
+                (cfg.max_charging_power_w - expected_w).abs() < 1e-9,
+                "{kw} kW must emit {expected_w} W, got {} W",
+                cfg.max_charging_power_w
+            );
+        }
+    }
+
+    /// A charging power above the shared AC envelope is rejected with a
+    /// structured `InvalidField` naming the field, system, received watt
+    /// value and the envelope: DC fast charge power (or a kW/W unit mixup)
+    /// read as AC would otherwise size an EVSE the vehicle can never draw.
+    #[test]
+    fn ev_max_charging_power_above_envelope_is_rejected() {
+        for kw in ["50.0", "11500"] {
+            let err = resolve_one_ev(kw, None)
+                .expect_err("a charging power above the AC envelope is rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    reason,
+                } => {
+                    assert_eq!(path, "ElectricVehicle/MaxChargingPower");
+                    assert_eq!(system_kind, "EV");
+                    assert_eq!(system_id, "ev1");
+                    // The document's value is kW; the error reports W.
+                    let expected_w = kw.parse::<f64>().unwrap() * 1000.0;
+                    assert!(
+                        value_received == format!("{expected_w} W"),
+                        "{kw} kW must report {expected_w} W, got {value_received}"
+                    );
+                    assert!(
+                        reason.contains(&format!("{} W", EV_AC_MAX_CHARGING_POWER_W)),
+                        "the reason must name the shared envelope, got: {reason}"
+                    );
+                }
+                other => panic!("expected InvalidField for {kw} kW, got {other:?}"),
+            }
+        }
+    }
+
+    /// A non-positive, non-finite, or malformed `MaxChargingPower` is
+    /// rejected at the boundary: a present but invalid value is an
+    /// `InvalidField`, never a silent default or a `MissingField` that hides
+    /// the real problem. The `1e308` case is a finite kW value that overflows
+    /// to a non-finite watt value, exercising the range check's own
+    /// finiteness guard.
+    #[test]
+    fn ev_invalid_max_charging_power_is_rejected() {
+        for (raw, expected_received) in [
+            ("0", "0 W"),
+            ("-5", "-5000 W"),
+            ("NaN", "NaN"),
+            ("inf", "inf"),
+            ("1e308", "inf W"),
+            ("not-a-number", "not-a-number"),
+        ] {
+            let err = resolve_one_ev(raw, None)
+                .expect_err("a non-positive, non-finite, or malformed power is rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    reason,
+                } => {
+                    assert_eq!(path, "ElectricVehicle/MaxChargingPower");
+                    assert_eq!(system_kind, "EV");
+                    assert_eq!(system_id, "ev1");
+                    assert_eq!(
+                        value_received, expected_received,
+                        "the error must name the received value for {raw}"
+                    );
+                    assert!(
+                        reason.contains(&format!("{} W", EV_AC_MAX_CHARGING_POWER_W)),
+                        "the reason must name the shared envelope for {raw}, got: {reason}"
+                    );
+                }
+                other => panic!("expected InvalidField for {raw}, got {other:?}"),
+            }
+        }
+    }
+
+    /// Every `ChargingLevel` spelling the shared parser accepts is stored
+    /// verbatim, and an unknown spelling is rejected with a structured
+    /// `InvalidField` naming the field and value rather than reaching
+    /// equipment initialization unvalidated.
+    #[test]
+    fn ev_charging_level_is_validated_at_the_boundary() {
+        for spelling in ["L1", "Level 1", "1", "L2", "Level 2", "2"] {
+            let specs = resolve_one_ev("7.2", Some(spelling))
+                .unwrap_or_else(|e| panic!("{spelling} must be accepted, got {e}"));
+            assert_eq!(
+                ev_typed_config(&specs).charging_level.as_deref(),
+                Some(spelling)
+            );
+        }
+        for spelling in ["Level 3", "DC", "fast", ""] {
+            let err = resolve_one_ev("7.2", Some(spelling))
+                .expect_err("an unknown charging level is rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "ElectricVehicle/ChargingLevel");
+                    assert_eq!(system_id, "ev1");
+                    assert_eq!(value_received, spelling);
+                }
+                other => panic!("expected InvalidField for {spelling}, got {other:?}"),
+            }
+        }
     }
 }
