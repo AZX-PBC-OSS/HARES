@@ -11,7 +11,7 @@ use hares_types::{
     BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, ZoneId,
+    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, Warning, ZoneId,
     telemetry_keys as tk,
 };
 use rand::RngExt;
@@ -332,6 +332,10 @@ pub struct EventBasedLoad {
     /// scales the event draw at the bus voltage). `ZipLoad::constant_power()`
     /// (the pf = 0 sentinel) when the class has no ZIP configured.
     zip: ResolvedZip,
+
+    /// Init-time warnings not yet drained through
+    /// [`Equipment::drain_warnings`].
+    warnings: Vec<Warning>,
 }
 
 /// Multi-phase wet appliance cycle with stochastic starts.
@@ -368,6 +372,10 @@ pub struct WetAppliance {
     /// scales the event draw at the bus voltage). `ZipLoad::constant_power()`
     /// (the pf = 0 sentinel) when the class has no ZIP configured.
     zip: ResolvedZip,
+
+    /// Init-time warnings not yet drained through
+    /// [`Equipment::drain_warnings`].
+    warnings: Vec<Warning>,
 }
 
 impl EventBasedLoad {
@@ -414,6 +422,7 @@ impl EventBasedLoad {
             start_draws: config.rng_stream.map(|stream| StartDraws::at(stream, 0)),
             replay: EventReplay::default(),
             zip: ResolvedZip::governing(ZipLoad::constant_power()),
+            warnings: Vec::new(),
         }
     }
 
@@ -702,6 +711,7 @@ impl Equipment for EventBasedLoad {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.warnings.clear();
         let (window_source, probability_source) = parse_event_schedule_sources(config)?;
         self.event_window_source = window_source;
         self.event_probability_source = probability_source;
@@ -723,20 +733,12 @@ impl Equipment for EventBasedLoad {
 
         // Resolve the canonical ZIP model (sidecar -> class defaults ->
         // constant power) and validate the coefficient-sum invariants.
-        let class_name = config.ochre_class.as_str();
-        if config.zip.is_none() && hares_physics::zip::zip_defaults_for_class(class_name).is_none()
-        {
-            tracing::warn!(
-                equipment_type = class_name,
-                instance = %self.descriptor.name,
-                "no type-specific ZIP coefficients; reactive power will be zero",
-            );
-        }
+        warn_if_no_zip_class(config, &self.descriptor.name, &mut self.warnings);
         self.zip = crate::config::resolve_zip(config);
         crate::config::validate_zip_sums(&self.zip, &self.descriptor.name)?;
         #[cfg(feature = "observe")]
         tracing::debug!(
-            equipment_type = class_name,
+            equipment_type = config.ochre_class.as_str(),
             instance = %self.descriptor.name,
             zp = self.zip.zp,
             ip = self.zip.ip,
@@ -792,6 +794,10 @@ impl Equipment for EventBasedLoad {
 
         self.replay = EventReplay::from_config(config);
         Ok(())
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
     }
 
     fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -1066,6 +1072,7 @@ impl WetAppliance {
             start_draws: config.rng_stream.map(|stream| StartDraws::at(stream, 0)),
             replay: EventReplay::default(),
             zip: ResolvedZip::governing(ZipLoad::constant_power()),
+            warnings: Vec::new(),
         }
     }
 
@@ -1350,6 +1357,7 @@ impl Equipment for WetAppliance {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.warnings.clear();
         let (window_source, probability_source) = parse_event_schedule_sources(config)?;
         self.event_window_source = window_source;
         self.event_probability_source = probability_source;
@@ -1365,20 +1373,12 @@ impl Equipment for WetAppliance {
 
         // Resolve the canonical ZIP model (sidecar -> class defaults ->
         // constant power) and validate the coefficient-sum invariants.
-        let class_name = config.ochre_class.as_str();
-        if config.zip.is_none() && hares_physics::zip::zip_defaults_for_class(class_name).is_none()
-        {
-            tracing::warn!(
-                equipment_type = class_name,
-                instance = %self.descriptor.name,
-                "no type-specific ZIP coefficients; reactive power will be zero",
-            );
-        }
+        warn_if_no_zip_class(config, &self.descriptor.name, &mut self.warnings);
         self.zip = crate::config::resolve_zip(config);
         crate::config::validate_zip_sums(&self.zip, &self.descriptor.name)?;
         #[cfg(feature = "observe")]
         tracing::debug!(
-            equipment_type = class_name,
+            equipment_type = config.ochre_class.as_str(),
             instance = %self.descriptor.name,
             zp = self.zip.zp,
             ip = self.zip.ip,
@@ -1434,6 +1434,10 @@ impl Equipment for WetAppliance {
 
         self.replay = EventReplay::from_config(config);
         Ok(())
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
     }
 
     fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -1909,6 +1913,31 @@ fn require_stream<T>(stream: Option<T>, name: &str) -> crate::Result<T> {
     })
 }
 
+/// Reports one event load whose class supplies no ZIP coefficients and that
+/// carries no explicit sidecar, so the constant-power (zero reactive power)
+/// fallback is not a silent default. The equipment's own name is the
+/// warning's source.
+fn warn_if_no_zip_class(
+    config: &EquipmentConfig,
+    equipment_name: &str,
+    warnings: &mut Vec<Warning>,
+) {
+    let class_name = config.ochre_class.as_str();
+    if config.zip.is_some() || hares_physics::zip::zip_defaults_for_class(class_name).is_some() {
+        return;
+    }
+    let message = format!(
+        "no type-specific ZIP coefficients for class '{class_name}'; \
+         using constant power with zero reactive power"
+    );
+    tracing::warn!(
+        equipment_type = class_name,
+        instance = equipment_name,
+        "no type-specific ZIP coefficients; reactive power will be zero",
+    );
+    warnings.push(Warning::new(equipment_name, message));
+}
+
 fn mode_to_forced(mode: OperatingMode) -> ForcedMode {
     match mode {
         OperatingMode::Off => ForcedMode::Idle,
@@ -2016,8 +2045,8 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         ControlSignal, CoreCapabilities, DomainUpdate, EnvironmentState, ExecutionStage, FuelType,
-        GridState, PortSlots, PortType, SCHEDULE_DOMAIN_ID, WeatherState, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        GridState, PortSlots, PortType, SCHEDULE_DOMAIN_ID, Warning, WeatherState, ZoneId,
+        ZoneState, telemetry_keys as tk,
     };
 
     use super::{
@@ -4760,6 +4789,192 @@ mod tests {
         assert!(
             (t.latent_gain_w - expected_lat).abs() < 1e-6,
             "non-dryer appliance should use configured fractions"
+        );
+    }
+
+    /// An event load whose class has no ZIP coefficients and that carries no
+    /// explicit sidecar warns at init, drains the warning once, and adds
+    /// none on a clean step.
+    #[test]
+    fn event_load_without_zip_class_warns_at_init() {
+        let config = event_config("event", "EventBasedLoad");
+        let mut eq = EventBasedLoad::new(config.clone());
+        eq.init(&config, &base_env()).unwrap();
+
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert_eq!(drained.len(), 1, "one init warning, got {drained:?}");
+        assert_eq!(drained[0].source.as_ref(), "event");
+        assert_eq!(drained[0].step_index, None, "an init warning has no step");
+        assert!(
+            drained[0].message.contains("ZIP coefficients"),
+            "the warning must name the missing ZIP coefficients: {}",
+            drained[0].message
+        );
+
+        // Drain is a take: a second drain is empty.
+        let mut again: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut again);
+        assert!(again.is_empty());
+
+        // A clean step adds no warning: the fallback is an init decision.
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![0.0, 0.0]);
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        let mut after_step: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut after_step);
+        assert!(after_step.is_empty(), "a clean step adds no warning");
+    }
+
+    /// Re-initialising an event load clears the prior fallback warning
+    /// instead of duplicating it.
+    #[test]
+    fn reinit_clears_prior_event_load_warning() {
+        let config = event_config("event", "EventBasedLoad");
+        let mut eq = EventBasedLoad::new(config.clone());
+        eq.init(&config, &base_env()).unwrap();
+
+        // Re-init with the same fallback replaces, rather than duplicates,
+        // the warning that is still buffered from the first init.
+        eq.init(&config, &base_env()).unwrap();
+        let mut repeated: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut repeated);
+        assert_eq!(
+            repeated.len(),
+            1,
+            "two identical inits leave one pending warning, got {repeated:?}"
+        );
+
+        // Re-init with an explicit sidecar: the fallback no longer applies,
+        // so a warning buffered since the previous init must be gone too.
+        eq.init(&config, &base_env()).unwrap();
+        let mut with_zip = config.clone();
+        with_zip.zip = hares_physics::zip::zip_defaults_for_class("Clothes Washer");
+        eq.init(&with_zip, &base_env()).unwrap();
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "re-init must clear the prior warning, got {drained:?}"
+        );
+    }
+
+    /// A class-default ZIP row or an explicit sidecar leaves an event load
+    /// warning-free: the constant-power fallback is not reached.
+    #[test]
+    fn event_load_with_zip_coefficients_warns_nothing() {
+        let class_default = event_config("range", "Cooking Range");
+        let mut eq = EventBasedLoad::new(class_default.clone());
+        eq.init(&class_default, &base_env()).unwrap();
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "a class-default ZIP row must warn nothing, got {drained:?}"
+        );
+
+        let mut explicit = event_config("event", "EventBasedLoad");
+        explicit.zip = hares_physics::zip::zip_defaults_for_class("Clothes Washer");
+        let mut eq = EventBasedLoad::new(explicit.clone());
+        eq.init(&explicit, &base_env()).unwrap();
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "an explicit sidecar must warn nothing, got {drained:?}"
+        );
+    }
+
+    /// The wet appliance carries the same constant-power fallback warning as
+    /// the event load, with its own name as the source. The registered wet
+    /// classes all have class-default ZIP rows, so the fallback is exercised
+    /// with a class outside the ZIP table, the shape a caller-built wet
+    /// appliance can carry.
+    #[test]
+    fn wet_appliance_without_zip_class_warns_at_init() {
+        let config = wet_config("washer", "Legacy Washer", 1.0);
+        let mut eq = WetAppliance::new(config.clone(), "WetAppliance");
+        eq.init(&config, &base_env()).unwrap();
+
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert_eq!(drained.len(), 1, "one init warning, got {drained:?}");
+        assert_eq!(drained[0].source.as_ref(), "washer");
+        assert!(
+            drained[0].message.contains("ZIP coefficients"),
+            "the warning must name the missing ZIP coefficients: {}",
+            drained[0].message
+        );
+
+        let mut again: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut again);
+        assert!(again.is_empty());
+
+        // The constant-power decision belongs to init, not to every step.
+        let mut env = base_env();
+        set_schedule_payload(&mut env, vec![0.0, 0.0]);
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        let mut after_step: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut after_step);
+        assert!(after_step.is_empty(), "a clean step adds no warning");
+    }
+
+    /// A class-default ZIP row or an explicit sidecar leaves a wet appliance
+    /// warning-free.
+    #[test]
+    fn wet_appliance_with_zip_coefficients_warns_nothing() {
+        let class_default = wet_config("washer", "Clothes Washer", 1.0);
+        let mut eq = WetAppliance::new(class_default.clone(), "WetAppliance");
+        eq.init(&class_default, &base_env()).unwrap();
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "a class-default ZIP row must warn nothing, got {drained:?}"
+        );
+
+        let mut explicit = wet_config("legacy", "Legacy Washer", 1.0);
+        explicit.zip = hares_physics::zip::zip_defaults_for_class("Clothes Washer");
+        let mut eq = WetAppliance::new(explicit.clone(), "WetAppliance");
+        eq.init(&explicit, &base_env()).unwrap();
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "an explicit sidecar must warn nothing, got {drained:?}"
+        );
+    }
+
+    /// Re-initialising a wet appliance clears the prior fallback warning
+    /// instead of duplicating it.
+    #[test]
+    fn reinit_clears_prior_wet_appliance_warning() {
+        let config = wet_config("washer", "Legacy Washer", 1.0);
+        let mut eq = WetAppliance::new(config.clone(), "WetAppliance");
+        eq.init(&config, &base_env()).unwrap();
+
+        // The same fallback on re-init replaces its pending warning. A
+        // further init with explicit ZIP also clears a newly buffered one.
+        eq.init(&config, &base_env()).unwrap();
+        let mut repeated: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut repeated);
+        assert_eq!(
+            repeated.len(),
+            1,
+            "two identical inits leave one pending warning, got {repeated:?}"
+        );
+        eq.init(&config, &base_env()).unwrap();
+
+        let mut with_zip = config.clone();
+        with_zip.zip = hares_physics::zip::zip_defaults_for_class("Clothes Washer");
+        eq.init(&with_zip, &base_env()).unwrap();
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "re-init must clear the prior warning, got {drained:?}"
         );
     }
 }

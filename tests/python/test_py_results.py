@@ -40,11 +40,11 @@ def result_config(**extra: Any):
     )
 
 
-def build(config: Any, **kw: Any):
+def build(config: Any, *, hpxml: str = HPXML, **kw: Any):
     from hares import Dwelling
 
     dw = Dwelling.from_hpxml(
-        HPXML,
+        hpxml,
         SCHEDULE,
         WEATHER,
         defaults=str(HARES_DEFAULTS),
@@ -54,6 +54,33 @@ def build(config: Any, **kw: Any):
     )
     dw.initialize()
     return dw
+
+
+def test_missing_foundations_group_reaches_python_warning_surfaces(tmp_path: Path) -> None:
+    """The parser's slab-on-grade fallback warning survives both Python
+    surfaces, including the run record after the pending drain is taken."""
+    xml = Path(HPXML).read_text()
+    start = xml.index("        <Slabs>")
+    end = start + xml[start:].index("</Slabs>") + len("</Slabs>")
+    hpxml = tmp_path / "building_without_foundations_or_slabs.xml"
+    hpxml.write_text(f"{xml[:start]}<Slabs />{xml[end:]}")
+
+    dwelling = build(result_config(), hpxml=str(hpxml))
+    drained = [
+        warning
+        for warning in dwelling.take_warnings()
+        if warning.startswith("hpxml:") and "no <Foundations> group" in warning
+    ]
+    assert len(drained) == 1
+    assert dwelling.take_warnings() == [], "the pending warnings drain exactly once"
+
+    result = dwelling.simulate()
+    recorded = [
+        warning
+        for warning in result.warnings
+        if warning.source == "hpxml" and "no <Foundations> group" in warning.message
+    ]
+    assert len(recorded) == 1
 
 
 def test_python_stepped_finish_equals_simulate() -> None:

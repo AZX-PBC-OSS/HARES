@@ -4664,8 +4664,8 @@ mod tests {
         );
     }
 
-    /// A stochastic fleet home's inputs: one building whose Microwave
-    /// draws stochastically every idle step, the fleet's own fixtures for
+    /// A stochastic fleet home's inputs: one building whose event loads
+    /// draw stochastically every idle step, the fleet's own fixtures for
     /// the weather the station name resolves to.
     fn stochastic_fleet() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempdir().expect("tmp");
@@ -4835,12 +4835,9 @@ mod tests {
         );
     }
 
-    /// The extracted building with one stochastic appliance: the committed
-    /// fixture building's own HPXML and schedule, with a Microwave whose
-    /// extension configures the event load's stochastic fallback added
-    /// (the schedule carries no microwave column to replay, so every idle
-    /// step with the window open draws). The shape is the event-load
-    /// stream tests' probe appliance.
+    /// The extracted building's own HPXML and schedule: a building whose
+    /// event loads draw stochastically every idle step from the dwelling's
+    /// master seed.
     fn write_stochastic_building(root: &Path, bldg_id: i64) {
         let dir = root.join(format!("bldg{bldg_id:07}"));
         fs::create_dir_all(&dir).expect("create building dir");
@@ -4849,29 +4846,7 @@ mod tests {
             .join(format!("bldg{bldg_id:07}"));
         let hpxml = fs::read_to_string(source.join("home.xml"))
             .expect("the fixture building's HPXML reads");
-        let marker = "</Appliances>";
-        assert!(
-            hpxml.contains(marker),
-            "the fixture building has appliances"
-        );
-        let microwave = r#"        <Microwave>
-          <SystemIdentifier id='Microwave1'/>
-          <extension>
-            <active_power_w>1000.0</active_power_w>
-            <active_duration_s>1800</active_duration_s>
-            <cooldown_duration_s>900</cooldown_duration_s>
-            <event_window_source>constant</event_window_source>
-            <event_probability_source>constant</event_probability_source>
-            <event_probability_constant>0.3</event_probability_constant>
-            <sensible_gain_fraction>0.0</sensible_gain_fraction>
-            <latent_gain_fraction>0.0</latent_gain_fraction>
-          </extension>
-        </Microwave>
-"#;
-        write_temp_file(
-            &dir.join("home.xml"),
-            &hpxml.replacen(marker, &format!("{microwave}{marker}"), 1),
-        );
+        write_temp_file(&dir.join("home.xml"), &hpxml);
         let schedule = fs::read_to_string(source.join("in.schedules.csv"))
             .expect("the fixture building's schedule reads");
         write_temp_file(&dir.join("in.schedules.csv"), &schedule);

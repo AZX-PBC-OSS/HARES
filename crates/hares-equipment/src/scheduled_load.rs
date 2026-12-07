@@ -9,7 +9,8 @@ use hares_types::{
     BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, telemetry_keys as tk,
+    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, Warning,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -148,6 +149,8 @@ pub struct ScheduledLoad {
     /// is the reference draw).
     last_nominal_draw_w: Option<f64>,
     power_source: ScheduleSource,
+    /// Init-time warnings not yet drained through [`Equipment::drain_warnings`].
+    warnings: Vec<Warning>,
 }
 
 impl ScheduledLoad {
@@ -195,6 +198,31 @@ impl ScheduledLoad {
             power_setpoint_override: None,
             last_nominal_draw_w: None,
             power_source: ScheduleSource::Constant(0.0),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Applies the config's usage multiplier to both schedule sources.
+    ///
+    /// A distribution whose output cannot be scaled by a linear factor
+    /// (LogNormal, Bernoulli) is reported once per source through the
+    /// equipment's warning channel instead of being left unscaled silently.
+    fn apply_usage_multiplier(&mut self, usage_multiplier: f64) {
+        scale_schedule_source(
+            &mut self.power_source,
+            usage_multiplier,
+            "power",
+            &self.descriptor.name,
+            &mut self.warnings,
+        );
+        if let Some(gas_source) = &mut self.gas_source {
+            scale_schedule_source(
+                gas_source,
+                usage_multiplier,
+                "gas",
+                &self.descriptor.name,
+                &mut self.warnings,
+            );
         }
     }
 
@@ -214,6 +242,7 @@ impl ScheduledLoad {
         config: &EquipmentConfig,
         env: &EnvironmentState,
     ) -> crate::Result<()> {
+        self.warnings.clear();
         self.power_source = parse_power_schedule_source(config)?;
         self.gas_source = parse_optional_gas_schedule_source(config)?;
         self.gains = GainFractions::from_config(config, &self.descriptor.name)?;
@@ -242,10 +271,7 @@ impl ScheduledLoad {
             .unwrap_or(1.0);
         self.usage_multiplier = usage_multiplier;
         if usage_multiplier != 1.0 {
-            scale_schedule_source(&mut self.power_source, usage_multiplier);
-            if let Some(gas_source) = &mut self.gas_source {
-                scale_schedule_source(gas_source, usage_multiplier);
-            }
+            self.apply_usage_multiplier(usage_multiplier);
         }
         self.last_non_zero_power_w = 0.0;
         self.last_non_zero_gas_w = 0.0;
@@ -329,6 +355,10 @@ impl Equipment for ScheduledLoad {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.init_from_config(config, env)
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
     }
 
     fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -1006,7 +1036,13 @@ fn parse_optional_gas_schedule_source(
     Ok(Some(gas_source))
 }
 
-fn scale_schedule_source(source: &mut ScheduleSource, scale: f64) {
+fn scale_schedule_source(
+    source: &mut ScheduleSource,
+    scale: f64,
+    carrier: &str,
+    equipment_name: &str,
+    warnings: &mut Vec<Warning>,
+) {
     match source {
         ScheduleSource::Constant(v) => *v *= scale,
         ScheduleSource::DailyProfile { max_value, .. } => *max_value *= scale,
@@ -1033,12 +1069,25 @@ fn scale_schedule_source(source: &mut ScheduleSource, scale: f64) {
                 *lambda = lambda.abs(); // Guard against negative scale.
             }
             // LogNormal: scaling mu/sigma doesn't scale output linearly.
-            // Bernoulli: scaling a probability is not meaningful.
-            hares_types::DistributionKind::LogNormal { .. }
-            | hares_types::DistributionKind::Bernoulli { .. } => {
-                tracing::warn!(
+            // Bernoulli: scaling a probability is not meaningful. Report the
+            // unscaled source through the warning channel so it is not a
+            // silent no-op.
+            hares_types::DistributionKind::LogNormal { .. } => {
+                warn_unscalable_schedule_source(
                     scale,
-                    "usage_multiplier ignored for LogNormal/Bernoulli distribution"
+                    carrier,
+                    equipment_name,
+                    "LogNormal",
+                    warnings,
+                );
+            }
+            hares_types::DistributionKind::Bernoulli { .. } => {
+                warn_unscalable_schedule_source(
+                    scale,
+                    carrier,
+                    equipment_name,
+                    "Bernoulli",
+                    warnings,
                 );
             }
         },
@@ -1069,6 +1118,32 @@ fn scale_schedule_source(source: &mut ScheduleSource, scale: f64) {
     }
 }
 
+/// Reports one schedule source the usage multiplier cannot scale: the
+/// `LogNormal` and `Bernoulli` distributions have no linear factor, so the
+/// source keeps its configured magnitude. The message names the carrier
+/// (power or gas) and the distribution; the equipment's own name is the
+/// warning's source.
+fn warn_unscalable_schedule_source(
+    scale: f64,
+    carrier: &str,
+    equipment_name: &str,
+    distribution: &str,
+    warnings: &mut Vec<Warning>,
+) {
+    let message = format!(
+        "usage_multiplier {scale} ignored for the {carrier} schedule source: the \
+         {distribution} distribution cannot be scaled linearly"
+    );
+    tracing::warn!(
+        scale,
+        carrier,
+        distribution,
+        equipment = equipment_name,
+        "{message}"
+    );
+    warnings.push(Warning::new(equipment_name, message));
+}
+
 fn is_schedule_source_zero(source: &ScheduleSource) -> bool {
     match source {
         ScheduleSource::Constant(v) => *v == 0.0,
@@ -1091,8 +1166,8 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         BoundaryPolicy, ControlSignal, DomainUpdate, EnvironmentState, FuelType, GridState,
-        PortSlots, SCHEDULE_DOMAIN_ID, ScheduleSource, TelemetryField, WeatherState, ZoneId,
-        ZoneMap, ZoneRole, ZoneState,
+        PortSlots, SCHEDULE_DOMAIN_ID, ScheduleSource, TelemetryField, Warning, WeatherState,
+        ZoneId, ZoneMap, ZoneRole, ZoneState,
     };
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -1949,6 +2024,226 @@ mod tests {
                     < 1e-12
             );
         }
+    }
+
+    /// A stochastic power or gas source with a LogNormal or Bernoulli
+    /// distribution cannot be scaled by the usage multiplier, so each
+    /// source reports its own init warning naming the carrier and the
+    /// distribution, with the equipment's name as the source.
+    #[test]
+    fn usage_multiplier_warns_for_unscalable_schedule_distributions() {
+        let config = config_with_extras(
+            "unscalable",
+            "Lighting",
+            &[1.0],
+            &[
+                (crate::config::KEY_USAGE_MULTIPLIER, 2.0.into()),
+                (KEY_SENSIBLE_GAIN_FRACTION, 0.0.into()),
+            ],
+        );
+        let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+        eq.init(&config, &base_env()).expect("init");
+        // `init` parses the constant sources; the stochastic distributions
+        // that cannot be scaled are installed directly, then the multiplier
+        // is applied the way init applies it.
+        eq.power_source = ScheduleSource::Stochastic {
+            kind: hares_types::DistributionKind::LogNormal {
+                mu: 0.0,
+                sigma: 1.0,
+            },
+            seed: [3_u8; 32],
+            draw_count: 0,
+            rng: ChaCha8Rng::from_seed([3_u8; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        };
+        eq.gas_source = Some(ScheduleSource::Stochastic {
+            kind: hares_types::DistributionKind::Bernoulli { p: 0.5 },
+            seed: [4_u8; 32],
+            draw_count: 0,
+            rng: ChaCha8Rng::from_seed([4_u8; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        });
+        eq.apply_usage_multiplier(2.0);
+
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert_eq!(drained.len(), 2, "one warning per source, got {drained:?}");
+        assert!(
+            drained.iter().all(|w| w.source.as_ref() == "unscalable"),
+            "each warning carries the equipment name: {drained:?}"
+        );
+        let power = drained
+            .iter()
+            .find(|w| w.message.contains("power schedule source"))
+            .expect("a power-source warning");
+        assert!(
+            power.message.contains("LogNormal"),
+            "the power warning names its distribution: {}",
+            power.message
+        );
+        let gas = drained
+            .iter()
+            .find(|w| w.message.contains("gas schedule source"))
+            .expect("a gas-source warning");
+        assert!(
+            gas.message.contains("Bernoulli"),
+            "the gas warning names its distribution: {}",
+            gas.message
+        );
+
+        // Drain is a take: a second drain is empty.
+        let mut again: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut again);
+        assert!(again.is_empty());
+
+        // The init fallback does not repeat as a per-step warning.
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&base_env(), Duration::from_secs(900), &mut ports)
+            .expect("a step with the fallback sources runs");
+        let mut after_step: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut after_step);
+        assert!(
+            after_step.is_empty(),
+            "a clean step adds no warning after the init fallback, got {after_step:?}"
+        );
+
+        // The reverse carrier/distribution pair must take the same arms:
+        // Bernoulli power and LogNormal gas are independent reachable
+        // configurations of the two schedule-source fields.
+        for (carrier, kind, distribution) in [
+            (
+                "power",
+                hares_types::DistributionKind::Bernoulli { p: 0.5 },
+                "Bernoulli",
+            ),
+            (
+                "gas",
+                hares_types::DistributionKind::LogNormal {
+                    mu: 0.0,
+                    sigma: 1.0,
+                },
+                "LogNormal",
+            ),
+        ] {
+            let source = ScheduleSource::Stochastic {
+                kind,
+                seed: [6_u8; 32],
+                draw_count: 0,
+                rng: ChaCha8Rng::from_seed([6_u8; 32]),
+                clamp_min: None,
+                clamp_max: None,
+            };
+            match carrier {
+                "power" => {
+                    eq.power_source = source;
+                    eq.gas_source = None;
+                }
+                "gas" => {
+                    eq.power_source = ScheduleSource::Constant(0.0);
+                    eq.gas_source = Some(source);
+                }
+                _ => unreachable!("the table names only power and gas"),
+            }
+            eq.apply_usage_multiplier(2.0);
+
+            let mut drained: Vec<Warning> = Vec::new();
+            eq.drain_warnings(&mut drained);
+            assert_eq!(
+                drained.len(),
+                1,
+                "{carrier} {distribution} produces one warning, got {drained:?}"
+            );
+            assert_eq!(drained[0].source.as_ref(), "unscalable");
+            assert!(
+                drained[0]
+                    .message
+                    .contains(&format!("{carrier} schedule source"))
+                    && drained[0].message.contains(distribution),
+                "the warning names its carrier and distribution: {}",
+                drained[0].message
+            );
+        }
+    }
+
+    /// Re-running `init` clears the prior buffered warnings instead of
+    /// duplicating them.
+    #[test]
+    fn reinit_clears_prior_scheduled_load_warnings() {
+        let config = config_with_extras(
+            "cleared",
+            "Lighting",
+            &[1.0],
+            &[(KEY_SENSIBLE_GAIN_FRACTION, 0.0.into())],
+        );
+        let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+        let unscalable_source = || ScheduleSource::Stochastic {
+            kind: hares_types::DistributionKind::LogNormal {
+                mu: 0.0,
+                sigma: 1.0,
+            },
+            seed: [5_u8; 32],
+            draw_count: 0,
+            rng: ChaCha8Rng::from_seed([5_u8; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        };
+        eq.init(&config, &base_env()).expect("init");
+        eq.power_source = unscalable_source();
+        eq.apply_usage_multiplier(2.0);
+
+        // The clean re-init parses a constant source and must drop the
+        // buffered warning.
+        eq.init(&config, &base_env()).expect("re-init");
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "re-init must clear prior warnings, got {drained:?}"
+        );
+
+        // If the same fallback applies again after another init, its new
+        // warning replaces the pending one instead of accumulating a copy.
+        eq.power_source = unscalable_source();
+        eq.apply_usage_multiplier(2.0);
+        eq.init(&config, &base_env()).expect("repeat init");
+        eq.power_source = unscalable_source();
+        eq.apply_usage_multiplier(2.0);
+        let mut repeated: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut repeated);
+        assert_eq!(
+            repeated.len(),
+            1,
+            "re-init must not duplicate a warning raised again, got {repeated:?}"
+        );
+    }
+
+    /// A scheduled load whose sources scale cleanly warns nothing at init
+    /// and adds nothing on a clean step.
+    #[test]
+    fn a_clean_scheduled_load_step_adds_no_warning() {
+        let config = config_with_extras(
+            "clean",
+            "Lighting",
+            &[1.0],
+            &[
+                (crate::config::KEY_USAGE_MULTIPLIER, 2.0.into()),
+                (KEY_SENSIBLE_GAIN_FRACTION, 0.0.into()),
+            ],
+        );
+        let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+        eq.init(&config, &base_env()).expect("init");
+
+        let mut ports = PortSlots {
+            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&base_env(), Duration::from_secs(900), &mut ports)
+            .expect("step");
+        let mut drained: Vec<Warning> = Vec::new();
+        eq.drain_warnings(&mut drained);
+        assert!(drained.is_empty(), "a clean step adds no warning");
     }
 
     #[test]

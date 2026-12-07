@@ -24,6 +24,9 @@ mod wet_appliance;
 pub(crate) mod xml_helpers;
 mod zone_geometry;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 pub use elements::{HPXML_ELEMENTS, HPXML_REJECTED_ELEMENTS, HpxmlElement, RejectedHpxmlElement};
 
 use building::{XmlNode, parse_building_from_node, parse_xml_document};

@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use hares_physics::units as conv;
-use hares_types::FuelType;
+use hares_types::{FuelType, Warning};
 
 use super::HpxmlError;
 use super::building::XmlNode;
 use super::equipment::{EquipmentSpec, build_spec};
 use super::xml_helpers::{
-    child_annual_energy_j, child_annual_fuel_energy_j, child_f64, child_text, element_id,
+    child_annual_energy_j, child_annual_energy_with_carrier, child_f64, child_text, element_id,
     parse_schedule_extension_params, resolve_local_ref,
 };
 
@@ -61,9 +61,10 @@ pub(super) fn resolve_pool_and_spa_loads(
     details: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
-    let pool_equipment = resolve_pools(details, defaults, specs);
-    resolve_hot_tubs(details, defaults, specs);
+    let pool_equipment = resolve_pools(details, defaults, specs, warnings);
+    resolve_hot_tubs(details, defaults, specs, warnings);
     resolve_spas(details, defaults, specs, &pool_equipment)?;
     Ok(())
 }
@@ -76,6 +77,7 @@ fn resolve_pools(
     details: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    warnings: &mut Vec<Warning>,
 ) -> HashMap<String, PoolEquipmentLoads> {
     let mut lookup: HashMap<String, PoolEquipmentLoads> = HashMap::new();
     let Some(pools) = details.child(&POOLS) else {
@@ -83,7 +85,7 @@ fn resolve_pools(
     };
     for pool in pools.children_named(&POOL) {
         let pool_id = element_id(pool).unwrap_or_default();
-        let pool_type = validate_pool_type(child_text(pool, &TYPE), "Pool");
+        let pool_type = validate_pool_type(child_text(pool, &TYPE), "Pool", warnings);
         tracing::info!(
             pool_type = %pool_type,
             pool_id = %if pool_id.is_empty() { "none" } else { pool_id.as_str() },
@@ -143,56 +145,49 @@ fn resolve_pool_heater(
     let Some(heater) = pool.child(&HEATER) else {
         return;
     };
+    // The declared `Load` unit names the carrier; route it to that parser
+    // so a gas heater never probes the electric parser and warns
+    // spuriously before its fuel parse succeeds.
+    let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater) else {
+        return;
+    };
+    let fuel = carrier.fuel_type();
     let mut params = Map::new();
-    if let Some(kwh) = child_annual_energy_j(heater) {
-        params.insert("annual_electric_j".to_string(), json!(kwh));
-        for (k, v) in parse_schedule_extension_params(heater, "") {
-            params.insert(k, v);
-        }
-        loads.heater_params = Some(params.clone());
-        loads.heater_fuel = FuelType::Electric;
-        specs.push(build_spec(
-            "Pool Heater".to_string(),
-            FuelType::Electric,
-            params,
-            defaults,
-        ));
-        tracing::info!(
-            load_kwh = kwh,
-            pool_type = %pool_type,
-            "Pool heater load (electric) from HPXML <Pools>/<Pool> (annual_electric_kWh)"
-        );
-    } else if let Some(therms) = child_annual_fuel_energy_j(heater) {
-        params.insert("annual_gas_j".to_string(), json!(therms));
-        for (k, v) in parse_schedule_extension_params(heater, "") {
-            params.insert(k, v);
-        }
-        loads.heater_params = Some(params.clone());
-        loads.heater_fuel = FuelType::Gas;
-        specs.push(build_spec(
-            "Pool Heater".to_string(),
-            FuelType::Gas,
-            params,
-            defaults,
-        ));
-        tracing::info!(
-            load_therms = therms,
-            pool_type = %pool_type,
-            "Pool heater load (gas) from HPXML <Pools>/<Pool> (annual_gas_therms)"
-        );
+    params.insert(carrier.raw_key().to_string(), json!(annual_j));
+    for (k, v) in parse_schedule_extension_params(heater, "") {
+        params.insert(k, v);
     }
+    loads.heater_params = Some(params.clone());
+    loads.heater_fuel = fuel;
+    specs.push(build_spec(
+        "Pool Heater".to_string(),
+        fuel,
+        params,
+        defaults,
+    ));
+    tracing::info!(
+        annual_j,
+        pool_type = %pool_type,
+        fuel = ?fuel,
+        "Pool heater load from HPXML <Pools>/<Pool>"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // HotTubs
 // ---------------------------------------------------------------------------
 
-fn resolve_hot_tubs(details: &XmlNode, defaults: &DefaultsStore, specs: &mut Vec<EquipmentSpec>) {
+fn resolve_hot_tubs(
+    details: &XmlNode,
+    defaults: &DefaultsStore,
+    specs: &mut Vec<EquipmentSpec>,
+    warnings: &mut Vec<Warning>,
+) {
     let Some(tubs) = details.child(&HOT_TUBS) else {
         return;
     };
     for tub in tubs.children_named(&HOT_TUB) {
-        let tub_type = validate_pool_type(child_text(tub, &TYPE), "HotTub");
+        let tub_type = validate_pool_type(child_text(tub, &TYPE), "HotTub", warnings);
         tracing::info!(
             tub_type = %tub_type,
             "Parsing hot tub equipment from HPXML <HotTubs>/<HotTub>"
@@ -243,40 +238,22 @@ fn resolve_hot_tub_heater(
     let Some(heater) = tub.child(&HEATER) else {
         return;
     };
+    let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater) else {
+        return;
+    };
+    let fuel = carrier.fuel_type();
     let mut params = Map::new();
-    if let Some(kwh) = child_annual_energy_j(heater) {
-        params.insert("annual_electric_j".to_string(), json!(kwh));
-        for (k, v) in parse_schedule_extension_params(heater, "") {
-            params.insert(k, v);
-        }
-        specs.push(build_spec(
-            "Spa Heater".to_string(),
-            FuelType::Electric,
-            params,
-            defaults,
-        ));
-        tracing::info!(
-            load_kwh = kwh,
-            tub_type = %tub_type,
-            "Spa heater load (electric) from HPXML <HotTubs>/<HotTub> (annual_electric_kWh)"
-        );
-    } else if let Some(therms) = child_annual_fuel_energy_j(heater) {
-        params.insert("annual_gas_j".to_string(), json!(therms));
-        for (k, v) in parse_schedule_extension_params(heater, "") {
-            params.insert(k, v);
-        }
-        specs.push(build_spec(
-            "Spa Heater".to_string(),
-            FuelType::Gas,
-            params,
-            defaults,
-        ));
-        tracing::info!(
-            load_therms = therms,
-            tub_type = %tub_type,
-            "Spa heater load (gas) from HPXML <HotTubs>/<HotTub> (annual_gas_therms)"
-        );
+    params.insert(carrier.raw_key().to_string(), json!(annual_j));
+    for (k, v) in parse_schedule_extension_params(heater, "") {
+        params.insert(k, v);
     }
+    specs.push(build_spec("Spa Heater".to_string(), fuel, params, defaults));
+    tracing::info!(
+        annual_j,
+        tub_type = %tub_type,
+        fuel = ?fuel,
+        "Spa heater load from HPXML <HotTubs>/<HotTub>"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -388,8 +365,10 @@ fn resolve_portable_electric_spas(
 /// Validate a PoolType / HotTub Type value against the HPXML enumeration.
 ///
 /// Returns the validated type string or `"unknown"` for absent/unrecognized values.
-/// Unrecognized values emit a `tracing::warn!` naming the element and valid values.
-fn validate_pool_type(raw: Option<String>, element: &str) -> String {
+/// An unrecognized value that is present emits a `tracing::warn!` and a
+/// structured `"hpxml"` warning naming the element and unrecognized value;
+/// an absent `<Type>` stays silent (there is nothing to correct).
+fn validate_pool_type(raw: Option<String>, element: &str, warnings: &mut Vec<Warning>) -> String {
     match raw {
         Some(ref t) if VALID_POOL_TYPES.contains(&t.as_str()) => t.clone(),
         Some(other) => {
@@ -399,6 +378,13 @@ fn validate_pool_type(raw: Option<String>, element: &str) -> String {
                 valid = ?VALID_POOL_TYPES,
                 "Unrecognized <{element}>/Type value; treating as 'unknown'",
             );
+            warnings.push(Warning::new(
+                "hpxml",
+                format!(
+                    "<{element}>/Type '{other}' is not a recognized HPXML pool type; \
+                     treating it as 'unknown'"
+                ),
+            ));
             "unknown".to_string()
         }
         None => "unknown".to_string(),
@@ -413,6 +399,7 @@ fn validate_pool_type(raw: Option<String>, element: &str) -> String {
 mod tests {
     use super::*;
 
+    use super::super::test_support::captured_warnings;
     use crate::hpxml::building::parse_building;
 
     #[test]
@@ -464,8 +451,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pump = specs
             .iter()
@@ -547,8 +539,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pump = specs
             .iter()
@@ -596,8 +593,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         assert!(
             specs.iter().all(|s| s.name != "Pool Pump"
@@ -633,8 +635,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pump = specs
             .iter()
@@ -675,8 +682,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pump = specs
             .iter()
@@ -735,8 +747,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pool_pump = specs
             .iter()
@@ -810,9 +827,13 @@ mod tests {
         // An idref that resolves to nothing is an input defect naming the
         // spa and the idref: the pre-fix code skipped the spa
         // silently and the home lost its spa loads.
-        let err =
-            resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-                .expect_err("an unresolvable AttachedToPool idref must fail the resolve");
+        let err = resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("an unresolvable AttachedToPool idref must fail the resolve");
         let message = err.to_string();
         assert!(
             message.contains("MissingPool"),
@@ -844,8 +865,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         assert!(
             specs.iter().all(|s| s.name != "Pool Pump"
@@ -889,14 +915,27 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        let mut warnings = Vec::new();
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut warnings,
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pump = specs
             .iter()
             .find(|s| s.name == "Pool Pump")
             .expect("Pool Pump spec should still be created for unrecognized Type");
         assert_eq!(pump.fuel_type, FuelType::Electric);
+        assert_eq!(warnings.len(), 1, "got {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "hpxml");
+        assert!(
+            warnings[0].message.contains("volcanic") && warnings[0].message.contains("Pool"),
+            "the warning must name the value and the element, got: {}",
+            warnings[0].message
+        );
     }
 
     #[test]
@@ -932,10 +971,139 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        let mut warnings = Vec::new();
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut warnings,
+        )
+        .expect("the pool and spa loads must resolve");
 
         assert!(specs.iter().any(|s| s.name == "Pool Pump"));
+        assert!(
+            warnings.is_empty(),
+            "a recognized pool type must stay silent, got {warnings:?}"
+        );
+    }
+
+    /// An absent `<Type>` is not an unrecognized value: there is nothing to
+    /// correct, so no structured warning is due, for a pool or a hot tub.
+    #[test]
+    fn absent_pool_and_hot_tub_types_emit_no_warning() {
+        let xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building>
+            <BuildingDetails>
+              <BuildingSummary>
+                <Site><SiteType>suburban</SiteType></Site>
+                <BuildingConstruction>
+                  <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+                  <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+                  <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                </BuildingConstruction>
+              </BuildingSummary>
+              <Enclosure><Walls /></Enclosure>
+              <Pools>
+                <Pool>
+                  <PoolPumps>
+                    <PoolPump>
+                      <Load>
+                        <Units>kWh/year</Units>
+                        <Value>100.0</Value>
+                      </Load>
+                    </PoolPump>
+                  </PoolPumps>
+                </Pool>
+              </Pools>
+              <HotTubs>
+                <HotTub>
+                  <HotTubPumps>
+                    <HotTubPump>
+                      <Load>
+                        <Units>kWh/year</Units>
+                        <Value>100.0</Value>
+                      </Load>
+                    </HotTubPump>
+                  </HotTubPumps>
+                </HotTub>
+              </HotTubs>
+            </BuildingDetails>
+          </Building>
+        </HPXML>"#;
+
+        let building = parse_building(xml).expect("parse building");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            resolve_pool_and_spa_loads(
+                &building.details_xml,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("the pool and spa loads must resolve");
+        });
+
+        assert!(specs.iter().any(|s| s.name == "Pool Pump"));
+        assert!(specs.iter().any(|s| s.name == "Spa Pump"));
+        assert!(warnings.is_empty(), "got {warnings:?}");
+        assert!(
+            log.is_empty(),
+            "an absent Type has nothing to correct and stays silent, got:\n{log}"
+        );
+    }
+
+    /// The same rule applies to a hot tub's `<Type>`.
+    #[test]
+    fn unrecognized_hot_tub_type_warns_and_is_treated_as_unknown() {
+        let xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building>
+            <BuildingDetails>
+              <BuildingSummary>
+                <Site><SiteType>suburban</SiteType></Site>
+                <BuildingConstruction>
+                  <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+                  <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+                  <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                </BuildingConstruction>
+              </BuildingSummary>
+              <Enclosure><Walls /></Enclosure>
+              <HotTubs>
+                <HotTub>
+                  <Type>lagoon</Type>
+                  <HotTubPumps>
+                    <HotTubPump>
+                      <Load>
+                        <Units>kWh/year</Units>
+                        <Value>100.0</Value>
+                      </Load>
+                    </HotTubPump>
+                  </HotTubPumps>
+                </HotTub>
+              </HotTubs>
+            </BuildingDetails>
+          </Building>
+        </HPXML>"#;
+
+        let building = parse_building(xml).expect("parse building");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut warnings,
+        )
+        .expect("the pool and spa loads must resolve");
+
+        assert!(specs.iter().any(|s| s.name == "Spa Pump"));
+        assert_eq!(warnings.len(), 1, "got {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "hpxml");
+        assert!(
+            warnings[0].message.contains("lagoon") && warnings[0].message.contains("HotTub"),
+            "the warning must name the value and the element, got: {}",
+            warnings[0].message
+        );
     }
 
     #[test]
@@ -971,8 +1139,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let pump = specs
             .iter()
@@ -1018,8 +1191,13 @@ mod tests {
 
         let building = parse_building(xml).expect("parse building");
         let mut specs = Vec::new();
-        resolve_pool_and_spa_loads(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-            .expect("the pool and spa loads must resolve");
+        resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("the pool and spa loads must resolve");
 
         let heater = specs
             .iter()
@@ -1036,5 +1214,75 @@ mod tests {
         let therms = uom::si::f64::Energy::new::<uom::si::energy::joule>(annual_gas_j)
             .get::<hares_types::si_units::energy::therm>();
         assert!((therms - 8760.0).abs() < 0.01);
+    }
+
+    /// A valid fuel annual `Load` on a pool or hot-tub heater resolves to
+    /// `annual_gas_j` without emitting an electric-unit warning.
+    #[test]
+    fn gas_heaters_with_annual_fuel_loads_emit_no_warning() {
+        let xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building>
+            <BuildingDetails>
+              <BuildingSummary>
+                <Site><SiteType>suburban</SiteType></Site>
+                <BuildingConstruction>
+                  <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+                  <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+                  <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                </BuildingConstruction>
+              </BuildingSummary>
+              <Enclosure><Walls /></Enclosure>
+              <Pools>
+                <Pool>
+                  <Type>unknown</Type>
+                  <Heater>
+                    <Load><Units>therm/year</Units><Value>500.0</Value></Load>
+                  </Heater>
+                </Pool>
+              </Pools>
+              <HotTubs>
+                <HotTub>
+                  <Type>unknown</Type>
+                  <Heater>
+                    <Load><Units>Btuh</Units><Value>100000.0</Value></Load>
+                  </Heater>
+                </HotTub>
+              </HotTubs>
+            </BuildingDetails>
+          </Building>
+        </HPXML>"#;
+
+        let building = parse_building(xml).expect("parse building");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            resolve_pool_and_spa_loads(
+                &building.details_xml,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("the pool and spa loads must resolve");
+        });
+
+        let pool_heater = specs
+            .iter()
+            .find(|s| s.name == "Pool Heater")
+            .expect("Pool Heater spec");
+        assert_eq!(pool_heater.fuel_type, FuelType::Gas);
+        assert!(pool_heater.parameters.contains_key("annual_gas_j"));
+
+        let spa_heater = specs
+            .iter()
+            .find(|s| s.name == "Spa Heater")
+            .expect("Spa Heater spec");
+        assert_eq!(spa_heater.fuel_type, FuelType::Gas);
+        assert!(spa_heater.parameters.contains_key("annual_gas_j"));
+
+        assert!(warnings.is_empty(), "got {warnings:?}");
+        assert!(
+            log.is_empty(),
+            "a valid fuel load stays silent, got:\n{log}"
+        );
     }
 }

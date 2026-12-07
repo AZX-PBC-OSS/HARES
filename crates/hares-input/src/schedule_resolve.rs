@@ -922,7 +922,7 @@ fn spec_has_setpoint_source(spec: &EquipmentSpec, prefix: &str) -> bool {
         .is_some()
 }
 
-/// Walk a JSON object tree looking for a setpoint key at any nesting level.
+/// Read a setpoint key from the typed config's direct `setpoint` block.
 fn find_setpoint_source<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
     let obj = data.as_object()?;
     if let Some(sp) = obj.get("setpoint")
@@ -1982,9 +1982,13 @@ fn inject_power_schedule(
     } else if schedule_len > 0 {
         // No CSV column -- prefer building-specific HPXML profile, then generic defaults.
         if let Some(profile) = resolve_hpxml_profile(spec) {
-            warn!(
+            // Routine 3-tier resolution: ResStock and BEopt schedules
+            // intentionally run on HPXML profile fractions, so this is a
+            // debug-level provenance note, not a warning.
+            tracing::debug!(
                 "schedule_resolve: no CSV column '{}' for '{}'; using HPXML profile fractions",
-                col_name, mapping.equipment_name
+                col_name,
+                mapping.equipment_name
             );
             let max_w = resolve_max_w(
                 spec,
@@ -1993,9 +1997,13 @@ fn inject_power_schedule(
             )?;
             inject_compact_profile_power(spec, &profile, max_w);
         } else if let Some(profile) = profiles.find(mapping.equipment_name) {
-            warn!(
+            // Routine 3-tier resolution: ResStock and BEopt schedules
+            // intentionally run on the default profiles, so this is a
+            // debug-level provenance note, not a warning.
+            tracing::debug!(
                 "schedule_resolve: no CSV column '{}' for '{}'; using default profile",
-                col_name, mapping.equipment_name
+                col_name,
+                mapping.equipment_name
             );
             let max_w = resolve_max_w(
                 spec,
@@ -2647,37 +2655,35 @@ pub(crate) fn find_unknown_schedule_columns(csv_col_map: &HashMap<String, usize>
 ///
 /// If heating/cooling equipment is present and no setpoint schedule is
 /// configured (schedule CSV column, HPXML-derived, or default profile),
-/// the diagnostic names the missing schedule and the affected equipment.
-/// Runs in every build profile as a warning diagnostic.
-pub fn check_hvac_setpoint_invariants(specs: &[EquipmentSpec]) {
+/// the diagnostic names the missing schedule and the affected equipment,
+/// both as a `tracing::warn!` line and as a structured [`Warning`] the
+/// caller pushes into the dwelling's warning log. Runs in every build
+/// profile as a warning diagnostic.
+#[must_use = "the structured warnings must reach the dwelling's warning log; \
+              dropping them leaves a thermostat with no control tracing-only"]
+pub fn check_hvac_setpoint_invariants(specs: &[EquipmentSpec]) -> Vec<Warning> {
+    let mut warnings = Vec::new();
     for spec in specs {
-        if HEATING_EQUIPMENT.contains(&spec.name.as_str()) {
-            let has = spec_has_setpoint_source(spec, "heating");
-            if !has {
-                tracing::warn!(
-                    equipment = %spec.name,
-                    "HVAC heating equipment has no 'heating_setpoint_source': \
-                     schedule CSV has no 'heating_setpoint' column, \
-                     HPXML provides no heating setpoints, and \
-                     defaults file has no profile for 'HVAC Heating'. \
-                     The thermostat will have no heating control."
-                );
+        for (side, side_title, equipment) in [
+            ("heating", "Heating", HEATING_EQUIPMENT),
+            ("cooling", "Cooling", COOLING_EQUIPMENT),
+        ] {
+            if !equipment.contains(&spec.name.as_str()) || spec_has_setpoint_source(spec, side) {
+                continue;
             }
-        }
-        if COOLING_EQUIPMENT.contains(&spec.name.as_str()) {
-            let has = spec_has_setpoint_source(spec, "cooling");
-            if !has {
-                tracing::warn!(
-                    equipment = %spec.name,
-                    "HVAC cooling equipment has no 'cooling_setpoint_source': \
-                     schedule CSV has no 'cooling_setpoint' column, \
-                     HPXML provides no cooling setpoints, and \
-                     defaults file has no profile for 'HVAC Cooling'. \
-                     The thermostat will have no cooling control."
-                );
-            }
+            let message = format!(
+                "HVAC {side} equipment '{}' has no '{side}_setpoint_source': \
+                     schedule CSV has no '{side}_setpoint' column, \
+                     HPXML provides no {side} setpoints, and \
+                     defaults file has no profile for 'HVAC {side_title}'. \
+                     The thermostat will have no {side} control.",
+                spec.name
+            );
+            warnings.push(Warning::new("schedule", message.clone()));
+            tracing::warn!(equipment = %spec.name, side, "{message}");
         }
     }
+    warnings
 }
 
 /// Whether a schedule column's values are degrees Fahrenheit, converted to
@@ -3020,6 +3026,65 @@ mod tests {
         );
         std::fs::write(path.join("Default Schedule Parameters.csv"), csv)
             .expect("write default profile csv");
+    }
+
+    /// The routine tier-2 and tier-3 power fallbacks log at debug: ResStock
+    /// and BEopt schedules intentionally run without the mapped CSV column,
+    /// so the provenance note is a debug line, never a warning.
+    #[test]
+    fn routine_power_profile_fallbacks_log_at_debug_not_warn() {
+        use crate::hpxml::test_support::{captured_debug, captured_warnings};
+
+        let dir = tempdir().expect("create temp dir");
+        write_default_profile_csv(dir.path());
+        let defaults = super::load_default_profiles(dir.path()).expect("the profiles load");
+
+        // Each capture injects its own specs: an injected spec carries its
+        // power-schedule keys, and a second injection short-circuits on them.
+        let inject = |mut specs: Vec<EquipmentSpec>| {
+            let mut schedule = make_schedule(24);
+            inject_schedule_into_specs(
+                &mut specs,
+                &mut schedule,
+                Some(&defaults),
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+            )
+            .expect("the fallback injects");
+        };
+
+        // Tier 2: the spec's own HPXML schedule fractions.
+        let hpxml_fractions = || {
+            let mut spec = make_spec("Indoor Lighting", 876.0);
+            spec.parameters.insert(
+                "weekday_schedule_fractions".to_string(),
+                Value::Array((0..24).map(|_hour| Value::from(0.5)).collect()),
+            );
+            vec![spec]
+        };
+        let warn_log = captured_warnings(|| inject(hpxml_fractions()));
+        assert!(
+            !warn_log.contains("using HPXML profile fractions"),
+            "the routine HPXML-fraction fallback must not warn: {warn_log}"
+        );
+        let debug_log = captured_debug(|| inject(hpxml_fractions()));
+        assert!(
+            debug_log.contains("using HPXML profile fractions"),
+            "the HPXML-fraction fallback logs its provenance at debug: {debug_log}"
+        );
+
+        // Tier 3: no CSV column and no HPXML fractions, so the default profile.
+        let default_specs = || vec![make_spec("Indoor Lighting", 876.0)];
+        let warn_log = captured_warnings(|| inject(default_specs()));
+        assert!(
+            !warn_log.contains("using default profile"),
+            "the routine default-profile fallback must not warn: {warn_log}"
+        );
+        let debug_log = captured_debug(|| inject(default_specs()));
+        assert!(
+            debug_log.contains("using default profile"),
+            "the default-profile fallback logs its provenance at debug: {debug_log}"
+        );
     }
 
     #[test]
@@ -4798,8 +4863,25 @@ mod tests {
         );
     }
 
+    /// A setpoint source the config can serialize: a flat daily profile,
+    /// the shape a constant thermostat setting travels in (the config enum
+    /// is internally tagged, so a bare constant does not serialize).
+    fn flat_profile_setpoint_source(c: f64) -> ScheduleSourceConfig {
+        ScheduleSourceConfig::DailyProfile {
+            weekday: [c; 24],
+            weekend: [c; 24],
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        }
+    }
+
+    /// A heating spec whose setpoint block carries no source (no schedule
+    /// CSV column, no HPXML setpoints, no default) emits one structured
+    /// `schedule` warning and its matching WARN trace, both naming the
+    /// equipment and the missing side.
     #[test]
-    fn invariant_detects_missing_heating_setpoint_source() {
+    fn a_missing_heating_setpoint_source_is_a_structured_schedule_warning() {
+        use crate::hpxml::test_support::captured_warnings;
         use hares_equipment::hvac::heat_pump_config::{HeatPumpCommonConfig, HeatPumpHeaterConfig};
 
         let specs = vec![make_typed_spec(
@@ -4815,13 +4897,158 @@ mod tests {
             },
         )];
 
-        let heater_data = typed_data_of_spec(&specs[0]);
+        let mut warnings = Vec::new();
+        let trace = captured_warnings(|| {
+            warnings = super::check_hvac_setpoint_invariants(&specs);
+        });
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "schedule");
+        assert_eq!(warnings[0].step_index, None);
+        let message = &warnings[0].message;
         assert!(
-            !heater_data.contains_key("heating_setpoint_source"),
-            "spec must not have heating_setpoint_source — precondition for invariant check"
+            message.contains("ASHP Heater") && message.contains("heating_setpoint_source"),
+            "the warning names the equipment and the missing source: {message}"
         );
+        assert!(
+            trace.contains("WARN") && trace.contains(message),
+            "the same diagnostic must also reach the WARN trace: {trace}"
+        );
+    }
 
-        super::check_hvac_setpoint_invariants(&specs);
+    /// Same for the cooling side: a cooler with no cooling setpoint source
+    /// is one structured warning, and a heater is never implicated by a
+    /// missing cooling source.
+    #[test]
+    fn a_missing_cooling_setpoint_source_is_a_structured_schedule_warning() {
+        use hares_equipment::hvac::heat_pump_config::{
+            HeatPumpCommonConfig, HeatPumpCoolerConfig, HeatPumpHeaterConfig,
+        };
+
+        let specs = vec![
+            make_typed_spec(
+                "ASHP Heater",
+                "ASHP Heater",
+                HeatPumpHeaterConfig {
+                    common: HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        setpoint: HvacSetpointConfig {
+                            heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
+                            ..HvacSetpointConfig::default()
+                        },
+                        ..HeatPumpCommonConfig::default()
+                    },
+                    ..HeatPumpHeaterConfig::default()
+                },
+            ),
+            make_typed_spec(
+                "ASHP Cooler",
+                "ASHP Cooler",
+                HeatPumpCoolerConfig {
+                    common: HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        setpoint: HvacSetpointConfig::default(),
+                        ..HeatPumpCommonConfig::default()
+                    },
+                    ..HeatPumpCoolerConfig::default()
+                },
+            ),
+        ];
+
+        let warnings = super::check_hvac_setpoint_invariants(&specs);
+        assert_eq!(warnings.len(), 1, "one warning: {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "schedule");
+        let message = &warnings[0].message;
+        assert!(
+            message.contains("ASHP Cooler") && message.contains("cooling_setpoint_source"),
+            "the warning names the cooler and the missing cooling source: {message}"
+        );
+    }
+
+    /// Specs whose setpoint blocks carry sources on both sides are clean:
+    /// the invariant emits nothing, so valid dwellings never see it.
+    #[test]
+    fn present_setpoint_sources_emit_no_invariant_warning() {
+        use hares_equipment::hvac::heat_pump_config::{
+            HeatPumpCommonConfig, HeatPumpCoolerConfig, HeatPumpHeaterConfig,
+        };
+
+        let specs = vec![
+            make_typed_spec(
+                "ASHP Heater",
+                "ASHP Heater",
+                HeatPumpHeaterConfig {
+                    common: HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        setpoint: HvacSetpointConfig {
+                            heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
+                            ..HvacSetpointConfig::default()
+                        },
+                        ..HeatPumpCommonConfig::default()
+                    },
+                    ..HeatPumpHeaterConfig::default()
+                },
+            ),
+            make_typed_spec(
+                "ASHP Cooler",
+                "ASHP Cooler",
+                HeatPumpCoolerConfig {
+                    common: HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        setpoint: HvacSetpointConfig {
+                            cooling_setpoint_source: Some(flat_profile_setpoint_source(26.0)),
+                            ..HvacSetpointConfig::default()
+                        },
+                        ..HeatPumpCommonConfig::default()
+                    },
+                    ..HeatPumpCoolerConfig::default()
+                },
+            ),
+        ];
+
+        assert!(
+            super::check_hvac_setpoint_invariants(&specs).is_empty(),
+            "a spec with a setpoint source on each side carries no invariant warning"
+        );
+    }
+
+    /// The three-tier resolution leaves no spec for the invariant to catch:
+    /// a schedule without setpoint columns and specs without HPXML setpoints
+    /// fall through to the tier-3 default, whose source the invariant reads,
+    /// so the backstop fires only if injection is bypassed.
+    #[test]
+    fn tier_three_defaulting_keeps_the_setpoint_invariant_silent() {
+        use hares_equipment::hvac::heat_pump_config::{HeatPumpCommonConfig, HeatPumpHeaterConfig};
+        use std::path::Path;
+
+        let mut specs = vec![make_typed_spec(
+            "ASHP Heater",
+            "ASHP Heater",
+            HeatPumpHeaterConfig {
+                common: HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    setpoint: HvacSetpointConfig::default(),
+                    ..HeatPumpCommonConfig::default()
+                },
+                ..HeatPumpHeaterConfig::default()
+            },
+        )];
+        let mut schedule = make_schedule(24);
+
+        let defaults_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+        let mut warnings = Vec::new();
+        super::inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            Some(&super::load_default_profiles(&defaults_dir).expect("the profiles load")),
+            &DefaultsStore::empty(),
+            &mut warnings,
+        )
+        .expect("inject_schedule_into_specs should succeed with valid config");
+        assert!(
+            super::check_hvac_setpoint_invariants(&specs).is_empty(),
+            "the tier-3 default is a setpoint source; the invariant stays silent"
+        );
     }
 
     #[test]
