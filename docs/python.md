@@ -175,8 +175,20 @@ counting the steps that contributed a value.
 row's `Time`. A schedule row maps to a step by the step's local time of
 year divided by the step length, over a 365-day year: dates after
 February 28 in a leap year take their non-leap ordinal. With
-`civil_timezone` set, the local time is the step's civil time in that
-zone, so the schedule follows the wall clock through daylight saving.
+`civil_timezone` set in a `dst`-feature build of the engine, the local
+time is the step's civil time in that zone, so the schedule follows the
+wall clock through daylight saving; the extension this repository builds
+carries no `dst` feature, so a dwelling built with the setting fails at
+construction naming the feature.
+The annual addressing above is what an index-only or generated schedule
+gets. A schedule CSV with a `timestamp` or `time` column is addressed
+differently: its rows are addressed by the seconds elapsed from the
+file's first timestamp, not by the calendar. Rows carrying UTC offsets
+are addressed by true elapsed instants; naive rows by elapsed local
+standard-time wall-clock seconds, with no DST rules inferred. The
+addressing is cyclic past the file's own span, and a file that cannot
+cover the run reports a single `"schedule"` warning at initialization.
+See [Schedule Sources](schedule-sources.md) for the full contract.
 
 The weather is read by calendar date under the EnergyPlus typical and
 actual year rules (the config's `weather_year`, `typical` by default):

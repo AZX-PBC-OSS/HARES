@@ -5665,19 +5665,20 @@ mod tests {
             specs[0].parameters.contains_key("event_power_w_series"),
             "non-zero annual energy should produce event_power_w_series"
         );
-        let kw_series = specs[0]
+        let w_series: Vec<f64> = specs[0]
             .parameters
             .get("event_power_w_series")
             .and_then(Value::as_array)
-            .expect("event_power_w_series must be an array");
-        assert_eq!(kw_series.len(), 4);
-        let peak_kw: f64 = kw_series
+            .expect("event_power_w_series must be an array")
             .iter()
-            .filter_map(Value::as_f64)
-            .fold(0.0_f64, f64::max);
-        assert!(
-            peak_kw > 0.0,
-            "microwave schedule should have non-zero power; annual kWh=100"
+            .map(|value| value.as_f64().expect("event power is numeric"))
+            .collect();
+        let mean_fraction = (0.0 + 1.0 + 0.5 + 0.0) / 4.0;
+        let max_w = (100.0 * 3.6e6 / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction;
+        assert_eq!(
+            w_series,
+            vec![0.0, max_w, 0.5 * max_w, 0.0],
+            "each event fraction scales the peak derived from annual energy and the column mean"
         );
 
         let sensible = specs[0]

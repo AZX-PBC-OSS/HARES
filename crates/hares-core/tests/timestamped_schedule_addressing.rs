@@ -428,8 +428,9 @@ fn uncovered_explicit_schedule_surfaces_the_warning_in_every_channel() {
         drop(model);
         drop(guard);
     }
-    assert!(
-        subscriber.count() >= 1,
-        "validate()'s Ok path emits the coverage warning through tracing"
+    assert_eq!(
+        subscriber.count(),
+        1,
+        "validate()'s Ok path emits exactly one coverage warning through tracing"
     );
 }
