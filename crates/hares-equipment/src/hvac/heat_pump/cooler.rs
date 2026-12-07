@@ -166,6 +166,11 @@ impl HpCooler {
             ff_max: hp_cfg.common.ff_max,
             plf_min: hp_cfg.common.plf_min,
             plf_max: hp_cfg.common.plf_max,
+            capacity_biquadratic_coeffs: hp_cfg.common.capacity_biquadratic_coeffs.clone(),
+            eir_biquadratic_coeffs: hp_cfg.common.eir_biquadratic_coeffs.clone(),
+            eir_plr_coefficients: hp_cfg.common.eir_plr_coefficients.clone(),
+            cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
+            eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             // The heat-pump cooler's economizer surface rides its own row;
             // the central-AC mapping carries none today.
@@ -475,6 +480,11 @@ impl GshpCooler {
             ff_max: hp_cfg.common.ff_max,
             plf_min: hp_cfg.common.plf_min,
             plf_max: hp_cfg.common.plf_max,
+            capacity_biquadratic_coeffs: hp_cfg.common.capacity_biquadratic_coeffs.clone(),
+            eir_biquadratic_coeffs: hp_cfg.common.eir_biquadratic_coeffs.clone(),
+            eir_plr_coefficients: hp_cfg.common.eir_plr_coefficients.clone(),
+            cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
+            eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             // GSHP: compressor is indoors on a ground loop; OAT lockout does not apply.
             min_oat_compressor_cooling_c: None,
@@ -953,6 +963,11 @@ impl WshpCooler {
             ff_max: hp_cfg.common.ff_max,
             plf_min: hp_cfg.common.plf_min,
             plf_max: hp_cfg.common.plf_max,
+            capacity_biquadratic_coeffs: hp_cfg.common.capacity_biquadratic_coeffs.clone(),
+            eir_biquadratic_coeffs: hp_cfg.common.eir_biquadratic_coeffs.clone(),
+            eir_plr_coefficients: hp_cfg.common.eir_plr_coefficients.clone(),
+            cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
+            eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             // WSHP: compressor is indoors on a water loop; OAT lockout does not apply.
             min_oat_compressor_cooling_c: None,
@@ -2661,5 +2676,112 @@ mod tests {
             1,
             "the cooler must surface the inner air conditioner's clamp counter"
         );
+    }
+
+    /// Every cooler mapper forwards all five curve fields: explicit typed
+    /// curves reach the inner air conditioner and report the `User` source.
+    #[test]
+    fn cooler_mappers_forward_explicit_curve_fields() {
+        fn assert_user_curves(class: &str, hvac: &crate::hvac::HvacEquipment) {
+            assert_eq!(
+                hvac.config.biquadratic_coeffs[0][0], 2.0,
+                "{class} capacity curve"
+            );
+            assert_eq!(
+                hvac.config.biquadratic_coeffs[1][0], 0.5,
+                "{class} EIR curve"
+            );
+            assert_eq!(
+                hvac.config.eir_plr_coefficients,
+                Some(vec![[0.72, 0.28, 0.0]]),
+                "{class} PLR coefficients"
+            );
+            assert_eq!(
+                hvac.config.cap_ff_coeffs,
+                vec![[0.5, 0.5, 0.0]],
+                "{class} cap_ff"
+            );
+            assert_eq!(
+                hvac.config.eir_ff_coeffs,
+                vec![[1.0, 0.0, 0.0]],
+                "{class} eir_ff"
+            );
+            assert_eq!(
+                hvac.config.biquadratic_curve_source,
+                crate::hvac::default_curves::BiquadraticCurveSource::User,
+                "{class} curve source"
+            );
+        }
+
+        let data = serde_json::json!({
+            "zone_id": 1,
+            "cooling_capacity_w": 8_000.0,
+            "cooling_eir": 0.33,
+            "number_of_speeds": 1,
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0]]",
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0]]",
+            "eir_plr_coefficients": "[0.72,0.28,0.0]",
+            "cap_ff_coeffs": "[[0.5,0.5,0.0]]",
+            "eir_ff_coeffs": "[[1.0,0.0,0.0]]",
+        });
+        let env = cooling_env(21.0, 35.0);
+
+        let cfg = typed_config(data.clone(), "ASHP Cooler");
+        let mut ashp = HpCooler::ashp_cooler(cfg.clone());
+        ashp.init(&cfg, &env).expect("ASHP cooler init");
+        assert_user_curves("ASHP Cooler", &ashp.inner.core.hvac);
+
+        let cfg = typed_config(data.clone(), "GSHP Cooler");
+        let mut gshp = GshpCooler::new(cfg.clone());
+        gshp.init(&cfg, &env).expect("GSHP cooler init");
+        assert_user_curves("GSHP Cooler", &gshp.inner.core.hvac);
+
+        let cfg = typed_config(data, "WSHP Cooler");
+        let mut wshp = WshpCooler::new(cfg.clone());
+        wshp.init(&cfg, &env).expect("WSHP cooler init");
+        assert_user_curves("WSHP Cooler", &wshp.inner.core.hvac);
+    }
+
+    /// A GSHP or WSHP cooler with no explicit curves keeps its equipment-type
+    /// `GSHP_COOLING_*` defaults: at the ISO 13256-1 GLHP rated point
+    /// (19.4 C wet-bulb, 15 C entering water) both the capacity and EIR factors
+    /// read ~1.000 rather than the central-AC pair's clobbered ~1.161 / ~0.626.
+    #[test]
+    fn gshp_and_wshp_coolers_preserve_gshp_cooling_defaults() {
+        fn assert_gshp_defaults(class: &str, hvac: &crate::hvac::HvacEquipment) {
+            assert_eq!(
+                hvac.config.biquadratic_curve_source,
+                crate::hvac::default_curves::BiquadraticCurveSource::Default,
+                "{class} must keep its equipment-type default curves"
+            );
+            let capacity_factor = hvac.evaluate_biquadratic(0, 19.4, 15.0);
+            let eir_factor = hvac.evaluate_biquadratic(1, 19.4, 15.0);
+            assert!(
+                (capacity_factor - 1.0).abs() < 1e-6,
+                "{class} capacity factor at the GLHP rated point must be ~1.000, got {capacity_factor}"
+            );
+            assert!(
+                (eir_factor - 1.0).abs() < 1e-6,
+                "{class} EIR factor at the GLHP rated point must be ~1.000, got {eir_factor}"
+            );
+        }
+
+        let data = serde_json::json!({
+            "zone_id": 1,
+            "cooling_capacity_w": 8_000.0,
+            "cooling_eir": 0.33,
+            "number_of_speeds": 1,
+        });
+        let env = cooling_env(21.0, 35.0);
+
+        let cfg = typed_config(data.clone(), "GSHP Cooler");
+        let mut gshp = GshpCooler::new(cfg.clone());
+        gshp.init(&cfg, &env).expect("GSHP cooler init");
+        assert_gshp_defaults("GSHP Cooler", &gshp.inner.core.hvac);
+
+        let cfg = typed_config(data, "WSHP Cooler");
+        let mut wshp = WshpCooler::new(cfg.clone());
+        wshp.init(&cfg, &env).expect("WSHP cooler init");
+        assert_gshp_defaults("WSHP Cooler", &wshp.inner.core.hvac);
     }
 }

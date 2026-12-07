@@ -110,6 +110,28 @@ pub struct CentralAirConditionerConfig {
     /// Part-load fraction (PLF) upper clamp bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plf_max: Option<f64>,
+    /// Per-stage cooling capacity biquadratic coefficients, as a flat list of
+    /// 6-element curves (`[[a,b,c,d,e,f], ...]`). The legacy resolver field the
+    /// shared split-key loader reads; one curve per speed stage, lowest stage
+    /// first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_biquadratic_coeffs: Option<String>,
+    /// Per-stage cooling EIR biquadratic coefficients, one curve per speed
+    /// stage; must pair with [`Self::capacity_biquadratic_coeffs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eir_biquadratic_coeffs: Option<String>,
+    /// Per-stage EIR part-load-ratio quadratic coefficients, as a flat list of
+    /// 3-element curves, lowest stage first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eir_plr_coefficients: Option<String>,
+    /// Per-stage capacity flow-fraction quadratic coefficients, as a flat list
+    /// of 3-element curves. One entry broadcasts across every stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_ff_coeffs: Option<String>,
+    /// Per-stage EIR flow-fraction quadratic coefficients, as a flat list of
+    /// 3-element curves. One entry broadcasts across every stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eir_ff_coeffs: Option<String>,
     /// Refrigerant charge defect ratio `(InstalledCharge - DesignCharge) / DesignCharge`.
     /// Applied multiplicatively to all rated capacity and EIR values during equipment init.
     /// Correction factors: ANSI/RESNET/ACCA 310-2020.
@@ -832,14 +854,14 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
             (
                 "ff_min",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's lower bound"),
+                    description: Some("the flow-fraction curve's lower bound"),
                     ..Default::default()
                 },
             ),
             (
                 "ff_max",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's upper bound"),
+                    description: Some("the flow-fraction curve's upper bound"),
                     ..Default::default()
                 },
             ),
@@ -854,6 +876,56 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                 "plf_max",
                 hares_types::FieldMeta {
                     description: Some("the part-load factor's upper bound"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "capacity_biquadratic_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage cooling capacity biquadratic coefficients, \
+                         a flat list of 6-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_biquadratic_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage cooling EIR biquadratic coefficients, \
+                         a flat list of 6-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_plr_coefficients",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR part-load-ratio quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "cap_ff_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage capacity flow-fraction quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_ff_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR flow-fraction quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -979,14 +1051,14 @@ impl hares_types::DescribeFields for RoomAcConfig {
             (
                 "ff_min",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's lower bound"),
+                    description: Some("the flow-fraction curve's lower bound"),
                     ..Default::default()
                 },
             ),
             (
                 "ff_max",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's upper bound"),
+                    description: Some("the flow-fraction curve's upper bound"),
                     ..Default::default()
                 },
             ),
@@ -1193,6 +1265,11 @@ mod tests {
             ff_max: Some(1.2),
             plf_min: Some(0.7),
             plf_max: Some(1.0),
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1260,6 +1337,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1299,6 +1381,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1338,6 +1425,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1377,6 +1469,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1416,6 +1513,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1469,6 +1571,11 @@ mod tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -1939,6 +2046,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,

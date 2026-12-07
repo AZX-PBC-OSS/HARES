@@ -10,9 +10,9 @@ use hares_types::{ControlSignal, EnvironmentState, HaresError, ScheduleSource, W
 use crate::EquipmentConfig;
 
 use super::core_config::{
-    build_setpoint_source, extract_bool, extract_numeric, extract_text, load_biquadratic_coeffs,
-    load_bounds_pair, load_plr_coefficients, parse_biquadratic_list, parse_f64_array_3,
-    parse_speed_control_mode, validate_load_fraction,
+    build_setpoint_source, extract_bool, extract_numeric, load_biquadratic_coeffs,
+    load_bounds_pair, load_split_biquadratic_curves, load_triple_curves, parse_speed_control_mode,
+    validate_load_fraction,
 };
 use super::default_curves::{BiquadraticCurveSource, maybe_substitute_defaults};
 use super::helpers::{resolve_served_zone, validate_zone_id};
@@ -395,8 +395,14 @@ pub struct HvacConfig {
     pub speed_control_mode: SpeedControlMode,
     pub low_speed_capacity_fraction: f64,
     pub space_fraction: f64,
-    pub cap_ff_coeffs: [f64; 3],
-    pub eir_ff_coeffs: [f64; 3],
+    /// Per-stage capacity flow-fraction quadratic coefficients
+    /// (`ff_ratio = c0 + c1*ff + c2*ff^2`), indexed by speed stage. A single
+    /// entry broadcasts across every stage; otherwise `init` validates one
+    /// entry per stage.
+    pub cap_ff_coeffs: Vec<[f64; 3]>,
+    /// Per-stage EIR flow-fraction quadratic coefficients, the EIR twin of
+    /// [`Self::cap_ff_coeffs`].
+    pub eir_ff_coeffs: Vec<[f64; 3]>,
     pub ff_bounds: (f64, f64),
     pub plf_min: f64,
     pub heating_capacities_w: Vec<f64>,
@@ -595,8 +601,8 @@ impl HvacEquipment {
                 speed_control_mode: SpeedControlMode::SingleSpeed,
                 low_speed_capacity_fraction: DEFAULT_LOW_SPEED_CAPACITY_FRACTION,
                 space_fraction: 1.0,
-                cap_ff_coeffs: [1.0, 0.0, 0.0],
-                eir_ff_coeffs: [1.0, 0.0, 0.0],
+                cap_ff_coeffs: vec![[1.0, 0.0, 0.0]],
+                eir_ff_coeffs: vec![[1.0, 0.0, 0.0]],
                 ff_bounds: (0.0, f64::INFINITY),
                 plf_min: 0.7,
                 heating_capacities_w: vec![],
@@ -825,59 +831,14 @@ impl HvacEquipment {
             );
         }
         self.config.biquadratic_coeffs = load_biquadratic_coeffs(config, "biquadratic_coeffs")?;
-        // Also honour the split capacity/EIR keys that the HPXML resolver writes
-        // (capacity_biquadratic_coeffs / eir_biquadratic_coeffs). These are the
-        // same keys that ac_config::load_curve_pair handles for the AC path; the
-        // HP heater goes through this generic init, so we replicate the handling
-        // here. Per-stage curves are interleaved: [cap_0, eir_0, cap_1, eir_1, ...].
-        //
-        // When split keys are present they override any `biquadratic_coeffs` loaded
-        // above. Both keys must be provided with the same number of per-speed curves;
-        // a count mismatch or providing only one side is a configuration error. This
-        // is consistent with OCHRE (raises an exception) and EnergyPlus
-        // (required-field per speed stage). There is no silent fill — missing or
-        // mismatched entries produce an Err rather than substituting identity
-        // coefficients.
-        {
-            let cap_curves = extract_text(config, "capacity_biquadratic_coeffs")
-                .map(parse_biquadratic_list)
-                .transpose()?
-                .unwrap_or_default();
-            let eir_curves = extract_text(config, "eir_biquadratic_coeffs")
-                .map(parse_biquadratic_list)
-                .transpose()?
-                .unwrap_or_default();
-            if !cap_curves.is_empty() || !eir_curves.is_empty() {
-                if !cap_curves.is_empty()
-                    && !eir_curves.is_empty()
-                    && cap_curves.len() != eir_curves.len()
-                {
-                    return Err(HaresError::Equipment(format!(
-                        "capacity_biquadratic_coeffs has {} speed(s) but eir_biquadratic_coeffs has {} speed(s); per-speed cap/EIR curve counts must match",
-                        cap_curves.len(),
-                        eir_curves.len()
-                    )));
-                }
-                if cap_curves.is_empty() {
-                    return Err(HaresError::Equipment(format!(
-                        "eir_biquadratic_coeffs has {} speed(s) but no capacity_biquadratic_coeffs provided; per-speed cap/EIR curves must both be present or both absent",
-                        eir_curves.len()
-                    )));
-                }
-                if eir_curves.is_empty() {
-                    return Err(HaresError::Equipment(format!(
-                        "capacity_biquadratic_coeffs has {} speed(s) but no eir_biquadratic_coeffs provided; per-speed cap/EIR curves must both be present or both absent",
-                        cap_curves.len()
-                    )));
-                }
-                let n_stages = cap_curves.len();
-                let mut interleaved = Vec::with_capacity(n_stages * 2);
-                for i in 0..n_stages {
-                    interleaved.push(cap_curves[i]);
-                    interleaved.push(eir_curves[i]);
-                }
-                self.config.biquadratic_coeffs = interleaved;
-            }
+        // The split per-stage capacity/EIR keys the HPXML resolver writes
+        // (`capacity_biquadratic_coeffs` / `eir_biquadratic_coeffs`) override
+        // any `biquadratic_coeffs` loaded above. Both keys must carry the
+        // same per-speed curve count; the shared loader fails closed on a
+        // count mismatch or a one-sided pair. Per-stage curves interleave as
+        // [cap_0, eir_0, cap_1, eir_1, ...].
+        if let Some(interleaved) = load_split_biquadratic_curves(config)? {
+            self.config.biquadratic_coeffs = interleaved;
         }
         // If the loaded coefficients are still identity and the equipment type
         // has physically-correct defaults available, substitute them.
@@ -907,9 +868,20 @@ impl HvacEquipment {
         ) {
             4
         } else {
-            extract_numeric(config, "number_of_speeds")
-                .map(|n| (n as usize).max(1))
-                .unwrap_or(1)
+            // Raw custom HVAC declares its stage count through the same key as
+            // typed equipment. Read that boundary explicitly: the general
+            // numeric extractor is typed-only in production builds.
+            let configured = config
+                .get_f64("number_of_speeds")
+                .or_else(|| extract_numeric(config, "number_of_speeds"));
+            if let Some(n) = configured
+                && (!n.is_finite() || n > MAX_SPEEDS as f64)
+            {
+                return Err(HaresError::Equipment(format!(
+                    "number_of_speeds must be finite and no greater than {MAX_SPEEDS}, got {n}"
+                )));
+            }
+            configured.map(|n| (n as usize).max(1)).unwrap_or(1)
         };
         self.config.biquadratic_curve_source = maybe_substitute_defaults(
             &mut self.config.biquadratic_coeffs,
@@ -943,15 +915,16 @@ impl HvacEquipment {
             extract_numeric(config, "min_off_time_s").unwrap_or(0.0);
 
         // Flow-fraction quadratic coefficients: OCHRE HVAC.py `cap_ff` / `eir_ff`.
-        if let Some(raw) = extract_text(config, "cap_ff_coeffs")
-            && let Ok(arr) = parse_f64_array_3(raw)
-        {
-            self.config.cap_ff_coeffs = arr;
+        // A single entry broadcasts across every speed stage; a multi-entry
+        // list carries one quadratic per stage. Parse errors propagate with
+        // `?` rather than silently keeping the identity default.
+        if let Some(curves) = load_triple_curves(config, "cap_ff_coeffs")? {
+            Self::validate_flow_fraction_curve_count(&curves, speed_count, "cap_ff_coeffs")?;
+            self.config.cap_ff_coeffs = curves;
         }
-        if let Some(raw) = extract_text(config, "eir_ff_coeffs")
-            && let Ok(arr) = parse_f64_array_3(raw)
-        {
-            self.config.eir_ff_coeffs = arr;
+        if let Some(curves) = load_triple_curves(config, "eir_ff_coeffs")? {
+            Self::validate_flow_fraction_curve_count(&curves, speed_count, "eir_ff_coeffs")?;
+            self.config.eir_ff_coeffs = curves;
         }
 
         // Flow-fraction clamping bounds: applied before ff quadratic evaluation.
@@ -967,7 +940,7 @@ impl HvacEquipment {
             self.config.plf_min = plf_min;
         }
 
-        self.config.eir_plr_coefficients = load_plr_coefficients(config, "eir_plr_coefficients")?;
+        self.config.eir_plr_coefficients = load_triple_curves(config, "eir_plr_coefficients")?;
 
         // space_fraction: OCHRE HVAC.py:104. Heating/cooling each reads their
         // specific fraction key, falling back to the generic key. The value is
@@ -1160,16 +1133,18 @@ impl HvacEquipment {
     ///
     /// A single identity curve (`n_coeffs == 1`) or a single cap+EIR pair shared
     /// across all stages (`n_coeffs == 2`) are legitimate regardless of `n_speeds`.
-    /// When multiple pairs are provided, they must cover every speed stage —
-    /// partial per-stage curves are a configuration error.
+    /// When multiple pairs are provided, they must cover every speed stage exactly —
+    /// partial or excess per-stage curves are a configuration error.
     ///
-    /// Rejects `2 < n_coeffs < n_speeds * 2` with a descriptive `HaresError::Equipment`.
+    /// Rejects a multi-pair count other than `n_speeds * 2` with a descriptive
+    /// `HaresError::Equipment`. Excess pairs are no more valid than partial
+    /// coverage: later stages would be unreachable or silently clamped.
     /// OCHRE HVAC.py:814-818 raises an exception for this condition at init.
     pub(crate) fn validate_biquadratic_curve_count(
         n_coeffs: usize,
         n_speeds: usize,
     ) -> crate::Result<()> {
-        if n_coeffs > 2 && n_coeffs < n_speeds * 2 {
+        if n_speeds > 0 && n_coeffs > 2 && n_coeffs != n_speeds * 2 {
             return Err(HaresError::Equipment(format!(
                 "biquadratic_coeffs has {} entries ({} cap+EIR pair(s)) but \
                  equipment has {} speed stage(s); when providing per-stage \
@@ -1177,6 +1152,30 @@ impl HvacEquipment {
                  a single pair (2 entries) to share across all stages",
                 n_coeffs,
                 n_coeffs / 2,
+                n_speeds,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a per-stage flow-fraction curve list against the equipment's
+    /// speed-stage count.
+    ///
+    /// A single entry broadcasts across every stage (the backward-compatible
+    /// shape); a multi-entry list must carry exactly one quadratic per stage.
+    /// A partial list would leave later stages reading a curve that was never
+    /// declared, so it is a configuration error rather than a silent fill.
+    /// `key` names the config field in the error.
+    pub(crate) fn validate_flow_fraction_curve_count(
+        curves: &[[f64; 3]],
+        n_speeds: usize,
+        key: &str,
+    ) -> crate::Result<()> {
+        if curves.len() > 1 && curves.len() != n_speeds {
+            return Err(HaresError::Equipment(format!(
+                "{key} has {} curve(s) but equipment has {} speed stage(s); \
+                 provide one curve to broadcast across all stages or one per stage",
+                curves.len(),
                 n_speeds,
             )));
         }
@@ -1292,7 +1291,7 @@ impl HvacEquipment {
     /// - `flow_adjusted` is `raw * ff_ratio` where `ff_ratio` is evaluated from the
     ///   flow-fraction quadratic coefficients (`cap_ff_coeffs` for even curve indices,
     ///   `eir_ff_coeffs` for odd curve indices). When the ff coefficients are the
-    ///   default `[1.0, 0.0, 0.0]`, this degenerates to `raw * flow_fraction`.
+    ///   default `[1.0, 0.0, 0.0]`, this degenerates to `raw`.
     ///
     /// PLF is intentionally NOT applied here. Callers must apply it themselves:
     /// - Capacity curves: PLF does not apply.
@@ -1316,12 +1315,22 @@ impl HvacEquipment {
         }
         let ff_clamped = flow_fraction.clamp(self.config.ff_bounds.0, self.config.ff_bounds.1);
         // Use cap_ff for capacity curves (even index), eir_ff for EIR curves (odd index).
+        // A single entry broadcasts across stages; a per-stage list selects the
+        // stage's own quadratic by `curve_index / 2`. The list is validated at
+        // init, so the selection stays a bounds-safe read with no allocation;
+        // the `min` mirrors the biquadratic index fallback for a caller that
+        // passes a curve index past the stage table.
         let ff_coeffs = if curve_index.is_multiple_of(2) {
             &self.config.cap_ff_coeffs
         } else {
             &self.config.eir_ff_coeffs
         };
-        let ff_ratio = Self::evaluate_ff_quadratic(ff_coeffs, ff_clamped);
+        let stage_index = if ff_coeffs.len() == 1 {
+            0
+        } else {
+            (curve_index / 2).min(ff_coeffs.len() - 1)
+        };
+        let ff_ratio = Self::evaluate_ff_quadratic(&ff_coeffs[stage_index], ff_clamped);
         let adjusted = raw * ff_ratio;
         (raw, adjusted)
     }
@@ -1761,7 +1770,7 @@ mod tests {
 
         // Non-trivial ff quadratic: ff_ratio = 0.7 + 0.4*ff - 0.1*ff^2
         // At ff=0.8: 0.7 + 0.32 - 0.064 = 0.956
-        hvac.config.cap_ff_coeffs = [0.7, 0.4, -0.1];
+        hvac.config.cap_ff_coeffs = vec![[0.7, 0.4, -0.1]];
         let (raw2, adjusted2) = hvac.evaluate_biquadratic_with_flow(0, 19.0, 35.0, 0.8);
         assert!((raw2 - 1.0).abs() < 1e-12);
         let expected_ff = 0.7 + 0.4 * 0.8 + (-0.1) * 0.8 * 0.8;
@@ -1778,7 +1787,7 @@ mod tests {
             [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         ];
-        hvac.config.eir_ff_coeffs = [1.3, -0.5, 0.2];
+        hvac.config.eir_ff_coeffs = vec![[1.3, -0.5, 0.2]];
         // curve_index=1 (odd) → uses eir_ff_coeffs
         // At ff=0.8: 1.3 + (-0.5)*0.8 + 0.2*0.64 = 1.3 - 0.4 + 0.128 = 1.028
         let (raw, adjusted) = hvac.evaluate_biquadratic_with_flow(1, 19.0, 35.0, 0.8);
@@ -3776,7 +3785,7 @@ mod tests {
         let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
         hvac.config.biquadratic_coeffs = vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
         // ff quadratic: ratio = 0.5 + 0.5*ff  (linear in ff)
-        hvac.config.cap_ff_coeffs = [0.5, 0.5, 0.0];
+        hvac.config.cap_ff_coeffs = vec![[0.5, 0.5, 0.0]];
         hvac.config.ff_bounds = (0.7, 1.3);
 
         // ff=0.6 is below ff_min=0.7, should be clamped to 0.7
@@ -4146,6 +4155,211 @@ mod tests {
             hvac.config.biquadratic_curve_source,
             BiquadraticCurveSource::Identity,
             "GasFurnace has no biquadratic defaults; must report Identity"
+        );
+    }
+
+    /// Build a typed HVAC config payload carrying `data`; `typed_value` reads
+    /// the JSON object regardless of the declared type name.
+    fn typed_hvac_config(data: serde_json::Value) -> EquipmentConfig {
+        EquipmentConfig::with_payload(
+            "unit".to_owned(),
+            "ASHP Heater".to_owned(),
+            crate::ConfigPayload::Typed {
+                type_name: "ASHP Heater".to_owned(),
+                version: 1,
+                data,
+            },
+        )
+    }
+
+    /// Regression: the split per-stage biquadratic keys reach init through a
+    /// typed payload, not only a raw one. Before the shared loader, a typed
+    /// `capacity_biquadratic_coeffs` / `eir_biquadratic_coeffs` pair was
+    /// dropped and the unit fell back to identity/default curves.
+    #[test]
+    fn typed_split_biquadratic_keys_are_applied_during_init() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let config = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]",
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]",
+        }));
+        hvac.init(&config, &env(20.0, 60, 0))
+            .expect("typed split keys init");
+        assert_eq!(hvac.config.biquadratic_coeffs.len(), 4);
+        assert_eq!(hvac.config.biquadratic_coeffs[0][0], 2.0);
+        assert_eq!(hvac.config.biquadratic_coeffs[1][0], 0.5);
+        assert_eq!(hvac.config.biquadratic_coeffs[2][0], 3.0);
+        assert_eq!(hvac.config.biquadratic_coeffs[3][0], 0.6);
+        assert_eq!(
+            hvac.config.biquadratic_curve_source,
+            BiquadraticCurveSource::User,
+            "explicit per-stage curves report User"
+        );
+    }
+
+    /// A typed payload and a raw payload carrying identical biquadratic, PLR,
+    /// and per-stage flow-fraction curves initialize identically.
+    #[test]
+    fn typed_and_raw_curve_configs_init_identically() {
+        let mut typed = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let mut raw = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+
+        let cap = "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]";
+        let eir = "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]";
+        let plr = "[0.72,0.28,0.0,0.8,0.2,0.0]";
+        let cap_ff = "[[0.5,0.5,0.0],[1.0,0.0,0.0]]";
+        let eir_ff = "[[1.0,0.0,0.0],[0.25,0.75,0.0]]";
+
+        let typed_cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "capacity_biquadratic_coeffs": cap,
+            "eir_biquadratic_coeffs": eir,
+            "eir_plr_coefficients": plr,
+            "cap_ff_coeffs": cap_ff,
+            "eir_ff_coeffs": eir_ff,
+        }));
+        let mut raw_cfg = EquipmentConfig::default();
+        raw_cfg
+            .test_extras_mut()
+            .insert("number_of_speeds".to_string(), 2.0.into());
+        for (key, value) in [
+            ("capacity_biquadratic_coeffs", cap),
+            ("eir_biquadratic_coeffs", eir),
+            ("eir_plr_coefficients", plr),
+            ("cap_ff_coeffs", cap_ff),
+            ("eir_ff_coeffs", eir_ff),
+        ] {
+            raw_cfg
+                .test_extras_mut()
+                .insert(key.to_string(), value.into());
+        }
+
+        typed.init(&typed_cfg, &env(20.0, 60, 0)).unwrap();
+        raw.init(&raw_cfg, &env(20.0, 60, 0)).unwrap();
+
+        assert_eq!(
+            typed.config.biquadratic_coeffs,
+            raw.config.biquadratic_coeffs
+        );
+        assert_eq!(typed.config.cap_ff_coeffs, raw.config.cap_ff_coeffs);
+        assert_eq!(typed.config.eir_ff_coeffs, raw.config.eir_ff_coeffs);
+        assert_eq!(
+            typed.config.eir_plr_coefficients,
+            raw.config.eir_plr_coefficients
+        );
+    }
+
+    /// A multi-entry flow-fraction list selects the stage's own quadratic by
+    /// `curve_index / 2`; a capacity curve and an EIR curve read their own
+    /// per-stage arrays.
+    #[test]
+    fn per_stage_flow_fraction_curves_select_by_stage() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let config = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "cap_ff_coeffs": "[[0.5,0.5,0.0],[1.0,0.0,0.0]]",
+            "eir_ff_coeffs": "[[1.0,0.0,0.0],[0.25,0.75,0.0]]",
+        }));
+        hvac.init(&config, &env(20.0, 60, 0)).unwrap();
+        assert_eq!(hvac.config.cap_ff_coeffs.len(), 2);
+
+        let ff = 0.8;
+        let raw0 = hvac.evaluate_biquadratic(0, 19.0, 35.0);
+        let (_, adj0) = hvac.evaluate_biquadratic_with_flow(0, 19.0, 35.0, ff);
+        assert!(
+            (adj0 - raw0 * (0.5 + 0.5 * ff)).abs() < 1e-12,
+            "stage 0 capacity must read cap_ff[0]"
+        );
+
+        let raw2 = hvac.evaluate_biquadratic(2, 19.0, 35.0);
+        let (_, adj2) = hvac.evaluate_biquadratic_with_flow(2, 19.0, 35.0, ff);
+        assert!(
+            (adj2 - raw2 * 1.0).abs() < 1e-12,
+            "stage 1 capacity must read cap_ff[1]"
+        );
+
+        let raw3 = hvac.evaluate_biquadratic(3, 19.0, 35.0);
+        let (_, adj3) = hvac.evaluate_biquadratic_with_flow(3, 19.0, 35.0, ff);
+        assert!(
+            (adj3 - raw3 * (0.25 + 0.75 * ff)).abs() < 1e-12,
+            "stage 1 EIR must read eir_ff[1]"
+        );
+    }
+
+    /// A single flow-fraction entry broadcasts across every stage.
+    #[test]
+    fn single_flow_fraction_curve_broadcasts_across_stages() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let config = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "cap_ff_coeffs": "[[0.5,0.5,0.0]]",
+        }));
+        hvac.init(&config, &env(20.0, 60, 0)).unwrap();
+        assert_eq!(hvac.config.cap_ff_coeffs.len(), 1);
+
+        let ff = 0.8;
+        for curve_index in [0usize, 2] {
+            let raw = hvac.evaluate_biquadratic(curve_index, 19.0, 35.0);
+            let (_, adj) = hvac.evaluate_biquadratic_with_flow(curve_index, 19.0, 35.0, ff);
+            assert!(
+                (adj - raw * (0.5 + 0.5 * ff)).abs() < 1e-12,
+                "the single curve must broadcast to stage {}",
+                curve_index / 2
+            );
+        }
+    }
+
+    /// A multi-entry flow-fraction list whose length is not the speed-stage
+    /// count is a configuration error at init, not a silent fill.
+    #[test]
+    fn mismatched_flow_fraction_curve_count_rejected_at_init() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let config = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "cap_ff_coeffs": "[[0.5,0.5,0.0],[1.0,0.0,0.0],[1.0,0.0,0.0]]",
+        }));
+        let err = hvac
+            .init(&config, &env(20.0, 60, 0))
+            .expect_err("a 3-curve list on a 2-stage unit must fail");
+        assert!(
+            err.to_string().contains("cap_ff_coeffs has 3 curve(s)"),
+            "got: {err}"
+        );
+    }
+
+    /// A coefficient whose text overflows `f64` is not a usable performance
+    /// curve: initialization must reject it rather than propagate infinite
+    /// capacity or power into the simulation.
+    #[test]
+    fn non_finite_flow_fraction_coefficient_rejected_at_init() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let config = typed_hvac_config(serde_json::json!({
+            "cap_ff_coeffs": "[[1e999, 0.0, 0.0]]",
+        }));
+        let err = hvac
+            .init(&config, &env(20.0, 60, 0))
+            .expect_err("an overflowing coefficient must fail");
+        assert!(
+            err.to_string().contains("finite"),
+            "the error must identify the non-finite coefficient, got: {err}"
+        );
+    }
+
+    /// A malformed flow-fraction string fails closed at init instead of
+    /// silently keeping the identity default.
+    #[test]
+    fn malformed_flow_fraction_curve_rejected_at_init() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let config = typed_hvac_config(serde_json::json!({
+            "cap_ff_coeffs": "[1.0, 0.0]",
+        }));
+        let err = hvac
+            .init(&config, &env(20.0, 60, 0))
+            .expect_err("a partial triple must fail");
+        assert!(
+            err.to_string().contains("must be a multiple of 3"),
+            "got: {err}"
         );
     }
 

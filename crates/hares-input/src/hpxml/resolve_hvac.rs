@@ -1323,6 +1323,11 @@ fn try_build_central_ac_config(
         ff_max: curve_bounds.ff_max,
         plf_min: curve_bounds.plf_min,
         plf_max: curve_bounds.plf_max,
+        capacity_biquadratic_coeffs: None,
+        eir_biquadratic_coeffs: None,
+        eir_plr_coefficients: None,
+        cap_ff_coeffs: None,
+        eir_ff_coeffs: None,
         charge_defect_ratio: params.get("charge_defect_ratio").and_then(Value::as_f64),
         min_oat_compressor_cooling_c: None,
         economizer: None,
@@ -1591,6 +1596,11 @@ fn try_build_heat_pump_heater_config(
             ff_max: curve_bounds.ff_max,
             plf_min: curve_bounds.plf_min,
             plf_max: curve_bounds.plf_max,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             min_compressor_fraction: params
                 .get("min_compressor_fraction")
                 .and_then(Value::as_f64),
@@ -1818,6 +1828,11 @@ fn try_build_heat_pump_cooler_config(
             ff_max: curve_bounds.ff_max,
             plf_min: curve_bounds.plf_min,
             plf_max: curve_bounds.plf_max,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             min_compressor_fraction: params
                 .get("min_compressor_fraction")
                 .and_then(Value::as_f64),

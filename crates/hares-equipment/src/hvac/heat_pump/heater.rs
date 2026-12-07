@@ -1301,6 +1301,16 @@ impl HeatPumpHeaterCore {
             .heating_capacities_w
             .len()
             .max(self.hvac.config.cooling_capacities_w.len());
+        HvacEquipment::validate_flow_fraction_curve_count(
+            &self.hvac.config.cap_ff_coeffs,
+            n_speeds,
+            "cap_ff_coeffs",
+        )?;
+        HvacEquipment::validate_flow_fraction_curve_count(
+            &self.hvac.config.eir_ff_coeffs,
+            n_speeds,
+            "eir_ff_coeffs",
+        )?;
         HvacEquipment::validate_biquadratic_curve_count(
             self.hvac.config.biquadratic_coeffs.len(),
             n_speeds,
@@ -3323,6 +3333,32 @@ mod tests {
                 MSHP_DEFAULT_STAGE_RATIOS[i],
             );
         }
+    }
+
+    /// A custom mini-split stage table, rather than the generated four-stage
+    /// table, is the stage count flow-fraction validation must use.
+    #[test]
+    fn mshp_rejects_flow_fraction_curves_beyond_custom_stage_table() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        typed.common.capacity_biquadratic_coeffs = Some("[[2.0,0,0,0,0,0]]".to_string());
+        typed.common.eir_biquadratic_coeffs = Some("[[0.5,0,0,0,0,0]]".to_string());
+        typed.common.cap_ff_coeffs =
+            Some("[[0.5,0.5,0.0],[0.6,0.4,0.0],[0.7,0.3,0.0],[0.8,0.2,0.0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_custom_stages".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0, 5.0, 0.004))
+            .expect_err("four flow-fraction curves on two custom stages must fail");
+        assert!(
+            err.to_string().contains("equipment has 2 speed stage(s)"),
+            "the error must name the initialized stage count, got: {err}"
+        );
     }
 
     #[test]

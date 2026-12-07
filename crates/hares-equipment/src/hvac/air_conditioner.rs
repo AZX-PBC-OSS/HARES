@@ -43,12 +43,13 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 
 use super::ac_config::{
     CentralAirConditionerConfig, DEFAULT_MIN_OAT_COMPRESSOR_COOLING_C, RoomAcConfig,
-    default_telemetry, load_curve_pair, telemetry_fields,
+    default_cooling_curve_pair, default_telemetry, telemetry_fields,
 };
 use super::coil_physics::{
     CoilOperatingState, CoilResult, LatentDegradationParams, calculate_shr,
     effective_shr_with_latent_degradation,
 };
+use super::default_curves::BiquadraticCurveSource;
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
 use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
@@ -1077,7 +1078,30 @@ impl CoolingCore {
         self.hvac.update_zone_heat_fractions()?;
         self.hvac.rebuild_thermal_ports(&mut self.ports, true);
         self.descriptor.zone = self.hvac.config.zone_id;
-        self.hvac.config.biquadratic_coeffs = load_curve_pair(config, self.is_room_ac)?;
+        // The biquadratic curve set arrives through the shared loader in
+        // `hvac_core::init`; the AC path only fills in its own defaults when
+        // the unit declared no curves and has no equipment-type defaults.
+        // Explicit `User` curves and the GSHP/WSHP `Default` curves
+        // (`GSHP_COOLING_*` / `WSHP_COOLING_*`) are preserved rather than
+        // clobbered by the central-AC pair.
+        match self.hvac.config.biquadratic_curve_source {
+            BiquadraticCurveSource::Identity => {
+                self.hvac.config.biquadratic_coeffs = default_cooling_curve_pair(self.is_room_ac);
+                self.hvac.config.biquadratic_curve_source = BiquadraticCurveSource::Default;
+            }
+            BiquadraticCurveSource::User if self.hvac.config.biquadratic_coeffs.len() == 1 => {
+                tracing::warn!(
+                    equipment_name = %config.name,
+                    "Only one biquadratic curve provided; duplicating for both capacity and EIR. \
+                     This is likely incorrect."
+                );
+                self.hvac
+                    .config
+                    .biquadratic_coeffs
+                    .push(self.hvac.config.biquadratic_coeffs[0]);
+            }
+            BiquadraticCurveSource::User | BiquadraticCurveSource::Default => {}
+        }
         self.compute_coil_ao(self.rated_shr)?;
 
         let (crankcase_rated_w, crankcase_threshold_c, crankcase_capacity_curve) =
@@ -1250,6 +1274,16 @@ impl CoolingCore {
             .cooling_capacities_w
             .len()
             .max(self.hvac.config.heating_capacities_w.len());
+        HvacEquipment::validate_flow_fraction_curve_count(
+            &self.hvac.config.cap_ff_coeffs,
+            n_speeds,
+            "cap_ff_coeffs",
+        )?;
+        HvacEquipment::validate_flow_fraction_curve_count(
+            &self.hvac.config.eir_ff_coeffs,
+            n_speeds,
+            "eir_ff_coeffs",
+        )?;
         HvacEquipment::validate_biquadratic_curve_count(
             self.hvac.config.biquadratic_coeffs.len(),
             n_speeds,
@@ -2684,6 +2718,11 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -5107,6 +5146,11 @@ mod tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -6244,6 +6288,11 @@ mod tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
             },
@@ -6643,6 +6692,11 @@ mod tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: Some(min_oat_cooling_c),
             economizer: None,
@@ -7646,6 +7700,11 @@ mod dr_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -8258,6 +8317,11 @@ mod crankcase_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -8357,6 +8421,11 @@ mod crankcase_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -8970,6 +9039,11 @@ mod ideal_capacity_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -9190,6 +9264,11 @@ mod defaults_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -9203,6 +9282,144 @@ mod defaults_tests {
         cfg.test_extras_mut()
             .insert("eir_biquadratic_coeffs".to_string(), "[1,0,0,0,0,0]".into());
         cfg
+    }
+
+    /// Build a typed central-AC config straight from JSON, so the curve fields
+    /// ride the typed payload rather than test-only raw extras.
+    fn typed_central_ac(data: serde_json::Value) -> EquipmentConfig {
+        EquipmentConfig::with_payload(
+            "AC".to_string(),
+            "Air Conditioner".to_string(),
+            crate::config::ConfigPayload::Typed {
+                type_name: "Central AC".to_string(),
+                version: 1,
+                data,
+            },
+        )
+    }
+
+    /// An explicit typed `User` curve pair survives init: the AC path must not
+    /// clobber it with the central-AC defaults.
+    #[test]
+    fn central_ac_preserves_explicit_user_biquadratic_curves() {
+        let cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 3.412_141_633 / 16.0,
+            "number_of_speeds": 2,
+            "stage_capacities_w": [5_000.0, 10_000.0],
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]",
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]",
+        }));
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &make_env(28.0)).unwrap();
+
+        let curves = &eq.core.hvac.config.biquadratic_coeffs;
+        assert_eq!(curves.len(), 4, "the typed User pair must survive init");
+        assert_eq!(curves[0][0], 2.0);
+        assert_eq!(curves[1][0], 0.5);
+        assert_eq!(curves[2][0], 3.0);
+        assert_eq!(curves[3][0], 0.6);
+        assert_eq!(
+            eq.core.hvac.config.biquadratic_curve_source,
+            crate::hvac::default_curves::BiquadraticCurveSource::User,
+        );
+    }
+
+    /// Per-stage flow-fraction curves must match the initialized capacity
+    /// table, not merely the declared speed count. A multi-speed declaration
+    /// without a capacity table initializes one actual stage.
+    #[test]
+    fn central_ac_rejects_flow_fraction_curves_beyond_initialized_stage_table() {
+        let cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 3.412_141_633 / 16.0,
+            "number_of_speeds": 2,
+            "cap_ff_coeffs": "[[0.5,0.5,0.0],[1.0,0.0,0.0]]",
+        }));
+        let mut eq = AirConditioner::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &make_env(28.0))
+            .expect_err("two flow-fraction curves on one initialized stage must fail");
+        assert!(
+            err.to_string().contains("equipment has 1 speed stage(s)"),
+            "the error must name the initialized stage count, got: {err}"
+        );
+    }
+
+    /// More biquadratic pairs than initialized stages are not a shared pair:
+    /// the excess entries would be unreachable or silently clamped at runtime.
+    #[test]
+    fn central_ac_rejects_biquadratic_pairs_beyond_initialized_stage_table() {
+        let cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 3.412_141_633 / 16.0,
+            "number_of_speeds": 1,
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]",
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]",
+        }));
+        let mut eq = AirConditioner::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &make_env(28.0))
+            .expect_err("two biquadratic pairs on one initialized stage must fail");
+        assert!(
+            err.to_string().contains("biquadratic_coeffs has 4 entries"),
+            "the error must name the curve count, got: {err}"
+        );
+    }
+
+    /// A typed central-AC config with no curves falls back to the central-AC
+    /// default pair and reports it as the default source.
+    #[test]
+    fn central_ac_without_curves_uses_central_ac_defaults() {
+        let cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 3.412_141_633 / 16.0,
+            "number_of_speeds": 1,
+        }));
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &make_env(28.0)).unwrap();
+
+        assert_eq!(
+            eq.core.hvac.config.biquadratic_coeffs,
+            super::super::ac_config::default_cooling_curve_pair(false),
+        );
+        assert_eq!(
+            eq.core.hvac.config.biquadratic_curve_source,
+            crate::hvac::default_curves::BiquadraticCurveSource::Default,
+        );
+    }
+
+    /// A single `User` biquadratic curve is duplicated for capacity and EIR,
+    /// with the warning the old loader emitted: the AC path must not drop it.
+    #[test]
+    fn central_ac_single_user_curve_is_duplicated_for_capacity_and_eir() {
+        let mut cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 3.412_141_633 / 16.0,
+            "number_of_speeds": 1,
+        }));
+        cfg.test_extras_mut()
+            .insert("biquadratic_coeffs".to_string(), "[[2.0,0,0,0,0,0]]".into());
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &make_env(28.0)).unwrap();
+
+        assert_eq!(
+            eq.core.hvac.config.biquadratic_coeffs,
+            vec![
+                [2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            ],
+            "a single User curve is duplicated for capacity and EIR"
+        );
+        assert_eq!(
+            eq.core.hvac.config.biquadratic_curve_source,
+            crate::hvac::default_curves::BiquadraticCurveSource::User,
+        );
     }
 
     // Two-speed AC initialised without an explicit low_speed_capacity_fraction must
@@ -9266,6 +9483,11 @@ mod defaults_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -9523,6 +9745,11 @@ mod speed_selection_parity_tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -9803,6 +10030,11 @@ mod speed_selection_parity_tests {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -9875,6 +10107,11 @@ mod speed_selection_parity_tests {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,

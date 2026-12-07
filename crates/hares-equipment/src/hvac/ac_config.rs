@@ -1,9 +1,6 @@
 //! Air conditioner curve helpers and telemetry -- typed config structs live in cooling_config.
 
-use hares_types::{HaresError, Telemetry, TelemetryField, telemetry_keys as tk};
-
-use super::core_config::parse_biquadratic_list;
-use crate::EquipmentConfig;
+use hares_types::{Telemetry, TelemetryField, telemetry_keys as tk};
 
 pub(super) use super::cooling_config::{
     CentralAirConditionerConfig, DEFAULT_MIN_OAT_COMPRESSOR_COOLING_C, DehumidifierConfig,
@@ -260,168 +257,40 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
     ]
 }
 
-pub(super) fn load_curve_pair(
-    config: &EquipmentConfig,
-    is_room_ac: bool,
-) -> crate::Result<Vec<[f64; 6]>> {
-    let mut curves = if let Some(raw) = config.get_str("biquadratic_coeffs") {
-        parse_biquadratic_list(raw)?
-    } else {
-        Vec::new()
-    };
-
-    // Per-stage cap/eir keys: may contain multiple 6-element chunks.
-    // Interleave them: [cap_0, eir_0, cap_1, eir_1, ...].
-    let cap_curves = config
-        .get_str("capacity_biquadratic_coeffs")
-        .map(parse_biquadratic_list)
-        .transpose()?
-        .unwrap_or_default();
-    let eir_curves = config
-        .get_str("eir_biquadratic_coeffs")
-        .map(parse_biquadratic_list)
-        .transpose()?
-        .unwrap_or_default();
-
-    if !cap_curves.is_empty() || !eir_curves.is_empty() {
-        if !cap_curves.is_empty() && !eir_curves.is_empty() && cap_curves.len() != eir_curves.len()
-        {
-            return Err(HaresError::Equipment(format!(
-                "capacity_biquadratic_coeffs has {} speed(s) but eir_biquadratic_coeffs has {} speed(s); per-speed cap/EIR curve counts must match",
-                cap_curves.len(),
-                eir_curves.len()
-            )));
-        }
-        if cap_curves.is_empty() {
-            return Err(HaresError::Equipment(format!(
-                "eir_biquadratic_coeffs has {} speed(s) but no capacity_biquadratic_coeffs provided; per-speed cap/EIR curves must both be present or both absent",
-                eir_curves.len()
-            )));
-        }
-        if eir_curves.is_empty() {
-            return Err(HaresError::Equipment(format!(
-                "capacity_biquadratic_coeffs has {} speed(s) but no eir_biquadratic_coeffs provided; per-speed cap/EIR curves must both be present or both absent",
-                cap_curves.len()
-            )));
-        }
-        let n_stages = cap_curves.len();
-        let mut interleaved = Vec::with_capacity(n_stages * 2);
-        for i in 0..n_stages {
-            interleaved.push(cap_curves[i]);
-            interleaved.push(eir_curves[i]);
-        }
-        curves = interleaved;
-    }
-
-    if curves.is_empty() {
-        curves.push(if is_room_ac {
+/// The cooling biquadratic curve pair the AC path falls back to when the
+/// config carries no curves of its own: the central-AC pair, or the
+/// room-AC pair for a window/through-wall unit. Interleaved
+/// `[capacity, EIR]`.
+pub(super) fn default_cooling_curve_pair(is_room_ac: bool) -> Vec<[f64; 6]> {
+    vec![
+        if is_room_ac {
             DEFAULT_ROOM_AC_CAPACITY_CURVE
         } else {
             DEFAULT_AC_CAPACITY_CURVE
-        });
-        curves.push(if is_room_ac {
+        },
+        if is_room_ac {
             DEFAULT_ROOM_AC_EIR_CURVE
         } else {
             DEFAULT_AC_EIR_CURVE
-        });
-    } else if curves.len() == 1 {
-        tracing::warn!(
-            "Only one biquadratic curve provided; duplicating for both capacity and EIR. \
-             This is likely incorrect."
-        );
-        curves.push(curves[0]);
-    }
-
-    Ok(curves)
+        },
+    ]
 }
 
-// ---------------------------------------------------------------------------
-// tests for load_curve_pair split-key validation
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn config_with(key: &str, value: &str) -> EquipmentConfig {
-        let mut cfg = EquipmentConfig::default();
-        cfg.test_extras_mut().insert(key.to_string(), value.into());
-        cfg
-    }
-
-    /// Both split keys provided with matching counts: interleaves correctly.
+    /// The fallback pair is the central-AC pair for a central unit and the
+    /// room-AC pair for a window/through-wall unit.
     #[test]
-    fn matching_split_keys_interleaved() {
-        let mut cfg = EquipmentConfig::default();
-        cfg.test_extras_mut().insert(
-            "capacity_biquadratic_coeffs".to_string(),
-            "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]".into(),
+    fn default_cooling_curve_pair_selects_by_unit_class() {
+        assert_eq!(
+            default_cooling_curve_pair(false),
+            vec![DEFAULT_AC_CAPACITY_CURVE, DEFAULT_AC_EIR_CURVE]
         );
-        cfg.test_extras_mut().insert(
-            "eir_biquadratic_coeffs".to_string(),
-            "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]".into(),
+        assert_eq!(
+            default_cooling_curve_pair(true),
+            vec![DEFAULT_ROOM_AC_CAPACITY_CURVE, DEFAULT_ROOM_AC_EIR_CURVE]
         );
-        let result = load_curve_pair(&cfg, false).unwrap();
-        assert_eq!(result.len(), 4, "interleaved: 2 cap + 2 eir = 4 entries");
-        assert_eq!(result[0][0], 2.0); // cap[0] a-coeff
-        assert_eq!(result[1][0], 0.5); // eir[0] a-coeff
-        assert_eq!(result[2][0], 3.0); // cap[1] a-coeff
-        assert_eq!(result[3][0], 0.6); // eir[1] a-coeff
-    }
-
-    /// Both split keys non-empty but counts differ → rejected.
-    #[test]
-    fn mismatched_split_key_counts_error() {
-        let mut cfg = EquipmentConfig::default();
-        cfg.test_extras_mut().insert(
-            "capacity_biquadratic_coeffs".to_string(),
-            "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]".into(),
-        );
-        cfg.test_extras_mut().insert(
-            "eir_biquadratic_coeffs".to_string(),
-            "[[0.5,0,0,0,0,0]]".into(),
-        );
-        let result = load_curve_pair(&cfg, false);
-        assert!(result.is_err(), "mismatched counts must be an error");
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains("per-speed cap/EIR curve counts must match"),
-            "got: {msg}"
-        );
-    }
-
-    /// Capacity split key without EIR split key → rejected.
-    #[test]
-    fn cap_split_key_without_eir_error() {
-        let cfg = config_with("capacity_biquadratic_coeffs", "[[2.0,0,0,0,0,0]]");
-        let result = load_curve_pair(&cfg, false);
-        assert!(result.is_err(), "cap without eir must be an error");
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains("no eir_biquadratic_coeffs provided"),
-            "got: {msg}"
-        );
-    }
-
-    /// EIR split key without capacity split key → rejected.
-    #[test]
-    fn eir_split_key_without_cap_error() {
-        let cfg = config_with("eir_biquadratic_coeffs", "[[0.5,0,0,0,0,0]]");
-        let result = load_curve_pair(&cfg, false);
-        assert!(result.is_err(), "eir without cap must be an error");
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains("no capacity_biquadratic_coeffs provided"),
-            "got: {msg}"
-        );
-    }
-
-    /// No split keys, no biquadratic_coeffs → falls back to equipment-type defaults.
-    #[test]
-    fn empty_config_produces_defaults() {
-        let cfg = EquipmentConfig::default();
-        let result = load_curve_pair(&cfg, false).unwrap();
-        assert_eq!(result.len(), 2, "one default cap + one default eir");
-        assert_eq!(result[0], DEFAULT_AC_CAPACITY_CURVE);
-        assert_eq!(result[1], DEFAULT_AC_EIR_CURVE);
     }
 }
