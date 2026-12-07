@@ -1654,14 +1654,15 @@ impl Default for HeatPumpCoolerConfig {
 }
 
 impl HeatPumpCoolerConfig {
-    /// Returns the explicit mini-split ladder's length when present, the
-    /// generated four-speed count otherwise, and the declared count for other
-    /// heat pumps.
+    /// Returns the explicit mini-split ladder's length when present and
+    /// non-empty, the generated four-speed count otherwise, and the declared
+    /// count for other heat pumps.
     pub fn effective_number_of_speeds(&self) -> u8 {
         if self.common.is_mini_split {
             self.common
                 .stage_cooling_capacities_w
                 .as_ref()
+                .filter(|stages| !stages.is_empty())
                 .map(|stages| stages.len().min(u8::MAX as usize) as u8)
                 .unwrap_or(4)
         } else {
@@ -2444,14 +2445,17 @@ mod tests {
         heater.common.stage_heating_capacities_w = Some(vec![1_000.0; 300]);
         assert_eq!(heater.effective_number_of_speeds(), u8::MAX);
 
-        let cooler = HeatPumpCoolerConfig {
+        let mut cooler = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
                 is_mini_split: true,
-                stage_cooling_capacities_w: Some(vec![1_000.0; 300]),
+                stage_cooling_capacities_w: Some(vec![]),
                 ..HeatPumpCommonConfig::default()
             },
             ..HeatPumpCoolerConfig::default()
         };
+        assert_eq!(cooler.effective_number_of_speeds(), 4);
+
+        cooler.common.stage_cooling_capacities_w = Some(vec![1_000.0; 300]);
         assert_eq!(cooler.effective_number_of_speeds(), u8::MAX);
     }
 
