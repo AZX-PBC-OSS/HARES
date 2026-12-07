@@ -94,8 +94,8 @@ pub fn resolve_equipment(
     resolve_batteries(details, defaults, &mut specs)?;
     resolve_ev(details, defaults, &mut specs)?;
     resolve_generators(details, defaults, &mut specs)?;
-    resolve_scheduled_loads(building, defaults, &mut specs)?;
-    resolve_ventilation(details, defaults, &mut specs)?;
+    resolve_scheduled_loads(building, defaults, &mut specs, warnings)?;
+    resolve_ventilation(details, defaults, &mut specs, warnings)?;
 
     resolve_loop_wiring(&mut specs)?;
     assign_instance_names(&mut specs);

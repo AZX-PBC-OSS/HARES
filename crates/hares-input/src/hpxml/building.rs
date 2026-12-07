@@ -949,6 +949,13 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // When <FoundationType> is present but unrecognised, fail loudly matching
     // OCHRE's OCHREException for unknown foundation types.
     let has_foundations_group = details.path(&[&ENCLOSURE, &FOUNDATIONS]).is_some();
+    // An explicit <Slab> element makes the slab-on-grade default the
+    // document's own declaration (the slab is the modeled floor), so it is
+    // not missing input; an empty <Slabs/> container names no slab and
+    // keeps the warning.
+    let has_slabs_group = details
+        .path(&[&ENCLOSURE, &SLABS])
+        .is_some_and(|slabs| slabs.children_named(&SLAB).next().is_some());
 
     let foundation_name = if has_foundations_group {
         let ft_child = details
@@ -999,11 +1006,23 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             }
             None => None,
         }
-    } else {
-        tracing::warn!(
-            "HPXML has no <Foundations> group; applying slab-on-grade default. \
+    } else if has_slabs_group {
+        tracing::debug!(
+            "HPXML has no <Foundations> group but declares an explicit <Slab>; \
+             applying slab-on-grade default. \
              Foundation thermal mass and below-grade zone air buffering will not be modeled."
         );
+        None
+    } else {
+        tracing::warn!(
+            "HPXML has no <Foundations> group and no <Slab>; applying slab-on-grade default. \
+             Foundation thermal mass and below-grade zone air buffering will not be modeled."
+        );
+        parse_warnings.push(Warning::new(
+            "hpxml",
+            "no <Foundations> group and no <Slab>; applying slab-on-grade default. \
+             Foundation thermal mass and below-grade zone air buffering will not be modeled.",
+        ));
         None
     };
     let foundation_node = details
@@ -4173,8 +4192,19 @@ fn normalize_name(name: &str) -> String {
 /// foundation type is set means foundation thermal mass is absent from the RC
 /// network.
 ///
+/// Returns the structured `"hpxml"` warning to the caller: the dwelling
+/// assembly pushes it into the dwelling's warning log so it reaches
+/// `Dwelling::take_warnings()` and `RunResult.warnings` instead of living
+/// only as a `tracing` line. `None` when the foundation type is unset (the
+/// missing-`<Foundations>` parse warning already covers that document) or a
+/// conditioned foundation merged into the conditioned space, which has no
+/// Foundation zone by design (OS-HPXML geometry.rb `create_or_get_space`,
+/// 1704-1716).
+///
 /// Runs in every build profile as a warning diagnostic.
-pub fn check_foundation_zone_invariant(building: &Building) {
+#[must_use = "the warning must reach the dwelling's warning log; dropping it \
+              silently hides the missing foundation zone"]
+pub fn check_foundation_zone_invariant(building: &Building) -> Option<Warning> {
     let has_foundation_zone = building
         .zones
         .iter()
@@ -4194,14 +4224,22 @@ pub fn check_foundation_zone_invariant(building: &Building) {
             "Foundation zone missing despite foundation type being set. \
                  Foundation thermal mass is absent from the RC network."
         );
+        return Some(Warning::new(
+            "hpxml",
+            format!(
+                "foundation type '{fnd_name}' has no Foundation thermal zone; \
+                 foundation thermal mass is absent from the RC network"
+            ),
+        ));
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryType, DuctType, HpxmlError, ZoneType, assembly_framing_factor, parse_building,
-        parse_xml_document,
+        BoundaryType, DuctType, HpxmlError, ZoneType, assembly_framing_factor,
+        check_foundation_zone_invariant, parse_building, parse_xml_document,
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
@@ -5568,6 +5606,116 @@ mod tests {
                 .iter()
                 .any(|z| z.zone_type == ZoneType::Conditioned),
             "conditioned zone expected"
+        );
+    }
+
+    #[test]
+    fn missing_foundations_and_slabs_is_a_structured_parse_warning() {
+        // With neither <Foundations> nor a <Slab> the slab-on-grade default
+        // is missing input, not a declared choice: the parse warning the
+        // dwelling's warning log carries must name it.
+        let xml = SAMPLE_XML
+            .replace(
+                "\n        <Foundations>\n          <Foundation>\n            <FloorArea units=\"ft2\">800</FloorArea>\n          </Foundation>\n        </Foundations>",
+                "",
+            )
+            .replace(
+                "\n        <Slabs>\n          <Slab>\n            <SystemIdentifier id=\"Slab1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">80</Area>\n          </Slab>\n        </Slabs>",
+                "",
+            );
+        let building = parse_building(&xml).expect("parse should succeed");
+        assert!(
+            building.foundation_name.is_none(),
+            "slab-on-grade default: foundation_name must be None"
+        );
+        let warning = building
+            .parse_warnings
+            .iter()
+            .find(|w| w.message.contains("no <Foundations> group"))
+            .expect("the slab-on-grade default must be a structured parse warning");
+        assert_eq!(warning.source.as_ref(), "hpxml");
+    }
+
+    #[test]
+    fn missing_foundations_with_explicit_slab_is_not_a_structured_warning() {
+        // SAMPLE_XML declares its slab explicitly and carries no
+        // <FoundationType>: the slab-on-grade default is the document's own
+        // declaration, so no structured warning is due.
+        let xml = SAMPLE_XML.replace(
+            "\n        <Foundations>\n          <Foundation>\n            <FloorArea units=\"ft2\">800</FloorArea>\n          </Foundation>\n        </Foundations>",
+            "",
+        );
+        assert!(
+            !xml.contains("<Foundations>"),
+            "the anchor must remove the <Foundations> group"
+        );
+        let building = parse_building(&xml).expect("parse should succeed");
+        assert!(
+            !building
+                .parse_warnings
+                .iter()
+                .any(|w| w.message.contains("no <Foundations> group")),
+            "an explicit slab is not missing input, got {:?}",
+            building.parse_warnings
+        );
+    }
+
+    // ── Foundation zone invariant ─────────────────────────────────────
+
+    /// Isolate the invariant's decision by directly constructing the derived
+    /// state it guards. The hares-core assembly test reaches the same state
+    /// from HPXML with a named foundation that has no geometry.
+    fn building_without_foundation_zone() -> super::Building {
+        let mut building = parse_building(SAMPLE_XML).expect("parse should succeed");
+        building.foundation_name = Some("Crawlspace".to_string());
+        building
+            .zones
+            .retain(|z| z.zone_type != ZoneType::Foundation);
+        assert!(
+            !building
+                .zones
+                .iter()
+                .any(|z| z.zone_type == ZoneType::Foundation),
+            "fixture must reproduce the gated state: no Foundation zone"
+        );
+        building
+    }
+
+    #[test]
+    fn foundation_zone_invariant_warns_for_a_named_foundation_type_without_a_zone() {
+        let warning = check_foundation_zone_invariant(&building_without_foundation_zone())
+            .expect("a named foundation type without a Foundation zone must warn");
+        assert_eq!(warning.source.as_ref(), "hpxml");
+        assert!(
+            warning.message.contains("Crawlspace"),
+            "the warning must name the foundation type, got: {}",
+            warning.message
+        );
+        assert_eq!(warning.step_index, None);
+    }
+
+    #[test]
+    fn foundation_zone_invariant_is_silent_without_a_foundation_type() {
+        // The missing-<Foundations> parse warning already covers the
+        // unnamed document: no duplicate from the invariant.
+        let mut building = building_without_foundation_zone();
+        building.foundation_name = None;
+        assert!(
+            check_foundation_zone_invariant(&building).is_none(),
+            "no foundation type means no invariant warning"
+        );
+    }
+
+    #[test]
+    fn foundation_zone_invariant_is_silent_for_a_merged_conditioned_foundation() {
+        // A conditioned foundation merged into the conditioned space has no
+        // Foundation zone by design.
+        let mut building = building_without_foundation_zone();
+        building.foundation_name = Some("Finished Basement".to_string());
+        building.conditioned_foundation_merged = true;
+        assert!(
+            check_foundation_zone_invariant(&building).is_none(),
+            "a merged conditioned foundation has no Foundation zone by design"
         );
     }
 

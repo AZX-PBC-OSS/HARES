@@ -154,12 +154,12 @@ pub(super) struct DishwasherInputs {
 /// parity claim does not extend to it. The reference always runs the label
 /// algebra; HARES uses the adjusted value where its own pipeline has
 /// already resolved the appliance's energy, tested in
-/// `wet_appliance_hot_water.rs`. The adjusted annual energy already
-/// carries the usage adjustment, so it is the result, never the rated
-/// input of a second adjustment. The hot-water formula needs the
-/// label-cycle energy the adjustment algebra would have produced, so it is
-/// back-derived from the adjusted value (`cw_appl = adjusted * lcy / acy`)
-/// and the rated value stays the rated one.
+/// `wet_appliance_hot_water.rs`. The adjusted annual energy replaces the
+/// label-algebra energy before the common usage multiplier and clamp below;
+/// it is not the rated input of a second label adjustment. On ERI 2019A and
+/// later, the hot-water formula back-derives the label-cycle energy from the
+/// adjusted value (`cw_appl = adjusted * lcy / acy`); earlier versions keep
+/// their reference hot-water formula while replacing the annual energy.
 pub(super) fn calc_clothes_washer_energy_gpd(
     inputs: &ClothesWasherInputs,
     adjusted_annual_kwh: Option<f64>,
@@ -200,6 +200,7 @@ pub(super) fn calc_clothes_washer_energy_gpd(
             - inputs.label_annual_gas_cost)
             / (21.9825 * inputs.label_electric_rate - inputs.label_gas_rate);
         let annual_kwh = (inputs.rated_annual_kwh / 392.0 - water_term / 392.0 * 21.9825) * acy;
+        let annual_kwh = adjusted_annual_kwh.unwrap_or(annual_kwh);
         let mut gpd = 60.0 * (water_term / 392.0) * acy / 365.0;
         if matches!(occupancy.eri_version, EriVersion::Pre2014) {
             gpd -= 3.97;
@@ -240,12 +241,12 @@ pub(super) fn calc_clothes_washer_energy_gpd(
 /// parity claim does not extend to it. The reference always runs the label
 /// algebra; HARES uses the adjusted value where its own pipeline has
 /// already resolved the appliance's energy, tested in
-/// `wet_appliance_hot_water.rs`. The adjusted annual energy already
-/// carries the usage adjustment, so it is the result, never the rated
-/// input of a second adjustment. The hot-water formula needs the
-/// per-cycle energy the adjustment algebra would have produced, so it is
-/// back-derived from the adjusted value (`kwh_per_cyc = adjusted / dwcpy`)
-/// and the rated value stays the rated one.
+/// `wet_appliance_hot_water.rs`. The adjusted annual energy replaces the
+/// label-algebra energy before the common usage multiplier and clamp below;
+/// it is not the rated input of a second label adjustment. On ERI 2019A and
+/// later, the hot-water formula back-derives the per-cycle energy from the
+/// adjusted value (`kwh_per_cyc = adjusted / dwcpy`); earlier versions keep
+/// their reference hot-water formula while replacing the annual energy.
 pub(super) fn calc_dishwasher_energy_gpd(
     inputs: &DishwasherInputs,
     adjusted_annual_kwh: Option<f64>,
@@ -286,6 +287,7 @@ pub(super) fn calc_dishwasher_energy_gpd(
         let scy = 88.4 + 34.9 * occupancy.nbeds;
         let dwcpy = scy * (12.0 / inputs.place_setting_capacity);
         let annual_kwh = ((86.3 + 47.73 / ef) / 215.0) * dwcpy;
+        let annual_kwh = adjusted_annual_kwh.unwrap_or(annual_kwh);
         let gpd = if matches!(occupancy.eri_version, EriVersion::Pre2014) {
             ((88.4 + 34.9 * occupancy.nbeds) * 8.16
                 - (88.4 + 34.9 * occupancy.nbeds) * 12.0 / inputs.place_setting_capacity
@@ -686,6 +688,29 @@ mod tests {
             (dw_gpd - 4.045_588_637_386_169).abs() < 1e-12,
             "got {dw_gpd}"
         );
+    }
+
+    #[test]
+    fn pre_2019_formulas_honor_adjusted_annual_energy() {
+        for version in [EriVersion::Pre2014, EriVersion::Y2014To2019] {
+            let mut washer = washer_inputs(Some(3.0));
+            washer.occupancy.eri_version = version;
+            washer.usage_multiplier = 1.2;
+            let (washer_annual, _) = calc_clothes_washer_energy_gpd(&washer, Some(100.0));
+            assert_eq!(
+                washer_annual, 120.0,
+                "{version:?}: the explicit annual energy must replace the label result before usage scaling"
+            );
+
+            let mut dishwasher = dishwasher_inputs(Some(3.0));
+            dishwasher.occupancy.eri_version = version;
+            dishwasher.usage_multiplier = 1.2;
+            let (dishwasher_annual, _) = calc_dishwasher_energy_gpd(&dishwasher, Some(100.0));
+            assert_eq!(
+                dishwasher_annual, 120.0,
+                "{version:?}: the explicit annual energy must replace the energy-factor result before usage scaling"
+            );
+        }
     }
 
     #[test]

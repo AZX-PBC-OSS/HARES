@@ -10,6 +10,7 @@
 //! 7. Unit heuristic for area without units attribute
 //! 8. Schedule step size i64→u32 overflow
 //! 9. normalize_column_name dedup / import from schedule in validation
+//! 10. Foundation warnings surface as structured parse warnings
 
 use chrono::{DateTime, Duration};
 
@@ -3801,5 +3802,44 @@ fn hpxml_active_power_kw_extension_is_rejected() {
     assert!(
         err.to_string().contains("active_power_kw") && err.to_string().contains("active_power_w"),
         "the error must name the element and its replacement, got: {err}"
+    );
+}
+
+// ===========================================================================
+// 10. Foundation warnings surface as structured parse warnings
+// ===========================================================================
+
+#[test]
+fn missing_foundations_group_is_a_structured_warning() {
+    // `minimal_xml_with_systems` carries `<Enclosure><Walls /></Enclosure>`
+    // and no `<Foundations>` or `<Slabs>` group, so the parser takes the
+    // slab-on-grade default and reports it as a structured warning the
+    // dwelling's warning log carries.
+    let xml = minimal_xml_with_systems("");
+    let building = parse_building(&xml).expect("parse");
+    let warning = building
+        .parse_warnings
+        .iter()
+        .find(|w| w.message.contains("no <Foundations> group"))
+        .expect("the missing-<Foundations> warning must be a structured parse warning");
+    assert_eq!(warning.source.as_ref(), "hpxml");
+}
+
+#[test]
+fn explicit_slab_without_foundations_group_stays_warning_free() {
+    // BEopt_example.xml declares its living-space slab explicitly and no
+    // <Foundations> group: the slab-on-grade default is the document's own
+    // declaration, so no foundation warning is due.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/examples/BEopt_example.xml");
+    let building = parse_hpxml(&path).expect("BEopt example parses");
+    assert!(building.foundation_name.is_none());
+    assert!(
+        !building
+            .parse_warnings
+            .iter()
+            .any(|w| w.message.contains("no <Foundations> group")),
+        "an explicit slab is not missing input, got {:?}",
+        building.parse_warnings
     );
 }

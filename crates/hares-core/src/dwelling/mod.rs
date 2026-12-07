@@ -2480,8 +2480,12 @@ fn assemble_from_blueprint_with_seed(
 
     // Construction-time invariants: run in every build profile.
     {
-        hares_input::check_hvac_setpoint_invariants(&equipment_specs);
-        hares_input::check_foundation_zone_invariant(&bp.building);
+        for warning in hares_input::check_hvac_setpoint_invariants(&equipment_specs) {
+            warnings.push_warning(warning);
+        }
+        if let Some(warning) = hares_input::check_foundation_zone_invariant(&bp.building) {
+            warnings.push_warning(warning);
+        }
         let equipment_names: Vec<String> = equipment_specs.iter().map(|s| s.name.clone()).collect();
         check_basement_lighting_foundation(
             &equipment_names,
@@ -21070,5 +21074,168 @@ occupancy = 1.0"#,
                 "a stale key survived the step in {name}'s entry"
             );
         }
+    }
+
+    // ── Foundation warnings surface through the dwelling's warning log ──
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// The cz4a parity fixture's config with the given HPXML source, keeping
+    /// its schedule, weather, defaults and simulation settings fixed.
+    fn cz4a_config(hpxml: InputSource) -> DwellingConfig {
+        let root = repo_root();
+        let sim_toml = r#"
+start_time = "2024-02-27T00:00:00-07:00"
+duration = 86400
+time_res = 900
+
+[[reports]]
+name = "frame"
+selection = { verbosity = 2 }
+destination = "memory"
+"#;
+        DwellingConfig {
+            hpxml,
+            schedule: Some(InputSource::Path(
+                root.join("tests/fixtures/parity/cz4a_ashp_hpwh/schedule.csv"),
+            )),
+            weather: WeatherInput::Path(
+                root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+            ),
+            defaults: DefaultsSource::directory(shipped_defaults_dir()),
+            settings: DwellingSettings::new(
+                SimulationConfig::from_toml(sim_toml).expect("sim config parses"),
+                None,
+                1,
+                None,
+            ),
+        }
+    }
+
+    /// The fixture's `<Slabs>` container emptied: the same document minus
+    /// its explicit slab, so the slab-on-grade default is missing input.
+    fn cz4a_without_slabs() -> InputSource {
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let xml = fs::read_to_string(&path).expect("fixture readable");
+        let start = xml
+            .find("        <Slabs>")
+            .expect("the fixture's slab container");
+        let end = start + xml[start..].find("</Slabs>").expect("closing tag") + "</Slabs>".len();
+        InputSource::Text(format!("{}<Slabs />{}", &xml[..start], &xml[end..]).into())
+    }
+
+    #[test]
+    fn missing_foundations_group_surfaces_through_take_warnings_and_run_result() {
+        let mut dwelling =
+            Dwelling::from_config(cz4a_config(cz4a_without_slabs())).expect("the dwelling builds");
+        assert!(
+            dwelling.take_warnings().iter().any(|w| {
+                w.source.as_ref() == "hpxml" && w.message.contains("no <Foundations> group")
+            }),
+            "the slab-on-grade default must reach take_warnings()"
+        );
+        let result = dwelling.simulate().expect("the run completes");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.source.as_ref() == "hpxml"
+                    && w.message.contains("no <Foundations> group")),
+            "the construction-time warning must reach RunResult.warnings"
+        );
+    }
+
+    #[test]
+    fn explicit_slab_without_foundations_group_builds_without_a_foundation_warning() {
+        // The fixture as written declares its slab explicitly: the
+        // slab-on-grade default is the document's own declaration, so the
+        // dwelling's warning log carries no foundation warning.
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let mut dwelling = Dwelling::from_config(cz4a_config(InputSource::Path(path)))
+            .expect("the dwelling builds");
+        assert!(
+            !dwelling
+                .take_warnings()
+                .iter()
+                .any(|w| w.message.contains("no <Foundations> group")),
+            "an explicit slab is not missing input"
+        );
+    }
+
+    /// An HPXML whose HVACControl carries no setpoints builds on the
+    /// tier-3 default setpoints: the resolution records the defaulting as
+    /// the structured warning, and the assembly's wired setpoint invariant
+    /// adds nothing on top of it, because the default is a setpoint source.
+    #[test]
+    fn hvac_without_hpxml_setpoints_defaults_without_an_invariant_warning() {
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let fixture = fs::read_to_string(path).expect("fixture readable");
+        let start = fixture
+            .find("          <HVACControl>")
+            .expect("the fixture's HVACControl element");
+        let end = start
+            + fixture[start..]
+                .find("</HVACControl>")
+                .expect("closing tag")
+            + "</HVACControl>".len();
+        let xml = format!("{}{}", &fixture[..start], &fixture[end..]);
+        let mut dwelling = Dwelling::from_config(cz4a_config(InputSource::Text(xml.into())))
+            .expect("the dwelling builds");
+        let warnings = dwelling.take_warnings();
+        for side in ["heating", "cooling"] {
+            assert!(
+                warnings.iter().any(|w| {
+                    w.source.as_ref() == "schedule"
+                        && w.message.contains(&format!(
+                            "no {side} setpoint in the HPXML or the schedule; defaulted"
+                        ))
+                }),
+                "the tier-3 {side} default must reach take_warnings()"
+            );
+        }
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.message.contains("_setpoint_source")),
+            "the tier-3 default is a setpoint source, so the wired invariant must stay silent: \
+             {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn missing_foundation_zone_invariant_surfaces_through_take_warnings_and_run_result() {
+        // A named foundation with no FloorArea and no adjacent surface has
+        // no geometry, so parsing retains no Foundation zone. Exercise the
+        // invariant through that real HPXML state rather than mutating a
+        // derived building behind the parser's back.
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let fixture = fs::read_to_string(path).expect("fixture readable");
+        // The fixture's `<Enclosure><Slabs>` container is the anchor: the
+        // deeper `<Slabs>` design-load figures must not take the group.
+        let xml = fixture.replacen(
+            "        <Slabs>",
+            "        <Foundations>\n          <Foundation>\n            <FoundationType><Crawlspace /></FoundationType>\n          </Foundation>\n        </Foundations>\n        <Slabs>",
+            1,
+        );
+        assert_ne!(xml, fixture, "the slab container anchor must match");
+        let mut dwelling = Dwelling::from_config(cz4a_config(InputSource::Text(xml.into())))
+            .expect("the dwelling builds");
+        assert!(
+            dwelling.take_warnings().iter().any(|w| {
+                w.source.as_ref() == "hpxml"
+                    && w.message.contains("Crawlspace")
+                    && w.message.contains("no Foundation thermal zone")
+            }),
+            "the missing-foundation-zone warning must reach take_warnings()"
+        );
+        let result = dwelling.simulate().expect("the run completes");
+        assert!(
+            result.warnings.iter().any(|w| {
+                w.source.as_ref() == "hpxml" && w.message.contains("no Foundation thermal zone")
+            }),
+            "the construction-time warning must reach RunResult.warnings"
+        );
     }
 }

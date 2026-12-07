@@ -7,6 +7,7 @@
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
@@ -14,8 +15,10 @@ use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use hares_control::DispatchRequest;
 use hares_control::PriorityTier;
-use hares_core::dwelling::DwellingBlueprint;
+use hares_core::dwelling::{DwellingBlueprint, DwellingBlueprintBuilder};
 use hares_core::{Actor, Dwelling, DwellingConfig, RunResult};
+use hares_equipment::config::ConfigValue;
+use hares_equipment::{Equipment, EquipmentConfig};
 use hares_types::{EnvironmentState, HaresError, Telemetry, TelemetryField, Warning};
 // The engine-run test is the import's only user, and it exists only under
 // debug assertions (the invariant failure it exercises panics in release).
@@ -276,6 +279,66 @@ fn take_warnings_returns_only_new_warnings_and_run_result_keeps_all() {
         1,
         "the run record keeps every warning, not only the undrained ones"
     );
+}
+
+/// Load, ventilation, and pool fallbacks travel from HPXML equipment
+/// resolution through both public warning sinks, not only the resolver's
+/// local warning vector.
+#[test]
+fn load_ventilation_and_pool_fallbacks_reach_dwelling_and_run_result() {
+    let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+    let fixture = std::fs::read_to_string(path).expect("fixture readable");
+    let xml = fixture
+        .replacen(
+            "<PlugLoadType>other</PlugLoadType>",
+            "<PlugLoadType>gaming console</PlugLoadType>",
+            1,
+        )
+        .replacen(
+            "<FanType>exhaust only</FanType>",
+            "<FanType>swamp cooler</FanType>",
+            1,
+        )
+        .replacen("              <FanPower>19.95</FanPower>\n", "", 1)
+        .replacen(
+            "<SystemIdentifier id='Pool'/>\n          <Type>none</Type>",
+            "<SystemIdentifier id='Pool'/>\n          <Type>volcanic</Type>",
+            1,
+        );
+    let mut config = dwelling_config(&sim_toml(""));
+    config.hpxml = InputSource::Text(xml.into());
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+
+    let expected = [
+        "gaming console",
+        "0.35 W/CFM",
+        "defaulting ventilation type to 'hrv'",
+        "volcanic",
+    ];
+    let assert_fallbacks = |warnings: &[Warning]| {
+        for needle in expected {
+            let matching: Vec<_> = warnings
+                .iter()
+                .filter(|warning| {
+                    warning.source.as_ref() == "hpxml" && warning.message.contains(needle)
+                })
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "exactly one structured warning must name {needle}, got {warnings:?}"
+            );
+            assert_eq!(
+                matching[0].step_index, None,
+                "the equipment fallback is a construction-time warning"
+            );
+        }
+    };
+
+    assert_fallbacks(&dwelling.take_warnings());
+    dwelling.step().expect("a step runs");
+    let result = dwelling.finish().expect("finish runs");
+    assert_fallbacks(&result.warnings);
 }
 
 /// `gym_drain_sees_warnings_past_run_capacity`: a test actor sends one
@@ -833,4 +896,201 @@ fn catalogue_digest_equal_for_two_builds_of_one_blueprint() {
         .build()
         .expect("the dwelling builds");
     assert_eq!(first.catalogue().digest(), second.catalogue().digest());
+}
+
+/// An initialized event load carrying `name` and `class`, with a constant
+/// (never-starting) event schedule and no zone gains. `class` decides
+/// whether its init finds ZIP coefficients: a class outside the ZIP table
+/// falls back to constant power and warns.
+fn event_load_with_class(name: &str, class: &str, env: &EnvironmentState) -> Box<dyn Equipment> {
+    use hares_equipment::event_load::EventBasedLoad;
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("event_window_source".to_string(), "constant".into());
+    raw.insert("event_probability_source".to_string(), "constant".into());
+    raw.insert("event_probability_constant".to_string(), 0.0.into());
+    raw.insert("active_power_w".to_string(), 1000.0.into());
+    raw.insert("active_duration_s".to_string(), 60.0.into());
+    raw.insert("cooldown_duration_s".to_string(), 60.0.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.0.into());
+    raw.insert("latent_gain_fraction".to_string(), 0.0.into());
+    let config = EquipmentConfig::raw(name.to_string(), class.to_string(), raw).with_rng_stream(
+        hares_types::rng::RngStream::event_load(hares_types::rng::dwelling_seed(0, 1), name),
+    );
+    let mut eq = EventBasedLoad::new(config.clone());
+    eq.init(&config, env).expect("init the event load");
+    Box::new(eq)
+}
+
+/// The load-equipment constant-power fallback is raised during init; the
+/// dwelling drains it after assembly, so it reaches both public warning
+/// sinks.
+#[test]
+fn load_equipment_init_warning_reaches_dwelling_and_run_result() {
+    use hares_input::EquipmentSpec;
+    let parameters = serde_json::json!({
+        "active_power_w": 1000.0,
+        "active_duration_s": 60.0,
+        "cooldown_duration_s": 60.0,
+        "event_window_source": "constant",
+        "event_probability_source": "constant",
+        "event_probability_constant": 0.0,
+        "sensible_gain_fraction": 0.0,
+        "latent_gain_fraction": 0.0,
+    });
+    let mut blueprint =
+        DwellingBlueprintBuilder::from_config(dwelling_config(&sim_toml(""))).expect("blueprint");
+    blueprint
+        .add_equipment_spec(EquipmentSpec {
+            name: "Microwave".to_string(),
+            instance_name: None,
+            fuel_type: hares_types::FuelType::Electric,
+            parameters: parameters.as_object().expect("object").clone(),
+            zip_params: None,
+            typed_overrides: serde_json::Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        })
+        .expect("add the microwave spec");
+    let mut dwelling = blueprint.build().expect("dwelling builds");
+
+    let assert_init_warning = |warnings: &[Warning]| {
+        let matching: Vec<_> = warnings
+            .iter()
+            .filter(|warning| {
+                warning.source.as_ref() == "Microwave"
+                    && warning.message.contains("ZIP coefficients")
+            })
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "exactly one load-equipment init warning, got {warnings:?}"
+        );
+        assert_eq!(
+            matching[0].step_index, None,
+            "the load-equipment fallback is a construction-time warning"
+        );
+    };
+    assert_init_warning(&dwelling.take_warnings());
+    dwelling.step().expect("a step runs");
+    let result = dwelling.finish().expect("finish runs");
+    assert_init_warning(&result.warnings);
+}
+
+/// `Dwelling::add_equipment` drains an accepted candidate's init warnings
+/// into the dwelling's warning log.
+#[test]
+fn add_equipment_delivers_load_init_warning() {
+    let mut dwelling =
+        Dwelling::from_config(dwelling_config(&sim_toml(""))).expect("dwelling builds");
+    let env = dwelling.latest_env().clone();
+    dwelling
+        .add_equipment(event_load_with_class(
+            "Added Event Load",
+            "EventBasedLoad",
+            &env,
+        ))
+        .expect("add the event load");
+
+    let warnings = dwelling.take_warnings();
+    let matching: Vec<_> = warnings
+        .iter()
+        .filter(|warning| {
+            warning.source.as_ref() == "Added Event Load"
+                && warning.message.contains("ZIP coefficients")
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "the added load's init warning reaches the dwelling log, got {warnings:?}"
+    );
+}
+
+/// `Dwelling::replace_equipment` drains the replacement's init warnings into
+/// the dwelling's warning log.
+#[test]
+fn replace_equipment_delivers_load_init_warning() {
+    let mut dwelling =
+        Dwelling::from_config(dwelling_config(&sim_toml(""))).expect("dwelling builds");
+    let env = dwelling.latest_env().clone();
+    // A class-default ZIP row leaves the first load warning-free.
+    dwelling
+        .add_equipment(event_load_with_class("Swapped Load", "Cooking Range", &env))
+        .expect("add the first load");
+    dwelling.take_warnings();
+
+    let replacement = event_load_with_class("Swapped Load", "EventBasedLoad", &env);
+    dwelling
+        .replace_equipment("Swapped Load", replacement)
+        .expect("replace the load");
+
+    let warnings = dwelling.take_warnings();
+    let matching: Vec<_> = warnings
+        .iter()
+        .filter(|warning| {
+            warning.source.as_ref() == "Swapped Load"
+                && warning.message.contains("ZIP coefficients")
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "the replacement's init warning reaches the dwelling log, got {warnings:?}"
+    );
+}
+
+/// A rejected candidate's init warning travels on the
+/// `HaresError::RejectedEquipment` error and never leaks into the dwelling's
+/// warning log: the candidate never joined the dwelling.
+#[test]
+fn rejected_load_carries_its_init_warning_without_leaking_it() {
+    let mut dwelling =
+        Dwelling::from_config(dwelling_config(&sim_toml(""))).expect("dwelling builds");
+    let env = dwelling.latest_env().clone();
+    dwelling
+        .add_equipment(event_load_with_class(
+            "Duplicate Load",
+            "Cooking Range",
+            &env,
+        ))
+        .expect("add the first load");
+    dwelling.take_warnings();
+
+    let candidate = event_load_with_class("Duplicate Load", "EventBasedLoad", &env);
+    let err = dwelling
+        .add_equipment(candidate)
+        .expect_err("a duplicate name must be rejected");
+    match err {
+        HaresError::RejectedEquipment { warnings, .. } => {
+            let matching: Vec<_> = warnings
+                .iter()
+                .filter(|message| message.contains("ZIP coefficients"))
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "exactly one candidate init warning rides on the error, got {warnings:?}"
+            );
+            assert!(
+                matching[0].starts_with("Duplicate Load: "),
+                "the error warning retains the candidate's source, got {}",
+                matching[0]
+            );
+        }
+        other => panic!("expected RejectedEquipment, got: {other:?}"),
+    }
+    let leaked: Vec<_> = dwelling
+        .take_warnings()
+        .into_iter()
+        .filter(|warning| warning.message.contains("ZIP coefficients"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "a rejected candidate's warning must not leak into the dwelling log, got {leaked:?}"
+    );
 }

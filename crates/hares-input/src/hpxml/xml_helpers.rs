@@ -168,25 +168,99 @@ pub(crate) fn child_energy_j(
     }
 }
 
-pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Option<f64> {
+/// The energy carrier an annual `<Load>`'s `Units` declares: which parser
+/// converts the value, and therefore which raw key (`annual_electric_j` or
+/// `annual_gas_j`) its joules belong in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnnualEnergyCarrier {
+    /// `kWh/year`, `W`, or an absent `Units` (the electric parser's default).
+    Electric,
+    /// `therm/year` or `Btuh`.
+    Fuel,
+}
+
+impl AnnualEnergyCarrier {
+    /// The `FuelType` the carrier's energy is modeled as: the electric
+    /// parser's load is electric, the fuel parser's load is gas.
+    pub(crate) fn fuel_type(self) -> FuelType {
+        match self {
+            Self::Electric => FuelType::Electric,
+            Self::Fuel => FuelType::Gas,
+        }
+    }
+
+    /// The raw annual-energy parameter key the carrier's joules belong in.
+    pub(crate) fn raw_key(self) -> &'static str {
+        match self {
+            Self::Electric => "annual_electric_j",
+            Self::Fuel => "annual_gas_j",
+        }
+    }
+}
+
+/// Classify an annual `<Load>`'s `Units` (already lowercased) into the
+/// carrier whose parser converts it. `None` names no supported carrier.
+/// [`read_annual_load`] supplies the parser's default before this call when
+/// the `Units` element is absent.
+fn annual_energy_carrier(units: &str) -> Option<AnnualEnergyCarrier> {
+    match units {
+        "kwh/year" | "kwh/yr" | "kwh" | "w" => Some(AnnualEnergyCarrier::Electric),
+        "therm/year" | "therm/yr" | "therm" | "btuh" => Some(AnnualEnergyCarrier::Fuel),
+        _ => None,
+    }
+}
+
+/// Read an annual `<Load>`'s value and declared `Units` (lowercased),
+/// defaulting an absent `Units` to `default_units`.
+fn read_annual_load(node: &XmlNode, default_units: &str) -> Option<(f64, String)> {
     let load = node.child(&LOAD)?;
     let value = child_f64(load, &VALUE)?;
-    let units_raw = child_text(load, &UNITS);
-    let units = units_raw
-        .as_deref()
-        .unwrap_or("kwh/year")
+    let units = child_text(load, &UNITS)
+        .unwrap_or_else(|| default_units.to_string())
         .to_ascii_lowercase();
-    // One uom conversion per arm, at the read: the reader returns J per
-    // year (the annual consumption the raw keys carry).
-    match units.as_str() {
-        "kwh/year" | "kwh/yr" | "kwh" => Some(
-            uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(value)
-                .get::<uom::si::energy::joule>(),
-        ),
-        "w" => Some(conv::power_watt_to_j_per_year(value)),
-        other => {
+    Some((value, units))
+}
+
+/// Convert an annual value in one of the electric carrier's units
+/// (`kWh/year`, `W`) to joules per year. One uom conversion at the read.
+fn electric_annual_j(value: f64, units: &str) -> f64 {
+    if units == "w" {
+        conv::power_watt_to_j_per_year(value)
+    } else {
+        uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(value)
+            .get::<uom::si::energy::joule>()
+    }
+}
+
+/// Convert an annual value in one of the fuel carrier's units
+/// (`therm/year`, `Btuh`) to joules per year. One uom conversion at the
+/// read (the HARES therm is the unit `si_units` defines).
+fn fuel_annual_j(value: f64, units: &str) -> f64 {
+    if units == "btuh" {
+        conv::power_btuh_to_j_per_year(value)
+    } else {
+        uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(value)
+            .get::<uom::si::energy::joule>()
+    }
+}
+
+/// Read an annual `<Load>`'s electric energy in joules per year
+/// (`kWh/year` or `W`; an absent `Units` is `kWh/year`).
+///
+/// A unit this parser does not own, including the fuel parser's, warns and
+/// yields `None`. Dual-energy callers (an appliance or heater whose `Load`
+/// may declare either carrier) use [`child_annual_energy_with_carrier`]
+/// instead, so a valid fuel load does not warn here before its fuel parse
+/// succeeds.
+pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Option<f64> {
+    let (value, units) = read_annual_load(node, "kwh/year")?;
+    match annual_energy_carrier(&units) {
+        Some(AnnualEnergyCarrier::Electric) => Some(electric_annual_j(value, &units)),
+        // A recognized fuel unit belongs to the fuel parser, and an unknown
+        // unit is unrecognized; a single-carrier caller needs to hear both.
+        Some(AnnualEnergyCarrier::Fuel) | None => {
             tracing::warn!(
-                units = other,
+                units,
                 value,
                 "Unrecognized load energy unit from PlugLoadUnits/PoolHeaterUnits; \
                  cannot convert to joules per year. Accepted: kWh/year, W."
@@ -196,28 +270,57 @@ pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Option<f64> {
     }
 }
 
+/// Read an annual `<Load>`'s fuel energy in joules per year (`therm/year`
+/// or `Btuh`; an absent `Units` is `therm/year`).
+///
+/// A unit this parser does not own, including the electric parser's, warns
+/// and yields `None`. Dual-energy callers use
+/// [`child_annual_energy_with_carrier`] instead.
 pub(crate) fn child_annual_fuel_energy_j(node: &XmlNode) -> Option<f64> {
-    let load = node.child(&LOAD)?;
-    let value = child_f64(load, &VALUE)?;
-    let units_raw = child_text(load, &UNITS);
-    let units = units_raw
-        .as_deref()
-        .unwrap_or("therm/year")
-        .to_ascii_lowercase();
-    // One uom conversion per arm, at the read: the reader returns J per
-    // year (the HARES therm is the unit `si_units` defines).
-    match units.as_str() {
-        "therm/year" | "therm/yr" | "therm" => Some(
-            uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(value)
-                .get::<uom::si::energy::joule>(),
-        ),
-        "btuh" => Some(conv::power_btuh_to_j_per_year(value)),
-        other => {
+    let (value, units) = read_annual_load(node, "therm/year")?;
+    match annual_energy_carrier(&units) {
+        Some(AnnualEnergyCarrier::Fuel) => Some(fuel_annual_j(value, &units)),
+        // A recognized electric unit belongs to the electric parser, and an
+        // unknown unit is unrecognized; a single-carrier caller needs to
+        // hear both.
+        Some(AnnualEnergyCarrier::Electric) | None => {
             tracing::warn!(
-                units = other,
+                units,
                 value,
                 "Unrecognized load energy unit from PoolHeaterUnits; \
                  cannot convert to joules per year. Accepted: therm/year, Btuh."
+            );
+            None
+        }
+    }
+}
+
+/// Read an annual `<Load>`'s energy in joules per year together with the
+/// carrier its declared `Units` names.
+///
+/// The declared unit routes the value to the one parser that accepts it, so
+/// a dual-energy caller never probes the wrong parser and logs a spurious
+/// unrecognized-unit warning before the matching parse succeeds. An absent
+/// `Units` is electric. A unit that names no supported carrier warns once
+/// and yields `None`.
+pub(crate) fn child_annual_energy_with_carrier(
+    node: &XmlNode,
+) -> Option<(AnnualEnergyCarrier, f64)> {
+    let (value, units) = read_annual_load(node, "kwh/year")?;
+    match annual_energy_carrier(&units) {
+        Some(AnnualEnergyCarrier::Electric) => Some((
+            AnnualEnergyCarrier::Electric,
+            electric_annual_j(value, &units),
+        )),
+        Some(AnnualEnergyCarrier::Fuel) => {
+            Some((AnnualEnergyCarrier::Fuel, fuel_annual_j(value, &units)))
+        }
+        None => {
+            tracing::warn!(
+                units,
+                value,
+                "Unrecognized annual load energy unit; cannot convert to joules per year. \
+                 Accepted: kWh/year, W, therm/year, Btuh."
             );
             None
         }
@@ -681,6 +784,60 @@ mod tests {
         // child_annual_fuel_energy_j→Gas for fuel type detection.
         let node = load_node(100.0, Some("therm/year"));
         assert!(child_annual_energy_j(&node).is_none());
+    }
+
+    #[test]
+    fn child_annual_energy_with_carrier_routes_each_declared_unit() {
+        let kwh = load_node(100.0, Some("kWh/year"));
+        let (carrier, j) = child_annual_energy_with_carrier(&kwh).unwrap();
+        assert_eq!(carrier, AnnualEnergyCarrier::Electric);
+        assert!((j - 100.0 * 3.6e6).abs() < 1e-3);
+
+        let watts = load_node(1000.0, Some("W"));
+        let (carrier, j) = child_annual_energy_with_carrier(&watts).unwrap();
+        assert_eq!(carrier, AnnualEnergyCarrier::Electric);
+        assert!((j - conv::power_watt_to_j_per_year(1000.0)).abs() < 1e-3);
+
+        let therms = load_node(500.0, Some("therm/year"));
+        let (carrier, j) = child_annual_energy_with_carrier(&therms).unwrap();
+        assert_eq!(carrier, AnnualEnergyCarrier::Fuel);
+        let want = uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(500.0)
+            .get::<uom::si::energy::joule>();
+        assert!((j - want).abs() < 1e-6);
+
+        let btuh = load_node(100_000.0, Some("Btuh"));
+        let (carrier, j) = child_annual_energy_with_carrier(&btuh).unwrap();
+        assert_eq!(carrier, AnnualEnergyCarrier::Fuel);
+        assert!((j - conv::power_btuh_to_j_per_year(100_000.0)).abs() < 1e-3);
+
+        // An absent `Units` is electric, the electric parser's default.
+        let absent = load_node(500.0, None);
+        let (carrier, j) = child_annual_energy_with_carrier(&absent).unwrap();
+        assert_eq!(carrier, AnnualEnergyCarrier::Electric);
+        assert!((j - 500.0 * 3.6e6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn child_annual_energy_with_carrier_rejects_unknown_unit() {
+        let node = load_node(100.0, Some("gigajoules"));
+        assert!(child_annual_energy_with_carrier(&node).is_none());
+    }
+
+    #[test]
+    fn empty_annual_load_units_are_not_absent_units() {
+        let node = load_node(100.0, Some(""));
+        assert!(
+            child_annual_energy_j(&node).is_none(),
+            "an empty electric unit is unrecognized, not the absent-unit default"
+        );
+        assert!(
+            child_annual_fuel_energy_j(&node).is_none(),
+            "an empty fuel unit is unrecognized, not the absent-unit default"
+        );
+        assert!(
+            child_annual_energy_with_carrier(&node).is_none(),
+            "an empty declared unit must not select a carrier"
+        );
     }
 
     #[test]

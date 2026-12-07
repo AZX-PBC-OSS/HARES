@@ -2254,7 +2254,7 @@ pub(super) fn resolve_hvac(
             json!(conditioned_zone_id(building, &name)?),
         );
         if name == "Gas Furnace" {
-            apply_multispeed_furnace_parameters(&mut params, defaults, &name);
+            apply_multispeed_furnace_parameters(&mut params, defaults, &name, warnings);
         }
         let typed_config = match name.as_str() {
             "Gas Furnace" => match try_build_gas_furnace_config(&name, &params, &duct_params) {
@@ -3582,6 +3582,57 @@ fn insert_startup_degradation(
     params.insert("startup_cd".to_string(), json!(c_d));
 }
 
+/// Surface a substituted multi-speed defaults row as a structured warning.
+///
+/// `DefaultsStore::hvac_multispeed_parameters` stays pure: it returns the
+/// nearest row for the requested kind and speed count, and this helper (the
+/// only place that decides whether a lookup substituted something) reports
+/// the substitution to both the run's warning log and `tracing`. Two shapes
+/// are distinguishable:
+///
+/// - cross-kind: the requested efficiency kind found no row, so the lookup
+///   fell back to another kind (for example requesting COP and matching an
+///   HSPF row). The two values are different units and are only named,
+///   never subtracted or compared.
+/// - nearest-row: the kind matches but the row's efficiency differs from
+///   the requested value by more than the 1e-6 exactness tolerance.
+fn warn_if_multispeed_substituted(
+    warnings: &mut Vec<Warning>,
+    equipment_name: &str,
+    n_speeds: usize,
+    requested_kind: &str,
+    requested_value: f64,
+    matched: &crate::defaults::HvacMultispeedParameters,
+) {
+    let matched_kind = &matched.efficiency_kind;
+    let matched_value = matched.efficiency_value;
+    let message = if !matched_kind.eq_ignore_ascii_case(requested_kind) {
+        format!(
+            "equipment '{equipment_name}' with {n_speeds} speeds uses multi-speed \
+             defaults from a different efficiency kind: requested {requested_kind} \
+             {requested_value}, matched {matched_kind} {matched_value}"
+        )
+    } else if (matched_value - requested_value).abs() > 1e-6 {
+        format!(
+            "equipment '{equipment_name}' with {n_speeds} speeds uses nearest-row \
+             multi-speed defaults: requested {requested_kind} {requested_value}, \
+             matched {matched_kind} {matched_value}"
+        )
+    } else {
+        return;
+    };
+    tracing::warn!(
+        equipment = %equipment_name,
+        n_speeds,
+        requested_kind = %requested_kind,
+        requested_value,
+        matched_kind = %matched_kind,
+        matched_value,
+        "{message}"
+    );
+    warnings.push(Warning::new("hpxml", message));
+}
+
 fn apply_multispeed_cooling_parameters(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
@@ -3604,6 +3655,7 @@ fn apply_multispeed_furnace_parameters(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
     equipment_name: &str,
+    warnings: &mut Vec<Warning>,
 ) {
     let n_speeds = params
         .get("number_of_speeds")
@@ -3623,6 +3675,14 @@ fn apply_multispeed_furnace_parameters(
     else {
         return;
     };
+    warn_if_multispeed_substituted(
+        warnings,
+        equipment_name,
+        n_speeds,
+        "AFUE",
+        afue * 100.0,
+        multispeed,
+    );
     let stage_count = multispeed
         .capacity_ratios
         .len()
@@ -3670,8 +3730,7 @@ fn scale_mshp_cooler_shrs_for_seer(seer: f64, shrs: &[f64]) -> Vec<f64> {
     // the values are calibrated to produce ~0.05 SHR difference across a
     // 20-SEER span at rated speed, consistent with the qualitative range
     // described in EnergyPlus ERM 26.1 'Variable Speed DX Cooling Coil'
-    // (larger coils → lower apparatus dew point → lower SHR).  See
-    // ### Known Limitations in the ticket for citation status.
+    // (larger coils → lower apparatus dew point → lower SHR).
     const ALPHA: [f64; 4] = [-0.0008, -0.0014, -0.0020, -0.0026];
     let delta = seer - REFERENCE_SEER;
     shrs.iter()
@@ -3864,6 +3923,14 @@ fn apply_multispeed_parameters(
         ));
         return;
     };
+    warn_if_multispeed_substituted(
+        warnings,
+        equipment_name,
+        n_speeds,
+        &eff_kind_used,
+        efficiency_value,
+        multispeed,
+    );
 
     let (capacity_ratios, cops, shrs) = if is_mshp {
         remap_minisplit_stages(
@@ -4304,6 +4371,169 @@ mod tests {
             warnings[0].message.contains("MSHP Heater"),
             "the warning names the equipment: {}",
             warnings[0].message
+        );
+    }
+
+    /// Same-kind matches within the exactness tolerance are silent on both
+    /// warning channels. A nearest-row substitution warns once, naming the
+    /// equipment, speed count and both values on both channels.
+    #[test]
+    fn multispeed_nearest_row_substitution_warns_once() {
+        let defaults = repo_defaults();
+
+        let resolve_cooling = |equipment_name: &str, n_speeds: usize, seer: f64| {
+            let mut params = Map::new();
+            params.insert("number_of_speeds".to_string(), json!(n_speeds));
+            params.insert("efficiency_seer".to_string(), json!(seer));
+            params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+            let mut warnings: Vec<Warning> = Vec::new();
+            let logs = crate::hpxml::test_support::captured_warnings(|| {
+                apply_multispeed_parameters(
+                    &mut params,
+                    &defaults,
+                    equipment_name,
+                    false,
+                    &mut warnings,
+                );
+            });
+            (warnings, logs)
+        };
+
+        for (equipment_name, n_speeds, requested_seer) in
+            [("Air Conditioner", 2, 16.0), ("MSHP Cooler", 4, 13.0)]
+        {
+            for seer in [requested_seer, requested_seer + 0.5e-6] {
+                let (warnings, logs) = resolve_cooling(equipment_name, n_speeds, seer);
+                assert!(
+                    warnings.is_empty(),
+                    "{equipment_name} SEER {seer} is within tolerance, got {warnings:?}"
+                );
+                assert!(
+                    logs.is_empty(),
+                    "{equipment_name} SEER {seer} must not log a warning: {logs}"
+                );
+            }
+        }
+
+        // The 16.0 and 17.0 SEER rows both select 16.0 for these requests.
+        for requested_seer in [16.0 + 2e-6, 16.5] {
+            let (warnings, logs) = resolve_cooling("Air Conditioner", 2, requested_seer);
+
+            assert_eq!(
+                warnings.len(),
+                1,
+                "SEER {requested_seer} is outside tolerance, got {warnings:?}"
+            );
+            assert_eq!(warnings[0].source, "hpxml".into());
+            let message = &warnings[0].message;
+            let requested_value = requested_seer.to_string();
+            for fragment in [
+                "Air Conditioner",
+                "2 speeds",
+                requested_value.as_str(),
+                "matched SEER 16",
+            ] {
+                assert!(
+                    message.contains(fragment),
+                    "the warning must name '{fragment}': {message}"
+                );
+            }
+            assert!(
+                logs.contains("WARN") && logs.contains(message),
+                "the same substitution must reach tracing: {logs}"
+            );
+        }
+    }
+
+    /// A multi-speed gas furnace whose AFUE falls between the 80 and 90 CSV
+    /// rows takes the nearest row and warns once, naming the equipment, the
+    /// speed count and both AFUE values; matches within tolerance stay silent.
+    #[test]
+    fn multispeed_furnace_off_row_afue_warns_once() {
+        let defaults = repo_defaults();
+
+        let params_for = |afue: f64| {
+            let mut params = Map::new();
+            params.insert("number_of_speeds".to_string(), json!(2));
+            params.insert("efficiency_afue".to_string(), json!(afue));
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params
+        };
+
+        for afue in [0.90, 0.90 + 0.5e-8] {
+            let mut silent: Vec<Warning> = Vec::new();
+            apply_multispeed_furnace_parameters(
+                &mut params_for(afue),
+                &defaults,
+                "Gas Furnace",
+                &mut silent,
+            );
+            assert!(
+                silent.is_empty(),
+                "AFUE {afue} is within the exactness tolerance, got {silent:?}"
+            );
+        }
+
+        // CSV rows sit at 80 and 90 AFUE, so 85 takes the nearest row.
+        let mut warnings: Vec<Warning> = Vec::new();
+        apply_multispeed_furnace_parameters(
+            &mut params_for(0.85),
+            &defaults,
+            "Gas Furnace",
+            &mut warnings,
+        );
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one warning for the nearest-row substitution, got {warnings:?}"
+        );
+        assert_eq!(warnings[0].source, "hpxml".into());
+        let message = &warnings[0].message;
+        for fragment in ["Gas Furnace", "2 speeds", "85", "80"] {
+            assert!(
+                message.contains(fragment),
+                "the warning must name '{fragment}': {message}"
+            );
+        }
+    }
+
+    /// A multi-speed system requesting an efficiency kind the CSV does not
+    /// carry (a GSHP heater rated in COP against HSPF rows) falls back across
+    /// kinds and warns once, naming the equipment, the speed count, both
+    /// efficiency kinds and both values. The values are different units and
+    /// must be named, never differenced.
+    #[test]
+    fn multispeed_cross_kind_fallback_warns_once() {
+        let systems = heat_pump_systems("<CompressorType>two stage</CompressorType>")
+            .replace("air-to-air", "ground-to-air")
+            .replace("HSPF</Units><Value>8.5", "COP</Units><Value>5.0")
+            .replace("SEER</Units><Value>16.0", "EER</Units><Value>20.0");
+        let mut resolved = None;
+        let logs = crate::hpxml::test_support::captured_warnings(|| {
+            resolved = Some(
+                resolve_systems_with_defaults_and_warnings(&systems, &repo_defaults())
+                    .expect("the COP-rated GSHP resolves"),
+            );
+        });
+        let (_, warnings) = resolved.expect("resolution ran under tracing capture");
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one warning for the cross-kind fallback, got {warnings:?}"
+        );
+        assert_eq!(warnings[0].source, "hpxml".into());
+        let message = &warnings[0].message;
+        for fragment in ["GSHP Heater", "2 speeds", "COP", "5", "HSPF", "10"] {
+            assert!(
+                message.contains(fragment),
+                "the warning must name '{fragment}': {message}"
+            );
+        }
+        assert!(
+            logs.contains("WARN") && logs.contains(message),
+            "the same cross-kind fallback must reach tracing: {logs}"
         );
     }
 
@@ -6763,7 +6993,12 @@ mod tests {
         params.insert("heating_capacity_w".to_string(), json!(rated_capacity_w));
         params.insert("number_of_speeds".to_string(), json!(2u64));
 
-        apply_multispeed_furnace_parameters(&mut params, &defaults, "Gas Furnace");
+        let mut warnings: Vec<Warning> = Vec::new();
+        apply_multispeed_furnace_parameters(&mut params, &defaults, "Gas Furnace", &mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "an exact AFUE match must stay silent, got {warnings:?}"
+        );
 
         let ec = try_build_gas_furnace_config("Gas Furnace", &params, &DuctDseParams::default())
             .expect("must not error for 2-speed gas furnace");
@@ -6905,7 +7140,7 @@ mod tests {
         );
     }
 
-    // ---- Task 1: remap_minisplit_stages ----
+    // ---- minisplit 10-to-4 stage remap ----
 
     #[test]
     fn remap_minisplit_stages_subsamples_10_to_4() {
@@ -6944,7 +7179,7 @@ mod tests {
         assert_eq!(s, shrs);
     }
 
-    // ---- Task 2: MSHP resolver-level speed forcing ----
+    // ---- MSHP resolver-level speed forcing ----
 
     #[test]
     fn mshp_heater_forces_four_speeds_with_no_compressor_type() {
@@ -8245,6 +8480,13 @@ mod tests {
     fn resolve_systems_with_warnings(
         systems: &str,
     ) -> Result<(Vec<EquipmentSpec>, Vec<Warning>), HpxmlError> {
+        resolve_systems_with_defaults_and_warnings(systems, &DefaultsStore::empty())
+    }
+
+    fn resolve_systems_with_defaults_and_warnings(
+        systems: &str,
+        defaults: &DefaultsStore,
+    ) -> Result<(Vec<EquipmentSpec>, Vec<Warning>), HpxmlError> {
         let xml = format!(
             r#"<HPXML><Building><BuildingDetails>
                 <Systems>{systems}</Systems>
@@ -8259,13 +8501,7 @@ mod tests {
         building.details_xml = details;
         let mut specs = Vec::new();
         let mut warnings = Vec::new();
-        resolve_hvac(
-            &building,
-            None,
-            &DefaultsStore::empty(),
-            &mut specs,
-            &mut warnings,
-        )?;
+        resolve_hvac(&building, None, defaults, &mut specs, &mut warnings)?;
         Ok((specs, warnings))
     }
 

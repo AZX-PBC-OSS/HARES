@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use hares_equipment::hvac::cooling_config::DehumidifierConfig;
 use hares_equipment::{EquipmentConfig, EvConfig, VentilationConfig};
-use hares_types::{FuelType, parse_trimmed_f64};
+use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
 use super::HpxmlError;
 use super::building::{Building, XmlNode, ZoneType};
@@ -17,8 +17,9 @@ use super::wet_appliance::{
     calc_clothes_washer_energy_gpd, calc_dishwasher_energy_gpd,
 };
 use super::xml_helpers::{
-    capitalize, child_annual_energy_j, child_annual_fuel_energy_j, child_bool, child_f64,
-    child_text, element_id, parse_fuel, parse_schedule_extension_params,
+    AnnualEnergyCarrier, capitalize, child_annual_energy_j, child_annual_energy_with_carrier,
+    child_annual_fuel_energy_j, child_bool, child_f64, child_text, element_id, parse_fuel,
+    parse_schedule_extension_params,
 };
 use hares_physics::units as conv;
 
@@ -411,6 +412,7 @@ pub(super) fn resolve_scheduled_loads(
     building: &Building,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), HpxmlError> {
     let details = &building.details_xml;
     // The wet appliances' shared occupancy and ERI-version inputs, resolved
@@ -440,9 +442,11 @@ pub(super) fn resolve_scheduled_loads(
         {
             // ANSI/RESNET 301-2014 §4.2.2.2.1: occupant count from bedrooms
             // (2 occupants for the first bedroom + 1 for each additional).
-            // For n bedrooms this is 2 + (n - 1) = n + 1.
+            // For n bedrooms this is 2 + (n - 1) = n + 1. This is the
+            // standard derivation for an input that omits NumberofResidents,
+            // so it is routine and logs at debug, not as a warning.
             let derived = n_bedrooms + 1.0;
-            tracing::warn!(
+            tracing::debug!(
                 derived_occupants = derived,
                 n_bedrooms = n_bedrooms,
                 "NumberofResidents absent from HPXML; derived occupant count = \
@@ -465,11 +469,17 @@ pub(super) fn resolve_scheduled_loads(
                 // Extension schedule params exist but neither NumberofResidents nor
                 // NumberofBedrooms is present in HPXML. Default to 3 occupants —
                 // ANSI/RESNET 301-2014 Table 4.2.2(1) Reference Home occupant count.
-                tracing::error!(
+                tracing::warn!(
                     "BuildingOccupancy has extension schedule fractions but neither \
                      NumberofResidents nor NumberofBedrooms present in HPXML; \
                      defaulting to 3 occupants (ANSI/RESNET 301-2014 Table 4.2.2(1))"
                 );
+                warnings.push(Warning::new(
+                    "hpxml",
+                    "BuildingOccupancy has extension schedule fractions but neither \
+                     NumberofResidents nor NumberofBedrooms is present in HPXML; \
+                     defaulting to 3 occupants (ANSI/RESNET 301-2014 Table 4.2.2(1))",
+                ));
                 params.insert("number_of_occupants".to_string(), json!(3.0));
                 #[cfg(feature = "observe")]
                 tracing::info!(
@@ -535,14 +545,14 @@ pub(super) fn resolve_scheduled_loads(
                     ApplianceTag::Dishwasher => Some(467.0),
                     ApplianceTag::Refrigerator => Some(637.0 + 18.0 * n_bedrooms),
                     ApplianceTag::Freezer => Some(319.8),
-                    _other => {
-                        tracing::warn!(
-                            appliance_tag = tag.name,
-                            "No default RatedAnnualkWh for appliance type; energy will be zero if \
-                             HPXML omits the element"
-                        );
-                        None
-                    }
+                    // The dryer, range, microwave and dehumidifier take their
+                    // energy from explicit elements or their own formulas
+                    // below, so no default is applied here and none is
+                    // warned about before those stages run.
+                    ApplianceTag::ClothesDryer
+                    | ApplianceTag::CookingRange
+                    | ApplianceTag::Microwave
+                    | ApplianceTag::Dehumidifier => None,
                 };
                 let rated_kwh = node
                     .child(&EXTENSION)
@@ -554,12 +564,32 @@ pub(super) fn resolve_scheduled_loads(
                     // is J: one conversion at the write.
                     params.insert("annual_electric_j".to_string(), json!(kwh * 3.6e6));
                 }
-                if let Some(load_j) = child_annual_energy_j(node) {
-                    params.insert("annual_electric_j".to_string(), json!(load_j));
-                } else if let Some(fuel_j) = child_annual_fuel_energy_j(node) {
-                    fuel = FuelType::Gas;
-                    params.insert("annual_gas_j".to_string(), json!(fuel_j));
+                // The declared `Load` unit names one carrier, so each annual
+                // load is read once and routed to its energy key.
+                let annual_load = child_annual_energy_with_carrier(node);
+                if let Some((carrier, load_j)) = annual_load {
+                    match carrier {
+                        AnnualEnergyCarrier::Electric => {
+                            params.insert("annual_electric_j".to_string(), json!(load_j));
+                        }
+                        AnnualEnergyCarrier::Fuel => {
+                            fuel = FuelType::Gas;
+                            params.insert("annual_gas_j".to_string(), json!(load_j));
+                        }
+                    }
                 }
+                let adjusted_annual_kwh = match annual_load {
+                    Some((AnnualEnergyCarrier::Electric, load_j)) => Some(load_j / 3.6e6),
+                    _ => None,
+                }
+                .or_else(|| {
+                    node.child(&EXTENSION)
+                        .and_then(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
+                });
+                // Explicit electric energy still takes the wet appliance's
+                // occupancy and usage rules. A fuel Load supplies no electric energy.
+                let electric_energy_applies =
+                    !matches!(annual_load, Some((AnnualEnergyCarrier::Fuel, _)));
                 if let Some(fuel_name) = child_text(node, &FUEL_TYPE) {
                     fuel = parse_fuel(Some(&fuel_name))?;
                 }
@@ -586,10 +616,6 @@ pub(super) fn resolve_scheduled_loads(
                         // cycles-per-year rule (operational in residents,
                         // the version's asset form otherwise), the label
                         // algebra and the rated value.
-                        let adjusted = child_annual_energy_j(node).or_else(|| {
-                            node.child(&EXTENSION)
-                                .and_then(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
-                        });
                         let washer_label = washer_label_inputs(node, occupancy_inputs.eri_version)?;
                         let inputs = ClothesWasherInputs {
                             rated_annual_kwh: washer_label.rated_annual_kwh,
@@ -601,7 +627,8 @@ pub(super) fn resolve_scheduled_loads(
                             usage_multiplier: usage_multiplier_of(node),
                             occupancy: occupancy_inputs,
                         };
-                        let (annual_kwh, gpd) = calc_clothes_washer_energy_gpd(&inputs, adjusted);
+                        let (annual_kwh, gpd) =
+                            calc_clothes_washer_energy_gpd(&inputs, adjusted_annual_kwh);
                         insert_wet_appliance_apportionment(node, "ClothesWasher", &mut params)?;
                         tracing::debug!(
                             appliance = "Clothes Washer",
@@ -609,7 +636,7 @@ pub(super) fn resolve_scheduled_loads(
                             daily_hot_water_m3 = conv::volume_gal_to_m3(gpd),
                             "wet appliance hot water resolved (SI)",
                         );
-                        if child_annual_fuel_energy_j(node).is_none() {
+                        if electric_energy_applies {
                             // The washer calc's annual energy is kWh; the raw
                             // key is J: one conversion at the write.
                             params
@@ -736,10 +763,6 @@ pub(super) fn resolve_scheduled_loads(
                         // cycles-per-year rule (operational in residents,
                         // the version's asset form otherwise), the label
                         // algebra and the rated value.
-                        let adjusted = child_annual_energy_j(node).or_else(|| {
-                            node.child(&EXTENSION)
-                                .and_then(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
-                        });
                         let dishwasher_label =
                             dishwasher_label_inputs(node, occupancy_inputs.eri_version)?;
                         let inputs = DishwasherInputs {
@@ -753,7 +776,8 @@ pub(super) fn resolve_scheduled_loads(
                             usage_multiplier: usage_multiplier_of(node),
                             occupancy: occupancy_inputs,
                         };
-                        let (annual_kwh, gpd) = calc_dishwasher_energy_gpd(&inputs, adjusted);
+                        let (annual_kwh, gpd) =
+                            calc_dishwasher_energy_gpd(&inputs, adjusted_annual_kwh);
                         insert_wet_appliance_apportionment(node, "Dishwasher", &mut params)?;
                         tracing::debug!(
                             appliance = "Dishwasher",
@@ -761,8 +785,8 @@ pub(super) fn resolve_scheduled_loads(
                             daily_hot_water_m3 = conv::volume_gal_to_m3(gpd),
                             "wet appliance hot water resolved (SI)",
                         );
-                        if child_annual_fuel_energy_j(node).is_none() {
-                            // The washer calc's annual energy is kWh; the raw
+                        if electric_energy_applies {
+                            // The dishwasher calc's annual energy is kWh; the raw
                             // key is J: one conversion at the write.
                             params
                                 .insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
@@ -783,56 +807,64 @@ pub(super) fn resolve_scheduled_loads(
                         params.insert("phase_3_power_w".to_string(), json!(800.0));
                         params.insert("phase_3_duration_s".to_string(), json!(900.0));
                     }
-                    ApplianceTag::CookingRange
+                    ApplianceTag::CookingRange => {
                         if !params.contains_key("annual_electric_j")
-                            && !params.contains_key("annual_gas_j") =>
-                    {
-                        // OCHRE hpxml.py parse_cooking_range:1451-1461.
-                        let is_induction = child_bool(
-                            node,
-                            &IS_INDUCTION,
-                            "CookingRange/IsInduction",
-                            "Cooking Range",
-                        )?
-                        .unwrap_or(false);
-                        let multiplier = node
-                            .child(&EXTENSION)
-                            .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                            .unwrap_or(1.0);
-                        let burner_ef = if is_induction { 0.91_f64 } else { 1.0_f64 };
-                        let oven_ef = 1.0_f64;
-                        if fuel == FuelType::Electric {
-                            let annual_kwh =
-                                burner_ef * oven_ef * (331.0 + 39.0 * n_bedrooms) * multiplier;
-                            params
-                                .insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
-                        } else {
-                            let annual_kwh = (22.6 + 2.7 * n_bedrooms) * multiplier;
-                            let annual_therm = oven_ef * (22.6 + 2.7 * n_bedrooms) * multiplier;
-                            params
-                                .insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
-                            params.insert(
-                                "annual_gas_j".to_string(),
-                                json!(uom::si::f64::Energy::new::<
-                                    hares_types::si_units::energy::therm,
-                                >(
-                                    annual_therm
-                                )
-                                .get::<uom::si::energy::joule>()),
-                            );
+                            && !params.contains_key("annual_gas_j")
+                        {
+                            // OCHRE hpxml.py parse_cooking_range:1451-1461.
+                            let is_induction = child_bool(
+                                node,
+                                &IS_INDUCTION,
+                                "CookingRange/IsInduction",
+                                "Cooking Range",
+                            )?
+                            .unwrap_or(false);
+                            let multiplier = node
+                                .child(&EXTENSION)
+                                .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
+                                .unwrap_or(1.0);
+                            let burner_ef = if is_induction { 0.91_f64 } else { 1.0_f64 };
+                            let oven_ef = 1.0_f64;
+                            if fuel == FuelType::Electric {
+                                let annual_kwh =
+                                    burner_ef * oven_ef * (331.0 + 39.0 * n_bedrooms) * multiplier;
+                                params.insert(
+                                    "annual_electric_j".to_string(),
+                                    json!(annual_kwh * 3.6e6),
+                                );
+                            } else {
+                                let annual_kwh = (22.6 + 2.7 * n_bedrooms) * multiplier;
+                                let annual_therm = oven_ef * (22.6 + 2.7 * n_bedrooms) * multiplier;
+                                params.insert(
+                                    "annual_electric_j".to_string(),
+                                    json!(annual_kwh * 3.6e6),
+                                );
+                                params.insert(
+                                    "annual_gas_j".to_string(),
+                                    json!(
+                                        uom::si::f64::Energy::new::<
+                                            hares_types::si_units::energy::therm,
+                                        >(annual_therm)
+                                        .get::<uom::si::energy::joule>()
+                                    ),
+                                );
+                            }
                         }
                     }
-                    ApplianceTag::Microwave if !params.contains_key("annual_electric_j") => {
-                        // ANSI/RESNET 301-2014 §4.2.2.5.2: microwave oven default.
-                        // HPXML Microwave element typically carries RatedAnnualkWh or
-                        // extension/AdjustedAnnualkWh; this arm applies the default only
-                        // when neither is present.
-                        let multiplier = node
-                            .child(&EXTENSION)
-                            .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                            .unwrap_or(1.0);
-                        let annual_kwh = MICROWAVE_DEFAULT_ANNUAL_KWH * multiplier;
-                        params.insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
+                    ApplianceTag::Microwave => {
+                        if !params.contains_key("annual_electric_j") {
+                            // ANSI/RESNET 301-2014 §4.2.2.5.2: microwave oven default.
+                            // HPXML Microwave element typically carries RatedAnnualkWh or
+                            // extension/AdjustedAnnualkWh; this arm applies the default only
+                            // when neither is present.
+                            let multiplier = node
+                                .child(&EXTENSION)
+                                .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
+                                .unwrap_or(1.0);
+                            let annual_kwh = MICROWAVE_DEFAULT_ANNUAL_KWH * multiplier;
+                            params
+                                .insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
+                        }
                     }
                     ApplianceTag::Dehumidifier => {
                         if let Some(cap_pints_day) = child_f64(node, &CAPACITY) {
@@ -883,13 +915,34 @@ pub(super) fn resolve_scheduled_loads(
                             params.insert("annual_electric_j".to_string(), json!(kwh * multiplier));
                         }
                     }
-                    _other => {
-                        tracing::warn!(
-                            appliance_tag = tag.name,
-                            "No appliance-specific parameter extraction for this tag; \
-                             only generic fields will be parsed"
-                        );
-                    }
+                }
+
+                // Postcondition: after the explicit-energy and the
+                // appliance-specific formula stages, a non-dehumidifier
+                // appliance must carry some annual energy. Reaching here
+                // means the appliance has neither an explicit energy element
+                // nor a working formula, so it would silently simulate a
+                // zero-load appliance.
+                if !matches!(kind, ApplianceTag::Dehumidifier)
+                    && !params.contains_key("annual_electric_j")
+                    && !params.contains_key("annual_gas_j")
+                {
+                    let system_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
+                    tracing::warn!(
+                        appliance_tag = tag.name,
+                        system_id = %system_id,
+                        "appliance names no annual energy and its formula produced none; \
+                         it will draw zero"
+                    );
+                    warnings.push(Warning::new(
+                        "hpxml",
+                        format!(
+                            "{} `{system_id}`: no annual energy is available (no explicit \
+                             energy element and no applicable formula), so the appliance \
+                             draws zero",
+                            tag.name
+                        ),
+                    ));
                 }
 
                 #[cfg(debug_assertions)]
@@ -1127,15 +1180,13 @@ pub(super) fn resolve_scheduled_loads(
             }
 
             let area_ft2 = match location.as_str() {
+                "interior" | "exterior" => indoor_area_ft2,
                 "garage" => garage_area_ft2,
                 "basement" => foundation_area_ft2,
-                other => {
-                    tracing::warn!(
-                        lighting_location = other,
-                        "Unrecognized lighting location; using indoor floor area"
-                    );
-                    indoor_area_ft2
-                }
+                other => unreachable!(
+                    "lighting location '{other}' passed the name match above, so the \
+                     two matches over the location must agree"
+                ),
             };
             // OCHRE hpxml.py `add_simple_schedule_params(extension, prefix)`:
             // HPXML-provided weekday/weekend fractions and month multipliers
@@ -1220,6 +1271,9 @@ pub(super) fn resolve_scheduled_loads(
             let (name, fuel) = match load_type.as_str() {
                 "tv other" => ("TV", FuelType::Electric),
                 "well pump" => ("Well Pump", FuelType::Electric),
+                // The HPXML enumeration's own catch-all: it maps to MELs by
+                // definition, so it is recognized and silent.
+                "other" => ("MELs", FuelType::Electric),
                 "electric vehicle charging" => {
                     if let Some(annual_j) = child_annual_energy_j(plug) {
                         // Splits the two EV size options from ResStock (matches OCHRE parse_ev).
@@ -1297,6 +1351,13 @@ pub(super) fn resolve_scheduled_loads(
                         plug_load_type = other,
                         "Unrecognized PlugLoadType; treating as miscellaneous electric load (MELs)"
                     );
+                    warnings.push(Warning::new(
+                        "hpxml",
+                        format!(
+                            "PlugLoadType '{other}' is not a recognized HPXML value; \
+                             treating it as miscellaneous electric load (MELs)"
+                        ),
+                    ));
                     ("MELs", FuelType::Electric)
                 }
             };
@@ -1319,11 +1380,21 @@ pub(super) fn resolve_scheduled_loads(
                 "grill" => "Gas Grill",
                 "fireplace" => "Gas Fireplace",
                 "lighting" => "Gas Lighting",
+                // The HPXML enumeration's own catch-all maps to the 'Other'
+                // fuel load, so it is recognized and silent.
+                "other" => "Other",
                 other => {
                     tracing::warn!(
                         fuel_load_type = other,
                         "Unrecognized FuelLoadType; defaulting to 'Other'"
                     );
+                    warnings.push(Warning::new(
+                        "hpxml",
+                        format!(
+                            "FuelLoadType '{other}' is not a recognized HPXML value; \
+                             defaulting to 'Other'"
+                        ),
+                    ));
                     "Other"
                 }
             }
@@ -1341,7 +1412,7 @@ pub(super) fn resolve_scheduled_loads(
     }
 
     // Pools, HotTubs, and Spas — delegated to resolve_pool module.
-    resolve_pool_and_spa_loads(details, defaults, specs)?;
+    resolve_pool_and_spa_loads(details, defaults, specs, warnings)?;
     Ok(())
 }
 
@@ -1349,6 +1420,7 @@ pub(super) fn resolve_ventilation(
     details: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), super::HpxmlError> {
     let Some(vent_fans) = details.path(&[&SYSTEMS, &MECHANICAL_VENTILATION, &VENTILATION_FANS])
     else {
@@ -1378,6 +1450,7 @@ pub(super) fn resolve_ventilation(
         let flow_cfm = child_f64(fan, &RATED_FLOW_RATE);
         let fan_type_str = child_text(fan, &FAN_TYPE);
         let fan_type_lower = fan_type_str.as_deref().unwrap_or("").to_ascii_lowercase();
+        let fan_type_label = fan_type_str.as_deref().unwrap_or("<absent>");
         let flow_m3_s = flow_cfm.map(|cfm| cfm * hares_physics::constants::CFM_TO_M3_S);
         let fan_power_w = if let Some(power_w) = child_f64(fan, &FAN_POWER) {
             Some(power_w)
@@ -1392,6 +1465,13 @@ pub(super) fn resolve_ventilation(
                         fan_type = other,
                         "Unrecognized FanType; defaulting to 0.35 W/CFM (exhaust/supply default)"
                     );
+                    warnings.push(Warning::new(
+                        "hpxml",
+                        format!(
+                            "Ventilation fan type '{fan_type_label}' is not recognized; \
+                             defaulting to 0.35 W/CFM (exhaust/supply default)"
+                        ),
+                    ));
                     0.35
                 }
             };
@@ -1412,6 +1492,13 @@ pub(super) fn resolve_ventilation(
                     fan_type = other,
                     "Unrecognized FanType; defaulting ventilation type to 'hrv'"
                 );
+                warnings.push(Warning::new(
+                    "hpxml",
+                    format!(
+                        "Ventilation fan type '{fan_type_label}' is not recognized; \
+                         defaulting ventilation type to 'hrv'"
+                    ),
+                ));
                 "hrv"
             }
         };
@@ -1619,6 +1706,12 @@ pub(super) fn default_gain_fractions(name: &str, fuel_type: FuelType) -> Option<
         | "Hot Tub Pump" | "Spa Pump" | "Spa Heater" => Some((0.00, 0.00)),
         // OCHRE: gas fireplace → (0.50, 0.10).
         "Gas Fireplace" => Some((0.50, 0.10)),
+        // Equipment whose zone gains are modelled by its own model rather
+        // than a default fraction here: the Occupancy spec carries only the
+        // count and its schedule, and the dehumidifier computes its own
+        // sensible and latent gains. No default applies and no warning is
+        // due.
+        "Occupancy" | "Dehumidifier" => None,
         other => {
             tracing::warn!(
                 equipment_name = other,
@@ -1773,6 +1866,7 @@ fn has_garage_zone(building: &Building) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::building::{Site, Zone, ZoneType, parse_building, parse_xml_document};
+    use super::super::test_support::{captured_debug, captured_warnings};
     use super::super::xml_helpers::assert_reads_xs_boolean;
     use super::*;
     use crate::defaults::DefaultsStore;
@@ -1870,7 +1964,12 @@ mod tests {
     ) -> Result<Vec<EquipmentSpec>, HpxmlError> {
         let building = appliance_test_building(appliances, zones);
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)?;
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )?;
         Ok(specs)
     }
 
@@ -2023,8 +2122,13 @@ mod tests {
             vec![conditioned_zone()],
         );
         let mut specs = Vec::new();
-        let err = resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect_err("an unvented gas dryer has no flue");
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("an unvented gas dryer has no flue");
         assert!(
             matches!(
                 err,
@@ -2103,7 +2207,12 @@ mod tests {
                 ))
                 .expect("xml");
                 let mut specs = Vec::new();
-                resolve_ventilation(&details, &DefaultsStore::empty(), &mut specs)?;
+                resolve_ventilation(
+                    &details,
+                    &DefaultsStore::empty(),
+                    &mut specs,
+                    &mut Vec::new(),
+                )?;
                 Ok(specs.len())
             });
         }
@@ -2238,8 +2347,13 @@ mod tests {
             ..appliance_test_building("", vec![conditioned_zone()])
         };
         let mut specs = Vec::new();
-        let err = resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect_err("an absent NumberofBedrooms must fail the appliance resolve");
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("an absent NumberofBedrooms must fail the appliance resolve");
         assert!(
             err.to_string().contains("NumberofBedrooms"),
             "the error names the required field: {err}"
@@ -2297,8 +2411,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
 
         let occ = specs
             .iter()
@@ -2339,8 +2458,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
 
         let occ = specs
             .iter()
@@ -2379,8 +2503,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        let err = resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect_err("an occupancy entry that names no input is an error, not a skip");
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("an occupancy entry that names no input is an error, not a skip");
         let message = err.to_string();
         assert!(
             message.contains("NumberofResidents"),
@@ -2459,8 +2588,13 @@ mod tests {
 
         let resolve_names = || {
             let mut specs = Vec::new();
-            resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-                .expect("resolve_scheduled_loads");
+            resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut Vec::new(),
+            )
+            .expect("resolve_scheduled_loads");
             specs
                 .into_iter()
                 .filter(|s| s.name.ends_with("Lighting"))
@@ -2488,8 +2622,13 @@ mod tests {
     fn resolve_lighting_specs(xml: &str) -> Vec<EquipmentSpec> {
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
         specs
             .into_iter()
             .filter(|s| s.name.ends_with("Lighting"))
@@ -2982,8 +3121,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
         assert!(
             !specs.iter().any(|s| s.name == "Basement Lighting"),
             "Basement Lighting must not be created for Unfinished Basement"
@@ -3028,8 +3172,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
         assert!(
             specs.iter().any(|s| s.name == "Basement Lighting"),
             "Basement Lighting must be created for Finished Basement"
@@ -3069,8 +3218,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
 
         let fridge = specs
             .iter()
@@ -3120,8 +3274,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
 
         let freezer = specs
             .iter()
@@ -3205,8 +3364,13 @@ mod tests {
         let resolve = |xml: &str| -> BTreeMap<String, f64> {
             let building = parse_building(xml).expect("building should parse");
             let mut specs = Vec::new();
-            resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-                .expect("resolve_scheduled_loads");
+            resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut Vec::new(),
+            )
+            .expect("resolve_scheduled_loads");
             specs
                 .into_iter()
                 .filter_map(|s| {
@@ -3279,8 +3443,13 @@ mod tests {
         "#;
         let building = parse_building(xml).expect("building should parse");
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
         assert!(
             !specs.iter().any(|s| s.name == "Basement Lighting"),
             "Basement Lighting must not be created when no foundation type is specified"
@@ -3368,8 +3537,13 @@ mod tests {
     fn dehumidifier_zone_id_resolves_to_conditioned_zone_not_first_zone() {
         let building = dehumidifier_test_building(vec![foundation_zone(), conditioned_zone()]);
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("resolve_scheduled_loads");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
         let spec = specs
             .iter()
             .find(|s| s.name == DEHUMIDIFIER.name)
@@ -3385,7 +3559,12 @@ mod tests {
     fn dehumidifier_errors_when_no_conditioned_zone_exists() {
         let building = dehumidifier_test_building(vec![foundation_zone()]);
         let mut specs = Vec::new();
-        let result = resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs);
+        let result = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        );
         let err = result.expect_err(
             "a dehumidifier in a building with no conditioned zone must fail resolution",
         );
@@ -3428,8 +3607,13 @@ mod tests {
             vec![conditioned_zone()],
         );
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("appliances resolve");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("appliances resolve");
         let specs = specs;
         let find = |name: &str| specs.iter().find(|s| s.name == name).expect(name);
 
@@ -3481,8 +3665,13 @@ mod tests {
         let building =
             occupancy_test_building(summary, r"<CookingRange/>", vec![conditioned_zone()]);
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("appliances resolve");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("appliances resolve");
         let range = specs
             .iter()
             .find(|s| s.name == "Cooking Range")
@@ -3507,8 +3696,13 @@ mod tests {
         let building =
             occupancy_test_building(summary, "<CookingRange/>", vec![conditioned_zone()]);
         let mut specs = Vec::new();
-        resolve_scheduled_loads(&building, &DefaultsStore::empty(), &mut specs)
-            .expect("appliances resolve");
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("appliances resolve");
         let range = specs
             .iter()
             .find(|s| s.name == "Cooking Range")
@@ -3537,5 +3731,576 @@ mod tests {
         close(adj(Some(3.0), Some("sro"), 3.0), -1.47 + 1.69 * 3.0);
         // No occupants: the raw count stands.
         assert_eq!(adj(None, detached, 3.0), 3.0);
+    }
+
+    /// A building whose `details_xml` is exactly the given fragment, with
+    /// the appliance test's zones: the seam for the load kinds that live
+    /// outside `<Appliances>` (miscellaneous loads, lighting, occupancy).
+    fn building_with_details(details_xml: &str, zones: Vec<Zone>) -> Building {
+        let details = parse_xml_document(details_xml).expect("parse details");
+        let mut building = appliance_test_building("", zones);
+        building.details_xml = details;
+        building
+    }
+
+    /// Resolve a `<BuildingDetails>` fragment and return the specs together
+    /// with the structured warnings the resolve produced.
+    fn resolve_details_with_warnings(
+        details_xml: &str,
+        zones: Vec<Zone>,
+    ) -> (Vec<EquipmentSpec>, Vec<Warning>) {
+        let building = building_with_details(details_xml, zones);
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut warnings,
+        )
+        .expect("the scheduled loads must resolve");
+        (specs, warnings)
+    }
+
+    /// Every appliance whose energy arrives from an explicit element or its
+    /// own standard formula resolves silently. The unresolved-energy diagnostic
+    /// runs only after both energy-resolution stages.
+    #[test]
+    fn explicit_and_formula_derived_appliances_emit_no_warning() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "range with rated energy",
+                "<CookingRange><RatedAnnualkWh>200</RatedAnnualkWh></CookingRange>",
+            ),
+            (
+                "range with annual load",
+                "<CookingRange><Load><Units>kWh/year</Units><Value>200</Value></Load></CookingRange>",
+            ),
+            ("range from formula", "<CookingRange/>"),
+            (
+                "dryer with rated energy",
+                "<ClothesDryer><RatedAnnualkWh>600</RatedAnnualkWh></ClothesDryer>",
+            ),
+            (
+                "dryer with annual load",
+                "<ClothesDryer><Load><Units>kWh/year</Units><Value>600</Value></Load></ClothesDryer>",
+            ),
+            ("dryer from formula", "<ClothesDryer/>"),
+            (
+                "microwave with rated energy",
+                "<Microwave><RatedAnnualkWh>150</RatedAnnualkWh></Microwave>",
+            ),
+            (
+                "microwave with annual load",
+                "<Microwave><Load><Units>kWh/year</Units><Value>150</Value></Load></Microwave>",
+            ),
+            ("microwave from formula", "<Microwave/>"),
+            (
+                "gas range with annual fuel load (therm)",
+                "<CookingRange><FuelType>natural gas</FuelType>\
+                 <Load><Units>therm/year</Units><Value>30</Value></Load></CookingRange>",
+            ),
+            (
+                "gas range with annual fuel load (Btuh)",
+                "<CookingRange><FuelType>natural gas</FuelType>\
+                 <Load><Units>Btuh</Units><Value>100000</Value></Load></CookingRange>",
+            ),
+            (
+                "gas dryer with annual fuel load (therm)",
+                "<ClothesDryer><FuelType>natural gas</FuelType>\
+                 <Load><Units>therm/year</Units><Value>30</Value></Load></ClothesDryer>",
+            ),
+            (
+                "washer with annual electric load",
+                "<ClothesWasher><Load><Units>kWh/year</Units><Value>400</Value></Load></ClothesWasher>",
+            ),
+            (
+                "washer with annual fuel load",
+                "<ClothesWasher><Load><Units>therm/year</Units><Value>30</Value></Load></ClothesWasher>",
+            ),
+            (
+                "dishwasher with annual electric load",
+                "<Dishwasher><Load><Units>kWh/year</Units><Value>400</Value></Load></Dishwasher>",
+            ),
+            (
+                "dishwasher with annual fuel load",
+                "<Dishwasher><Load><Units>therm/year</Units><Value>30</Value></Load></Dishwasher>",
+            ),
+        ];
+        for (case, appliance) in cases {
+            let mut specs = Vec::new();
+            let mut warnings = Vec::new();
+            let log = captured_warnings(|| {
+                let building = building_with_details(
+                    &format!(
+                        "<BuildingDetails>\
+                         <BuildingSummary><BuildingConstruction>\
+                         <NumberofBedrooms>3</NumberofBedrooms>\
+                         </BuildingConstruction></BuildingSummary>\
+                         <Appliances>{appliance}</Appliances></BuildingDetails>"
+                    ),
+                    vec![conditioned_zone()],
+                );
+                resolve_scheduled_loads(
+                    &building,
+                    &DefaultsStore::empty(),
+                    &mut specs,
+                    &mut warnings,
+                )
+                .expect("the appliance must resolve");
+            });
+            assert!(
+                !specs.is_empty(),
+                "{case}: the appliance must still resolve to a spec"
+            );
+            assert!(
+                warnings.is_empty(),
+                "{case}: an explicit or formula-derived appliance must not emit a structured warning, got {warnings:?}"
+            );
+            assert!(
+                log.is_empty(),
+                "{case}: a valid appliance must not log a warning, got:\n{log}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_appliance_unqualified_annual_load_remains_explicit_energy() {
+        for (name, element) in [
+            ("Clothes Washer", "ClothesWasher"),
+            ("Dishwasher", "Dishwasher"),
+        ] {
+            let (specs, warnings) = resolve_details_with_warnings(
+                &format!(
+                    "<BuildingDetails>\
+                     <BuildingSummary><BuildingConstruction>\
+                     <NumberofBedrooms>3</NumberofBedrooms>\
+                     </BuildingConstruction></BuildingSummary>\
+                     <Appliances><{element}>\
+                     <Load><Value>400</Value></Load>\
+                     </{element}></Appliances></BuildingDetails>"
+                ),
+                vec![conditioned_zone()],
+            );
+            let spec = specs.iter().find(|s| s.name == *name).expect(name);
+            assert_eq!(param(spec, "annual_electric_j"), Some(400.0 * 3.6e6));
+            assert!(warnings.is_empty(), "{name}: got {warnings:?}");
+        }
+    }
+
+    /// An explicit electric annual Load remains subject to the appliance's
+    /// UsageMultiplier, just like the formula-derived energy.
+    #[test]
+    fn wet_appliance_annual_load_respects_usage_multiplier() {
+        for (name, element) in [
+            ("Clothes Washer", "ClothesWasher"),
+            ("Dishwasher", "Dishwasher"),
+        ] {
+            for units in ["<Units>kWh/year</Units>", ""] {
+                let (specs, warnings) = resolve_details_with_warnings(
+                    &format!(
+                        "<BuildingDetails>\
+                         <BuildingSummary><BuildingConstruction>\
+                         <NumberofBedrooms>3</NumberofBedrooms>\
+                         </BuildingConstruction></BuildingSummary>\
+                         <Appliances><{element}>\
+                         <Load>{units}<Value>400</Value></Load>\
+                         <extension><UsageMultiplier>2</UsageMultiplier></extension>\
+                         </{element}></Appliances></BuildingDetails>"
+                    ),
+                    vec![conditioned_zone()],
+                );
+                let spec = specs.iter().find(|s| s.name == *name).expect(name);
+                assert_eq!(
+                    param(spec, "annual_electric_j"),
+                    Some(800.0 * 3.6e6),
+                    "{name}: the explicit annual energy must take the usage multiplier"
+                );
+                assert!(warnings.is_empty(), "{name}: got {warnings:?}");
+            }
+        }
+    }
+
+    /// A home with zero residents has no wet-appliance energy, including
+    /// when the appliance declares an explicit annual Load.
+    #[test]
+    fn wet_appliance_annual_load_is_zero_without_residents() {
+        for (name, element) in [
+            ("Clothes Washer", "ClothesWasher"),
+            ("Dishwasher", "Dishwasher"),
+        ] {
+            for units in ["<Units>kWh/year</Units>", ""] {
+                let (specs, warnings) = resolve_details_with_warnings(
+                    &format!(
+                        "<BuildingDetails>\
+                         <BuildingSummary>\
+                         <BuildingOccupancy><NumberofResidents>0</NumberofResidents></BuildingOccupancy>\
+                         <BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>\
+                         </BuildingSummary>\
+                         <Appliances><{element}>\
+                         <Load>{units}<Value>400</Value></Load>\
+                         </{element}></Appliances></BuildingDetails>"
+                    ),
+                    vec![conditioned_zone()],
+                );
+                let spec = specs.iter().find(|s| s.name == *name).expect(name);
+                assert_eq!(
+                    param(spec, "annual_electric_j"),
+                    Some(0.0),
+                    "{name}: zero residents must zero an explicit annual load too"
+                );
+                assert!(warnings.is_empty(), "{name}: got {warnings:?}");
+            }
+        }
+    }
+
+    /// A fuel annual `Load` on an appliance lands in `annual_gas_j` (not
+    /// `annual_electric_j`), proving the carrier dispatch is wired to the
+    /// right key and not merely silent.
+    #[test]
+    fn annual_fuel_load_appliances_use_the_gas_energy_key() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("Cooking Range", "CookingRange", "therm/year"),
+            ("Cooking Range", "CookingRange", "Btuh"),
+            ("Clothes Dryer", "ClothesDryer", "therm/year"),
+        ];
+        for (name, element, units) in cases {
+            let (specs, warnings) = resolve_details_with_warnings(
+                &format!(
+                    "<BuildingDetails>\
+                     <BuildingSummary><BuildingConstruction>\
+                     <NumberofBedrooms>3</NumberofBedrooms>\
+                     </BuildingConstruction></BuildingSummary>\
+                     <Appliances><{element}><FuelType>natural gas</FuelType>\
+                     <Load><Units>{units}</Units><Value>30</Value></Load>\
+                     </{element}></Appliances></BuildingDetails>"
+                ),
+                vec![conditioned_zone()],
+            );
+            let spec = specs.iter().find(|s| s.name == *name).expect(name);
+            assert!(param(spec, "annual_gas_j").is_some(), "{name} {units}");
+            assert!(
+                param(spec, "annual_electric_j").is_none(),
+                "{name} {units}: a fuel load must not land in the electric key"
+            );
+            assert!(warnings.is_empty(), "{name} {units}: got {warnings:?}");
+        }
+    }
+
+    /// A genuinely unknown annual `Load` unit is not a supported carrier:
+    /// the dispatcher warns once and the appliance still falls through to
+    /// its own formula, so only the unit warning is emitted.
+    #[test]
+    fn unknown_annual_load_unit_still_warns() {
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            let building = building_with_details(
+                "<BuildingDetails>\
+                 <BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms>\
+                 </BuildingConstruction></BuildingSummary>\
+                 <Appliances><CookingRange>\
+                 <Load><Units>gigajoules</Units><Value>30</Value></Load>\
+                 </CookingRange></Appliances></BuildingDetails>",
+                vec![conditioned_zone()],
+            );
+            resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("the appliance must still resolve");
+        });
+        let range = specs
+            .iter()
+            .find(|s| s.name == "Cooking Range")
+            .expect("Cooking Range spec");
+        assert!(
+            param(range, "annual_electric_j").is_some(),
+            "the formula must still supply the energy"
+        );
+        assert!(warnings.is_empty(), "got {warnings:?}");
+        assert_eq!(
+            log.matches("Unrecognized annual load energy unit").count(),
+            1,
+            "a genuinely unknown unit warns exactly once, got:\n{log}"
+        );
+    }
+
+    /// The dehumidifier resolves silently: it carries no gain-fraction
+    /// parameters and computes its own sensible and latent gains, so the
+    /// unregistered-equipment diagnostic does not apply.
+    #[test]
+    fn dehumidifier_emits_no_warning() {
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            let building = building_with_details(
+                "<BuildingDetails>\
+                 <BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms>\
+                 </BuildingConstruction></BuildingSummary>\
+                 <Appliances><Dehumidifier><Capacity>70</Capacity></Dehumidifier></Appliances>\
+                 </BuildingDetails>",
+                vec![conditioned_zone()],
+            );
+            resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("the dehumidifier must resolve");
+        });
+        assert!(specs.iter().any(|s| s.name == "Dehumidifier"));
+        assert!(warnings.is_empty(), "got {warnings:?}");
+        assert!(
+            log.is_empty(),
+            "the dehumidifier models its own gains, got:\n{log}"
+        );
+    }
+
+    /// `n_bedrooms + 1` is the standard ANSI/RESNET derivation for an input
+    /// that omits `NumberofResidents`, so it logs at DEBUG without warning.
+    #[test]
+    fn bedroom_derived_occupancy_emits_no_warning() {
+        let occupancy = "<BuildingOccupancy><extension>\
+            <WeekdayScheduleFractions>0.1,0.1,0.1,0.1,0.1,0.1,0.4,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.4,0.4,0.2,0.1</WeekdayScheduleFractions>\
+            </extension></BuildingOccupancy>";
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_debug(|| {
+            let building = building_with_details(
+                &format!(
+                    "<BuildingDetails><BuildingSummary>{occupancy}\
+                     <BuildingConstruction><NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction>\
+                     </BuildingSummary></BuildingDetails>"
+                ),
+                vec![conditioned_zone()],
+            );
+            resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("occupancy resolves");
+        });
+        let occ = specs
+            .iter()
+            .find(|s| s.name == "Occupancy")
+            .expect("Occupancy spec");
+        assert_eq!(param(occ, "number_of_occupants"), Some(4.0));
+        assert!(
+            warnings.is_empty(),
+            "the bedroom-derived occupant count is routine, got {warnings:?}"
+        );
+        assert!(
+            log.contains("DEBUG") && log.contains("derived occupant count"),
+            "the standard derivation must remain observable at DEBUG, got:\n{log}"
+        );
+        assert!(
+            !log.contains(" WARN ") && !log.contains(" ERROR "),
+            "the bedroom-derived occupant count and the Occupancy gain lookup are routine, got:\n{log}"
+        );
+    }
+
+    /// With neither `NumberofResidents` nor `NumberofBedrooms` the resolver
+    /// falls back to the hardcoded three occupants, and that substitution is
+    /// surfaced as a structured warning rather than a tracing line alone.
+    #[test]
+    fn occupancy_without_residents_or_bedrooms_warns_about_the_three_occupant_default() {
+        let occupancy = "<BuildingOccupancy><extension>\
+            <WeekdayScheduleFractions>0.1,0.1,0.1,0.1,0.1,0.1,0.4,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.4,0.4,0.2,0.1</WeekdayScheduleFractions>\
+            </extension></BuildingOccupancy>";
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            (specs, warnings) = resolve_details_with_warnings(
+                &format!(
+                    "<BuildingDetails><BuildingSummary>{occupancy}</BuildingSummary></BuildingDetails>"
+                ),
+                vec![conditioned_zone()],
+            );
+        });
+        let occ = specs
+            .iter()
+            .find(|s| s.name == "Occupancy")
+            .expect("Occupancy spec");
+        assert_eq!(param(occ, "number_of_occupants"), Some(3.0));
+        assert_eq!(warnings.len(), 1, "got {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "hpxml");
+        assert!(
+            warnings[0].message.contains("3 occupants"),
+            "the warning must name the default, got: {}",
+            warnings[0].message
+        );
+        assert!(
+            log.contains(" WARN ") && log.contains("defaulting to 3 occupants"),
+            "the recoverable fallback must log at WARN, got:\n{log}"
+        );
+        assert!(
+            !log.contains(" ERROR "),
+            "construction continues, so the fallback must not log at ERROR, got:\n{log}"
+        );
+    }
+
+    /// An unrecognized `PlugLoadType` is a genuine fallback to MELs and
+    /// carries a structured warning; the enumeration's own `other` value is
+    /// recognized and silent.
+    #[test]
+    fn unrecognized_plug_load_type_warns_and_falls_back_to_mels() {
+        let (specs, warnings) = resolve_details_with_warnings(
+            "<BuildingDetails><MiscLoads><PlugLoad>\
+             <PlugLoadType>gaming console</PlugLoadType></PlugLoad></MiscLoads></BuildingDetails>",
+            vec![conditioned_zone()],
+        );
+        assert!(specs.iter().any(|s| s.name == "MELs"));
+        assert_eq!(warnings.len(), 1, "got {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "hpxml");
+        assert!(
+            warnings[0].message.contains("gaming console"),
+            "the warning must name the value, got: {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn plug_load_type_other_is_recognized_and_silent() {
+        let (specs, warnings) = resolve_details_with_warnings(
+            "<BuildingDetails><MiscLoads><PlugLoad>\
+             <PlugLoadType>other</PlugLoadType></PlugLoad></MiscLoads></BuildingDetails>",
+            vec![conditioned_zone()],
+        );
+        assert!(specs.iter().any(|s| s.name == "MELs"));
+        assert!(warnings.is_empty(), "got {warnings:?}");
+    }
+
+    /// An unrecognized `FuelLoadType` is a genuine fallback to `Other` and
+    /// carries a structured warning; the enumeration's own `other` value is
+    /// recognized and silent.
+    #[test]
+    fn unrecognized_fuel_load_type_warns_and_falls_back_to_other() {
+        let (specs, warnings) = resolve_details_with_warnings(
+            "<BuildingDetails><MiscLoads><FuelLoad>\
+             <FuelLoadType>charcoal</FuelLoadType></FuelLoad></MiscLoads></BuildingDetails>",
+            vec![conditioned_zone()],
+        );
+        assert!(specs.iter().any(|s| s.name == "Other"));
+        assert_eq!(warnings.len(), 1, "got {warnings:?}");
+        assert_eq!(warnings[0].source.as_ref(), "hpxml");
+        assert!(
+            warnings[0].message.contains("charcoal"),
+            "the warning must name the value, got: {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn fuel_load_type_other_is_recognized_and_silent() {
+        let (specs, warnings) = resolve_details_with_warnings(
+            "<BuildingDetails><MiscLoads><FuelLoad>\
+             <FuelLoadType>other</FuelLoadType></FuelLoad></MiscLoads></BuildingDetails>",
+            vec![conditioned_zone()],
+        );
+        assert!(specs.iter().any(|s| s.name == "Other"));
+        assert!(warnings.is_empty(), "got {warnings:?}");
+    }
+
+    /// Interior and exterior lighting take the indoor floor area without a
+    /// warning. The location was validated above, so the fallback is unreachable.
+    #[test]
+    fn interior_and_exterior_lighting_emit_no_warning() {
+        let mut zone = conditioned_zone();
+        zone.floor_area_m2 = Some(100.0);
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            let building = building_with_details(
+                "<BuildingDetails><Lighting>\
+                 <LightingGroup><Location>interior</Location>\
+                 <LightingType><LightEmittingDiode/></LightingType>\
+                 <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation></LightingGroup>\
+                 <LightingGroup><Location>exterior</Location>\
+                 <LightingType><LightEmittingDiode/></LightingType>\
+                 <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation></LightingGroup>\
+                 </Lighting></BuildingDetails>",
+                vec![zone],
+            );
+            resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("lighting resolves");
+        });
+        assert!(specs.iter().any(|s| s.name == "Indoor Lighting"));
+        assert!(specs.iter().any(|s| s.name == "Exterior Lighting"));
+        assert!(warnings.is_empty(), "got {warnings:?}");
+        assert!(
+            log.is_empty(),
+            "interior and exterior lighting are recognized locations, got:\n{log}"
+        );
+    }
+
+    /// Resolve ventilation fans from a `BuildingDetails` fragment and return
+    /// the specs, structured warnings, and WARN-level trace it produced.
+    fn resolve_ventilation_with_warnings(fans: &str) -> (Vec<EquipmentSpec>, Vec<Warning>, String) {
+        let details = parse_xml_document(&format!(
+            "<BuildingDetails><Systems><MechanicalVentilation><VentilationFans>\
+             {fans}</VentilationFans></MechanicalVentilation></Systems></BuildingDetails>"
+        ))
+        .expect("parse ventilation details");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let log = captured_warnings(|| {
+            resolve_ventilation(&details, &DefaultsStore::empty(), &mut specs, &mut warnings)
+                .expect("the ventilation fans must resolve");
+        });
+        (specs, warnings, log)
+    }
+
+    /// An unrecognized `FanType` is a genuine fallback: the missing power
+    /// default and the missing ventilation type each surface a structured
+    /// warning alongside the tracing line.
+    #[test]
+    fn unrecognized_fan_type_warns_for_both_fallbacks() {
+        let (specs, warnings, log) = resolve_ventilation_with_warnings(
+            "<VentilationFan>\
+             <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>\
+             <FanType>swamp cooler</FanType><RatedFlowRate>50</RatedFlowRate>\
+             </VentilationFan>",
+        );
+        assert_eq!(specs.len(), 1, "the fan must still resolve");
+        assert_eq!(warnings.len(), 2, "got {warnings:?}");
+        assert!(warnings.iter().all(|w| w.source.as_ref() == "hpxml"));
+        assert!(
+            warnings.iter().any(|w| w.message.contains("0.35 W/CFM")),
+            "one warning must name the power default, got {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.message.contains("'hrv'")),
+            "one warning must name the ventilation-type default, got {warnings:?}"
+        );
+        assert!(
+            log.contains("0.35 W/CFM") && log.contains("defaulting ventilation type to 'hrv'"),
+            "both fallbacks must also reach tracing, got:\n{log}"
+        );
+    }
+
+    #[test]
+    fn recognized_fan_type_emits_no_warning() {
+        let (specs, warnings, log) = resolve_ventilation_with_warnings(
+            "<VentilationFan>\
+             <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>\
+             <FanType>exhaust only</FanType><RatedFlowRate>50</RatedFlowRate>\
+             </VentilationFan>",
+        );
+        assert_eq!(specs.len(), 1);
+        assert!(warnings.is_empty(), "got {warnings:?}");
+        assert!(log.is_empty(), "a recognized fan stays silent, got:\n{log}");
     }
 }
