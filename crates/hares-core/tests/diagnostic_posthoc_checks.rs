@@ -290,51 +290,9 @@ fn no_violations_when_everything_is_in_range() {
 
 // ── Integration test: end-to-end wiring of post-hoc checks in Dwelling ───────
 
-/// A minimal tracing subscriber that counts the events whose message
-/// carries the needle, so a test can observe the post-hoc checks' findings.
-struct CountingSubscriber {
-    needle: &'static str,
-    count: std::sync::atomic::AtomicUsize,
-}
-
-struct MessageVisitor(String);
-
-impl tracing::field::Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        }
-    }
-}
-
-impl tracing::Subscriber for CountingSubscriber {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut visitor = MessageVisitor(String::new());
-        event.record(&mut visitor);
-        if visitor.0.contains(self.needle) {
-            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
-        id.clone()
-    }
-}
-
-impl CountingSubscriber {
-    fn count(&self) -> usize {
-        self.count.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
+#[path = "../../../tests/support/tracing_capture.rs"]
+mod tracing_capture;
+use tracing_capture::WarningCapture;
 
 /// Verifies the post-hoc checks' wiring: a run that requests the
 /// diagnostics runs the checks at end of run and their findings surface as
@@ -343,8 +301,6 @@ impl CountingSubscriber {
 /// variable).
 #[test]
 fn posthoc_checks_run_only_when_the_diagnostics_are_requested() {
-    use std::sync::Arc;
-
     // Synthetic TOML with a gas furnace in very cold weather.  The furnace
     // capacity is 5 kBtu/h (≈ 1.47 kW), outdoor temp is -20°C, and the
     // building has moderate insulation (R=2.8 m²K/W).  This combination
@@ -406,10 +362,7 @@ occupancy = 0.0
     // The requested run: the checks run, their findings surface as
     // warnings, and the frame carries the diagnostics columns.
     let requested = tempfile::tempdir().expect("temp dir");
-    let subscriber = Arc::new(CountingSubscriber {
-        needle: "diagnostic:",
-        count: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let subscriber = WarningCapture::new("diagnostic:");
     {
         let guard = tracing::subscriber::set_default(subscriber.clone());
         let dwelling = run(true, &requested);
@@ -431,10 +384,7 @@ occupancy = 0.0
     // The unrequested run: the checks never run, no diagnostics column is
     // recorded.
     let plain = tempfile::tempdir().expect("temp dir");
-    let subscriber = Arc::new(CountingSubscriber {
-        needle: "diagnostic:",
-        count: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let subscriber = WarningCapture::new("diagnostic:");
     {
         let guard = tracing::subscriber::set_default(subscriber.clone());
         let dwelling = run(false, &plain);

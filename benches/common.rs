@@ -56,14 +56,28 @@ pub fn write_schedule_csv(path: &PathBuf) {
     // columns, so the HVAC setpoints come from the HPXML's own profiles.
     // The shipped defaults directory supplies the lighting and plug-load
     // profiles the file omits.
-    let rows = [
-        "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,hot_water_clothes_washer,hot_water_dishwasher",
-        "2021-01-01T00:00:00-07:00,0.10,0.0,0.0,0.0,0.1,0.0",
-        "2021-01-01T00:15:00-07:00,0.20,0.5,0.0,0.0,0.2,0.0",
-        "2021-01-01T00:30:00-07:00,0.15,0.5,0.3,0.0,0.15,0.3",
-        "2021-01-01T00:45:00-07:00,0.12,0.0,0.0,0.6,0.12,0.0",
-    ]
-    .join("\n");
+    //
+    // One full day at 15 min: the benches' 24 h runs are covered, so the
+    // explicit schedule raises no coverage warning.
+    const PATTERN: [&str; 4] = [
+        "0.10,0.0,0.0,0.0,0.1,0.0",
+        "0.20,0.5,0.0,0.0,0.2,0.0",
+        "0.15,0.5,0.3,0.0,0.15,0.3",
+        "0.12,0.0,0.0,0.6,0.12,0.0",
+    ];
+    let mut rows = String::from(
+        "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
+         hot_water_clothes_washer,hot_water_dishwasher\n",
+    );
+    for step in 0..96 {
+        let minutes = step * 15;
+        rows.push_str(&format!(
+            "2021-01-01T{:02}:{:02}:00-07:00,{}\n",
+            minutes / 60,
+            minutes % 60,
+            PATTERN[step % PATTERN.len()]
+        ));
+    }
     fs::write(path, rows).expect("failed to write schedule fixture");
 }
 

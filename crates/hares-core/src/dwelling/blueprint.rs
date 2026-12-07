@@ -154,7 +154,13 @@ impl DwellingBlueprint {
     /// [`HaresError`] when the assembly fails, naming the cause the build
     /// names.
     pub fn validate(self: &Arc<Self>) -> Result<ResolvedModel, HaresError> {
-        let dwelling = self.assemble_for_readback()?;
+        let mut dwelling = self.assemble_for_readback()?;
+        // The successful read-back emits the assembly's accumulated warnings
+        // (the `Err` path already does), so an uncovered explicit schedule
+        // surfaces its "schedule" warning even when validation succeeds.
+        for entry in dwelling.take_warnings() {
+            tracing::warn!("{entry}");
+        }
         Ok(dwelling.into_resolved_model())
     }
 

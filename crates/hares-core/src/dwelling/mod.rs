@@ -2256,6 +2256,18 @@ fn assemble_from_blueprint_with_seed(
     )
     .map_err(|err| HaresError::Io(format!("environment initialization failed: {err}")))?;
 
+    // The explicitly timestamped schedule's coverage of the production run:
+    // a file that cannot cover [local_start, local_start + duration) is
+    // addressed cyclically from its first timestamp and wraps, which the
+    // caller must see once. Warm-up's Day-1 replay is excluded: it replays
+    // the run's first day, already inside this interval.
+    if let Some(warning) = bp
+        .resampled_schedule
+        .coverage_warning(local_start, local_start + config.sim_config.duration)
+    {
+        warnings.push_warning(warning);
+    }
+
     // Reused scratch for the per-equipment drains below and in the step
     // loop: a step in which no equipment warns allocates nothing.
     let mut init_warning_scratch: Vec<Warning> = Vec::new();

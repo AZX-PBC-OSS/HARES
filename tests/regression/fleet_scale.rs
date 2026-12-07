@@ -57,7 +57,10 @@ pub fn run_fleet_scale_check() -> Result<(), Vec<String>> {
             hares_fleet::HomeStatus::Failed(reason) => {
                 failures.push(format!("home {} failed: {reason}", home.bldg_id));
             }
-            status => {
+            hares_fleet::HomeStatus::Degraded(reason) => {
+                failures.push(format!("home {} degraded: {reason}", home.bldg_id));
+            }
+            hares_fleet::HomeStatus::Ok => {
                 if inspected < 5 {
                     let total = home
                         .metrics
@@ -66,7 +69,7 @@ pub fn run_fleet_scale_check() -> Result<(), Vec<String>> {
                     match total {
                         Some(total) if total > 0.0 && total.is_finite() => {}
                         Some(total) => failures.push(format!(
-                            "home[{}] {status:?} but net_energy_kwh={total} (expected > 0.0)",
+                            "home[{}] has net_energy_kwh={total} (expected > 0.0)",
                             home.bldg_id
                         )),
                         None => {}
