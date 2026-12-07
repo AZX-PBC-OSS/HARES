@@ -936,6 +936,45 @@ impl DefaultsStore {
             })
     }
 
+    /// Whether the multispeed CSV carries any rows at all.
+    ///
+    /// A caller that missed the requested kind uses this to tell a genuine
+    /// cross-kind or speed-count refusal (the table is loaded and a different
+    /// row was needed, including for an equipment family the CSV does not
+    /// cover at all) from the synthetic empty store, where no defaults are
+    /// consulted and the HPXML-derived speed stands.
+    #[must_use]
+    pub fn hvac_multispeed_has_data(&self) -> bool {
+        !self.hvac_multispeed.is_empty()
+    }
+
+    /// The efficiency kinds the multispeed CSV carries for one
+    /// `(equipment_type, number_of_speeds)` pair, sorted and deduplicated.
+    ///
+    /// A caller whose requested kind found no row reports these so the
+    /// operator can see which unit the equipment must be rated in; the
+    /// lookup itself never substitutes a different kind.
+    #[must_use]
+    pub fn hvac_multispeed_available_kinds(
+        &self,
+        equipment_type: &str,
+        number_of_speeds: usize,
+    ) -> Vec<&str> {
+        let eq_key = normalize_equipment_key(equipment_type);
+        let mut kinds: Vec<&str> = self
+            .hvac_multispeed
+            .iter()
+            .filter(|row| {
+                normalize_equipment_key(&row.hvac_name) == eq_key
+                    && row.number_of_speeds == number_of_speeds
+            })
+            .map(|row| row.efficiency_kind.as_str())
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
     /// Look up generic defaults for a category and equipment type.
     #[must_use]
     pub fn equipment_defaults(
@@ -3010,6 +3049,48 @@ ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748,1.0,1.0,3.99889,0.71597,0.72878\n",
         assert_eq!(row.capacity_ratios, vec![0.72, 1.0]);
         assert_eq!(row.cops, vec![4.33748, 3.99889]);
         assert_eq!(row.shrs, vec![0.71597, 0.72878]);
+    }
+
+    #[test]
+    fn multispeed_available_kinds_are_sorted_and_deduplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        write_loadable_tree(dir.path());
+        write_complete_ev_mapping(dir.path());
+        std::fs::write(
+            dir.path().join("HVAC Multispeed Parameters.csv"),
+            "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1\n\
+ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748\n\
+ASHP Cooler,17.0 SEER,2,0.72,0.86,4.64342\n\
+ASHP Cooler,16.0 EER,2,0.72,0.86,4.33748\n\
+ASHP Cooler,20.0 SEER,4,0.36,0.42,4.5\n\
+ASHP Heater,9.0 HSPF,2,0.72,0.86,4.3\n",
+        )
+        .unwrap();
+
+        let store = DefaultsStore::load(dir.path()).expect("load defaults");
+        assert_eq!(
+            store.hvac_multispeed_available_kinds("ASHP Cooler", 2),
+            vec!["EER", "SEER"],
+            "kinds are sorted and deduplicated for the requested speed count"
+        );
+        assert_eq!(
+            store.hvac_multispeed_available_kinds("ASHP Cooler", 4),
+            vec!["SEER"]
+        );
+        assert!(
+            store
+                .hvac_multispeed_available_kinds("ASHP Heater", 4)
+                .is_empty(),
+            "an equipment with no rows for the speed count has no kinds"
+        );
+        assert!(
+            store.hvac_multispeed_has_data(),
+            "a store with rows has multi-speed data"
+        );
+        assert!(
+            !DefaultsStore::empty().hvac_multispeed_has_data(),
+            "the empty store has no multi-speed data"
+        );
     }
 
     #[test]

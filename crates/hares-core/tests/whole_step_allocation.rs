@@ -49,15 +49,15 @@
 //! - the June SelfConsumption window (the same dwelling, the battery's
 //!   BMS in `SelfConsumption`, three warm-in days then the fourth
 //!   day asserted, the SHR registration and the first cooling step
-//!   landed in the warm-in) pins the BMS's decision transitions and
-//!   the cooling run's first-step clamp record: the cooling equipment's
-//!   SHR write runs in the window's steady state (twenty cooling
-//!   steps, zero each);
+//!   landed in the warm-in) pins the BMS's decision transitions; the
+//!   cooling equipment's SHR write runs in the window's steady state
+//!   (twenty cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
 //!   water heater, three warm-in days then the fourth day asserted)
-//!   pins the gas water heater's steady state (the burner and pilot
-//!   fire every window step, zero each) and the same cooling-start
-//!   clamp record (the minisplit cools through the window).
+//!   pins zero: the gas water heater's steady state (the burner and
+//!   pilot fire every window step, zero each) and the minisplit's
+//!   cooling steps, whose resolved per-stage curves keep the curve-index
+//!   clamp from firing (so no clamp-source record is written).
 //!
 //! The census (the profiling instrument at this commit, three runs per
 //! fixture, identical per run): consumer_shape_900s carries 315
@@ -243,16 +243,16 @@ fn one_whole_step_between_the_reads_allocates_exactly_the_named_bound() {
 }
 
 /// The June `SelfConsumption` window: after the warm-in, which now runs
-/// 480 steps so the cooling run's first step (its SHR registration and
-/// its clamp record land there) stays behind it, the window's 96 steps
+/// 480 steps so the cooling run's first step (its SHR registration)
+/// stays behind it, the window's 96 steps
 /// allocate exactly eight, and each one is named.
 ///
-/// The eight: the BMS's `SelfConsumption` decision transitions across
+/// The eight are the BMS's `SelfConsumption` decision transitions across
 /// the window (the decide/re-evaluation content-change writes; the
 /// count is this window's own, the days moved when the warm-in
-/// lengthened past the cooling run's first step) and the singles' 2-alloc
-/// decide/re-evaluation pairs. The window's cooling steps (the SHR
-/// telemetry write's steady state) allocate exactly zero each.
+/// lengthened past the cooling run's first step). The window's cooling
+/// steps (the SHR telemetry write's steady state) allocate exactly zero
+/// each.
 #[test]
 fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     let mut dwelling = june_selfconsumption_dwelling();
@@ -267,39 +267,40 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
         "the June SelfConsumption window allocated {} times over the 96 \\
          steps after the warm-in: the named events are the BMS's decision \\
          transitions (the window's decide/re-evaluation content-change \\
-         writes) and the cooling run's first-step clamp record (its SHR \\
-         registration's fill); anything else moves this bound and must be \\
-         named",
+         writes); anything else moves this bound and must be named",
         after - before,
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (480 steps, past
-/// the cooling run's first step), the window's 96 steps allocate exactly
-/// two, the cooling run's clamp record (the step's clamp-source drain:
-/// the source list's fill and the source's name; the cooling run's own
-/// first step's SHR registration sits in the warm-in under the corrected
-/// film regime, where it used to land in this window). The gas water
-/// heater fires every window step (the pilot's standby draw, the
-/// morning burner) and allocates exactly zero each: the heat-injection
-/// scratch is the equipment's persistent buffer. The minisplit's
-/// cooling steps — the SHR write's steady state, twenty-four of them —
-/// allocate exactly zero each.
+/// The June gas-water-heater window: after the warm-in (360 steps), the
+/// window's 96 steps allocate exactly zero. The gas water heater fires
+/// every window step (the pilot's standby draw, the morning burner) and
+/// allocates exactly zero each: the heat-injection scratch is the
+/// equipment's persistent buffer. The minisplit's cooling steps (the SHR
+/// write's steady state, twenty-four of them) allocate exactly zero each,
+/// and its resolved per-stage curves keep the curve-index clamp from
+/// firing, so no clamp-source record is written.
 #[test]
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
     let mut step_result = StepResult::default();
     step_n(&mut dwelling, &mut step_result, 360, "warm-in");
+    let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     step_n(&mut dwelling, &mut step_result, 96, "asserted");
     let after = thread_allocations().expect("the counting allocator is installed");
     assert_eq!(
+        dwelling.health().curve_index_clamps - clamps_before,
+        0,
+        "the June minisplit window must not clamp any per-stage curve index"
+    );
+    assert_eq!(
         after - before,
-        2,
+        0,
         "the June gas-water-heater window allocated {} times over the 96 \
-         steps after the three-day warm-in: the named event is the cooling \
-         run's first-step clamp record; anything else moves this bound \
-         and must be named",
+         steps after the three-day warm-in: the minisplit's resolved \
+         per-stage curves must keep the cooling run's curve-index clamp \
+         from firing; anything else moves this bound and must be named",
         after - before,
     );
 }

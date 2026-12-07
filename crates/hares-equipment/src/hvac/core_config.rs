@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::EquipmentConfig;
 use crate::config::ConfigPayload;
 
-use super::hvac_core::DEFAULT_BIQUADRATIC_COEFFS;
+use super::hvac_core::{DEFAULT_BIQUADRATIC_COEFFS, HvacEquipmentType};
 use super::speed_control::SpeedControlMode;
 
 /// Serde default for `number_of_speeds` fields across all HVAC config structs.
@@ -170,6 +170,68 @@ pub(super) fn extract_text<'a>(config: &'a EquipmentConfig, key: &str) -> Option
         .or_else(|| typed_value(config, key).and_then(serde_json::Value::as_str))
 }
 
+/// Read a curve string from `key`, reading `ConfigPayload::Raw` and
+/// `ConfigPayload::Typed` identically in every build. The resolver writes
+/// curve fields as typed JSON strings; custom-equipment configs carry them
+/// as raw text values, and both must reach the shared curve loaders.
+///
+/// This sits here rather than inside any `init*` body so
+/// `make check-no-magic-config` (which scans built-in init bodies for raw
+/// config accessors) stays green.
+pub(super) fn curve_text<'a>(config: &'a EquipmentConfig, key: &str) -> Option<&'a str> {
+    config
+        .get_str(key)
+        .or_else(|| typed_value(config, key).and_then(serde_json::Value::as_str))
+}
+
+/// The stage count an explicit typed capacity table or mini-split expansion
+/// establishes before the equipment wrapper initializes it. A custom ladder,
+/// rather than the declared variable-speed count, is the curve-count contract
+/// when a non-empty table is present. Empty stage arrays are ignored so they
+/// fall through to the owning validator instead of reporting zero speeds early.
+/// Mini-split heaters expand an absent or single-entry table to four stages,
+/// matching `HeatPumpHeaterCore::init`.
+pub(super) fn configured_curve_stage_count(
+    config: &EquipmentConfig,
+    equipment_type: HvacEquipmentType,
+    fallback: usize,
+) -> usize {
+    if equipment_type == HvacEquipmentType::Other {
+        return fallback;
+    }
+    let keys: &[&str] = if equipment_type.is_heating() {
+        &["stage_heating_capacities_w"]
+    } else {
+        &["stage_cooling_capacities_w", "stage_capacities_w"]
+    };
+    let explicit_len = keys
+        .iter()
+        .find_map(|key| {
+            typed_value(config, key)
+                .and_then(serde_json::Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+        .map(Vec::len);
+    let is_mini_split = matches!(
+        equipment_type,
+        HvacEquipmentType::MiniSplitHeat | HvacEquipmentType::MiniSplitCool
+    ) || typed_value(config, "is_mini_split")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if is_mini_split {
+        if equipment_type.is_heating() {
+            match explicit_len {
+                Some(len) if len >= 2 => len,
+                _ => 4,
+            }
+        } else {
+            explicit_len.unwrap_or(4)
+        }
+    } else {
+        explicit_len.unwrap_or(fallback)
+    }
+}
+
 #[cfg(not(test))]
 pub(super) fn extract_bool(config: &EquipmentConfig, key: &str) -> Option<bool> {
     typed_value(config, key)
@@ -300,78 +362,64 @@ pub(super) fn parse_speed_control_mode(
     }
 }
 
-/// Load per-speed PLR quadratic coefficients `[a, b, c]` from config.
-///
-/// Key: `"eir_plr_coefficients"` -- a comma/space-separated list of floats.
-/// Must be a multiple of 3. Returns `None` when the key is absent or empty.
-pub(super) fn load_plr_coefficients(
-    config: &EquipmentConfig,
-    key: &str,
-) -> crate::Result<Option<Vec<[f64; 3]>>> {
-    let Some(raw) = config.get_str(key) else {
-        return Ok(None);
-    };
+/// The two resolver-emitted curve shapes: a flat coefficient list or one
+/// nested list per curve. Deserializing both through `serde_json` keeps
+/// bracket balancing and trailing-garbage rejection in the established parser.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BracketedCoefficients {
+    Flat(Vec<f64>),
+    Nested(Vec<Vec<f64>>),
+}
+
+/// Parse a bracketed JSON coefficient list or a legacy comma/space-separated
+/// list. Every token must be a finite float; malformed text is an equipment
+/// error rather than a separator to skip.
+fn parse_f64_numbers(raw: &str, nested_row_width: usize) -> crate::Result<Vec<f64>> {
     let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(None);
+    if !raw.bytes().any(|byte| byte.is_ascii_digit()) {
+        return Ok(Vec::new());
     }
-
-    let mut numbers = Vec::new();
-    let mut token = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E') {
-            token.push(ch);
-        } else if !token.is_empty() {
-            let value = token.parse::<f64>().map_err(|err| {
-                HaresError::Equipment(format!("invalid eir_plr coefficient '{token}': {err}"))
-            })?;
-            numbers.push(value);
-            token.clear();
-        }
-    }
-    if !token.is_empty() {
-        let value = token.parse::<f64>().map_err(|err| {
-            HaresError::Equipment(format!("invalid eir_plr coefficient '{token}': {err}"))
+    let numbers = if raw.starts_with('[') {
+        let curves: BracketedCoefficients = serde_json::from_str(raw).map_err(|err| {
+            HaresError::Equipment(format!(
+                "invalid coefficient list (coefficients must be finite): {err}"
+            ))
         })?;
-        numbers.push(value);
-    }
-
-    if numbers.is_empty() {
-        return Ok(None);
-    }
-    if !numbers.len().is_multiple_of(3) {
+        match curves {
+            BracketedCoefficients::Flat(numbers) => numbers,
+            BracketedCoefficients::Nested(curves) => {
+                for (row, curve) in curves.iter().enumerate() {
+                    if curve.len() != nested_row_width {
+                        return Err(HaresError::Equipment(format!(
+                            "nested coefficient row {row} has {}, expected {nested_row_width}",
+                            curve.len()
+                        )));
+                    }
+                }
+                curves.into_iter().flatten().collect()
+            }
+        }
+    } else {
+        raw.split(|ch: char| ch == ',' || ch.is_whitespace())
+            .filter(|token| !token.is_empty())
+            .map(|token| {
+                token.parse::<f64>().map_err(|err| {
+                    HaresError::Equipment(format!("invalid coefficient '{token}': {err}"))
+                })
+            })
+            .collect::<crate::Result<Vec<_>>>()?
+    };
+    if let Some(value) = numbers.iter().find(|value| !value.is_finite()) {
         return Err(HaresError::Equipment(format!(
-            "eir_plr_coefficients must be a multiple of 3 values, got {}",
-            numbers.len()
+            "coefficient must be finite, got {value}"
         )));
     }
-
-    let curves = numbers.as_chunks::<3>().0.to_vec();
-    Ok(Some(curves))
+    Ok(numbers)
 }
 
 pub(super) fn parse_biquadratic_list(raw: &str) -> crate::Result<Vec<[f64; 6]>> {
-    let mut parsed = Vec::new();
-    let mut numbers = Vec::new();
-    let mut token = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E') {
-            token.push(ch);
-        } else if !token.is_empty() {
-            let value = token.parse::<f64>().map_err(|err| {
-                HaresError::Equipment(format!("invalid biquadratic coefficient '{token}': {err}"))
-            })?;
-            numbers.push(value);
-            token.clear();
-        }
-    }
-    if !token.is_empty() {
-        let value = token.parse::<f64>().map_err(|err| {
-            HaresError::Equipment(format!("invalid biquadratic coefficient '{token}': {err}"))
-        })?;
-        numbers.push(value);
-    }
-
+    let numbers = parse_f64_numbers(raw, 6)?;
     if numbers.is_empty() {
         return Err(HaresError::Equipment(
             "biquadratic coefficient list contained zero parseable coefficients".to_string(),
@@ -383,17 +431,49 @@ pub(super) fn parse_biquadratic_list(raw: &str) -> crate::Result<Vec<[f64; 6]>> 
             numbers.len()
         )));
     }
-    for chunk in numbers.as_chunks::<6>().0 {
-        parsed.push(*chunk);
+    Ok(numbers.as_chunks::<6>().0.to_vec())
+}
+
+/// Parse a list of `[a, b, c]` quadratics, the shared shape behind the
+/// per-stage PLR coefficients and the flow-fraction curves. `key` names the
+/// config key in the error a malformed list produces.
+pub(super) fn parse_f64_triples(raw: &str, key: &str) -> crate::Result<Vec<[f64; 3]>> {
+    let numbers = parse_f64_numbers(raw, 3)?;
+    if numbers.is_empty() {
+        return Err(HaresError::Equipment(format!(
+            "{key} contained zero parseable coefficients"
+        )));
     }
-    Ok(parsed)
+    if !numbers.len().is_multiple_of(3) {
+        return Err(HaresError::Equipment(format!(
+            "{key} must be a multiple of 3 values, got {}",
+            numbers.len()
+        )));
+    }
+    Ok(numbers.as_chunks::<3>().0.to_vec())
+}
+
+/// Load a list of `[a, b, c]` quadratics from `key`, reading
+/// `ConfigPayload::Raw` and `ConfigPayload::Typed` alike. `None` when the
+/// key is absent or blank.
+pub(super) fn load_triple_curves(
+    config: &EquipmentConfig,
+    key: &str,
+) -> crate::Result<Option<Vec<[f64; 3]>>> {
+    let Some(raw) = curve_text(config, key) else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parse_f64_triples(raw, key)?))
 }
 
 pub(super) fn load_biquadratic_coeffs(
     config: &EquipmentConfig,
     key: &str,
 ) -> crate::Result<Vec<[f64; 6]>> {
-    if let Some(raw) = config.get_str(key) {
+    if let Some(raw) = curve_text(config, key) {
         return parse_biquadratic_list(raw);
     }
 
@@ -427,34 +507,57 @@ pub(super) fn load_biquadratic_coeffs(
     }
 }
 
-/// Parse a 3-element f64 array from a bracketed string like `[1.0, 0.0, 0.0]`.
-pub(super) fn parse_f64_array_3(raw: &str) -> crate::Result<[f64; 3]> {
-    let mut numbers = Vec::new();
-    let mut token = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E') {
-            token.push(ch);
-        } else if !token.is_empty() {
-            let value = token.parse::<f64>().map_err(|err| {
-                HaresError::Equipment(format!("invalid coefficient '{token}': {err}"))
-            })?;
-            numbers.push(value);
-            token.clear();
-        }
+/// Load the split per-stage biquadratic keys the HPXML resolver writes
+/// (`capacity_biquadratic_coeffs` and `eir_biquadratic_coeffs`), interleaved
+/// as `[cap_0, eir_0, cap_1, eir_1, ...]`. This is the sole implementation
+/// of the split-key parse, so the equipment wrapper and the AC path cannot
+/// drift apart.
+///
+/// Both keys must be present with the same per-speed curve count; a count
+/// mismatch or a one-sided pair is a configuration error. `None` when
+/// neither key carries curves.
+pub(super) fn load_split_biquadratic_curves(
+    config: &EquipmentConfig,
+) -> crate::Result<Option<Vec<[f64; 6]>>> {
+    let cap_curves = curve_text(config, "capacity_biquadratic_coeffs")
+        .map(parse_biquadratic_list)
+        .transpose()?
+        .unwrap_or_default();
+    let eir_curves = curve_text(config, "eir_biquadratic_coeffs")
+        .map(parse_biquadratic_list)
+        .transpose()?
+        .unwrap_or_default();
+
+    if cap_curves.is_empty() && eir_curves.is_empty() {
+        return Ok(None);
     }
-    if !token.is_empty() {
-        let value = token.parse::<f64>().map_err(|err| {
-            HaresError::Equipment(format!("invalid coefficient '{token}': {err}"))
-        })?;
-        numbers.push(value);
-    }
-    if numbers.len() != 3 {
+    if !cap_curves.is_empty() && !eir_curves.is_empty() && cap_curves.len() != eir_curves.len() {
         return Err(HaresError::Equipment(format!(
-            "expected 3 coefficients, got {}",
-            numbers.len()
+            "capacity_biquadratic_coeffs has {} speed(s) but eir_biquadratic_coeffs has {} speed(s); per-speed cap/EIR curve counts must match",
+            cap_curves.len(),
+            eir_curves.len()
         )));
     }
-    Ok([numbers[0], numbers[1], numbers[2]])
+    if cap_curves.is_empty() {
+        return Err(HaresError::Equipment(format!(
+            "eir_biquadratic_coeffs has {} speed(s) but no capacity_biquadratic_coeffs provided; per-speed cap/EIR curves must both be present or both absent",
+            eir_curves.len()
+        )));
+    }
+    if eir_curves.is_empty() {
+        return Err(HaresError::Equipment(format!(
+            "capacity_biquadratic_coeffs has {} speed(s) but no eir_biquadratic_coeffs provided; per-speed cap/EIR curves must both be present or both absent",
+            cap_curves.len()
+        )));
+    }
+
+    let n_stages = cap_curves.len();
+    let mut interleaved = Vec::with_capacity(n_stages * 2);
+    for (cap, eir) in cap_curves.iter().zip(eir_curves.iter()) {
+        interleaved.push(*cap);
+        interleaved.push(*eir);
+    }
+    Ok(Some(interleaved))
 }
 
 /// The the duct distribution config's fields as the input schema publishes them.
@@ -562,5 +665,192 @@ impl hares_types::DescribeFields for DuctConfig {
                 },
             ),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConfigPayload;
+
+    fn typed_config(data: serde_json::Value) -> EquipmentConfig {
+        EquipmentConfig::with_payload(
+            "unit".to_owned(),
+            "Air Conditioner".to_owned(),
+            ConfigPayload::Typed {
+                type_name: "Air Conditioner".to_owned(),
+                version: 1,
+                data,
+            },
+        )
+    }
+
+    fn raw_config(key: &str, value: &str) -> EquipmentConfig {
+        let mut cfg = EquipmentConfig::default();
+        cfg.test_extras_mut().insert(key.to_string(), value.into());
+        cfg
+    }
+
+    /// Both split keys present with matching counts: capacity then EIR
+    /// interleave one pair per stage, lowest stage first. Typed and raw
+    /// payloads carrying the same text load identically.
+    #[test]
+    fn split_biquadratic_curves_load_from_typed_and_raw_alike() {
+        let cap = "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]";
+        let eir = "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]";
+        let typed = typed_config(serde_json::json!({
+            "capacity_biquadratic_coeffs": cap,
+            "eir_biquadratic_coeffs": eir,
+        }));
+        let raw = {
+            let mut cfg = EquipmentConfig::default();
+            cfg.test_extras_mut()
+                .insert("capacity_biquadratic_coeffs".to_string(), cap.into());
+            cfg.test_extras_mut()
+                .insert("eir_biquadratic_coeffs".to_string(), eir.into());
+            cfg
+        };
+        for cfg in [&typed, &raw] {
+            let curves = load_split_biquadratic_curves(cfg)
+                .expect("split curves parse")
+                .expect("split curves present");
+            assert_eq!(curves.len(), 4, "2 capacity + 2 EIR curves interleave");
+            assert_eq!(curves[0][0], 2.0);
+            assert_eq!(curves[1][0], 0.5);
+            assert_eq!(curves[2][0], 3.0);
+            assert_eq!(curves[3][0], 0.6);
+        }
+    }
+
+    #[test]
+    fn split_biquadratic_curves_absent_returns_none() {
+        let cfg = EquipmentConfig::default();
+        assert!(
+            load_split_biquadratic_curves(&cfg).unwrap().is_none(),
+            "no split keys means no curve override"
+        );
+    }
+
+    #[test]
+    fn split_biquadratic_curve_count_mismatch_fails_closed() {
+        let cfg = typed_config(serde_json::json!({
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]",
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0]]",
+        }));
+        let err = load_split_biquadratic_curves(&cfg).expect_err("mismatched counts must fail");
+        assert!(
+            err.to_string()
+                .contains("per-speed cap/EIR curve counts must match"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn split_biquadratic_one_sided_pair_fails_closed() {
+        let cap_only = typed_config(serde_json::json!({
+            "capacity_biquadratic_coeffs": "[[2.0,0,0,0,0,0]]",
+        }));
+        let err = load_split_biquadratic_curves(&cap_only).expect_err("cap without eir must fail");
+        assert!(
+            err.to_string()
+                .contains("no eir_biquadratic_coeffs provided"),
+            "got: {err}"
+        );
+
+        let eir_only = typed_config(serde_json::json!({
+            "eir_biquadratic_coeffs": "[[0.5,0,0,0,0,0]]",
+        }));
+        let err = load_split_biquadratic_curves(&eir_only).expect_err("eir without cap must fail");
+        assert!(
+            err.to_string()
+                .contains("no capacity_biquadratic_coeffs provided"),
+            "got: {err}"
+        );
+    }
+
+    /// The PLR coefficients and the flow-fraction curves share the triple
+    /// parser: a typed payload carrying them reads exactly like a raw one.
+    #[test]
+    fn triple_curves_load_from_typed_and_raw_alike() {
+        let text = "[0.72, 0.28, 0.0, 0.8, 0.2, 0.0]";
+        let typed = typed_config(serde_json::json!({ "eir_plr_coefficients": text }));
+        let raw = raw_config("eir_plr_coefficients", text);
+        for cfg in [&typed, &raw] {
+            let curves = load_triple_curves(cfg, "eir_plr_coefficients")
+                .expect("triple list parses")
+                .expect("triple list present");
+            assert_eq!(curves, vec![[0.72, 0.28, 0.0], [0.8, 0.2, 0.0]]);
+        }
+    }
+
+    #[test]
+    fn triple_curves_malformed_fails_closed() {
+        let cfg = typed_config(serde_json::json!({ "cap_ff_coeffs": "[1.0, 0.0]" }));
+        let err =
+            load_triple_curves(&cfg, "cap_ff_coeffs").expect_err("a partial triple must fail");
+        assert!(
+            err.to_string().contains("must be a multiple of 3"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn triple_curves_accept_legacy_whitespace_separated_list() {
+        let curves = parse_f64_triples("0.72 0.28 0.0", "eir_plr_coefficients")
+            .expect("legacy whitespace-separated coefficients remain supported");
+        assert_eq!(curves, vec![[0.72, 0.28, 0.0]]);
+    }
+
+    #[test]
+    fn triple_curves_reject_trailing_garbage() {
+        let err = parse_f64_triples("[[1.0, 0.0, 0.0]] trailing", "cap_ff_coeffs")
+            .expect_err("trailing text is not a valid coefficient list");
+        assert!(
+            err.to_string().contains("invalid coefficient"),
+            "the error must identify the malformed input, got: {err}"
+        );
+    }
+
+    #[test]
+    fn nested_curve_rows_reject_regrouped_coefficients() {
+        let malformed = "[[1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]";
+        let biquadratic = parse_biquadratic_list(malformed)
+            .expect_err("a nested biquadratic row must contain exactly six coefficients");
+        assert!(
+            biquadratic.to_string().contains("expected 6"),
+            "the error must name the biquadratic row width, got: {biquadratic}"
+        );
+
+        let triple = parse_f64_triples(malformed, "cap_ff_coeffs")
+            .expect_err("a nested quadratic row must contain exactly three coefficients");
+        assert!(
+            triple.to_string().contains("expected 3"),
+            "the error must name the quadratic row width, got: {triple}"
+        );
+    }
+
+    #[test]
+    fn triple_curves_absent_or_blank_is_none() {
+        let absent = typed_config(serde_json::json!({}));
+        assert!(
+            load_triple_curves(&absent, "cap_ff_coeffs")
+                .unwrap()
+                .is_none()
+        );
+        let blank = typed_config(serde_json::json!({ "cap_ff_coeffs": "  " }));
+        assert!(
+            load_triple_curves(&blank, "cap_ff_coeffs")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn curve_text_reads_typed_and_raw_alike() {
+        let typed = typed_config(serde_json::json!({ "biquadratic_coeffs": "typed text" }));
+        assert_eq!(curve_text(&typed, "biquadratic_coeffs"), Some("typed text"));
+        let raw = raw_config("biquadratic_coeffs", "raw text");
+        assert_eq!(curve_text(&raw, "biquadratic_coeffs"), Some("raw text"));
+        assert_eq!(curve_text(&typed, "absent"), None);
     }
 }

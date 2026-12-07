@@ -669,6 +669,11 @@ fn hvac_port_contributions_are_correct_sign() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -3718,6 +3723,11 @@ fn update_mode_cooling_transition() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -3838,6 +3848,11 @@ fn ac_core_output_carries_cop() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -3959,6 +3974,11 @@ fn speed_staging_keys_present_in_telemetry() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -4048,6 +4068,11 @@ fn single_speed_duty_cycle_equals_part_load_ratio() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -4129,6 +4154,11 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -4480,6 +4510,11 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -4544,6 +4579,11 @@ fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
                 ff_max: None,
                 plf_min: None,
                 plf_max: None,
+                capacity_biquadratic_coeffs: None,
+                eir_biquadratic_coeffs: None,
+                eir_plr_coefficients: None,
+                cap_ff_coeffs: None,
+                eir_ff_coeffs: None,
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
@@ -5070,6 +5110,11 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -5202,6 +5247,113 @@ fn raw_hvac_init_rejects_invalid_load_fractions() {
                 "the error must name the supplying field {field}, got: {err}"
             );
         }
+    }
+}
+
+/// Raw custom HVAC carries the same per-stage curves as typed HVAC. This
+/// integration path compiles the equipment library without its test-only raw
+/// numeric fallback, so the declared stage count and curve validation must
+/// both work in the production configuration.
+#[test]
+fn raw_hvac_init_applies_per_stage_curve_configuration() {
+    use hares_equipment::{HvacEquipment, HvacEquipmentType, config::ConfigValue};
+
+    let cap = "[[2.0,0,0,0,0,0],[3.0,0,0,0,0,0]]";
+    let eir = "[[0.5,0,0,0,0,0],[0.6,0,0,0,0,0]]";
+    let plr = "[0.72,0.28,0.0,0.8,0.2,0.0]";
+    let cap_ff = "[[0.5,0.5,0.0],[1.0,0.0,0.0]]";
+    let eir_ff = "[[1.0,0.0,0.0],[0.25,0.75,0.0]]";
+    let config = EquipmentConfig::raw(
+        "custom hvac".to_string(),
+        "Custom HVAC".to_string(),
+        std::collections::HashMap::from([
+            ("number_of_speeds".to_string(), ConfigValue::Float(2.0)),
+            (
+                "capacity_biquadratic_coeffs".to_string(),
+                ConfigValue::Text(cap.to_string()),
+            ),
+            (
+                "eir_biquadratic_coeffs".to_string(),
+                ConfigValue::Text(eir.to_string()),
+            ),
+            (
+                "eir_plr_coefficients".to_string(),
+                ConfigValue::Text(plr.to_string()),
+            ),
+            (
+                "cap_ff_coeffs".to_string(),
+                ConfigValue::Text(cap_ff.to_string()),
+            ),
+            (
+                "eir_ff_coeffs".to_string(),
+                ConfigValue::Text(eir_ff.to_string()),
+            ),
+        ]),
+    );
+    let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+    hvac.init(&config, &env_with_zone_temp(18.0))
+        .expect("raw per-stage curves must initialize in the production library");
+
+    assert_eq!(hvac.config.biquadratic_coeffs.len(), 4);
+    assert_eq!(hvac.config.cap_ff_coeffs.len(), 2);
+    assert_eq!(hvac.config.eir_ff_coeffs.len(), 2);
+    assert_eq!(
+        hvac.config.eir_plr_coefficients,
+        Some(vec![[0.72, 0.28, 0.0], [0.8, 0.2, 0.0]])
+    );
+    let (_, stage_zero) = hvac.evaluate_biquadratic_with_flow(0, 19.0, 35.0, 0.8);
+    let (_, stage_one) = hvac.evaluate_biquadratic_with_flow(2, 19.0, 35.0, 0.8);
+    assert!((stage_zero - 2.0 * 0.9).abs() < 1e-12);
+    assert!((stage_one - 3.0).abs() < 1e-12);
+}
+
+/// Raw speed counts are bounded by the equipment model's maximum stage
+/// count before default-curve construction can allocate from them.
+#[test]
+fn raw_hvac_init_rejects_speed_count_above_supported_maximum() {
+    use hares_equipment::{HvacEquipment, HvacEquipmentType, config::ConfigValue};
+
+    let config = EquipmentConfig::raw(
+        "custom hvac".to_string(),
+        "Custom HVAC".to_string(),
+        std::collections::HashMap::from([(
+            "number_of_speeds".to_string(),
+            ConfigValue::Float((hares_equipment::hvac::MAX_SPEEDS + 1) as f64),
+        )]),
+    );
+    let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+    let err = hvac
+        .init(&config, &env_with_zone_temp(18.0))
+        .expect_err("an unsupported raw speed count must fail before curve construction");
+    assert!(
+        err.to_string().contains("number_of_speeds"),
+        "the error must name the offending field, got: {err}"
+    );
+}
+
+/// Raw speed counts describe discrete stages, so negative and fractional
+/// declarations fail instead of being truncated into a different unit.
+#[test]
+fn raw_hvac_init_rejects_negative_or_fractional_speed_counts() {
+    use hares_equipment::{HvacEquipment, HvacEquipmentType, config::ConfigValue};
+
+    for speed_count in [-1.0, 1.5] {
+        let config = EquipmentConfig::raw(
+            "custom hvac".to_string(),
+            "Custom HVAC".to_string(),
+            std::collections::HashMap::from([(
+                "number_of_speeds".to_string(),
+                ConfigValue::Float(speed_count),
+            )]),
+        );
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let err = hvac
+            .init(&config, &env_with_zone_temp(18.0))
+            .expect_err("a negative or fractional speed count must fail initialization");
+        assert!(
+            err.to_string().contains("number_of_speeds"),
+            "the error must name the offending field for {speed_count}, got: {err}"
+        );
     }
 }
 

@@ -100,6 +100,27 @@ pub struct HeatPumpCommonConfig {
     pub plf_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plf_max: Option<f64>,
+    /// Per-stage capacity biquadratic coefficients, as a flat list of
+    /// 6-element curves (`[[a,b,c,d,e,f], ...]`), lowest stage first. The
+    /// legacy resolver field the shared split-key loader reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_biquadratic_coeffs: Option<String>,
+    /// Per-stage EIR biquadratic coefficients, one curve per speed stage;
+    /// must pair with [`Self::capacity_biquadratic_coeffs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eir_biquadratic_coeffs: Option<String>,
+    /// Per-stage EIR part-load-ratio quadratic coefficients, as a flat list
+    /// of 3-element curves, lowest stage first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eir_plr_coefficients: Option<String>,
+    /// Per-stage capacity flow-fraction quadratic coefficients, as a flat
+    /// list of 3-element curves. One entry broadcasts across every stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_ff_coeffs: Option<String>,
+    /// Per-stage EIR flow-fraction quadratic coefficients, as a flat list of
+    /// 3-element curves. One entry broadcasts across every stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eir_ff_coeffs: Option<String>,
     /// Minimum compressor speed as a fraction of rated capacity for mini-split heat
     /// pumps, as declared by the input (HPXML `MinimumCapacity` / HeatingCapacity).
     /// `None` (the serde default) means undeclared: the mini-split heater takes
@@ -240,6 +261,11 @@ impl Default for HeatPumpCommonConfig {
             ff_max: None,
             plf_min: None,
             plf_max: None,
+            capacity_biquadratic_coeffs: None,
+            eir_biquadratic_coeffs: None,
+            eir_plr_coefficients: None,
+            cap_ff_coeffs: None,
+            eir_ff_coeffs: None,
             min_compressor_fraction: None,
             eir_part_load_benefit: None,
             er_stages: 1,
@@ -544,14 +570,14 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
             (
                 "ff_min",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's lower bound"),
+                    description: Some("the flow-fraction curve's lower bound"),
                     ..Default::default()
                 },
             ),
             (
                 "ff_max",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's upper bound"),
+                    description: Some("the flow-fraction curve's upper bound"),
                     ..Default::default()
                 },
             ),
@@ -566,6 +592,56 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "plf_max",
                 hares_types::FieldMeta {
                     description: Some("the part-load factor's upper bound"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "capacity_biquadratic_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage capacity biquadratic coefficients, \
+                         a flat list of 6-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_biquadratic_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR biquadratic coefficients, \
+                         a flat list of 6-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_plr_coefficients",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR part-load-ratio quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "cap_ff_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage capacity flow-fraction quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_ff_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR flow-fraction quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1067,14 +1143,14 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
             (
                 "ff_min",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's lower bound"),
+                    description: Some("the flow-fraction curve's lower bound"),
                     ..Default::default()
                 },
             ),
             (
                 "ff_max",
                 hares_types::FieldMeta {
-                    description: Some("the part-load factor curve's upper bound"),
+                    description: Some("the flow-fraction curve's upper bound"),
                     ..Default::default()
                 },
             ),
@@ -1089,6 +1165,56 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 "plf_max",
                 hares_types::FieldMeta {
                     description: Some("the part-load factor's upper bound"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "capacity_biquadratic_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage capacity biquadratic coefficients, \
+                         a flat list of 6-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_biquadratic_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR biquadratic coefficients, \
+                         a flat list of 6-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_plr_coefficients",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR part-load-ratio quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "cap_ff_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage capacity flow-fraction quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "eir_ff_coeffs",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the per-stage EIR flow-fraction quadratic coefficients, \
+                         a flat list of 3-element curves",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1274,10 +1400,15 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
 }
 
 impl HeatPumpHeaterConfig {
-    /// Returns the effective number of speeds, forcing 4 when `is_mini_split` is true.
+    /// Returns the explicit mini-split ladder's length when it has two or more
+    /// stages, the generated four-speed count for other mini-splits, and the
+    /// declared count for other heat pumps.
     pub fn effective_number_of_speeds(&self) -> u8 {
         if self.common.is_mini_split {
-            4
+            match self.common.stage_heating_capacities_w.as_deref() {
+                Some(stages) if stages.len() >= 2 => stages.len().min(u8::MAX as usize) as u8,
+                _ => 4,
+            }
         } else {
             self.common.number_of_speeds
         }
@@ -1523,10 +1654,17 @@ impl Default for HeatPumpCoolerConfig {
 }
 
 impl HeatPumpCoolerConfig {
-    /// Returns the effective number of speeds, forcing 4 when `is_mini_split` is true.
+    /// Returns the explicit mini-split ladder's length when present and
+    /// non-empty, the generated four-speed count otherwise, and the declared
+    /// count for other heat pumps.
     pub fn effective_number_of_speeds(&self) -> u8 {
         if self.common.is_mini_split {
-            4
+            self.common
+                .stage_cooling_capacities_w
+                .as_ref()
+                .filter(|stages| !stages.is_empty())
+                .map(|stages| stages.len().min(u8::MAX as usize) as u8)
+                .unwrap_or(4)
         } else {
             self.common.number_of_speeds
         }
@@ -1536,6 +1674,9 @@ impl HeatPumpCoolerConfig {
     ///
     /// Mini-split coolers are modeled as continuously variable-speed equipment.
     pub fn cooling_speed_control_mode(&self) -> SpeedControlMode {
+        if self.common.is_mini_split {
+            return SpeedControlMode::VariableSpeedIdeal;
+        }
         let n = self.effective_number_of_speeds();
         match n {
             1 => SpeedControlMode::SingleSpeed,
@@ -2000,7 +2141,7 @@ mod tests {
 
     #[test]
     fn heat_pump_cooler_config_serde_json_round_trip() {
-        let cfg = HeatPumpCoolerConfig {
+        let mut cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
                 equipment_id: Some(2),
@@ -2041,6 +2182,12 @@ mod tests {
             crankcase_heater_threshold_c: None,
             min_oat_cooling_c: 10.0,
         };
+        cfg.common.capacity_biquadratic_coeffs =
+            Some("[[1.0,0,0,0,0,0],[1.1,0,0,0,0,0]]".to_string());
+        cfg.common.eir_biquadratic_coeffs = Some("[[0.3,0,0,0,0,0],[0.25,0,0,0,0,0]]".to_string());
+        cfg.common.eir_plr_coefficients = Some("[0.72,0.28,0,0.8,0.2,0]".to_string());
+        cfg.common.cap_ff_coeffs = Some("[[0.9,0.1,0],[1.0,0,0]]".to_string());
+        cfg.common.eir_ff_coeffs = Some("[[1.0,0,0],[0.95,0.05,0]]".to_string());
         let value = serde_json::to_value(&cfg).unwrap();
         let recovered: HeatPumpCoolerConfig = serde_json::from_value(value.clone()).unwrap();
         let reserialized = serde_json::to_value(&recovered).unwrap();
@@ -2263,6 +2410,53 @@ mod tests {
             cfg.cooling_speed_control_mode(),
             SpeedControlMode::VariableSpeedIdeal,
         );
+    }
+
+    #[test]
+    fn heat_pump_effective_number_of_speeds_tracks_explicit_mini_split_ladder() {
+        let mut heater = HeatPumpHeaterConfig {
+            common: HeatPumpCommonConfig {
+                is_mini_split: true,
+                number_of_speeds: 1,
+                ..HeatPumpCommonConfig::default()
+            },
+            ..HeatPumpHeaterConfig::default()
+        };
+        assert_eq!(heater.effective_number_of_speeds(), 4);
+
+        // Single-entry table expands to 4 stages in heater init.
+        heater.common.stage_heating_capacities_w = Some(vec![10_000.0]);
+        assert_eq!(heater.effective_number_of_speeds(), 4);
+
+        // Explicit multi-stage ladders govern the stage count directly.
+        heater.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        assert_eq!(heater.effective_number_of_speeds(), 2);
+
+        heater.common.stage_heating_capacities_w = Some(vec![3_000.0, 6_000.0, 9_000.0]);
+        assert_eq!(heater.effective_number_of_speeds(), 3);
+
+        // Non-mini-split uses declared number_of_speeds.
+        heater.common.is_mini_split = false;
+        heater.common.number_of_speeds = 2;
+        assert_eq!(heater.effective_number_of_speeds(), 2);
+
+        // Saturates at u8::MAX rather than wrapping on >255 entries.
+        heater.common.is_mini_split = true;
+        heater.common.stage_heating_capacities_w = Some(vec![1_000.0; 300]);
+        assert_eq!(heater.effective_number_of_speeds(), u8::MAX);
+
+        let mut cooler = HeatPumpCoolerConfig {
+            common: HeatPumpCommonConfig {
+                is_mini_split: true,
+                stage_cooling_capacities_w: Some(vec![]),
+                ..HeatPumpCommonConfig::default()
+            },
+            ..HeatPumpCoolerConfig::default()
+        };
+        assert_eq!(cooler.effective_number_of_speeds(), 4);
+
+        cooler.common.stage_cooling_capacities_w = Some(vec![1_000.0; 300]);
+        assert_eq!(cooler.effective_number_of_speeds(), u8::MAX);
     }
 
     /// The water-source entering water temperature must be finite: a NaN

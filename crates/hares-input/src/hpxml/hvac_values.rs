@@ -1088,6 +1088,19 @@ mod tests {
         assert!(err.to_string().contains("SEER3"), "{err}");
     }
 
+    /// CSPF is not a recognized HPXML efficiency metric here: it is rejected
+    /// at parse time rather than reaching the multi-speed lookup, so a CSPF
+    /// rating can never be silently matched against a SEER row.
+    #[test]
+    fn cspf_efficiency_unit_is_rejected_at_parse_time() {
+        let err = extract(&cooling_system(
+            "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+        ))
+        .expect_err("CSPF must be rejected at parse time");
+        assert!(matches!(err, HpxmlError::InvalidField { .. }), "{err}");
+        assert!(err.to_string().contains("CSPF"), "{err}");
+    }
+
     #[test]
     fn channel_mismatched_efficiency_unit_is_rejected() {
         // SEER is a cooling metric and cannot appear in AnnualHeatingEfficiency.
