@@ -184,12 +184,13 @@ pub(super) fn curve_text<'a>(config: &'a EquipmentConfig, key: &str) -> Option<&
         .or_else(|| typed_value(config, key).and_then(serde_json::Value::as_str))
 }
 
-/// The stage count an explicit typed capacity table establishes before the
-/// equipment wrapper initializes it. A custom ladder, rather than the declared
-/// variable-speed count, is the curve-count contract when a table is present.
-/// The shared heat-pump config can carry both axes, so only the operating
-/// direction's table participates. Cooler wrappers map their table to the
-/// central AC's `stage_capacities_w` field.
+/// The stage count an explicit typed capacity table or mini-split expansion
+/// establishes before the equipment wrapper initializes it. A custom ladder,
+/// rather than the declared variable-speed count, is the curve-count contract
+/// when a non-empty table is present. Empty stage arrays are ignored so they
+/// fall through to the owning validator instead of reporting zero speeds early.
+/// Mini-split heaters expand an absent or single-entry table to four stages,
+/// matching `HeatPumpHeaterCore::init`.
 pub(super) fn configured_curve_stage_count(
     config: &EquipmentConfig,
     equipment_type: HvacEquipmentType,
@@ -203,10 +204,32 @@ pub(super) fn configured_curve_stage_count(
     } else {
         &["stage_cooling_capacities_w", "stage_capacities_w"]
     };
-    keys.iter()
-        .find_map(|key| typed_value(config, key).and_then(serde_json::Value::as_array))
-        .map(Vec::len)
-        .unwrap_or(fallback)
+    let explicit_len = keys
+        .iter()
+        .find_map(|key| {
+            typed_value(config, key)
+                .and_then(serde_json::Value::as_array)
+                .filter(|arr| !arr.is_empty())
+        })
+        .map(Vec::len);
+    let is_mini_split = matches!(
+        equipment_type,
+        HvacEquipmentType::MiniSplitHeat | HvacEquipmentType::MiniSplitCool
+    ) || typed_value(config, "is_mini_split")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if is_mini_split {
+        if equipment_type.is_heating() {
+            match explicit_len {
+                Some(len) if len >= 2 => len,
+                _ => 4,
+            }
+        } else {
+            explicit_len.unwrap_or(4)
+        }
+    } else {
+        explicit_len.unwrap_or(fallback)
+    }
 }
 
 #[cfg(not(test))]

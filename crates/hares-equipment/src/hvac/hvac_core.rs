@@ -405,18 +405,20 @@ pub struct HvacConfig {
     pub eir_ff_coeffs: Vec<[f64; 3]>,
     pub ff_bounds: (f64, f64),
     pub plf_min: f64,
+    pub plf_max: f64,
     pub heating_capacities_w: Vec<f64>,
     pub cooling_capacities_w: Vec<f64>,
     pub eir_by_stage: Vec<f64>,
     /// Per-speed EIR part-load ratio (PLR) quadratic coefficients `[a, b, c]`.
     ///
-    /// OCHRE HVAC.py lines 823, 841–844: each speed stage has its own `eir_plr`
-    /// quadratic that computes PLF = a + b·PLR + c·PLR². When `Some`, this
-    /// replaces the simplified `1 − Cd·(1−PLR)` formula in `part_load_factor`.
-    /// The PLF is clamped to `[min_plf, 1.0]` per OCHRE convention (min_plf=0.7).
+    /// OCHRE HVAC.py lines 823, 841-844: each speed stage has its own `eir_plr`
+    /// quadratic that computes PLF = a + b*PLR + c*PLR^2. When `Some`, this
+    /// replaces the simplified `1 - Cd*(1-PLR)` formula in `part_load_factor`.
+    /// The PLF is clamped to `[plf_min, plf_max]` per OCHRE convention
+    /// (default `[0.7, 1.0]`).
     ///
-    /// Indexed by speed stage. If a stage index is out of range, the last entry
-    /// is used (same fallback pattern as `biquadratic_coeffs`).
+    /// Indexed by speed stage. A single entry broadcasts across all stages;
+    /// otherwise `init` validates one entry per stage.
     pub eir_plr_coefficients: Option<Vec<[f64; 3]>>,
     pub min_time_per_speed_s: f64,
     pub biquadratic_curve_source: BiquadraticCurveSource,
@@ -619,6 +621,7 @@ impl HvacEquipment {
                 eir_ff_coeffs: vec![[1.0, 0.0, 0.0]],
                 ff_bounds: (0.0, f64::INFINITY),
                 plf_min: 0.7,
+                plf_max: 1.0,
                 heating_capacities_w: vec![],
                 cooling_capacities_w: vec![],
                 eir_by_stage: vec![],
@@ -897,10 +900,12 @@ impl HvacEquipment {
             }
             configured.map(|n| (n as usize).max(1)).unwrap_or(1)
         };
+        let curve_stage_count =
+            configured_curve_stage_count(config, self.config.equipment_type, speed_count);
         self.config.biquadratic_curve_source = maybe_substitute_defaults(
             &mut self.config.biquadratic_coeffs,
             self.config.equipment_type,
-            speed_count,
+            curve_stage_count,
         );
         // Per-stage biquadratic curve-count validation is deferred to
         // equipment-specific init (heater.rs, air_conditioner.rs, etc.)
@@ -932,14 +937,12 @@ impl HvacEquipment {
         // A single entry broadcasts across every speed stage; a multi-entry
         // list carries one quadratic per stage. Parse errors propagate with
         // `?` rather than silently keeping the identity default.
-        let curve_stage_count =
-            configured_curve_stage_count(config, self.config.equipment_type, speed_count);
         if let Some(curves) = load_triple_curves(config, "cap_ff_coeffs")? {
-            Self::validate_flow_fraction_curve_count(&curves, curve_stage_count, "cap_ff_coeffs")?;
+            Self::validate_stage_triple_curve_count(&curves, curve_stage_count, "cap_ff_coeffs")?;
             self.config.cap_ff_coeffs = curves;
         }
         if let Some(curves) = load_triple_curves(config, "eir_ff_coeffs")? {
-            Self::validate_flow_fraction_curve_count(&curves, curve_stage_count, "eir_ff_coeffs")?;
+            Self::validate_stage_triple_curve_count(&curves, curve_stage_count, "eir_ff_coeffs")?;
             self.config.eir_ff_coeffs = curves;
         }
 
@@ -951,12 +954,33 @@ impl HvacEquipment {
             self.config.ff_bounds.1 = ff_max;
         }
 
-        // PLF floor: AHRI 210/240 default 0.7; MSHP CSV-derived configs may lower it.
+        // PLF bounds: AHRI 210/240 default [0.7, 1.0]; CSV-derived configs may adjust them.
         if let Some(plf_min) = extract_numeric(config, "plf_min") {
             self.config.plf_min = plf_min;
         }
+        if let Some(plf_max) = extract_numeric(config, "plf_max") {
+            self.config.plf_max = plf_max;
+        }
+        if !self.config.plf_min.is_finite()
+            || !self.config.plf_max.is_finite()
+            || self.config.plf_min <= 0.0
+            || self.config.plf_min > self.config.plf_max
+        {
+            return Err(HaresError::Equipment(format!(
+                "PLF bounds must be finite with 0 < plf_min <= plf_max, got plf_min={}, plf_max={}",
+                self.config.plf_min, self.config.plf_max,
+            )));
+        }
 
-        self.config.eir_plr_coefficients = load_triple_curves(config, "eir_plr_coefficients")?;
+        let eir_plr_coefficients = load_triple_curves(config, "eir_plr_coefficients")?;
+        if let Some(ref curves) = eir_plr_coefficients {
+            Self::validate_stage_triple_curve_count(
+                curves,
+                curve_stage_count,
+                "eir_plr_coefficients",
+            )?;
+        }
+        self.config.eir_plr_coefficients = eir_plr_coefficients;
 
         // space_fraction: OCHRE HVAC.py:104. Heating/cooling each reads their
         // specific fraction key, falling back to the generic key. The value is
@@ -1174,7 +1198,8 @@ impl HvacEquipment {
         Ok(())
     }
 
-    /// Validate a per-stage flow-fraction curve list against the equipment's
+    /// Validate a per-stage 3-coefficient curve list (`cap_ff_coeffs`,
+    /// `eir_ff_coeffs`, or `eir_plr_coefficients`) against the equipment's
     /// speed-stage count.
     ///
     /// A single entry broadcasts across every stage (the backward-compatible
@@ -1182,7 +1207,7 @@ impl HvacEquipment {
     /// A partial list would leave later stages reading a curve that was never
     /// declared, so it is a configuration error rather than a silent fill.
     /// `key` names the config field in the error.
-    pub(crate) fn validate_flow_fraction_curve_count(
+    pub(crate) fn validate_stage_triple_curve_count(
         curves: &[[f64; 3]],
         n_speeds: usize,
         key: &str,
@@ -4977,5 +5002,106 @@ mod tests {
                 "speed {speed} EIR curve must match MSHP default"
             );
         }
+    }
+
+    #[test]
+    fn init_validates_eir_plr_curve_count() {
+        // 2 triples on a 4-speed unit must fail.
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let bad_4 = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 4,
+            "eir_plr_coefficients": "[[0.7,0.3,0.0],[0.8,0.2,0.0]]",
+        }));
+        let err = hvac
+            .init(&bad_4, &env(20.0, 60, 0))
+            .expect_err("2 eir_plr triples on 4-speed unit must fail");
+        assert!(
+            err.to_string().contains("eir_plr_coefficients"),
+            "error must name eir_plr_coefficients; got: {err}"
+        );
+
+        // 3 triples on a 2-speed unit must fail.
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let bad_2 = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "eir_plr_coefficients": "[[0.7,0.3,0.0],[0.8,0.2,0.0],[1.0,0.0,0.0]]",
+        }));
+        let err = hvac
+            .init(&bad_2, &env(20.0, 60, 0))
+            .expect_err("3 eir_plr triples on 2-speed unit must fail");
+        assert!(
+            err.to_string().contains("eir_plr_coefficients"),
+            "error must name eir_plr_coefficients; got: {err}"
+        );
+
+        // 1-triple broadcast succeeds on a 4-speed unit.
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let broadcast = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 4,
+            "eir_plr_coefficients": "[[0.75,0.25,0.0]]",
+        }));
+        hvac.init(&broadcast, &env(20.0, 60, 0))
+            .expect("1-triple broadcast must succeed");
+
+        // Exact count succeeds on a 2-speed unit.
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let exact = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "eir_plr_coefficients": "[[0.75,0.25,0.0],[1.0,0.0,0.0]]",
+        }));
+        hvac.init(&exact, &env(20.0, 60, 0))
+            .expect("exact per-stage eir_plr count must succeed");
+    }
+
+    #[test]
+    fn init_rejects_invalid_plf_bounds() {
+        let cases: &[(&str, Option<f64>, Option<f64>)] = &[
+            ("zero plf_min", Some(0.0), Some(1.0)),
+            ("negative plf_min", Some(-0.1), Some(1.0)),
+            ("plf_min exceeds plf_max", Some(0.9), Some(0.8)),
+            ("NaN plf_min", Some(f64::NAN), Some(1.0)),
+            ("NaN plf_max", Some(0.7), Some(f64::NAN)),
+            ("infinite plf_max", Some(0.7), Some(f64::INFINITY)),
+            ("neg infinite plf_min", Some(f64::NEG_INFINITY), Some(1.0)),
+        ];
+        for &(label, plf_min, plf_max) in cases {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+            let mut cfg = EquipmentConfig::default();
+            if let Some(v) = plf_min {
+                cfg.test_extras_mut()
+                    .insert("plf_min".to_string(), v.into());
+            }
+            if let Some(v) = plf_max {
+                cfg.test_extras_mut()
+                    .insert("plf_max".to_string(), v.into());
+            }
+            let err = hvac
+                .init(&cfg, &env(20.0, 60, 0))
+                .expect_err(&format!("{label} must fail closed at init"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("plf_min") && msg.contains("plf_max"),
+                "{label}: error must name plf_min and plf_max; got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn init_wires_custom_plf_max_and_clamps_upper_bound() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "plf_min": 0.5,
+            "plf_max": 0.95,
+        }));
+        hvac.init(&cfg, &env(24.0, 60, 0)).unwrap();
+        assert!((hvac.config.plf_min - 0.5).abs() < 1e-12);
+        assert!((hvac.config.plf_max - 0.95).abs() < 1e-12);
+
+        // At PLR=1.0, raw PLF = 1.0 must clamp down to configured plf_max (0.95).
+        let plf = hvac.part_load_factor_for_stage(1.0, 0);
+        assert!(
+            (plf - 0.95).abs() < 1e-12,
+            "PLF at PLR=1.0 must clamp to custom plf_max=0.95; got {plf}"
+        );
     }
 }

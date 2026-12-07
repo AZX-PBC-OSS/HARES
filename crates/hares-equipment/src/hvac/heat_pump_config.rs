@@ -1400,10 +1400,15 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
 }
 
 impl HeatPumpHeaterConfig {
-    /// Returns the effective number of speeds, forcing 4 when `is_mini_split` is true.
+    /// Returns the explicit mini-split ladder's length when it has two or more
+    /// stages, the generated four-speed count for other mini-splits, and the
+    /// declared count for other heat pumps.
     pub fn effective_number_of_speeds(&self) -> u8 {
         if self.common.is_mini_split {
-            4
+            match self.common.stage_heating_capacities_w.as_deref() {
+                Some(stages) if stages.len() >= 2 => stages.len().min(u8::MAX as usize) as u8,
+                _ => 4,
+            }
         } else {
             self.common.number_of_speeds
         }
@@ -1657,7 +1662,7 @@ impl HeatPumpCoolerConfig {
             self.common
                 .stage_cooling_capacities_w
                 .as_ref()
-                .map(|stages| stages.len() as u8)
+                .map(|stages| stages.len().min(u8::MAX as usize) as u8)
                 .unwrap_or(4)
         } else {
             self.common.number_of_speeds
@@ -2404,6 +2409,50 @@ mod tests {
             cfg.cooling_speed_control_mode(),
             SpeedControlMode::VariableSpeedIdeal,
         );
+    }
+
+    #[test]
+    fn heat_pump_effective_number_of_speeds_tracks_explicit_mini_split_ladder() {
+        let mut heater = HeatPumpHeaterConfig {
+            common: HeatPumpCommonConfig {
+                is_mini_split: true,
+                number_of_speeds: 1,
+                ..HeatPumpCommonConfig::default()
+            },
+            ..HeatPumpHeaterConfig::default()
+        };
+        assert_eq!(heater.effective_number_of_speeds(), 4);
+
+        // Single-entry table expands to 4 stages in heater init.
+        heater.common.stage_heating_capacities_w = Some(vec![10_000.0]);
+        assert_eq!(heater.effective_number_of_speeds(), 4);
+
+        // Explicit multi-stage ladders govern the stage count directly.
+        heater.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        assert_eq!(heater.effective_number_of_speeds(), 2);
+
+        heater.common.stage_heating_capacities_w = Some(vec![3_000.0, 6_000.0, 9_000.0]);
+        assert_eq!(heater.effective_number_of_speeds(), 3);
+
+        // Non-mini-split uses declared number_of_speeds.
+        heater.common.is_mini_split = false;
+        heater.common.number_of_speeds = 2;
+        assert_eq!(heater.effective_number_of_speeds(), 2);
+
+        // Saturates at u8::MAX rather than wrapping on >255 entries.
+        heater.common.is_mini_split = true;
+        heater.common.stage_heating_capacities_w = Some(vec![1_000.0; 300]);
+        assert_eq!(heater.effective_number_of_speeds(), u8::MAX);
+
+        let cooler = HeatPumpCoolerConfig {
+            common: HeatPumpCommonConfig {
+                is_mini_split: true,
+                stage_cooling_capacities_w: Some(vec![1_000.0; 300]),
+                ..HeatPumpCommonConfig::default()
+            },
+            ..HeatPumpCoolerConfig::default()
+        };
+        assert_eq!(cooler.effective_number_of_speeds(), u8::MAX);
     }
 
     /// The water-source entering water temperature must be finite: a NaN

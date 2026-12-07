@@ -379,7 +379,9 @@ impl HvacEquipment {
         let plr = plr.clamp(0.0, 1.0);
 
         let plf_raw = if let Some(ref curves) = self.config.eir_plr_coefficients {
-            let coeffs = if let Some(&c) = curves.get(stage_index) {
+            let coeffs = if curves.len() == 1 {
+                curves[0]
+            } else if let Some(&c) = curves.get(stage_index) {
                 c
             } else {
                 tracing::debug!(
@@ -396,19 +398,19 @@ impl HvacEquipment {
         };
 
         if plf_raw < self.config.plf_min {
-            tracing::warn!(
+            tracing::debug!(
                 plf_raw,
                 plr,
                 stage_index,
                 plf_min = self.config.plf_min,
-                "PLF curve returned value < plf_min; check eir_plr or cooling_cd. Clamping to plf_min."
+                "PLF curve returned value < plf_min; clamping to plf_min"
             );
         }
-        // The floor is `plf_min` alone (OCHRE `min(max(plf_ratio, min_plf),
+        // The bounds are `[plf_min, plf_max]` (OCHRE `min(max(plf_ratio, min_plf),
         // max_plf)`): a resolved PLF curve may legitimately fall below the
         // stage's part-load ratio. Callers clamp the derived runtime fraction
         // to `[0, 1]`.
-        let plf = plf_raw.clamp(self.config.plf_min, 1.0);
+        let plf = plf_raw.clamp(self.config.plf_min, self.config.plf_max);
         self.runtime.plf_state = plf;
         plf
     }

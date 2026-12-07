@@ -1295,16 +1295,23 @@ impl CoolingCore {
             .cooling_capacities_w
             .len()
             .max(self.hvac.config.heating_capacities_w.len());
-        HvacEquipment::validate_flow_fraction_curve_count(
+        HvacEquipment::validate_stage_triple_curve_count(
             &self.hvac.config.cap_ff_coeffs,
             n_speeds,
             "cap_ff_coeffs",
         )?;
-        HvacEquipment::validate_flow_fraction_curve_count(
+        HvacEquipment::validate_stage_triple_curve_count(
             &self.hvac.config.eir_ff_coeffs,
             n_speeds,
             "eir_ff_coeffs",
         )?;
+        if let Some(ref curves) = self.hvac.config.eir_plr_coefficients {
+            HvacEquipment::validate_stage_triple_curve_count(
+                curves,
+                n_speeds,
+                "eir_plr_coefficients",
+            )?;
+        }
         HvacEquipment::validate_biquadratic_curve_count(
             self.hvac.config.biquadratic_coeffs.len(),
             n_speeds,
@@ -2128,37 +2135,7 @@ impl CoolingCore {
 
         let (mut flow_m3_s_for_fan, mut coil_entering_db_c, mut coil_entering_wb_c) =
             coil_entering_conditions(stage_cap_w, &self.hvac, zone, env);
-        let curve_speed_frac = self.hvac.curve_interpolation_frac(speed_frac);
-        // OCHRE HVAC.py:1044-1050: blend the bracket's capacity and EIR curves
-        // by `speed_frac`, reading only the low stage when the weight is zero.
-        let cap_eval = self.hvac.interpolated_biquadratic(
-            speed_index * 2,
-            curve_speed_frac,
-            num_speeds,
-            coil_entering_wb_c,
-            source_temp_c,
-            self.flow_fraction_correction,
-        );
-        let eir_eval = self.hvac.interpolated_biquadratic(
-            speed_index * 2 + 1,
-            curve_speed_frac,
-            num_speeds,
-            coil_entering_wb_c,
-            source_temp_c,
-            self.flow_fraction_correction,
-        );
-        publish_high_side_curve_clamp(
-            &mut self.telemetry,
-            "cooling",
-            cap_eval.high_side_clamped || eir_eval.high_side_clamped,
-            speed_index,
-            num_speeds,
-            speed_frac,
-        );
-        let mut cap_ratio = cap_eval.flow_adjusted;
-        let mut eir_ratio_base = eir_eval.flow_adjusted;
-
-        if is_ideal_variable_speed {
+        let (eval_speed_frac, clamp_speed_frac) = if is_ideal_variable_speed {
             let (selection, max_capacity_w) = self.select_curve_corrected_cooling_bracket(
                 self.ideal_capacity_w,
                 coil_entering_wb_c,
@@ -2170,37 +2147,41 @@ impl CoolingCore {
             self.hvac.runtime.duty_cycle = variable_selection.part_load_ratio;
             (stage_cap_w, stage_eir, variable_plr) = self.variable_speed_point(variable_selection);
             // Re-derive the coil entering conditions at the reselected stage,
-            // then blend the curves by the RESELECTED `speed_frac`: a stale
-            // pre-reselection weight would evaluate the wrong bracket.
+            // then blend the curves by the reselected `speed_frac`.
             (flow_m3_s_for_fan, coil_entering_db_c, coil_entering_wb_c) =
                 coil_entering_conditions(stage_cap_w, &self.hvac, zone, env);
-            let cap_eval = self.hvac.interpolated_biquadratic(
-                speed_index * 2,
-                variable_selection.speed_frac,
-                num_speeds,
-                coil_entering_wb_c,
-                source_temp_c,
-                self.flow_fraction_correction,
-            );
-            let eir_eval = self.hvac.interpolated_biquadratic(
-                speed_index * 2 + 1,
-                variable_selection.speed_frac,
-                num_speeds,
-                coil_entering_wb_c,
-                source_temp_c,
-                self.flow_fraction_correction,
-            );
-            publish_high_side_curve_clamp(
-                &mut self.telemetry,
-                "cooling",
-                cap_eval.high_side_clamped || eir_eval.high_side_clamped,
-                speed_index,
-                num_speeds,
-                variable_selection.speed_frac,
-            );
-            cap_ratio = cap_eval.flow_adjusted;
-            eir_ratio_base = eir_eval.flow_adjusted;
-        }
+            (variable_selection.speed_frac, variable_selection.speed_frac)
+        } else {
+            (self.hvac.curve_interpolation_frac(speed_frac), speed_frac)
+        };
+        // OCHRE HVAC.py:1044-1050: blend the bracket's capacity and EIR curves
+        // by `speed_frac`, reading only the low stage when the weight is zero.
+        let cap_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2,
+            eval_speed_frac,
+            num_speeds,
+            coil_entering_wb_c,
+            source_temp_c,
+            self.flow_fraction_correction,
+        );
+        let eir_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2 + 1,
+            eval_speed_frac,
+            num_speeds,
+            coil_entering_wb_c,
+            source_temp_c,
+            self.flow_fraction_correction,
+        );
+        publish_high_side_curve_clamp(
+            &mut self.telemetry,
+            "cooling",
+            cap_eval.high_side_clamped || eir_eval.high_side_clamped,
+            speed_index,
+            num_speeds,
+            clamp_speed_frac,
+        );
+        let cap_ratio = cap_eval.flow_adjusted;
+        let eir_ratio_base = eir_eval.flow_adjusted;
 
         // Derive PLR: from solver's ideal capacity (coarse timestep) or
         // thermostat duty cycle (fine timestep).
@@ -2258,7 +2239,7 @@ impl CoolingCore {
             } else {
                 1.0
             };
-            ((-self.ideal_capacity_w) * startup_multiplier).clamp(0.0, ideal_ceiling)
+            (-self.ideal_capacity_w).clamp(0.0, ideal_ceiling) * startup_multiplier
         } else {
             (staged_capacity_w * plr).max(0.0).min(capacity_ceiling)
         };
@@ -4899,6 +4880,93 @@ mod tests {
         assert!(
             (delivered_w - 5_000.0).abs() < 1e-6,
             "ideal-capacity delivery must equal the 5000 W solver request after curve reselection; got {delivered_w:.6} W"
+        );
+    }
+
+    /// `CoolingCore::init` must reject mismatched per-stage `eir_plr_coefficients`
+    /// while accepting a 1-triple broadcast or an exact stage-count match.
+    #[test]
+    fn cooling_init_validates_eir_plr_curve_count() {
+        let build_cfg = |eir_plr: &str| {
+            ac_config_with(|typed| {
+                typed.number_of_speeds = 4;
+                typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+                typed.stage_eirs = Some(vec![0.20; 4]);
+                typed.stage_shrs = Some(vec![0.75; 4]);
+                typed.eir_plr_coefficients = Some(eir_plr.to_string());
+            })
+        };
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+
+        let bad_cfg = build_cfg("[[0.7,0.3,0.0],[0.8,0.2,0.0]]");
+        let mut core = CoolingCore::new(bad_cfg.clone(), false);
+        let err = core
+            .init(&bad_cfg, &environment)
+            .expect_err("2 eir_plr triples on a 4-speed AC must fail");
+        assert!(
+            err.to_string().contains("eir_plr_coefficients"),
+            "error must name eir_plr_coefficients; got: {err}"
+        );
+
+        let broadcast_cfg = build_cfg("[[0.75,0.25,0.0]]");
+        let mut core_b = CoolingCore::new(broadcast_cfg.clone(), false);
+        core_b
+            .init(&broadcast_cfg, &environment)
+            .expect("1-triple eir_plr broadcast must succeed");
+
+        let exact_cfg = build_cfg("[[0.75,0.25,0.0],[1,0,0],[1,0,0],[1,0,0]]");
+        let mut core_e = CoolingCore::new(exact_cfg.clone(), false);
+        core_e
+            .init(&exact_cfg, &environment)
+            .expect("4-triple eir_plr exact match must succeed");
+    }
+
+    /// When `startup_cd > 0` on a cold start and an ideal variable-speed
+    /// cooling request exceeds `ideal_ceiling`, startup degradation must apply
+    /// after clamping to `ideal_ceiling` so delivered cooling is degraded below
+    /// `ideal_ceiling`.
+    #[test]
+    fn variable_speed_ideal_cooling_applies_startup_degradation_after_ceiling_clamp() {
+        let startup_cd = 0.25_f64;
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.20; 4]);
+            typed.stage_shrs = Some(vec![0.75; 4]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(startup_cd);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+            typed.capacity_biquadratic_coeffs =
+                Some("[[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+            typed.eir_biquadratic_coeffs =
+                Some("[[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+        });
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let mut core = CoolingCore::new(cfg.clone(), false);
+        core.hvac.config.equipment_type = HvacEquipmentType::MiniSplitCool;
+        core.init(&cfg, &environment).unwrap();
+        core.operating_mode = OperatingMode::Cooling;
+        core.use_ideal = true;
+        // Request 30_000 W (> 8_000 W ceiling) on a 1-min cold start.
+        core.ideal_capacity_w = -30_000.0;
+        core.hvac.runtime.duty_cycle = 1.0;
+
+        let perf = core.calculate_performance(&environment, 1.0).unwrap();
+
+        let ideal_ceiling = 8_000.0;
+        let t_full = 20.0 * startup_cd + 0.4;
+        let expected_mult =
+            (-1.025_f64 * (-3.799_36_f64 * 0.5 / t_full).exp() + 1.025).clamp(0.0, 1.0);
+        assert!(expected_mult < 1.0, "cold start must degrade capacity");
+        let expected_w = ideal_ceiling * expected_mult;
+        let delivered_w = perf.sensible_cooling_w + perf.latent_cooling_w;
+        assert!(
+            delivered_w < ideal_ceiling,
+            "cold-start cooling ({delivered_w:.2} W) must be degraded below ceiling ({ideal_ceiling:.2} W)"
+        );
+        assert!(
+            (delivered_w - expected_w).abs() < 1.0,
+            "expected ideal_ceiling * startup_multiplier = {expected_w:.2} W, got {delivered_w:.2} W"
         );
     }
 

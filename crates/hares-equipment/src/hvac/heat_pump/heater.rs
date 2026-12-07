@@ -1314,16 +1314,23 @@ impl HeatPumpHeaterCore {
             .heating_capacities_w
             .len()
             .max(self.hvac.config.cooling_capacities_w.len());
-        HvacEquipment::validate_flow_fraction_curve_count(
+        HvacEquipment::validate_stage_triple_curve_count(
             &self.hvac.config.cap_ff_coeffs,
             n_speeds,
             "cap_ff_coeffs",
         )?;
-        HvacEquipment::validate_flow_fraction_curve_count(
+        HvacEquipment::validate_stage_triple_curve_count(
             &self.hvac.config.eir_ff_coeffs,
             n_speeds,
             "eir_ff_coeffs",
         )?;
+        if let Some(ref curves) = self.hvac.config.eir_plr_coefficients {
+            HvacEquipment::validate_stage_triple_curve_count(
+                curves,
+                n_speeds,
+                "eir_plr_coefficients",
+            )?;
+        }
         HvacEquipment::validate_biquadratic_curve_count(
             self.hvac.config.biquadratic_coeffs.len(),
             n_speeds,
@@ -1988,7 +1995,7 @@ impl HeatPumpHeaterCore {
             } else {
                 1.0
             };
-            (self.ideal_capacity_w * startup_multiplier).clamp(0.0, ideal_ceiling)
+            self.ideal_capacity_w.clamp(0.0, ideal_ceiling) * startup_multiplier
         } else if hp_on {
             (staged_capacity_w * plr).max(0.0).min(capacity_ceiling)
         } else {
@@ -3397,6 +3404,165 @@ mod tests {
             err.to_string().contains("equipment has 2 speed stage(s)"),
             "the error must name the initialized stage count, got: {err}"
         );
+    }
+
+    /// A custom multi-stage mini-split heater without explicit biquadratic
+    /// curves must receive the matching default curve pair count and both
+    /// initialize and step cleanly.
+    #[test]
+    fn mshp_custom_stage_table_without_explicit_biquadratic_curves_initializes_and_steps() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.heating_capacity_w = None;
+        typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        typed.common.backup_capacity_w = Some(0.0);
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_custom_default_curves".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let environment = env(18.0, 5.0, 0.004);
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        eq.init(&cfg, &environment)
+            .expect("2-stage mini-split without explicit biquadratic curves must initialize");
+        assert_eq!(eq.core.hvac.config.heating_capacities_w.len(), 2);
+        assert_eq!(eq.core.hvac.config.biquadratic_coeffs.len(), 4);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&environment);
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .expect("2-stage mini-split must step cleanly");
+        assert!(
+            eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0) > 0.0,
+            "heating step must deliver positive HP capacity"
+        );
+
+        let mut ashp = ASHPHeater::new(cfg.clone());
+        ashp.init(&cfg, &environment)
+            .expect("ASHP wrapper with is_mini_split and 2 custom stages must initialize");
+        assert_eq!(ashp.core.hvac.config.heating_capacities_w.len(), 2);
+        assert_eq!(ashp.core.hvac.config.biquadratic_coeffs.len(), 4);
+    }
+
+    /// An ASHP wrapper marked `is_mini_split: true` with no explicit stage
+    /// table expands to 4 stages, so 4-stage flow curves must initialize cleanly.
+    #[test]
+    fn ashp_wrapper_mini_split_without_stage_table_accepts_four_stage_flow_curves() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.stage_heating_capacities_w = None;
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.cap_ff_coeffs =
+            Some("[[0.9,0.1,0.0],[0.95,0.05,0.0],[1.0,0.0,0.0],[1.05,-0.05,0.0]]".to_string());
+        typed.common.eir_ff_coeffs =
+            Some("[[1.0,0.0,0.0],[0.95,0.05,0.0],[0.9,0.1,0.0],[0.85,0.15,0.0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "ashp_ms_default_four".to_string(),
+            "ASHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env(18.0, 5.0, 0.004))
+            .expect("ASHP wrapper with is_mini_split and 4-stage flow curves must initialize");
+        assert_eq!(eq.core.hvac.config.heating_capacities_w.len(), 4);
+        assert_eq!(eq.core.hvac.config.cap_ff_coeffs.len(), 4);
+        assert_eq!(eq.core.hvac.config.eir_ff_coeffs.len(), 4);
+    }
+
+    /// A 1-stage `stage_heating_capacities_w` on a mini-split expands to 4
+    /// stages in `HeatPumpHeaterCore::init`, so 4-stage flow curves must pass.
+    #[test]
+    fn mshp_single_entry_stage_table_accepts_four_stage_flow_curves() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.stage_heating_capacities_w = Some(vec![10_000.0]);
+        typed.common.cap_ff_coeffs =
+            Some("[[0.9,0.1,0.0],[0.95,0.05,0.0],[1.0,0.0,0.0],[1.05,-0.05,0.0]]".to_string());
+        typed.common.eir_ff_coeffs =
+            Some("[[1.0,0.0,0.0],[0.95,0.05,0.0],[0.9,0.1,0.0],[0.85,0.15,0.0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_single_stage_expand".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        eq.init(&cfg, &env(18.0, 5.0, 0.004)).expect(
+            "1-entry mini-split table expands to 4 stages and must accept 4-stage flow curves",
+        );
+        assert_eq!(eq.core.hvac.config.heating_capacities_w.len(), 4);
+    }
+
+    /// An empty `stage_heating_capacities_w` must fall through to the heater's
+    /// empty-table diagnostic rather than failing early in flow-curve validation
+    /// with "equipment has 0 speed stage(s)".
+    #[test]
+    fn mshp_empty_stage_table_reports_empty_stage_table_error() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.stage_heating_capacities_w = Some(vec![]);
+        typed.common.cap_ff_coeffs =
+            Some("[[0.9,0.1,0.0],[0.95,0.05,0.0],[1.0,0.0,0.0],[1.05,-0.05,0.0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_empty_stage_table".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0, 5.0, 0.004))
+            .expect_err("empty stage table must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stage_heating_capacities_w is empty"),
+            "must report empty stage table error; got: {msg}"
+        );
+        assert!(
+            !msg.contains("equipment has 0 speed stage(s)"),
+            "must not fail early with 0 speed stages; got: {msg}"
+        );
+    }
+
+    /// `eir_plr_coefficients` must match the initialized stage count unless a
+    /// single broadcast curve is provided.
+    #[test]
+    fn heater_init_validates_eir_plr_curve_count() {
+        let build_cfg = |eir_plr: &str| {
+            let mut typed = mshp_typed_config(10_000.0);
+            typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            typed.common.eir_plr_coefficients = Some(eir_plr.to_string());
+            EquipmentConfig::from_typed(
+                "mshp_plr_count".to_string(),
+                "MSHP Heater".to_string(),
+                typed,
+            )
+            .unwrap()
+        };
+
+        // 3 curves on a 2-stage unit must fail closed.
+        let bad_cfg = build_cfg("[[0.7,0.3,0.0],[0.8,0.2,0.0],[1.0,0.0,0.0]]");
+        let mut eq = MinisplitHeater::new(bad_cfg.clone());
+        let err = eq
+            .init(&bad_cfg, &env(18.0, 5.0, 0.004))
+            .expect_err("3 eir_plr curves on a 2-stage unit must fail");
+        assert!(
+            err.to_string().contains("eir_plr_coefficients"),
+            "error must name eir_plr_coefficients; got: {err}"
+        );
+
+        // 1-triple broadcast succeeds.
+        let broadcast_cfg = build_cfg("[[0.75,0.25,0.0]]");
+        let mut eq_b = MinisplitHeater::new(broadcast_cfg.clone());
+        eq_b.init(&broadcast_cfg, &env(18.0, 5.0, 0.004))
+            .expect("1-triple eir_plr_coefficients broadcasts across 2 stages");
+
+        // Exact 2-triple match succeeds.
+        let exact_cfg = build_cfg("[[0.75,0.25,0.0],[1.0,0.0,0.0]]");
+        let mut eq_e = MinisplitHeater::new(exact_cfg.clone());
+        eq_e.init(&exact_cfg, &env(18.0, 5.0, 0.004))
+            .expect("2-triple eir_plr_coefficients matches 2 stages");
     }
 
     #[test]
@@ -5356,16 +5522,16 @@ mod tests {
         };
         let cold = env(18.0, 0.0, 0.003);
         eq.init(&cfg, &cold).unwrap();
-        assert_eq!(
-            eq.update_control(&cold),
-            OperatingMode::HeatingER,
-            "the compressor must be locked out at 0 C"
-        );
         eq.apply_control(&ControlSignal::IdealCapacity {
             capacity_w: REQUEST_W,
             degraded: false,
         })
         .expect("ideal-capacity control accepted");
+        assert_eq!(
+            eq.update_control(&cold),
+            OperatingMode::HeatingER,
+            "the compressor must be locked out at 0 C"
+        );
         eq.step(&cold, Duration::from_secs(60), &mut ports).unwrap();
 
         // The load fraction is REQUEST / BACKUP; the fan's declared power is
@@ -10400,6 +10566,51 @@ mod ideal_capacity_tests {
             eq.telemetry().get(tk::OPERATING_MODE),
             Some(OperatingMode::HeatingHP.as_code()),
             "backup must not energize when the unit maximum covers the request"
+        );
+    }
+
+    /// When `startup_cd > 0` on a cold start and an ideal variable-speed
+    /// heating request exceeds `ideal_ceiling`, startup degradation must apply
+    /// after clamping to `ideal_ceiling` so delivered capacity is degraded
+    /// below `ideal_ceiling`.
+    #[test]
+    fn variable_speed_ideal_heating_applies_startup_degradation_after_ceiling_clamp() {
+        let mut cfg = variable_speed_heating_config();
+        let startup_cd = 0.25_f64;
+        cfg.test_extras_mut()
+            .insert("startup_cd".to_string(), startup_cd.into());
+        let env = {
+            let mut e = make_env(18.0, 60);
+            e.weather.outdoor_temp_c = 12.0;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        // Curve-corrected top-stage ceiling is 30_000 W; request 100_000 W so
+        // multiplying before clamping would still saturate at 30_000 W.
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 100_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut make_ports())
+            .unwrap();
+
+        let ideal_ceiling = 30_000.0;
+        let t_full = 20.0 * startup_cd + 0.4;
+        let expected_mult =
+            (-1.025_f64 * (-3.799_36_f64 * 0.5 / t_full).exp() + 1.025).clamp(0.0, 1.0);
+        assert!(expected_mult < 1.0, "cold start must degrade capacity");
+        let expected_w = ideal_ceiling * expected_mult;
+        let delivered_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            delivered_w < ideal_ceiling,
+            "cold-start delivery ({delivered_w:.2} W) must be degraded below ceiling ({ideal_ceiling:.2} W)"
+        );
+        assert!(
+            (delivered_w - expected_w).abs() < 1.0,
+            "expected ideal_ceiling * startup_multiplier = {expected_w:.2} W, got {delivered_w:.2} W"
         );
     }
 
