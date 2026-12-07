@@ -463,6 +463,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use hares_input::schedule::ScheduleTimestampOrigin;
     use hares_types::{CoreOutput, EnvironmentState, OperatingMode, PortDeclaration, Telemetry};
 
     /// Minimal `Equipment` impl for exercising the aggregation across the
@@ -633,6 +634,7 @@ mod tests {
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -1614,6 +1616,7 @@ mod tests {
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         // Negative placeholder values draw no power, matching load semantics.
         assert_eq!(schedule_column_mean_w(&schedule, 0, 1), Some(2.0));
@@ -1636,6 +1639,7 @@ mod tests {
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         assert_eq!(
             schedule_column_mean_w(&schedule, 0, 1),
@@ -1657,6 +1661,7 @@ mod tests {
                 column_index: std::collections::HashMap::new(),
                 source_step_secs: 60,
                 column_aggregations: Vec::new(),
+                timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
             };
             assert_eq!(schedule_column_mean_w(&schedule, 0, 1), None);
         }
@@ -1677,6 +1682,7 @@ mod tests {
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         let equipment: Vec<Box<dyn Equipment>> = vec![
             governing_load(
@@ -1837,6 +1843,7 @@ mod tests {
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         assert_eq!(schedule_column_mean_w(&schedule, 0, 1), None);
     }

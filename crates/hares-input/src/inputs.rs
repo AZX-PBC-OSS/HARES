@@ -1394,6 +1394,26 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
+    #[test]
+    fn schedule_from_series_preserves_timestamp_origin() {
+        let csv = "timestamp,load\n\
+                   2021-01-01T00:00:00-07:00,1.0\n\
+                   2021-01-01T01:00:00-07:00,2.0\n";
+        let parsed = ParsedSchedule::parse(&InputSource::Text(csv.into()), None)
+            .expect("the explicit schedule parses");
+        let series = (*parsed.schedule()).clone();
+        assert_eq!(
+            series.timestamp_origin,
+            crate::ScheduleTimestampOrigin::ExplicitOffsetAware
+        );
+
+        let from_series = ParsedSchedule::from_series(series);
+        assert_eq!(
+            from_series.schedule().timestamp_origin,
+            crate::ScheduleTimestampOrigin::ExplicitOffsetAware
+        );
+    }
+
     /// A content source's cache key is its content's digest: equal
     /// contents share one key (one parse through the cache), whatever
     /// allocation each source landed at.

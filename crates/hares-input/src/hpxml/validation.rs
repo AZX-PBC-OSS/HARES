@@ -821,8 +821,11 @@ pub fn validate_schedule_temporal_coverage(
     }
 
     let schedule_start = schedule.timestamps[0];
-    let schedule_end_exclusive = *schedule.timestamps.last().expect("non-empty timestamps")
-        + Duration::seconds(i64::from(schedule.source_step_secs));
+    let schedule_end_exclusive = schedule
+        .timestamps
+        .last()
+        .expect("non-empty timestamps")
+        .checked_add_signed(Duration::seconds(i64::from(schedule.source_step_secs)));
 
     let mut gaps = Vec::new();
     if simulation_start < schedule_start {
@@ -830,7 +833,10 @@ pub fn validate_schedule_temporal_coverage(
             "missing start coverage: [{simulation_start}, {schedule_start})"
         ));
     }
-    if simulation_end > schedule_end_exclusive {
+    // A mathematical end beyond DateTime's range covers every representable run end.
+    if let Some(schedule_end_exclusive) = schedule_end_exclusive
+        && simulation_end > schedule_end_exclusive
+    {
         gaps.push(format!(
             "missing end coverage: [{schedule_end_exclusive}, {simulation_end})"
         ));

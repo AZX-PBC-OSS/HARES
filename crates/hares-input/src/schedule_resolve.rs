@@ -2755,7 +2755,7 @@ mod tests {
 
     use super::{determine_max_w, inject_schedule_into_specs};
     use crate::defaults::DefaultsStore;
-    use crate::{EquipmentSpec, ScheduleTimeSeries};
+    use crate::{EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin};
     use chrono::{DateTime, Duration};
     use hares_equipment::{
         ConfigPayload, ElectricResistanceWaterHeaterConfig, EquipmentConfig, GasWaterHeaterConfig,
@@ -2839,6 +2839,7 @@ mod tests {
             column_index: HashMap::new(),
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2858,6 +2859,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2894,6 +2896,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
                 crate::ColumnAggregation::Mean,
             ],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2913,6 +2916,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2948,6 +2952,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
                 crate::ColumnAggregation::Mean,
             ],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5277,6 +5282,7 @@ mod tests {
             column_index: HashMap::new(),
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
 
         let mut specs = vec![make_occupancy_spec(
@@ -5333,6 +5339,7 @@ mod tests {
             column_index: HashMap::new(),
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
 
         let mut month_mult = [1.0; 12];
@@ -5527,6 +5534,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::schedule::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5551,6 +5559,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 2],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5582,6 +5591,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 3],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5937,6 +5947,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean; 3],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
 
         let mut params = Map::new();
@@ -6022,6 +6033,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -6151,6 +6163,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
                 crate::ColumnAggregation::Mean,
             ],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         let basement_original = schedule.columns[1].clone();
         // Powered specs: the subject here is column preservation, not the

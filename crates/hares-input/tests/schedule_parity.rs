@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Duration};
 use hares_input::{
-    ColumnAggregation, DefaultsStore, EquipmentSpec, ScheduleTimeSeries, inject_schedule_into_specs,
+    ColumnAggregation, DefaultsStore, EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    inject_schedule_into_specs,
 };
 use hares_types::FuelType;
 use serde_json::{Map, Value};
@@ -46,6 +47,7 @@ fn make_hourly_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
         column_index,
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean; columns.len()],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     }
 }
 

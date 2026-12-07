@@ -2918,6 +2918,7 @@ pub fn resample_weather(
 mod tests {
     use super::*;
     use chrono::{DateTime, FixedOffset, TimeZone};
+    use hares_input::ScheduleTimestampOrigin;
     use hares_input::WeatherYear;
     use hares_input::hpxml::building::XmlNode;
     use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
@@ -3047,6 +3048,7 @@ mod tests {
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -3063,6 +3065,7 @@ mod tests {
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -4341,6 +4344,7 @@ mod tests {
             column_index: col_idx,
             source_step_secs: 3600,
             column_aggregations: vec![],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         let weather = WeatherTimeSeries {
             meta: WeatherMeta {
@@ -5039,6 +5043,7 @@ mod tests {
                 column_index: index,
                 source_step_secs: 3600,
                 column_aggregations: vec![],
+                timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
             }
         }
 
@@ -5327,6 +5332,7 @@ mod tests {
                 column_index: index,
                 source_step_secs: 900,
                 column_aggregations: vec![],
+                timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
             }
         }
 

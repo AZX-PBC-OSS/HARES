@@ -12,7 +12,7 @@ use hares_core::{EnvironmentInitOptions, EnvironmentManager, SimClock};
 use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
 use hares_input::schedule::ColumnAggregation;
-use hares_input::{ScheduleTimeSeries, WeatherMeta, WeatherTimeSeries};
+use hares_input::{ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries};
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -143,6 +143,7 @@ fn minimal_schedule() -> ScheduleTimeSeries {
         column_index: index,
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     }
 }
 
@@ -618,6 +619,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     };
 

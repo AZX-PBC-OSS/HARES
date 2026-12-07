@@ -14,7 +14,6 @@
 
 use chrono::{DateTime, Duration};
 
-use hares_input::ScheduleTimeSeries;
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::ZoneType;
 use hares_input::hpxml::building::parse_building;
@@ -28,6 +27,7 @@ use hares_input::hpxml::validation::{
     validate_schedule_required_columns,
 };
 use hares_input::weather::{WeatherMeta, WeatherTimeSeries};
+use hares_input::{ScheduleTimeSeries, ScheduleTimestampOrigin};
 use hares_types::AmbientLocation;
 
 // ---------------------------------------------------------------------------
@@ -108,6 +108,7 @@ fn empty_schedule_ts() -> ScheduleTimeSeries {
         column_index: [("Load (kW)".to_string(), 0)].into_iter().collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     }
 }
 
@@ -732,6 +733,34 @@ fn validate_cross_inputs_no_gap_check_when_no_timestamps() {
 }
 
 #[test]
+fn validate_cross_inputs_handles_the_latest_schedule_timestamp() {
+    let xml = minimal_xml_with_systems("");
+    let building = parse_building(&xml).expect("should parse");
+    let weather = empty_weather_ts();
+    let mut schedule = empty_schedule_ts();
+    let offset = *schedule.timestamps[0].offset();
+    let last = DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&offset);
+    schedule.timestamps = vec![last - Duration::hours(1), last];
+    schedule.timestamp_origin = ScheduleTimestampOrigin::ExplicitOffsetAware;
+
+    let report = validate_cross_inputs(
+        &building,
+        &weather.meta,
+        &weather,
+        &schedule,
+        &[],
+        Some((last - Duration::minutes(30), last)),
+        None,
+    );
+
+    assert!(
+        !report.errors.iter().any(|e| e.field == "ScheduleCoverage"),
+        "a mathematical schedule end beyond the timestamp range covers every representable run end: {:?}",
+        report.errors
+    );
+}
+
+#[test]
 fn two_hour_gap_returns_error() {
     let ts1 = DateTime::parse_from_rfc3339("2021-01-01T00:00:00-07:00").unwrap();
     let ts2 = DateTime::parse_from_rfc3339("2021-01-01T02:00:01-07:00").unwrap();
@@ -983,6 +1012,7 @@ fn validation_uses_normalized_column_names_for_matching() {
             .collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     };
 
     // Require with different spacing -- should still match after normalization
@@ -1005,6 +1035,7 @@ fn validation_detects_missing_column_even_with_spacing() {
             .collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     };
 
     let errors = validate_schedule_required_columns(&schedule, &["HVAC Heating (C)"]);
