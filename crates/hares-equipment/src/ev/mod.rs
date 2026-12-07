@@ -25,7 +25,7 @@ mod config;
 mod telemetry;
 
 pub use charging_curve::{ChargingCurveLut, parse_pybamm_lut_csv};
-pub use config::EvConfig;
+pub use config::{EV_AC_MAX_CHARGING_POWER_W, EvConfig, parse_charging_level};
 
 use checkpoint::EvCheckpoint;
 use config::*;
@@ -77,7 +77,7 @@ pub struct Ev {
     rated_power_w: f64,
     charging_efficiency: f64,
     l1_current_a: Option<f64>,
-    l1_voltage_v: f64,
+    l1_voltage_v: Option<f64>,
     soc_max: f64,
     charging_curve_lut: Option<crate::ndinterp::RegularGridInterpolator>,
     min_charge_temp_c: f64,
@@ -330,7 +330,7 @@ impl Ev {
             rated_power_w,
             charging_efficiency: DEFAULT_EFFICIENCY,
             l1_current_a: None,
-            l1_voltage_v: DEFAULT_L1_VOLTAGE_V,
+            l1_voltage_v: None,
             soc_max,
             charging_curve_lut: None,
             min_charge_temp_c: DEFAULT_MIN_CHARGE_TEMP_C,
@@ -440,32 +440,18 @@ impl Ev {
 
         self.charging_efficiency = c.charging_efficiency.unwrap_or(DEFAULT_EFFICIENCY);
         self.l1_current_a = c.l1_current_a;
-        self.l1_voltage_v = c.l1_voltage_v.unwrap_or(DEFAULT_L1_VOLTAGE_V);
+        self.l1_voltage_v = c.l1_voltage_v;
         self.soc_max = c.soc_max.unwrap_or(DEFAULT_SOC_MAX);
 
-        // The charging level caps the EVSE hardware: an L1 coupler cannot
-        // deliver L2 power. The clamp is correct physics; the warn makes the
-        // adjustment observable so a contradictory config is never silent.
-        // The config enters in W (SI) and clamps against the same hardware
-        // bounds expressed in W; one conversion at construction puts the
-        // clamped value in the kW working value.
-        let (level_label, (min_w, max_w)) = match self.charging_level {
-            ChargingLevel::L1 => ("L1", (L1_MIN_POWER_W, L1_MAX_POWER_W)),
-            ChargingLevel::L2 => ("L2", (L2_MIN_POWER_W, L2_MAX_POWER_W)),
-        };
-        let clamped = c.max_charging_power_w.clamp(min_w, max_w);
-        if clamped != c.max_charging_power_w {
-            tracing::warn!(
-                equipment = %self.descriptor.name,
-                charging_level = level_label,
-                requested_w = c.max_charging_power_w,
-                applied_w = clamped,
-                bounds = ?[min_w, max_w],
-                "max_charging_power_w adjusted to charging-level hardware bounds"
-            );
-        }
-        self.max_charging_power_w = clamped;
-        self.rated_power_w = clamped;
+        // The validated config's `max_charging_power_w` is the EVSE rating:
+        // it is honored verbatim (bounded only by the shared AC envelope in
+        // `EvConfig::validate`) rather than rewritten into a level-specific
+        // band, so a legitimate 15 kW L2, 22 kW three-phase, or 3.68 kW L1
+        // rating reaches the physics unchanged. The runtime ceiling is
+        // derived per connection and level by `home_evse_rating_w` and
+        // `effective_charge_ceiling_w`.
+        self.max_charging_power_w = c.max_charging_power_w;
+        self.rated_power_w = c.max_charging_power_w;
 
         self.min_charge_temp_c = c.min_charge_temp_c.unwrap_or(DEFAULT_MIN_CHARGE_TEMP_C);
         self.full_power_temp_c = c.full_power_temp_c.unwrap_or(DEFAULT_FULL_POWER_TEMP_C);
@@ -669,13 +655,14 @@ impl Ev {
     ///
     /// `charge_derate` is applied before the taper limit so that the taper
     /// correctly prevents SOC overshoot even under cold-temperature derating.
-    /// `max_power_w` is the charger's rated power (home rated or away charger).
+    /// `evse_ceiling_w` is the effective AC charging ceiling for the current
+    /// connection and level (see [`Ev::effective_charge_ceiling_w`]).
     fn compute_charging_power_w(
         &mut self,
         now: DateTime<FixedOffset>,
         dt: Duration,
         charge_derate: f64,
-        max_power_w: f64,
+        evse_ceiling_w: f64,
         heater_ac_eq_w: f64,
     ) -> crate::Result<(f64, bool)> {
         // `min_charge_temp_c` safety cutoff, unconditional: charging Li-ion
@@ -748,10 +735,7 @@ impl Ev {
         }
 
         let dt_s = dt.as_secs_f64().max(MIN_TIMESTEP_HOURS * 3600.0);
-        let rated = match self.charging_level {
-            ChargingLevel::L1 => self.l1_power_w().min(max_power_w),
-            ChargingLevel::L2 => self.rated_power_w.min(max_power_w),
-        };
+        let rated = evse_ceiling_w;
         // The shared c-rate rule (pack_electrical): power over the
         // degradation-adjusted rating, never the live usable capacity —
         // the LUT's own [soc, temp, c_rate, soh] axes already carry the
@@ -869,20 +853,20 @@ impl Ev {
         {
             // When both Ready-By and PowerSetpoint are active, the
             // setpoint originates from the scheduler's urgency power
-            // (ctx.max_charge_w). It must not exceed the equipment's
-            // rated power by more than a small tolerance; divergence
-            // beyond 110% indicates the schedule and equipment
-            // configuration disagree about the EV's capabilities.
-            let max_allowed = self.rated_power_w * 1.1;
+            // (ctx.max_charge_w). It must not exceed the home EVSE rating
+            // by more than a small tolerance; divergence beyond 110%
+            // indicates the schedule and equipment configuration disagree
+            // about the EV's capabilities.
+            let home_rating_w = self.home_evse_rating_w();
+            let max_allowed = home_rating_w * 1.1;
             if sp_w > max_allowed {
                 self.ready_by_power_warned = true;
                 self.warnings.push(Warning::new(
                     self.descriptor.name.as_str(),
                     format!(
-                        "EV: PowerSetpoint ({sp_w} kW) exceeds rated power \
-                         ({} kW) while Ready-By active: scheduler urgency \
-                         power inconsistent with equipment capabilities",
-                        self.rated_power_w
+                        "EV: PowerSetpoint ({sp_w} W) exceeds rated power \
+                         ({home_rating_w} W) while Ready-By active: scheduler urgency \
+                         power inconsistent with equipment capabilities"
                     ),
                 ));
             }
@@ -1263,10 +1247,39 @@ impl Ev {
         }
     }
 
+    /// The L1 circuit's power [W]: the configured current times voltage
+    /// when both are present, else the vehicle's rated power. Validation
+    /// guarantees a current never arrives without a voltage.
     fn l1_power_w(&self) -> f64 {
-        match self.l1_current_a {
-            Some(current_a) => (current_a * self.l1_voltage_v).max(0.0),
-            None => self.rated_power_w,
+        match (self.l1_current_a, self.l1_voltage_v) {
+            (Some(current_a), Some(voltage_v)) => (current_a * voltage_v).max(0.0),
+            _ => self.rated_power_w,
+        }
+    }
+
+    /// The home EVSE rating [W]: the level's circuit power bounded by the
+    /// vehicle's rated power. L1 is limited by the configured circuit
+    /// (current x voltage) as well as the onboard charger; L2 is the rated
+    /// power. Shared by the home charging path, the driver seed, and the
+    /// Ready-By urgency warning so one rating governs them all.
+    fn home_evse_rating_w(&self) -> f64 {
+        match self.charging_level {
+            ChargingLevel::L1 => self.l1_power_w().min(self.rated_power_w),
+            ChargingLevel::L2 => self.rated_power_w,
+        }
+    }
+
+    /// The effective AC charging ceiling [W] for the current connection:
+    /// the home EVSE rating at home, the commanded away charger bounded by
+    /// the vehicle's rated power away (the away site's EVSE is independent
+    /// of the home circuit), and zero while disconnected. Pure arithmetic
+    /// over the EV's own fields; the single source of truth for the
+    /// charging power ceiling.
+    fn effective_charge_ceiling_w(&self) -> f64 {
+        match self.connection_state {
+            EvConnectionState::HomePluggedIn => self.home_evse_rating_w(),
+            EvConnectionState::AwayPluggedIn => self.away_charger_power_w.min(self.rated_power_w),
+            EvConnectionState::Disconnected => 0.0,
         }
     }
 
@@ -1725,24 +1738,16 @@ impl Ev {
             controller.note_inactive_step();
         }
 
-        // Charger capability bound: the EVSE rating for the configured
-        // level (home rated power, or the away charger's commanded rating).
-        let max_power_w = match self.connection_state {
-            EvConnectionState::HomePluggedIn => self.rated_power_w,
-            EvConnectionState::AwayPluggedIn => self.away_charger_power_w,
-            EvConnectionState::Disconnected => 0.0,
-        };
-        let evse_rating_w = match self.charging_level {
-            ChargingLevel::L1 => self.l1_power_w(),
-            ChargingLevel::L2 => self.rated_power_w,
-        }
-        .min(max_power_w);
+        // Charger capability bound: one effective ceiling derived from the
+        // connection and level (home EVSE rating, the away charger bounded
+        // by the vehicle's rated power, or zero while disconnected).
+        let evse_rating_w = self.effective_charge_ceiling_w();
 
         let (charge_demand_w, deadline_raise_active) = self.compute_charging_power_w(
             env.current_time,
             dt,
             charge_derate,
-            max_power_w,
+            evse_rating_w,
             heater_ac_eq_w,
         )?;
 
@@ -2252,7 +2257,7 @@ impl Equipment for Ev {
             // temperature-scaled value would also freeze one step's weather
             // into the driver's range-anxiety and needed-hours arithmetic).
             capacity_j: self.battery_capacity_j_rated,
-            max_charge_w: self.rated_power_w,
+            max_charge_w: self.home_evse_rating_w(),
             fuel_economy_j_per_m: self.fuel_economy_j_per_m,
         })
     }

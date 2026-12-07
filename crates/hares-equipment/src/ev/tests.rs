@@ -508,6 +508,219 @@ fn l1_configured_power_is_respected_not_hardcoded() {
     );
 }
 
+// ── AC EVSE power envelope and level-derived charging ceilings ────
+
+fn resolved_parameter(ev: &Ev, name: &str) -> f64 {
+    ev.resolved_parameters()
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("{name} is a resolved parameter"))
+        .value
+}
+
+/// A configured `max_charging_power_w` is honored verbatim: no level band
+/// rewrites it, `resolved_parameters()` reports it exactly, and the first
+/// charging step draws it. Covers a 15 kW L2, a 2.3 kW L2 (below the old
+/// 3.6 kW floor), a 3.68 kW L1 (above the old 1.8 kW ceiling), and a
+/// 1.92 kW L1, and confirms no equipment warning is raised.
+#[test]
+fn configured_max_charging_power_is_honored_verbatim() {
+    for (level, max_w) in [
+        ("L2", 15_000.0),
+        ("L2", 2_300.0),
+        ("L1", 3_680.0),
+        ("L1", 1_920.0),
+    ] {
+        let mut raw = base_raw();
+        raw.insert(KEY_CHARGING_LEVEL.to_string(), level.into());
+        raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), max_w.into());
+        let config = ev_config(raw);
+        let mut ev = Ev::new(config.clone());
+        let env = sample_env();
+        ev.init(&config, &env).unwrap();
+
+        assert!(
+            (ev.max_charging_power_w - max_w).abs() < 1e-9,
+            "{level} {max_w} W must not be rewritten, got {} W",
+            ev.max_charging_power_w
+        );
+        assert!(
+            (resolved_parameter(&ev, "max_charging_power_w") - max_w).abs() < 1e-9,
+            "{level} {max_w} W must be reported unclamped"
+        );
+
+        let mut ports = PortSlots::default();
+        ev.step(&env, Duration::minutes(60), &mut ports).unwrap();
+        let p = ev.telemetry().get("active_power_kw").unwrap();
+        assert!(
+            (p - max_w).abs() < 1e-6,
+            "{level} {max_w} W first step must draw it, got {p} W"
+        );
+
+        let mut warnings = Vec::new();
+        ev.drain_warnings(&mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "a valid rating must not raise a clamp warning, got {warnings:?}"
+        );
+    }
+}
+
+/// A catalog vehicle whose L2 rating sits between the removed L1 and L2
+/// bands (the 3.3 kW Nissan Leaf S) charges at its exact rating.
+#[test]
+fn catalog_leaf_30kwh_l2_rating_is_honored() {
+    let spec = catalog::VehicleId::NissanLeaf30.spec();
+    let cfg = EvConfig {
+        capacity_j: spec.capacity_j(),
+        charging_level: Some("L2".to_string()),
+        max_charging_power_w: spec.charger_power_w(),
+        initial_soc: Some(0.2),
+        ..minimal_ev_config()
+    };
+    let config =
+        crate::EquipmentConfig::from_typed("test_ev".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    assert!(
+        (ev.max_charging_power_w - 3_300.0).abs() < 1e-9,
+        "the Leaf's 3.3 kW L2 rating must not be rewritten, got {} W",
+        ev.max_charging_power_w
+    );
+    assert!((resolved_parameter(&ev, "max_charging_power_w") - 3_300.0).abs() < 1e-9);
+
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(60), &mut ports).unwrap();
+    let p = ev.telemetry().get("active_power_kw").unwrap();
+    assert!((p - 3_300.0).abs() < 1e-6, "got {p} W");
+}
+
+/// An explicit L1 circuit (16 A at 230 V) sizes the home charge at
+/// 3,680 W and the driver seed's `max_charge_w` agrees with it.
+#[test]
+fn l1_circuit_rating_drives_home_charge_and_driver_seed() {
+    let mut raw = base_raw();
+    raw.insert(KEY_CHARGING_LEVEL.to_string(), "L1".into());
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 7_200.0.into());
+    raw.insert(KEY_L1_CURRENT_A.to_string(), 16.0.into());
+    raw.insert(KEY_L1_VOLTAGE_V.to_string(), 230.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(60), &mut ports).unwrap();
+    let p = ev.telemetry().get("active_power_kw").unwrap();
+    assert!(
+        (p - 3_680.0).abs() < 1e-6,
+        "16 A at 230 V is 3,680 W, got {p} W"
+    );
+
+    match ev.actor_seed() {
+        Some(crate::ActorSeed::Ev { max_charge_w, .. }) => assert!(
+            (max_charge_w - 3_680.0).abs() < 1e-9,
+            "the driver seed must carry the L1 circuit rating, got {max_charge_w} W"
+        ),
+        other => panic!("expected an EV actor seed, got {other:?}"),
+    }
+}
+
+/// The home L1 circuit limit caps home charging (8 A at 120 V = 960 W on
+/// a 7.2 kW rated vehicle) and the driver seed, while the away EVSE caps
+/// at `min(away_charger_power_w, rated_power_w)` rather than the home L1
+/// circuit.
+#[test]
+fn l1_circuit_limit_applies_at_home_not_at_away_evse() {
+    let mut raw = base_raw();
+    raw.insert(KEY_CHARGING_LEVEL.to_string(), "L1".into());
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 7_200.0.into());
+    raw.insert(KEY_L1_CURRENT_A.to_string(), 8.0.into());
+    raw.insert(KEY_L1_VOLTAGE_V.to_string(), 120.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(60), &mut ports).unwrap();
+    let home_w = ev.telemetry().get("active_power_kw").unwrap();
+    assert!(
+        (home_w - 960.0).abs() < 1e-6,
+        "the home L1 circuit caps at 960 W, got {home_w} W"
+    );
+    match ev.actor_seed() {
+        Some(crate::ActorSeed::Ev { max_charge_w, .. }) => assert!(
+            (max_charge_w - 960.0).abs() < 1e-9,
+            "the driver seed must carry the home EVSE rating, got {max_charge_w} W"
+        ),
+        other => panic!("expected an EV actor seed, got {other:?}"),
+    }
+
+    ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
+        state: EvConnectionState::Disconnected,
+    })
+    .unwrap();
+    ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
+        state: EvConnectionState::AwayPluggedIn,
+    })
+    .unwrap();
+    ev.apply_control_unchecked(&ControlSignal::EvAwayCharge { power_w: 50_000.0 })
+        .unwrap();
+
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(60), &mut ports).unwrap();
+    let away_w = ev.telemetry().get("away_charge_power_kw").unwrap();
+    assert!(
+        (away_w - 7_200.0).abs() < 1e-6,
+        "the away EVSE caps at min(50,000 W away, 7,200 W rated), got {away_w} W"
+    );
+}
+
+/// A 22 kW vehicle with no explicit apparent-power rating derives
+/// `charger_capacity_va` from the unclamped rated power (22,000 VA), not
+/// from a level band.
+#[test]
+fn l2_22kw_defaults_charger_capacity_va_to_rated_power() {
+    let cfg = EvConfig {
+        charging_level: Some("L2".to_string()),
+        max_charging_power_w: 22_000.0,
+        initial_soc: Some(0.2),
+        ..minimal_ev_config()
+    };
+    let config =
+        crate::EquipmentConfig::from_typed("test_ev".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    assert!(
+        (ev.charger_capacity_va - 22_000.0).abs() < 1e-9,
+        "omitted charger_capacity_va must default to the 22,000 W rating, got {} VA",
+        ev.charger_capacity_va
+    );
+
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 20_000.0,
+        reactive_power_var: Some(10_000.0),
+        min_soc: None,
+        max_soc: None,
+    })
+    .unwrap();
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(15), &mut ports).unwrap();
+
+    assert_eq!(ev.telemetry().get(tk::ACTIVE_POWER_KW), Some(20_000.0));
+    let expected_q = (22_000_f64.powi(2) - 20_000_f64.powi(2)).sqrt();
+    let actual_q = ev.telemetry().get(tk::REACTIVE_POWER_KVAR).unwrap();
+    assert!(
+        (actual_q - expected_q).abs() < 1e-6,
+        "22,000 VA at 20,000 W leaves {expected_q} VAR of headroom, got {actual_q} VAR"
+    );
+}
+
 #[test]
 fn thermal_decay_occurs_when_disconnected() {
     let mut raw = base_raw();
@@ -7324,6 +7537,151 @@ fn ev_config_validate_passes_for_valid_config() {
     assert!(cfg.validate().is_ok());
 }
 
+/// `max_charging_power_w` is bounded by the shared AC envelope: the
+/// ceiling itself is legal, one watt above it is rejected naming the
+/// received value and the ceiling, and zero, negative, and non-finite
+/// values are rejected.
+#[test]
+fn ev_config_validate_enforces_ac_power_envelope() {
+    let mut cfg = minimal_ev_config();
+    cfg.max_charging_power_w = EV_AC_MAX_CHARGING_POWER_W;
+    assert!(
+        cfg.validate().is_ok(),
+        "the envelope ceiling must be accepted"
+    );
+
+    let mut cfg = minimal_ev_config();
+    cfg.max_charging_power_w = EV_AC_MAX_CHARGING_POWER_W + 1.0;
+    let err = cfg.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("43651"),
+        "the error names the received W value: {err}"
+    );
+    assert!(err.contains("43650"), "the error names the ceiling: {err}");
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cfg = minimal_ev_config();
+        cfg.max_charging_power_w = bad;
+        assert!(
+            cfg.validate().is_err(),
+            "must reject max_charging_power_w={bad}"
+        );
+    }
+}
+
+/// A `charging_level` string is validated through the shared parser rather
+/// than silently defaulting to L2.
+#[test]
+fn ev_config_validate_checks_charging_level() {
+    for good in ["L1", "Level 1", "1", "L2", "Level 2", "2"] {
+        let mut cfg = minimal_ev_config();
+        cfg.charging_level = Some(good.to_string());
+        assert!(cfg.validate().is_ok(), "{good} must be accepted");
+    }
+    let mut cfg = minimal_ev_config();
+    cfg.charging_level = Some("L3".to_string());
+    assert!(
+        cfg.validate().is_err(),
+        "an unrecognised charging level must be rejected"
+    );
+}
+
+/// L1 circuit fields fail closed: a current without a voltage has no
+/// circuit to size from, an excessive or non-finite current times voltage
+/// is rejected, while a voltage without a current and L1 fields on an L2
+/// config stay legal (round-trip compatibility).
+#[test]
+fn ev_config_validate_checks_l1_circuit_fields() {
+    let mut cfg = minimal_ev_config();
+    cfg.l1_current_a = Some(16.0);
+    assert!(
+        cfg.validate().is_err(),
+        "l1_current_a without l1_voltage_v must be rejected"
+    );
+
+    let mut cfg = minimal_ev_config();
+    cfg.l1_voltage_v = Some(230.0);
+    assert!(
+        cfg.validate().is_ok(),
+        "a voltage without a current must be accepted"
+    );
+
+    let mut cfg = minimal_ev_config();
+    cfg.charging_level = Some("L2".to_string());
+    cfg.l1_current_a = Some(16.0);
+    cfg.l1_voltage_v = Some(230.0);
+    assert!(
+        cfg.validate().is_ok(),
+        "L1 fields on an L2 config must be accepted"
+    );
+
+    let mut cfg = minimal_ev_config();
+    cfg.l1_current_a = Some(100.0);
+    cfg.l1_voltage_v = Some(436.5);
+    assert!(
+        cfg.validate().is_ok(),
+        "an L1 circuit exactly at the AC envelope must be accepted"
+    );
+
+    for (current, voltage) in [
+        (200.0, 230.0),
+        (f64::MAX, 2.0),
+        (f64::NAN, 230.0),
+        (16.0, f64::NAN),
+        (0.0, 120.0),
+        (-1.0, 120.0),
+        (16.0, 0.0),
+        (16.0, -120.0),
+        (16.0, f64::INFINITY),
+    ] {
+        let mut cfg = minimal_ev_config();
+        cfg.l1_current_a = Some(current);
+        cfg.l1_voltage_v = Some(voltage);
+        assert!(
+            cfg.validate().is_err(),
+            "I={current} V={voltage} must be rejected"
+        );
+    }
+}
+
+/// `power_limit_w` is finite and non-negative: zero is a legal (suspending)
+/// limit, negative and non-finite values are rejected.
+#[test]
+fn ev_config_validate_checks_power_limit() {
+    let mut cfg = minimal_ev_config();
+    cfg.power_limit_w = Some(0.0);
+    assert!(cfg.validate().is_ok(), "a zero power limit is legal");
+
+    for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cfg = minimal_ev_config();
+        cfg.power_limit_w = Some(bad);
+        assert!(cfg.validate().is_err(), "must reject power_limit_w={bad}");
+    }
+}
+
+/// Active-power priority (an apparent-power rating below the active rating)
+/// and discharge ratings above the AC charging envelope remain legal.
+#[test]
+fn ev_config_validate_accepts_active_power_priority_and_large_discharge_ratings() {
+    let mut cfg = minimal_ev_config();
+    cfg.max_charging_power_w = 7_200.0;
+    cfg.charger_capacity_va = Some(5_000.0);
+    assert!(
+        cfg.validate().is_ok(),
+        "charger_capacity_va < max_charging_power_w must be accepted"
+    );
+
+    let mut cfg = minimal_ev_config();
+    cfg.v2g_enabled = Some(true);
+    cfg.v2g_max_discharge_w = Some(50_000.0);
+    cfg.v2l_enabled = Some(true);
+    cfg.v2l_max_discharge_w = Some(50_000.0);
+    assert!(
+        cfg.validate().is_ok(),
+        "discharge ratings above the AC envelope must be accepted"
+    );
+}
+
 /// The pack-thermal and topology fields the I-07 alignment added are
 /// config-surface boundary inputs: an unphysical value that silently
 /// falls through to the physics (a zero thermal mass, a negative
@@ -9490,8 +9848,8 @@ fn init_errors_on_unparseable_initial_connection_state_override() {
 }
 
 /// A `charging_level` override that names no real level must fail `init()`
-/// loudly: the level sizes the EVSE power bounds, so an unrecognised string
-/// silently becoming L2 would silently clamp the configured charge power.
+/// loudly: the level selects the EVSE circuit rating, so an unrecognised
+/// string silently becoming L2 would mis-size the configured charge power.
 /// Both spellings HPXML and the python surface supply must keep working.
 #[test]
 fn init_errors_on_unknown_charging_level_override() {
@@ -10398,6 +10756,60 @@ fn ev_setpoint_above_rated_warns_once_per_run() {
         again.len(),
         1,
         "a re-initialized EV warns once per run again"
+    );
+}
+
+/// The Ready-By urgency warning's threshold is the home EVSE rating (the
+/// L1 circuit power for an L1 vehicle), not the raw configured rating, and
+/// the message reports watt values under a "W" label. A setpoint above
+/// 1.1x the 960 W circuit rating but below 1.1x the 7,200 W configured
+/// rating warns only because the circuit rating is the basis.
+#[test]
+fn ready_by_urgency_warning_uses_home_evse_rating_and_watt_units() {
+    let mut raw = base_raw();
+    raw.insert(KEY_CHARGING_LEVEL.to_string(), "L1".into());
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 7_200.0.into());
+    raw.insert(KEY_L1_CURRENT_A.to_string(), 8.0.into());
+    raw.insert(KEY_L1_VOLTAGE_V.to_string(), 120.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    ev.apply_control_unchecked(&ControlSignal::EvSetReadyBy {
+        departure_hour: 12.0,
+        target_soc: 0.9,
+    })
+    .unwrap();
+    ev.apply_control_unchecked(&ControlSignal::PowerSetpoint {
+        active_power_w: 2_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .unwrap();
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(15), &mut ports).unwrap();
+
+    let mut drained = Vec::new();
+    ev.drain_warnings(&mut drained);
+    assert_eq!(
+        drained.len(),
+        1,
+        "expected one urgency warning, got {drained:?}"
+    );
+    let message = &drained[0].message;
+    assert!(
+        message.contains("2000 W"),
+        "the setpoint is labeled in W: {message}"
+    );
+    assert!(
+        message.contains("960 W"),
+        "the home EVSE rating is labeled in W: {message}"
+    );
+    assert!(
+        !message.contains("kW"),
+        "watt values must not be labeled kW: {message}"
     );
 }
 

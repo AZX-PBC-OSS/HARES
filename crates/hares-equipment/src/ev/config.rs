@@ -9,12 +9,16 @@ use hares_types::{ChargingLevel, ChargingPriority, ChargingStrategy, PlugInPolic
 /// the kW-era constant held (0.3 kWh/mi is 671.08 J/m to the printed
 /// digits; the default is 0.325).
 pub(super) const DEFAULT_FUEL_ECONOMY_J_PER_M: f64 = 0.325 * 3.6e6 / 1609.344;
-/// The same hardware bounds in W (SI), the clamp the config's
-/// `max_charging_power_w` runs against.
-pub(super) const L1_MIN_POWER_W: f64 = 1000.0;
-pub(super) const L1_MAX_POWER_W: f64 = 1800.0;
-pub(super) const L2_MIN_POWER_W: f64 = 3600.0;
-pub(super) const L2_MAX_POWER_W: f64 = 11500.0;
+/// The model-supported AC EVSE power envelope in watts: nominal 400 V
+/// line-to-line at 63 A three-phase, `sqrt(3) * 400 V * 63 A = 43,647.68 W`
+/// under the IEC 60038 nominal-voltage convention, rounded up to 43,650 W.
+///
+/// This is a model envelope, not a standards maximum: IEC 61851-1 scopes AC
+/// charging up to 1,000 V and IEC 62196-2 rates Type 2 up to 480 V / 63 A,
+/// so a rating above this envelope is not an AC/DC classifier. The bound
+/// catches common W-versus-kW unit errors and out-of-envelope AC ratings
+/// before they reach the physics.
+pub const EV_AC_MAX_CHARGING_POWER_W: f64 = 43_650.0;
 /// The placeholder constructor's Level 2 rate: the top of the OCHRE
 /// vehicle-number table, the deleted raw default rule's value for the
 /// default capacity. `init_typed` replaces it from the config.
@@ -28,8 +32,6 @@ pub(super) const DEFAULT_SOC_MAX: f64 = 1.0;
 /// efficiency (a single figure covering both directions, unlike the
 /// stationary Battery's two-field split).
 pub(super) const DEFAULT_EFFICIENCY: f64 = 0.9;
-/// SAE J1772 Level 1 supply voltage: 120 V single-phase.
-pub(super) const DEFAULT_L1_VOLTAGE_V: f64 = 120.0;
 /// Li-ion lithium plating occurs below 0 °C: metallic lithium plates on
 /// the anode instead of intercalating, and the damage is permanent — so
 /// BMS low-temperature charge cutoffs at 0 °C are standard practice
@@ -209,15 +211,15 @@ pub(super) fn parse_plug_in_policy(s: &str) -> Result<PlugInPolicy, HaresError> 
 
 /// Parse a charging level name into [`ChargingLevel`].
 ///
-/// Accepts the spellings seen across config sources, matched via
-/// [`normalize_config_name`](crate::config::normalize_config_name)
-/// (case/whitespace/underscore-insensitive): "L1", "Level 1", "1" and
+/// Accepts the spellings seen across config sources, matched by the shared
+/// config-name normalizer (`normalize_config_name`,
+/// case/whitespace/underscore-insensitive): "L1", "Level 1", "1" and
 /// "L2", "Level 2", "2" (HPXML supplies "Level 2" or the bare digit;
 /// the python surface supplies "L1"/"L2"). Any other value is a
-/// configuration error: the charging level sizes the EVSE power bounds, so
-/// an unrecognised string silently becoming L2 would silently clamp the
-/// configured charge power.
-pub(super) fn parse_charging_level(s: &str) -> Result<ChargingLevel, HaresError> {
+/// configuration error: the charging level selects which circuit the EVSE
+/// rating is derived from, so an unrecognised string silently becoming L2
+/// would mis-size the configured charge power.
+pub fn parse_charging_level(s: &str) -> Result<ChargingLevel, HaresError> {
     match crate::config::normalize_config_name(s).as_str() {
         "l1" | "level1" | "1" => Ok(ChargingLevel::L1),
         "l2" | "level2" | "2" => Ok(ChargingLevel::L2),
@@ -243,13 +245,15 @@ pub struct EvConfig {
     pub capacity_j: f64,
     /// EVSE charging level: "L1" or "L2".
     pub charging_level: Option<String>,
-    /// Maximum charging power (W). Clamped to level-appropriate bounds.
+    /// Maximum charging power (W). Must be finite, > 0 and at most
+    /// [`EV_AC_MAX_CHARGING_POWER_W`].
     pub max_charging_power_w: f64,
     /// AC→DC onboard charger efficiency [0, 1].
     pub charging_efficiency: Option<f64>,
     /// L1 circuit current (A). Only used when charging_level = "L1".
     pub l1_current_a: Option<f64>,
-    /// L1 circuit voltage (V). Defaults to 120 V.
+    /// L1 circuit voltage (V). Required when `l1_current_a` is set (there
+    /// is no implicit voltage default); validated finite and > 0 when present.
     pub l1_voltage_v: Option<f64>,
     /// Maximum state-of-charge for regular charging [0, 1].
     pub soc_max: Option<f64>,
@@ -390,10 +394,17 @@ impl EvConfig {
                 "EV capacity_j must be finite and > 0".to_string(),
             ));
         }
-        if !self.max_charging_power_w.is_finite() || self.max_charging_power_w <= 0.0 {
-            return Err(HaresError::Equipment(
-                "EV max_charging_power_w must be finite and > 0".to_string(),
-            ));
+        if !self.max_charging_power_w.is_finite()
+            || self.max_charging_power_w <= 0.0
+            || self.max_charging_power_w > EV_AC_MAX_CHARGING_POWER_W
+        {
+            return Err(HaresError::Equipment(format!(
+                "EV max_charging_power_w must be finite, > 0 and <= {} W, got {} W",
+                EV_AC_MAX_CHARGING_POWER_W, self.max_charging_power_w
+            )));
+        }
+        if let Some(ref level) = self.charging_level {
+            parse_charging_level(level)?;
         }
         if let Some(eff) = self.charging_efficiency
             && (eff <= 0.0 || eff > 1.0 || !eff.is_finite())
@@ -416,19 +427,42 @@ impl EvConfig {
                 "EV initial_soc must be finite and within [0, 1]".to_string(),
             ));
         }
-        if let Some(current) = self.l1_current_a
-            && (!current.is_finite() || current <= 0.0)
-        {
-            return Err(HaresError::Equipment(
-                "EV l1_current_a must be finite and > 0".to_string(),
-            ));
+        if let Some(current) = self.l1_current_a {
+            if !current.is_finite() || current <= 0.0 {
+                return Err(HaresError::Equipment(format!(
+                    "EV l1_current_a must be finite and > 0, got {current}"
+                )));
+            }
+            // A current without a voltage has no physical circuit rating to
+            // derive; an implicit 120 V default would silently size the L1
+            // charge power from a value the config never stated.
+            let Some(voltage) = self.l1_voltage_v else {
+                return Err(HaresError::Equipment(
+                    "EV l1_current_a requires l1_voltage_v (no implicit voltage default)"
+                        .to_string(),
+                ));
+            };
+            let circuit_w = current * voltage;
+            if !circuit_w.is_finite() || circuit_w > EV_AC_MAX_CHARGING_POWER_W {
+                return Err(HaresError::Equipment(format!(
+                    "EV l1_current_a * l1_voltage_v must be finite and <= {} W, got {} W",
+                    EV_AC_MAX_CHARGING_POWER_W, circuit_w
+                )));
+            }
         }
         if let Some(voltage) = self.l1_voltage_v
             && (!voltage.is_finite() || voltage <= 0.0)
         {
-            return Err(HaresError::Equipment(
-                "EV l1_voltage_v must be finite and > 0".to_string(),
-            ));
+            return Err(HaresError::Equipment(format!(
+                "EV l1_voltage_v must be finite and > 0, got {voltage}"
+            )));
+        }
+        if let Some(limit) = self.power_limit_w
+            && (!limit.is_finite() || limit < 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "EV power_limit_w must be finite and >= 0, got {limit}"
+            )));
         }
         if let Some(power_w) = self.heater_power_w
             && (!power_w.is_finite() || power_w < 0.0)
@@ -580,14 +614,14 @@ impl hares_types::DescribeFields for EvConfig {
             (
                 "charging_level",
                 hares_types::FieldMeta {
-                    description: Some("the charging level"),
+                    description: Some("the charging level, L1 or L2"),
                     ..Default::default()
                 },
             ),
             (
                 "max_charging_power_w",
                 hares_types::FieldMeta {
-                    description: Some("the maximum charging power"),
+                    description: Some("the maximum charging power, bounded by the AC envelope"),
                     unit: Some("W"),
                     ..Default::default()
                 },
@@ -602,14 +636,16 @@ impl hares_types::DescribeFields for EvConfig {
             (
                 "l1_current_a",
                 hares_types::FieldMeta {
-                    description: Some("the level-1 charger's current, amperes"),
+                    description: Some(
+                        "the level-1 circuit current, amperes; requires l1_voltage_v",
+                    ),
                     ..Default::default()
                 },
             ),
             (
                 "l1_voltage_v",
                 hares_types::FieldMeta {
-                    description: Some("the level-1 charger's voltage, volts"),
+                    description: Some("the level-1 circuit voltage, volts"),
                     ..Default::default()
                 },
             ),
@@ -779,7 +815,7 @@ impl hares_types::DescribeFields for EvConfig {
             (
                 "power_limit_w",
                 hares_types::FieldMeta {
-                    description: Some("the charging power limit"),
+                    description: Some("the charging power limit, finite and >= 0"),
                     unit: Some("W"),
                     ..Default::default()
                 },

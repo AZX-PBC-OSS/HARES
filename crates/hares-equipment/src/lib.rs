@@ -75,6 +75,7 @@ pub use der1547::{
     Der1547Tables, trip_reason,
 };
 pub use ev::ChargingCurveLut;
+pub use ev::EV_AC_MAX_CHARGING_POWER_W;
 pub use ev::EvConfig;
 pub use gain_fractions::{
     GAIN_KEY_ALIASES, GAIN_KEYS, canonical_gain_key, canonicalize_gain_params,
