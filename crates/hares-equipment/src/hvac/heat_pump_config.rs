@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
+use super::core_config::validate_load_fraction;
 use super::heat_pump::defrost::DefrostConfig;
 use super::heating_config::{DuctConfig, HvacSetpointConfig};
 
@@ -408,6 +410,7 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "fraction_heating_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -443,6 +446,7 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "fraction_cooling_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the cooling load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -929,6 +933,7 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 "fraction_heating_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -964,6 +969,7 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 "fraction_cooling_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the cooling load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -1432,6 +1438,16 @@ impl HeatPumpHeaterConfig {
                 self.common.er_stages
             )));
         }
+        validate_load_fraction(
+            "HeatPumpHeaterConfig",
+            "fraction_heating_load_served",
+            self.common.fraction_heating_load_served,
+        )?;
+        validate_load_fraction(
+            "HeatPumpHeaterConfig",
+            "fraction_cooling_load_served",
+            self.common.fraction_cooling_load_served,
+        )?;
         self.defrost
             .validate()
             .map_err(|e| HaresError::Equipment(format!("HeatPumpHeaterConfig: {e}")))?;
@@ -1666,6 +1682,17 @@ impl HeatPumpCoolerConfig {
                 self.min_oat_cooling_c
             )));
         }
+
+        validate_load_fraction(
+            "HeatPumpCoolerConfig",
+            "fraction_heating_load_served",
+            self.common.fraction_heating_load_served,
+        )?;
+        validate_load_fraction(
+            "HeatPumpCoolerConfig",
+            "fraction_cooling_load_served",
+            self.common.fraction_cooling_load_served,
+        )?;
 
         Ok(())
     }
@@ -2270,5 +2297,79 @@ mod tests {
         let mut cooler = HeatPumpCoolerConfig::default();
         cooler.common.enter_water_temp_c = Some(20.0);
         assert!(cooler.validate().is_ok());
+    }
+
+    /// Both heat-pump configs validate both load-fraction axes they carry: a
+    /// non-finite or out-of-range value is rejected rather than clamped.
+    #[test]
+    fn heat_pump_configs_reject_non_finite_or_out_of_range_load_fraction() {
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut heater = HeatPumpHeaterConfig::default();
+            heater.common.fraction_heating_load_served = Some(bad);
+            let err = heater
+                .validate()
+                .expect_err("out-of-range heating load fraction must be rejected");
+            assert!(
+                matches!(err, hares_types::HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("fraction_heating_load_served"),
+                "error must name the heating field, got: {err}"
+            );
+
+            let mut heater = HeatPumpHeaterConfig::default();
+            heater.common.fraction_cooling_load_served = Some(bad);
+            let err = heater
+                .validate()
+                .expect_err("out-of-range cooling load fraction must be rejected");
+            assert!(
+                err.to_string().contains("fraction_cooling_load_served"),
+                "error must name the cooling field, got: {err}"
+            );
+
+            let mut cooler = HeatPumpCoolerConfig::default();
+            cooler.common.fraction_heating_load_served = Some(bad);
+            let err = cooler
+                .validate()
+                .expect_err("out-of-range heating load fraction must be rejected");
+            assert!(
+                err.to_string().contains("fraction_heating_load_served"),
+                "error must name the heating field, got: {err}"
+            );
+
+            let mut cooler = HeatPumpCoolerConfig::default();
+            cooler.common.fraction_cooling_load_served = Some(bad);
+            let err = cooler
+                .validate()
+                .expect_err("out-of-range cooling load fraction must be rejected");
+            assert!(
+                err.to_string().contains("fraction_cooling_load_served"),
+                "error must name the cooling field, got: {err}"
+            );
+        }
+    }
+
+    /// Absent and the inclusive `[0.0, 1.0]` endpoints validate on both
+    /// heat-pump configs.
+    #[test]
+    fn heat_pump_configs_accept_in_range_load_fraction() {
+        for good in [None, Some(0.0), Some(0.5), Some(1.0)] {
+            let mut heater = HeatPumpHeaterConfig::default();
+            heater.common.fraction_heating_load_served = good;
+            heater.common.fraction_cooling_load_served = good;
+            assert!(
+                heater.validate().is_ok(),
+                "heater load fraction {good:?} must validate"
+            );
+
+            let mut cooler = HeatPumpCoolerConfig::default();
+            cooler.common.fraction_heating_load_served = good;
+            cooler.common.fraction_cooling_load_served = good;
+            assert!(
+                cooler.validate().is_ok(),
+                "cooler load fraction {good:?} must validate"
+            );
+        }
     }
 }

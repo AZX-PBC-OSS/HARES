@@ -128,6 +128,7 @@ fn oracle_gas_furnace_24h_constant_heating() {
             zone_id: Some(1),
             capacity_w,
             afue,
+            fraction_load_served: None,
             fan_power_w: Some(0.0),
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
@@ -196,6 +197,7 @@ fn oracle_electric_baseboard_24h_cop1() {
             zone_id: Some(1),
             capacity_w,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         },
     )

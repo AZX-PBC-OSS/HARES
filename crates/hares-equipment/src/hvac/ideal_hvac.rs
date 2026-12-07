@@ -26,7 +26,7 @@ use super::{
     RuntimeSetpointOverride, ThermalSetpoints,
     core_config::{
         build_setpoint_source, extract_numeric, extract_text, load_bounds_pair,
-        parse_biquadratic_list,
+        parse_biquadratic_list, validate_load_fraction,
     },
     helpers::{
         register_ebm_telemetry_keys, resolve_served_zone, served_zone_ports, zone_id_from_config,
@@ -449,6 +449,20 @@ impl Equipment for IdealHvac {
         // values instead of silently preferring one. (The override merge
         // removes the field an override shadows, so an override of either
         // field reaches this read alone.)
+        //
+        // Each channel is validated fail-closed before the ambiguity check: a
+        // non-finite or out-of-range fraction would otherwise be silently
+        // clamped (and `NAN.clamp(0.0, 1.0) == NAN` would poison the capacity).
+        validate_load_fraction(
+            &config.name,
+            "fraction_heating_load_served",
+            typed.fraction_heating_load_served,
+        )?;
+        validate_load_fraction(
+            &config.name,
+            "fraction_cooling_load_served",
+            typed.fraction_cooling_load_served,
+        )?;
         let fraction = match (
             typed.fraction_heating_load_served,
             typed.fraction_cooling_load_served,
@@ -467,7 +481,7 @@ impl Equipment for IdealHvac {
             (None, cooling) => cooling,
         };
         if let Some(fraction) = fraction {
-            self.load_fraction = fraction.clamp(0.0, 1.0);
+            self.load_fraction = fraction;
         }
         if let Some(fp) = typed.rated_fan_power_w {
             self.rated_fan_power_w = fp.max(0.0);
@@ -1931,6 +1945,90 @@ mod tests {
         };
         eq.step(&env, Duration::from_secs(60), &mut ports)?;
         Ok(ports.thermal[0].sensible_gain_w / 5000.0)
+    }
+
+    /// The load fraction scales delivered output, so a finite out-of-range
+    /// value on either channel is a configuration error rather than a value to
+    /// clamp. Non-finite values cannot reach `init` at all: the typed config
+    /// boundary (`EquipmentConfig::from_typed`) rejects them before any
+    /// equipment sees them, so the production rejection for NaN and infinity
+    /// is one seam earlier and covered by the config-boundary tests.
+    #[test]
+    fn init_rejects_out_of_range_load_fraction() {
+        for bad in [-0.1, 1.1] {
+            let heating_err = delivered_share(Some(bad), None)
+                .expect_err("out-of-range heating load fraction must be rejected");
+            assert!(
+                matches!(heating_err, hares_types::HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {heating_err:?}"
+            );
+            assert!(
+                heating_err
+                    .to_string()
+                    .contains("fraction_heating_load_served"),
+                "error must name the heating field, got: {heating_err}"
+            );
+
+            let cooling_err = delivered_share(None, Some(bad))
+                .expect_err("out-of-range cooling load fraction must be rejected");
+            assert!(
+                cooling_err
+                    .to_string()
+                    .contains("fraction_cooling_load_served"),
+                "error must name the cooling field, got: {cooling_err}"
+            );
+        }
+    }
+
+    /// The typed construction boundary rejects non-finite values on both
+    /// load-fraction channels before serialization can turn them into an
+    /// absent value and silently select the default.
+    #[test]
+    fn typed_config_rejects_non_finite_load_fractions() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            for heating in [true, false] {
+                let typed = crate::IdealHvacConfig {
+                    fraction_heating_load_served: heating.then_some(bad),
+                    fraction_cooling_load_served: (!heating).then_some(bad),
+                    ..crate::IdealHvacConfig::default()
+                };
+                let field = if heating {
+                    "fraction_heating_load_served"
+                } else {
+                    "fraction_cooling_load_served"
+                };
+                let err =
+                    EquipmentConfig::from_typed("IH".to_string(), "Ideal HVAC".to_string(), typed)
+                        .expect_err("a non-finite load fraction must fail typed construction");
+                assert!(
+                    matches!(err, hares_types::HaresError::Equipment(_)),
+                    "expected an equipment error for {field}={bad}, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(field),
+                    "the error must name {field}, got: {err}"
+                );
+            }
+        }
+    }
+
+    /// Absent keeps the 1.0 default and the inclusive endpoints are valid,
+    /// including zero (a unit that serves no load).
+    #[test]
+    fn init_accepts_in_range_load_fraction_and_defaults_absent_to_one() {
+        for (fraction, expected) in [
+            (None, 1.0),
+            (Some(0.0), 0.0),
+            (Some(0.5), 0.5),
+            (Some(1.0), 1.0),
+        ] {
+            let share = delivered_share(fraction, None)
+                .unwrap_or_else(|err| panic!("load fraction {fraction:?} must init: {err}"));
+            assert!(
+                (share - expected).abs() < 1e-9,
+                "load fraction {fraction:?} must deliver {expected}, got {share}"
+            );
+        }
     }
 
     /// The ideal HVAC serves both modes with ONE load-fraction control; the

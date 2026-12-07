@@ -12,7 +12,7 @@ use crate::EquipmentConfig;
 use super::core_config::{
     build_setpoint_source, extract_bool, extract_numeric, extract_text, load_biquadratic_coeffs,
     load_bounds_pair, load_plr_coefficients, parse_biquadratic_list, parse_f64_array_3,
-    parse_speed_control_mode,
+    parse_speed_control_mode, validate_load_fraction,
 };
 use super::default_curves::{BiquadraticCurveSource, maybe_substitute_defaults};
 use super::helpers::{resolve_served_zone, validate_zone_id};
@@ -111,6 +111,11 @@ pub enum HvacEquipmentType {
     /// airflow baseline.
     WshpHeatPumpCooling,
     Baseboard,
+    /// Fuel-independent hydronic boiler. Heating-side equipment that uses the
+    /// heating airflow baseline and the non-mini-split default Cd; it is not a
+    /// heat pump. The fuel (gas or electric) is carried by the equipment
+    /// model, not this category.
+    Boiler,
     Other,
 }
 
@@ -262,7 +267,7 @@ impl HvacEquipmentType {
             }
             Self::GshpHeatPumpCooling | Self::WshpHeatPumpCooling => 40.6,
             Self::Baseboard => 0.0,
-            Self::Other => 40.6,
+            Self::Boiler | Self::Other => 40.6,
         }
     }
 
@@ -281,6 +286,7 @@ impl HvacEquipmentType {
             | Self::GshpHeatPumpHeating
             | Self::WshpHeatPumpHeating
             | Self::Baseboard
+            | Self::Boiler
             | Self::Other => AIRFLOW_HEATING_M3_S_PER_W,
         }
     }
@@ -297,6 +303,7 @@ impl HvacEquipmentType {
                 | Self::GshpHeatPumpHeating
                 | Self::WshpHeatPumpHeating
                 | Self::Baseboard
+                | Self::Boiler
         )
     }
 
@@ -578,6 +585,7 @@ impl HvacEquipment {
                     | HvacEquipmentType::GshpHeatPumpHeating
                     | HvacEquipmentType::WshpHeatPumpHeating
                     | HvacEquipmentType::Baseboard
+                    | HvacEquipmentType::Boiler
                     | HvacEquipmentType::Other => AIRFLOW_HEATING_M3_S_PER_W,
                 },
                 zone_heat_fractions: zone_id.map(|zone| (zone, 1.0)).into_iter().collect(),
@@ -962,22 +970,37 @@ impl HvacEquipment {
         self.config.eir_plr_coefficients = load_plr_coefficients(config, "eir_plr_coefficients")?;
 
         // space_fraction: OCHRE HVAC.py:104. Heating/cooling each reads their
-        // specific fraction key, falling back to the generic key.
-        let frac = if self.config.equipment_type.is_heating() {
-            extract_numeric(config, "fraction_heating_load_served")
-                .or_else(|| extract_numeric(config, "fraction_load_served"))
-        } else {
-            extract_numeric(config, "fraction_cooling_load_served")
-                .or_else(|| extract_numeric(config, "fraction_load_served"))
+        // specific fraction key, falling back to the generic key. The value is
+        // validated fail-closed: a non-finite fraction would otherwise poison
+        // every energy figure it scales. Absent keeps the 1.0 default.
+        // Raw custom-equipment configs carry these fields too. Use the standard
+        // raw accessor here rather than widening the built-in typed extractor.
+        let read_fraction = |field: &str| {
+            config
+                .get_f64(field)
+                .or_else(|| extract_numeric(config, field))
         };
-        if let Some(f) = frac {
-            if !(0.0..=1.0).contains(&f) {
-                tracing::warn!(
-                    "space_fraction {f} out of range [0,1] for {:?}, clamping",
-                    self.config.equipment_type
-                );
-            }
-            self.config.space_fraction = f.clamp(0.0, 1.0);
+        let specific_fraction_field = if self.config.equipment_type.is_heating() {
+            "fraction_heating_load_served"
+        } else {
+            "fraction_cooling_load_served"
+        };
+        let (fraction_field, fraction) =
+            if let Some(fraction) = read_fraction(specific_fraction_field) {
+                (specific_fraction_field, Some(fraction))
+            } else {
+                (
+                    "fraction_load_served",
+                    read_fraction("fraction_load_served"),
+                )
+            };
+        validate_load_fraction(
+            &format!("{:?}", self.config.equipment_type),
+            fraction_field,
+            fraction,
+        )?;
+        if let Some(f) = fraction {
+            self.config.space_fraction = f;
         }
 
         if let Some(raw) = extract_numeric(config, "basement_zone_id") {
@@ -1090,6 +1113,7 @@ impl HvacEquipment {
                 | HvacEquipmentType::GasFurnace
                 | HvacEquipmentType::ElectricFurnace
                 | HvacEquipmentType::Baseboard
+                | HvacEquipmentType::Boiler
                 | HvacEquipmentType::Other
         );
         let auto_ideal =
@@ -1642,6 +1666,7 @@ mod tests {
         assert!(
             (HvacEquipmentType::MiniSplitCool.default_supply_air_temp_c(8.3) - 40.6).abs() < 1e-9
         );
+        assert!((HvacEquipmentType::Boiler.default_supply_air_temp_c(8.3) - 40.6).abs() < 1e-9);
     }
 
     #[test]
@@ -2024,6 +2049,7 @@ mod tests {
             HvacEquipmentType::AshpHeatPumpAux,
             HvacEquipmentType::AcCooler,
             HvacEquipmentType::Baseboard,
+            HvacEquipmentType::Boiler,
             HvacEquipmentType::Other,
         ] {
             let hvac = HvacEquipment::new(eq_type, ZoneId(1));
@@ -2818,6 +2844,111 @@ mod tests {
         hvac.init(&config, &env(20.0, 60, 0)).expect("init ok");
         assert_eq!(hvac.config.basement_zone_id, Some(ZoneId(4)));
         assert!((hvac.config.basement_heat_frac - 0.2).abs() < 1e-12);
+    }
+
+    /// The load fraction controls metered output and class-specific zone
+    /// delivery, so a non-finite or out-of-range value is a configuration
+    /// error rather than a value to clamp. Both channels are validated: a heating
+    /// unit reads `fraction_heating_load_served` and a cooling unit reads
+    /// `fraction_cooling_load_served`, each falling back to the generic key.
+    #[test]
+    fn init_rejects_non_finite_or_out_of_range_load_fraction() {
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut heat = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("fraction_heating_load_served".to_string(), bad.into());
+            let err = heat
+                .init(&config, &env(20.0, 60, 0))
+                .expect_err("out-of-range heating load fraction must be rejected");
+            assert!(
+                matches!(err, HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("fraction_heating_load_served"),
+                "error must name the heating field, got: {err}"
+            );
+
+            let mut cool = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("fraction_cooling_load_served".to_string(), bad.into());
+            let err = cool
+                .init(&config, &env(26.0, 60, 0))
+                .expect_err("out-of-range cooling load fraction must be rejected");
+            assert!(
+                err.to_string().contains("fraction_cooling_load_served"),
+                "error must name the cooling field, got: {err}"
+            );
+        }
+    }
+
+    /// Absent keeps the 1.0 default and the inclusive endpoints are valid: a
+    /// zero fraction is a legitimate "serves no load" configuration, not an
+    /// out-of-range one.
+    #[test]
+    fn init_accepts_in_range_load_fraction_and_defaults_absent_to_one() {
+        let mut absent = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        absent
+            .init(&EquipmentConfig::default(), &env(20.0, 60, 0))
+            .expect("absent load fraction inits");
+        assert_eq!(absent.config.space_fraction, 1.0);
+
+        for fraction in [0.0, 0.5, 1.0] {
+            let mut heat = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("fraction_heating_load_served".to_string(), fraction.into());
+            heat.init(&config, &env(20.0, 60, 0))
+                .expect("in-range heating fraction inits");
+            assert_eq!(heat.config.space_fraction, fraction);
+
+            let mut cool = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("fraction_cooling_load_served".to_string(), fraction.into());
+            cool.init(&config, &env(26.0, 60, 0))
+                .expect("in-range cooling fraction inits");
+            assert_eq!(cool.config.space_fraction, fraction);
+        }
+    }
+
+    /// Boilers are heating-side equipment: the category reads the heating
+    /// load-fraction channel, uses the heating airflow baseline and the
+    /// non-mini-split Cd, and is not a heat pump.
+    #[test]
+    fn boiler_equipment_type_is_heating_with_heating_defaults() {
+        let boiler = HvacEquipmentType::Boiler;
+        assert!(boiler.is_heating(), "boilers are heating-side equipment");
+        assert!(!boiler.is_heat_pump(), "boilers are not heat pumps");
+        assert!(
+            (boiler.default_supply_air_temp_c(8.3) - 40.6).abs() < 1e-9,
+            "boiler default supply air temperature is 40.6 C"
+        );
+        assert!(
+            (boiler.default_airflow_m3_s_per_w() - AIRFLOW_HEATING_M3_S_PER_W).abs() < 1e-9,
+            "boiler default airflow uses the heating baseline"
+        );
+
+        let mut hvac = HvacEquipment::new(boiler, ZoneId(1));
+        let mut config = EquipmentConfig::default();
+        config
+            .test_extras_mut()
+            .insert("fraction_heating_load_served".to_string(), 0.5.into());
+        hvac.init(&config, &env(20.0, 60, 0))
+            .expect("boiler init reads the heating fraction");
+        assert_eq!(hvac.config.space_fraction, 0.5);
+
+        let hvac = HvacEquipment::new(boiler, ZoneId(1));
+        assert!(
+            hvac.use_ideal_capacity(&env(20.0, 3600, 0)),
+            "boilers support auto ideal capacity at coarse timesteps"
+        );
     }
 
     // --- Change 1: TwoSpeedTime and TwoSpeedAlternating speed control ---

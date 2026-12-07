@@ -415,6 +415,7 @@ pub(super) fn default_biquadratic_coeffs(
         | HvacEquipmentType::AshpHeatPumpCooling
         | HvacEquipmentType::MiniSplitCool
         | HvacEquipmentType::Baseboard
+        | HvacEquipmentType::Boiler
         | HvacEquipmentType::Other => None,
     }
 }

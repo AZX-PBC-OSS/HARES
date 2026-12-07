@@ -1682,12 +1682,17 @@ the references' differing scopes.
   reconciliation (`meter kW` vs zone heat) across
   `tests/fixtures/parity/` and `tests/fixtures/ochre_hold/`.
 
-## D-036: The fuel HVAC units scale their zone delivery by `space_fraction`
+## D-036: The symmetric heating units scale their zone delivery by `space_fraction`
 
-- **Quantity:** the same `space_fraction` applied on the ZONE side for
-  the furnace and the boiler - the opposite of D-035's meter-only
-  asymmetry, and internally consistent (both the meter and the delivery
-  scale together).
+- **Quantity:** the same `space_fraction` applied on the ZONE side for the
+  gas furnace, electric furnace, gas boiler, electric boiler, and electric
+  baseboard - the opposite of D-035's meter-only asymmetry, and internally
+  consistent (both the meter and the delivery scale together).
+- **Source:** the HPXML `FractionHeatLoadServed` element. The resolver reads
+  it into the `fraction_load_served` field of each heating typed config and
+  the equipment init applies it as the runtime `space_fraction` (absent
+  means the whole load, 1.0; the value is validated fail-closed in
+  `[0.0, 1.0]`).
 - **Reference behavior:** none to cite. OCHRE's furnace is a resistance
   element whose meter scales (`HVAC.py:556-565`, D-035) with the gains
   arriving unscaled; OCHRE's gas boiler is a stub - there is no OCHRE
@@ -1695,27 +1700,36 @@ the references' differing scopes.
   zone heat scaled.
 - **HARES behavior:** the furnace computes
   `gross_capacity_w = rated_capacity_w * duty * sf` (`furnace.rs`'s gas
-  and direct-fuel step paths), so the zone's delivered heat - and the
+  and electric step paths), so the zone's delivered heat - and the
   fan/electric meter and the fuel input derived from it - all scale by
-  sf together. The electric boiler does the same
+  sf together. The boilers do the same
   (`thermal_output_w = rated_capacity_w * duty * sf` in `boiler.rs`),
-  with `element_w` and the pump draw following it.
-- **Justification:** the fuel units were never OCHRE parity targets for
-  the gains side (the boiler stub carries no contract; the furnace's
-  OCHRE twin is the resistance element, not a fuel burner), so there is
-  no upstream convention to reproduce, and the symmetric scaling is the
-  internally consistent choice: a unit metered at `sf` of its draw
+  with `element_w`, the fuel input, the pump draw, and the jacket loss
+  following it; the electric baseboard likewise.
+- **Justification:** the symmetric heating units were never OCHRE parity
+  targets for the gains side (the boiler stub carries no contract; the
+  furnace's OCHRE twin is the resistance element, not a fuel burner), so
+  there is no upstream convention to reproduce, and the symmetric scaling
+  is the internally consistent choice: a unit metered at `sf` of its draw
   delivers `sf` of its heat, and the end-use rollups reconcile without
   a special case. Unifying on D-035's asymmetric shape would be a
-  physics change (the fuel units' zone gains would jump by `1/sf`) with
+  physics change (the units' zone gains would jump by `1/sf`) with
   no parity contract behind it and no fixture asking for it; unifying
   the HVAC units on THIS shape would break the OCHRE parity the review
   verified. The two conventions are deliberate per unit class.
-- **Class:** (d). Comparison-artifact: the fuel units' symmetric
+- **Class:** (d). Comparison-artifact: the symmetric heating units'
   convention exists because their reference implementations differ from
   the OCHRE HVAC units'.
-- **Measured impact:** none on the shipped fixtures - their
-  space_fraction values are 1.0 (single-zone units), where both
-  conventions coincide.
+- **Measured impact:** the shipped single-system fixtures run at
+  `space_fraction` 1.0, where both conventions coincide; the multi-system
+  fixtures (for example `base-hvac-multiple.xml`) carry partial fractions
+  (0.1 to 0.2), where the symmetric shape delivers the stated share. Under
+  a coarse-timestep `IdealCapacity` signal
+  (`apply_simple_heating_ideal_capacity_control`) a single system's partial
+  fraction interacts with the solver's feedback: the solver asks for the
+  zone's whole load and the unit delivers `sf` of it, so the solver may
+  drive the request up across steps. EnergyPlus-style sequential load
+  allocation across the systems on one zone is tracked separately.
 - **Pinning tests:** the parity fixtures' fuel-unit end-use
-  reconciliation (the same suite as D-035's).
+  reconciliation (the same suite as D-035's), and the per-class step
+  scaling tests in `furnace.rs`, `boiler.rs`, and `baseboard.rs`.

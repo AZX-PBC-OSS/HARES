@@ -734,6 +734,7 @@ mod tests {
             HvacEquipmentType::GshpHeatPumpHeating,
             HvacEquipmentType::WshpHeatPumpHeating,
             HvacEquipmentType::Baseboard,
+            HvacEquipmentType::Boiler,
             HvacEquipmentType::Other,
         ];
 

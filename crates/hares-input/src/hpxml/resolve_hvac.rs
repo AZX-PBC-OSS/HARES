@@ -854,6 +854,7 @@ fn try_build_gas_furnace_config(
         equipment_id: None,
         zone_id,
         afue,
+        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
         fan_power_w,
@@ -912,6 +913,7 @@ fn try_build_electric_furnace_config(
         equipment_id: None,
         zone_id,
         eir: heating_efficiency,
+        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
         fan_power_w,
@@ -987,6 +989,7 @@ fn try_build_gas_boiler_config(
         zone_id,
         loop_id: loop_id_from_params(params),
         afue,
+        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
         fan_power_w,
@@ -1075,6 +1078,7 @@ fn try_build_electric_boiler_config(
         zone_id,
         loop_id: loop_id_from_params(params),
         eir: heating_efficiency,
+        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
         fan_power_w,
@@ -1121,6 +1125,7 @@ fn try_build_electric_baseboard_config(
         zone_id,
         capacity_w,
         eir: heating_efficiency,
+        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         setpoint: HvacSetpointConfig {
             heating_setpoint_c: static_setpoint_from_source(&heating_setpoint_source),
             heating_setpoint_source,
@@ -1404,6 +1409,7 @@ fn try_build_room_ac_config(
         },
         hysteresis_c: None,
         airflow_m3_s_per_w: Some(airflow_m3_s_per_w),
+        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         biquadratic_x1_min: curve_bounds.x1_min,
         biquadratic_x1_max: curve_bounds.x1_max,
         biquadratic_x2_min: curve_bounds.x2_min,
@@ -1726,8 +1732,15 @@ fn try_build_heat_pump_cooler_config(
     let fraction_heating_load_served = params
         .get("fraction_heating_load_served")
         .and_then(Value::as_f64);
+    // A `<CoolingSystem><CoolingSystemType>mini-split</CoolingSystemType>`
+    // writes the generic `fraction_load_served` key, while a `<HeatPump>`
+    // writes `fraction_cooling_load_served`; read both so a cooling-only
+    // mini-split keeps its fraction. Heating never falls back to the generic
+    // key, so a cooling-only mini-split keeps `fraction_heating_load_served`
+    // absent.
     let fraction_cooling_load_served = params
         .get("fraction_cooling_load_served")
+        .or_else(|| params.get("fraction_load_served"))
         .and_then(Value::as_f64);
     let curve_bounds = extract_curve_bounds(params);
     let ref_cap_w = cooling_capacity_w.or(heating_capacity_w).unwrap_or(0.0);
@@ -2176,9 +2189,7 @@ pub(super) fn resolve_hvac(
         }
         params.insert("system_type".to_string(), Value::String(system_type));
 
-        if let Some(frac) = child_f64(heating, &FRACTION_HEAT_LOAD_SERVED)
-            .or_else(|| child_f64(heating, &FRACTION_HEATING_LOAD_SERVED))
-        {
+        if let Some(frac) = system.fraction_heat_load_served {
             params.insert("fraction_load_served".to_string(), json!(frac));
         }
         if let Some(aux_kwh) = child_f64(heating, &ELECTRIC_AUXILIARY_ENERGY) {
@@ -2399,9 +2410,7 @@ pub(super) fn resolve_hvac(
         if let Some(shr) = child_f64(cooling, &SENSIBLE_HEAT_FRACTION) {
             params.insert("shr".to_string(), json!(shr));
         }
-        if let Some(frac) = child_f64(cooling, &FRACTION_COOL_LOAD_SERVED)
-            .or_else(|| child_f64(cooling, &FRACTION_COOLING_LOAD_SERVED))
-        {
+        if let Some(frac) = system.fraction_cool_load_served {
             params.insert("fraction_load_served".to_string(), json!(frac));
         }
         // Crankcase heater power: HPXML does not define a standard element.
@@ -2666,14 +2675,10 @@ pub(super) fn resolve_hvac(
         if let Some(shr) = child_f64(heat_pump, &COOLING_SENSIBLE_HEAT_FRACTION) {
             params.insert("shr".to_string(), json!(shr));
         }
-        if let Some(frac) = child_f64(heat_pump, &FRACTION_HEAT_LOAD_SERVED)
-            .or_else(|| child_f64(heat_pump, &FRACTION_HEATING_LOAD_SERVED))
-        {
+        if let Some(frac) = system.fraction_heat_load_served {
             params.insert("fraction_heating_load_served".to_string(), json!(frac));
         }
-        if let Some(frac) = child_f64(heat_pump, &FRACTION_COOL_LOAD_SERVED)
-            .or_else(|| child_f64(heat_pump, &FRACTION_COOLING_LOAD_SERVED))
-        {
+        if let Some(frac) = system.fraction_cool_load_served {
             params.insert("fraction_cooling_load_served".to_string(), json!(frac));
         }
         if let Some(ext) = heat_pump.child(&EXTENSION) {
@@ -7410,6 +7415,432 @@ mod tests {
             Some(0.5),
             "FractionCoolingLoadServed (alias) must be parsed for cooler as fallback"
         );
+    }
+
+    // ---- Load-fraction resolution and typed-config wiring ----
+
+    fn heat_pump_cooler_config(specs: &[EquipmentSpec], name: &str) -> HeatPumpCoolerConfig {
+        specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .unwrap_or_else(|| panic!("missing spec {name}"))
+            .typed_config
+            .clone()
+            .expect("the cooler spec carries a typed config")
+            .typed()
+            .expect("HeatPumpCoolerConfig")
+    }
+
+    fn heat_pump_of_type(heat_pump_type: &str, extra: &str) -> String {
+        format!(
+            r#"<HVAC><HeatPump>
+                <SystemIdentifier id="hp1"/>
+                <HeatPumpType>{heat_pump_type}</HeatPumpType>
+                <HeatPumpFuel>electricity</HeatPumpFuel>
+                <HeatingCapacity>36000.0</HeatingCapacity>
+                <CoolingCapacity>36000.0</CoolingCapacity>
+                <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+                <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+                <BackupType>integrated</BackupType>
+                <BackupSystemFuel>electricity</BackupSystemFuel>
+                <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+                <BackupHeatingCapacity>10000.0</BackupHeatingCapacity>
+                {extra}
+            </HeatPump></HVAC>"#
+        )
+    }
+
+    fn mini_split_cooling_systems(fraction_element: &str) -> String {
+        cooling_systems(&format!(
+            r#"<CoolingSystemType>mini-split</CoolingSystemType>
+               <CoolingSystemFuel>electricity</CoolingSystemFuel>
+               <CoolingCapacity>12000.0</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+               {fraction_element}"#
+        ))
+    }
+
+    /// A cooling-only mini-split carries `FractionCoolLoadServed` through to
+    /// its cooler's typed config, leaving the heating axis absent.
+    #[test]
+    fn cooling_only_mini_split_reads_fraction_cool_load_served() {
+        for fraction in [0.0, 0.6, 1.0] {
+            let specs = resolve_systems(&mini_split_cooling_systems(&format!(
+                "<FractionCoolLoadServed>{fraction}</FractionCoolLoadServed>"
+            )))
+            .expect("a cooling-only mini-split resolves");
+            assert_eq!(specs.len(), 1, "one cooling-only spec");
+            assert_eq!(specs[0].name, "MSHP Cooler");
+            assert_eq!(
+                specs[0]
+                    .parameters
+                    .get("fraction_load_served")
+                    .and_then(Value::as_f64),
+                Some(fraction)
+            );
+            let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+            assert_eq!(
+                cfg.common.fraction_cooling_load_served,
+                Some(fraction),
+                "the typed cooler preserves fraction {fraction}"
+            );
+            assert_eq!(cfg.common.fraction_heating_load_served, None);
+        }
+    }
+
+    /// A `<CoolingSystem>` mini-split and a `<HeatPump>` mini-split carry the
+    /// same cooling fraction into their cooler configs.
+    #[test]
+    fn mini_split_cooling_system_and_heat_pump_agree_on_the_cooler_fraction() {
+        let from_cooling_system = resolve_systems(&mini_split_cooling_systems(
+            "<FractionCoolLoadServed>0.6</FractionCoolLoadServed>",
+        ))
+        .expect("a cooling-only mini-split resolves");
+        let from_heat_pump = resolve_systems(&heat_pump_of_type(
+            "mini-split",
+            "<FractionCoolLoadServed>0.6</FractionCoolLoadServed>",
+        ))
+        .expect("a mini-split heat pump resolves");
+        assert_eq!(
+            heat_pump_cooler_config(&from_cooling_system, "MSHP Cooler")
+                .common
+                .fraction_cooling_load_served,
+            Some(0.6),
+            "the cooling-system mini-split carries the fraction"
+        );
+        assert_eq!(
+            heat_pump_cooler_config(&from_heat_pump, "MSHP Cooler")
+                .common
+                .fraction_cooling_load_served,
+            Some(0.6),
+            "the heat-pump mini-split carries the fraction"
+        );
+    }
+
+    /// The resolver writes a heating system's fraction to the generic
+    /// `fraction_load_served` parameter for both canonical and alias elements.
+    #[test]
+    fn heating_system_resolution_writes_the_load_fraction_param() {
+        for (element, value) in [
+            ("FractionHeatLoadServed", 0.4),
+            ("FractionHeatingLoadServed", 0.7),
+        ] {
+            let systems = format!(
+                r#"<HVAC><HeatingSystem>
+                    <SystemIdentifier id="hs1"/>
+                    <HeatingSystemType><Furnace/></HeatingSystemType>
+                    <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                    <HeatingCapacity>60000.0</HeatingCapacity>
+                    <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.96</Value></AnnualHeatingEfficiency>
+                    <{element}>{value}</{element}>
+                </HeatingSystem></HVAC>"#
+            );
+            let specs = resolve_systems(&systems).expect("a gas furnace resolves");
+            assert_eq!(
+                spec_params(&specs, "Gas Furnace")["fraction_load_served"],
+                json!(value),
+                "{element} must reach the resolver params"
+            );
+        }
+    }
+
+    /// The five heating classes the resolver builds: the equipment name, the
+    /// system type and fuel that select it, and the efficiency element its
+    /// builder requires.
+    const HEATING_LOAD_FRACTION_CASES: [(&str, &str, &str, &str); 5] = [
+        (
+            "Gas Furnace",
+            "Furnace",
+            "natural gas",
+            "<AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>",
+        ),
+        (
+            "Electric Furnace",
+            "Furnace",
+            "electricity",
+            "<AnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></AnnualHeatingEfficiency>",
+        ),
+        (
+            "Gas Boiler",
+            "Boiler",
+            "natural gas",
+            "<AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>",
+        ),
+        (
+            "Electric Boiler",
+            "Boiler",
+            "electricity",
+            "<AnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></AnnualHeatingEfficiency>",
+        ),
+        (
+            "Electric Baseboard",
+            "ElectricResistance",
+            "electricity",
+            "<AnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></AnnualHeatingEfficiency>",
+        ),
+    ];
+
+    /// A single `<HeatingSystem>` fragment whose type and fuel select the
+    /// heating class, wrapped in the minimal `<HVAC>` skeleton.
+    fn heating_system_systems(
+        system_type: &str,
+        fuel: &str,
+        efficiency: &str,
+        fraction_element: &str,
+    ) -> String {
+        format!(
+            r#"<HVAC><HeatingSystem>
+                <SystemIdentifier id="hs1"/>
+                <HeatingSystemType><{system_type}/></HeatingSystemType>
+                <HeatingSystemFuel>{fuel}</HeatingSystemFuel>
+                <HeatingCapacity>60000.0</HeatingCapacity>
+                {efficiency}
+                {fraction_element}
+            </HeatingSystem></HVAC>"#
+        )
+    }
+
+    /// Every heating class carries HPXML `FractionHeatLoadServed` into its
+    /// resolver parameters and its typed payload.
+    #[test]
+    fn heating_paths_read_fraction_heat_load_served() {
+        for (expected_name, system_type, fuel, efficiency) in HEATING_LOAD_FRACTION_CASES {
+            let systems = heating_system_systems(
+                system_type,
+                fuel,
+                efficiency,
+                "<FractionHeatLoadServed>0.4</FractionHeatLoadServed>",
+            );
+            let specs = resolve_systems(&systems).expect("the heating system resolves");
+            assert_eq!(specs.len(), 1, "{expected_name}: one heating spec");
+            let spec = &specs[0];
+            assert_eq!(spec.name, expected_name);
+            assert_eq!(
+                spec.parameters
+                    .get("fraction_load_served")
+                    .and_then(Value::as_f64),
+                Some(0.4),
+                "{expected_name}: the resolver writes the load-fraction parameter"
+            );
+            let typed = spec.typed_config.as_ref().expect("typed config");
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &typed.payload else {
+                panic!("{expected_name} must carry a typed payload");
+            };
+            assert_eq!(
+                data.get("fraction_load_served").and_then(Value::as_f64),
+                Some(0.4),
+                "{expected_name}: the typed payload carries the load fraction"
+            );
+        }
+    }
+
+    /// The autosize rebuild preserves every heating class's load fraction from
+    /// the resolved parameters.
+    #[test]
+    fn rebuild_preserves_heating_load_fraction() {
+        for (expected_name, system_type, fuel, efficiency) in HEATING_LOAD_FRACTION_CASES {
+            let systems = heating_system_systems(
+                system_type,
+                fuel,
+                efficiency,
+                "<FractionHeatLoadServed>0.4</FractionHeatLoadServed>",
+            );
+            let specs = resolve_systems(&systems).expect("the heating system resolves");
+            let rebuilt = rebuild_hvac_typed_config(
+                expected_name,
+                spec_params(&specs, expected_name),
+                &DuctDseParams::default(),
+            )
+            .expect("the heating rebuild succeeds");
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &rebuilt.payload else {
+                panic!("{expected_name} must rebuild to a typed payload");
+            };
+            assert_eq!(
+                data.get("fraction_load_served").and_then(Value::as_f64),
+                Some(0.4),
+                "{expected_name}: the rebuild preserves the load fraction"
+            );
+        }
+    }
+
+    /// The resolver writes a cooling system's fraction to the generic
+    /// `fraction_load_served` parameter for both canonical and alias elements.
+    #[test]
+    fn cooling_system_resolution_writes_the_load_fraction_param() {
+        for (element, value) in [
+            ("FractionCoolLoadServed", 0.2),
+            ("FractionCoolingLoadServed", 0.5),
+        ] {
+            let systems = cooling_systems(&format!(
+                r#"<CoolingSystemType>central air conditioner</CoolingSystemType>
+                   <CoolingCapacity>24000.0</CoolingCapacity>
+                   <AnnualCoolingEfficiency><Units>SEER2</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+                   <{element}>{value}</{element}>"#
+            ));
+            let specs = resolve_systems(&systems).expect("a central AC resolves");
+            assert_eq!(
+                spec_params(&specs, "Air Conditioner")["fraction_load_served"],
+                json!(value),
+                "{element} must reach the resolver params"
+            );
+        }
+    }
+
+    /// The two HPXML cooling system types that resolve to a `Room AC`. Both
+    /// are EER-rated (a Room AC is not SEER-rated).
+    const ROOM_AC_SYSTEM_TYPES: [&str; 2] =
+        ["room air conditioner", "packaged terminal air conditioner"];
+
+    /// A single `<CoolingSystem>` fragment selecting a `Room AC` by its
+    /// system type, wrapped in the minimal `<HVAC>` skeleton.
+    fn room_ac_systems(system_type: &str, fraction_element: &str) -> String {
+        cooling_systems(&format!(
+            r#"<CoolingSystemType>{system_type}</CoolingSystemType>
+               <CoolingCapacity>12000.0</CoolingCapacity>
+               <AnnualCoolingEfficiency><Units>EER</Units><Value>11.5</Value></AnnualCoolingEfficiency>
+               {fraction_element}"#
+        ))
+    }
+
+    /// Both cooling system types the resolver builds as a `Room AC` carry
+    /// HPXML `FractionCoolLoadServed` into their resolver parameters and
+    /// typed payload.
+    #[test]
+    fn room_ac_paths_read_fraction_cool_load_served() {
+        for system_type in ROOM_AC_SYSTEM_TYPES {
+            let systems = room_ac_systems(
+                system_type,
+                "<FractionCoolLoadServed>0.4</FractionCoolLoadServed>",
+            );
+            let specs = resolve_systems(&systems).expect("the room AC resolves");
+            assert_eq!(specs.len(), 1, "{system_type}: one cooling spec");
+            let spec = &specs[0];
+            assert_eq!(spec.name, "Room AC");
+            assert_eq!(
+                spec.parameters
+                    .get("fraction_load_served")
+                    .and_then(Value::as_f64),
+                Some(0.4),
+                "{system_type}: the resolver writes the load-fraction parameter"
+            );
+            let typed = spec.typed_config.as_ref().expect("typed config");
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &typed.payload else {
+                panic!("{system_type} must carry a typed payload");
+            };
+            assert_eq!(
+                data.get("fraction_load_served").and_then(Value::as_f64),
+                Some(0.4),
+                "{system_type}: the typed payload carries the load fraction"
+            );
+        }
+    }
+
+    /// The autosize rebuild preserves a room AC's load fraction from the
+    /// resolved parameters for both cooling system types.
+    #[test]
+    fn rebuild_preserves_room_ac_load_fraction() {
+        for system_type in ROOM_AC_SYSTEM_TYPES {
+            let systems = room_ac_systems(
+                system_type,
+                "<FractionCoolLoadServed>0.4</FractionCoolLoadServed>",
+            );
+            let specs = resolve_systems(&systems).expect("the room AC resolves");
+            let rebuilt = rebuild_hvac_typed_config(
+                "Room AC",
+                spec_params(&specs, "Room AC"),
+                &DuctDseParams::default(),
+            )
+            .expect("the room AC rebuild succeeds");
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &rebuilt.payload else {
+                panic!("{system_type} must rebuild to a typed payload");
+            };
+            assert_eq!(
+                data.get("fraction_load_served").and_then(Value::as_f64),
+                Some(0.4),
+                "{system_type}: the rebuild preserves the load fraction"
+            );
+        }
+    }
+
+    /// A heat pump's heating and cooling fractions are extracted and written
+    /// independently, so neither axis leaks into the other.
+    #[test]
+    fn heat_pump_resolution_keeps_the_two_load_fractions_distinct() {
+        let specs = resolve_systems(&heat_pump_of_type(
+            "air-to-air",
+            "<FractionHeatLoadServed>0.8</FractionHeatLoadServed>\
+             <FractionCoolLoadServed>0.7</FractionCoolLoadServed>",
+        ))
+        .expect("an air-to-air heat pump resolves");
+        let heater = spec_params(&specs, "ASHP Heater");
+        assert_eq!(heater["fraction_heating_load_served"], json!(0.8));
+        assert_eq!(heater["fraction_cooling_load_served"], json!(0.7));
+        let cooler = spec_params(&specs, "ASHP Cooler");
+        assert_eq!(cooler["fraction_heating_load_served"], json!(0.8));
+        assert_eq!(cooler["fraction_cooling_load_served"], json!(0.7));
+    }
+
+    /// An out-of-range load fraction fails resolution naming the element,
+    /// system kind, system id, and received value rather than being accepted
+    /// or silently dropped.
+    #[test]
+    fn resolution_rejects_out_of_range_load_fraction() {
+        let systems =
+            mini_split_cooling_systems("<FractionCoolLoadServed>1.2</FractionCoolLoadServed>");
+        let err = resolve_systems(&systems).expect_err("an out-of-range fraction is rejected");
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "FractionCoolLoadServed");
+                assert_eq!(system_kind, "CoolingSystem");
+                assert_eq!(system_id, "cs1");
+                assert_eq!(value_received, "1.2");
+            }
+            other => panic!("expected InvalidField, got {other}"),
+        }
+    }
+
+    /// The autosize rebuild preserves a cooling-only mini-split's fraction
+    /// from the resolved parameters.
+    #[test]
+    fn rebuild_preserves_mini_split_cooler_load_fraction() {
+        let specs = resolve_systems(&mini_split_cooling_systems(
+            "<FractionCoolLoadServed>0.6</FractionCoolLoadServed>",
+        ))
+        .expect("a cooling-only mini-split resolves");
+        let rebuilt = rebuild_hvac_typed_config(
+            "MSHP Cooler",
+            spec_params(&specs, "MSHP Cooler"),
+            &DuctDseParams::default(),
+        )
+        .expect("the cooler rebuild succeeds");
+        let cfg: HeatPumpCoolerConfig = rebuilt.typed().expect("HeatPumpCoolerConfig");
+        assert_eq!(cfg.common.fraction_cooling_load_served, Some(0.6));
+        assert_eq!(cfg.common.fraction_heating_load_served, None);
+    }
+
+    /// The rebuild also preserves a `<HeatPump>` mini-split cooler's fraction
+    /// from its explicit cooling key.
+    #[test]
+    fn rebuild_preserves_heat_pump_cooler_load_fraction() {
+        let specs = resolve_systems(&heat_pump_of_type(
+            "mini-split",
+            "<FractionCoolLoadServed>0.7</FractionCoolLoadServed>",
+        ))
+        .expect("a mini-split heat pump resolves");
+        let rebuilt = rebuild_hvac_typed_config(
+            "MSHP Cooler",
+            spec_params(&specs, "MSHP Cooler"),
+            &DuctDseParams::default(),
+        )
+        .expect("the cooler rebuild succeeds");
+        let cfg: HeatPumpCoolerConfig = rebuilt.typed().expect("HeatPumpCoolerConfig");
+        assert_eq!(cfg.common.fraction_cooling_load_served, Some(0.7));
     }
 
     // ---- BackupAnnualHeatingEfficiency unit handling ----

@@ -257,7 +257,7 @@ impl ElectricBoiler {
             ports: vec![PortDeclaration::electrical(), declared_fluid_port(loop_id)],
             telemetry: electric_boiler_default_telemetry(),
             core_output: CoreOutput::default(),
-            hvac: HvacEquipment::new(HvacEquipmentType::Other, zone),
+            hvac: HvacEquipment::new(HvacEquipmentType::Boiler, zone),
             rated_capacity_w: 0.0,
             eir: 1.0,
             loop_id,
@@ -805,7 +805,7 @@ impl GasBoiler {
             .collect(),
             telemetry: gas_boiler_default_telemetry(),
             core_output: CoreOutput::default(),
-            hvac: HvacEquipment::new(HvacEquipmentType::Other, zone),
+            hvac: HvacEquipment::new(HvacEquipmentType::Boiler, zone),
             rated_capacity_w: 0.0,
             loop_id,
             fluid_type: FluidType::Water,
@@ -1685,6 +1685,15 @@ mod tests {
     }
 
     fn eb_config(capacity_w: f64, eir: f64) -> EquipmentConfig {
+        eb_config_with_fraction(capacity_w, eir, None, None)
+    }
+
+    fn eb_config_with_fraction(
+        capacity_w: f64,
+        eir: f64,
+        fraction_load_served: Option<f64>,
+        pump_power_w: Option<f64>,
+    ) -> EquipmentConfig {
         EquipmentConfig::from_typed(
             "EB".to_string(),
             "Electric Boiler".to_string(),
@@ -1693,6 +1702,8 @@ mod tests {
                 loop_id: Some(1),
                 eir,
                 capacity_w,
+                fan_power_w: pump_power_w,
+                fraction_load_served,
                 ..ElectricBoilerConfig::default()
             },
         )
@@ -1700,6 +1711,15 @@ mod tests {
     }
 
     fn gb_config(capacity_w: f64, afue: f64) -> EquipmentConfig {
+        gb_config_with_fraction(capacity_w, afue, None, None)
+    }
+
+    fn gb_config_with_fraction(
+        capacity_w: f64,
+        afue: f64,
+        fraction_load_served: Option<f64>,
+        pump_power_w: Option<f64>,
+    ) -> EquipmentConfig {
         EquipmentConfig::from_typed(
             "GB".to_string(),
             "Gas Boiler".to_string(),
@@ -1708,10 +1728,35 @@ mod tests {
                 loop_id: Some(1),
                 afue,
                 capacity_w,
+                fan_power_w: pump_power_w,
+                fraction_load_served,
                 ..GasBoilerConfig::default()
             },
         )
         .unwrap()
+    }
+
+    /// Boilers are heating-side equipment, so their construction classifies
+    /// them as `HvacEquipmentType::Boiler` (not `Other`, which the load-fraction
+    /// resolution treats as cooling-side).
+    #[test]
+    fn boilers_construct_with_the_boiler_equipment_type() {
+        use crate::hvac::hvac_core::HvacEquipmentType;
+
+        let electric = ElectricBoiler::new(eb_config(5_000.0, 1.0));
+        assert_eq!(
+            electric.hvac.config.equipment_type,
+            HvacEquipmentType::Boiler,
+            "electric boiler must classify as heating-side Boiler equipment"
+        );
+
+        let gas = GasBoiler::new(gb_config(5_000.0, 0.9));
+        assert_eq!(
+            gas.hvac.config.equipment_type,
+            HvacEquipmentType::Boiler,
+            "gas boiler must classify as heating-side Boiler equipment"
+        );
+        assert!(gas.hvac.config.equipment_type.is_heating());
     }
 
     /// A boiler built with no loop id is a construction error naming the
@@ -2578,22 +2623,17 @@ mod tests {
         assert_eq!(eq.descriptor().stage, ExecutionStage::Thermal);
     }
 
-    #[test]
-    fn electric_boiler_space_fraction_halves_thermal_and_electrical_output() {
-        const CAPACITY_W: f64 = 8_000.0;
-        const EIR: f64 = 1.0;
-
-        let cfg = eb_config(CAPACITY_W, EIR);
+    /// Run one minute-long step of an electric boiler configured with the
+    /// given load fraction and circulation-pump power.
+    fn run_electric_boiler_step(
+        fraction_load_served: Option<f64>,
+        pump_power_w: f64,
+    ) -> (ElectricBoiler, PortSlots) {
+        let cfg = eb_config_with_fraction(8_000.0, 1.0, fraction_load_served, Some(pump_power_w));
         let env = env(18.0);
-
-        let mut eq_full = ElectricBoiler::new(cfg.clone());
-        eq_full.init(&cfg, &env).unwrap();
-
-        let mut eq_half = ElectricBoiler::new(cfg.clone());
-        eq_half.init(&cfg, &env).unwrap();
-        eq_half.hvac.config.space_fraction = 0.5;
-
-        let mut ports_full = PortSlots {
+        let mut eq = ElectricBoiler::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots {
             thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
             fluid: vec![hares_types::FluidAccumulator::new(
                 LoopId(1),
@@ -2601,93 +2641,129 @@ mod tests {
             )],
             ..PortSlots::default()
         };
-        let mut ports_half = PortSlots {
-            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
-            fluid: vec![hares_types::FluidAccumulator::new(
-                LoopId(1),
-                FluidType::Water,
-            )],
-            ..PortSlots::default()
-        };
-
-        eq_full.update_control(&env);
-        eq_full
-            .step(&env, Duration::from_secs(60), &mut ports_full)
-            .unwrap();
-        eq_half.update_control(&env);
-        eq_half
-            .step(&env, Duration::from_secs(60), &mut ports_half)
-            .unwrap();
-
-        let thermal_full = eq_full.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
-        let thermal_half = eq_half.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
-        assert!(
-            (thermal_half - thermal_full * 0.5).abs() < 1e-6,
-            "space_fraction=0.5 must halve thermal output: full={thermal_full}, half={thermal_half}"
-        );
-
-        let elec_full = ports_full.electrical.net_active_w();
-        let elec_half = ports_half.electrical.net_active_w();
-        assert!(
-            (elec_half - elec_full * 0.5).abs() < 1e-6,
-            "space_fraction=0.5 must halve electrical consumption: full={elec_full}, half={elec_half}"
-        );
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (eq, ports)
     }
 
+    /// Run one minute-long step of a gas boiler configured with the given load
+    /// fraction and circulation-pump power.
+    fn run_gas_boiler_step(
+        fraction_load_served: Option<f64>,
+        pump_power_w: f64,
+    ) -> (GasBoiler, PortSlots) {
+        let cfg = gb_config_with_fraction(10_000.0, 0.80, fraction_load_served, Some(pump_power_w));
+        let env = env(18.0);
+        let mut eq = GasBoiler::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            fluid: vec![hares_types::FluidAccumulator::new(
+                LoopId(1),
+                FluidType::Water,
+            )],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (eq, ports)
+    }
+
+    /// The HPXML-derived load fraction scales an electric boiler's delivered
+    /// heat, element draw, and pump draw together, and a zero fraction
+    /// delivers and meters nothing.
+    #[test]
+    fn electric_boiler_space_fraction_halves_thermal_and_electrical_output() {
+        let (full, full_ports) = run_electric_boiler_step(Some(1.0), 80.0);
+        let (half, half_ports) = run_electric_boiler_step(Some(0.5), 80.0);
+        let (zero, zero_ports) = run_electric_boiler_step(Some(0.0), 80.0);
+
+        for (label, key) in [
+            ("thermal", tk::THERMAL_OUTPUT_W),
+            ("electric", tk::ELECTRIC_KW),
+            ("pump", tk::PUMP_POWER_KW),
+        ] {
+            let base = full.telemetry().get(key).unwrap();
+            assert!(base > 0.0, "the full-fraction {label} output is positive");
+            let halved = half.telemetry().get(key).unwrap();
+            assert!(
+                (halved - base * 0.5).abs() < 1e-6,
+                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+            );
+            assert_eq!(
+                zero.telemetry().get(key).unwrap(),
+                0.0,
+                "load fraction 0.0 produces no {label} output"
+            );
+        }
+
+        assert!(
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the electrical port"
+        );
+        assert!(
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the thermal port"
+        );
+        assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
+        assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
+    }
+
+    /// The HPXML-derived load fraction scales a gas boiler's delivered heat,
+    /// fuel input, pump draw, and jacket loss together, and a zero fraction
+    /// delivers and meters nothing.
     #[test]
     fn gas_boiler_space_fraction_halves_thermal_and_fuel_output() {
-        const CAPACITY_W: f64 = 10_000.0;
-        const AFUE: f64 = 0.80;
+        let (full, full_ports) = run_gas_boiler_step(Some(1.0), 80.0);
+        let (half, half_ports) = run_gas_boiler_step(Some(0.5), 80.0);
+        let (zero, zero_ports) = run_gas_boiler_step(Some(0.0), 80.0);
 
-        let cfg = gb_config(CAPACITY_W, AFUE);
-        let env = env(18.0);
+        for (label, key) in [
+            ("thermal", tk::THERMAL_OUTPUT_W),
+            ("fuel", tk::FUEL_INPUT_W),
+            ("electric", tk::ELECTRIC_KW),
+            ("jacket", tk::JACKET_LOSS_W),
+        ] {
+            let base = full.telemetry().get(key).unwrap();
+            assert!(base > 0.0, "the full-fraction {label} output is positive");
+            let halved = half.telemetry().get(key).unwrap();
+            assert!(
+                (halved - base * 0.5).abs() < 1e-6,
+                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+            );
+            assert_eq!(
+                zero.telemetry().get(key).unwrap(),
+                0.0,
+                "load fraction 0.0 produces no {label} output"
+            );
+        }
 
-        let mut eq_full = GasBoiler::new(cfg.clone());
-        eq_full.init(&cfg, &env).unwrap();
-
-        let mut eq_half = GasBoiler::new(cfg.clone());
-        eq_half.init(&cfg, &env).unwrap();
-        eq_half.hvac.config.space_fraction = 0.5;
-
-        let mut ports_full = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            fluid: vec![hares_types::FluidAccumulator::new(
-                LoopId(1),
-                FluidType::Water,
-            )],
-            ..PortSlots::default()
-        };
-        let mut ports_half = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            fluid: vec![hares_types::FluidAccumulator::new(
-                LoopId(1),
-                FluidType::Water,
-            )],
-            ..PortSlots::default()
-        };
-
-        eq_full.update_control(&env);
-        eq_full
-            .step(&env, Duration::from_secs(60), &mut ports_full)
-            .unwrap();
-        eq_half.update_control(&env);
-        eq_half
-            .step(&env, Duration::from_secs(60), &mut ports_half)
-            .unwrap();
-
-        let thermal_full = eq_full.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
-        let thermal_half = eq_half.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
         assert!(
-            (thermal_half - thermal_full * 0.5).abs() < 1e-6,
-            "space_fraction=0.5 must halve thermal output: full={thermal_full}, half={thermal_half}"
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the thermal port, including jacket loss"
         );
-
-        let fuel_full = eq_full.telemetry().get(tk::FUEL_INPUT_W).unwrap();
-        let fuel_half = eq_half.telemetry().get(tk::FUEL_INPUT_W).unwrap();
         assert!(
-            (fuel_half - fuel_full * 0.5).abs() < 1e-6,
-            "space_fraction=0.5 must halve fuel consumption: full={fuel_full}, half={fuel_half}"
+            (half_ports.fuel.get(hares_types::FuelType::Gas)
+                - full_ports.fuel.get(hares_types::FuelType::Gas) * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the fuel port"
         );
+        assert!(
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the electrical port"
+        );
+        assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(zero_ports.fuel.get(hares_types::FuelType::Gas), 0.0);
+        assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
     }
 
     #[test]

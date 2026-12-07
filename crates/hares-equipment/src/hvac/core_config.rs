@@ -218,6 +218,43 @@ pub(super) fn load_bounds_pair(
     (lo, hi)
 }
 
+/// Fail-closed validation of an optional load fraction.
+///
+/// A load fraction controls metered output and, for symmetric heating,
+/// delivered output, so a value that is non-finite or outside `[0.0, 1.0]`
+/// is a configuration error rather than a value to clamp:
+/// `f64::NAN.clamp(0.0, 1.0)` returns `NAN`, which would silently poison
+/// every energy figure the fraction scales. Absent (`None`)
+/// leaves the caller's default in place, and the inclusive endpoints `0.0`
+/// and `1.0` are valid (HPXML `Fraction_simple` is `[0, 1]`).
+///
+/// `owner` names the config or equipment the field belongs to and `field`
+/// names the fraction key, so the error identifies the offending input.
+pub(crate) fn validate_load_fraction(
+    owner: &str,
+    field: &str,
+    value: Option<f64>,
+) -> crate::Result<()> {
+    if let Some(f) = value
+        && (!f.is_finite() || !(0.0..=1.0).contains(&f))
+    {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: {field} must be finite and in [0.0, 1.0], got {f}"
+        )));
+    }
+    Ok(())
+}
+
+/// The bounds a load-fraction field publishes: inclusive `[0.0, 1.0]`,
+/// matching [`validate_load_fraction`]'s acceptance. Shared by the HVAC
+/// schema rows; the schema tests pin them to the runtime contract.
+pub(crate) const LOAD_FRACTION_BOUNDS: Option<hares_types::Bounds> = Some(hares_types::Bounds {
+    min: Some(0.0),
+    max: Some(1.0),
+    min_exclusive: false,
+    max_exclusive: false,
+});
+
 pub(super) fn parse_speed_control_mode(
     config: &EquipmentConfig,
 ) -> crate::Result<SpeedControlMode> {

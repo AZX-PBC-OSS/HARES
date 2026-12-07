@@ -1205,6 +1205,7 @@ mod tests {
     use std::time::Duration;
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
+    use hares_types::telemetry_keys as tk;
     use hares_types::{
         ControlCapabilities, ControlSignal, EndUse, EnvironmentState, ExecutionStage, FuelType,
         GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
@@ -1740,6 +1741,94 @@ mod tests {
         assert!(
             duty > 0.0 && duty < 1.0,
             "mini-split variable-speed cooling should preserve fractional runtime near setpoint, got duty={duty}"
+        );
+    }
+
+    /// With a 0.5 cooling load fraction the MSHP cooler's electrical port is
+    /// halved relative to 1.0 while its sensible and latent zone delivery are
+    /// not (D-035: the meter scales, the zone gains do not), the same
+    /// asymmetry the central AC and the room AC carry.
+    #[test]
+    fn mshp_cooler_electrical_halved_thermal_unscaled_at_half_fraction() {
+        let config_for = |fraction: f64| {
+            EquipmentConfig::from_typed(
+                "mshp_fraction".to_string(),
+                "MSHP Cooler".to_string(),
+                crate::HeatPumpCoolerConfig {
+                    common: crate::HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        cooling_capacity_w: Some(8_000.0),
+                        cooling_eir: Some(0.33),
+                        number_of_speeds: 1,
+                        is_mini_split: true,
+                        fraction_cooling_load_served: Some(fraction),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let env = cooling_env(28.0, 35.0);
+
+        let run = |fraction: f64| {
+            let cfg = config_for(fraction);
+            let mut eq = HpCooler::mshp_cooler(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(18.0),
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: None,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                ports.electrical.net_active_w(),
+                ports.thermal[0].sensible_gain_w,
+                ports.thermal[0].latent_gain_w,
+                eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0),
+            )
+        };
+
+        let (electric_full, sensible_full, latent_full, compressor_full) = run(1.0);
+        let (electric_half, sensible_half, latent_half, compressor_half) = run(0.5);
+
+        assert!(
+            sensible_full < -1.0 && latent_full < -1.0,
+            "the MSHP cooler at fraction 1.0 must deliver sensible and latent cooling, \
+             got sensible={sensible_full:.1} W, latent={latent_full:.1} W"
+        );
+        assert!(compressor_full > 0.0, "the compressor sub-meter is active");
+        let electric_ratio = electric_half / electric_full.max(1e-9);
+        assert!(
+            (electric_ratio - 0.5).abs() < 1e-6,
+            "load fraction 0.5 halves the MSHP cooler meter: \
+             full={electric_full:.1} W, half={electric_half:.1} W, ratio={electric_ratio:.6}"
+        );
+        let compressor_ratio = compressor_half / compressor_full;
+        assert!(
+            (compressor_ratio - 0.5).abs() < 1e-6,
+            "load fraction 0.5 halves the MSHP cooler compressor sub-meter: \
+             full={compressor_full:.4} kW, half={compressor_half:.4} kW, \
+             ratio={compressor_ratio:.6}"
+        );
+        let sensible_ratio = sensible_half / sensible_full.min(-1e-9);
+        assert!(
+            (sensible_ratio - 1.0).abs() < 1e-6,
+            "load fraction 0.5 leaves the MSHP cooler sensible zone delivery unscaled (D-035): \
+             full={sensible_full:.1} W, half={sensible_half:.1} W, ratio={sensible_ratio:.6}"
+        );
+        let latent_ratio = latent_half / latent_full.min(-1e-9);
+        assert!(
+            (latent_ratio - 1.0).abs() < 1e-6,
+            "load fraction 0.5 leaves the MSHP cooler latent zone delivery unscaled (D-035): \
+             full={latent_full:.1} W, half={latent_half:.1} W, ratio={latent_ratio:.6}"
         );
     }
 

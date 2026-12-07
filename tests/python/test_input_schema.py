@@ -45,6 +45,67 @@ def test_input_schema_is_json_round_trip_deterministic():
     assert first == second
 
 
+def _assert_unitless_load_fraction_bounds(
+    classes: dict[str, dict], class_name: str, field_name: str
+) -> None:
+    assert class_name in classes, f"the schema publishes the {class_name} override class"
+    field = next(
+        (field for field in classes[class_name]["fields"] if field["name"] == field_name),
+        None,
+    )
+    assert field is not None, f"{class_name} publishes {field_name}"
+    assert field["value_type"] == "number", f"{class_name} publishes a numeric {field_name}"
+    assert field.get("unit") is None, f"{class_name} publishes a unitless {field_name}"
+    bounds = field["bounds"]
+    assert bounds is not None, f"{class_name} publishes bounds on {field_name}"
+    assert bounds["min"] == 0.0, f"{class_name} publishes the lower bound on {field_name}"
+    assert bounds["max"] == 1.0, f"{class_name} publishes the upper bound on {field_name}"
+    assert bounds.get("min_exclusive", False) is False, f"{class_name} includes zero"
+    assert bounds.get("max_exclusive", False) is False, f"{class_name} includes one"
+
+
+def test_input_schema_publishes_hvac_load_fraction_bounds():
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    for name in (
+        "Gas Furnace",
+        "Electric Furnace",
+        "Gas Boiler",
+        "Electric Boiler",
+        "Electric Baseboard",
+        "Air Conditioner",
+        "Room AC",
+    ):
+        _assert_unitless_load_fraction_bounds(classes, name, "fraction_load_served")
+
+    for name in (
+        "Ideal HVAC",
+        "ASHP Heater",
+        "ASHP Cooler",
+        "MSHP Heater",
+        "MSHP Cooler",
+        "GSHP Heater",
+        "GSHP Cooler",
+        "WSHP Heater",
+        "WSHP Cooler",
+    ):
+        _assert_unitless_load_fraction_bounds(classes, name, "fraction_heating_load_served")
+        _assert_unitless_load_fraction_bounds(classes, name, "fraction_cooling_load_served")
+
+
+def test_heat_pump_coolers_keep_mode_specific_load_fraction_override():
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    for name in ("ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"):
+        fields = {field["name"] for field in classes[name]["fields"]}
+        assert "fraction_cooling_load_served" in fields, f"{name} publishes its cooling fraction"
+        assert "fraction_load_served" not in fields, f"{name} has no generic fraction alias"
+
+
 def test_input_schema_defaults_files_equal_files_read():
     import hares
     from hares import ParsedDefaults

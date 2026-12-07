@@ -123,6 +123,12 @@ pub(super) struct HvacSystem {
     pub(super) heating_capacity_w: Option<f64>,
     pub(super) cooling_capacity_w: Option<f64>,
     pub(super) backup_heating_capacity_w: Option<f64>,
+    /// The heating load fraction the system serves, when it declares one.
+    /// Only a `HeatingSystem` or `HeatPump` carries this axis.
+    pub(super) fraction_heat_load_served: Option<f64>,
+    /// The cooling load fraction the system serves, when it declares one.
+    /// Only a `CoolingSystem` or `HeatPump` carries this axis.
+    pub(super) fraction_cool_load_served: Option<f64>,
     pub(super) efficiencies: Vec<HvacEfficiency>,
 }
 
@@ -136,10 +142,10 @@ impl HvacSystem {
 /// Extract every space-conditioning system under `Systems/HVAC` in document
 /// order.
 ///
-/// Malformed or non-finite capacities, unrecognized or channel-mismatched
-/// efficiency units, and duplicate identical metrics on the same system and
-/// axis are rejected with `HpxmlError`. A document with no `Systems/HVAC`
-/// yields an empty vector.
+/// Malformed or non-finite capacities, malformed or out-of-range load
+/// fractions, unrecognized or channel-mismatched efficiency units, and
+/// duplicate identical metrics on the same system and axis are rejected with
+/// `HpxmlError`. A document with no `Systems/HVAC` yields an empty vector.
 pub(super) fn extract_hvac_systems(details: &XmlNode) -> Result<Vec<HvacSystem>, HpxmlError> {
     let Some(plant) = scoped_plant(details) else {
         return Ok(Vec::new());
@@ -226,6 +232,33 @@ pub(super) fn extract_system(
         None
     };
 
+    let fraction_heat_load_served = if matches!(
+        kind,
+        HvacSystemKind::HeatingSystem | HvacSystemKind::HeatPump
+    ) {
+        extract_load_fraction(
+            node,
+            kind,
+            &FRACTION_HEAT_LOAD_SERVED,
+            &FRACTION_HEATING_LOAD_SERVED,
+        )?
+    } else {
+        None
+    };
+    let fraction_cool_load_served = if matches!(
+        kind,
+        HvacSystemKind::CoolingSystem | HvacSystemKind::HeatPump
+    ) {
+        extract_load_fraction(
+            node,
+            kind,
+            &FRACTION_COOL_LOAD_SERVED,
+            &FRACTION_COOLING_LOAD_SERVED,
+        )?
+    } else {
+        None
+    };
+
     let mut efficiencies = Vec::new();
     collect_efficiencies(node, kind, &mut efficiencies)?;
 
@@ -235,8 +268,52 @@ pub(super) fn extract_system(
         heating_capacity_w,
         cooling_capacity_w,
         backup_heating_capacity_w,
+        fraction_heat_load_served,
+        fraction_cool_load_served,
         efficiencies,
     })
+}
+
+/// Read one load-fraction axis, fail-closed.
+///
+/// The child element is resolved before its text is parsed, so a present but
+/// malformed canonical element is rejected rather than masked by a valid
+/// legacy alias or treated as absent. An absent element yields `Ok(None)`; a
+/// present element must carry a finite number within `[0.0, 1.0]` inclusive
+/// (both endpoints are valid per the HPXML `Fraction_simple` type).
+fn extract_load_fraction(
+    system: &XmlNode,
+    kind: HvacSystemKind,
+    canonical: &'static HpxmlElement,
+    alias: &'static HpxmlElement,
+) -> Result<Option<f64>, HpxmlError> {
+    let (node, element) = match system.child(canonical) {
+        Some(node) => (node, canonical),
+        None => match system.child(alias) {
+            Some(node) => (node, alias),
+            None => return Ok(None),
+        },
+    };
+    let received = node.text.trim();
+    let Some(value) = parse_trimmed_f64(received) else {
+        return Err(invalid_field(
+            system,
+            kind,
+            element.name,
+            received,
+            "the load fraction must be a finite number",
+        ));
+    };
+    if !(0.0..=1.0).contains(&value) {
+        return Err(invalid_field(
+            system,
+            kind,
+            element.name,
+            received,
+            "the load fraction must be within [0.0, 1.0]",
+        ));
+    }
+    Ok(Some(value))
 }
 
 /// Collect every efficiency rating a system declares.
@@ -549,6 +626,260 @@ mod tests {
         format!(
             "<Systems><HVAC><HeatPump><SystemIdentifier id=\"HP1\"/>{inner}</HeatPump></HVAC></Systems>"
         )
+    }
+
+    fn heating_system(inner: &str) -> String {
+        format!(
+            "<Systems><HVAC><HeatingSystem><SystemIdentifier id=\"H1\"/>{inner}</HeatingSystem></HVAC></Systems>"
+        )
+    }
+
+    fn extract_one(systems_xml: &str) -> HvacSystem {
+        let systems = extract(systems_xml).expect("the document must be valid");
+        assert_eq!(systems.len(), 1, "exactly one system, got {systems:?}");
+        systems.into_iter().next().expect("one system")
+    }
+
+    /// Every axis accepts an absent element, both inclusive endpoints, interior
+    /// values, and the legacy alias; a system kind reads only the axes it owns.
+    #[test]
+    fn load_fraction_accepts_absent_endpoints_interior_values_and_aliases() {
+        let cases: Vec<(String, Option<f64>, Option<f64>)> = vec![
+            (heating_system(""), None, None),
+            (
+                heating_system("<FractionHeatLoadServed>0.0</FractionHeatLoadServed>"),
+                Some(0.0),
+                None,
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>1.0</FractionHeatLoadServed>"),
+                Some(1.0),
+                None,
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>0.42</FractionHeatLoadServed>"),
+                Some(0.42),
+                None,
+            ),
+            (
+                heating_system("<FractionHeatingLoadServed>0.7</FractionHeatingLoadServed>"),
+                Some(0.7),
+                None,
+            ),
+            (cooling_system(""), None, None),
+            (
+                cooling_system("<FractionCoolLoadServed>0.0</FractionCoolLoadServed>"),
+                None,
+                Some(0.0),
+            ),
+            (
+                cooling_system("<FractionCoolLoadServed>1.0</FractionCoolLoadServed>"),
+                None,
+                Some(1.0),
+            ),
+            (
+                cooling_system("<FractionCoolLoadServed>0.25</FractionCoolLoadServed>"),
+                None,
+                Some(0.25),
+            ),
+            (
+                cooling_system("<FractionCoolingLoadServed>0.6</FractionCoolingLoadServed>"),
+                None,
+                Some(0.6),
+            ),
+            (heat_pump(""), None, None),
+            (
+                heat_pump(
+                    "<FractionHeatLoadServed>0.8</FractionHeatLoadServed>\
+                     <FractionCoolLoadServed>0.7</FractionCoolLoadServed>",
+                ),
+                Some(0.8),
+                Some(0.7),
+            ),
+            (
+                heat_pump("<FractionHeatLoadServed>0.3</FractionHeatLoadServed>"),
+                Some(0.3),
+                None,
+            ),
+            (
+                heat_pump("<FractionCoolLoadServed>0.9</FractionCoolLoadServed>"),
+                None,
+                Some(0.9),
+            ),
+            (
+                heat_pump(
+                    "<FractionHeatingLoadServed>0.6</FractionHeatingLoadServed>\
+                     <FractionCoolingLoadServed>0.5</FractionCoolingLoadServed>",
+                ),
+                Some(0.6),
+                Some(0.5),
+            ),
+        ];
+        for (xml, expected_heat, expected_cool) in cases {
+            let system = extract_one(&xml);
+            assert_eq!(
+                system.fraction_heat_load_served, expected_heat,
+                "heating axis for {xml}"
+            );
+            assert_eq!(
+                system.fraction_cool_load_served, expected_cool,
+                "cooling axis for {xml}"
+            );
+        }
+    }
+
+    /// A present canonical element wins over a valid legacy alias.
+    #[test]
+    fn valid_canonical_load_fraction_takes_precedence_over_the_alias() {
+        let system = extract_one(&heating_system(
+            "<FractionHeatLoadServed>0.25</FractionHeatLoadServed>\
+             <FractionHeatingLoadServed>0.75</FractionHeatingLoadServed>",
+        ));
+        assert_eq!(system.fraction_heat_load_served, Some(0.25));
+    }
+
+    /// Malformed text, non-finite values, and out-of-range values are rejected,
+    /// naming the element, system kind, system id, and received value.
+    #[test]
+    fn load_fraction_rejects_malformed_non_finite_and_out_of_range_values() {
+        let cases: Vec<(String, &str, &str, &str, &str)> = vec![
+            (
+                heating_system("<FractionHeatLoadServed>abc</FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "abc",
+            ),
+            (
+                heating_system("<FractionHeatLoadServed></FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "",
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>NaN</FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "NaN",
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>inf</FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "inf",
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>-inf</FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "-inf",
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>-0.1</FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "-0.1",
+            ),
+            (
+                heating_system("<FractionHeatLoadServed>1.1</FractionHeatLoadServed>"),
+                "HeatingSystem",
+                "H1",
+                "FractionHeatLoadServed",
+                "1.1",
+            ),
+            (
+                cooling_system("<FractionCoolLoadServed>-1</FractionCoolLoadServed>"),
+                "CoolingSystem",
+                "C1",
+                "FractionCoolLoadServed",
+                "-1",
+            ),
+            (
+                cooling_system("<FractionCoolingLoadServed>1.0001</FractionCoolingLoadServed>"),
+                "CoolingSystem",
+                "C1",
+                "FractionCoolingLoadServed",
+                "1.0001",
+            ),
+            (
+                heat_pump("<FractionHeatLoadServed>1.5</FractionHeatLoadServed>"),
+                "HeatPump",
+                "HP1",
+                "FractionHeatLoadServed",
+                "1.5",
+            ),
+            (
+                heat_pump("<FractionCoolLoadServed>NaN</FractionCoolLoadServed>"),
+                "HeatPump",
+                "HP1",
+                "FractionCoolLoadServed",
+                "NaN",
+            ),
+        ];
+        for (xml, kind, id, element, received) in cases {
+            let err = extract(&xml).expect_err("an invalid load fraction must be rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, element, "element path for {xml}");
+                    assert_eq!(system_kind, kind, "system kind for {xml}");
+                    assert_eq!(system_id, id, "system id for {xml}");
+                    assert_eq!(value_received, received, "received value for {xml}");
+                }
+                other => panic!("expected InvalidField for {xml}, got {other}"),
+            }
+        }
+    }
+
+    /// A present but malformed canonical element must not be masked by a valid
+    /// legacy alias: the child element is resolved before its text is parsed.
+    #[test]
+    fn malformed_canonical_load_fraction_is_not_masked_by_a_valid_alias() {
+        for (xml, element) in [
+            (
+                heating_system(
+                    "<FractionHeatLoadServed>abc</FractionHeatLoadServed>\
+                     <FractionHeatingLoadServed>0.5</FractionHeatingLoadServed>",
+                ),
+                "FractionHeatLoadServed",
+            ),
+            (
+                cooling_system(
+                    "<FractionCoolLoadServed>2.0</FractionCoolLoadServed>\
+                     <FractionCoolingLoadServed>0.5</FractionCoolingLoadServed>",
+                ),
+                "FractionCoolLoadServed",
+            ),
+            (
+                heat_pump(
+                    "<FractionHeatLoadServed>abc</FractionHeatLoadServed>\
+                     <FractionHeatingLoadServed>0.5</FractionHeatingLoadServed>",
+                ),
+                "FractionHeatLoadServed",
+            ),
+        ] {
+            let err = extract(&xml)
+                .expect_err("a malformed canonical element must not fall back to the alias");
+            match err {
+                HpxmlError::InvalidField { path, .. } => {
+                    assert_eq!(
+                        path, element,
+                        "the canonical element must be the one reported"
+                    );
+                }
+                other => panic!("expected InvalidField for {xml}, got {other}"),
+            }
+        }
     }
 
     /// A water heater's `HeatingCapacity` is not a space-conditioning
