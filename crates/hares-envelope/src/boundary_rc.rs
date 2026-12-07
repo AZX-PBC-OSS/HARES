@@ -758,8 +758,11 @@ pub struct BoundaryInput {
     /// Default: 0.0 m (grade surface — matches pre-fix behaviour).
     pub foundation_depth_m: f64,
     /// Whether this boundary used the default 2.5 m²·K/W R-value fallback
-    /// because neither `AssemblyEffectiveRValue` nor `NominalRValue` layers
-    /// were specified. Set by `building_to_boundary_inputs` in `hares-core`.
+    /// because no usable R-value data was specified: no
+    /// `AssemblyEffectiveRValue`, no `NominalRValue` layers, and no material
+    /// layer with a positive thickness and conductivity. A boundary whose
+    /// resistance comes from a usable material layer is not a fallback.
+    /// Set by `building_to_boundary_inputs` in `hares-core`.
     #[cfg(feature = "observe")]
     pub used_default_r: bool,
 }

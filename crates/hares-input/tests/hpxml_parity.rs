@@ -2813,3 +2813,301 @@ fn unrecognized_floor_or_ceiling_is_rejected() {
         "the error must name the unrecognized value, got: {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PartitionWallMass: partition area scaling and finish construction
+// ---------------------------------------------------------------------------
+
+/// The multifamily fixture with a `<PartitionWallMass>` declaration injected
+/// into its `<Enclosure>` extension.
+fn multifamily_with_partition_wall_mass(declaration: &str) -> String {
+    ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<Enclosure>",
+        &format!("<Enclosure><extension>{declaration}</extension>"),
+        1,
+    )
+}
+
+fn conditioned_floor_area_m2(building: &hares_input::Building) -> f64 {
+    building
+        .zones
+        .iter()
+        .find(|z| z.zone_type == ZoneType::Conditioned)
+        .and_then(|z| z.floor_area_m2)
+        .expect("the conditioned zone carries a floor area")
+}
+
+fn interior_wall(building: &hares_input::Building) -> &hares_input::hpxml::building::Boundary {
+    building
+        .boundaries
+        .iter()
+        .find(|b| b.id == "interior_wall")
+        .expect("the auto-generated interior wall is present")
+}
+
+fn partition_wall_warning(building: &hares_input::Building) -> Option<&str> {
+    building
+        .parse_warnings
+        .iter()
+        .find(|w| w.message.contains("PartitionWallMass"))
+        .map(|w| w.message.as_str())
+}
+
+/// An absent or declared-default PartitionWallMass keeps the shipped
+/// `Interior Wall` construction bit for bit: the LUT row, no synthesized
+/// layers, and no warning.
+#[test]
+fn partition_wall_mass_default_keeps_the_shipped_interior_wall() {
+    let absent = parse_building(&ochre_fixture_xml("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture parses");
+    let declared = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    ))
+    .expect("the declared default parses");
+
+    for building in [&absent, &declared] {
+        let wall = interior_wall(building);
+        assert_eq!(wall.lut_boundary_name.as_deref(), Some("Interior Wall"));
+        assert!(
+            wall.material_layers.is_empty(),
+            "the default finish must keep the shipped row's layers"
+        );
+        assert!(
+            (wall.area_m2 - conditioned_floor_area_m2(building)).abs() < 1e-9,
+            "the default partition area is the conditioned floor area"
+        );
+        assert!(
+            partition_wall_warning(building).is_none(),
+            "the default declaration warns nothing"
+        );
+    }
+}
+
+/// A zero AreaFraction omits the auto-generated interior wall cleanly, with
+/// no warning.
+#[test]
+fn partition_wall_mass_zero_area_fraction_omits_the_interior_wall() {
+    let building = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>0.0</AreaFraction></PartitionWallMass>",
+    ))
+    .expect("the zero declaration parses");
+
+    assert!(
+        building.boundaries.iter().all(|b| b.id != "interior_wall"),
+        "a zero AreaFraction must omit the interior wall"
+    );
+    assert!(partition_wall_warning(&building).is_none());
+}
+
+/// A declared AreaFraction scales the partition area, and the default
+/// finish still takes the shipped row.
+#[test]
+fn partition_wall_mass_area_fraction_scales_the_partition_area() {
+    let building = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>0.5</AreaFraction></PartitionWallMass>",
+    ))
+    .expect("the scaled declaration parses");
+    let area = conditioned_floor_area_m2(&building);
+    let wall = interior_wall(&building);
+
+    assert!(
+        (wall.area_m2 - 0.5 * area).abs() < 1e-9,
+        "a 0.5 AreaFraction must halve the partition area, got {} m2 for {area} m2",
+        wall.area_m2
+    );
+    assert_eq!(wall.lut_boundary_name.as_deref(), Some("Interior Wall"));
+    assert!(wall.material_layers.is_empty());
+}
+
+/// A scaled AreaFraction and a non-default finish combine: the partition
+/// area scales and the synthesized stack replaces the shipped row.
+#[test]
+fn partition_wall_mass_scaled_area_and_non_default_finish_combine() {
+    let building = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>0.5</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.25</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    ))
+    .expect("the combined declaration parses");
+    let area = conditioned_floor_area_m2(&building);
+    let wall = interior_wall(&building);
+
+    assert!(
+        (wall.area_m2 - 0.5 * area).abs() < 1e-9,
+        "the AreaFraction must scale the partition area, got {} m2 for {area} m2",
+        wall.area_m2
+    );
+    assert!(wall.lut_boundary_name.is_none());
+    assert_eq!(wall.material_layers.len(), 3);
+    assert!(
+        wall.material_layers
+            .iter()
+            .all(|layer| layer.area_m2 == wall.area_m2),
+        "each synthesized layer must carry the scaled partition area"
+    );
+    assert!(
+        (wall.material_layers[0].thickness_m - 0.25 * 0.0254).abs() < 1e-12,
+        "the declared 0.25 in gypsum face must reach the stack"
+    );
+    assert!(partition_wall_warning(&building).is_none());
+}
+
+/// A non-default gypsum thickness, in any accepted unit, synthesizes the
+/// symmetric three-layer stack from the shipped `Interior Wall` constants,
+/// with no LUT row and no warning.
+#[test]
+fn partition_wall_mass_non_default_gypsum_synthesizes_the_symmetric_stack() {
+    // 0.25 in, expressed in each accepted unit.
+    let declarations = [
+        ("0.25", ""),
+        ("0.25", "in"),
+        ("0.25", "inch"),
+        ("0.25", "inches"),
+        ("6.35", "mm"),
+        ("0.635", "cm"),
+        ("0.00635", "m"),
+        ("0.020833333333333332", "ft"),
+    ];
+    for (text, units) in declarations {
+        let thickness = if units.is_empty() {
+            format!("<Thickness>{text}</Thickness>")
+        } else {
+            format!("<Thickness units=\"{units}\">{text}</Thickness>")
+        };
+        let building = parse_building(&multifamily_with_partition_wall_mass(&format!(
+            "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>{thickness}\
+             </InteriorFinish></PartitionWallMass>"
+        )))
+        .unwrap_or_else(|err| panic!("the '{text} {units}' declaration parses: {err}"));
+        let wall = interior_wall(&building);
+        assert!(wall.lut_boundary_name.is_none(), "{text} {units}");
+        assert_eq!(wall.material_layers.len(), 3, "{text} {units}");
+
+        let expected_face_m = 0.25 * 0.0254;
+        for face in [&wall.material_layers[0], &wall.material_layers[2]] {
+            assert!(
+                (face.thickness_m - expected_face_m).abs() < 1e-9,
+                "{text} {units}: gypsum face thickness {}",
+                face.thickness_m
+            );
+            assert!(
+                (face.conductivity_w_m_k - 0.16).abs() < 1e-12,
+                "{text} {units}"
+            );
+            assert!((face.density_kg_m3 - 801.0).abs() < 1e-12, "{text} {units}");
+            assert!(
+                (face.specific_heat_j_kg_k - 837.4).abs() < 1e-12,
+                "{text} {units}"
+            );
+        }
+        let stud = &wall.material_layers[1];
+        assert!((stud.thickness_m - 0.0889).abs() < 1e-12, "{text} {units}");
+        assert!(
+            (stud.conductivity_w_m_k - 0.391803).abs() < 1e-12,
+            "{text} {units}"
+        );
+        assert!(
+            (stud.density_kg_m3 - 83.034).abs() < 1e-12,
+            "{text} {units}"
+        );
+        assert!(
+            (stud.specific_heat_j_kg_k - 1211.674).abs() < 1e-12,
+            "{text} {units}"
+        );
+        assert!(
+            partition_wall_warning(&building).is_none(),
+            "{text} {units}: a represented finish warns nothing"
+        );
+    }
+}
+
+/// A bare stud wall (no finish, or a zero-thickness finish of any type) is
+/// the cavity layer alone, with no LUT row and no warning.
+#[test]
+fn partition_wall_mass_bare_stud_synthesizes_the_cavity_layer() {
+    for declaration in [
+        "<PartitionWallMass><InteriorFinish><Type>none</Type></InteriorFinish></PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type><Thickness>0</Thickness>\
+         </InteriorFinish></PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Type>wood</Type><Thickness>0</Thickness>\
+         </InteriorFinish></PartitionWallMass>",
+    ] {
+        let building = parse_building(&multifamily_with_partition_wall_mass(declaration))
+            .unwrap_or_else(|err| panic!("the bare stud declaration parses: {err}"));
+        let wall = interior_wall(&building);
+        assert!(wall.lut_boundary_name.is_none(), "{declaration}");
+        assert_eq!(wall.material_layers.len(), 1, "{declaration}");
+        assert!(
+            (wall.material_layers[0].thickness_m - 0.0889).abs() < 1e-12,
+            "{declaration}"
+        );
+        assert!(partition_wall_warning(&building).is_none(), "{declaration}");
+    }
+}
+
+/// A finish type HARES does not represent falls back to the shipped
+/// `Interior Wall` row and raises one warning naming the declaration and the
+/// finish.
+#[test]
+fn partition_wall_mass_unrepresented_finish_falls_back_and_warns() {
+    for finish in ["wood", "plaster", "gypsum composite board", "other"] {
+        let declaration = format!(
+            "<PartitionWallMass><InteriorFinish><Type>{finish}</Type></InteriorFinish>\
+             </PartitionWallMass>"
+        );
+        let building = parse_building(&multifamily_with_partition_wall_mass(&declaration))
+            .unwrap_or_else(|err| panic!("the '{finish}' finish parses: {err}"));
+        let wall = interior_wall(&building);
+        assert_eq!(
+            wall.lut_boundary_name.as_deref(),
+            Some("Interior Wall"),
+            "{finish}"
+        );
+        assert!(wall.material_layers.is_empty(), "{finish}");
+
+        let warning = partition_wall_warning(&building)
+            .unwrap_or_else(|| panic!("an unrepresented finish '{finish}' must warn"));
+        assert!(
+            warning.contains("PartitionWallMass") && warning.contains(finish),
+            "the warning must name PartitionWallMass and '{finish}': {warning}"
+        );
+        assert_eq!(
+            building
+                .parse_warnings
+                .iter()
+                .filter(|w| w.message.contains("PartitionWallMass"))
+                .count(),
+            1,
+            "{finish}: exactly one fallback warning"
+        );
+    }
+}
+
+/// Malformed, non-finite, negative, or unknown-unit PartitionWallMass inputs
+/// fail the parse instead of falling back to a default.
+#[test]
+fn partition_wall_mass_malformed_inputs_are_rejected() {
+    for declaration in [
+        "<PartitionWallMass><AreaFraction>half</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>-0.5</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>inf</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>1e308</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness>thick</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness>-0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness>nan</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness units=\"furlongs\">0.5</Thickness>\
+         </InteriorFinish></PartitionWallMass>",
+    ] {
+        let err = parse_building(&multifamily_with_partition_wall_mass(declaration))
+            .expect_err("a malformed PartitionWallMass must fail the parse");
+        assert!(
+            matches!(err, hares_input::hpxml::HpxmlError::Parse(_)),
+            "{declaration}: expected a parse error, got {err}"
+        );
+    }
+}

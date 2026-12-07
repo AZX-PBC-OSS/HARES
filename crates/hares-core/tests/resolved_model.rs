@@ -1040,3 +1040,271 @@ fn resstock_cmu_party_surface_assembly_capacitance() {
         door.wired_kj_m2k
     );
 }
+
+// ===========================================================================
+// PartitionWallMass through the real assembly
+// ===========================================================================
+
+/// The multifamily fixture with a `<PartitionWallMass>` declaration injected
+/// into its `<Enclosure>` extension.
+fn multifamily_with_partition_wall_mass(declaration: &str) -> String {
+    std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads")
+        .replacen(
+            "<Enclosure>",
+            &format!("<Enclosure><extension>{declaration}</extension>"),
+            1,
+        )
+}
+
+/// A tracing subscriber counting WARN events whose `boundary_id` field names
+/// the requested boundary, so a test can observe the boundary's fallback log
+/// without depending on the message wording.
+struct BoundaryWarnCounter {
+    boundary_id: &'static str,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct BoundaryIdField(String);
+
+impl tracing::field::Visit for BoundaryIdField {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "boundary_id" {
+            self.0 = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "boundary_id" {
+            self.0 = value.to_string();
+        }
+    }
+}
+
+impl tracing::Subscriber for BoundaryWarnCounter {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut field = BoundaryIdField::default();
+        event.record(&mut field);
+        if field.0 == self.boundary_id {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// Count the WARN events naming `boundary_id` while `xml`'s boundary inputs
+/// are resolved through the real conversion path.
+fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
+    use std::sync::Arc;
+
+    let subscriber = Arc::new(BoundaryWarnCounter {
+        boundary_id,
+        count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    {
+        let _guard = tracing::subscriber::set_default(subscriber.clone());
+        let _ = assembled_boundary_capacitances(xml);
+    }
+    subscriber.count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "observe")]
+fn default_r_fallback_count(xml: &str) -> usize {
+    use hares_core::dwelling::{building_to_boundary_inputs, building_to_zone_inputs};
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    let n_zones = building.zones.len();
+    let zone_inputs = building_to_zone_inputs(&building, n_zones);
+    let boundary_inputs =
+        building_to_boundary_inputs(&building, n_zones, &defaults, 2.0, 10.0, 10.0)
+            .expect("the boundary inputs resolve");
+    let zone_caps = derive_zone_capacitances(
+        &zone_inputs,
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .expect("the zone capacitances derive");
+    let (_rc, diagnostics) = assemble_building_rc(
+        &boundary_inputs,
+        n_zones,
+        &zone_caps,
+        InteriorLwrMethod::StarMesh,
+    )
+    .expect("the RC network assembles");
+    diagnostics.default_r_fallback_count
+}
+
+/// A declared-default PartitionWallMass parses to the same building an
+/// absent one does, and the interior wall takes the shipped `Interior Wall`
+/// row in the assembled network.
+#[test]
+fn partition_wall_mass_declared_default_keeps_the_building_bit_identical() {
+    let absent_xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let declared_xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    );
+
+    // The resolved geometry and warnings are the same values: the default
+    // declaration changes no boundary and adds no warning. (`details_xml` is
+    // the raw input tree, which carries the declaration itself.)
+    let absent = hares_input::hpxml::building::parse_building(&absent_xml)
+        .expect("the unedited fixture parses");
+    let declared = hares_input::hpxml::building::parse_building(&declared_xml)
+        .expect("the declared-default fixture parses");
+    assert_eq!(
+        absent.boundaries, declared.boundaries,
+        "a declared-default PartitionWallMass must leave every boundary unchanged"
+    );
+    assert_eq!(
+        absent.parse_warnings, declared.parse_warnings,
+        "a declared-default PartitionWallMass must add no warning"
+    );
+
+    let caps = assembled_boundary_capacitances(&declared_xml);
+    let wall = capacitance_of(&caps, "interior_wall");
+    assert!(
+        (wall.full_kj_m2k - 25.981_479_309_632_4).abs() < 1e-6,
+        "the default interior wall must take the shipped Interior Wall row, got {}",
+        wall.full_kj_m2k
+    );
+    assert!(
+        (wall.wired_kj_m2k - 12.990_739_654_816_2).abs() < 1e-6,
+        "the same-zone cut must keep the interior half, got {}",
+        wall.wired_kj_m2k
+    );
+}
+
+/// A non-default gypsum thickness synthesizes the symmetric stack, and the
+/// real dwelling's wired partition mass carries it end to end.
+#[test]
+fn partition_wall_mass_non_default_thickness_scales_the_wired_partition_mass() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+         <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+    );
+    let caps = assembled_boundary_capacitances(&xml);
+    let wall = capacitance_of(&caps, "interior_wall");
+
+    // 1.0 in gypsum on each face around the shipped stud cavity:
+    // 2 * 801 * 837.4 * 0.0254 / 1000 + 83.034 * 1211.674 * 0.0889 / 1000.
+    let expected_full_kj_m2k = 43.018_717_269_632_404;
+    assert!(
+        (wall.full_kj_m2k - expected_full_kj_m2k).abs() < 1e-6,
+        "the synthesized stack's full mass must be {expected_full_kj_m2k} kJ/m2K, got {}",
+        wall.full_kj_m2k
+    );
+    assert!(
+        (wall.wired_kj_m2k - expected_full_kj_m2k / 2.0).abs() < 1e-6,
+        "the symmetric stack's same-zone cut must keep half, got {}",
+        wall.wired_kj_m2k
+    );
+
+    // The built dwelling's read-back reports the same full stack, so the
+    // synthesized partition wall is wired into the real assembly.
+    let (_dir, path) = write_hpxml(&xml);
+    let dwelling =
+        Dwelling::from_config(config(&path)).expect("the edited multifamily dwelling builds");
+    let model = dwelling.resolved_model();
+    let boundary = model
+        .boundaries
+        .iter()
+        .find(|b| b.id == "interior_wall")
+        .expect("interior_wall is in the read-back");
+    assert!(
+        (boundary.c_j_k / boundary.area_m2 / 1000.0 - expected_full_kj_m2k).abs() < 1e-6,
+        "the dwelling's read-back must carry the synthesized stack, got {}",
+        boundary.c_j_k / boundary.area_m2 / 1000.0
+    );
+}
+
+/// The synthesized material stack supplies the boundary's resistance, so the
+/// shipped LUT-row partition wall logs the missing-R fallback and the
+/// synthesized one does not.
+#[test]
+fn partition_wall_mass_synthesized_stack_silences_the_missing_r_fallback_log() {
+    let default = boundary_warn_log_count(
+        &multifamily_with_partition_wall_mass(
+            "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
+        ),
+        "interior_wall",
+    );
+    let synthesized = boundary_warn_log_count(
+        &multifamily_with_partition_wall_mass(
+            "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+             <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+        ),
+        "interior_wall",
+    );
+    assert_eq!(
+        default, 1,
+        "the shipped interior wall takes the missing-R fallback exactly once"
+    );
+    assert_eq!(
+        synthesized, 0,
+        "the synthesized stack must not emit the missing-R fallback"
+    );
+}
+
+/// An unrepresented finish's fallback warning reaches the built dwelling's
+/// warning log, not just the parsed building's.
+#[test]
+fn partition_wall_mass_unrepresented_finish_warning_reaches_the_dwelling() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>plaster</Type></InteriorFinish>\
+         </PartitionWallMass>",
+    );
+    let (_dir, path) = write_hpxml(&xml);
+    let mut dwelling =
+        Dwelling::from_config(config(&path)).expect("the edited multifamily dwelling builds");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.source.as_ref() == "hpxml"
+                && warning.message.contains("PartitionWallMass")
+                && warning.message.contains("plaster")
+        }),
+        "the unrepresented-finish warning must reach the dwelling log, got {warnings:?}"
+    );
+}
+
+/// Under observe, the synthesized partition wall's material stack is not a
+/// default-R fallback: it adds nothing to the count the shipped LUT-row
+/// partition wall would.
+#[cfg(feature = "observe")]
+#[test]
+fn partition_wall_mass_synthesized_stack_does_not_increment_the_default_r_fallback_count() {
+    let omitted = default_r_fallback_count(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>0.0</AreaFraction></PartitionWallMass>",
+    ));
+    let synthesized = default_r_fallback_count(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+         <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+    ));
+    assert_eq!(
+        synthesized, omitted,
+        "the synthesized partition wall's material stack must not count as a default-R fallback"
+    );
+}

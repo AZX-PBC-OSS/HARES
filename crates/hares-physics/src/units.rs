@@ -106,6 +106,11 @@ pub fn length_cm_to_m(cm: f64) -> f64 {
     UomLength::new::<centimeter>(cm).get::<meter>()
 }
 
+#[inline]
+pub fn length_mm_to_m(mm: f64) -> f64 {
+    UomLength::new::<millimeter>(mm).get::<meter>()
+}
+
 /// Convert a length in metres to millimetres via `uom` (exact SI: 1 m = 1000 mm).
 ///
 /// Used for the depth-encoding scheme that rounds foundation depths to the
@@ -323,6 +328,12 @@ mod tests {
     fn length_in_to_m_matches() {
         // 1 in = 0.0254 m exactly
         approx_eq(length_in_to_m(1.0), 0.0254, 1e-12);
+    }
+
+    #[test]
+    fn length_mm_to_m_matches() {
+        approx_eq(length_mm_to_m(1000.0), 1.0, 1e-12);
+        approx_eq(length_mm_to_m(12.7), 0.0127, 1e-12);
     }
 
     #[test]

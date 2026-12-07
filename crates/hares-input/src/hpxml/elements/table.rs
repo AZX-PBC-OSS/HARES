@@ -1758,6 +1758,14 @@ pub static INTERIOR_ADJACENT_TO: HpxmlElement = HpxmlElement {
     description: "the zone the element's interior faces",
 };
 
+/// the `<InteriorFinish>` element the parser reads under its parent
+pub static INTERIOR_FINISH: HpxmlElement = HpxmlElement {
+    name: "InteriorFinish",
+    context: "BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish",
+    unit: None,
+    description: "a partition wall's interior finish (its kind and thickness)",
+};
+
 /// the `<InteriorShading>` element the parser reads under its parent
 pub static INTERIOR_SHADING: HpxmlElement = HpxmlElement {
     name: "InteriorShading",
@@ -2076,6 +2084,14 @@ pub static NUMBEROF_RESIDENTS: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/BuildingSummary/BuildingOccupancy/NumberofResidents",
     unit: None,
     description: "the <NumberofResidents> element the parser reads under its parent",
+};
+
+/// the `<PartitionWallMass>` element the parser reads under its parent
+pub static PARTITION_WALL_MASS: HpxmlElement = HpxmlElement {
+    name: "PartitionWallMass",
+    context: "BuildingDetails/Enclosure/extension/PartitionWallMass",
+    unit: None,
+    description: "the partition walls' thermal-mass declaration (area fraction and interior finish)",
 };
 
 /// the `<PerformanceAdjustment>` element the parser reads under its parent
@@ -2729,7 +2745,7 @@ pub static TEXT: HpxmlElement = HpxmlElement {
 /// an insulation or finish layer's thickness
 pub static THICKNESS: HpxmlElement = HpxmlElement {
     name: "Thickness",
-    context: "BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Thickness | BuildingDetails/Enclosure/Roofs/Roof/InteriorFinish/Thickness; and 3 more parent paths in the fixture corpus",
+    context: "BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Thickness | BuildingDetails/Enclosure/Roofs/Roof/InteriorFinish/Thickness | BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish/Thickness; and 3 more parent paths in the fixture corpus",
     unit: None,
     description: "an insulation or finish layer's thickness",
 };
@@ -2793,7 +2809,7 @@ pub static TRACKING: HpxmlElement = HpxmlElement {
 /// a discriminator element (attic type, foundation type, finish type)
 pub static TYPE: HpxmlElement = HpxmlElement {
     name: "Type",
-    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
+    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type | BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
     unit: None,
     description: "a discriminator element (attic type, foundation type, finish type)",
 };
@@ -3378,6 +3394,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &INTEGRATED_ENERGY_FACTOR,
     &INTEGRATED_MODIFIED_ENERGY_FACTOR,
     &INTERIOR_ADJACENT_TO,
+    &INTERIOR_FINISH,
     &INTERIOR_SHADING,
     &INVERTER,
     &INVERTER_EFFICIENCY,
@@ -3418,6 +3435,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &NUMBEROF_CONDITIONED_FLOORS,
     &NUMBEROF_CONDITIONED_FLOORS_ABOVE_GRADE,
     &NUMBEROF_RESIDENTS,
+    &PARTITION_WALL_MASS,
     &PERFORMANCE_ADJUSTMENT,
     &PERIMETER,
     &PERIMETER_INSULATION,

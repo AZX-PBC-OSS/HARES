@@ -19,6 +19,7 @@ use hares_physics::units as conv;
 use super::HpxmlError;
 use super::ParseError;
 use super::elements::*;
+use super::partition_wall_mass::parse_partition_wall_mass;
 use super::xml_helpers::{element_id, xs_boolean};
 use crate::envelope_lut::resolve_boundary_name;
 
@@ -512,7 +513,7 @@ impl XmlNode {
         Some(element)
     }
 
-    fn text_as_f64(&self) -> Option<f64> {
+    pub(super) fn text_as_f64(&self) -> Option<f64> {
         parse_trimmed_f64(&self.text)
     }
 }
@@ -1246,37 +1247,45 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     });
 
     // Auto-generate interior wall boundary (partition thermal mass).
-    // Area = conditioned floor area, same-zone (Conditioned→Conditioned).
+    // Area = conditioned floor area scaled by the PartitionWallMass area
+    // fraction, same-zone (Conditioned->Conditioned). The declared finish
+    // keeps the shipped "Interior Wall" row or synthesizes a material stack.
     if let Some(cond_zone) = zones
         .values()
         .find(|z| z.zone_type == ZoneType::Conditioned)
         && let Some(area) = cond_zone.floor_area_m2
         && area > 0.0
     {
-        boundaries.push(Boundary {
-            id: "interior_wall".to_string(),
-            boundary_type: BoundaryType::Wall,
-            area_m2: area,
-            azimuth_deg: None,
-            assembly_r_value_m2_k_w: None,
-            r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Conditioned),
-            material_layers: Vec::new(),
-            framing_factor: None,
-            construction_type: None,
-            finish_type: None,
-            insulation_details: Some("Standard".to_string()),
-            has_radiant_barrier: false,
-            solar_absorptance: None,
-            emittance: None,
-            tilt_deg: Some(90.0),
-            lut_boundary_name: Some("Interior Wall".to_string()),
-            floor_or_ceiling: None,
-            perimeter_m: None,
-            perimeter_insulation_r_m2_k_w: None,
-            foundation_depth_m: None,
-        });
+        let partition = parse_partition_wall_mass(details, area)?;
+        if partition.area_m2 > 0.0 {
+            if let Some(warning) = partition.warning {
+                parse_warnings.push(warning);
+            }
+            boundaries.push(Boundary {
+                id: "interior_wall".to_string(),
+                boundary_type: BoundaryType::Wall,
+                area_m2: partition.area_m2,
+                azimuth_deg: None,
+                assembly_r_value_m2_k_w: None,
+                r_value_layers_m2_k_w: Vec::new(),
+                interior_zone: Some(ZoneType::Conditioned),
+                exterior_zone: Some(ZoneType::Conditioned),
+                material_layers: partition.material_layers,
+                framing_factor: None,
+                construction_type: None,
+                finish_type: None,
+                insulation_details: Some("Standard".to_string()),
+                has_radiant_barrier: false,
+                solar_absorptance: None,
+                emittance: None,
+                tilt_deg: Some(90.0),
+                lut_boundary_name: partition.lut_boundary_name.map(str::to_string),
+                floor_or_ceiling: None,
+                perimeter_m: None,
+                perimeter_insulation_r_m2_k_w: None,
+                foundation_depth_m: None,
+            });
+        }
     }
 
     // Auto-generate furniture boundaries per zone (same-zone thermal mass).
@@ -3613,7 +3622,7 @@ pub(super) fn parse_power_reading(
 
 /// The `units` attribute of an element (or its legacy `unit` alias),
 /// ASCII-normalized for comparison against the conversion tables.
-fn units_attr(node: &XmlNode) -> Option<String> {
+pub(super) fn units_attr(node: &XmlNode) -> Option<String> {
     node.attrs
         .get("units")
         .or_else(|| node.attrs.get("unit"))

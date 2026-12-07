@@ -122,18 +122,33 @@ pub fn building_to_boundary_inputs(
                 }
             };
 
-            #[cfg(feature = "observe")]
-            let used_default_r = material_r.is_none();
+            // A boundary whose material layers carry a usable resistance
+            // derives its resistance from them, so the 2.5 m²·K/W default is
+            // never selected and neither the fallback log nor the
+            // observe-mode count applies. A boundary with no usable R data at
+            // all (no declared assembly R, no nominal layers, no layer with
+            // positive thickness and conductivity) takes the default. The
+            // predicate mirrors the RC assembly's `valid_layers` filter, so a
+            // stack whose every layer is dropped still reports the fallback.
+            let has_valid_material_layers = bd
+                .material_layers
+                .iter()
+                .any(|layer| layer.thickness_m > 0.0 && layer.conductivity_w_m_k > 0.0);
+            let uses_default_r = material_r.is_none() && !has_valid_material_layers;
 
-            let fallback_r = material_r
-                .unwrap_or_else(|| {
-                    tracing::warn!(
-                        boundary_id = %bd.id,
-                        "No R-value specified for boundary; applying default 2.5 m²·K/W (R-14 IP). Results may significantly understate heat loss."
-                    );
-                    DEFAULT_R_M2_K_W
-                })
-                .max(1e-6);
+            #[cfg(feature = "observe")]
+            let used_default_r = uses_default_r;
+
+            let fallback_r = if uses_default_r {
+                tracing::warn!(
+                    boundary_id = %bd.id,
+                    "No R-value specified for boundary; applying default 2.5 m²·K/W (R-14 IP). Results may significantly understate heat loss."
+                );
+                DEFAULT_R_M2_K_W
+            } else {
+                material_r.unwrap_or(DEFAULT_R_M2_K_W)
+            }
+            .max(1e-6);
 
             // ASHRAE F-factor perimeter method for slab-on-grade boundaries.
             // Replaces area-UA conduction with F2 × P × ΔT per ASHRAE HoF 2021
@@ -5628,6 +5643,71 @@ mod tests {
             (inputs[0].fallback_r_m2_k_w - EXPECTED).abs() < 1e-9,
             "boundary with no R-value sources should get default fallback_r_m2_k_w={EXPECTED}, got {}",
             inputs[0].fallback_r_m2_k_w
+        );
+    }
+
+    /// A boundary whose only material layer is unusable (zero conductivity)
+    /// is dropped by the RC assembly's `valid_layers` filter, so the default
+    /// 2.5 m²·K/W resistance is actually applied. It must be reported as a
+    /// default-R fallback, not mistaken for a layer-backed boundary.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn boundary_with_only_invalid_material_layers_reports_the_default_r_fallback() {
+        let unusable = hares_input::hpxml::MaterialLayer {
+            thickness_m: 0.02,
+            conductivity_w_m_k: 0.0,
+            density_kg_m3: 545.0,
+            specific_heat_j_kg_k: 1215.0,
+            area_m2: 20.0,
+        };
+        let building = hares_input::Building {
+            boundaries: vec![Boundary {
+                id: "invalid-layer-wall".to_string(),
+                boundary_type: BoundaryType::Wall,
+                area_m2: 20.0,
+                azimuth_deg: Some(180.0),
+                assembly_r_value_m2_k_w: None,
+                r_value_layers_m2_k_w: Vec::new(),
+                interior_zone: Some(ZoneType::Conditioned),
+                exterior_zone: Some(ZoneType::Outdoor),
+                material_layers: vec![unusable],
+                construction_type: None,
+                finish_type: None,
+                insulation_details: None,
+                has_radiant_barrier: false,
+                solar_absorptance: None,
+                emittance: None,
+                tilt_deg: Some(90.0),
+                lut_boundary_name: Some("__test_no_match__".to_string()),
+                floor_or_ceiling: None,
+                framing_factor: None,
+                perimeter_m: None,
+                perimeter_insulation_r_m2_k_w: None,
+                foundation_depth_m: None,
+            }],
+            ..minimal_building(
+                vec![Zone {
+                    zone_type: ZoneType::Conditioned,
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented: false,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                }],
+                Vec::new(),
+            )
+        };
+        let store = load_defaults_store();
+        let inputs = super::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            .expect("building_to_boundary_inputs");
+        assert_eq!(inputs.len(), 1);
+        assert!(
+            inputs[0].used_default_r,
+            "a boundary whose only material layer is unusable takes the default R fallback"
         );
     }
 

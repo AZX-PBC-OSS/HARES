@@ -13,6 +13,7 @@ pub mod elements;
 pub mod equipment;
 mod hvac_values;
 pub mod infiltration_geometry;
+mod partition_wall_mass;
 mod resolve_der;
 pub mod resolve_hvac;
 mod resolve_loads;
