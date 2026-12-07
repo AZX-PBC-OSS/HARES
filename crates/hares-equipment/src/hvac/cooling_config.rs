@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use hares_physics::constants::BTU_PER_HR_PER_W;
 
+use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
+use super::core_config::validate_load_fraction;
 use super::heating_config::DuctConfig;
 use super::speed_control::SpeedControlMode;
 use crate::config::EquipmentTypedConfig;
@@ -320,6 +322,11 @@ impl CentralAirConditionerConfig {
                 )));
             }
         }
+        validate_load_fraction(
+            "CentralAirConditionerConfig",
+            "fraction_load_served",
+            self.fraction_load_served,
+        )?;
         Ok(())
     }
 }
@@ -342,6 +349,9 @@ pub struct RoomAcConfig {
     /// Airflow in m^3/s/W for the HVAC wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airflow_m3_s_per_w: Option<f64>,
+    /// Fraction of zone load served by this equipment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_load_served: Option<f64>,
     /// Biquadratic curve x1 (wet-bulb) lower bound (C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biquadratic_x1_min: Option<f64>,
@@ -457,6 +467,11 @@ impl RoomAcConfig {
                 "RoomAcConfig: crankcase_capacity_curve_coeffs must be finite".to_string(),
             ));
         }
+        validate_load_fraction(
+            "RoomAcConfig",
+            "fraction_load_served",
+            self.fraction_load_served,
+        )?;
         Ok(())
     }
 
@@ -740,6 +755,7 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                 "fraction_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -921,6 +937,14 @@ impl hares_types::DescribeFields for RoomAcConfig {
                 "airflow_m3_s_per_w",
                 hares_types::FieldMeta {
                     description: Some("the explicit airflow per watt of capacity, m3/s/W"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fraction_load_served",
+                hares_types::FieldMeta {
+                    description: Some("the fraction of the load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -1496,6 +1520,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         let ec = typed_config(cfg.clone());
         let recovered: RoomAcConfig = ec.typed().unwrap();
@@ -1528,6 +1553,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1556,6 +1582,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1586,6 +1613,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.07));
     }
@@ -1616,6 +1644,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.20));
     }
@@ -1645,6 +1674,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.15));
     }
@@ -1673,6 +1703,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), None);
     }
@@ -1841,6 +1872,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1869,6 +1901,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1941,10 +1974,110 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         };
         // derived_plf_cd ignores startup_cd; returns SEER-derived value (SEER=14 → 0.07).
         assert_eq!(cfg.derived_plf_cd(), Some(0.07));
         // derived_cooling_startup_cd still returns the explicit override.
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.15));
+    }
+
+    /// The load fraction controls metered output while zone delivery remains
+    /// unscaled, so a non-finite or out-of-range value is a configuration
+    /// error rather than a value to clamp. The inclusive endpoints are valid.
+    #[test]
+    fn central_ac_validate_rejects_non_finite_or_out_of_range_load_fraction() {
+        let mut cfg: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 12_000.0,
+            "eir": 16.0,
+        }))
+        .expect("minimal central AC config deserializes");
+
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            cfg.fraction_load_served = Some(bad);
+            let err = cfg
+                .validate()
+                .expect_err("out-of-range load fraction must be rejected");
+            assert!(
+                matches!(err, hares_types::HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("fraction_load_served"),
+                "error must name the field, got: {err}"
+            );
+        }
+
+        for good in [None, Some(0.0), Some(0.5), Some(1.0)] {
+            cfg.fraction_load_served = good;
+            assert!(
+                cfg.validate().is_ok(),
+                "load fraction {good:?} must validate"
+            );
+        }
+    }
+
+    /// A room AC's load fraction round-trips: an absent fraction is omitted
+    /// from the serialised form and a present value survives unchanged.
+    #[test]
+    fn room_ac_config_round_trips_the_load_fraction() {
+        let mut cfg: RoomAcConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 3_500.0,
+            "eir": 10.0,
+        }))
+        .expect("minimal room AC config deserializes");
+
+        let absent = serde_json::to_value(&cfg).expect("serialize");
+        assert!(
+            absent.get("fraction_load_served").is_none(),
+            "an absent fraction is omitted: {absent}"
+        );
+
+        cfg.fraction_load_served = Some(0.5);
+        let present = serde_json::to_value(&cfg).expect("serialize");
+        assert_eq!(
+            present
+                .get("fraction_load_served")
+                .and_then(serde_json::Value::as_f64),
+            Some(0.5),
+            "a present fraction is serialised: {present}"
+        );
+        let recovered: RoomAcConfig =
+            serde_json::from_value(present).expect("deserialize a present fraction");
+        assert_eq!(recovered.fraction_load_served, Some(0.5));
+    }
+
+    /// A room AC's load fraction is validated fail-closed and names the field,
+    /// while absent and the inclusive endpoints stay valid.
+    #[test]
+    fn room_ac_validate_rejects_non_finite_or_out_of_range_load_fraction() {
+        let mut cfg: RoomAcConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 3_500.0,
+            "eir": 10.0,
+        }))
+        .expect("minimal room AC config deserializes");
+
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            cfg.fraction_load_served = Some(bad);
+            let err = cfg
+                .validate()
+                .expect_err("out-of-range load fraction must be rejected");
+            assert!(
+                matches!(err, hares_types::HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("fraction_load_served"),
+                "error must name the field, got: {err}"
+            );
+        }
+
+        for good in [None, Some(0.0), Some(0.5), Some(1.0)] {
+            cfg.fraction_load_served = good;
+            assert!(
+                cfg.validate().is_ok(),
+                "load fraction {good:?} must validate"
+            );
+        }
     }
 }

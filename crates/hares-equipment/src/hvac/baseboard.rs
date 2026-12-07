@@ -813,6 +813,74 @@ mod tests {
         );
     }
 
+    /// Run one minute-long step of an electric baseboard configured with the
+    /// given HPXML load fraction.
+    fn run_baseboard_step(fraction_load_served: Option<f64>) -> (ElectricBaseboard, PortSlots) {
+        let cfg = EquipmentConfig::from_typed(
+            "Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                zone_id: Some(1),
+                capacity_w: 3_000.0,
+                fraction_load_served,
+                ..ElectricBaseboardConfig::default()
+            },
+        )
+        .unwrap();
+        let env = env(18.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (eq, ports)
+    }
+
+    /// The HPXML-derived load fraction scales an electric baseboard's delivered
+    /// heat and element draw together, and a zero fraction delivers and meters
+    /// nothing.
+    #[test]
+    fn baseboard_load_fraction_scales_delivery_and_metering() {
+        let (full, full_ports) = run_baseboard_step(Some(1.0));
+        let (half, half_ports) = run_baseboard_step(Some(0.5));
+        let (zero, zero_ports) = run_baseboard_step(Some(0.0));
+
+        for (label, key) in [
+            ("thermal", tk::THERMAL_OUTPUT_W),
+            ("electric", tk::ELECTRIC_KW),
+        ] {
+            let base = full.telemetry().get(key).unwrap();
+            assert!(base > 0.0, "the full-fraction {label} output is positive");
+            let halved = half.telemetry().get(key).unwrap();
+            assert!(
+                (halved - base * 0.5).abs() < 1e-6,
+                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+            );
+            assert_eq!(
+                zero.telemetry().get(key).unwrap(),
+                0.0,
+                "load fraction 0.0 produces no {label} output"
+            );
+        }
+        assert!(
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the thermal port"
+        );
+        assert!(
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the electrical port"
+        );
+        assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
+    }
+
     #[test]
     fn dr_normal_clears_setpoint_curtailment() {
         let cfg = config(3_000.0);

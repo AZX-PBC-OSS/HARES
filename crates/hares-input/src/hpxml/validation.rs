@@ -1719,6 +1719,94 @@ mod tests {
         );
     }
 
+    /// A full document's HVAC load fraction is parsed fail-closed: both
+    /// inclusive endpoints parse, an out-of-range value fails the parse, and a
+    /// `Building` carrying the same malformed tree surfaces it as a validation
+    /// error naming the element.
+    #[test]
+    fn hvac_load_fraction_fails_closed_through_parse_and_validation() {
+        let with_fraction = |fraction: &str| {
+            systems_document(&format!(
+                r#"<Systems><HVAC><HeatingSystem><SystemIdentifier id="H1"/>
+                   <HeatingCapacity>40000</HeatingCapacity>
+                   <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>
+                   </HeatingSystem></HVAC></Systems>"#
+            ))
+        };
+        for accepted in ["0.0", "1.0", "0.5"] {
+            crate::hpxml::parse_hpxml_str(&with_fraction(accepted))
+                .unwrap_or_else(|err| panic!("fraction {accepted} must parse: {err}"));
+        }
+        let malformed = with_fraction("1.4");
+        assert!(
+            crate::hpxml::parse_hpxml_str(&malformed).is_err(),
+            "an out-of-range fraction must fail the parse"
+        );
+
+        let mut building =
+            parse_building(&systems_document(&heating_with("40000"))).expect("valid document");
+        building.details_xml = crate::hpxml::building::parse_xml_document(
+            r#"<BuildingDetails><Systems><HVAC><HeatingSystem>
+                 <SystemIdentifier id="H1"/>
+                 <HeatingCapacity>40000</HeatingCapacity>
+                 <FractionHeatLoadServed>1.4</FractionHeatLoadServed>
+               </HeatingSystem></HVAC></Systems></BuildingDetails>"#,
+        )
+        .expect("synthetic details parse");
+        let report = validate_building_ranges(&building);
+        let error = report
+            .errors
+            .iter()
+            .find(|error| error.field == "HVAC")
+            .unwrap_or_else(|| {
+                panic!("the malformed fraction must be a validation error: {report:?}")
+            });
+        assert!(
+            error.message.contains("FractionHeatLoadServed"),
+            "the validation error names the element: {}",
+            error.message
+        );
+    }
+
+    /// Legacy load-fraction aliases retain their values through the same full
+    /// document entry point production uses, on each system kind that owns
+    /// the corresponding axis.
+    #[test]
+    fn full_document_parse_preserves_legacy_load_fraction_aliases() {
+        for (systems, expected_heat, expected_cool) in [
+            (
+                r#"<Systems><HVAC><HeatingSystem><SystemIdentifier id="H1"/>
+                     <FractionHeatingLoadServed>0.4</FractionHeatingLoadServed>
+                   </HeatingSystem></HVAC></Systems>"#,
+                Some(0.4),
+                None,
+            ),
+            (
+                r#"<Systems><HVAC><CoolingSystem><SystemIdentifier id="C1"/>
+                     <FractionCoolingLoadServed>0.6</FractionCoolingLoadServed>
+                   </CoolingSystem></HVAC></Systems>"#,
+                None,
+                Some(0.6),
+            ),
+            (
+                r#"<Systems><HVAC><HeatPump><SystemIdentifier id="HP1"/>
+                     <FractionHeatingLoadServed>0.7</FractionHeatingLoadServed>
+                     <FractionCoolingLoadServed>0.8</FractionCoolingLoadServed>
+                   </HeatPump></HVAC></Systems>"#,
+                Some(0.7),
+                Some(0.8),
+            ),
+        ] {
+            let building = crate::hpxml::parse_hpxml_str(&systems_document(systems))
+                .unwrap_or_else(|err| panic!("legacy load fractions must parse: {err}"));
+            let extracted = super::super::hvac_values::extract_hvac_systems(&building.details_xml)
+                .expect("the retained document tree remains readable");
+            assert_eq!(extracted.len(), 1);
+            assert_eq!(extracted[0].fraction_heat_load_served, expected_heat);
+            assert_eq!(extracted[0].fraction_cool_load_served, expected_cool);
+        }
+    }
+
     /// A `Building` with no `Systems/HVAC` validates its scalar projections.
     #[test]
     fn scalar_hvac_fallback_validates_when_no_systems_exist() {

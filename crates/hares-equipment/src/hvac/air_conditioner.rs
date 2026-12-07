@@ -2797,6 +2797,7 @@ mod tests {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap()
@@ -2806,6 +2807,12 @@ mod tests {
         let mut typed = ac_config().typed::<CentralAirConditionerConfig>().unwrap();
         mutator(&mut typed);
         EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed).unwrap()
+    }
+
+    fn room_ac_config_with(mutator: impl FnOnce(&mut RoomAcConfig)) -> EquipmentConfig {
+        let mut typed = room_ac_config().typed::<RoomAcConfig>().unwrap();
+        mutator(&mut typed);
+        EquipmentConfig::from_typed("AC".to_string(), "Room AC".to_string(), typed).unwrap()
     }
 
     fn env_at_second(zone_temp_c: f64, outdoor_c: f64, second: i64) -> EnvironmentState {
@@ -3134,6 +3141,7 @@ mod tests {
             crankcase_heater_threshold_c: None,
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
+            fraction_load_served: None,
         }
     }
 
@@ -3212,6 +3220,69 @@ mod tests {
         );
         hares_types::validate_core_contract(eq.descriptor(), co, &mut Vec::new())
             .expect("zero-fraction cooling step must satisfy the core-output contract");
+    }
+
+    /// With a 0.5 load fraction the room AC's electrical port is halved
+    /// relative to 1.0 while its sensible and latent zone delivery are not
+    /// (D-035: the meter scales, the zone gains do not), the same asymmetry
+    /// the central AC and the heat-pump cooler carry.
+    #[test]
+    fn room_ac_electrical_halved_thermal_unscaled_at_half_fraction() {
+        let hot = env(28.0, 0.01, 19.0, 35.0);
+
+        let run = |fraction: f64| {
+            let cfg = room_ac_config_with(|typed| typed.fraction_load_served = Some(fraction));
+            let mut eq = RoomAC::new(cfg.clone());
+            eq.init(&cfg, &hot).unwrap();
+            assert_eq!(eq.update_control(&hot), OperatingMode::Cooling);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&hot, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                ports.electrical.net_active_w(),
+                ports.thermal[0].sensible_gain_w,
+                ports.thermal[0].latent_gain_w,
+                eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0),
+            )
+        };
+
+        let (electric_full, sensible_full, latent_full, compressor_full) = run(1.0);
+        let (electric_half, sensible_half, latent_half, compressor_half) = run(0.5);
+
+        assert!(
+            sensible_full < -1.0 && latent_full < -1.0,
+            "the room AC at fraction 1.0 must deliver sensible and latent cooling, \
+             got sensible={sensible_full:.1} W, latent={latent_full:.1} W"
+        );
+        assert!(compressor_full > 0.0, "the compressor sub-meter is active");
+        let electric_ratio = electric_half / electric_full.max(1e-9);
+        assert!(
+            (electric_ratio - 0.5).abs() < 1e-6,
+            "load fraction 0.5 halves the room AC meter: \
+             full={electric_full:.1} W, half={electric_half:.1} W, ratio={electric_ratio:.6}"
+        );
+        let compressor_ratio = compressor_half / compressor_full;
+        assert!(
+            (compressor_ratio - 0.5).abs() < 1e-6,
+            "load fraction 0.5 halves the room AC compressor sub-meter: \
+             full={compressor_full:.4} kW, half={compressor_half:.4} kW, \
+             ratio={compressor_ratio:.6}"
+        );
+        let sensible_ratio = sensible_half / sensible_full.min(-1e-9);
+        assert!(
+            (sensible_ratio - 1.0).abs() < 1e-6,
+            "load fraction 0.5 leaves the room AC sensible zone delivery unscaled (D-035): \
+             full={sensible_full:.1} W, half={sensible_half:.1} W, ratio={sensible_ratio:.6}"
+        );
+        let latent_ratio = latent_half / latent_full.min(-1e-9);
+        assert!(
+            (latent_ratio - 1.0).abs() < 1e-6,
+            "load fraction 0.5 leaves the room AC latent zone delivery unscaled (D-035): \
+             full={latent_full:.1} W, half={latent_half:.1} W, ratio={latent_ratio:.6}"
+        );
     }
 
     /// Grid outage (de-energized bus): the compressor/blower have no supply,
@@ -5613,6 +5684,7 @@ mod tests {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -6289,6 +6361,7 @@ mod tests {
                 plf_min: None,
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -8766,6 +8839,7 @@ mod ideal_capacity_tests {
                 plf_min: None,
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -8834,6 +8908,7 @@ mod ideal_capacity_tests {
                 plf_min: None,
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -8932,6 +9007,7 @@ mod ideal_capacity_tests {
                 plf_min: None,
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -9276,6 +9352,7 @@ mod defaults_tests {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -9585,6 +9662,7 @@ mod speed_selection_parity_tests {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -9632,6 +9710,7 @@ mod speed_selection_parity_tests {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();
@@ -9682,6 +9761,7 @@ mod speed_selection_parity_tests {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                fraction_load_served: None,
             },
         )
         .unwrap();

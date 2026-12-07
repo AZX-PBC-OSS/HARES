@@ -354,6 +354,98 @@ mod tests {
         );
     }
 
+    /// A class publishes a load-fraction override field as a unitless number
+    /// with inclusive `[0.0, 1.0]` bounds, matching the fail-closed runtime check.
+    fn assert_publishes_unitless_fraction_bounds(
+        schema: &InputSchema,
+        class_name: &str,
+        field_name: &str,
+    ) {
+        let class = schema
+            .override_classes
+            .iter()
+            .find(|class| class.name == class_name)
+            .unwrap_or_else(|| panic!("class '{class_name}' is published"));
+        let field = class
+            .fields
+            .iter()
+            .find(|field| field.name == field_name)
+            .unwrap_or_else(|| panic!("class '{class_name}' publishes {field_name}"));
+        assert_eq!(
+            field.value_type,
+            hares_types::ValueType::Number,
+            "class '{class_name}' publishes a numeric {field_name}"
+        );
+        assert_eq!(
+            field.unit, None,
+            "class '{class_name}' publishes a unitless {field_name}"
+        );
+        let bounds = field
+            .bounds
+            .unwrap_or_else(|| panic!("class '{class_name}' publishes bounds on {field_name}"));
+        assert_eq!(bounds.min, Some(0.0), "class '{class_name}' {field_name}");
+        assert_eq!(bounds.max, Some(1.0), "class '{class_name}' {field_name}");
+        assert!(!bounds.min_exclusive, "class '{class_name}' {field_name}");
+        assert!(!bounds.max_exclusive, "class '{class_name}' {field_name}");
+    }
+
+    /// The symmetric heating classes publish the load-fraction override with
+    /// inclusive `[0.0, 1.0]` bounds, matching the fail-closed runtime check.
+    #[test]
+    fn heating_load_fraction_overrides_publish_inclusive_bounds() {
+        let schema = schema();
+        for class_name in [
+            "Gas Furnace",
+            "Electric Furnace",
+            "Gas Boiler",
+            "Electric Boiler",
+            "Electric Baseboard",
+        ] {
+            assert_publishes_unitless_fraction_bounds(&schema, class_name, "fraction_load_served");
+        }
+    }
+
+    /// The cooling classes publish the load-fraction override with inclusive
+    /// `[0.0, 1.0]` bounds, so the central AC and the room AC agree on the
+    /// shape their override accepts.
+    #[test]
+    fn cooling_load_fraction_overrides_publish_inclusive_bounds() {
+        let schema = schema();
+        for class_name in ["Air Conditioner", "Room AC"] {
+            assert_publishes_unitless_fraction_bounds(&schema, class_name, "fraction_load_served");
+        }
+    }
+
+    /// Heat pump and ideal HVAC classes publish inclusive `[0.0, 1.0]` bounds
+    /// on both heating and cooling load-fraction overrides, matching the
+    /// fail-closed runtime check.
+    #[test]
+    fn dual_axis_hvac_load_fraction_overrides_publish_inclusive_bounds() {
+        let schema = schema();
+        for class_name in [
+            "Ideal HVAC",
+            "ASHP Heater",
+            "ASHP Cooler",
+            "MSHP Heater",
+            "MSHP Cooler",
+            "GSHP Heater",
+            "GSHP Cooler",
+            "WSHP Heater",
+            "WSHP Cooler",
+        ] {
+            assert_publishes_unitless_fraction_bounds(
+                &schema,
+                class_name,
+                "fraction_heating_load_served",
+            );
+            assert_publishes_unitless_fraction_bounds(
+                &schema,
+                class_name,
+                "fraction_cooling_load_served",
+            );
+        }
+    }
+
     /// The unit tokens a field name's suffix forbids in its description:
     /// the suffix names the field's unit (the SI rename made the names
     /// true), so a description claiming another scaled or

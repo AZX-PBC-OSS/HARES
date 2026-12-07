@@ -347,6 +347,7 @@ fn gas_furnace_energy_balance() {
             equipment_id: None,
             zone_id: Some(1),
             afue: FUEL_EFFICIENCY,
+            fraction_load_served: None,
             capacity_w: RATED_CAPACITY_W,
             number_of_speeds: 1,
             fan_power_w: Some(FAN_POWER_W),
@@ -425,6 +426,7 @@ fn gas_furnace_fuel_independent_of_duct_dse() {
                 equipment_id: None,
                 zone_id: Some(1),
                 afue: 0.80,
+                fraction_load_served: None,
                 capacity_w: 10_000.0,
                 number_of_speeds: 1,
                 fan_power_w: Some(0.0),
@@ -489,6 +491,7 @@ fn electric_baseboard_cop_is_unity() {
             zone_id: Some(1),
             capacity_w: 3_000.0,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         },
     )
@@ -999,6 +1002,7 @@ fn furnace_thermostat_off_above_setpoint() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -1352,7 +1356,7 @@ fn ac_coil_sensible_and_fan_heat_telemetry_present() {
 
     let tel = eq.telemetry();
 
-    // These keys must exist (ticket 005 requirement). Currently absent → test fails.
+    // These keys must exist; the lookups below fail loudly when one is absent.
     let coil_sens = tel
         .get("coil_sensible_cooling_w")
         .expect("coil_sensible_cooling_w telemetry key missing from AirConditioner");
@@ -1541,6 +1545,7 @@ fn gas_furnace_first_law_thermal_less_than_fuel() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 15_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -1609,6 +1614,7 @@ fn gas_furnace_dse_multi_zone_energy_conservation() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -1673,6 +1679,7 @@ fn gas_furnace_zone_2_routes_heat_to_zone_2_not_zone_1() {
             equipment_id: None,
             zone_id: Some(2),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -1741,6 +1748,7 @@ fn hvac_default_deadband_matrix_matches_ochre_thresholds() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),

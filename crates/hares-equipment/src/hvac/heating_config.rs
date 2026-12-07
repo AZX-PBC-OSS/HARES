@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::EquipmentTypedConfig;
 
 pub use super::core_config::DuctConfig;
+use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
+use super::core_config::validate_load_fraction;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,12 @@ pub struct GasFurnaceConfig {
     pub capacity_w: f64,
     /// Required; resolver errors if absent.
     pub afue: f64,
+    /// Fraction of the heating load this unit serves, sourced from HPXML
+    /// `FractionHeatLoadServed`; absent means the whole load. Equipment
+    /// initialization validates it fail-closed and applies it as the runtime
+    /// `space_fraction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
     #[serde(default = "default_one")]
@@ -66,6 +74,7 @@ impl Default for GasFurnaceConfig {
             zone_id: None,
             capacity_w: 0.0,
             afue: 0.80,
+            fraction_load_served: None,
             fan_power_w: None,
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
@@ -96,6 +105,11 @@ impl GasFurnaceConfig {
                 self.afue
             )));
         }
+        validate_load_fraction(
+            "GasFurnaceConfig",
+            "fraction_load_served",
+            self.fraction_load_served,
+        )?;
         Ok(())
     }
 }
@@ -110,6 +124,12 @@ pub struct ElectricFurnaceConfig {
     /// Electric input ratio [W/W] = electric input power divided by delivered
     /// thermal output. Unity is ideal resistive conversion.
     pub eir: f64,
+    /// Fraction of the heating load this unit serves, sourced from HPXML
+    /// `FractionHeatLoadServed`; absent means the whole load. Equipment
+    /// initialization validates it fail-closed and applies it as the runtime
+    /// `space_fraction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
     #[serde(default = "default_one")]
@@ -132,6 +152,7 @@ impl Default for ElectricFurnaceConfig {
             zone_id: None,
             capacity_w: 0.0,
             eir: 1.0,
+            fraction_load_served: None,
             fan_power_w: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
@@ -150,6 +171,12 @@ pub struct GasBoilerConfig {
     pub capacity_w: f64,
     /// Required; resolver errors if absent.
     pub afue: f64,
+    /// Fraction of the heating load this unit serves, sourced from HPXML
+    /// `FractionHeatLoadServed`; absent means the whole load. Equipment
+    /// initialization validates it fail-closed and applies it as the runtime
+    /// `space_fraction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_load_served: Option<f64>,
     /// Hydronic loop design flow rate [kg/s]. Default 0.5 kg/s (~8 gpm),
     /// an engineering estimate from ASHRAE HVAC Systems and Equipment Ch.13
     /// residential hydronic sizing conventions (historical US standard:
@@ -211,6 +238,7 @@ impl Default for GasBoilerConfig {
             loop_id: None,
             capacity_w: 0.0,
             afue: 0.80,
+            fraction_load_served: None,
             flow_rate_kg_s: default_flow_rate_kg_s(),
             return_temp_c: default_return_temp_c(),
             fluid_type: default_fluid_type(),
@@ -267,6 +295,11 @@ impl GasBoilerConfig {
                 self.flue_loss_fraction
             )));
         }
+        validate_load_fraction(
+            "GasBoilerConfig",
+            "fraction_load_served",
+            self.fraction_load_served,
+        )?;
         Ok(())
     }
 }
@@ -282,6 +315,12 @@ pub struct ElectricBoilerConfig {
     /// Electric input ratio [W/W] = electric input power divided by delivered
     /// thermal output. Unity is ideal resistive conversion.
     pub eir: f64,
+    /// Fraction of the heating load this unit serves, sourced from HPXML
+    /// `FractionHeatLoadServed`; absent means the whole load. Equipment
+    /// initialization validates it fail-closed and applies it as the runtime
+    /// `space_fraction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_load_served: Option<f64>,
     /// Hydronic loop design flow rate [kg/s]. Default 0.5 kg/s (~8 gpm),
     /// an engineering estimate from ASHRAE HVAC Systems and Equipment Ch.13
     /// residential hydronic sizing conventions (historical US standard:
@@ -321,6 +360,7 @@ impl Default for ElectricBoilerConfig {
             loop_id: None,
             capacity_w: 0.0,
             eir: 1.0,
+            fraction_load_served: None,
             flow_rate_kg_s: default_flow_rate_kg_s(),
             return_temp_c: default_return_temp_c(),
             fluid_type: default_fluid_type(),
@@ -341,6 +381,12 @@ pub struct ElectricBaseboardConfig {
     /// Electric input ratio [W/W] = electric input power divided by delivered
     /// thermal output. Unity is ideal resistive conversion.
     pub eir: f64,
+    /// Fraction of the heating load this unit serves, sourced from HPXML
+    /// `FractionHeatLoadServed`; absent means the whole load. Equipment
+    /// initialization validates it fail-closed and applies it as the runtime
+    /// `space_fraction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fraction_load_served: Option<f64>,
     #[serde(default)]
     pub setpoint: HvacSetpointConfig,
 }
@@ -358,6 +404,7 @@ impl Default for ElectricBaseboardConfig {
             zone_id: None,
             capacity_w: 0.0,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         }
     }
@@ -459,6 +506,14 @@ impl hares_types::DescribeFields for GasFurnaceConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
         crate::describe_fields::field_schemas::<Self>(&[
             (
+                "fraction_load_served",
+                hares_types::FieldMeta {
+                    description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
+                    ..Default::default()
+                },
+            ),
+            (
                 "equipment_id",
                 hares_types::FieldMeta {
                     description: Some("the explicit equipment id the assembly assigns"),
@@ -539,6 +594,14 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
         crate::describe_fields::field_schemas::<Self>(&[
             (
+                "fraction_load_served",
+                hares_types::FieldMeta {
+                    description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
+                    ..Default::default()
+                },
+            ),
+            (
                 "equipment_id",
                 hares_types::FieldMeta {
                     description: Some("the explicit equipment id the assembly assigns"),
@@ -602,6 +665,14 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
 impl hares_types::DescribeFields for GasBoilerConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
         crate::describe_fields::field_schemas::<Self>(&[
+            (
+                "fraction_load_served",
+                hares_types::FieldMeta {
+                    description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
+                    ..Default::default()
+                },
+            ),
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -707,6 +778,14 @@ impl hares_types::DescribeFields for ElectricBoilerConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
         crate::describe_fields::field_schemas::<Self>(&[
             (
+                "fraction_load_served",
+                hares_types::FieldMeta {
+                    description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
+                    ..Default::default()
+                },
+            ),
+            (
                 "equipment_id",
                 hares_types::FieldMeta {
                     description: Some("the explicit equipment id the assembly assigns"),
@@ -791,6 +870,14 @@ impl hares_types::DescribeFields for ElectricBoilerConfig {
 impl hares_types::DescribeFields for ElectricBaseboardConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
         crate::describe_fields::field_schemas::<Self>(&[
+            (
+                "fraction_load_served",
+                hares_types::FieldMeta {
+                    description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
+                    ..Default::default()
+                },
+            ),
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -901,6 +988,7 @@ impl hares_types::DescribeFields for IdealHvacConfig {
                 "fraction_heating_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the heating load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -908,6 +996,7 @@ impl hares_types::DescribeFields for IdealHvacConfig {
                 "fraction_cooling_load_served",
                 hares_types::FieldMeta {
                     description: Some("the fraction of the cooling load the equipment serves"),
+                    bounds: LOAD_FRACTION_BOUNDS,
                     ..Default::default()
                 },
             ),
@@ -1304,6 +1393,136 @@ mod tests {
             cfg.return_temp_c >= 70.0,
             "ElectricBoilerConfig default return temp must be >= 70 °C, got {}",
             cfg.return_temp_c
+        );
+    }
+
+    /// The two combustion heating configs with a `validate()` method reject a
+    /// non-finite or out-of-range load fraction fail-closed and name the
+    /// field, while absent and the inclusive endpoints stay valid.
+    #[test]
+    fn combustion_heating_configs_validate_load_fraction() {
+        use hares_types::HaresError;
+        for fraction in [-0.1_f64, 1.1, f64::NAN, f64::INFINITY] {
+            let furnace = GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fraction_load_served: Some(fraction),
+                ..GasFurnaceConfig::default()
+            };
+            let err = furnace
+                .validate()
+                .expect_err("an out-of-range GasFurnaceConfig fraction is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("fraction_load_served"),
+                "the error names the field: {err}"
+            );
+
+            let boiler = GasBoilerConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fraction_load_served: Some(fraction),
+                ..GasBoilerConfig::default()
+            };
+            let err = boiler
+                .validate()
+                .expect_err("an out-of-range GasBoilerConfig fraction is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("fraction_load_served"),
+                "the error names the field: {err}"
+            );
+        }
+
+        for fraction in [None, Some(0.0), Some(0.5), Some(1.0)] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fraction_load_served: fraction,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("GasFurnaceConfig fraction {fraction:?} must be valid: {e}")
+            });
+            GasBoilerConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fraction_load_served: fraction,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasBoilerConfig fraction {fraction:?} must be valid: {e}"));
+        }
+    }
+
+    /// Every heating config omits an absent load fraction from its serialised
+    /// form and round-trips a present one, so the HPXML-derived value reaches
+    /// the runtime `space_fraction` without a spurious `null` between them.
+    #[test]
+    fn heating_configs_round_trip_the_load_fraction() {
+        fn assert_fraction<T>(absent: T, present: T)
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            let absent_value = serde_json::to_value(&absent).expect("serialize");
+            assert!(
+                absent_value.get("fraction_load_served").is_none(),
+                "an absent fraction is omitted: {absent_value}"
+            );
+            let recovered_absent: T =
+                serde_json::from_value(absent_value).expect("deserialize an absent fraction");
+            assert_eq!(recovered_absent, absent);
+            let present_value = serde_json::to_value(&present).expect("serialize");
+            assert_eq!(
+                present_value
+                    .get("fraction_load_served")
+                    .and_then(serde_json::Value::as_f64),
+                Some(0.5),
+                "a present fraction is serialised: {present_value}"
+            );
+            let recovered: T = serde_json::from_value(present_value.clone()).expect("deserialize");
+            assert_eq!(recovered, present);
+            assert_eq!(
+                serde_json::to_value(&recovered).expect("reserialize"),
+                present_value
+            );
+        }
+
+        assert_fraction(
+            GasFurnaceConfig::default(),
+            GasFurnaceConfig {
+                fraction_load_served: Some(0.5),
+                ..GasFurnaceConfig::default()
+            },
+        );
+        assert_fraction(
+            ElectricFurnaceConfig::default(),
+            ElectricFurnaceConfig {
+                fraction_load_served: Some(0.5),
+                ..ElectricFurnaceConfig::default()
+            },
+        );
+        assert_fraction(
+            GasBoilerConfig::default(),
+            GasBoilerConfig {
+                fraction_load_served: Some(0.5),
+                ..GasBoilerConfig::default()
+            },
+        );
+        assert_fraction(
+            ElectricBoilerConfig::default(),
+            ElectricBoilerConfig {
+                fraction_load_served: Some(0.5),
+                ..ElectricBoilerConfig::default()
+            },
+        );
+        assert_fraction(
+            ElectricBaseboardConfig::default(),
+            ElectricBaseboardConfig {
+                fraction_load_served: Some(0.5),
+                ..ElectricBaseboardConfig::default()
+            },
         );
     }
 }

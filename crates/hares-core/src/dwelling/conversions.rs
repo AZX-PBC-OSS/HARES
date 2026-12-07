@@ -2576,6 +2576,7 @@ mod tests {
             zone_id: Some(1),
             capacity_w: 12_000.0,
             afue: 0.82,
+            fraction_load_served: None,
             fan_power_w: Some(350.0),
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
@@ -2645,6 +2646,153 @@ mod tests {
 
         assert!((cfg.afue - 0.96).abs() < 1e-12);
         assert!((cfg.capacity_w - 12_000.0).abs() < 1e-12);
+    }
+
+    /// A non-default load-fraction override on each symmetric heating class
+    /// reaches the equipment and scales the output its runtime publishes.
+    #[test]
+    fn heating_load_fraction_overrides_scale_runtime_output() {
+        let registry = hares_equipment::EquipmentRegistry::new();
+        for class in [
+            "Gas Furnace",
+            "Electric Furnace",
+            "Gas Boiler",
+            "Electric Boiler",
+            "Electric Baseboard",
+        ] {
+            let spec = crate::input_schema::sample_spec(class)
+                .unwrap_or_else(|| panic!("{class} has a sample spec"));
+            let overrides = json!({
+                (class): {
+                    "fraction_load_served": 0.5,
+                    "zone_id": 1,
+                }
+            });
+            let merged = merged_equipment_config(&spec, &overrides)
+                .unwrap_or_else(|err| panic!("{class} accepts its load-fraction override: {err}"));
+            let capacity_w = match &merged.payload {
+                ConfigPayload::Typed { data, .. } => data
+                    .get("capacity_w")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| panic!("{class} carries its rated capacity")),
+                ConfigPayload::Raw { .. } => panic!("{class} keeps a typed payload"),
+            };
+            let mut equipment = registry
+                .create(class, merged.clone())
+                .unwrap_or_else(|err| panic!("{class} constructs: {err}"));
+            let mut env = env_with_humidity_zone(1, 0.008);
+            env.zones[0].temperature_c = 18.0;
+            equipment
+                .init(&merged, &env)
+                .unwrap_or_else(|err| panic!("{class} initializes: {err}"));
+            equipment.update_control(&env);
+            let mut ports = hares_types::PortSlots::from_declarations(equipment.ports());
+            equipment
+                .step(&env, std::time::Duration::from_secs(60), &mut ports)
+                .unwrap_or_else(|err| panic!("{class} steps: {err}"));
+            let thermal_output_w = equipment
+                .core_output()
+                .flows
+                .thermal_output_w
+                .unwrap_or_else(|| panic!("{class} publishes thermal output"));
+            assert!(
+                (thermal_output_w - capacity_w * 0.5).abs() < 1e-6,
+                "{class}: the 0.5 override must halve runtime thermal output: \
+                 capacity={capacity_w}, output={thermal_output_w}"
+            );
+        }
+    }
+
+    /// A non-default load-fraction override on the room AC reaches the
+    /// equipment and scales the electric meter it publishes. The zone
+    /// delivery is not scaled (the cooling-side asymmetry the divergence
+    /// records), so the meter is the observable the override governs.
+    #[test]
+    fn room_ac_load_fraction_override_scales_runtime_metering() {
+        let registry = hares_equipment::EquipmentRegistry::new();
+        let spec = crate::input_schema::sample_spec("Room AC").expect("Room AC has a sample spec");
+        let run = |fraction: f64| -> f64 {
+            let overrides = json!({
+                "Room AC": {
+                    "fraction_load_served": fraction,
+                    "zone_id": 1,
+                }
+            });
+            let merged = merged_equipment_config(&spec, &overrides)
+                .unwrap_or_else(|err| panic!("Room AC accepts its load-fraction override: {err}"));
+            let mut equipment = registry
+                .create("Room AC", merged.clone())
+                .expect("Room AC constructs");
+            let mut env = env_with_humidity_zone(1, 0.008);
+            env.zones[0].temperature_c = 28.0;
+            equipment.init(&merged, &env).expect("Room AC initializes");
+            equipment.update_control(&env);
+            let mut ports = hares_types::PortSlots::from_declarations(equipment.ports());
+            equipment
+                .step(&env, std::time::Duration::from_secs(60), &mut ports)
+                .expect("Room AC steps");
+            equipment
+                .core_output()
+                .flows
+                .electric_w
+                .map(|power| power.net_consumption_w())
+                .expect("Room AC publishes electric power")
+        };
+
+        let full = run(1.0);
+        let half = run(0.5);
+        assert!(full > 0.0, "the room AC draws power at fraction 1.0");
+        let ratio = half / full;
+        assert!(
+            (ratio - 0.5).abs() < 1e-6,
+            "the 0.5 override must halve the room AC meter: full={full}, half={half}"
+        );
+    }
+
+    /// An out-of-bounds `fraction_load_served` override fails closed at
+    /// equipment initialization for every newly enabled class, naming the
+    /// fraction field, rather than being clamped into range.
+    #[test]
+    fn out_of_bounds_load_fraction_override_fails_equipment_initialization() {
+        let registry = hares_equipment::EquipmentRegistry::new();
+        for class in [
+            "Gas Furnace",
+            "Electric Furnace",
+            "Gas Boiler",
+            "Electric Boiler",
+            "Electric Baseboard",
+            "Room AC",
+        ] {
+            let spec = crate::input_schema::sample_spec(class)
+                .unwrap_or_else(|| panic!("{class} has a sample spec"));
+            for bad in [-0.1, 1.1] {
+                let overrides = json!({
+                    (class): {
+                        "fraction_load_served": bad,
+                        "zone_id": 1,
+                    }
+                });
+                let merged = merged_equipment_config(&spec, &overrides).unwrap_or_else(|err| {
+                    panic!("{class}: a numeric fraction override merges: {err}")
+                });
+                let mut equipment = registry
+                    .create(class, merged.clone())
+                    .unwrap_or_else(|err| panic!("{class} constructs: {err}"));
+                let mut env = env_with_humidity_zone(1, 0.008);
+                env.zones[0].temperature_c = if class == "Room AC" { 28.0 } else { 18.0 };
+                let err = equipment
+                    .init(&merged, &env)
+                    .expect_err("an out-of-bounds fraction must fail initialization");
+                assert!(
+                    matches!(err, HaresError::Equipment(_)),
+                    "{class}: expected HaresError::Equipment for {bad}, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("fraction_load_served"),
+                    "{class}: the rejection names the fraction field: {err}"
+                );
+            }
+        }
     }
 
     fn ideal_hvac_spec() -> hares_input::EquipmentSpec {
@@ -3538,6 +3686,7 @@ mod tests {
             zone_id: Some(1),
             capacity_w: 12_000.0,
             afue: 0.82,
+            fraction_load_served: None,
             fan_power_w: Some(350.0),
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
@@ -4522,7 +4671,7 @@ mod tests {
     }
 
     /// SteelFrame without framing factor on the LUT-miss path must error.
-    /// Regression for ticket 051 Defect 2: ASHRAE HoF 2021 Ch. 27 requires
+    /// ASHRAE HoF 2021 Ch. 27 requires
     /// the zone method for metal framing. When no <StudSpacing>, <StudWidth>,
     /// <FramingFactor>, or LUT match is available, the boundary must fail
     /// loudly rather than silently applying the softwood parallel-path formula.

@@ -128,6 +128,7 @@ fn gas_furnace_config(name: &str) -> EquipmentConfig {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -148,6 +149,7 @@ fn electric_furnace_config(name: &str) -> EquipmentConfig {
             equipment_id: None,
             zone_id: Some(1),
             eir: 1.0,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -167,6 +169,7 @@ fn electric_boiler_config(name: &str) -> EquipmentConfig {
             zone_id: Some(1),
             loop_id: Some(1),
             eir: 1.0,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             flow_rate_kg_s: 0.5,
             return_temp_c: 40.0,
@@ -188,6 +191,7 @@ fn electric_baseboard_config(name: &str) -> EquipmentConfig {
             zone_id: Some(1),
             capacity_w: 3_000.0,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         },
     )
@@ -423,6 +427,7 @@ fn gas_furnace_consumes_gas_fuel() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.8,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(400.0),
@@ -709,6 +714,7 @@ fn baseboard_electric_resistance_cop_unity() {
             zone_id: Some(1),
             capacity_w: 3_000.0,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         },
     )
@@ -908,6 +914,7 @@ fn electric_resistance_heaters_use_eir_as_input_ratio() {
             equipment_id: None,
             zone_id: Some(1),
             eir: EIR,
+            fraction_load_served: None,
             capacity_w: THERMAL_OUTPUT_W,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -924,6 +931,7 @@ fn electric_resistance_heaters_use_eir_as_input_ratio() {
             zone_id: Some(1),
             loop_id: Some(1),
             eir: EIR,
+            fraction_load_served: None,
             capacity_w: THERMAL_OUTPUT_W,
             flow_rate_kg_s: 0.5,
             return_temp_c: 40.0,
@@ -1087,6 +1095,7 @@ fn simple_heaters_ideal_capacity_scales_output() {
                     zone_id: Some(1),
                     capacity_w: 3_000.0,
                     eir: 1.0,
+                    fraction_load_served: None,
                     setpoint: HvacSetpointConfig::default(),
                 },
             )
@@ -1101,6 +1110,7 @@ fn simple_heaters_ideal_capacity_scales_output() {
             zone_id: Some(1),
             capacity_w: 3_000.0,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         },
     )
@@ -1880,12 +1890,11 @@ fn auto_mode_selects_ideal_at_5min_timestep() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression tests for ticket 006 — FSM behavioral equivalence
+// Regression tests for FSM behavioral equivalence
 //
 // These tests pin the behavioral equivalence between the HvacEquipment and
 // IdealHvac thermostat FSM copies. If one copy is changed without updating the
-// other — the exact DRY risk described in the sub-struct decomposition ticket — one of these tests will
-// catch the divergence.
+// other, one of these tests catches the divergence.
 //
 // The tests are intentionally structured as parallel checks on both code paths
 // for the same input conditions. They will continue to pass after the
@@ -1989,6 +1998,7 @@ fn fsm_both_paths_respect_min_cycle_time_lockout() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -3633,6 +3643,7 @@ fn update_mode_heating_to_deadband_transition() {
             equipment_id: None,
             zone_id: Some(1),
             afue: 0.80,
+            fraction_load_served: None,
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -4318,37 +4329,18 @@ fn ideal_hvac_exposes_setpoint_chain_in_telemetry() {
 }
 
 // ---------------------------------------------------------------------------
-// space_fraction thermal-port scaling audit
+// Symmetric heater load-fraction scaling at the default fraction
 //
-// The audit claims that furnace, baseboard, AC, and heat-pump heater all fail
-// to scale the thermal port by `space_fraction`, breaking the energy balance
-// between the electrical draw (which IS scaled) and the thermal delivery.
-//
-// HOWEVER: the OCHRE source (HVAC.py lines 556–561) contains an explicit
-// comment: "reduce delivered heat (only for results) and power output based on
-// space fraction — Note: sensible/latent gains to envelope are not updated."
-// OCHRE's `add_gains_to_zone` (line 563) uses the *unscaled* `sensible_gain`
-// field. This means OCHRE itself does NOT scale thermal contributions to the
-// zone by space_fraction — the field only adjusts *power reporting* metrics.
-//
-// These tests document the current (unscaled) thermal-port behavior and will
-// PASS if HARES intentionally matches OCHRE's architecture (no scaling) or
-// FAIL if thermal-port scaling by space_fraction is implemented.  They serve as a
-// change-detector: any modification to space_fraction handling will break them,
-// forcing a deliberate review.
+// The gas and electric furnaces and the electric baseboard scale their
+// delivered heat and their metered draw together by the runtime
+// `space_fraction` (D-036). These tests pin the default-fraction baseline:
+// the thermal port equals the rated capacity and the electrical port equals
+// capacity * EIR. The partial-fraction scaling itself is covered in
+// `furnace.rs` and `baseboard.rs`.
 // ---------------------------------------------------------------------------
 
-/// Verify that electric furnace thermal port equals gross rated capacity at
-/// space_fraction=1.0 (default), and that the electrical port also equals the
-/// rated value. This documents the baseline needed for the claim that
-/// the thermal port is not scaled by space_fraction.
-///
-/// NOTE: ElectricFurnaceConfig has no `fraction_heating_load_served` field, so
-/// space_fraction < 1.0 is not configurable in this test (the config structs
-/// for furnace/baseboard lack that field). The audit finding is that OCHRE
-/// itself explicitly does NOT scale thermal-zone contributions by
-/// space_fraction (HVAC.py lines 556–561 comment: "sensible/latent gains to
-/// envelope are not updated"). See the space_fraction scaling audit for full analysis.
+/// At the default load fraction (1.0) an electric furnace's thermal port
+/// equals its rated capacity and its electrical port equals capacity * EIR.
 #[test]
 fn furnace_thermal_port_equals_rated_capacity_at_sf1() {
     const CAPACITY_W: f64 = 10_000.0;
@@ -4361,6 +4353,7 @@ fn furnace_thermal_port_equals_rated_capacity_at_sf1() {
             equipment_id: None,
             zone_id: Some(1),
             eir: EIR,
+            fraction_load_served: None,
             capacity_w: CAPACITY_W,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
@@ -4395,14 +4388,8 @@ fn furnace_thermal_port_equals_rated_capacity_at_sf1() {
     );
 }
 
-/// Verify that electric baseboard thermal port equals gross rated capacity at
-/// space_fraction=1.0, while electrical is scaled by EIR * space_fraction.
-/// At space_fraction=1.0 these should be equal (for EIR=1.0).
-///
-/// NOTE: ElectricBaseboardConfig has no `fraction_heating_load_served` field.
-/// The audit finding is that OCHRE itself explicitly does NOT scale
-/// thermal-zone gains by space_fraction (HVAC.py lines 556–561). See
-/// the space_fraction scaling audit for the full analysis and legitimacy verdict.
+/// At the default load fraction (1.0) an electric baseboard's thermal port
+/// equals its rated capacity and its electrical port equals capacity (EIR 1.0).
 #[test]
 fn baseboard_thermal_port_equals_rated_capacity_at_sf1() {
     const CAPACITY_W: f64 = 3_000.0;
@@ -4415,6 +4402,7 @@ fn baseboard_thermal_port_equals_rated_capacity_at_sf1() {
             zone_id: Some(1),
             capacity_w: CAPACITY_W,
             eir: 1.0,
+            fraction_load_served: None,
             setpoint: HvacSetpointConfig::default(),
         },
     )
@@ -4445,33 +4433,16 @@ fn baseboard_thermal_port_equals_rated_capacity_at_sf1() {
 }
 
 // ---------------------------------------------------------------------------
-// AC sensible/latent thermal port space_fraction audit
+// AC load-fraction asymmetry
 //
-// The audit claims that AirConditioner fails to scale sensible_cooling_w and
-// latent_cooling_w by space_fraction before writing to the thermal port, while
-// the electrical port IS scaled — creating an impossible COP and moisture
-// imbalance.
-//
-// This finding is superseded by the broader space_fraction scaling audit which
-// concluded "Not Legitimate": OCHRE HVAC.py lines 556–566 contain an explicit
-// comment — "reduce delivered heat (only for results) and power output based on
-// space fraction — Note: sensible/latent gains to envelope are not updated" —
-// and its add_gains_to_zone() method writes unscaled sensible_gain and
-// latent_gain to the zone air node.
-//
-// These tests document:
-// (a) AC thermal port behavior with space_fraction=1.0 (baseline).
-// (b) AC thermal port behavior with space_fraction=0.5 — under the current
-//     architecture the thermal port is NOT halved (matching OCHRE's design);
-//     the electrical port IS halved.
-//
-// They serve as change-detectors: if thermal-port scaling by space_fraction is implemented the (b) test
-// will fail, forcing deliberate review.
+// The air conditioner scales its metered electric draw by `space_fraction`
+// while leaving the sensible and latent gains it writes to the zone unscaled
+// (D-035). These tests pin both sides: the default-fraction baseline and the
+// 0.5 split between the halved meter and the unscaled delivery.
 // ---------------------------------------------------------------------------
 
-/// Verify that AC sensible thermal port is strongly negative at sf=1.0 and
-/// that a significant fraction of the rated cooling capacity is delivered.
-/// Baseline for AC sensible/latent space_fraction audit.
+/// At the default load fraction (1.0) the air conditioner's sensible port is
+/// strongly negative and delivers a significant fraction of rated capacity.
 #[test]
 fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
     const CAPACITY_W: f64 = 10_000.0;
@@ -4534,14 +4505,9 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
     );
 }
 
-/// Verify that with fraction_load_served=0.5, the AC electrical port is halved
-/// relative to sf=1.0 (current correct behavior), while the sensible thermal
-/// port is NOT halved (matching OCHRE's architecture: sensible/latent gains to
-/// the zone air node are not scaled by space_fraction — see OCHRE HVAC.py
-/// line 556 comment and add_gains_to_zone() at line 563-566).
-///
-/// If thermal-port scaling by space_fraction is implemented, the assertion on `sensible_ratio` will need to
-/// change to expect ~0.5 rather than ~1.0.
+/// With a 0.5 load fraction the air conditioner's electrical port is halved
+/// relative to 1.0 while the sensible thermal port is not (D-035: the meter
+/// scales, the zone gains do not).
 #[test]
 fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
     let make_ac_cfg = |sf: f64| {
@@ -5206,4 +5172,56 @@ fn a_step_without_its_zone_errors_instead_of_assuming_a_temperature() {
         .step(&env, Duration::from_secs(60), &mut ports_for_zone1())
         .expect_err("the zone temperature is required");
     assert!(err.to_string().contains("not found"), "{err}");
+}
+
+/// Raw custom-equipment configuration reaches the same fail-closed load
+/// fraction check as typed configuration, including when the generic key is
+/// the field that supplied the value.
+#[test]
+fn raw_hvac_init_rejects_invalid_load_fractions() {
+    use hares_equipment::{HvacEquipment, HvacEquipmentType, config::ConfigValue};
+    use hares_types::HaresError;
+
+    for field in ["fraction_heating_load_served", "fraction_load_served"] {
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let config = EquipmentConfig::raw(
+                "custom hvac".to_string(),
+                "Custom HVAC".to_string(),
+                std::collections::HashMap::from([(field.to_string(), ConfigValue::Float(bad))]),
+            );
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+            let err = hvac
+                .init(&config, &env_with_zone_temp(18.0))
+                .expect_err("an invalid raw load fraction must fail initialization");
+            assert!(
+                matches!(err, HaresError::Equipment(_)),
+                "expected an equipment error for {field}={bad}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(field),
+                "the error must name the supplying field {field}, got: {err}"
+            );
+        }
+    }
+}
+
+/// Valid raw fractions are applied rather than merely passing validation.
+#[test]
+fn raw_hvac_init_applies_valid_load_fractions() {
+    use hares_equipment::{HvacEquipment, HvacEquipmentType, config::ConfigValue};
+
+    for fraction in [0.0, 0.5, 1.0] {
+        let config = EquipmentConfig::raw(
+            "custom hvac".to_string(),
+            "Custom HVAC".to_string(),
+            std::collections::HashMap::from([(
+                "fraction_load_served".to_string(),
+                ConfigValue::Float(fraction),
+            )]),
+        );
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.init(&config, &env_with_zone_temp(18.0))
+            .expect("a valid raw load fraction must initialize");
+        assert_eq!(hvac.config.space_fraction, fraction);
+    }
 }

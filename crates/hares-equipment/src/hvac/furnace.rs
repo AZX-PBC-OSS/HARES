@@ -1485,6 +1485,64 @@ mod tests {
         .unwrap()
     }
 
+    /// Run one minute-long step of a gas furnace configured with the given
+    /// HPXML load fraction, returning its telemetry and thermal ports.
+    fn run_gas_furnace_step(fraction_load_served: Option<f64>) -> (GasFurnace, PortSlots) {
+        let cfg = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.80,
+                capacity_w: 10_000.0,
+                fan_power_w: Some(200.0),
+                fraction_load_served,
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let env = env(18.0);
+        let mut eq = GasFurnace::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (eq, ports)
+    }
+
+    /// Run one minute-long step of an electric furnace configured with the
+    /// given HPXML load fraction, returning its telemetry and thermal ports.
+    fn run_electric_furnace_step(
+        fraction_load_served: Option<f64>,
+    ) -> (ElectricFurnace, PortSlots) {
+        let cfg = EquipmentConfig::from_typed(
+            "EF".to_string(),
+            "Electric Furnace".to_string(),
+            ElectricFurnaceConfig {
+                eir: 1.0,
+                capacity_w: 10_000.0,
+                fan_power_w: Some(200.0),
+                fraction_load_served,
+                zone_id: Some(1),
+                ..ElectricFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let env = env(18.0);
+        let mut eq = ElectricFurnace::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        (eq, ports)
+    }
+
     #[test]
     fn a_checkpoint_carrying_an_invalid_band_is_rejected_on_restore() {
         let cfg = ef_config(10_000.0, 1.0);
@@ -2123,6 +2181,101 @@ mod tests {
             (ports.thermal[0].sensible_gain_w - 4_000.0).abs() < 1e-6,
             "IdealCapacity must scale electric-furnace thermal output to commanded value"
         );
+    }
+
+    /// The HPXML-derived load fraction scales a gas furnace's delivered heat,
+    /// fuel input, and blower draw together (D-036's symmetric shape), and a
+    /// zero fraction delivers and meters nothing.
+    #[test]
+    fn gas_furnace_load_fraction_scales_delivery_and_metering() {
+        let (full, full_ports) = run_gas_furnace_step(Some(1.0));
+        let (half, half_ports) = run_gas_furnace_step(Some(0.5));
+        let (zero, zero_ports) = run_gas_furnace_step(Some(0.0));
+
+        for (label, key) in [
+            ("thermal", tk::THERMAL_OUTPUT_W),
+            ("fuel", tk::FUEL_INPUT_W),
+            ("fan", tk::FAN_KW),
+            ("electric", tk::ELECTRIC_KW),
+        ] {
+            let base = full.telemetry().get(key).unwrap();
+            assert!(base > 0.0, "the full-fraction {label} output is positive");
+            let halved = half.telemetry().get(key).unwrap();
+            assert!(
+                (halved - base * 0.5).abs() < 1e-6,
+                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+            );
+            assert_eq!(
+                zero.telemetry().get(key).unwrap(),
+                0.0,
+                "load fraction 0.0 produces no {label} output"
+            );
+        }
+        assert!(
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the thermal port"
+        );
+        assert!(
+            (half_ports.fuel.get(hares_types::FuelType::Gas)
+                - full_ports.fuel.get(hares_types::FuelType::Gas) * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the fuel port"
+        );
+        assert!(
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the electrical port"
+        );
+        assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(zero_ports.fuel.get(hares_types::FuelType::Gas), 0.0);
+        assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
+    }
+
+    /// The HPXML-derived load fraction scales an electric furnace's delivered
+    /// heat, element draw, and blower draw together, and a zero fraction
+    /// delivers and meters nothing.
+    #[test]
+    fn electric_furnace_load_fraction_scales_delivery_and_metering() {
+        let (full, full_ports) = run_electric_furnace_step(Some(1.0));
+        let (half, half_ports) = run_electric_furnace_step(Some(0.5));
+        let (zero, zero_ports) = run_electric_furnace_step(Some(0.0));
+
+        for (label, key) in [
+            ("thermal", tk::THERMAL_OUTPUT_W),
+            ("electric", tk::ELECTRIC_KW),
+            ("fan", tk::FAN_KW),
+        ] {
+            let base = full.telemetry().get(key).unwrap();
+            assert!(base > 0.0, "the full-fraction {label} output is positive");
+            let halved = half.telemetry().get(key).unwrap();
+            assert!(
+                (halved - base * 0.5).abs() < 1e-6,
+                "load fraction 0.5 halves {label} output: {base} -> {halved}"
+            );
+            assert_eq!(
+                zero.telemetry().get(key).unwrap(),
+                0.0,
+                "load fraction 0.0 produces no {label} output"
+            );
+        }
+        assert!(
+            (half_ports.thermal[0].sensible_gain_w - full_ports.thermal[0].sensible_gain_w * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the thermal port"
+        );
+        assert!(
+            (half_ports.electrical.net_active_w() - full_ports.electrical.net_active_w() * 0.5)
+                .abs()
+                < 1e-6,
+            "load fraction 0.5 halves the electrical port"
+        );
+        assert_eq!(zero_ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(zero_ports.electrical.net_active_w(), 0.0);
     }
 
     #[test]
