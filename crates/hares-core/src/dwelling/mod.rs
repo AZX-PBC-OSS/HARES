@@ -6509,9 +6509,9 @@ mod tests {
     use hares_types::ports::{PortContribution, PortSlots};
     use hares_types::{
         ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, EndUse,
-        EquipmentDescriptor, EquipmentId, ExecutionStage, FluidType, FuelType, HealthEvent, LoopId,
-        OperatingMode, PortDeclaration, SCHEDULE_DOMAIN_ID, Telemetry, TelemetryField, ZoneId,
-        ZoneState,
+        EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FluidType,
+        FuelType, HealthEvent, LoopId, OperatingMode, PortDeclaration, SCHEDULE_DOMAIN_ID,
+        Telemetry, TelemetryField, ZoneId, ZoneState,
     };
     use std::borrow::Cow;
     use std::fs;
@@ -18295,87 +18295,150 @@ latent_gain_fraction = 0.08
         );
     }
 
-    /// A multi-speed AC whose requested stage evaluates a curve index beyond
-    /// the configured curve set (four speed stages, one shared cap+EIR
-    /// pair, legitimate at init) is clamped at the hot-path curve lookup;
-    /// the dwelling drains that clamp count into
-    /// `health.curve_index_clamps` once per timestep.
+    /// Equipment that fires a bounded burst of biquadratic curve-index clamps
+    /// on its first step and reports them through the health drain. A shared
+    /// cap+EIR pair broadcasts across every stage without clamping, so no
+    /// valid HVAC configuration reaches the hot-path clamp through the cooling
+    /// unit; the dwelling-level counter's aggregation and policy escalation
+    /// are the subject here, and this drives the counter directly.
+    struct CurveIndexClampEquipment {
+        descriptor: EquipmentDescriptor,
+        hvac: hares_equipment::HvacEquipment,
+        clamps_remaining: u8,
+        telemetry: Telemetry,
+        core_output: CoreOutput,
+    }
+
+    impl CurveIndexClampEquipment {
+        fn new(name: &str) -> Self {
+            let mut hvac = hares_equipment::HvacEquipment::new(
+                hares_equipment::HvacEquipmentType::Other,
+                ZoneId(1),
+            );
+            hvac.config.biquadratic_coeffs = vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+            Self {
+                descriptor: EquipmentDescriptor {
+                    id: EquipmentId(0),
+                    name: name.to_string(),
+                    end_use: EndUse::OTHER,
+                    equipment_type: Cow::Borrowed("CurveIndexClampEquipment"),
+                    zone: Some(ZoneId(1)),
+                    fuel: FuelType::Electric,
+                    stage: ExecutionStage::Independent,
+                    control_capabilities: ControlCapabilities::empty(),
+                    core_capabilities: CoreCapabilities::empty(),
+                    telemetry_fields: vec![],
+                    zone_type: None,
+                },
+                hvac,
+                // Two firings on the first step (the capacity and EIR lookups
+                // the shared-pair broadcast used to clamp), none after: the
+                // per-step drain witness needs a bounded burst, not a
+                // per-step emitter.
+                clamps_remaining: 2,
+                telemetry: Telemetry::default(),
+                core_output: CoreOutput::default(),
+            }
+        }
+    }
+
+    impl Equipment for CurveIndexClampEquipment {
+        fn descriptor(&self) -> &EquipmentDescriptor {
+            &self.descriptor
+        }
+
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            Vec::new()
+        }
+
+        fn rename(&mut self, name: String) {
+            self.descriptor.name = name;
+        }
+
+        fn set_equipment_id(
+            &mut self,
+            id: EquipmentId,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            hares_equipment::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+        }
+
+        fn ports(&self) -> &[PortDeclaration] {
+            &[]
+        }
+
+        fn init(
+            &mut self,
+            _config: &EquipmentConfig,
+            _env: &hares_types::EnvironmentState,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn update_control(&mut self, _env: &hares_types::EnvironmentState) -> OperatingMode {
+            OperatingMode::Off
+        }
+
+        fn step(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _dt: Duration,
+            _ports: &mut PortSlots,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            // One curve configured, one index past it evaluated: the hot-path
+            // lookup clamps to the last same-type curve and counts the firing.
+            while self.clamps_remaining > 0 {
+                let _ = self.hvac.evaluate_biquadratic(4, 20.0, 30.0);
+                self.clamps_remaining -= 1;
+            }
+            Ok(())
+        }
+
+        fn telemetry(&self) -> &Telemetry {
+            &self.telemetry
+        }
+
+        fn core_output(&self) -> &CoreOutput {
+            &self.core_output
+        }
+
+        fn save_state(&self) -> std::result::Result<Vec<u8>, hares_types::HaresError> {
+            Ok(vec![])
+        }
+
+        fn load_state(
+            &mut self,
+            _state: &[u8],
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn apply_signal(
+            &mut self,
+            _signal: &ControlSignal,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn take_health_counts(&mut self) -> EquipmentHealthCounts {
+            EquipmentHealthCounts {
+                curve_index_clamps: self.hvac.take_biquadratic_clamp_count(),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// A curve-index clamp reported by an equipment lands in the dwelling's
+    /// run total; the clamp census drains the same events into its own
+    /// diagnostics-scoped totals. A valid HVAC configuration never clamps, so
+    /// the counter is driven through the clamp-reporting double.
     #[test]
     fn curve_index_clamp_counted() {
-        use hares_equipment::hvac::air_conditioner::AirConditioner;
-        use hares_equipment::{CentralAirConditionerConfig, DuctConfig, HvacSetpointConfig};
-
         let mut dwelling = bestest_dwelling();
-        let config = EquipmentConfig::from_typed(
-            "AC1".to_string(),
-            "Air Conditioner".to_string(),
-            CentralAirConditionerConfig {
-                equipment_id: None,
-                zone_id: Some(1),
-                capacity_w: 8_000.0,
-                eir: 0.33,
-                shr: Some(0.75),
-                number_of_speeds: 4,
-                stage_capacities_w: Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]),
-                stage_eirs: None,
-                stage_shrs: None,
-                fan_power_w: None,
-                fan_power_w_per_cfm: None,
-                setpoint: HvacSetpointConfig {
-                    // The band's minimum, an in-band value that still
-                    // drives the AC to its highest stage against a
-                    // ~20 C zone: the 0 C this placeholder once carried
-                    // is outside the setpoint plausibility band, and the
-                    // init gate refuses it.
-                    cooling_setpoint_c: Some(5.0),
-                    // Cooling alone is named: a heating constant below it
-                    // would be the both-named deadband violation the init
-                    // errors on, and the unnamed heating axis opens the
-                    // gap away from cooling.
-                    heating_setpoint_c: None,
-                    heating_setpoint_source: None,
-                    cooling_setpoint_source: None,
-                },
-                hysteresis_c: Some(1.0),
-                airflow_m3_s_per_w: Some(hares_equipment::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
-                fraction_load_served: None,
-                crankcase_heater_w: None,
-                crankcase_heater_threshold_c: None,
-                crankcase_capacity_curve_coeffs: None,
-                duct: DuctConfig::default(),
-                system_type: None,
-                startup_cd: None,
-                biquadratic_x1_min: None,
-                biquadratic_x1_max: None,
-                biquadratic_x2_min: None,
-                biquadratic_x2_max: None,
-                ff_min: None,
-                ff_max: None,
-                plf_min: None,
-                plf_max: None,
-                capacity_biquadratic_coeffs: None,
-                eir_biquadratic_coeffs: None,
-                eir_plr_coefficients: None,
-                cap_ff_coeffs: None,
-                eir_ff_coeffs: None,
-                charge_defect_ratio: None,
-                min_oat_compressor_cooling_c: None,
-                economizer: None,
-            },
-        )
-        .expect("typed AC config");
-        let mut ac = AirConditioner::new(config.clone());
-        ac.init(&config, &dwelling.latest_env)
-            .expect("init AC with one shared curve pair across three stages");
-        replace_equipment_for_test(&mut dwelling, vec![Box::new(ac)]);
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(CurveIndexClampEquipment::new("AC1"))],
+        );
 
-        // Max cooling demand (the 5 C setpoint, the plausibility band's
-        // minimum, against a ~20 °C zone) drives
-        // the AC to its highest stage, whose curve index (speed 2 → 4)
-        // exceeds the single shared cap+EIR pair. The step itself may fail
-        // the temperature-bounds invariant from the deliberately absurd
-        // one-step cool-down; the health counter is the subject, and it is
-        // drained before the invariant pass.
         let _ = dwelling.run_timestep(false);
 
         assert!(
@@ -18399,81 +18462,21 @@ latent_gain_fraction = 0.08
         );
     }
 
-    /// The multi-timestep drain witness: a dwelling run of three steps
-    /// whose AC clamps its curve index on the step it runs (two
-    /// out-of-bounds curve evaluations at the highest stage, then the
-    /// 5 °C setpoint is satisfied and the AC stays off) drains each
-    /// step's own firings, the per-step census growth reading [2, 0, 0]
-    /// and the run total 2. A drain that took-and-reset only the
-    /// temporary copy `Cell::get()` hands out left the firings on the
-    /// thread tally: steps 2 and 3 fired nothing, yet their drains
-    /// re-merged the stale tally and the run total read 6 - the reviewer's
-    /// probe number, there with one firing per step (drained per-step
-    /// counts [1, 2, 3], total 6 where the truth is 3).
+    /// Three dwelling steps with two curve-index clamps on the first step and
+    /// none afterward produce per-step census growth `[2, 0, 0]` and run total
+    /// two. Each drain must take the thread tally itself, not only the temporary
+    /// copy handed out by `Cell::get()`, or later steps would re-merge history.
     #[cfg(feature = "observe")]
     #[test]
     fn the_census_drains_each_steps_own_clamps() {
-        use hares_equipment::hvac::air_conditioner::AirConditioner;
-        use hares_equipment::{CentralAirConditionerConfig, DuctConfig, HvacSetpointConfig};
-
         let mut dwelling = bestest_dwelling();
-        let config = EquipmentConfig::from_typed(
-            "AC1".to_string(),
-            "Air Conditioner".to_string(),
-            CentralAirConditionerConfig {
-                equipment_id: None,
-                zone_id: Some(1),
-                capacity_w: 8_000.0,
-                eir: 0.33,
-                shr: Some(0.75),
-                number_of_speeds: 4,
-                stage_capacities_w: Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]),
-                stage_eirs: None,
-                stage_shrs: None,
-                fan_power_w: None,
-                fan_power_w_per_cfm: None,
-                setpoint: HvacSetpointConfig {
-                    cooling_setpoint_c: Some(5.0),
-                    heating_setpoint_c: None,
-                    heating_setpoint_source: None,
-                    cooling_setpoint_source: None,
-                },
-                hysteresis_c: Some(1.0),
-                airflow_m3_s_per_w: Some(hares_equipment::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
-                fraction_load_served: None,
-                crankcase_heater_w: None,
-                crankcase_heater_threshold_c: None,
-                crankcase_capacity_curve_coeffs: None,
-                duct: DuctConfig::default(),
-                system_type: None,
-                startup_cd: None,
-                biquadratic_x1_min: None,
-                biquadratic_x1_max: None,
-                biquadratic_x2_min: None,
-                biquadratic_x2_max: None,
-                ff_min: None,
-                ff_max: None,
-                plf_min: None,
-                plf_max: None,
-                capacity_biquadratic_coeffs: None,
-                eir_biquadratic_coeffs: None,
-                eir_plr_coefficients: None,
-                cap_ff_coeffs: None,
-                eir_ff_coeffs: None,
-                charge_defect_ratio: None,
-                min_oat_compressor_cooling_c: None,
-                economizer: None,
-            },
-        )
-        .expect("typed AC config");
-        let mut ac = AirConditioner::new(config.clone());
-        ac.init(&config, &dwelling.latest_env)
-            .expect("init AC with one shared curve pair across three stages");
-        replace_equipment_for_test(&mut dwelling, vec![Box::new(ac)]);
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(CurveIndexClampEquipment::new("AC1"))],
+        );
 
-        // The step itself may fail the temperature-bounds invariant from
-        // the deliberately absurd one-step cool-down; the census drain is
-        // the subject, and it is drained before the invariant pass.
+        // The double fires twice on its first step and nothing after; the
+        // census drain is the subject.
         let mut per_step: Vec<u64> = Vec::new();
         let mut prev = 0;
         for _ in 0..3 {
@@ -19438,73 +19441,12 @@ occupancy = 1.0
     /// fails naming the equipment whose curve lookup was clamped.
     #[test]
     fn strict_policy_escalates_curve_index_clamps_naming_the_equipment() {
-        use hares_equipment::hvac::air_conditioner::AirConditioner;
-        use hares_equipment::{CentralAirConditionerConfig, DuctConfig, HvacSetpointConfig};
-
         let mut dwelling = bestest_dwelling();
         dwelling.sim_config.health_policy = hares_input::HealthPolicy::strict();
-        let config = EquipmentConfig::from_typed(
-            "AC1".to_string(),
-            "Air Conditioner".to_string(),
-            CentralAirConditionerConfig {
-                equipment_id: None,
-                zone_id: Some(1),
-                capacity_w: 8_000.0,
-                eir: 0.33,
-                shr: Some(0.75),
-                number_of_speeds: 4,
-                stage_capacities_w: Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]),
-                stage_eirs: None,
-                stage_shrs: None,
-                fan_power_w: None,
-                fan_power_w_per_cfm: None,
-                setpoint: HvacSetpointConfig {
-                    // The band's minimum, an in-band value that still
-                    // drives the AC to its highest stage against a
-                    // ~20 C zone: the 0 C this placeholder once carried
-                    // is outside the setpoint plausibility band, and the
-                    // init gate refuses it.
-                    cooling_setpoint_c: Some(5.0),
-                    // Cooling alone is named: a heating constant below it
-                    // would be the both-named deadband violation the init
-                    // errors on, and the unnamed heating axis opens the
-                    // gap away from cooling.
-                    heating_setpoint_c: None,
-                    heating_setpoint_source: None,
-                    cooling_setpoint_source: None,
-                },
-                hysteresis_c: Some(1.0),
-                airflow_m3_s_per_w: Some(hares_equipment::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
-                fraction_load_served: None,
-                crankcase_heater_w: None,
-                crankcase_heater_threshold_c: None,
-                crankcase_capacity_curve_coeffs: None,
-                duct: DuctConfig::default(),
-                system_type: None,
-                startup_cd: None,
-                biquadratic_x1_min: None,
-                biquadratic_x1_max: None,
-                biquadratic_x2_min: None,
-                biquadratic_x2_max: None,
-                ff_min: None,
-                ff_max: None,
-                plf_min: None,
-                plf_max: None,
-                capacity_biquadratic_coeffs: None,
-                eir_biquadratic_coeffs: None,
-                eir_plr_coefficients: None,
-                cap_ff_coeffs: None,
-                eir_ff_coeffs: None,
-                charge_defect_ratio: None,
-                min_oat_compressor_cooling_c: None,
-                economizer: None,
-            },
-        )
-        .expect("typed AC config");
-        let mut ac = AirConditioner::new(config.clone());
-        ac.init(&config, &dwelling.latest_env)
-            .expect("init AC with one shared curve pair across three stages");
-        replace_equipment_for_test(&mut dwelling, vec![Box::new(ac)]);
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(CurveIndexClampEquipment::new("AC1"))],
+        );
 
         let err = dwelling
             .run_timestep(false)

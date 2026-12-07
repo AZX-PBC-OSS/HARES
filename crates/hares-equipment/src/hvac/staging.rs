@@ -271,6 +271,81 @@ impl HvacEquipment {
         interpolate_speed_stages(load_fraction, cap_fracs, false)
     }
 
+    /// Bracket `requested_capacity_w` against the current-condition,
+    /// curve-corrected capacity ladder, returning the selection and the
+    /// ladder's maximum (the last stage's corrected capacity).
+    ///
+    /// Each stage's curve-corrected capacity is its nominal capacity scaled by
+    /// its own capacity curve at the entering conditions, the ladder OCHRE
+    /// `DynamicHVAC.update_capacity` brackets the request against
+    /// (`HVAC.py:997-1020`). Scaling the nominal ladder by one stage's curve
+    /// ratio mis-brackets a request when the per-stage curves differ, so the
+    /// request is bracketed against the ladder the unit's coils actually
+    /// present. The maximum is also the cooling ideal path's delivery ceiling,
+    /// so the bracket and the ceiling cannot diverge. Allocation-free: the
+    /// ladder and its fractions live on the stack.
+    ///
+    /// `heating` selects the capacity ladder. Capacity curves sit at even
+    /// interleaved indices for both directions, so the low stage's curve index
+    /// is `2 * stage` either way.
+    pub(crate) fn select_curve_corrected_bracket(
+        &mut self,
+        heating: bool,
+        requested_capacity_w: f64,
+        entering_temp_c: f64,
+        source_temp_c: f64,
+        flow_fraction_correction: f64,
+    ) -> (SpeedSelection, f64) {
+        use super::hvac_core::MAX_SPEEDS;
+
+        let capacities_w = if heating {
+            &self.config.heating_capacities_w
+        } else {
+            &self.config.cooling_capacities_w
+        };
+        let num_speeds = capacities_w.len().min(MAX_SPEEDS);
+        let mut corrected = [0.0_f64; MAX_SPEEDS];
+        // The last stage's corrected capacity is the ladder's maximum, the
+        // same entry the nominal capacity fractions normalize against.
+        let mut max_capacity_w = 0.0_f64;
+        for (stage, &rated_w) in capacities_w.iter().take(num_speeds).enumerate() {
+            let cap_eval = self.interpolated_biquadratic(
+                stage * 2,
+                0.0,
+                num_speeds,
+                entering_temp_c,
+                source_temp_c,
+                flow_fraction_correction,
+            );
+            let corrected_w = (rated_w * cap_eval.flow_adjusted).max(0.0);
+            corrected[stage] = corrected_w;
+            max_capacity_w = corrected_w;
+        }
+        let selection = if num_speeds == 0 || max_capacity_w <= 0.0 {
+            SpeedSelection {
+                speed_index: 0,
+                speed_frac: 0.0,
+                part_load_ratio: 0.0,
+            }
+        } else {
+            let mut fractions = [0.0_f64; MAX_SPEEDS];
+            for stage in 0..num_speeds {
+                fractions[stage] = corrected[stage] / max_capacity_w;
+            }
+            // Match the base ideal-capacity clamp ordering: the external
+            // capacity limit clips the request before the dynamic unit chooses
+            // its speed.
+            let requested_capacity_w = requested_capacity_w
+                .abs()
+                .min(max_capacity_w * self.control.max_capacity_fraction);
+            let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
+            interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
+        };
+        self.runtime.last_speed_index = selection.speed_index;
+        self.runtime.last_speed_frac = selection.speed_frac;
+        (selection, max_capacity_w)
+    }
+
     fn apply_disabled_speeds_two_speed(&self, desired_index: usize) -> usize {
         if self.control.speed_count == 0 {
             return desired_index;
@@ -294,14 +369,13 @@ impl HvacEquipment {
     }
 
     /// Compute PLF for an explicit speed stage index.
+    ///
+    /// Every speed-control mode, `VariableSpeedIdeal` included, evaluates its
+    /// own stage's PLF: the loaded `eir_plr_coefficients` curve when present,
+    /// otherwise `1 - Cd * (1 - plr)`. Variable-speed units carry `Cd == 0.0`
+    /// (see `resolve_cd`), so their no-curve PLF is the identity; their Stage 0
+    /// cycling curve and floor still apply when the resolver supplies them.
     pub fn part_load_factor_for_stage(&mut self, plr: f64, stage_index: usize) -> f64 {
-        if matches!(
-            self.config.speed_control_mode,
-            SpeedControlMode::VariableSpeedIdeal
-        ) {
-            self.runtime.plf_state = 1.0;
-            return 1.0;
-        }
         let plr = plr.clamp(0.0, 1.0);
 
         let plf_raw = if let Some(ref curves) = self.config.eir_plr_coefficients {
@@ -327,10 +401,14 @@ impl HvacEquipment {
                 plr,
                 stage_index,
                 plf_min = self.config.plf_min,
-                "PLF curve returned value < plf_min; check eir_plr or cooling_cd. Clamping to max(plf_min, PLR)."
+                "PLF curve returned value < plf_min; check eir_plr or cooling_cd. Clamping to plf_min."
             );
         }
-        let plf = plf_raw.clamp(self.config.plf_min.max(plr), 1.0);
+        // The floor is `plf_min` alone (OCHRE `min(max(plf_ratio, min_plf),
+        // max_plf)`): a resolved PLF curve may legitimately fall below the
+        // stage's part-load ratio. Callers clamp the derived runtime fraction
+        // to `[0, 1]`.
+        let plf = plf_raw.clamp(self.config.plf_min, 1.0);
         self.runtime.plf_state = plf;
         plf
     }
@@ -522,8 +600,7 @@ mod tests {
     }
 
     /// PLR = 0.0: raw PLF = 1 - 0.25*1 = 0.75.
-    /// Clamp is max(0.7, PLR) = max(0.7, 0.0) = 0.7.
-    /// Since 0.75 >= 0.7, PLF = 0.75.
+    /// The configured 0.7 floor does not alter that value.
     #[test]
     fn plf_zero_load_returns_floor() {
         let mut hvac = make_single_speed();
@@ -534,8 +611,8 @@ mod tests {
         );
     }
 
-    /// High Cd produces raw PLF below default plf_min (0.7), clamped to max(0.7, PLR).
-    /// Cd=0.5, PLR=0.3 → raw PLF = 1 - 0.5*(1-0.3) = 0.65 → clamped to max(0.7, 0.3) = 0.7.
+    /// High Cd produces raw PLF below default plf_min (0.7), clamped to 0.7.
+    /// Cd=0.5, PLR=0.3 -> raw PLF = 1 - 0.5*(1-0.3) = 0.65 -> clamped to 0.7.
     #[test]
     fn plf_floor_clamp_with_high_cd() {
         let mut hvac = make_single_speed();
@@ -547,36 +624,103 @@ mod tests {
         );
     }
 
-    /// MSHP CSV-derived plf_min=0.2195: the PLF floor should use that value, not 0.7.
-    /// Cd=0.5, PLR=0.3 → raw PLF = 1 - 0.5*(1-0.3) = 0.65 → clamped to max(0.2195, 0.3) = 0.3.
+    /// MSHP CSV-derived plf_min=0.2195: the PLF floor uses that value, not 0.7.
+    /// Cd=0.5, PLR=0.3 -> raw PLF = 1 - 0.5*(1-0.3) = 0.65 -> above the 0.2195 floor.
     #[test]
     fn plf_floor_uses_custom_plf_min() {
         let mut hvac = make_single_speed();
         hvac.runtime.plf_cooling_degradation_coeff = 0.5;
         hvac.config.plf_min = 0.2195;
         let plf = hvac.part_load_factor_for_stage(0.3, 0);
-        // raw=0.65, floor=max(0.2195, 0.3)=0.3, so PLF=0.65 (above floor)
+        // raw=0.65, floor=0.2195, so PLF=0.65 (above floor)
         assert!(
             (plf - 0.65).abs() < 1e-9,
-            "PLR=0.3, Cd=0.5, plf_min=0.2195: raw PLF=0.65 >= floor 0.3, got {plf}"
+            "PLR=0.3, Cd=0.5, plf_min=0.2195: raw PLF=0.65 >= floor 0.2195, got {plf}"
         );
 
-        // PLR=0.1 → raw PLF = 1 - 0.5*(1-0.1) = 0.55 → floor=max(0.2195, 0.1)=0.2195
-        // 0.55 >= 0.2195, so PLF=0.55
+        // PLR=0.1 -> raw PLF = 1 - 0.5*(1-0.1) = 0.55 -> above the 0.2195 floor
         let plf2 = hvac.part_load_factor_for_stage(0.1, 0);
         assert!(
             (plf2 - 0.55).abs() < 1e-9,
             "PLR=0.1, Cd=0.5, plf_min=0.2195: raw PLF=0.55 >= floor 0.2195, got {plf2}"
         );
 
-        // Extreme: Cd=0.95, PLR=0.1 → raw PLF = 1 - 0.95*0.9 = 0.145 < plf_min=0.2195
-        // floor=max(0.2195, 0.1)=0.2195, clamp to 0.2195
+        // Extreme: Cd=0.95, PLR=0.1 -> raw PLF = 1 - 0.95*0.9 = 0.145 < plf_min=0.2195
+        // clamp to 0.2195
         hvac.runtime.plf_cooling_degradation_coeff = 0.95;
         let plf3 = hvac.part_load_factor_for_stage(0.1, 0);
         assert!(
             (plf3 - 0.2195).abs() < 1e-9,
             "PLR=0.1, Cd=0.95, plf_min=0.2195: raw PLF=0.145 clamped to 0.2195, got {plf3}"
         );
+    }
+
+    /// The shipped `MSHP Cooler` Stage 0 PLF curve (`Variable_1`
+    /// `eir_plr = [0.100754583, -0.131544809, 1.030916234]`, `min_plf =
+    /// 0.48015`) evaluates through `VariableSpeedIdeal`: the curve value at
+    /// PLR 0.75, the floor at PLR 0.25, and the ceiling at PLR 1.0, while every
+    /// higher stage's identity row stays 1.0.
+    #[test]
+    fn variable_speed_stage_plf_curve_evaluates_and_clamps() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::MiniSplitCool, ZoneId(1));
+        hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
+        hvac.config.eir_plr_coefficients = Some(vec![
+            [0.100754583, -0.131544809, 1.030916234],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]);
+        hvac.config.plf_min = 0.48015;
+
+        let plf_part = hvac.part_load_factor_for_stage(0.75, 0);
+        assert!(
+            (plf_part - 0.581986357875).abs() < 1e-12,
+            "Stage 0 PLR=0.75 must read the shipped curve; got {plf_part}"
+        );
+        let plf_floor = hvac.part_load_factor_for_stage(0.25, 0);
+        assert!(
+            (plf_floor - 0.48015).abs() < 1e-12,
+            "Stage 0 PLR=0.25 must clamp to plf_min; got {plf_floor}"
+        );
+        let plf_full = hvac.part_load_factor_for_stage(1.0, 0);
+        assert!(
+            (plf_full - 1.0).abs() < 1e-12,
+            "Stage 0 PLR=1.0 must clamp to 1.0; got {plf_full}"
+        );
+        for stage in 1..4 {
+            let plf = hvac.part_load_factor_for_stage(0.5, stage);
+            assert!(
+                (plf - 1.0).abs() < 1e-12,
+                "stage {stage} identity row must yield PLF 1.0; got {plf}"
+            );
+        }
+    }
+
+    /// A variable-speed unit with no PLF curve keeps the identity PLF: its
+    /// `Cd == 0.0` makes `1 - Cd * (1 - plr)` equal 1.0 at every load, matching
+    /// the pre-unmasking bypass without masking a resolved curve. Cooling and
+    /// heating equipment share the rule.
+    #[test]
+    fn variable_speed_without_plf_curve_keeps_identity() {
+        for equipment_type in [
+            HvacEquipmentType::MiniSplitCool,
+            HvacEquipmentType::MiniSplitHeat,
+        ] {
+            let mut hvac = HvacEquipment::new(equipment_type, ZoneId(1));
+            hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
+            assert!(hvac.config.eir_plr_coefficients.is_none());
+            assert_eq!(
+                hvac.runtime.plf_cooling_degradation_coeff, 0.0,
+                "variable-speed equipment carries Cd == 0.0"
+            );
+            for plr in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let plf = hvac.part_load_factor_for_stage(plr, 0);
+                assert!(
+                    (plf - 1.0).abs() < 1e-12,
+                    "no-curve variable-speed PLF must be 1.0 at PLR={plr}; got {plf}"
+                );
+            }
+        }
     }
 
     /// SingleSpeed: any load fraction yields speed_index=0, PLR=load_fraction.

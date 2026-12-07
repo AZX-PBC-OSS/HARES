@@ -23,8 +23,9 @@ use super::super::{
     ac_config::HeatPumpHeaterConfig,
     helpers::{
         cycling_load_fraction, lookup_zone, netted_cycling_duty, outage_forces_off,
-        register_ebm_telemetry_keys, served_zone_ports, step_equivalent_battery,
-        unavailable_period_forces_off, write_ebm_telemetry, zone_id_from_config,
+        publish_high_side_curve_clamp, register_ebm_telemetry_keys, served_zone_ports,
+        step_equivalent_battery, unavailable_period_forces_off, write_ebm_telemetry,
+        zone_id_from_config,
     },
 };
 use super::constants::{
@@ -41,7 +42,6 @@ use super::defrost::{
 };
 use super::heater_config::{default_heater_telemetry, heater_telemetry_fields};
 use crate::config::constructor_equipment_id;
-use hares_physics::biquadratic::biquadratic;
 use hares_physics::constants::KW_TO_W;
 use hares_physics::ground::SourceTemperature;
 
@@ -1030,6 +1030,19 @@ impl HeatPumpHeaterCore {
             };
         }
 
+        // Shared init resolves Cd before this equipment selects its final
+        // speed mode. Re-resolve variable-speed Cd now so the no-curve PLF
+        // fallback keeps its identity value; explicit Cd overrides still win.
+        if self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
+            self.hvac.runtime.plf_cooling_degradation_coeff = super::super::core_config::resolve_cd(
+                config,
+                self.hvac.config.speed_control_mode,
+                super::super::core_config::extract_numeric(config, "rated_seer"),
+                super::super::core_config::extract_numeric(config, "rated_hspf"),
+                super::super::staging::DEFAULT_PLF_DEGRADATION_COEFF,
+            );
+        }
+
         // The furnace's stage-count contract: the EIR table and the
         // capacity table describe the same stages. A user EIR table
         // shorter than the stage list silently reused its last EIR for
@@ -1816,7 +1829,10 @@ impl HeatPumpHeaterCore {
 
         let speed_index = self.hvac.runtime.last_speed_index;
         let speed_frac = self.hvac.runtime.last_speed_frac;
-        let num_speeds = self.hvac.n_speed_stages();
+        // The bracket's stage count is the heating capacity ladder's length:
+        // `n_speed_stages()` reports one for `VariableSpeedIdeal`, which would
+        // collapse every fractional blend onto the low stage.
+        let num_speeds = self.hvac.config.heating_capacities_w.len().max(1);
         self.telemetry
             .set(tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC, 0.0);
         let (stage_capacity_w, stage_eir) = if matches!(
@@ -1841,90 +1857,41 @@ impl HeatPumpHeaterCore {
             )
         };
 
-        // Capacity biquadratic: evaluate first -- needed to derive PLR from
-        // solver-provided ideal capacity at current conditions.
-        let (_, mut cap_ratio) = self.hvac.evaluate_biquadratic_with_flow(
+        // Capacity and EIR biquadratic curves, blended across the speed bracket
+        // by the selection's `speed_frac` (OCHRE HVAC.py:1044-1050). Only the
+        // continuous-speed modes carry a bracket weight; the two-speed modes
+        // read one curve. The capacity pair is evaluated first because PLR is
+        // derived from the biquadratic-corrected capacity.
+        let curve_speed_frac = self.hvac.curve_interpolation_frac(speed_frac);
+        let source_temp_c = self.source_temp.compute(env);
+        let cap_eval = self.hvac.interpolated_biquadratic(
             speed_index * 2,
+            curve_speed_frac,
+            num_speeds,
             zone.temperature_c,
-            self.source_temp.compute(env),
+            source_temp_c,
             1.0,
         );
-
-        // Capture the raw biquadratic curve output before non-negative output
-        // clamping.  Used by CAP_RATIO_RAW telemetry to distinguish clamped-zero
-        // from genuine-near-zero capacity.  Input clamping is applied (same as
-        // evaluate_biquadratic) but output clamping is NOT applied here.
-        let raw_coeffs = {
-            let coeffs = &self.hvac.config.biquadratic_coeffs;
-            match super::super::hvac_core::HvacEquipment::clamp_biquadratic_index(
-                speed_index * 2,
-                coeffs.len(),
-            ) {
-                Some(idx) => coeffs[idx],
-                None => [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            }
-        };
-        let x1_raw = zone.temperature_c.clamp(
-            self.hvac.config.biquadratic_x1_bounds.0,
-            self.hvac.config.biquadratic_x1_bounds.1,
+        let eir_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2 + 1,
+            curve_speed_frac,
+            num_speeds,
+            zone.temperature_c,
+            source_temp_c,
+            1.0,
         );
-        let x2_raw = self.source_temp.compute(env).clamp(
-            self.hvac.config.biquadratic_x2_bounds.0,
-            self.hvac.config.biquadratic_x2_bounds.1,
+        publish_high_side_curve_clamp(
+            &mut self.telemetry,
+            "heating",
+            cap_eval.high_side_clamped || eir_eval.high_side_clamped,
+            speed_index,
+            num_speeds,
+            speed_frac,
         );
-        let mut cap_ratio_raw = biquadratic(&raw_coeffs, x1_raw, x2_raw);
-
-        // OCHRE HVAC.py:1044-1050 -- interpolate biquadratic between bracket stages.
-        if self.hvac.config.speed_control_mode == SpeedControlMode::MultiSpeedInterpolated
-            && speed_frac > 0.0
-        {
-            // Clamp high-side speed index to last valid stage so curve index
-            // remains within the interleaved biquadratic_coeffs array.
-            // When speed_index is already at the last stage (num_speeds - 1),
-            // the high-side interpolation uses the same stage's curve —
-            // equivalent to zero-delta extrapolation rather than reading
-            // beyond the curve array.
-            debug_assert!(
-                speed_index < num_speeds,
-                "speed_index {speed_index} out of range at interpolation"
-            );
-            let hi_speed = (speed_index + 1).min(num_speeds - 1);
-            if speed_index + 1 >= num_speeds {
-                tracing::warn!(
-                    speed_index,
-                    num_speeds,
-                    speed_frac,
-                    "MultiSpeedInterpolated high-side curve index clamped: capacity high-side"
-                );
-                #[cfg(feature = "observe")]
-                {
-                    self.telemetry.set(
-                        hares_types::telemetry_keys::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
-                        speed_frac,
-                    );
-                }
-            }
-            let (_, cap_ratio_high) = self.hvac.evaluate_biquadratic_with_flow(
-                hi_speed * 2,
-                zone.temperature_c,
-                self.source_temp.compute(env),
-                1.0,
-            );
-            cap_ratio = cap_ratio * (1.0 - speed_frac) + cap_ratio_high * speed_frac;
-
-            let raw_coeffs_high = {
-                let coeffs = &self.hvac.config.biquadratic_coeffs;
-                match super::super::hvac_core::HvacEquipment::clamp_biquadratic_index(
-                    hi_speed * 2,
-                    coeffs.len(),
-                ) {
-                    Some(idx) => coeffs[idx],
-                    None => [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                }
-            };
-            let cap_ratio_raw_high = biquadratic(&raw_coeffs_high, x1_raw, x2_raw);
-            cap_ratio_raw = cap_ratio_raw * (1.0 - speed_frac) + cap_ratio_raw_high * speed_frac;
-        }
+        let cap_ratio = cap_eval.flow_adjusted;
+        // The raw capacity ratio (pre output-clamp) feeds CAP_RATIO_RAW so a
+        // diagnostic can tell a clamped-zero from a genuine near-zero value.
+        let cap_ratio_raw = cap_eval.raw;
 
         // Derive PLR: from solver's ideal capacity (coarse timestep) or
         // thermostat duty cycle (fine timestep).
@@ -1937,7 +1904,16 @@ impl HeatPumpHeaterCore {
             self.operating_mode,
             OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
         );
-        let plr = if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
+        let ideal_variable_speed_call = self.hvac.config.speed_control_mode
+            == SpeedControlMode::VariableSpeedIdeal
+            && self.use_ideal
+            && self.ideal_capacity_w > f64::EPSILON;
+        let plr = if ideal_variable_speed_call {
+            // The variable-speed selection already bracketed the request after
+            // applying the external capacity limit. Re-deriving PLR from the
+            // uncapped request here would erase lowest-stage cycling.
+            self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
+        } else if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
             // Solver-provided ideal capacity (positive for heating): derive PLR
             // from biquadratic-corrected capacity at current conditions.
             // When ER is also on, HP runs at full available capacity first; ER fills
@@ -1958,42 +1934,7 @@ impl HeatPumpHeaterCore {
         let plf = self.hvac.part_load_factor(plr);
 
         // EIR curve: divide by PLF -- cycling reduces efficiency.
-        let (_, mut eir_ratio_base) = self.hvac.evaluate_biquadratic_with_flow(
-            speed_index * 2 + 1,
-            zone.temperature_c,
-            self.source_temp.compute(env),
-            1.0,
-        );
-        // OCHRE HVAC.py:1044-1050 -- interpolate EIR biquadratic between bracket stages.
-        if self.hvac.config.speed_control_mode == SpeedControlMode::MultiSpeedInterpolated
-            && speed_frac > 0.0
-        {
-            // Clamp high-side speed index to last valid stage (same rationale
-            // as the capacity interpolation block above).
-            let hi_speed = (speed_index + 1).min(num_speeds - 1);
-            if speed_index + 1 >= num_speeds {
-                tracing::warn!(
-                    speed_index,
-                    num_speeds,
-                    speed_frac,
-                    "MultiSpeedInterpolated high-side curve index clamped: EIR high-side"
-                );
-                #[cfg(feature = "observe")]
-                {
-                    self.telemetry.set(
-                        hares_types::telemetry_keys::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
-                        speed_frac,
-                    );
-                }
-            }
-            let (_, eir_ratio_high) = self.hvac.evaluate_biquadratic_with_flow(
-                hi_speed * 2 + 1,
-                zone.temperature_c,
-                self.source_temp.compute(env),
-                1.0,
-            );
-            eir_ratio_base = eir_ratio_base * (1.0 - speed_frac) + eir_ratio_high * speed_frac;
-        }
+        let eir_ratio_base = eir_eval.flow_adjusted;
         let eir_ratio = if plf > 0.0 {
             eir_ratio_base / plf
         } else {
@@ -2017,7 +1958,34 @@ impl HeatPumpHeaterCore {
         }
         // OCHRE HVAC.py:1156 -- clip to capacity_max * ext_capacity_frac.
         let capacity_ceiling = steady_capacity_w * self.hvac.control.max_capacity_fraction;
-        let mut hp_capacity_w = if hp_on {
+        let ideal_variable_speed_delivery = hp_on && ideal_variable_speed_call;
+        let mut hp_capacity_w = if ideal_variable_speed_delivery {
+            // The bracket supplies the EIR/PLF operating point; ideal control
+            // delivers the request itself. Interpolating nominal capacity and
+            // its ratio separately can make their product differ from that
+            // request, so the selected bracket cannot be the delivery ceiling.
+            let max_speed_index = num_speeds - 1;
+            let max_stage_capacity_w = HvacEquipment::capacity_at_stage(
+                &self.hvac.config.heating_capacities_w,
+                max_speed_index,
+            );
+            let max_cap_eval = self.hvac.interpolated_biquadratic(
+                max_speed_index * 2,
+                0.0,
+                num_speeds,
+                zone.temperature_c,
+                source_temp_c,
+                1.0,
+            );
+            let max_capacity_w = (max_stage_capacity_w * max_cap_eval.flow_adjusted).max(0.0);
+            let ideal_ceiling = max_capacity_w * self.hvac.control.max_capacity_fraction;
+            let startup_multiplier = if steady_capacity_w > 0.0 {
+                staged_capacity_w / steady_capacity_w
+            } else {
+                1.0
+            };
+            (self.ideal_capacity_w * startup_multiplier).clamp(0.0, ideal_ceiling)
+        } else if hp_on {
             (staged_capacity_w * plr).max(0.0).min(capacity_ceiling)
         } else {
             0.0
@@ -2674,27 +2642,46 @@ impl HeatPumpHeaterCore {
 
         let deadband = self.hvac.thermostat_fsm.thermostat.hysteresis_c.max(0.1);
 
-        let load_ratio = if self.use_ideal {
-            // Ideal capacity mode: solver provides PLR via compute_step.
-            // Set load_ratio=1.0 as placeholder; actual PLR derived from
-            // biquadratic-corrected capacity in compute_step.
-            1.0
+        let ideal_variable_speed_call = ideal_heating_call
+            && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        let (speed, variable_speed_max_capacity_w) = if ideal_variable_speed_call {
+            // The solver's request chooses the variable-speed bracket against
+            // current-condition capacities, making fractional curves and Stage
+            // 0 PLF reachable (OCHRE DynamicHVAC.update_capacity). The maximum
+            // also determines whether supplemental heat is needed.
+            let source_temp_c = self.source_temp.compute(env);
+            let (selection, max_capacity_w) = self.hvac.select_curve_corrected_bracket(
+                true,
+                self.ideal_capacity_w,
+                zone.temperature_c,
+                source_temp_c,
+                1.0,
+            );
+            (selection, Some(max_capacity_w))
         } else {
-            // One runtime-fraction path for every cycling unit, single-speed
-            // included: deliver the fraction of capacity the zone needs; the
-            // compressor's electric draw follows the runtime fraction with
-            // the part-load degradation (EnergyPlus DXCoils.cc:9859).
-            let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
-            let band_fraction = cycling_load_fraction(zone.temperature_c, heat_zero, heat_full);
-            netted_cycling_duty(
-                band_fraction,
-                self.hvac.runtime.non_hvac_input_w,
-                self.hvac.rated_capacity_w(ThermostatMode::Heating),
+            let load_ratio = if self.use_ideal {
+                // Ideal mode without a solver request: keep the pre-request
+                // placeholder, which selects the top stage.
+                1.0
+            } else {
+                // One runtime-fraction path for every cycling unit, single-speed
+                // included: deliver the fraction of capacity the zone needs; the
+                // compressor's electric draw follows the runtime fraction with
+                // the part-load degradation (EnergyPlus DXCoils.cc:9859).
+                let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
+                let band_fraction = cycling_load_fraction(zone.temperature_c, heat_zero, heat_full);
+                netted_cycling_duty(
+                    band_fraction,
+                    self.hvac.runtime.non_hvac_input_w,
+                    self.hvac.rated_capacity_w(ThermostatMode::Heating),
+                )
+            };
+            (
+                self.hvac
+                    .select_speed_with_zone_temp(load_ratio, Some(zone.temperature_c), true),
+                None,
             )
         };
-        let speed =
-            self.hvac
-                .select_speed_with_zone_temp(load_ratio, Some(zone.temperature_c), true);
         self.hvac.update_prev_zone_temp(Some(zone.temperature_c));
 
         let hp_available = self.update_hp_availability(env.weather.outdoor_temp_c);
@@ -2722,28 +2709,35 @@ impl HeatPumpHeaterCore {
         let hp_on = hp_on_control && hp_available && speed.part_load_ratio > 0.0;
         let er_demand = if self.use_ideal && self.ideal_capacity_w > f64::EPSILON {
             if hp_available {
-                let stage_cap = if matches!(
-                    self.hvac.config.speed_control_mode,
-                    SpeedControlMode::MultiSpeedInterpolated | SpeedControlMode::VariableSpeedIdeal
-                ) {
-                    self.hvac.interpolated_capacity(
-                        &self.hvac.config.heating_capacities_w,
-                        speed.speed_index,
-                        speed.speed_frac,
-                    )
-                } else {
-                    HvacEquipment::capacity_at_stage(
-                        &self.hvac.config.heating_capacities_w,
-                        speed.speed_index,
-                    )
-                };
-                let (_, cap_ratio) = self.hvac.evaluate_biquadratic_with_flow(
-                    speed.speed_index * 2,
-                    zone.temperature_c,
-                    self.source_temp.compute(env),
-                    1.0,
-                );
-                let hp_available_capacity_w = (stage_cap * cap_ratio).max(0.0);
+                let hp_available_capacity_w =
+                    if let Some(max_capacity_w) = variable_speed_max_capacity_w {
+                        max_capacity_w * self.hvac.control.max_capacity_fraction
+                    } else {
+                        let stage_cap = if matches!(
+                            self.hvac.config.speed_control_mode,
+                            SpeedControlMode::MultiSpeedInterpolated
+                        ) {
+                            self.hvac.interpolated_capacity(
+                                &self.hvac.config.heating_capacities_w,
+                                speed.speed_index,
+                                speed.speed_frac,
+                            )
+                        } else {
+                            HvacEquipment::capacity_at_stage(
+                                &self.hvac.config.heating_capacities_w,
+                                speed.speed_index,
+                            )
+                        };
+                        let cap_eval = self.hvac.interpolated_biquadratic(
+                            speed.speed_index * 2,
+                            self.hvac.curve_interpolation_frac(speed.speed_frac),
+                            self.hvac.config.heating_capacities_w.len().max(1),
+                            zone.temperature_c,
+                            self.source_temp.compute(env),
+                            1.0,
+                        );
+                        (stage_cap * cap_eval.flow_adjusted).max(0.0)
+                    };
                 self.ideal_capacity_w > hp_available_capacity_w
             } else {
                 self.ideal_capacity_w > f64::EPSILON
@@ -9955,20 +9949,17 @@ mod ideal_capacity_tests {
         );
     }
 
-    // VariableSpeedIdeal: with load_fraction=1.0 the speed selector sets speed_index=0
-    // and speed_frac=1.0, so interpolated_capacity spans the full two-stage range.
-    // Bug 1 fix: er_demand must compare ideal_w against interpolated capacity, not the
-    // un-interpolated lower stage.
+    // VariableSpeedIdeal: ER demand compares the request with the unit's
+    // current-condition maximum, not the initially selected lower stage.
     //
     // Setup: is_mini_split=true forces VariableSpeedIdeal.
     //   stage_heating_capacities_w = [5000, 10000] (two explicit stages kept as-is)
     //   ER rated = 4000 W, OAT below ER lockout threshold.
     //   Solver injects 7000 W.
     //
-    //   Pre-fix: capacity_at_stage(0) = 5000 → er_demand = 7000 > 5000 = true → ER fires.
-    //   Post-fix: interpolated_capacity(0, 1.0) = 10000 → er_demand = 7000 > 10000 = false → ER off.
+    //   Unit maximum = 10000 W > 7000 W request → ER stays off.
     #[test]
-    fn variable_speed_ideal_er_decision_uses_interpolated_capacity() {
+    fn variable_speed_ideal_er_decision_uses_unit_maximum_capacity() {
         const IDEAL_W: f64 = 7_000.0;
 
         let mut cfg = EquipmentConfig::from_typed(
@@ -10056,11 +10047,249 @@ mod ideal_capacity_tests {
             .unwrap();
 
         let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(f64::NAN);
-        // Interpolated HP capacity = 10000 W > 7000 W ideal → ER must stay off.
+        // Unit maximum = 10000 W > 7000 W ideal → ER must stay off.
         assert!(
             er_w < 1e-6,
-            "ER must stay off when interpolated HP capacity (10000 W) covers ideal demand \
-             ({IDEAL_W:.0} W); er_capacity_w={er_w:.1} W -- Bug 1 fix"
+            "ER must stay off when unit maximum capacity (10000 W) covers ideal demand \
+             ({IDEAL_W:.0} W); er_capacity_w={er_w:.1} W"
+        );
+    }
+
+    fn variable_speed_heating_config_with(
+        mutate: impl FnOnce(&mut crate::HeatPumpHeaterConfig),
+    ) -> EquipmentConfig {
+        let mut typed = crate::HeatPumpHeaterConfig {
+            reject_unknown_keys: crate::RejectUnknownKeys,
+            common: crate::HeatPumpCommonConfig {
+                equipment_id: None,
+                zone_id: Some(1),
+                heating_capacity_w: None,
+                heating_eir: Some(0.33),
+                stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
+                stage_heating_eirs: Some(vec![0.33, 0.33]),
+                backup_capacity_w: Some(0.0),
+                number_of_speeds: 2,
+                is_mini_split: true,
+                setpoint: HvacSetpointConfig {
+                    heating_setpoint_c: Some(21.0),
+                    cooling_setpoint_c: Some(26.0),
+                    ..Default::default()
+                },
+                hysteresis_c: Some(1.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        mutate(&mut typed);
+        let mut cfg =
+            EquipmentConfig::from_typed("VS HP".to_string(), "ASHP Heater".to_string(), typed)
+                .unwrap();
+        cfg.test_extras_mut().insert(
+            "biquadratic_coeffs".to_string(),
+            "[[1,0,0,0,0,0],[1,0,0,0,0,0],[3,0,0,0,0,0],[1,0,0,0,0,0]]".into(),
+        );
+        cfg
+    }
+
+    fn variable_speed_heating_config() -> EquipmentConfig {
+        variable_speed_heating_config_with(|_| {})
+    }
+
+    /// Variable-speed heating without a PLF curve keeps identity PLF after
+    /// the real equipment initialization has selected its final speed mode.
+    #[test]
+    fn variable_speed_heating_without_plf_curve_keeps_identity_after_init() {
+        let cfg = variable_speed_heating_config();
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        assert!(eq.core.hvac.config.eir_plr_coefficients.is_none());
+
+        for plr in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let plf = eq.core.hvac.part_load_factor_for_stage(plr, 0);
+            assert!(
+                (plf - 1.0).abs() < 1e-12,
+                "no-curve variable-speed heating must keep PLF 1.0 at PLR={plr}; got {plf}"
+            );
+        }
+    }
+
+    /// A mini-split heater's capacity and EIR curves blend across the speed
+    /// bracket by the selection's `speed_frac`: at speed_index 0 with
+    /// speed_frac 0.5 the delivered capacity is the midpoint of the stage-0 and
+    /// stage-1 curves, not the low stage's curve alone.
+    #[test]
+    fn variable_speed_ideal_heating_blends_curves_across_the_bracket() {
+        let cfg = variable_speed_heating_config();
+        let env = {
+            let mut e = make_env(18.0, 60);
+            // Warm outdoor air: no defrost, HP available.
+            e.weather.outdoor_temp_c = 12.0;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.update_control(&env);
+        eq.core.hvac.runtime.last_speed_index = 0;
+        eq.core.hvac.runtime.last_speed_frac = 0.5;
+        eq.core.hvac.runtime.duty_cycle = 1.0;
+        eq.core.operating_mode = OperatingMode::HeatingHP;
+        eq.step(&env, Duration::from_secs(60), &mut make_ports())
+            .unwrap();
+
+        // Interpolated stage capacity 5000*0.5 + 10000*0.5 = 7500 W; blended
+        // cap_ratio 1.0*0.5 + 3.0*0.5 = 2.0; duty 1.0 -> 15000 W delivered.
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (hp_w - 15_000.0).abs() < 1.0,
+            "mini-split heating at speed_frac 0.5 must blend the capacity curve to 15000 W; got {hp_w:.1} W"
+        );
+    }
+
+    /// Ideal heating selects the request's bracket from the curve-corrected
+    /// capacities. Here those capacities are 5 kW and 30 kW, so a 7.5 kW
+    /// request belongs one tenth of the way from stage 0 to stage 1.
+    #[test]
+    fn variable_speed_ideal_heating_selects_curve_corrected_request_bracket() {
+        let cfg = variable_speed_heating_config();
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 12.0;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 7_500.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let actual_index = eq.telemetry().get(tk::SPEED_INDEX).unwrap() as usize;
+        let actual_frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap();
+        assert!(
+            actual_index == 0 && (actual_frac - 0.1).abs() < 1e-12,
+            "a 7500 W request must select stage 0 at fraction 0.1 from the \
+             curve-corrected [5000, 30000] W ladder; got stage {actual_index} \
+             at fraction {actual_frac}"
+        );
+    }
+
+    /// The curve-aware bracket supplies the operating point, but ideal heating
+    /// delivers the solver's request when the blended bracket product differs,
+    /// up to the highest stage's curve-corrected capacity of 30 kW.
+    #[test]
+    fn variable_speed_ideal_heating_delivers_solver_requested_capacity() {
+        for (request_w, expected_w) in [(7_500.0, 7_500.0), (35_000.0, 30_000.0)] {
+            let cfg = variable_speed_heating_config();
+            let env = {
+                let mut e = make_env(18.0, 900);
+                e.weather.outdoor_temp_c = 12.0;
+                e
+            };
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            eq.step(&env, Duration::from_secs(900), &mut make_ports())
+                .unwrap();
+
+            let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+            assert!(
+                (hp_w - expected_w).abs() < 1e-6,
+                "a {request_w} W ideal request must deliver {expected_w} W; got {hp_w:.6} W"
+            );
+        }
+    }
+
+    /// Applying the external capacity limit before bracket selection can move
+    /// the delivered request into lowest-stage cycling. The operating point
+    /// must retain that capped request's PLR rather than recomputing it from
+    /// the uncapped solver request.
+    #[test]
+    fn variable_speed_capacity_limit_preserves_lowest_stage_cycling() {
+        let cfg = variable_speed_heating_config_with(|typed| {
+            typed.common.eir_plr_coefficients = Some("[[0.5,0.5,0],[1,0,0]]".to_string());
+            typed.common.plf_min = Some(0.2);
+        });
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 12.0;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.05 })
+            .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 7_500.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap();
+        let plf = eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
+        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap();
+        assert!(
+            (hp_w - 1_500.0).abs() < 1e-6,
+            "the capped request must deliver 1500 W; got {hp_w} W"
+        );
+        assert!(
+            (plr - 0.3).abs() < 1e-12,
+            "the capped request must cycle at PLR 0.3; got {plr}"
+        );
+        assert!(
+            (plf - 0.65).abs() < 1e-12,
+            "PLR 0.3 must evaluate PLF 0.65; got {plf}"
+        );
+        assert!(
+            (rtf - 0.3 / 0.65).abs() < 1e-12,
+            "runtime fraction must be PLR/PLF; got {rtf}"
+        );
+    }
+
+    /// A blended bracket below the request does not imply that backup heat is
+    /// needed: the highest stage can cover 7.5 kW, so ideal control delivers it
+    /// through the heat pump without energizing resistance backup.
+    #[test]
+    fn variable_speed_ideal_heating_does_not_use_backup_for_bracket_mismatch() {
+        let cfg = variable_speed_heating_config_with(|typed| {
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.er_lockout_temp_c = Some(20.0);
+        });
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 12.0;
+            e
+        };
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 7_500.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        assert!((eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0) - 7_500.0).abs() < 1e-6);
+        assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::OPERATING_MODE),
+            Some(OperatingMode::HeatingHP.as_code()),
+            "backup must not energize when the unit maximum covers the request"
         );
     }
 

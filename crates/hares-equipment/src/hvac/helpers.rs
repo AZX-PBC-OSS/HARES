@@ -632,6 +632,42 @@ pub fn register_ebm_telemetry_keys(telemetry: &mut Telemetry) {
     telemetry.insert(hares_types::telemetry_keys::EBM_MAX_POWER_KW, 0.0);
 }
 
+/// Publish the high-side curve-index clamp diagnostic for a fractional-stage
+/// biquadratic blend: a warning plus the diagnostic telemetry when the blend
+/// reused the last speed stage's curve because the low stage was already the
+/// last. The clamp is a configuration smell (the bracket has no high side) and
+/// is never silent. `direction` names the load direction in the warning.
+///
+/// `telemetry` is read only under the `observe` feature, so a build without it
+/// carries the parameter unused.
+#[cfg_attr(not(feature = "observe"), allow(unused_variables))]
+pub fn publish_high_side_curve_clamp(
+    telemetry: &mut Telemetry,
+    direction: &str,
+    high_side_clamped: bool,
+    speed_index: usize,
+    num_speeds: usize,
+    speed_frac: f64,
+) {
+    if !high_side_clamped {
+        return;
+    }
+    tracing::warn!(
+        speed_index,
+        num_speeds,
+        speed_frac,
+        direction,
+        "high-side curve index clamped to the last speed stage"
+    );
+    #[cfg(feature = "observe")]
+    {
+        telemetry.set(
+            hares_types::telemetry_keys::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
+            speed_frac,
+        );
+    }
+}
+
 /// The step's equivalent battery window, or `None` when the zone capacitance
 /// (`hvac.config.zone_capacitance_j_per_k`, set by the dwelling from the
 /// envelope solver) is zero and the model is disabled.

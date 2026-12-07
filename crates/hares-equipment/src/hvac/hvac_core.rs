@@ -481,7 +481,7 @@ pub struct HvacRuntimeState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HvacControlState {
     /// External max-capacity fraction [0, 1]. Clips ideal capacity output to
-    /// `rated_max * max_capacity_fraction`. Set via `MaxCapacityFraction` control signal.
+    /// the current maximum capacity times this fraction. Set via `MaxCapacityFraction`.
     /// OCHRE HVAC.py: `self.ext_capacity_frac`.
     pub max_capacity_fraction: f64,
     /// Per-speed disable flags. Only indices `0..speed_count` are meaningful.
@@ -495,6 +495,20 @@ pub struct HvacControlState {
     /// Recomputed on every `set_disabled_speeds` call.
     /// OCHRE HVAC.py: `_max_enabled_speed`
     pub max_enabled_speed: usize,
+}
+
+/// One interleaved biquadratic curve evaluated across a speed-stage bracket.
+///
+/// `raw` is the output-unclamped curve value (capacity curves keep their
+/// pre-clamp sign for the raw-ratio diagnostic); `flow_adjusted` is the
+/// flow-fraction-corrected, output-clamped value the physics uses;
+/// `high_side_clamped` reports that the blend reused the last speed stage's
+/// curve because the low stage was already the last one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BiquadraticStageEvaluation {
+    pub raw: f64,
+    pub flow_adjusted: f64,
+    pub high_side_clamped: bool,
 }
 
 /// Shared HVAC wrapper with thermostat state and base helper parameters.
@@ -1303,6 +1317,26 @@ impl HvacEquipment {
         t_outdoor_c: f64,
         flow_fraction: f64,
     ) -> (f64, f64) {
+        self.evaluate_biquadratic_with_flow_at_stage(
+            curve_index,
+            curve_index,
+            t_indoor_c,
+            t_outdoor_c,
+            flow_fraction,
+        )
+    }
+
+    /// Evaluate a temperature curve with the flow curve selected independently
+    /// by its original stage. A shared temperature curve can broadcast while
+    /// each stage retains its own flow-fraction quadratic.
+    fn evaluate_biquadratic_with_flow_at_stage(
+        &self,
+        curve_index: usize,
+        flow_curve_index: usize,
+        t_indoor_c: f64,
+        t_outdoor_c: f64,
+        flow_fraction: f64,
+    ) -> (f64, f64) {
         let raw = self.evaluate_biquadratic(curve_index, t_indoor_c, t_outdoor_c);
         // The bounds clamp's firing is counted, never silent: a flow
         // fraction outside the configured bounds is held to them before
@@ -1316,11 +1350,11 @@ impl HvacEquipment {
         let ff_clamped = flow_fraction.clamp(self.config.ff_bounds.0, self.config.ff_bounds.1);
         // Use cap_ff for capacity curves (even index), eir_ff for EIR curves (odd index).
         // A single entry broadcasts across stages; a per-stage list selects the
-        // stage's own quadratic by `curve_index / 2`. The list is validated at
+        // stage's own quadratic by `flow_curve_index / 2`. The list is validated at
         // init, so the selection stays a bounds-safe read with no allocation;
         // the `min` mirrors the biquadratic index fallback for a caller that
         // passes a curve index past the stage table.
-        let ff_coeffs = if curve_index.is_multiple_of(2) {
+        let ff_coeffs = if flow_curve_index.is_multiple_of(2) {
             &self.config.cap_ff_coeffs
         } else {
             &self.config.eir_ff_coeffs
@@ -1328,11 +1362,134 @@ impl HvacEquipment {
         let stage_index = if ff_coeffs.len() == 1 {
             0
         } else {
-            (curve_index / 2).min(ff_coeffs.len() - 1)
+            (flow_curve_index / 2).min(ff_coeffs.len() - 1)
         };
         let ff_ratio = Self::evaluate_ff_quadratic(&ff_coeffs[stage_index], ff_clamped);
         let adjusted = raw * ff_ratio;
         (raw, adjusted)
+    }
+
+    /// The raw coefficient row for `curve_index`, clamped to the last same-type
+    /// curve when the index is out of bounds (mirroring `evaluate_biquadratic`).
+    ///
+    /// Feeds the raw diagnostics that need the pre-output-clamp value; an empty
+    /// curve set falls back to the identity row.
+    fn biquadratic_coeffs_at(&self, curve_index: usize) -> [f64; 6] {
+        match Self::clamp_biquadratic_index(curve_index, self.config.biquadratic_coeffs.len()) {
+            Some(idx) => self.config.biquadratic_coeffs[idx],
+            None => DEFAULT_BIQUADRATIC_COEFFS,
+        }
+    }
+
+    /// Evaluate a biquadratic curve without the capacity output clamp.
+    ///
+    /// Input bounds apply exactly as in `evaluate_biquadratic`; the output is
+    /// returned unclamped so a diagnostic can see a negative capacity ratio.
+    fn evaluate_biquadratic_raw(
+        &self,
+        curve_index: usize,
+        t_indoor_c: f64,
+        t_outdoor_c: f64,
+    ) -> f64 {
+        let coeffs = self.biquadratic_coeffs_at(curve_index);
+        let x1 = t_indoor_c.clamp(
+            self.config.biquadratic_x1_bounds.0,
+            self.config.biquadratic_x1_bounds.1,
+        );
+        let x2 = t_outdoor_c.clamp(
+            self.config.biquadratic_x2_bounds.0,
+            self.config.biquadratic_x2_bounds.1,
+        );
+        hares_physics::biquadratic::biquadratic(&coeffs, x1, x2)
+    }
+
+    /// The bracket weight for fractional-stage curve interpolation: the
+    /// selection's `speed_frac` for the continuous-speed modes, zero otherwise.
+    ///
+    /// The two-speed modes carry their low-stage capacity fraction in
+    /// `speed_frac`, which is not a bracket weight, so they read one curve.
+    pub(crate) fn curve_interpolation_frac(&self, speed_frac: f64) -> f64 {
+        if matches!(
+            self.config.speed_control_mode,
+            SpeedControlMode::MultiSpeedInterpolated | SpeedControlMode::VariableSpeedIdeal
+        ) {
+            speed_frac
+        } else {
+            0.0
+        }
+    }
+
+    /// Evaluate one interleaved biquadratic curve for the speed bracket at
+    /// `speed_index`, blending with the next stage's same-type curve by
+    /// `speed_frac`.
+    ///
+    /// `curve_index` is the low stage's interleaved index (even capacity, odd
+    /// EIR), so the high-side index is the next stage's same-type curve. A zero
+    /// `speed_frac` reads only the low stage's curve, keeping the common
+    /// full-stage and lowest-stage-cycling paths single-curve reads; the
+    /// high-side evaluation is skipped entirely. The high-side speed index is
+    /// clamped to `num_speeds - 1` and the returned flag reports that clamp so
+    /// the caller publishes the `HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC`
+    /// diagnostic. The evaluation allocates nothing.
+    pub(crate) fn interpolated_biquadratic(
+        &self,
+        curve_index: usize,
+        speed_frac: f64,
+        num_speeds: usize,
+        t_indoor_c: f64,
+        t_outdoor_c: f64,
+        flow_fraction: f64,
+    ) -> BiquadraticStageEvaluation {
+        // One curve or one cap+EIR pair broadcasts its temperature rows across
+        // every stage. Select those rows directly instead of reporting a later
+        // stage's valid lookup as an out-of-bounds clamp. Flow curves still use
+        // the original stage indices because they may differ by stage.
+        let curve_count = self.config.biquadratic_coeffs.len();
+        let shared_curve = curve_count <= 2;
+        let temperature_curve_index = match curve_count {
+            2 => curve_index % 2,
+            0 | 1 => 0,
+            _ => curve_index,
+        };
+        let raw = self.evaluate_biquadratic_raw(temperature_curve_index, t_indoor_c, t_outdoor_c);
+        let (_, flow_adjusted) = self.evaluate_biquadratic_with_flow_at_stage(
+            temperature_curve_index,
+            curve_index,
+            t_indoor_c,
+            t_outdoor_c,
+            flow_fraction,
+        );
+        if speed_frac <= 0.0 {
+            return BiquadraticStageEvaluation {
+                raw,
+                flow_adjusted,
+                high_side_clamped: false,
+            };
+        }
+        let speed_index = curve_index / 2;
+        let parity = curve_index % 2;
+        let high_side_clamped = !shared_curve && speed_index + 1 >= num_speeds;
+        let hi_speed = (speed_index + 1).min(num_speeds.saturating_sub(1));
+        let hi_curve_index = hi_speed * 2 + parity;
+        let hi_temperature_curve_index = if shared_curve {
+            temperature_curve_index
+        } else {
+            hi_curve_index
+        };
+        let raw_high =
+            self.evaluate_biquadratic_raw(hi_temperature_curve_index, t_indoor_c, t_outdoor_c);
+        let (_, flow_adjusted_high) = self.evaluate_biquadratic_with_flow_at_stage(
+            hi_temperature_curve_index,
+            hi_curve_index,
+            t_indoor_c,
+            t_outdoor_c,
+            flow_fraction,
+        );
+        BiquadraticStageEvaluation {
+            raw: raw * (1.0 - speed_frac) + raw_high * speed_frac,
+            flow_adjusted: flow_adjusted * (1.0 - speed_frac) + flow_adjusted_high * speed_frac,
+            high_side_clamped,
+        }
     }
 
     pub fn update_supply_air_temp(&mut self, env: &EnvironmentState) {
@@ -1805,6 +1962,161 @@ mod tests {
         hvac.runtime.plf_cooling_degradation_coeff = 0.25;
         let plf = hvac.part_load_factor(0.5);
         assert!((plf - 0.875).abs() < 1e-12);
+    }
+
+    /// `interpolated_biquadratic` returns the exact linear blend of the low and
+    /// high stage curves at a fractional bracket weight, and reads only the low
+    /// curve at a zero weight.
+    #[test]
+    fn interpolated_biquadratic_blends_stage_curves_linearly() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
+        hvac.config.biquadratic_coeffs = vec![
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+
+        let cap = hvac.interpolated_biquadratic(0, 0.25, 2, 19.0, 35.0, 1.0);
+        assert!(
+            (cap.flow_adjusted - 1.5).abs() < 1e-12,
+            "capacity blend must be 1.0*0.75 + 3.0*0.25 = 1.5, got {}",
+            cap.flow_adjusted
+        );
+        assert!((cap.raw - 1.5).abs() < 1e-12);
+        assert!(!cap.high_side_clamped);
+
+        let eir = hvac.interpolated_biquadratic(1, 0.25, 2, 19.0, 35.0, 1.0);
+        assert!(
+            (eir.flow_adjusted - 2.0).abs() < 1e-12,
+            "EIR blend must be 1.0*0.75 + 5.0*0.25 = 2.0, got {}",
+            eir.flow_adjusted
+        );
+
+        let low = hvac.interpolated_biquadratic(0, 0.0, 2, 19.0, 35.0, 1.0);
+        assert!(
+            (low.flow_adjusted - 1.0).abs() < 1e-12,
+            "a zero weight must read the low stage alone, got {}",
+            low.flow_adjusted
+        );
+    }
+
+    /// A shared temperature curve still blends distinct per-stage flow
+    /// corrections without treating the shared rows as out of bounds.
+    #[test]
+    fn shared_biquadratic_pair_blends_per_stage_flow_curves_without_clamps() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
+        hvac.config.biquadratic_coeffs = vec![
+            [2.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        hvac.config.cap_ff_coeffs = vec![[1.0, 0.0, 0.0], [3.0, 0.0, 0.0]];
+
+        let eval = hvac.interpolated_biquadratic(0, 0.5, 2, 19.0, 35.0, 1.0);
+
+        assert!((eval.raw - 2.0).abs() < 1e-12);
+        assert!(
+            (eval.flow_adjusted - 4.0).abs() < 1e-12,
+            "the shared capacity ratio 2.0 must blend stage flow ratios 1.0 and 3.0; got {}",
+            eval.flow_adjusted
+        );
+        assert!(!eval.high_side_clamped);
+        assert_eq!(hvac.take_biquadratic_clamp_count(), 0);
+    }
+
+    /// The blend is continuous across a stage boundary: the top of one bracket
+    /// (speed_frac 1.0) equals the bottom of the next (speed_frac 0.0).
+    #[test]
+    fn interpolated_biquadratic_is_continuous_across_stage_boundaries() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
+        hvac.config.biquadratic_coeffs = vec![
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let top_of_first = hvac.interpolated_biquadratic(0, 1.0, 2, 19.0, 35.0, 1.0);
+        let bottom_of_second = hvac.interpolated_biquadratic(2, 0.0, 2, 19.0, 35.0, 1.0);
+        assert!((top_of_first.flow_adjusted - 3.0).abs() < 1e-12);
+        assert!(
+            (top_of_first.flow_adjusted - bottom_of_second.flow_adjusted).abs() < 1e-12,
+            "the stage boundary must be continuous: {} vs {}",
+            top_of_first.flow_adjusted,
+            bottom_of_second.flow_adjusted
+        );
+    }
+
+    /// A blend whose low stage is already the last stage reuses that stage's
+    /// curve and reports the clamp, so a caller can publish the diagnostic.
+    #[test]
+    fn interpolated_biquadratic_reports_high_side_clamp_at_last_stage() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
+        hvac.config.biquadratic_coeffs = vec![
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let eval = hvac.interpolated_biquadratic(2, 0.5, 2, 19.0, 35.0, 1.0);
+        assert!(eval.high_side_clamped);
+        assert!((eval.flow_adjusted - 3.0).abs() < 1e-12);
+        assert_eq!(hvac.take_biquadratic_clamp_count(), 0);
+    }
+
+    /// The resolver's four flat per-stage curve pairs cover every stage's
+    /// capacity and EIR curve index: evaluating all eight indices logs no
+    /// curve-index clamp. The shipped `MSHP Cooler` curve rows stand in for the
+    /// populated per-stage lists.
+    #[test]
+    fn four_speed_mshp_curves_evaluate_without_index_clamps() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::MiniSplitCool, ZoneId(1));
+        hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
+        let cap = [
+            1.008993522,
+            0.006512749,
+            0.0,
+            0.003917566,
+            -0.000222647,
+            0.0,
+        ];
+        let eir = [
+            0.429214442,
+            -0.003604842,
+            0.00004578,
+            0.026490876,
+            -0.000159212,
+            -0.000159063,
+        ];
+        hvac.config.biquadratic_coeffs = (0..4).flat_map(|_| [cap, eir]).collect();
+        for stage in 0..4 {
+            let _ = hvac.evaluate_biquadratic_with_flow(stage * 2, 19.0, 35.0, 1.0);
+            let _ = hvac.evaluate_biquadratic_with_flow(stage * 2 + 1, 19.0, 35.0, 1.0);
+        }
+        // A fractional blend's high side is the next populated stage, in bounds.
+        let blended = hvac.interpolated_biquadratic(0, 0.5, 4, 19.0, 35.0, 1.0);
+        assert!(
+            !blended.high_side_clamped,
+            "a mid-ladder bracket has a populated high side"
+        );
+        assert_eq!(
+            hvac.take_biquadratic_clamp_count(),
+            0,
+            "the four populated per-stage pairs must cover every evaluated curve index"
+        );
+    }
+
+    /// Only the continuous-speed modes carry a bracket weight; the two-speed
+    /// modes carry their low-stage capacity fraction instead and must read one
+    /// curve.
+    #[test]
+    fn curve_interpolation_frac_gates_on_continuous_speed_modes() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
+        hvac.config.speed_control_mode = SpeedControlMode::TwoSpeedSetpoint;
+        assert_eq!(hvac.curve_interpolation_frac(0.5), 0.0);
+        hvac.config.speed_control_mode = SpeedControlMode::MultiSpeedInterpolated;
+        assert_eq!(hvac.curve_interpolation_frac(0.5), 0.5);
+        hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
+        assert_eq!(hvac.curve_interpolation_frac(0.5), 0.5);
     }
 
     #[test]
@@ -2441,8 +2753,9 @@ mod tests {
     }
 
     #[test]
-    fn plf_floor_prevents_plf_below_plr() {
-        // EnergyPlus constraint: PLF >= PLR to keep RTF = PLR/PLF <= 1.0.
+    fn plf_cd_formula_keeps_plf_at_or_above_plr() {
+        // The linear Cd fallback has PLF >= PLR for Cd in [0, 1]. Resolved
+        // PLF curves instead follow their own shape above the configured floor.
         // With Cd=0.5 and PLR=0.8: PLF_raw = 1 - 0.5*0.2 = 0.9 >= PLR, no change.
         // With Cd=0.5 and PLR=0.75: PLF_raw = 1 - 0.5*0.25 = 0.875 >= PLR, no change.
         // Edge: PLR clamped to 1.0, PLF_raw = 1.0 by formula, max stays 1.0.

@@ -57,9 +57,9 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, ThermostatMode,
     helpers::{
         cycling_load_fraction, lookup_zone, netted_cycling_duty, outage_forces_off,
-        register_ebm_telemetry_keys, resolve_served_zone, served_zone_ports,
-        step_equivalent_battery, unavailable_period_forces_off, write_ebm_telemetry,
-        zone_id_from_config,
+        publish_high_side_curve_clamp, register_ebm_telemetry_keys, resolve_served_zone,
+        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
+        write_ebm_telemetry, zone_id_from_config,
     },
 };
 use crate::config::constructor_equipment_id;
@@ -657,6 +657,27 @@ impl CoolingCore {
         self.hvac.runtime.last_speed_index = selection.speed_index;
         self.hvac.runtime.last_speed_frac = selection.speed_frac;
         selection
+    }
+
+    /// Select the variable-speed cooling bracket from the current-condition,
+    /// curve-corrected capacity ladder; see
+    /// [`HvacEquipment::select_curve_corrected_bracket`] for the ladder and
+    /// clamp rules. Returns the selection and the ladder's maximum (the
+    /// highest stage's curve-corrected capacity), which is also the ideal
+    /// path's delivery ceiling.
+    fn select_curve_corrected_cooling_bracket(
+        &mut self,
+        ideal_capacity_w: f64,
+        coil_entering_wb_c: f64,
+        source_temp_c: f64,
+    ) -> (SpeedSelection, f64) {
+        self.hvac.select_curve_corrected_bracket(
+            false,
+            ideal_capacity_w,
+            coil_entering_wb_c,
+            source_temp_c,
+            self.flow_fraction_correction,
+        )
     }
 
     fn variable_speed_point(&self, selection: SpeedSelection) -> (f64, f64, f64) {
@@ -2020,14 +2041,26 @@ impl CoolingCore {
 
         let is_variable_speed =
             self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        // The variable-speed ideal path (solver request present) is the one
+        // path that reselects its bracket and delivers the request itself; the
+        // reselection and the delivery below must key off the same condition.
+        let is_ideal_variable_speed =
+            is_variable_speed && self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON;
         let mut speed_index = self.hvac.runtime.last_speed_index;
         let speed_frac = self.hvac.runtime.last_speed_frac;
-        let num_speeds = self.hvac.n_speed_stages();
+        // The bracket's stage count is the cooling capacity ladder's length:
+        // `n_speed_stages()` reports one for `VariableSpeedIdeal`, which would
+        // collapse every fractional blend onto the low stage.
+        let num_speeds = self.hvac.config.cooling_capacities_w.len().max(1);
         let mut variable_selection = SpeedSelection {
             speed_index,
             speed_frac,
             part_load_ratio: self.hvac.runtime.duty_cycle.clamp(0.0, 1.0),
         };
+        // The variable-speed ideal path's delivery ceiling: the highest
+        // stage's curve-corrected capacity at the current conditions, computed
+        // once by the reselection's ladder below.
+        let mut variable_speed_max_capacity_w = 0.0_f64;
         let (mut stage_cap_w, mut stage_eir, mut variable_plr) =
             match self.hvac.config.speed_control_mode {
                 SpeedControlMode::VariableSpeedIdeal => {
@@ -2054,15 +2087,12 @@ impl CoolingCore {
 
         let source_temp_c = self.source_temp.compute(env);
 
-        fn curve_inputs(
+        fn coil_entering_conditions(
             stage_capacity_w: f64,
-            speed_index: usize,
             hvac: &HvacEquipment,
             zone: &hares_types::ZoneState,
             env: &EnvironmentState,
-            source_temp_c: f64,
-            flow_fraction_correction: f64,
-        ) -> (f64, f64, f64, f64, f64) {
+        ) -> (f64, f64, f64) {
             let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * hvac.config.airflow_m3_s_per_w;
             let fan_shaft_heat_correction_c = if flow_m3_s_for_fan > 0.0 {
                 use hares_physics::{
@@ -2078,7 +2108,7 @@ impl CoolingCore {
                 let mfr = flow_m3_s_for_fan * rho;
                 if mfr > 0.0 {
                     // The delta-K the fan's shaft heat adds to the entering
-                    // air: W over (kg/s x J/(kg.K)) — the specific heat in
+                    // air: W over (kg/s x J/(kg.K)); the specific heat in
                     // kJ carries its 1000 here.
                     (fan_power_w) / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
                 } else {
@@ -2093,111 +2123,83 @@ impl CoolingCore {
                 zone.humidity_ratio.max(0.0),
                 env.weather.pressure_kpa * 1000.0,
             );
-            let (_, cap_ratio) = hvac.evaluate_biquadratic_with_flow(
-                speed_index * 2,
-                coil_entering_wb_c,
-                source_temp_c,
-                flow_fraction_correction,
-            );
-            let (_, eir_ratio_base) = hvac.evaluate_biquadratic_with_flow(
-                speed_index * 2 + 1,
-                coil_entering_wb_c,
-                source_temp_c,
-                flow_fraction_correction,
-            );
-            (
-                flow_m3_s_for_fan,
-                coil_entering_db_c,
-                coil_entering_wb_c,
-                cap_ratio,
-                eir_ratio_base,
-            )
+            (flow_m3_s_for_fan, coil_entering_db_c, coil_entering_wb_c)
         }
 
-        let (
-            mut flow_m3_s_for_fan,
-            mut coil_entering_db_c,
-            mut coil_entering_wb_c,
-            mut cap_ratio,
-            mut eir_ratio_base,
-        ) = curve_inputs(
-            stage_cap_w,
-            speed_index,
-            &self.hvac,
-            zone,
-            env,
+        let (mut flow_m3_s_for_fan, mut coil_entering_db_c, mut coil_entering_wb_c) =
+            coil_entering_conditions(stage_cap_w, &self.hvac, zone, env);
+        let curve_speed_frac = self.hvac.curve_interpolation_frac(speed_frac);
+        // OCHRE HVAC.py:1044-1050: blend the bracket's capacity and EIR curves
+        // by `speed_frac`, reading only the low stage when the weight is zero.
+        let cap_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2,
+            curve_speed_frac,
+            num_speeds,
+            coil_entering_wb_c,
             source_temp_c,
             self.flow_fraction_correction,
         );
+        let eir_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2 + 1,
+            curve_speed_frac,
+            num_speeds,
+            coil_entering_wb_c,
+            source_temp_c,
+            self.flow_fraction_correction,
+        );
+        publish_high_side_curve_clamp(
+            &mut self.telemetry,
+            "cooling",
+            cap_eval.high_side_clamped || eir_eval.high_side_clamped,
+            speed_index,
+            num_speeds,
+            speed_frac,
+        );
+        let mut cap_ratio = cap_eval.flow_adjusted;
+        let mut eir_ratio_base = eir_eval.flow_adjusted;
 
-        // OCHRE HVAC.py:1044-1050 -- interpolate biquadratic between bracket stages.
-        if self.hvac.config.speed_control_mode == SpeedControlMode::MultiSpeedInterpolated
-            && speed_frac > 0.0
-        {
-            // Clamp high-side speed index to last valid stage so curve index
-            // remains within the interleaved biquadratic_coeffs array.
-            // When speed_index is already at the last stage (num_speeds - 1),
-            // the high-side interpolation uses the same stage's curve —
-            // equivalent to zero-delta extrapolation rather than reading
-            // beyond the curve array.
-            let hi_speed = (speed_index + 1).min(num_speeds - 1);
-            if speed_index + 1 >= num_speeds {
-                tracing::warn!(
-                    speed_index,
-                    num_speeds,
-                    speed_frac,
-                    "MultiSpeedInterpolated high-side curve index clamped: cooling high-side"
-                );
-                #[cfg(feature = "observe")]
-                {
-                    self.telemetry.set(
-                        hares_types::telemetry_keys::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
-                        speed_frac,
-                    );
-                }
-            }
-            let (_, _, _, cap_ratio_high, eir_ratio_high) = curve_inputs(
-                stage_cap_w,
-                hi_speed,
-                &self.hvac,
-                zone,
-                env,
+        if is_ideal_variable_speed {
+            let (selection, max_capacity_w) = self.select_curve_corrected_cooling_bracket(
+                self.ideal_capacity_w,
+                coil_entering_wb_c,
                 source_temp_c,
-                self.flow_fraction_correction,
             );
-            cap_ratio = cap_ratio * (1.0 - speed_frac) + cap_ratio_high * speed_frac;
-            eir_ratio_base = eir_ratio_base * (1.0 - speed_frac) + eir_ratio_high * speed_frac;
-        }
-
-        if is_variable_speed && self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
-            let max_capacity_w = self
-                .hvac
-                .config
-                .cooling_capacities_w
-                .last()
-                .copied()
-                .unwrap_or_default();
-            let requested_capacity_fraction =
-                (-self.ideal_capacity_w / (max_capacity_w * cap_ratio).max(1.0)).clamp(0.0, 1.0);
-            variable_selection = self.select_variable_speed_cooling(requested_capacity_fraction);
+            variable_selection = selection;
+            variable_speed_max_capacity_w = max_capacity_w;
             speed_index = variable_selection.speed_index;
             self.hvac.runtime.duty_cycle = variable_selection.part_load_ratio;
             (stage_cap_w, stage_eir, variable_plr) = self.variable_speed_point(variable_selection);
-            (
-                flow_m3_s_for_fan,
-                coil_entering_db_c,
+            // Re-derive the coil entering conditions at the reselected stage,
+            // then blend the curves by the RESELECTED `speed_frac`: a stale
+            // pre-reselection weight would evaluate the wrong bracket.
+            (flow_m3_s_for_fan, coil_entering_db_c, coil_entering_wb_c) =
+                coil_entering_conditions(stage_cap_w, &self.hvac, zone, env);
+            let cap_eval = self.hvac.interpolated_biquadratic(
+                speed_index * 2,
+                variable_selection.speed_frac,
+                num_speeds,
                 coil_entering_wb_c,
-                cap_ratio,
-                eir_ratio_base,
-            ) = curve_inputs(
-                stage_cap_w,
-                speed_index,
-                &self.hvac,
-                zone,
-                env,
                 source_temp_c,
                 self.flow_fraction_correction,
             );
+            let eir_eval = self.hvac.interpolated_biquadratic(
+                speed_index * 2 + 1,
+                variable_selection.speed_frac,
+                num_speeds,
+                coil_entering_wb_c,
+                source_temp_c,
+                self.flow_fraction_correction,
+            );
+            publish_high_side_curve_clamp(
+                &mut self.telemetry,
+                "cooling",
+                cap_eval.high_side_clamped || eir_eval.high_side_clamped,
+                speed_index,
+                num_speeds,
+                variable_selection.speed_frac,
+            );
+            cap_ratio = cap_eval.flow_adjusted;
+            eir_ratio_base = eir_eval.flow_adjusted;
         }
 
         // Derive PLR: from solver's ideal capacity (coarse timestep) or
@@ -2218,11 +2220,10 @@ impl CoolingCore {
         } else {
             self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
         };
-        let plf = if is_variable_speed {
-            1.0
-        } else {
-            self.hvac.part_load_factor(plr)
-        };
+        // Every mode evaluates its own stage's PLF, variable-speed included:
+        // Stage 0 cycling reads the resolved per-stage PLF curve, while the
+        // no-curve variable-speed unit keeps PLF == 1.0 (its Cd is 0.0).
+        let plf = self.hvac.part_load_factor_for_stage(plr, speed_index);
 
         // EIR curve: divide by PLF -- a lower PLF (more cycling) means worse efficiency.
         let eir_ratio = if plf > 0.0 {
@@ -2238,7 +2239,29 @@ impl CoolingCore {
         );
         // OCHRE HVAC.py:445-448 -- clip to rated_max * ext_capacity_frac.
         let capacity_ceiling = steady_capacity_w * self.hvac.control.max_capacity_fraction;
-        let total_capacity_w = (staged_capacity_w * plr).max(0.0).min(capacity_ceiling);
+        // The variable-speed ideal path delivers the solver's requested
+        // capacity: the reselected bracket's curves supply the EIR and PLF
+        // operating point, while the request itself is what the unit
+        // delivers (OCHRE HVAC.py:990-1020 returns the ideal capacity
+        // unchanged and uses the fractional speed only for EIR). Its ceiling
+        // is the highest stage's curve-corrected maximum, not the selected
+        // bracket's capacity, so a bracket-selection undershoot cannot cap
+        // the delivery below the request. Every other path delivers its
+        // staged bracket capacity scaled by its part-load ratio. Startup
+        // degradation scales the request exactly as it scales every other
+        // path.
+        let total_capacity_w = if is_ideal_variable_speed {
+            let ideal_ceiling =
+                variable_speed_max_capacity_w * self.hvac.control.max_capacity_fraction;
+            let startup_multiplier = if steady_capacity_w > 0.0 {
+                staged_capacity_w / steady_capacity_w
+            } else {
+                1.0
+            };
+            ((-self.ideal_capacity_w) * startup_multiplier).clamp(0.0, ideal_ceiling)
+        } else {
+            (staged_capacity_w * plr).max(0.0).min(capacity_ceiling)
+        };
 
         // The economizer's free-cooling credit: the damper's outdoor air's
         // sensible cooling at the step's own damper position, the minimum
@@ -2846,6 +2869,65 @@ mod tests {
         let mut typed = ac_config().typed::<CentralAirConditionerConfig>().unwrap();
         mutator(&mut typed);
         EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed).unwrap()
+    }
+
+    fn variable_speed_ashp_cooling_config() -> EquipmentConfig {
+        ac_config_with(|typed| {
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.25; 4]);
+            typed.stage_shrs = Some(vec![0.75; 4]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+            typed.capacity_biquadratic_coeffs = Some(
+                "[[1.713985197,-0.074616772,0.002974689,0.005776335,-0.000103131,-0.000668885],\
+                  [1.15285674,-0.024537305,0.001766652,0.005860301,-0.00007724,-0.000664725],\
+                  [0.646199212,0.021351323,0.000659103,0.006938086,-0.00006738,-0.000688108],\
+                  [0.917789168,-0.006032257,0.001363272,0.005325741,-0.00005658,-0.000638578]]"
+                    .to_string(),
+            );
+            typed.eir_biquadratic_coeffs = Some(
+                "[[-0.045923862,0.068290907,-0.002190334,-0.01723332,0.001038721,-0.000199632],\
+                  [1.704609139,-0.104882204,0.002182137,-0.016728513,0.000954018,-0.000126467],\
+                  [-0.006254016,0.04633196,-0.001423491,0.011872571,0.000481095,-0.000516952],\
+                  [-0.518432777,0.099278762,-0.002760483,0.013988232,0.000435194,-0.000557202]]"
+                    .to_string(),
+            );
+        })
+    }
+
+    fn ashp_curve_capacities_w(cfg: &EquipmentConfig, environment: &EnvironmentState) -> Vec<f64> {
+        let typed = cfg.typed::<CentralAirConditionerConfig>().unwrap();
+        let cap_curves: Vec<[f64; 6]> = serde_json::from_str(
+            typed
+                .capacity_biquadratic_coeffs
+                .as_deref()
+                .expect("shipped capacity curves"),
+        )
+        .unwrap();
+        let zone = &environment.zones[0];
+        let entering_wb_c = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+            zone.temperature_c,
+            zone.humidity_ratio,
+            environment.weather.pressure_pa(),
+        );
+        typed
+            .stage_capacities_w
+            .as_deref()
+            .expect("stage capacities")
+            .iter()
+            .zip(&cap_curves)
+            .map(|(&rated_w, coeffs)| {
+                rated_w
+                    * hares_physics::biquadratic::biquadratic(
+                        coeffs,
+                        entering_wb_c,
+                        environment.weather.outdoor_temp_c,
+                    )
+                    .max(0.0)
+            })
+            .collect()
     }
 
     fn room_ac_config_with(mutator: impl FnOnce(&mut RoomAcConfig)) -> EquipmentConfig {
@@ -4681,6 +4763,420 @@ mod tests {
         );
     }
 
+    /// The cooling step itself applies the resolved Stage 0 PLF curve. A
+    /// variable-speed bypass around `part_load_factor_for_stage` would produce
+    /// 300 W here instead of the curve-corrected draw.
+    #[test]
+    fn variable_speed_cooling_applies_stage_zero_plf_to_compressor_draw() {
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.20; 4]);
+            typed.stage_shrs = Some(vec![0.75; 4]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+            typed.capacity_biquadratic_coeffs =
+                Some("[[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+            typed.eir_biquadratic_coeffs =
+                Some("[[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+            typed.eir_plr_coefficients = Some(
+                "[[0.100754583,-0.131544809,1.030916234],[1,0,0],[1,0,0],[1,0,0]]".to_string(),
+            );
+            typed.plf_min = Some(0.48015);
+        });
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let mut core = CoolingCore::new(cfg.clone(), false);
+        core.init(&cfg, &environment).unwrap();
+        core.operating_mode = OperatingMode::Cooling;
+        core.use_ideal = true;
+        // The lowest stage is 25% of the 8 kW ladder. Requesting 1.5 kW
+        // therefore selects Stage 0 at PLR 0.75 with identity temperature curves.
+        core.ideal_capacity_w = -1_500.0;
+        core.hvac.runtime.duty_cycle = 1.0;
+        core.hvac.runtime.last_speed_index = 0;
+        core.hvac.runtime.last_speed_frac = 0.0;
+
+        let perf = core.calculate_performance(&environment, 15.0).unwrap();
+
+        let expected_plf = 0.581986357875;
+        assert!((core.hvac.runtime.plf_state - expected_plf).abs() < 1e-12);
+        let expected_compressor_w = 1_500.0 * 0.20 / expected_plf;
+        assert!(
+            (perf.compressor_w - expected_compressor_w).abs() < 1e-6,
+            "Stage 0 PLR=0.75 must divide EIR by the resolved PLF: expected {:.6} W, got {:.6} W",
+            expected_compressor_w,
+            perf.compressor_w
+        );
+    }
+
+    /// After ideal-capacity reselection, the cooling curves blend by the
+    /// RESELECTED `variable_selection.speed_frac`, not the stale
+    /// pre-reselection weight: a 5 kW solve on a 4-speed ladder lands at
+    /// speed_index 1 with speed_frac 0.5 and must read the midpoint of the
+    /// stage-1 and stage-2 EIR curves (the capacity curves are identity, so
+    /// the blend is observable in the compressor draw alone).
+    #[test]
+    fn variable_speed_cooling_reselection_blends_curves_by_reselected_frac() {
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.20, 0.25, 0.30, 0.35]);
+            typed.stage_shrs = Some(vec![0.75, 0.75, 0.75, 0.75]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+        });
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+
+        let mut core = CoolingCore::new(cfg.clone(), false);
+        core.init(&cfg, &environment).unwrap();
+        // Capacity curves identity; stage 1 EIR curve 1.0, stage 2 EIR curve
+        // 3.0: the blended EIR ratio at speed_index 1 / speed_frac 0.5 is
+        // 2.0, while the low-stage-only read (the stale-frac bug) is 1.0.
+        core.hvac.config.biquadratic_coeffs = vec![
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        core.operating_mode = OperatingMode::Cooling;
+        core.use_ideal = true;
+        core.ideal_capacity_w = -5_000.0;
+        core.hvac.runtime.duty_cycle = 1.0;
+        core.hvac.runtime.last_speed_index = 0;
+        core.hvac.runtime.last_speed_frac = 0.0;
+
+        let perf = core.calculate_performance(&environment, 15.0).unwrap();
+
+        // Reselection lands at speed_index 1 / speed_frac 0.5: stage EIR
+        // 0.25*0.5 + 0.30*0.5 = 0.275 and blended EIR curve ratio
+        // 1.0*0.5 + 3.0*0.5 = 2.0 give 2750 W of compressor draw at the
+        // delivered 5000 W and PLR 1.0.
+        assert_eq!(core.hvac.runtime.last_speed_index, 1);
+        assert!((core.hvac.runtime.last_speed_frac - 0.5).abs() < 1e-12);
+        assert!(
+            (perf.compressor_w - 2_750.0).abs() < 1e-6,
+            "the reselected bracket must blend the EIR curve to 2750 W of draw; got {:.3} W",
+            perf.compressor_w
+        );
+        assert_eq!(
+            core.hvac.take_biquadratic_clamp_count(),
+            0,
+            "the four populated per-stage pairs must cover every evaluated curve index"
+        );
+    }
+
+    /// Ideal-capacity reselection must preserve the solver's requested delivery
+    /// with the shipped ASHP cooling Variable curves, whose capacity and EIR
+    /// rows differ across the four stages.
+    #[test]
+    fn variable_speed_cooling_reselection_delivers_solver_requested_capacity() {
+        let cfg = variable_speed_ashp_cooling_config();
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let delivered_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
+            + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+        assert!(
+            (delivered_w - 5_000.0).abs() < 1e-6,
+            "ideal-capacity delivery must equal the 5000 W solver request after curve reselection; got {delivered_w:.6} W"
+        );
+    }
+
+    /// Ideal-capacity reselection brackets the request against every stage's
+    /// curve-corrected capacity, not against the nominal ladder scaled by
+    /// whichever curve happened to be selected before the solver request.
+    #[test]
+    fn variable_speed_cooling_reselection_uses_curve_corrected_capacity_bracket() {
+        let cfg = variable_speed_ashp_cooling_config();
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let curve_capacities_w = ashp_curve_capacities_w(&cfg, &environment);
+        // Just below stage 1's actual capacity. Scaling the nominal ladder by
+        // the initially selected top-stage curve incorrectly moves this request
+        // into the stage 1 to 2 bracket.
+        let request_w = 3_900.0;
+        let high = curve_capacities_w.partition_point(|&capacity_w| capacity_w < request_w);
+        assert!(
+            (1..curve_capacities_w.len()).contains(&high),
+            "the request must sit between two curve-corrected stages: {curve_capacities_w:?}"
+        );
+        let low = high - 1;
+        let expected_frac = (request_w - curve_capacities_w[low])
+            / (curve_capacities_w[high] - curve_capacities_w[low]);
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -request_w,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let actual_index = eq.telemetry().get(tk::SPEED_INDEX).unwrap() as usize;
+        let actual_frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap();
+        assert!(
+            actual_index == low && (actual_frac - expected_frac).abs() < 1e-12,
+            "the operating bracket must come from the curve-corrected capacities \
+             {curve_capacities_w:?}: expected stage {low} at fraction {expected_frac}, \
+             got stage {actual_index} at fraction {actual_frac}"
+        );
+    }
+
+    /// MaxCapacityFraction clips the request before variable-speed bracketing,
+    /// so the unit's EIR operating point and reported speed describe the
+    /// capacity it actually delivers rather than the uncapped solver request.
+    #[test]
+    fn variable_speed_capacity_limit_selects_the_capped_request_bracket() {
+        let cfg = variable_speed_ashp_cooling_config();
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let curve_capacities_w = ashp_curve_capacities_w(&cfg, &environment);
+        let capped_request_w = curve_capacities_w.last().unwrap() * 0.5;
+        let high = curve_capacities_w.partition_point(|&capacity_w| capacity_w < capped_request_w);
+        assert!(
+            (1..curve_capacities_w.len()).contains(&high),
+            "the capped request must sit between two stages: {curve_capacities_w:?}"
+        );
+        let low = high - 1;
+        let expected_frac = (capped_request_w - curve_capacities_w[low])
+            / (curve_capacities_w[high] - curve_capacities_w[low]);
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.5 })
+            .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -7_900.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let delivered_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
+            + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+        assert!(
+            (delivered_w - capped_request_w).abs() < 1e-6,
+            "delivery must honor the capacity limit: expected {capped_request_w:.6} W; got {delivered_w:.6} W"
+        );
+        let actual_index = eq.telemetry().get(tk::SPEED_INDEX).unwrap() as usize;
+        let actual_frac = eq.telemetry().get(tk::SPEED_FRAC).unwrap();
+        assert!(
+            actual_index == low && (actual_frac - expected_frac).abs() < 1e-12,
+            "the bracket must describe the capped request {capped_request_w:.6} W: \
+             expected stage {low} at fraction {expected_frac}, got stage {actual_index} at fraction {actual_frac}"
+        );
+    }
+
+    /// The solver request remains subject to the unit's curve-corrected maximum
+    /// at current conditions. The shipped highest-stage ASHP curve is below
+    /// identity on this hot day, so a 7.9 kW request must clip below the 8 kW
+    /// nameplate rating rather than deliver capacity the coil does not have.
+    #[test]
+    fn variable_speed_ideal_delivery_respects_curve_corrected_maximum_capacity() {
+        let cfg = variable_speed_ashp_cooling_config();
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let entering_wb_c = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+            26.0,
+            0.010,
+            environment.weather.pressure_pa(),
+        );
+        let max_capacity_ratio = hares_physics::biquadratic::biquadratic(
+            &[
+                0.917789168,
+                -0.006032257,
+                0.001363272,
+                0.005325741,
+                -0.00005658,
+                -0.000638578,
+            ],
+            entering_wb_c,
+            35.0,
+        );
+        let expected_max_w = 8_000.0 * max_capacity_ratio;
+        assert!(
+            expected_max_w > 0.0 && expected_max_w < 7_900.0,
+            "the fixture must put the solver request above the curve-corrected maximum; got {expected_max_w} W"
+        );
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -7_900.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let delivered_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
+            + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+        assert!(
+            (delivered_w - expected_max_w).abs() < 1e-6,
+            "ideal delivery must clip to the curve-corrected maximum {expected_max_w:.6} W; got {delivered_w:.6} W"
+        );
+    }
+
+    /// Fan heat raises the entering wet-bulb temperature and therefore lowers
+    /// the ASHP's curve-corrected ceiling on a hot day. The maximum must use
+    /// those fan-adjusted entering conditions rather than the zone air alone.
+    #[test]
+    fn variable_speed_ideal_maximum_includes_fan_heat_in_entering_conditions() {
+        let mut typed = variable_speed_ashp_cooling_config()
+            .typed::<CentralAirConditionerConfig>()
+            .unwrap();
+        typed.fan_power_w = Some(300.0);
+        let cfg =
+            EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)
+                .unwrap();
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+        let max_flow_m3_s = 8_000.0 * crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
+        let air_density_kg_m3 = hares_physics::air_properties::moist_air_density_kg_m3(
+            environment.weather.pressure_pa(),
+            26.0,
+            0.010,
+        );
+        let entering_db_c = 26.0
+            + 300.0
+                / (max_flow_m3_s
+                    * air_density_kg_m3
+                    * hares_physics::psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K
+                    * 1_000.0);
+        let entering_wb_c = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+            entering_db_c,
+            0.010,
+            environment.weather.pressure_pa(),
+        );
+        let expected_max_w = 8_000.0
+            * hares_physics::biquadratic::biquadratic(
+                &[
+                    0.917789168,
+                    -0.006032257,
+                    0.001363272,
+                    0.005325741,
+                    -0.00005658,
+                    -0.000638578,
+                ],
+                entering_wb_c,
+                35.0,
+            );
+        assert!(
+            expected_max_w > 0.0 && expected_max_w < 7_900.0,
+            "the request must exceed the fan-corrected maximum; got {expected_max_w} W"
+        );
+
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -7_900.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let delivered_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap_or(0.0)
+            + eq.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+        assert!(
+            (delivered_w - expected_max_w).abs() < 1e-6,
+            "the maximum must include fan heat: expected {expected_max_w:.6} W; got {delivered_w:.6} W"
+        );
+    }
+
+    /// The ideal path delivers the solver's request even when the reselected
+    /// bracket's blended curve capacity falls below it: the request is
+    /// authoritative and the bracket supplies the EIR, so a bracket-selection
+    /// undershoot must not cap the delivery. The higher stages carry the larger
+    /// capacity ratios, so the bracket's blended capacity (the product of the
+    /// weighted means) sits below the request (the weighted mean of the
+    /// per-stage capacities): a `5000 W` request lands on the stage 1 to 2
+    /// bracket at fraction `0.42857`, whose blended capacity is `4510.2 W`.
+    #[test]
+    fn variable_speed_ideal_delivery_is_not_capped_by_the_selected_bracket_capacity() {
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.25; 4]);
+            typed.stage_shrs = Some(vec![0.75; 4]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+        });
+        let environment = env(26.0, 0.010, 19.0, 35.0);
+
+        let mut core = CoolingCore::new(cfg.clone(), false);
+        core.init(&cfg, &environment).unwrap();
+        core.hvac.config.biquadratic_coeffs = vec![
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        core.operating_mode = OperatingMode::Cooling;
+        core.use_ideal = true;
+        core.ideal_capacity_w = -5_000.0;
+        core.hvac.runtime.duty_cycle = 1.0;
+        core.hvac.runtime.last_speed_index = 0;
+        core.hvac.runtime.last_speed_frac = 0.0;
+
+        let perf = core.calculate_performance(&environment, 15.0).unwrap();
+
+        let delivered_w = perf.sensible_cooling_w + perf.latent_cooling_w;
+        assert!(
+            (delivered_w - 5_000.0).abs() < 1e-6,
+            "the ideal path must deliver the 5000 W request despite the bracket \
+             undershoot; got {delivered_w:.6} W"
+        );
+    }
+
     /// The starved ideal step's fallback, pinned: an ideal Cooling step
     /// with no solved capacity arriving runs the unit's raw thermostat
     /// duty (the ideal path's PLR arm falls through to the duty cycle,
@@ -5307,6 +5803,11 @@ mod tests {
         assert!(
             (rtf - 1.0).abs() < 1e-9,
             "exact ideal-capacity stage selection must run continuously, got runtime_fraction={rtf}"
+        );
+        assert_eq!(
+            eq.take_health_counts().curve_index_clamps,
+            0,
+            "the default shared curve pair must broadcast across the variable-speed bracket"
         );
     }
 
