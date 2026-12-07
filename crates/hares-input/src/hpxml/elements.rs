@@ -97,6 +97,10 @@ mod tests {
                  declares no Annual*Efficiency on its axis, and no fixture does",
             ),
             (
+                "CathedralCeiling",
+                "a cathedral-ceiling AtticType; no checked-in fixture carries one",
+            ),
+            (
                 "EER",
                 "a legacy direct-child cooling efficiency; the scoped reader reads it only \
                  when the system declares no AnnualCoolingEfficiency, and no fixture does",

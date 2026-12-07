@@ -21695,10 +21695,11 @@ destination = "memory"
 
     #[test]
     fn missing_foundation_zone_invariant_surfaces_through_take_warnings_and_run_result() {
-        // A named foundation with no FloorArea and no adjacent surface has
-        // no geometry, so parsing retains no Foundation zone. Exercise the
-        // invariant through that real HPXML state rather than mutating a
-        // derived building behind the parser's back.
+        // A named foundation with no FloorArea and no adjacent surface is a
+        // genuinely empty declared zone: the parse reports it once with the
+        // canonical warning, and the wired invariant defers to it instead of
+        // duplicating it. Exercise both producers through the real HPXML
+        // state and the real assembly.
         let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
         let fixture = fs::read_to_string(path).expect("fixture readable");
         // The fixture's `<Enclosure><Slabs>` container is the anchor: the
@@ -21711,13 +21712,19 @@ destination = "memory"
         assert_ne!(xml, fixture, "the slab container anchor must match");
         let mut dwelling = Dwelling::from_config(cz4a_config(InputSource::Text(xml.into())))
             .expect("the dwelling builds");
-        assert!(
-            dwelling.take_warnings().iter().any(|w| {
-                w.source.as_ref() == "hpxml"
-                    && w.message.contains("Crawlspace")
-                    && w.message.contains("no Foundation thermal zone")
-            }),
-            "the missing-foundation-zone warning must reach take_warnings()"
+        assert_eq!(
+            dwelling
+                .take_warnings()
+                .iter()
+                .filter(|w| {
+                    w.source.as_ref() == "hpxml"
+                        && w.message.contains("Crawlspace")
+                        && w.message.contains("no Foundation thermal zone")
+                })
+                .count(),
+            1,
+            "the parse's canonical warning and the invariant's dedup must leave exactly one \
+             foundation warning in take_warnings()"
         );
         let result = dwelling.simulate().expect("the run completes");
         assert!(

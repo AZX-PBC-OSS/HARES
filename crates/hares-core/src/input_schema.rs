@@ -556,6 +556,8 @@ mod tests {
             "AboveApartment",
             "Ambient",
             "Basement",
+            "BelowApartment",
+            "CathedralCeiling",
             "Crawlspace",
             "FlatRoof",
             "SlabOnGrade",

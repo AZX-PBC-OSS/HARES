@@ -409,6 +409,22 @@ pub static BACKUP_TYPE: HpxmlElement = HpxmlElement {
     description: "the <BackupType> element the parser reads under its parent",
 };
 
+/// the `<BelowApartment>` element the parser reads under its parent
+pub static BELOW_APARTMENT: HpxmlElement = HpxmlElement {
+    name: "BelowApartment",
+    context: "BuildingDetails/Enclosure/Attics/Attic/AtticType/BelowApartment",
+    unit: None,
+    description: "the <BelowApartment> element the parser reads under its parent",
+};
+
+/// the `<CathedralCeiling>` element the parser reads under its parent
+pub static CATHEDRAL_CEILING: HpxmlElement = HpxmlElement {
+    name: "CathedralCeiling",
+    context: "BuildingDetails/Enclosure/Attics/Attic/AtticType/CathedralCeiling",
+    unit: None,
+    description: "the <CathedralCeiling> element the parser reads under its parent",
+};
+
 /// the `<Crawlspace>` element the parser reads under its parent
 pub static CRAWLSPACE: HpxmlElement = HpxmlElement {
     name: "Crawlspace",
@@ -3232,6 +3248,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BEGIN_DAY_OF_MONTH,
     &BEGIN_HOUR_OF_DAY,
     &BEGIN_MONTH,
+    &BELOW_APARTMENT,
     &BRANCH_PIPING_LOOP_LENGTH,
     &BUILDING,
     &BUILDING_AIR_LEAKAGE,
@@ -3240,6 +3257,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BUILDING_OCCUPANCY,
     &BUILDING_SUMMARY,
     &CAPACITY,
+    &CATHEDRAL_CEILING,
     &CEILING_FAN,
     &CHARGE_DEFECT_RATIO,
     &CHARGING_LEVEL,
@@ -3652,10 +3670,12 @@ pub static FOUNDATION_TYPE_CHOICES: &[&HpxmlElement] = &[
 /// FoundationType).
 pub static SPACE_LOCATION_CHOICES: &[&HpxmlElement] = &[&ATTIC, &BASEMENT, &CRAWLSPACE];
 
-/// The AtticType choice children the parser's reads name: the attic
-/// cavity kind the zone builder skips (a flat roof means no attic
-/// cavity) and the space-location match's attic kind.
-pub static ATTIC_TYPE_CHOICES: &[&HpxmlElement] = &[&ATTIC, &FLAT_ROOF];
+/// The AtticType choice children the parser's reads name: the one attic
+/// cavity kind the zone builder models and the cavity kinds it skips (a
+/// flat roof, a below-apartment attic and a cathedral ceiling name no
+/// attic cavity zone).
+pub static ATTIC_TYPE_CHOICES: &[&HpxmlElement] =
+    &[&ATTIC, &BELOW_APARTMENT, &CATHEDRAL_CEILING, &FLAT_ROOF];
 
 /// Every declared element's name, for the coverage test's membership
 /// check.

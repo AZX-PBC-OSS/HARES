@@ -108,6 +108,25 @@ fn parity_fixture_xml(fixture_name: &str) -> String {
     std::fs::read_to_string(path).expect("fixture building.xml should be readable")
 }
 
+fn collect_xml_fixtures(dir: &std::path::Path, fixtures: &mut Vec<std::path::PathBuf>) {
+    let mut entries = std::fs::read_dir(dir)
+        .expect("fixture directory should be readable")
+        .map(|entry| {
+            entry
+                .expect("fixture directory entry should be readable")
+                .path()
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_xml_fixtures(&path, fixtures);
+        } else if path.extension().is_some_and(|extension| extension == "xml") {
+            fixtures.push(path);
+        }
+    }
+}
+
 fn make_env(zone_temp_c: f64, outdoor_temp_c: f64) -> EnvironmentState {
     EnvironmentState {
         ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
@@ -2535,6 +2554,103 @@ fn multifamily_fixture_produces_single_conditioned_zone() {
     assert!(
         zone.floor_area_m2.is_some(),
         "conditioned zone should have floor area"
+    );
+}
+
+/// Dropping a genuinely declared Attic/Garage/Foundation zone with no floor area,
+/// no ducts, and no touching surfaces must leave a diagnostic naming it (whereas
+/// non-cavity `<BelowApartment/>` / `<AboveApartment/>` declarations produce no zone
+/// and no warning).
+#[test]
+fn dropped_empty_declared_zone_is_reported() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<BelowApartment/>",
+        "<Attic><Vented>true</Vented></Attic>",
+        1,
+    );
+    let building = parse_building(&xml).expect("fixture with empty Attic parses");
+    assert_eq!(
+        building.zones.len(),
+        1,
+        "only the conditioned zone survives after pruning the empty Attic"
+    );
+
+    let report = building
+        .parse_warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        report.contains("Attic1"),
+        "a declared Attic (<Attic><Vented>true</Vented></Attic>) with no floor area, no ducts \
+         and no touching surfaces was pruned by zones.retain with no diagnostic. warnings: {report:?}"
+    );
+}
+
+/// The committed multifamily fixture's non-cavity declarations (a
+/// below-apartment attic, an above-apartment foundation) must produce no
+/// phantom zones and no dropped-zone warnings: they name no thermal zone by
+/// design.
+#[test]
+fn multifamily_non_cavity_declarations_produce_no_phantom_zones_or_warnings() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture should parse");
+    assert!(
+        !building
+            .zones
+            .iter()
+            .any(|z| matches!(z.zone_type, ZoneType::Attic | ZoneType::Foundation)),
+        "the below-apartment attic and above-apartment foundation name no zones"
+    );
+    assert!(
+        building
+            .parse_warnings
+            .iter()
+            .all(|w| !w.message.contains("empty declared zone")
+                && !w.message.contains("no Foundation thermal zone")),
+        "the non-cavity declarations must not warn: {:?}",
+        building.parse_warnings
+    );
+}
+
+/// The real fixture corpus carries several non-cavity declaration shapes.
+/// None is a genuinely empty thermal-zone declaration, so the production
+/// parse must not report a dropped zone for any of them.
+#[test]
+fn committed_fixtures_do_not_report_dropped_empty_zones() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures");
+    let mut fixtures = Vec::new();
+    collect_xml_fixtures(&root, &mut fixtures);
+    assert!(!fixtures.is_empty(), "the fixture corpus must not be empty");
+
+    let mut reported = Vec::new();
+    for fixture in fixtures {
+        let xml = std::fs::read_to_string(&fixture).expect("fixture should be readable");
+        let Ok(building) = hares_input::hpxml::parse_hpxml_str(&xml) else {
+            continue;
+        };
+        reported.extend(
+            building
+                .parse_warnings
+                .iter()
+                .filter(|warning| {
+                    warning.message.contains("empty declared zone")
+                        || warning.message.contains("no Foundation thermal zone")
+                })
+                .map(|warning| format!("{}: {}", fixture.display(), warning.message)),
+        );
+    }
+    assert!(
+        reported.is_empty(),
+        "committed fixtures must not gain dropped-zone warnings:\n{}",
+        reported.join("\n")
     );
 }
 
