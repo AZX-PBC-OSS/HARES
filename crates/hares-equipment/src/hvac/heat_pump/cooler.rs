@@ -69,6 +69,7 @@ impl HpCooler {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::DEMAND_RESPONSE
                     | ControlCapabilities::IDEAL_CAPACITY
+                    | ControlCapabilities::MAX_CAPACITY_FRACTION
                     | ControlCapabilities::NON_HVAC_ZONE_INPUT,
                 core_capabilities: CoreCapabilities::ELECTRIC
                     | CoreCapabilities::HAS_MODE
@@ -386,6 +387,7 @@ impl GshpCooler {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::DEMAND_RESPONSE
                     | ControlCapabilities::IDEAL_CAPACITY
+                    | ControlCapabilities::MAX_CAPACITY_FRACTION
                     | ControlCapabilities::NON_HVAC_ZONE_INPUT,
                 core_capabilities: CoreCapabilities::ELECTRIC
                     | CoreCapabilities::HAS_MODE
@@ -871,6 +873,7 @@ impl WshpCooler {
                     | ControlCapabilities::MODE_OVERRIDE
                     | ControlCapabilities::DEMAND_RESPONSE
                     | ControlCapabilities::IDEAL_CAPACITY
+                    | ControlCapabilities::MAX_CAPACITY_FRACTION
                     | ControlCapabilities::NON_HVAC_ZONE_INPUT,
                 core_capabilities: CoreCapabilities::ELECTRIC
                     | CoreCapabilities::HAS_MODE
@@ -1454,6 +1457,42 @@ mod tests {
             "expected at least 2 ports, got {}",
             eq.ports().len()
         );
+    }
+
+    /// Every heat-pump cooler wrapper exposes the inner unit's external
+    /// capacity-fraction control instead of rejecting it at its own descriptor.
+    #[test]
+    fn cooler_wrappers_accept_max_capacity_fraction_control() {
+        let env = cooling_env(21.0, 35.0);
+        let cfg = base_config();
+        macro_rules! assert_capacity_control {
+            ($equipment:expr, $class:literal) => {{
+                let mut equipment = $equipment;
+                equipment.init(&cfg, &env).unwrap();
+                equipment
+                    .apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.5 })
+                    .unwrap_or_else(|err| {
+                        panic!("{} rejected max-capacity control: {err}", $class)
+                    });
+                assert!(
+                    equipment
+                        .descriptor()
+                        .control_capabilities
+                        .contains(ControlCapabilities::MAX_CAPACITY_FRACTION),
+                    "{} does not declare max-capacity control",
+                    $class
+                );
+                assert_eq!(
+                    equipment.inner.core.hvac.control.max_capacity_fraction, 0.5,
+                    "{} did not forward max-capacity control",
+                    $class
+                );
+            }};
+        }
+        assert_capacity_control!(HpCooler::ashp_cooler(cfg.clone()), "ASHP");
+        assert_capacity_control!(HpCooler::mshp_cooler(cfg.clone()), "MSHP");
+        assert_capacity_control!(GshpCooler::new(cfg.clone()), "GSHP");
+        assert_capacity_control!(WshpCooler::new(cfg.clone()), "WSHP");
     }
 
     /// MSHP cooler must use the canonical SI airflow ratio for mini-split cooling.

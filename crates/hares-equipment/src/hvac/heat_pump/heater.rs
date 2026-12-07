@@ -1908,7 +1908,11 @@ impl HeatPumpHeaterCore {
             == SpeedControlMode::VariableSpeedIdeal
             && self.use_ideal
             && self.ideal_capacity_w > f64::EPSILON;
-        let plr = if ideal_variable_speed_call {
+        // The bracket's duty cycle describes the compressor's operating point.
+        // When the compressor is off (ER-only), the fan must instead follow the
+        // delivered ER load, so the ER-only case falls through to the
+        // load-fraction denominator below rather than the bracket duty.
+        let plr = if ideal_variable_speed_call && hp_on_control {
             // The variable-speed selection already bracketed the request after
             // applying the external capacity limit. Re-deriving PLR from the
             // uncapped request here would erase lowest-stage cycling.
@@ -5275,6 +5279,72 @@ mod tests {
         assert!(
             (er_stages_on - 2.0).abs() < 1e-6,
             "non-ideal 2-stage ER must report 2 stages on, got {er_stages_on}",
+        );
+    }
+
+    /// The ER-only fan follows the delivered load, not the compressor's
+    /// bracket duty. When the compressor is locked out, the ideal
+    /// variable-speed control still brackets the request against the
+    /// compressor ladder; the fan's part-load factor must remain the ER
+    /// load fraction (`ideal / backup`) so the fan does not run at the
+    /// compressor's bracket duty while the compressor is off.
+    #[test]
+    fn er_only_variable_speed_fan_follows_the_delivered_load() {
+        const BACKUP_W: f64 = 6_000.0;
+        const FAN_W: f64 = 300.0;
+        const AIRFLOW_M3_S_PER_W: f64 = 4.0e-5;
+        const REQUEST_W: f64 = 3_000.0;
+        // Two identical stages keep the selected stage's capacity fixed, so
+        // the fan's declared power is FAN_W at every selection.
+        const STAGE_W: f64 = 10_000.0;
+        let cfg = mshp_config_with(|typed| {
+            typed.common.heating_capacity_w = None;
+            typed.common.stage_heating_capacities_w = Some(vec![STAGE_W, STAGE_W]);
+            typed.common.stage_heating_eirs = Some(vec![0.33, 0.33]);
+            typed.common.backup_capacity_w = Some(BACKUP_W);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(FAN_W);
+            typed.common.airflow_m3_s_per_w = Some(AIRFLOW_M3_S_PER_W);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.hp_lockout_temp_c = Some(10.0); // compressor locked out at 0 C
+            typed.er_lockout_temp_c = Some(100.0);
+        });
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        let cold = env(18.0, 0.0, 0.003);
+        eq.init(&cfg, &cold).unwrap();
+        assert_eq!(
+            eq.update_control(&cold),
+            OperatingMode::HeatingER,
+            "the compressor must be locked out at 0 C"
+        );
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .expect("ideal-capacity control accepted");
+        eq.step(&cold, Duration::from_secs(60), &mut ports).unwrap();
+
+        // The load fraction is REQUEST / BACKUP; the fan's declared power is
+        // the stage's FAN_W. The compressor bracket duty would instead scale
+        // the fan by REQUEST / STAGE.
+        let load_fraction = REQUEST_W / BACKUP_W;
+        assert!(
+            (eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(-1.0) - load_fraction).abs() < 1e-12,
+            "the ER-only part-load ratio must be the delivered load fraction {load_fraction}, \
+             got {:?}",
+            eq.telemetry().get(tk::PART_LOAD_RATIO),
+        );
+        let expected_fan_w = FAN_W * load_fraction;
+        let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
+        assert!(
+            (fan_w - expected_fan_w).abs() < 1e-6,
+            "the ER-only fan must follow the delivered load ({expected_fan_w:.1} W), \
+             got {fan_w:.3} W (the compressor bracket duty would give {} W)",
+            FAN_W * (REQUEST_W / STAGE_W),
         );
     }
 
