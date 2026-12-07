@@ -18,12 +18,13 @@ use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
 use hares_equipment::hvac::heat_pump_config::{HeatPumpCoolerConfig, HeatPumpHeaterConfig};
 use hares_equipment::hvac::heating_config::{GasBoilerConfig, GasFurnaceConfig};
 use hares_equipment::{
-    ElectricResistanceWaterHeaterConfig, Equipment, EquipmentRegistry, GasWaterHeaterConfig,
-    HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
+    ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig, EquipmentRegistry,
+    GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::{ZoneType, parse_building};
 use hares_input::hpxml::equipment::resolve_equipment;
+use hares_input::hpxml::resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     EnvironmentState, FuelType, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator,
@@ -62,16 +63,25 @@ fn resolve(xml: &str) -> Vec<hares_input::EquipmentSpec> {
 }
 
 fn resolve_with_defaults(xml: &str, defaults: &DefaultsStore) -> Vec<hares_input::EquipmentSpec> {
+    resolve_with_defaults_and_warnings(xml, defaults).0
+}
+
+fn resolve_with_defaults_and_warnings(
+    xml: &str,
+    defaults: &DefaultsStore,
+) -> (Vec<hares_input::EquipmentSpec>, Vec<hares_types::Warning>) {
     let building = parse_building(xml).expect("should parse");
-    resolve_equipment(
+    let mut warnings = Vec::new();
+    let specs = resolve_equipment(
         &building,
         building.climate_zone_iecc.as_deref(),
         None,
         defaults,
         None,
-        &mut Vec::new(),
+        &mut warnings,
     )
-    .expect("resolve_equipment should succeed")
+    .expect("resolve_equipment should succeed");
+    (specs, warnings)
 }
 
 fn repo_defaults() -> DefaultsStore {
@@ -142,18 +152,18 @@ fn make_env(zone_temp_c: f64, outdoor_temp_c: f64) -> EnvironmentState {
     }
 }
 
-fn init_equipment(spec: &hares_input::EquipmentSpec, env: &EnvironmentState) -> Box<dyn Equipment> {
+fn init_config(class: &str, cfg: &EquipmentConfig, env: &EnvironmentState) -> Box<dyn Equipment> {
     let registry = EquipmentRegistry::new();
-    let cfg = spec
-        .typed_config
-        .as_ref()
-        .expect("typed config expected")
-        .clone();
     let mut eq = registry
-        .create(&spec.name, cfg.clone())
+        .create(class, cfg.clone())
         .expect("equipment should create");
-    eq.init(&cfg, env).expect("equipment should init");
+    eq.init(cfg, env).expect("equipment should init");
     eq
+}
+
+fn init_equipment(spec: &hares_input::EquipmentSpec, env: &EnvironmentState) -> Box<dyn Equipment> {
+    let cfg = spec.typed_config.as_ref().expect("typed config expected");
+    init_config(&spec.name, cfg, env)
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +723,165 @@ fn heat_pump_typed_config_for_mini_split_sets_four_speeds() {
     assert_eq!(cooler_cfg.common.number_of_speeds, 4);
     assert!(heater_cfg.common.is_mini_split);
     assert_eq!(heater_cfg.common.number_of_speeds, 4);
+}
+
+/// The multi-HVAC fixture's COP-rated ground-source heat pump refuses the
+/// HSPF substitution: its heater collapses to one speed carrying the exact
+/// rated `1.0 / COP` EIR and initializes cleanly, while the EER-matched
+/// cooler keeps its two-speed stage table.
+#[test]
+fn cop_rated_gshp_heater_collapses_and_initializes() {
+    let specs = resolve_ochre_fixture("base-hvac-multiple.xml");
+
+    let heater_spec = specs
+        .iter()
+        .find(|s| s.name == "GSHP Heater")
+        .expect("GSHP Heater spec");
+    let heater: HeatPumpHeaterConfig = heater_spec
+        .typed_config
+        .as_ref()
+        .expect("the GSHP heater carries a typed config")
+        .typed()
+        .expect("HeatPumpHeaterConfig");
+    assert_eq!(heater.common.number_of_speeds, 1);
+    assert_eq!(heater.common.heating_eir, Some(1.0 / 3.6));
+    init_equipment(heater_spec, &make_env(20.0, 5.0));
+
+    let cooler: HeatPumpCoolerConfig = specs
+        .iter()
+        .find(|s| s.name == "GSHP Cooler")
+        .expect("GSHP Cooler spec")
+        .typed_config
+        .as_ref()
+        .expect("the GSHP cooler carries a typed config")
+        .typed()
+        .expect("HeatPumpCoolerConfig");
+    assert_eq!(cooler.common.number_of_speeds, 2);
+    assert_eq!(
+        cooler
+            .common
+            .stage_cooling_capacities_w
+            .as_ref()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+/// A mini-split whose heater and cooler both miss their CSV efficiency kind
+/// keep their four-speed variable-speed fallbacks (no fabricated stage table)
+/// and initialize cleanly on both axes.
+#[test]
+fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
+    let xml = minimal_xml(
+        r#"<Systems><HVAC><HeatPump>
+            <HeatPumpType>mini-split</HeatPumpType>
+            <HeatingCapacity>24000</HeatingCapacity>
+            <CoolingCapacity>24000</CoolingCapacity>
+            <AnnualHeatingEfficiency><Units>COP</Units><Value>4.0</Value></AnnualHeatingEfficiency>
+            <AnnualCoolingEfficiency><Units>EER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+        </HeatPump></HVAC></Systems>"#,
+    );
+    let (specs, warnings) = resolve_with_defaults_and_warnings(&xml, &repo_defaults());
+    assert_eq!(
+        warnings.len(),
+        2,
+        "one public warning per axis: {warnings:?}"
+    );
+    for equipment_name in ["MSHP Heater", "MSHP Cooler"] {
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.source.as_ref() == "hpxml"
+                    && warning.message.contains(equipment_name)
+                    && warning.message.contains("available efficiency kinds:")
+            }),
+            "the public entry point returns the {equipment_name} miss: {warnings:?}"
+        );
+    }
+    let env = make_env(24.0, 32.0);
+
+    let heater_spec = specs
+        .iter()
+        .find(|s| s.name == "MSHP Heater")
+        .expect("MSHP Heater spec");
+    let heater: HeatPumpHeaterConfig = heater_spec
+        .typed_config
+        .as_ref()
+        .expect("the MSHP heater carries a typed config")
+        .typed()
+        .expect("HeatPumpHeaterConfig");
+    assert_eq!(heater.common.number_of_speeds, 4);
+    assert_eq!(heater.common.stage_heating_capacities_w, None);
+    init_equipment(heater_spec, &env);
+
+    let cooler_spec = specs
+        .iter()
+        .find(|s| s.name == "MSHP Cooler")
+        .expect("MSHP Cooler spec");
+    let cooler: HeatPumpCoolerConfig = cooler_spec
+        .typed_config
+        .as_ref()
+        .expect("the MSHP cooler carries a typed config")
+        .typed()
+        .expect("HeatPumpCoolerConfig");
+    assert_eq!(cooler.common.number_of_speeds, 4);
+    assert_eq!(cooler.common.stage_cooling_capacities_w, None);
+    init_equipment(cooler_spec, &env);
+}
+
+/// An autosized COP-rated ground-source heat pump rebuilds after capacity
+/// injection to a single-speed heater that initializes, while the EER-matched
+/// cooler keeps its two-speed stage table.
+#[test]
+fn autosized_cop_rated_gshp_heater_rebuild_initializes() {
+    let xml = minimal_xml(
+        r#"<Systems><HVAC><HeatPump>
+            <HeatPumpType>ground-to-air</HeatPumpType>
+            <AnnualHeatingEfficiency><Units>COP</Units><Value>3.6</Value></AnnualHeatingEfficiency>
+            <AnnualCoolingEfficiency><Units>EER</Units><Value>20.0</Value></AnnualCoolingEfficiency>
+        </HeatPump></HVAC></Systems>"#,
+    );
+    let specs = resolve_with_defaults(&xml, &repo_defaults());
+    let env = make_env(20.0, 5.0);
+
+    let heater_spec = specs
+        .iter()
+        .find(|s| s.name == "GSHP Heater")
+        .expect("GSHP Heater spec");
+    let mut heater_params = heater_spec.parameters.clone();
+    heater_params.insert(
+        "heating_capacity_w".to_string(),
+        serde_json::json!(10_000.0),
+    );
+    let rebuilt_heater =
+        rebuild_hvac_typed_config("GSHP Heater", &heater_params, &DuctDseParams::default())
+            .expect("the autosized heater rebuilds");
+    let heater: HeatPumpHeaterConfig = rebuilt_heater.typed().expect("HeatPumpHeaterConfig");
+    assert_eq!(heater.common.number_of_speeds, 1);
+    assert_eq!(heater.common.heating_eir, Some(1.0 / 3.6));
+    init_config("GSHP Heater", &rebuilt_heater, &env);
+
+    let cooler_spec = specs
+        .iter()
+        .find(|s| s.name == "GSHP Cooler")
+        .expect("GSHP Cooler spec");
+    let mut cooler_params = cooler_spec.parameters.clone();
+    cooler_params.insert(
+        "cooling_capacity_w".to_string(),
+        serde_json::json!(10_000.0),
+    );
+    let rebuilt_cooler =
+        rebuild_hvac_typed_config("GSHP Cooler", &cooler_params, &DuctDseParams::default())
+            .expect("the autosized cooler rebuilds");
+    let cooler: HeatPumpCoolerConfig = rebuilt_cooler.typed().expect("HeatPumpCoolerConfig");
+    assert_eq!(cooler.common.number_of_speeds, 2);
+    assert_eq!(
+        cooler
+            .common
+            .stage_cooling_capacities_w
+            .as_ref()
+            .map(Vec::len),
+        Some(2)
+    );
 }
 
 // ---------------------------------------------------------------------------
