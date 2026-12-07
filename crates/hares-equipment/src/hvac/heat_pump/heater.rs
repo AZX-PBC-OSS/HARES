@@ -3336,6 +3336,46 @@ mod tests {
     /// A custom mini-split stage table, rather than the generated four-stage
     /// table, is the stage count flow-fraction validation must use.
     #[test]
+    fn mshp_accepts_flow_fraction_curves_matching_custom_stage_table() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        // The sibling cooling table is not the heater's curve-count contract.
+        typed.common.stage_cooling_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.capacity_biquadratic_coeffs = Some("[[2.0,0,0,0,0,0]]".to_string());
+        typed.common.eir_biquadratic_coeffs = Some("[[0.5,0,0,0,0,0]]".to_string());
+        typed.common.cap_ff_coeffs = Some("[[0.5,0.5,0.0],[0.8,0.4,0.0]]".to_string());
+        typed.common.eir_ff_coeffs = Some("[[1.0,0.0,0.0],[0.6,0.2,0.0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_custom_stages".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let environment = env(18.0, 5.0, 0.004);
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        eq.init(&cfg, &environment)
+            .expect("two flow-fraction curves match the two custom stages");
+
+        // The ASHP wrapper honors the same typed is_mini_split contract.
+        let mut ashp = ASHPHeater::new(cfg.clone());
+        ashp.init(&cfg, &environment)
+            .expect("the ASHP wrapper accepts the same custom mini-split ladder");
+        assert_eq!(ashp.core.hvac.config.heating_capacities_w.len(), 2);
+
+        for (curve_index, expected) in [(0, 2.0), (2, 2.4), (1, 0.5), (3, 0.4)] {
+            let (_, actual) =
+                eq.core
+                    .hvac
+                    .evaluate_biquadratic_with_flow(curve_index, 20.0, 5.0, 1.0);
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "curve {curve_index} must use its own stage's flow curve: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
     fn mshp_rejects_flow_fraction_curves_beyond_custom_stage_table() {
         let mut typed = mshp_typed_config(10_000.0);
         typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);

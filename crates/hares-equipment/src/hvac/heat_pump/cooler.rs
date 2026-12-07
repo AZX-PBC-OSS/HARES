@@ -1495,6 +1495,47 @@ mod tests {
         assert_capacity_control!(WshpCooler::new(cfg.clone()), "WSHP");
     }
 
+    /// An explicit mini-split cooling ladder, rather than the generated
+    /// four-speed declaration, determines the matching flow-curve count.
+    #[test]
+    fn mshp_cooler_accepts_flow_fraction_curves_matching_custom_stage_table() {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        typed.common.stage_cooling_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        typed.common.stage_cooling_eirs = Some(vec![0.33, 0.33]);
+        typed.common.capacity_biquadratic_coeffs = Some("[[2.0,0,0,0,0,0]]".to_string());
+        typed.common.eir_biquadratic_coeffs = Some("[[0.5,0,0,0,0,0]]".to_string());
+        typed.common.cap_ff_coeffs = Some("[[0.5,0.5,0.0],[0.8,0.4,0.0]]".to_string());
+        typed.common.eir_ff_coeffs = Some("[[1.0,0.0,0.0],[0.6,0.2,0.0]]".to_string());
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_custom_stages".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        eq.init(&cfg, &cooling_env(24.0, 35.0))
+            .expect("two flow-fraction curves match the two custom cooling stages");
+
+        assert_eq!(eq.inner.core.hvac.config.cooling_capacities_w.len(), 2);
+        assert_eq!(
+            eq.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal,
+            "the explicit two-stage ladder must retain mini-split modulation"
+        );
+        let (_, stage_one) = eq
+            .inner
+            .core
+            .hvac
+            .evaluate_biquadratic_with_flow(2, 20.0, 35.0, 1.0);
+        assert!(
+            (stage_one - 2.4).abs() < 1e-12,
+            "stage 1 must use its own flow curve, got {stage_one}"
+        );
+    }
+
     /// MSHP cooler must use the canonical SI airflow ratio for mini-split cooling.
     #[test]
     fn mshp_cooler_uses_mini_split_cool_default_airflow_ratio() {

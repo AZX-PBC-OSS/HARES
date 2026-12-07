@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::EquipmentConfig;
 use crate::config::ConfigPayload;
 
-use super::hvac_core::DEFAULT_BIQUADRATIC_COEFFS;
+use super::hvac_core::{DEFAULT_BIQUADRATIC_COEFFS, HvacEquipmentType};
 use super::speed_control::SpeedControlMode;
 
 /// Serde default for `number_of_speeds` fields across all HVAC config structs.
@@ -182,6 +182,31 @@ pub(super) fn curve_text<'a>(config: &'a EquipmentConfig, key: &str) -> Option<&
     config
         .get_str(key)
         .or_else(|| typed_value(config, key).and_then(serde_json::Value::as_str))
+}
+
+/// The stage count an explicit typed capacity table establishes before the
+/// equipment wrapper initializes it. A custom ladder, rather than the declared
+/// variable-speed count, is the curve-count contract when a table is present.
+/// The shared heat-pump config can carry both axes, so only the operating
+/// direction's table participates. Cooler wrappers map their table to the
+/// central AC's `stage_capacities_w` field.
+pub(super) fn configured_curve_stage_count(
+    config: &EquipmentConfig,
+    equipment_type: HvacEquipmentType,
+    fallback: usize,
+) -> usize {
+    if equipment_type == HvacEquipmentType::Other {
+        return fallback;
+    }
+    let keys: &[&str] = if equipment_type.is_heating() {
+        &["stage_heating_capacities_w"]
+    } else {
+        &["stage_cooling_capacities_w", "stage_capacities_w"]
+    };
+    keys.iter()
+        .find_map(|key| typed_value(config, key).and_then(serde_json::Value::as_array))
+        .map(Vec::len)
+        .unwrap_or(fallback)
 }
 
 #[cfg(not(test))]

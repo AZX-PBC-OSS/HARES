@@ -10,9 +10,9 @@ use hares_types::{ControlSignal, EnvironmentState, HaresError, ScheduleSource, W
 use crate::EquipmentConfig;
 
 use super::core_config::{
-    build_setpoint_source, extract_bool, extract_numeric, load_biquadratic_coeffs,
-    load_bounds_pair, load_split_biquadratic_curves, load_triple_curves, parse_speed_control_mode,
-    validate_load_fraction,
+    build_setpoint_source, configured_curve_stage_count, extract_bool, extract_numeric,
+    load_biquadratic_coeffs, load_bounds_pair, load_split_biquadratic_curves, load_triple_curves,
+    parse_speed_control_mode, validate_load_fraction,
 };
 use super::default_curves::{BiquadraticCurveSource, maybe_substitute_defaults};
 use super::helpers::{resolve_served_zone, validate_zone_id};
@@ -932,12 +932,14 @@ impl HvacEquipment {
         // A single entry broadcasts across every speed stage; a multi-entry
         // list carries one quadratic per stage. Parse errors propagate with
         // `?` rather than silently keeping the identity default.
+        let curve_stage_count =
+            configured_curve_stage_count(config, self.config.equipment_type, speed_count);
         if let Some(curves) = load_triple_curves(config, "cap_ff_coeffs")? {
-            Self::validate_flow_fraction_curve_count(&curves, speed_count, "cap_ff_coeffs")?;
+            Self::validate_flow_fraction_curve_count(&curves, curve_stage_count, "cap_ff_coeffs")?;
             self.config.cap_ff_coeffs = curves;
         }
         if let Some(curves) = load_triple_curves(config, "eir_ff_coeffs")? {
-            Self::validate_flow_fraction_curve_count(&curves, speed_count, "eir_ff_coeffs")?;
+            Self::validate_flow_fraction_curve_count(&curves, curve_stage_count, "eir_ff_coeffs")?;
             self.config.eir_ff_coeffs = curves;
         }
 

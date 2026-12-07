@@ -1649,10 +1649,16 @@ impl Default for HeatPumpCoolerConfig {
 }
 
 impl HeatPumpCoolerConfig {
-    /// Returns the effective number of speeds, forcing 4 when `is_mini_split` is true.
+    /// Returns the explicit mini-split ladder's length when present, the
+    /// generated four-speed count otherwise, and the declared count for other
+    /// heat pumps.
     pub fn effective_number_of_speeds(&self) -> u8 {
         if self.common.is_mini_split {
-            4
+            self.common
+                .stage_cooling_capacities_w
+                .as_ref()
+                .map(|stages| stages.len() as u8)
+                .unwrap_or(4)
         } else {
             self.common.number_of_speeds
         }
@@ -1662,6 +1668,9 @@ impl HeatPumpCoolerConfig {
     ///
     /// Mini-split coolers are modeled as continuously variable-speed equipment.
     pub fn cooling_speed_control_mode(&self) -> SpeedControlMode {
+        if self.common.is_mini_split {
+            return SpeedControlMode::VariableSpeedIdeal;
+        }
         let n = self.effective_number_of_speeds();
         match n {
             1 => SpeedControlMode::SingleSpeed,

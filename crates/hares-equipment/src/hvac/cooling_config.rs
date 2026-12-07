@@ -158,6 +158,9 @@ impl EquipmentTypedConfig for CentralAirConditionerConfig {
 
 impl CentralAirConditionerConfig {
     pub fn cooling_speed_control_mode(&self) -> SpeedControlMode {
+        if self.system_type.as_deref() == Some("mini-split") {
+            return SpeedControlMode::VariableSpeedIdeal;
+        }
         match self.number_of_speeds {
             1 => SpeedControlMode::SingleSpeed,
             2 => SpeedControlMode::TwoSpeedSetpoint,
