@@ -875,10 +875,10 @@ impl HvacEquipment {
                 .get_f64("number_of_speeds")
                 .or_else(|| extract_numeric(config, "number_of_speeds"));
             if let Some(n) = configured
-                && (!n.is_finite() || n > MAX_SPEEDS as f64)
+                && (!n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > MAX_SPEEDS as f64)
             {
                 return Err(HaresError::Equipment(format!(
-                    "number_of_speeds must be finite and no greater than {MAX_SPEEDS}, got {n}"
+                    "number_of_speeds must be a finite non-negative integer no greater than {MAX_SPEEDS}, got {n}"
                 )));
             }
             configured.map(|n| (n as usize).max(1)).unwrap_or(1)
@@ -891,7 +891,7 @@ impl HvacEquipment {
         // Per-stage biquadratic curve-count validation is deferred to
         // equipment-specific init (heater.rs, air_conditioner.rs, etc.)
         // because heating_capacities_w / cooling_capacities_w are set after
-        // hvac_core::init() returns. See Known Limitations in T-0481.
+        // hvac_core::init() returns.
         // OCHRE HVAC.py: biquadratic CSV files specify `min_Twb`, `max_Twb`,
         // `min_Tdb`, `max_Tdb` bounds. Load from config if provided.
         self.config.biquadratic_x1_bounds = load_bounds_pair(
@@ -1133,7 +1133,7 @@ impl HvacEquipment {
     ///
     /// A single identity curve (`n_coeffs == 1`) or a single cap+EIR pair shared
     /// across all stages (`n_coeffs == 2`) are legitimate regardless of `n_speeds`.
-    /// When multiple pairs are provided, they must cover every speed stage exactly —
+    /// When multiple pairs are provided, they must cover every speed stage exactly:
     /// partial or excess per-stage curves are a configuration error.
     ///
     /// Rejects a multi-pair count other than `n_speeds * 2` with a descriptive

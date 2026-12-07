@@ -327,7 +327,7 @@ enum BracketedCoefficients {
 /// Parse a bracketed JSON coefficient list or a legacy comma/space-separated
 /// list. Every token must be a finite float; malformed text is an equipment
 /// error rather than a separator to skip.
-fn parse_f64_numbers(raw: &str) -> crate::Result<Vec<f64>> {
+fn parse_f64_numbers(raw: &str, nested_row_width: usize) -> crate::Result<Vec<f64>> {
     let raw = raw.trim();
     if !raw.bytes().any(|byte| byte.is_ascii_digit()) {
         return Ok(Vec::new());
@@ -340,7 +340,17 @@ fn parse_f64_numbers(raw: &str) -> crate::Result<Vec<f64>> {
         })?;
         match curves {
             BracketedCoefficients::Flat(numbers) => numbers,
-            BracketedCoefficients::Nested(curves) => curves.into_iter().flatten().collect(),
+            BracketedCoefficients::Nested(curves) => {
+                for (row, curve) in curves.iter().enumerate() {
+                    if curve.len() != nested_row_width {
+                        return Err(HaresError::Equipment(format!(
+                            "nested coefficient row {row} has {}, expected {nested_row_width}",
+                            curve.len()
+                        )));
+                    }
+                }
+                curves.into_iter().flatten().collect()
+            }
         }
     } else {
         raw.split(|ch: char| ch == ',' || ch.is_whitespace())
@@ -361,7 +371,7 @@ fn parse_f64_numbers(raw: &str) -> crate::Result<Vec<f64>> {
 }
 
 pub(super) fn parse_biquadratic_list(raw: &str) -> crate::Result<Vec<[f64; 6]>> {
-    let numbers = parse_f64_numbers(raw)?;
+    let numbers = parse_f64_numbers(raw, 6)?;
     if numbers.is_empty() {
         return Err(HaresError::Equipment(
             "biquadratic coefficient list contained zero parseable coefficients".to_string(),
@@ -380,7 +390,7 @@ pub(super) fn parse_biquadratic_list(raw: &str) -> crate::Result<Vec<[f64; 6]>> 
 /// per-stage PLR coefficients and the flow-fraction curves. `key` names the
 /// config key in the error a malformed list produces.
 pub(super) fn parse_f64_triples(raw: &str, key: &str) -> crate::Result<Vec<[f64; 3]>> {
-    let numbers = parse_f64_numbers(raw)?;
+    let numbers = parse_f64_numbers(raw, 3)?;
     if numbers.is_empty() {
         return Err(HaresError::Equipment(format!(
             "{key} contained zero parseable coefficients"
@@ -750,6 +760,24 @@ mod tests {
         assert!(
             err.to_string().contains("invalid coefficient"),
             "the error must identify the malformed input, got: {err}"
+        );
+    }
+
+    #[test]
+    fn nested_curve_rows_reject_regrouped_coefficients() {
+        let malformed = "[[1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]";
+        let biquadratic = parse_biquadratic_list(malformed)
+            .expect_err("a nested biquadratic row must contain exactly six coefficients");
+        assert!(
+            biquadratic.to_string().contains("expected 6"),
+            "the error must name the biquadratic row width, got: {biquadratic}"
+        );
+
+        let triple = parse_f64_triples(malformed, "cap_ff_coeffs")
+            .expect_err("a nested quadratic row must contain exactly three coefficients");
+        assert!(
+            triple.to_string().contains("expected 3"),
+            "the error must name the quadratic row width, got: {triple}"
         );
     }
 

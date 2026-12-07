@@ -5331,6 +5331,32 @@ fn raw_hvac_init_rejects_speed_count_above_supported_maximum() {
     );
 }
 
+/// Raw speed counts describe discrete stages, so negative and fractional
+/// declarations fail instead of being truncated into a different unit.
+#[test]
+fn raw_hvac_init_rejects_negative_or_fractional_speed_counts() {
+    use hares_equipment::{HvacEquipment, HvacEquipmentType, config::ConfigValue};
+
+    for speed_count in [-1.0, 1.5] {
+        let config = EquipmentConfig::raw(
+            "custom hvac".to_string(),
+            "Custom HVAC".to_string(),
+            std::collections::HashMap::from([(
+                "number_of_speeds".to_string(),
+                ConfigValue::Float(speed_count),
+            )]),
+        );
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let err = hvac
+            .init(&config, &env_with_zone_temp(18.0))
+            .expect_err("a negative or fractional speed count must fail initialization");
+        assert!(
+            err.to_string().contains("number_of_speeds"),
+            "the error must name the offending field for {speed_count}, got: {err}"
+        );
+    }
+}
+
 /// Valid raw fractions are applied rather than merely passing validation.
 #[test]
 fn raw_hvac_init_applies_valid_load_fractions() {
