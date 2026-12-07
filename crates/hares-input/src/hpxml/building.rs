@@ -8306,7 +8306,7 @@ mod tests {
     /// roof, a below-apartment attic, a cathedral ceiling; a slab-on-grade,
     /// ambient, or above-apartment foundation) name no thermal zone: none
     /// creates one, none leaves a phantom for the prune to drop, and none
-    /// warns (OCHRE hpxml.py:286 and 575-576). Each document declares both a
+    /// warns (OCHRE hpxml.py:286 and 577). Each document declares both a
     /// non-cavity attic and a non-cavity foundation, so the missing-
     /// foundations slab-on-grade default warning stays out of the way.
     #[test]

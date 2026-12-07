@@ -1392,8 +1392,7 @@ fn csv_boundaries_no_wildcard_fallthrough_for_defined_entries() {
     .into_iter()
     .collect();
 
-    // Adjacent entries are excluded — their resolution is handled by the
-    // hardcoded adjacent path, not the CSV-derived map.
+    // Adjacent entries are covered by the orientation-aware party-key tests above.
     let skip_adjacent = |name: &str| -> bool { name.starts_with("Adjacent") };
 
     // Skylight and Window return None — they bypass the LUT.
