@@ -4677,7 +4677,7 @@ mod tests {
     /// The original non-DST fallback used `(step + schedule_start_offset) % len`,
     /// which accumulates the step counter linearly. After Feb 29 in a leap year,
     /// the step counter is +1 relative to the adjusted doy0, permanently shifting
-    /// the schedule by one day for the remainder of the year. T-0032.
+    /// the schedule by one day for the remainder of the year.
     #[test]
     fn non_dst_running_path_handles_leap_year_feb_29() {
         let n = 8760;
@@ -5452,7 +5452,7 @@ mod tests {
         #[test]
         fn schedule_without_dst_unchanged() {
             // Use 2023 (non-leap year) to isolate DST behaviour from leap-year
-            // schedule offset concerns (T-0032).
+            // schedule offset concerns.
             let start = utc_offset().with_ymd_and_hms(2023, 3, 12, 6, 0, 0).unwrap();
             let mut mgr_no_dst = EnvironmentManager::new(
                 annual_hourly_weather(),
@@ -5477,7 +5477,7 @@ mod tests {
         /// Civil time jumps from 1:59:59 to 3:00:00. Schedule row for civil
         /// hour 2 AM is never accessed; hour 3 AM is used instead.
         /// Uses 2023 (non-leap year) to isolate DST behaviour from leap-year
-        /// schedule offset concerns (T-0032).
+        /// schedule offset concerns.
         #[test]
         fn schedule_spring_forward_skips_civil_hour() {
             // EST = UTC-5. At 2023-03-12T07:00:00Z the wall clock is 2:00 AM EST,
@@ -5519,7 +5519,7 @@ mod tests {
         /// Civil time 1:00 AM occurs twice. The schedule row for civil hour 1 AM
         /// is reused for both occurrences.
         /// Uses 2023 (non-leap year) to isolate DST behaviour from leap-year
-        /// schedule offset concerns (T-0032).
+        /// schedule offset concerns.
         #[test]
         fn schedule_fall_back_reuses_civil_hour() {
             // EDT = UTC-4. At 2023-11-05T05:00:00Z the wall clock is 1:00 AM EDT.
@@ -5733,8 +5733,8 @@ mod tests {
             }
         }
 
-        /// The documented cyclic-addressing convention's DST edge, the
-        /// reviewer's probe shape: a five-day March run at 900 s over
+        /// The documented cyclic-addressing convention's DST edge: a
+        /// five-day March run at 900 s over
         /// America/Denver's 2024 spring-forward. The table spans the run
         /// in fixed-offset time, each row's value its own index; after
         /// the spring-forward the civil clock runs up to 3600 s past the

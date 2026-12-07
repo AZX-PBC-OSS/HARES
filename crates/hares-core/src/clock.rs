@@ -2,16 +2,15 @@
 //!
 //! ## Local Time Convention
 //!
-//! HARES treats all timestamps as **local time**. The `.hour()`,
-//! `.weekday()`, and `.month()` accessors on `start_time` are used
-//! directly by schedule evaluation, daily profiles, and actor logic.
-//! The timezone offset is carried through but **only the wall-clock
-//! digits matter** -- `12:00 UTC+0` and `12:00 UTC-7` both read as
-//! hour 12. The offset is effectively ignored unless `civil_timezone`
-//! is set for DST-aware reinterpretation.
+//! HARES treats simulation timestamps as **local standard time**. The
+//! `.hour()`, `.weekday()`, and `.month()` accessors on `start_time` drive
+//! synthetic annual schedule evaluation, daily profiles, and actor logic.
+//! Explicitly timestamped CSVs are the exception: offset-aware rows compare
+//! exact UTC instants, while naive rows compare local wall-clock fields.
+//! For schedule addressing, `civil_timezone` affects synthetic annual tables alone.
 //!
-//! Pass the intended local hour in `start_time`. If you mean noon
-//! Denver time, pass `12:00` -- not `19:00 UTC`.
+//! For wall-clock-driven inputs, pass the intended local hour in
+//! `start_time`. If you mean noon Denver time, pass `12:00` -- not `19:00 UTC`.
 //!
 //! `SimClock` iterates over timestep indices `0..total_steps()`.
 //! After iterator exhaustion (`current_step == total_steps()`), `current_time()`
@@ -44,9 +43,9 @@ pub struct SimClock {
     /// rule over a weather file that has no Feb 29 records. The clock
     /// steps from the last step of Feb 28 to Mar 1 00:00, no step is
     /// labelled Feb 29, and the run's step count is the calendar steps
-    /// less the skipped day's. Weather and schedules share the one rule
-    /// (EnergyPlus, "Treat Weather as Actual" = No, simulates such a leap
-    /// year as a 365-day year).
+    /// less the skipped day's. Weather and synthetic annual schedules share
+    /// the 365-day mapping rule (EnergyPlus, "Treat Weather as Actual" = No,
+    /// simulates such a leap year as a 365-day year).
     pub skip_feb29: bool,
     /// DST-aware IANA timezone for civil time queries.
     /// When set, [`current_civil_time`](Self::current_civil_time) converts the

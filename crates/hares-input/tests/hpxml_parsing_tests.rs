@@ -761,6 +761,37 @@ fn validate_cross_inputs_handles_the_latest_schedule_timestamp() {
 }
 
 #[test]
+fn validate_cross_inputs_compares_naive_schedule_coverage_by_wall_clock() {
+    let xml = minimal_xml_with_systems("");
+    let building = parse_building(&xml).expect("should parse");
+    let weather = empty_weather_ts();
+    let mut schedule = empty_schedule_ts();
+    schedule.timestamps = vec![
+        DateTime::parse_from_rfc3339("2021-01-01T00:00:00Z").unwrap(),
+        DateTime::parse_from_rfc3339("2021-01-01T01:00:00Z").unwrap(),
+    ];
+    schedule.timestamp_origin = ScheduleTimestampOrigin::ExplicitLocalNaive;
+    let start = DateTime::parse_from_rfc3339("2021-01-01T00:00:00-07:00").unwrap();
+    let end = DateTime::parse_from_rfc3339("2021-01-01T02:00:00-07:00").unwrap();
+
+    let report = validate_cross_inputs(
+        &building,
+        &weather.meta,
+        &weather,
+        &schedule,
+        &[],
+        Some((start, end)),
+        None,
+    );
+
+    assert!(
+        !report.errors.iter().any(|e| e.field == "ScheduleCoverage"),
+        "naive coverage ignores the storage offset's UTC shift: {:?}",
+        report.errors
+    );
+}
+
+#[test]
 fn two_hour_gap_returns_error() {
     let ts1 = DateTime::parse_from_rfc3339("2021-01-01T00:00:00-07:00").unwrap();
     let ts2 = DateTime::parse_from_rfc3339("2021-01-01T02:00:01-07:00").unwrap();

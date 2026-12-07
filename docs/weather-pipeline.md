@@ -200,7 +200,9 @@ offset = shifted / step_secs
 Weather wraps annually via modular indexing:
 `idx = (current_step + weather_start_offset) % weather.len()`
 
-Schedule offset uses the same pattern without the midpoint shift.
+Synthetic annual schedule offset uses the same pattern without the midpoint
+shift. Explicitly timestamped schedules instead use elapsed seconds from their
+first timestamp; see [Schedule Sources](schedule-sources.md#timestamp-addressing).
 
 ---
 

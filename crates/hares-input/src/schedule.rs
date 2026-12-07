@@ -201,54 +201,83 @@ impl ScheduleTimeSeries {
             && local_start.naive_local() == first.naive_local()
             && local_start.offset() != first.offset();
 
-        let (req_start, req_end, sched_start, sched_end, sim_year, sched_year) =
-            match self.timestamp_origin {
-                ScheduleTimestampOrigin::SyntheticAnnual => return None,
-                ScheduleTimestampOrigin::ExplicitOffsetAware => {
-                    let end_exclusive = last.checked_add_signed(source_step);
-                    if local_start >= first && end_exclusive.is_none_or(|end| local_end <= end) {
-                        return None;
-                    }
-                    let sched_end = end_exclusive.map_or_else(
-                        || format!("{last} + {}s", self.source_step_secs),
-                        |end| end.to_string(),
-                    );
-                    (
-                        local_start.to_string(),
-                        local_end.to_string(),
-                        first.to_string(),
-                        sched_end,
-                        local_start.year(),
-                        first.year(),
-                    )
+        let (
+            req_start,
+            req_end,
+            sched_start,
+            sched_end,
+            sim_year,
+            sched_year,
+            missing_start,
+            missing_end,
+        ) = match self.timestamp_origin {
+            ScheduleTimestampOrigin::SyntheticAnnual => return None,
+            ScheduleTimestampOrigin::ExplicitOffsetAware => {
+                let end_exclusive = last.checked_add_signed(source_step);
+                let missing_start = local_start < first;
+                let missing_end = end_exclusive.is_some_and(|end| local_end > end);
+                if !missing_start && !missing_end {
+                    return None;
                 }
-                ScheduleTimestampOrigin::ExplicitLocalNaive => {
-                    let (ls, le) = (local_start.naive_local(), local_end.naive_local());
-                    let fs = first.naive_local();
-                    let end_exclusive = last.naive_local().checked_add_signed(source_step);
-                    if ls >= fs && end_exclusive.is_none_or(|end| le <= end) {
-                        return None;
-                    }
-                    let sched_end = end_exclusive.map_or_else(
-                        || format!("{} + {}s", last.naive_local(), self.source_step_secs),
-                        |end| end.to_string(),
-                    );
-                    (
-                        ls.to_string(),
-                        le.to_string(),
-                        fs.to_string(),
-                        sched_end,
-                        ls.year(),
-                        fs.year(),
-                    )
+                let sched_end = end_exclusive.map_or_else(
+                    || format!("{last} + {}s", self.source_step_secs),
+                    |end| end.to_string(),
+                );
+                (
+                    local_start.to_string(),
+                    local_end.to_string(),
+                    first.to_string(),
+                    sched_end,
+                    local_start.year(),
+                    first.year(),
+                    missing_start,
+                    missing_end,
+                )
+            }
+            ScheduleTimestampOrigin::ExplicitLocalNaive => {
+                let (ls, le) = (local_start.naive_local(), local_end.naive_local());
+                let fs = first.naive_local();
+                let end_exclusive = last.naive_local().checked_add_signed(source_step);
+                let missing_start = ls < fs;
+                let missing_end = end_exclusive.is_some_and(|end| le > end);
+                if !missing_start && !missing_end {
+                    return None;
                 }
-            };
+                let sched_end = end_exclusive.map_or_else(
+                    || format!("{} + {}s", last.naive_local(), self.source_step_secs),
+                    |end| end.to_string(),
+                );
+                (
+                    ls.to_string(),
+                    le.to_string(),
+                    fs.to_string(),
+                    sched_end,
+                    ls.year(),
+                    fs.year(),
+                    missing_start,
+                    missing_end,
+                )
+            }
+        };
 
-        let mut message = format!(
+        let mut gaps = Vec::with_capacity(2);
+        if missing_start {
+            gaps.push(format!(
+                "missing start coverage: [{req_start}, {sched_start})"
+            ));
+        }
+        if missing_end {
+            gaps.push(format!("missing end coverage: [{sched_end}, {req_end})"));
+        }
+        let mut message = gaps.join("; ");
+        if !message.is_empty() {
+            message.push_str("; ");
+        }
+        message.push_str(&format!(
             "the schedule covers [{sched_start}, {sched_end}) but the run needs \
              [{req_start}, {req_end}); the schedule is addressed cyclically from its first \
              timestamp, so elapsed time past its span wraps to its start"
-        );
+        ));
         if sim_year != sched_year {
             message.push_str(&format!(
                 "; the run's year {sim_year} differs from the schedule's year {sched_year}, \
@@ -375,7 +404,9 @@ impl ScheduleTimeSeries {
     /// - **No-op** (`target_step_secs == source_step_secs`): returns a clone.
     ///
     /// In both cases `target_step_secs` must be an integer multiple (or divisor) of
-    /// `source_step_secs`.
+    /// `source_step_secs`. Downsampling an explicitly timestamped table also requires a
+    /// whole number of groups, so an incomplete final group is rejected rather than silently
+    /// discarded. Synthetic annual tables retain their inclusive-end downsampling behavior.
     pub fn resample(&self, target_step_secs: u32) -> Result<ScheduleTimeSeries, ScheduleError> {
         if target_step_secs == 0 {
             return Err(ScheduleError::Resample(
@@ -479,6 +510,14 @@ impl ScheduleTimeSeries {
             if out_len == 0 {
                 return Err(ScheduleError::Resample(format!(
                     "downsampling by factor {factor} would produce an empty series (source length {})",
+                    self.timestamps.len()
+                )));
+            }
+            if self.has_explicit_timestamps() && !self.timestamps.len().is_multiple_of(factor) {
+                return Err(ScheduleError::Resample(format!(
+                    "downsampling {} source rows to a {target_step_secs}s step would discard \
+                     the incomplete final group; the source row count must be divisible by the \
+                     downsampling factor {factor}",
                     self.timestamps.len()
                 )));
             }
@@ -914,33 +953,10 @@ fn validate_coverage(
         ));
     }
 
-    let schedule_start = series.timestamps[0];
-    let schedule_end_exclusive = series
-        .timestamps
-        .last()
-        .expect("series timestamps are non-empty")
-        .checked_add_signed(Duration::seconds(i64::from(series.source_step_secs)));
-
-    let mut gaps = Vec::new();
-    if simulation_start < schedule_start {
-        gaps.push(format!(
-            "missing start coverage: [{simulation_start}, {schedule_start})"
-        ));
+    if let Some(warning) = series.coverage_warning(simulation_start, simulation_end) {
+        return Err(ScheduleError::Coverage(warning.message));
     }
-    // A mathematical end beyond DateTime's range covers every representable run end.
-    if let Some(schedule_end_exclusive) = schedule_end_exclusive
-        && simulation_end > schedule_end_exclusive
-    {
-        gaps.push(format!(
-            "missing end coverage: [{schedule_end_exclusive}, {simulation_end})"
-        ));
-    }
-
-    if gaps.is_empty() {
-        Ok(())
-    } else {
-        Err(ScheduleError::Coverage(gaps.join("; ")))
-    }
+    Ok(())
 }
 
 /// Parse one schedule timestamp, returning the localized instant and whether
@@ -1283,6 +1299,45 @@ mod tests {
     }
 
     #[test]
+    fn resample_rejects_an_incomplete_final_downsample_group() {
+        let mut csv = schedule_csv_1min_10rows();
+        csv.push_str("\n2021-01-01T00:10:00-07:00,110.0,11.0");
+        let series = parse_schedule_csv_str(&csv, &[], None, None).expect("the schedule parses");
+
+        let err = series
+            .resample(300)
+            .expect_err("an incomplete final group must not silently drop its source row");
+        assert!(matches!(err, ScheduleError::Resample(_)));
+        assert!(
+            err.to_string().contains("11") && err.to_string().contains("300"),
+            "the error names the source length and target step: {err}"
+        );
+    }
+
+    #[test]
+    fn inclusive_end_index_schedule_downsamples_without_rejecting_its_endpoint() {
+        let mut csv = String::from("load\n");
+        for row in 0..=8760 {
+            csv.push_str(&format!("{row}.0\n"));
+        }
+        let series =
+            parse_schedule_csv_str(&csv, &[], None, None).expect("the inclusive-end CSV parses");
+        assert_eq!(series.source_step_secs, 3600);
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::SyntheticAnnual
+        );
+
+        let downsampled = series
+            .resample(7200)
+            .expect("the duplicate annual endpoint is not a partial data group");
+        assert_eq!(downsampled.len(), 4380);
+        assert_eq!(downsampled.source_step_secs, 7200);
+        assert_eq!(downsampled.columns[0][0], 0.5);
+        assert_eq!(downsampled.columns[0][4379], 8758.5);
+    }
+
+    #[test]
     fn missing_required_column_returns_typed_error() {
         let csv = schedule_csv_15min_with_tz();
         let err = parse_schedule_csv_str(&csv, &["Not Present (kW)"], None, None)
@@ -1307,6 +1362,36 @@ mod tests {
         assert!(matches!(err, ScheduleError::Coverage(_)));
         assert!(err.to_string().contains("missing start coverage"));
         assert!(err.to_string().contains("missing end coverage"));
+    }
+
+    #[test]
+    fn coverage_validation_accepts_synthetic_annual_for_any_run_year() {
+        let mut csv = String::from("load\n");
+        for _ in 0..8760 {
+            csv.push_str("1.0\n");
+        }
+        let start = parse_fixed("2023-07-01T00:00:00-07:00");
+        let end = start + Duration::hours(2);
+
+        parse_schedule_csv_str(&csv, &[], None, Some((start, end)))
+            .expect("an annual cycle covers a run in any year");
+    }
+
+    #[test]
+    fn coverage_validation_compares_naive_schedules_by_wall_clock() {
+        let csv = [
+            "timestamp,load",
+            "2021-01-01 00:00:00,1.0",
+            "2021-01-01 01:00:00,2.0",
+        ]
+        .join("\n");
+        let mut meta = weather_meta();
+        meta.timezone_offset_h = 0.0;
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let end = parse_fixed("2021-01-01T02:00:00-07:00");
+
+        parse_schedule_csv_str(&csv, &[], Some(&meta), Some((start, end)))
+            .expect("naive coverage uses wall-clock fields, not the placeholder's UTC instants");
     }
 
     #[test]
