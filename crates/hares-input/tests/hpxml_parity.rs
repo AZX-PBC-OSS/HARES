@@ -2628,6 +2628,15 @@ fn committed_fixtures_do_not_report_dropped_empty_zones() {
         .join("fixtures");
     let mut fixtures = Vec::new();
     collect_xml_fixtures(&root, &mut fixtures);
+    collect_xml_fixtures(
+        &root
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/examples"),
+        &mut fixtures,
+    );
     assert!(!fixtures.is_empty(), "the fixture corpus must not be empty");
 
     let mut reported = Vec::new();
@@ -2791,6 +2800,54 @@ fn same_label_multifamily_surfaces_resolve_to_adjacent_constructions() {
             resolved_boundary_name(&building, &defaults, id).as_deref(),
             Some(expected),
             "same-label surface {id} must resolve to {expected}"
+        );
+    }
+}
+
+/// Same-label conditioned and garage walls, and a same-label attic roof,
+/// take their party constructions just as the Adjacent pseudo-zone forms do.
+#[test]
+fn same_label_conditioned_garage_and_roof_surfaces_resolve_to_adjacent_constructions() {
+    let multifamily = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let conditioned_wall = multifamily.replacen(
+        "<SystemIdentifier id='Wall2'/>\n            \
+         <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>",
+        "<SystemIdentifier id='Wall2'/>\n            \
+         <ExteriorAdjacentTo>living space</ExteriorAdjacentTo>",
+        1,
+    );
+    assert_ne!(conditioned_wall, multifamily);
+
+    let garage = ochre_fixture_xml("base-enclosure-garage.xml");
+    let garage_wall = garage.replacen(
+        "<SystemIdentifier id='Wall1'/>\n            \
+         <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>",
+        "<SystemIdentifier id='Wall1'/>\n            \
+         <ExteriorAdjacentTo>garage</ExteriorAdjacentTo>",
+        1,
+    );
+    assert_ne!(garage_wall, garage);
+    let attic_roof = garage.replacen(
+        "<SystemIdentifier id='Roof1'/>\n            \
+         <InteriorAdjacentTo>attic - unvented</InteriorAdjacentTo>",
+        "<SystemIdentifier id='Roof1'/>\n            \
+         <InteriorAdjacentTo>attic - unvented</InteriorAdjacentTo>\n            \
+         <ExteriorAdjacentTo>attic - unvented</ExteriorAdjacentTo>",
+        1,
+    );
+    assert_ne!(attic_roof, garage);
+
+    let defaults = repo_defaults();
+    for (xml, id, expected) in [
+        (&conditioned_wall, "Wall2", "Adjacent Wall"),
+        (&garage_wall, "Wall1", "Adjacent Garage Wall"),
+        (&attic_roof, "Roof1", "Adjacent Ceiling"),
+    ] {
+        let building = parse_building(xml).expect("the same-label surface parses");
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, id).as_deref(),
+            Some(expected),
+            "{id} must resolve to {expected}"
         );
     }
 }
@@ -3005,16 +3062,23 @@ fn partition_wall_mass_default_keeps_the_shipped_interior_wall() {
 /// no warning.
 #[test]
 fn partition_wall_mass_zero_area_fraction_omits_the_interior_wall() {
-    let building = parse_building(&multifamily_with_partition_wall_mass(
+    for declaration in [
         "<PartitionWallMass><AreaFraction>0.0</AreaFraction></PartitionWallMass>",
-    ))
-    .expect("the zero declaration parses");
+        "<PartitionWallMass><AreaFraction>0.0</AreaFraction>\
+         <InteriorFinish><Type>plaster</Type></InteriorFinish></PartitionWallMass>",
+    ] {
+        let building = parse_building(&multifamily_with_partition_wall_mass(declaration))
+            .expect("the zero-area declaration parses");
 
-    assert!(
-        building.boundaries.iter().all(|b| b.id != "interior_wall"),
-        "a zero AreaFraction must omit the interior wall"
-    );
-    assert!(partition_wall_warning(&building).is_none());
+        assert!(
+            building.boundaries.iter().all(|b| b.id != "interior_wall"),
+            "a zero AreaFraction must omit the interior wall"
+        );
+        assert!(
+            partition_wall_warning(&building).is_none(),
+            "an omitted partition must not warn, including for an unrepresented finish"
+        );
+    }
 }
 
 /// A declared AreaFraction scales the partition area, and the default

@@ -33,6 +33,7 @@ fn committed_fixtures_assemble_their_envelope() {
         &root.join("crates/hares-input/tests/fixtures"),
         &mut fixtures,
     );
+    collect_xml_fixtures(&root.join("data/examples"), &mut fixtures);
     assert!(!fixtures.is_empty(), "the fixture corpus must not be empty");
 
     let defaults =
