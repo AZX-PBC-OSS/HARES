@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Every golden named by docs/python.md's numeric-change ledger must exist.
+"""The numeric-change ledger and the golden manifests must agree in both directions.
 
 This is a static repository check, not a runtime test. The ledger's backtick-
 quoted lowercase names identify golden manifests under tests/fixtures/golden.
-A renamed fixture or stale ledger entry fails with the missing manifest path,
-and a manifest whose stem the ledger grammar does not recognize fails closed
-so a new bare-named golden cannot land unregistered.
+Every name the ledger mentions must have a manifest on disk, and every manifest
+on disk must be recognized by the ledger grammar and named by the ledger: a
+renamed fixture or stale ledger entry fails with the missing manifest path, an
+unrecognized manifest fails closed so a new bare-named golden cannot land
+unregistered, and a recognized manifest missing from the ledger fails so the
+numeric-change record cannot silently omit it.
 
 Usage::
 
     check_numeric_changes.py              check this repository
     check_numeric_changes.py <root>       check the tree at <root>
     check_numeric_changes.py --self-test  prove the bare-name, missing-manifest,
-                                          unrecognized-manifest, and section-
-                                          boundary contracts
+                                          unrecognized-manifest, unlisted-
+                                          manifest, and section-boundary
+                                          contracts
 """
 
 from __future__ import annotations
@@ -86,6 +90,7 @@ def check(root: Path) -> bool:
 
     failures = []
     golden_dir = root / "tests" / "fixtures" / "golden"
+    named = set(names)
     for name in names:
         manifest = golden_dir / f"{name}.toml"
         if not manifest.is_file():
@@ -96,15 +101,23 @@ def check(root: Path) -> bool:
         if not is_golden_name(manifest.stem):
             failures.append(
                 f"golden manifest {manifest} is not recognized by the ledger "
-                "grammar; register its bare name in UNSUFFIXED_GOLDENS or give "
-                "it a golden suffix"
+                "grammar; extend GOLDEN_SUFFIXES with its suffix, register its "
+                "bare name in UNSUFFIXED_GOLDENS, or rename the manifest"
+            )
+        elif manifest.stem not in named:
+            failures.append(
+                f"golden manifest {manifest} is not named by the numeric-change "
+                f"ledger; add it to docs/python.md's {SECTION!r} section"
             )
     for failure in failures:
         fail(failure)
     if failures:
         return False
 
-    print(f"OK: all {len(names)} golden manifests named by the numeric-change ledger exist")
+    print(
+        "OK: every golden manifest named by the numeric-change ledger exists and "
+        f"all {len(names)} on-disk golden manifests are listed"
+    )
     return True
 
 
@@ -186,6 +199,21 @@ def self_test() -> bool:
             )
             return False
 
+        unlisted = base / "unlisted"
+        _write_fixture(
+            unlisted,
+            "## Numeric changes\n\nRe-captured: `full_year_hourly`.\n",
+            ("full_year_hourly", "new_case_900s"),
+        )
+        ok, errors = check_quietly(unlisted)
+        stray = unlisted / "tests" / "fixtures" / "golden" / "new_case_900s.toml"
+        if ok or str(stray) not in errors:
+            fail(
+                "self-test: a recognized manifest omitted from the ledger must fail "
+                f"and name it; stderr:\n{errors}"
+            )
+            return False
+
         bounded = base / "bounded"
         _write_fixture(
             bounded,
@@ -202,8 +230,8 @@ def self_test() -> bool:
             return False
 
     print(
-        "OK: self-test passed (bare names are checked, missing and unrecognized "
-        "manifests fail, and later sections are ignored)"
+        "OK: self-test passed (bare names are checked, missing, unrecognized, and "
+        "unlisted manifests fail, and later sections are ignored)"
     )
     return True
 

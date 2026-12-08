@@ -1344,6 +1344,19 @@ fn partition_wall_mass_non_default_thickness_scales_the_wired_partition_mass() {
         "the dwelling's read-back must carry the synthesized stack, got {}",
         boundary.c_j_k / boundary.area_m2 / 1000.0
     );
+
+    // The synthesized material stack satisfies the same identity as the
+    // LUT path: the read-back's kept layers plus films match the effective
+    // resistance to 1e-12 relative.
+    let layers: f64 = boundary.layers.iter().map(|l| l.r_m2k_w).sum();
+    let expected_r = layers + boundary.films_m2k_w;
+    let relative = ((expected_r - boundary.r_effective_m2k_w) / boundary.r_effective_m2k_w).abs();
+    assert!(
+        relative <= 1e-12,
+        "the synthesized stack's layers plus films must equal the effective \
+         resistance {} to 1e-12 relative, got {relative}",
+        boundary.r_effective_m2k_w
+    );
 }
 
 /// Neither the shipped LUT-row partition wall nor a synthesized material

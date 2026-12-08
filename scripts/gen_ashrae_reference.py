@@ -453,78 +453,6 @@ def _assembly_r_capacitance_kj(layers: list[_Material]) -> tuple[float, float]:
     return r_total, cap_kj_m2_k
 
 
-# The diurnal angular frequency and the ISO 13786 diurnal subdivision rule
-# the HARES RC assembly applies to a same-zone boundary after its EnergyPlus
-# adiabatic zero-flux cut (crates/hares-envelope/src/boundary_rc.rs
-# `split_rc_layer_count` and `cut_same_zone_fin`).
-_DIURNAL_OMEGA = 2.0 * math.pi / 86400.0
-
-
-def _assembly_areal_layers(layers: list[_Material]) -> list[tuple[float, float]]:
-    """Return ``(r [m^2*K/W], c [J/(m^2*K)])`` per layer."""
-
-    return [(thickness / k, thickness * density * cp) for _, thickness, k, density, cp in layers]
-
-
-def _same_zone_cut(layers: list[tuple[float, float]]) -> list[tuple[int, float]]:
-    """The EnergyPlus adiabatic zero-flux cut of a same-zone stack.
-
-    Returns ``(original_layer_index, kept_fraction)`` per retained layer,
-    exterior to interior. Reproduces the HARES
-    ``hares_envelope::boundary_rc::cut_same_zone_fin`` planner: the exact
-    palindrome half cut, otherwise the interior-most plane where the
-    interior capacitance equals the surface's exact inside-face effective
-    capacitance ``sum_i C_i (R_before_i + R_i/2) / R_tot``.
-    """
-
-    n = len(layers)
-    c_tot = sum(c for _, c in layers)
-    if n == 0 or c_tot <= 0.0:
-        return []
-    r_tot = sum(r for r, _ in layers)
-    symmetric = all(
-        layers[i][0] == layers[n - 1 - i][0] and layers[i][1] == layers[n - 1 - i][1]
-        for i in range(n // 2)
-    )
-    if symmetric:
-        if n % 2 == 0:
-            return [(i, 1.0) for i in range(n // 2, n)]
-        return [(n // 2, 0.5)] + [(i, 1.0) for i in range(n // 2 + 1, n)]
-    c_target = (
-        sum(
-            c * (sum(r for r, _ in layers[:i]) + 0.5 * r)
-            for i, (r, c) in enumerate(layers)
-        )
-        / r_tot
-    )
-    acc = 0.0
-    for i in range(n - 1, -1, -1):
-        _, c_i = layers[i]
-        if c_i <= 0.0:
-            continue
-        if acc + c_i >= c_target:
-            rem = c_target - acc
-            kept: list[tuple[int, float]] = []
-            if rem > 1e-12 * c_i:
-                fraction = 1.0 if rem >= (1.0 - 1e-12) * c_i else rem / c_i
-                kept.append((i, fraction))
-            kept.extend((j, 1.0) for j in range(i + 1, n))
-            return kept
-        acc += c_i
-    raise AssertionError("same-zone cut could not locate the zero-flux plane")
-
-
-def _same_zone_node_count(layers: list[_Material]) -> int:
-    """The ISO diurnal node count of a same-zone stack after the cut."""
-
-    count = 0
-    for idx, fraction in _same_zone_cut(_assembly_areal_layers(layers)):
-        r = layers[idx][1] / layers[idx][2] * fraction
-        c = layers[idx][1] * layers[idx][3] * layers[idx][4] * fraction
-        count += max(1, math.ceil(3.0 * math.sqrt(_DIURNAL_OMEGA * r * c / 2.0)))
-    return count
-
-
 ASSEMBLY_LAYERS: dict[str, list[_Material]] = {
     "exterior_wall": _EXTERIOR_WALL_LAYERS,
     "attic_wall": _ATTIC_WALL_LAYERS,
@@ -550,13 +478,16 @@ ASSEMBLY_N_NODES: dict[str, int] = {
     "door": 1,
     # Window: pure resistance, no capacitive nodes.
     "window": 0,
-}
-
-# The same-zone assemblies resolve their node count from the ISO diurnal
-# rule over the adiabatic zero-flux cut, not from a fixed OCHRE CTF count.
-SAME_ZONE_ASSEMBLIES: dict[str, list[_Material]] = {
-    "interior_wall": _INTERIOR_WALL_LAYERS,
-    "indoor_furniture": _INDOOR_FURNITURE_LAYERS,
+    # Interior wall: after the EnergyPlus adiabatic zero-flux cut keeps the
+    # interior half of the symmetric stack, the ISO 13786 diurnal rule
+    # n = max(1, ceil(3 sqrt(omega r c / 2))), omega = 2*pi/86400, gives one
+    # node for the 44.45 mm half stud/cavity layer and one for the 12.7 mm
+    # gypsum board -> 2.
+    "interior_wall": 2,
+    # Indoor furniture: the cut keeps the interior 76.2 mm half of the
+    # symmetric 152.4 mm wood slab, whose diurnal Fourier number yields
+    # ceil(3.59) = 4 nodes.
+    "indoor_furniture": 4,
 }
 
 # ---------------------------------------------------------------------------
@@ -1042,7 +973,7 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
             "r_total_m2_k_w": _round(r_total_iw, 4),
             "ua_w_k": _round(ua_iw, 2),
             "capacitance_kj_k": _round(cap_kj, 2),
-            "n_nodes": _same_zone_node_count(SAME_ZONE_ASSEMBLIES["interior_wall"]),
+            "n_nodes": ASSEMBLY_N_NODES["interior_wall"],
             "interior_zone": "LIV",
             "exterior_zone": "LIV",
             "same_zone": True,
@@ -1075,7 +1006,7 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
             "r_total_m2_k_w": _round(r_total_f, 4),
             "ua_w_k": _round(ua_f, 2),
             "capacitance_kj_k": _round(cap_kj, 2),
-            "n_nodes": _same_zone_node_count(SAME_ZONE_ASSEMBLIES["indoor_furniture"]),
+            "n_nodes": ASSEMBLY_N_NODES["indoor_furniture"],
             "interior_zone": "LIV",
             "exterior_zone": "LIV",
             "same_zone": True,

@@ -108,8 +108,9 @@ fmt:
 check-version:
 	python3 scripts/check_version_sync.py
 
-# Every golden the numeric-change ledger names must have a manifest, and
-# every manifest in tests/fixtures/golden/ must be recognized by the ledger grammar.
+# The numeric-change ledger and the golden manifests must agree in both
+# directions: every ledger name has a manifest, and every manifest in
+# tests/fixtures/golden/ is recognized and named by the ledger.
 check-numeric-changes:
 	python3 scripts/check_numeric_changes.py
 

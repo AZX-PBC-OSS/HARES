@@ -1,10 +1,11 @@
 """The numeric-change ledger check against the repository and synthetic fixtures.
 
-scripts/check_numeric_changes.py verifies that every golden manifest named in
-docs/python.md's ``## Numeric changes`` section exists under
-``tests/fixtures/golden/`` and that every manifest there is recognized by the
-ledger grammar. These tests pin the repository ledger, bare-named golden
-manifests, unrecognized manifests, section-boundary scoping, and inline-code
+scripts/check_numeric_changes.py verifies that docs/python.md's ``## Numeric
+changes`` section and the manifests under ``tests/fixtures/golden/`` agree in
+both directions: every golden manifest named in the ledger exists on disk, and
+every manifest there is recognized by the ledger grammar and named by the
+ledger. These tests pin the repository ledger, bare-named golden manifests,
+unrecognized and unlisted manifests, section-boundary scoping, and inline-code
 parsing.
 """
 
@@ -70,6 +71,46 @@ def test_unrecognized_bare_named_manifest_fails_the_check(
     assert check_numeric_changes.check(root) is False
     captured = capsys.readouterr()
     assert "mystery_golden.toml" in captured.err
+
+
+def test_unrecognized_suffix_diagnostic_names_the_supported_remediations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "unrecognized-suffix"
+    _write_tree(
+        root,
+        "## Numeric changes\n\nRe-captured: `full_year_hourly`.\n",
+        manifests=("full_year_hourly", "new_case_1800s"),
+    )
+
+    assert check_numeric_changes.check(root) is False
+    captured = capsys.readouterr()
+    assert "new_case_1800s.toml" in captured.err
+    assert "extend GOLDEN_SUFFIXES" in captured.err
+    assert "register its bare name in UNSUFFIXED_GOLDENS" in captured.err
+    assert "rename the manifest" in captured.err
+
+
+@pytest.mark.parametrize(
+    "unlisted",
+    [
+        pytest.param("new_case_900s", id="suffixed"),
+        pytest.param("economizer_shoulder_season", id="registered-bare"),
+    ],
+)
+def test_unlisted_recognized_manifest_fails_the_check(
+    unlisted: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / f"unlisted-{unlisted}"
+    _write_tree(
+        root,
+        "## Numeric changes\n\nRe-captured: `full_year_hourly`.\n",
+        manifests=("full_year_hourly", unlisted),
+    )
+
+    assert check_numeric_changes.check(root) is False
+    captured = capsys.readouterr()
+    assert f"{unlisted}.toml" in captured.err
 
 
 def test_missing_and_unrecognized_manifests_are_reported_together(
