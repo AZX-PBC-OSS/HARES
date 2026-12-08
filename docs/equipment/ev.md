@@ -102,13 +102,14 @@ A single HPXML document may declare both published EV forms: a detailed
 `ElectricVehicleCharger` (with its linked `Vehicle`) under
 `BuildingDetails/Systems`, and a `PlugLoad` with
 `<PlugLoadType>electric vehicle charging</PlugLoadType>` under
-`BuildingDetails/MiscLoads`. Upstream treats the detailed vehicle and the
-flat plug load as separate components with no link between them, so the
-resolver preserves both as two independent EV equipment instances named
-`EV` and `Electric Vehicle`. Each carries its own equipment id, rating, and
-driver actor, and neither suppresses nor reconciles the other: there is no
-deduplication and no source precedence. A document that means one vehicle
-should declare one of the two forms, not both.
+`BuildingDetails/MiscLoads`. Upstream OpenStudio-HPXML keeps the `electric
+vehicle charging` plug load and ignores the detailed vehicle when both
+appear in one document (issuing a Schematron warning). HARES deliberately
+diverges: the resolver preserves both as two independent EV equipment
+instances named `EV` and `Electric Vehicle`. Each carries its own equipment
+id, rating, and driver actor, and neither suppresses nor reconciles the other:
+there is no deduplication and no source precedence. A document that means one
+vehicle should declare one of the two forms, not both.
 
 **Modeled `ElectricVehicleCharger` fields**: `ChargingPower` (W),
 `ChargingLevel`, `Amperage` + `ACPowerSourceVoltage` (the L1 circuit), and the

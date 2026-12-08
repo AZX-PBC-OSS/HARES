@@ -247,10 +247,10 @@ fn hpxml_ev_override_is_honored_unclamped() {
 }
 
 /// A document declaring both published EV forms assembles two independent
-/// EVs, not one. OS-HPXML treats the detailed `ElectricVehicleCharger` and
-/// an `electric vehicle charging` `PlugLoad` as separate components, so the
-/// resolver preserves both names (`EV` and `Electric Vehicle`) with distinct
-/// equipment ids, each carrying its own rating and driver actor.
+/// EVs, not one. Unlike upstream OpenStudio-HPXML, which keeps the EV plug
+/// load and ignores the detailed vehicle when both appear, HARES
+/// deliberately preserves both names (`EV` and `Electric Vehicle`) with
+/// distinct equipment ids, each carrying its own rating and driver actor.
 #[test]
 fn hpxml_combined_charger_and_ev_plug_load_assemble_two_independent_evs() {
     let mut dwelling =
