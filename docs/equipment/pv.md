@@ -101,9 +101,9 @@ dc_w *= (1 - system_losses_fraction)
 ```
 
 **SAM LUT model** (`pv/lut.rs`):
-- 6-axis Parquet lookup table: (month, hour, GHI, DNI, DHI, temp_c) -> ac_kw
-- 6D trilinear interpolation across 64 corners with fallback to nearest-neighbor
-- Soiling applied as post-LUT derating
+- 6-axis Parquet lookup table: (solar_zenith_deg, solar_azimuth_deg, GHI, DNI, DHI, temp_c) -> ac_kw
+- 6D multilinear interpolation across 64 corners with fallback to nearest-neighbor
+- Soiling and the effective POA shading ratio applied as a DC-side derating after LUT interpolation
 
 ## Soiling Model (Kimber)
 
@@ -203,7 +203,7 @@ request unchanged), the modes disagree:
 | Signal | Effect |
 |--------|--------|
 | `PowerLimit` | Caps AC output: `p_out = min(p, limit)` |
-| `PowerSetpoint` | Treats `active_power_kw` as upper limit; optional Q setpoint |
+| `PowerSetpoint` | Treats `active_power_w` as upper limit; optional Q setpoint |
 | `CurtailmentPercent` | Fractional curtailment: `p *= (1 - fraction)` |
 | `ReactiveSetpoint` | Sets Q directly (bypasses PF calculation) |
 | `PowerFactorSetpoint` | Computes Q from P: `Q = P * tan(acos(pf))` |
@@ -217,7 +217,7 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 **Control precedence** (highest first):
 
-1. `q_setpoint_kvar` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_kvar`) — absolute override
+1. `q_setpoint_var` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`) — absolute override
 2. PowerFactorSetpoint-updated `power_factor` — clears the `q_setpoint` override (`None`), future steps use updated pf
 3. Baseline `PvConfig.power_factor` (default 1.0) — `Q = -|P_gen| · tan(acos(pf))` (generating PV at pf < 1 supplies vars to the bus, making bus Q negative)
 
@@ -229,14 +229,14 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 | Signal | Effect |
 |--------|--------|
-| `ReactiveSetpoint { kvar }` | Sets Q directly, bypasses PF calculation. Positive = absorbing |
-| `PowerFactorSetpoint { power_factor }` | Updates `self.power_factor`, clears `q_setpoint_kvar` (`None`). Produces `Q = -\|P_gen\| · tan(acos(pf))` |
-| `PowerSetpoint.reactive_power_kvar` | Sets `q_setpoint_kvar` as absolute override |
+| `ReactiveSetpoint { var }` | Sets Q directly, bypasses PF calculation. Positive = absorbing |
+| `PowerFactorSetpoint { power_factor }` | Updates `self.power_factor`, clears `q_setpoint_var` (`None`). Produces `Q = -\|P_gen\| · tan(acos(pf))` |
+| `PowerSetpoint.reactive_power_var` | Sets `q_setpoint_var` as absolute override |
 | `InverterPriorityMode` | Switches Watt/Var/Constant PF priority |
 
 ## Port Interactions
 
-- **Electrical**: `active_power_kw = -final_p_kw` (generation = negative), `reactive_power_kvar = final_q_kvar` (signed, un-negated — matches CoreOutput and telemetry)
+- **Electrical**: `active_power_w = -final_p_w` (generation = negative), `reactive_power_var = final_q_var` (signed, un-negated — matches CoreOutput and telemetry)
 - No thermal or fuel ports
 
 ## Telemetry
@@ -264,8 +264,9 @@ example 400/600/800 W targets at 200 W panels give exactly 2/3/4 panels). A
 roof that fits zero panels fails with `InsufficientRoof` rather than
 returning a zero-panel result. Inverter or main-panel limits that make
 `min_w` unattainable fail rather than returning a smaller or zero-panel
-system, and reversed, negative, or non-finite bounds fail with
-`InvalidSizingBounds` before any clamping.
+system, and reversed, negative, or non-finite target bounds fail with
+`InvalidSizingBounds` before any clamping. Non-finite or non-positive
+`inverter_ac_w` and `max_dc_ac_ratio` values are likewise rejected before sizing.
 
 ## Grid Outage Behaviour
 

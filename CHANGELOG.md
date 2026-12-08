@@ -15,8 +15,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
 
 - Added: `PV` accepts `inverter_capacity_w` (the inverter's AC rating in W)
   and a typed `shading` dict, and exposes both as read-only properties. The
-  shading dict is validated at construction, so an unknown `model` key or an
-  out-of-range parameter raises `ValueError`. Geometric shading
+  shading dict is validated at construction, so an unknown shading key or `model`
+  or an out-of-range parameter raises `ValueError`. Geometric shading
   (`obstruction`, `horizon`) blocks the direct beam while still admitting
   sky-diffuse and ground-reflected irradiance, and the capacity-weighted
   `shading_factor` telemetry reports the applied fraction.
@@ -26,6 +26,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   are sized directly; a roof that fits zero panels now fails instead of
   returning a zero-panel result. Inverter or electrical limits that make the
   requested `min_w` unattainable also fail instead of returning a smaller system.
+  Non-finite or non-positive `inverter_ac_w` and `max_dc_ac_ratio` values are
+  rejected instead of being silently ignored.
 
 - Changed: a PV system's DC-to-AC ratio (its total array capacity over
   `inverter_capacity_w`) is accepted in `[0.25, 2.5]` instead of `[0.8, 2.0]`,

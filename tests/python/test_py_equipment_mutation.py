@@ -1217,6 +1217,30 @@ class TestPvShadingComposition:
             shading=shading,
         )
 
+    @pytest.mark.parametrize(
+        "inverter_capacity_w",
+        [0.0, -1.0, float("nan"), float("inf")],
+        ids=["zero", "negative", "nan", "infinite"],
+    )
+    def test_invalid_inverter_capacity_is_rejected_without_adding_the_panel(
+        self, inverter_capacity_w
+    ):
+        from hares import PV
+
+        dw = _make_dwelling()
+        pv = PV(
+            "Invalid PV",
+            capacity_w=400.0,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_w=inverter_capacity_w,
+        )
+
+        with pytest.raises(ValueError, match="inverter_capacity_w"):
+            dw.add_pv(pv)
+
+        assert "Invalid PV" not in dw.equipment_names()
+
     def test_sized_shaded_pv_blocks_the_beam_and_keeps_diffuse_production(self):
         import numpy as np
 

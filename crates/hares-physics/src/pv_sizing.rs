@@ -900,6 +900,16 @@ pub fn size_pv_system(
     if !(0.0..=0.99).contains(&system_losses) {
         return Err(PvSizingError::InvalidSystemLosses { system_losses });
     }
+    if let Some(inverter_ac_w) = inverter_ac_w
+        && (!inverter_ac_w.is_finite() || inverter_ac_w <= 0.0)
+    {
+        return Err(PvSizingError::InvalidInverterAcW { inverter_ac_w });
+    }
+    if let Some(max_dc_ac_ratio) = max_dc_ac_ratio
+        && (!max_dc_ac_ratio.is_finite() || max_dc_ac_ratio <= 0.0)
+    {
+        return Err(PvSizingError::InvalidDcAcRatio { max_dc_ac_ratio });
+    }
 
     // Validate the sizing bounds before `f64::clamp`, which panics when
     // `min_w > max_w` or when any bound is NaN. These values are caller
@@ -1354,6 +1364,10 @@ pub enum PvSizingError {
         min_w: f64,
         max_w: f64,
     },
+    #[error("inverter_ac_w must be finite and positive, got {inverter_ac_w} W")]
+    InvalidInverterAcW { inverter_ac_w: f64 },
+    #[error("max_dc_ac_ratio must be finite and positive, got {max_dc_ac_ratio}")]
+    InvalidDcAcRatio { max_dc_ac_ratio: f64 },
     #[error("main panel ampacity must be positive, got {ampacity} A")]
     InvalidMainPanelAmpacity { ampacity: u32 },
     #[error("panel_watts must be positive, got {watts}")]
@@ -2001,6 +2015,41 @@ mod tests {
             assert!(
                 matches!(result, Err(PvSizingError::InvalidSizingBounds { .. })),
                 "{label}: expected InvalidSizingBounds, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_pv_invalid_electrical_parameters_return_typed_error() {
+        let usable = usable_roof(10, 200.0);
+        for (inverter_ac_w, max_dc_ac_ratio) in [
+            (Some(f64::NAN), Some(1.2)),
+            (Some(800.0), Some(f64::NAN)),
+            (Some(f64::INFINITY), Some(1.2)),
+            (Some(800.0), Some(f64::INFINITY)),
+            (Some(0.0), Some(1.2)),
+            (Some(800.0), Some(0.0)),
+            (Some(-1.0), Some(1.2)),
+            (Some(800.0), Some(-1.0)),
+        ] {
+            let result = size_pv_system(
+                &usable,
+                400.0,
+                0.0,
+                14000.0,
+                PvSystemTuning {
+                    inverter_ac_w,
+                    max_dc_ac_ratio,
+                    ..system_tuning()
+                },
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(PvSizingError::InvalidInverterAcW { .. })
+                        | Err(PvSizingError::InvalidDcAcRatio { .. })
+                ),
+                "inverter_ac_w={inverter_ac_w:?}, max_dc_ac_ratio={max_dc_ac_ratio:?}: {result:?}"
             );
         }
     }

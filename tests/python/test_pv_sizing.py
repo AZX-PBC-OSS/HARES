@@ -304,6 +304,21 @@ class TestSub2000wSizing:
                     usable, target_w=target_w, min_w=min_w, max_w=max_w
                 )
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("inverter_ac_w", float("nan")),
+            ("inverter_ac_w", float("inf")),
+            ("max_dc_ac_ratio", float("nan")),
+            ("max_dc_ac_ratio", float("inf")),
+        ],
+        ids=["inverter-nan", "inverter-infinite", "ratio-nan", "ratio-infinite"],
+    )
+    def test_non_finite_electrical_parameters_raise_valueerror(self, field, value):
+        usable = self._usable()
+        with pytest.raises(ValueError, match=field):
+            hares.size_pv_system(usable, target_w=400.0, **{field: value})
+
     def test_repr_labels_report_watts(self):
         usable = self._usable()
         assert "kW" not in repr(usable)
