@@ -942,14 +942,17 @@ pub struct BoundaryDiagnostic {
     pub r_film_int_m2_k_w: f64,
     pub r_film_ext_m2_k_w: f64,
     /// Total resistance from zone air to innermost RC node [m²·K/W].
-    /// Includes film resistance plus half the innermost layer's conduction.
+    /// Includes the interior film and the wired zone-facing material
+    /// resistance after subdivision and massless-node merging.
     /// `None` for fallback-R boundaries with no RC nodes.
     pub r_zone_to_inner_m2_k_w: Option<f64>,
-    /// Half-resistance of the post-split outermost sub-layer [m²·K/W].
-    /// `None` for fallback-R boundaries with no RC nodes.
+    /// Wired exterior-facing material resistance after subdivision and
+    /// massless-node merging, exterior film excluded [m²·K/W]. `None` when
+    /// no exterior-facing RC edge exists, including fallback-R and same-zone fins.
     pub r_outer_half_m2_k_w: Option<f64>,
-    /// Half-resistance of the post-split innermost sub-layer [m²·K/W].
-    /// `None` for fallback-R boundaries with no RC nodes.
+    /// Wired zone-facing material resistance after subdivision and
+    /// massless-node merging, interior film excluded [m²·K/W]. `None` when
+    /// no zone-facing RC edge exists, including fallback-R and empty fins.
     pub r_inner_half_m2_k_w: Option<f64>,
     pub path: RCPath,
     /// NodeId of the innermost RC node (closest to zone air).
@@ -1478,7 +1481,11 @@ pub fn assemble_building_rc(
             };
             boundary_diagnostics.push(BoundaryDiagnostic {
                 boundary_idx: bd_idx,
-                ua_w_per_k: bd.area_m2 / r_total.max(1e-6),
+                ua_w_per_k: if same_zone && n_cap_nodes == 0 {
+                    0.0
+                } else {
+                    bd.area_m2 / r_total.max(1e-6)
+                },
                 r_total_m2_k_w: r_total,
                 capacitance_j_k: cap_total,
                 n_rc_nodes: n_cap_nodes,
@@ -1581,7 +1588,11 @@ pub fn assemble_building_rc(
             };
             boundary_diagnostics.push(BoundaryDiagnostic {
                 boundary_idx: bd_idx,
-                ua_w_per_k: bd.area_m2 / r_total.max(1e-6),
+                ua_w_per_k: if same_zone && n_cap_nodes == 0 {
+                    0.0
+                } else {
+                    bd.area_m2 / r_total.max(1e-6)
+                },
                 r_total_m2_k_w: r_total,
                 capacitance_j_k: cap_total,
                 n_rc_nodes: n_cap_nodes,
@@ -2322,7 +2333,7 @@ impl RcGraphState {
     /// is adiabatic, not a two-faced layer. The stack is cut at the
     /// EnergyPlus adiabatic zero-flux plane ([`cut_same_zone_fin`]), the cut
     /// layer's thickness scales by its kept fraction, and every kept layer
-    /// resolves normally. The cut layer's exterior-facing half is never
+    /// resolves normally. The cut surface's opening half-resistor is never
     /// wired (the cut is adiabatic), so the fin conducts from zone air
     /// through the interior film and the kept chain to the cut plane.
     ///
@@ -2490,13 +2501,13 @@ impl RcGraphState {
             // The merge can change which physical resistance forms the
             // zone-facing edge. Report that wired edge, not the removed
             // massless layer's unmerged half-resistance.
-            r_inner_half = edges_abs[n_layers] * params.boundary_area;
+            r_inner_half = edges_abs[n_layers] * specs[specs.len() - 1].4;
         }
 
         // The chains' end edges carry the outermost/innermost half-layers;
         // the films join them at the wiring below. For a same-zone fin the
-        // chain's opening edge (the cut layer's exterior-facing half) is the
-        // adiabatic cut surface's stub and is never wired: the exterior
+        // chain's opening edge (the first sub-layer's exterior-facing half) is
+        // the adiabatic cut surface's stub and is never wired: the exterior
         // wiring below is skipped, so the inter-node loop starts at
         // `edges_abs[1]`.
         let mut layer_nodes: Vec<NodeId> = Vec::with_capacity(n_layers);
@@ -2834,9 +2845,9 @@ struct BuiltBoundary {
     /// from the zero-flux plane `x*` to the inside face; for a two-faced
     /// boundary it is the whole stack's series.
     r_fin_m2_k_w: f64,
-    /// The post-subdivision innermost sub-layer's half-resistance.
+    /// The wired zone-facing material resistance after subdivision and merging.
     r_inner_half_m2_k_w: Option<f64>,
-    /// The post-subdivision outermost sub-layer's half-resistance.
+    /// The wired exterior-facing material resistance after subdivision and merging.
     r_outer_half_m2_k_w: Option<f64>,
 }
 
@@ -4686,6 +4697,66 @@ mod tests {
         assert_eq!(diag.boundaries[0].r_total_m2_k_w, 1.12);
     }
 
+    /// A same-zone stack with no retained capacitor has no fin and no
+    /// internal-mass conductance. It must not become an outdoor-driven
+    /// steady-state heat-gain path in the solver's diagnostics.
+    #[test]
+    fn same_zone_without_a_capacitor_has_no_internal_mass_conductance() {
+        let caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap();
+        let material = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![make_layer(0.1, 0.1, 0.0, 0.0, 0.0)],
+            2.5,
+        );
+        let precomputed = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 0.0,
+            }],
+            2.5,
+        );
+
+        let capacitive_exterior = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+        for boundary in [material, precomputed] {
+            let (_, diagnostics) = assemble_building_rc(
+                &[boundary, capacitive_exterior.clone()],
+                1,
+                &caps,
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("a capacitance-free same-zone stack assembles beside an exterior wall");
+            let boundary = &diagnostics.boundaries[0];
+            assert_eq!(boundary.n_rc_nodes, 0);
+            assert_eq!(
+                boundary.ua_w_per_k, 0.0,
+                "an empty fin has no internal-mass conductance, got {}",
+                boundary.ua_w_per_k
+            );
+        }
+    }
+
     #[test]
     fn precomputed_takes_priority_over_material_layers() {
         let zones = vec![ZoneInput {
@@ -5057,6 +5128,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A massless inner finish's merged zone-edge resistance reads back in
+    /// that finish's own areal units when layer areas differ.
+    #[test]
+    fn same_zone_merged_inner_resistance_uses_the_inner_layer_area() {
+        let caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap();
+        let boundary_area = 20.0;
+        let inner_area = 10.0;
+        let boundary = make_boundary(
+            boundary_area,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![
+                make_layer(0.1, 0.1, 50.0, 1000.0, boundary_area),
+                make_layer(0.1, 0.1, 50.0, 1000.0, boundary_area),
+                make_layer(0.01, 0.01, 0.0, 0.0, inner_area),
+            ],
+            2.5,
+        );
+
+        let (rc, diagnostics) =
+            assemble_building_rc(&[boundary], 1, &caps, InteriorLwrMethod::ScriptF)
+                .expect("the area-weighted fin assembles");
+        let diagnostic = &diagnostics.boundaries[0];
+        assert_eq!(diagnostic.n_rc_nodes, 1);
+        assert!((diagnostic.r_total_m2_k_w - 1.62).abs() < 1e-12);
+        assert!(
+            (diagnostic.r_inner_half_m2_k_w.unwrap() - 1.125).abs() < 1e-12,
+            "the merged inner resistance must use the inner finish's area, got {}",
+            diagnostic.r_inner_half_m2_k_w.unwrap()
+        );
+
+        let inner = rc.layer_info[&0].inner_node;
+        let zone = NodeId(1);
+        let zone_edge = rc
+            .resistances
+            .get(&(inner, zone))
+            .or_else(|| rc.resistances.get(&(zone, inner)))
+            .expect("the remaining capacitor connects to the zone");
+        assert!(
+            (zone_edge * inner_area - 1.245).abs() < 1e-12,
+            "the diagnostic must agree with the actual wired zone edge"
+        );
     }
 
     /// A symmetric stack with a massless middle keeps that layer's interior

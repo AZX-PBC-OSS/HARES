@@ -348,8 +348,8 @@ def test_output_columns_present(
 # inclusive) hold each measured pair so the reasons cannot go stale.
 # ---------------------------------------------------------------------------
 
-TRACE_WORST_6H_C = 1.7965
-TRACE_MEAN_48H_C = 0.3678
+TRACE_WORST_6H_C = 1.8920
+TRACE_MEAN_48H_C = 0.3815
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
 # numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
@@ -382,6 +382,16 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # 0.9723 C at a different step, the mean 0.3680 to 0.3202 C), the
 # worst-6 h divergence 2.0590 to 1.7965 C, the 48 h mean 0.3971 to
 # 0.3678 C.
+# Re-captured 2026-12-08 for the same-zone boundary's unified EnergyPlus
+# adiabatic zero-flux cut and ISO diurnal subdivision (the
+# PHYSICS_DECISIONS entry "A same-zone boundary is one adiabatic
+# zero-flux fin"): the partition wall's fin now carries the exact
+# adiabatic effective capacitance, so the worst overnight divergence
+# tightened 0.9723 to 0.7844 C while the overnight mean moved 0.3202 to
+# 0.3481 C, and the day-2 divergence grew (the worst-6 h divergence
+# 1.7965 to 1.8920 C, the 48 h mean 0.3678 to 0.3815 C); the 48 h
+# heating measures 37.9573 kWh, inside the 2 percent record bound of
+# 38.0847 kWh (OCHRE's own 47.052 kWh unchanged).
 # Verified 2026-10-26 for the defrost discrete cycle's coarse-dt guard (the
 # defrost entry in docs/PHYSICS_DECISIONS.md): the guard selects the
 # continuous model at steps longer than the 210 s defrost event; this trace
@@ -390,8 +400,8 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # their 2026-10-19 values (the cause of this row's own movements lives at
 # 900 s and 3600 s steps: the ASHP-bearing goldens, not this trace).
 TRACE_HEATING_HARES_KWH = 38.0847
-OVERNIGHT_WORST_C = 0.9723
-OVERNIGHT_MEAN_C = 0.3202
+OVERNIGHT_WORST_C = 0.7844
+OVERNIGHT_MEAN_C = 0.3481
 SOLAR_MEAN_RATIO = 0.9885
 SOLAR_WORST_REL_ERR = 0.0918
 

@@ -25,6 +25,19 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   keep the annual calendar addressing, and no committed golden manifest
   changes: every golden uses an index-only schedule.
 
+- Changed: the envelope's same-zone (party and interior) boundaries
+  resolve as one EnergyPlus `Adiabatic` zero-flux fin: the layer stack is
+  cut at the plane where the kept capacitance equals the surface's exact
+  inside-face effective capacitance, and each kept layer subdivides by
+  the ISO 13786 diurnal rule. The resolved model's `r_effective_m2k_w`
+  reads that physical fin series plus the interior film for same-zone and
+  exterior-facing boundaries alike. A `<Door>` or `<Window>` attached to
+  a same-zone adiabatic party wall is now skipped before area
+  subtraction, so the parent wall keeps its gross area. Run results move
+  (the interior-mass coupling and the zone temperatures shift); every
+  committed golden was re-captured and the numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Added: `CalibrationDwelling` and `CalibrationRun`, the immutable
   calibration evaluation surface. `CalibrationDwelling.from_dwelling(dwelling)`
   wraps a dwelling's configuration; each `evaluate(overrides,

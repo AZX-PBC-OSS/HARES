@@ -404,6 +404,10 @@ def test_parity(
 # holds its declared setpoint through the record's cold snap, where the
 # pre-fix zone cycled 20-to-13 C and drew less; the OCHRE side is the
 # vendor's own, unmoved) and the total rose 50.6104 to 54.9743 kWh with it.
+# Re-verified 2026-12-08 for the same-zone boundary's unified EnergyPlus
+# adiabatic zero-flux cut and ISO diurnal subdivision: the 24 h heating
+# draw measures 32.7454 kWh and the total 55.2862 kWh, inside the 2 percent
+# record bound, so the records stay unchanged and the reasons quote them.
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
 PARITY_24H_HEATING_HARES_KWH = 32.4336
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
@@ -413,7 +417,7 @@ PARITY_24H_TOTAL_HARES_KWH = 54.9743
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 28.070 kWh over 24 h (-9.4%): the "
+        "OCHRE 30.997 kWh against HARES 32.434 kWh over 24 h (+4.6%): the "
         "defrost consolidation applied the penalty by one model (the discrete "
         "cycle's events concentrate the continuous average and the defrost "
         "draw replaces the heating draw during the events instead of stacking "
@@ -433,7 +437,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 50.610 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 54.974 kWh over 24 h: the sum of the "
         "three declared end-use divergences above"
     ),
 }
