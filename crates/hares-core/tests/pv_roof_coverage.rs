@@ -56,6 +56,15 @@ fn base_pv_xml() -> String {
 }
 
 fn roof_attached_pv(capacity_w: f64, roof_id: u32) -> EquipmentConfig {
+    roof_attached_pv_at_orientation(capacity_w, roof_id, 20.0, 180.0)
+}
+
+fn roof_attached_pv_at_orientation(
+    capacity_w: f64,
+    roof_id: u32,
+    tilt_deg: f64,
+    azimuth_deg: f64,
+) -> EquipmentConfig {
     EquipmentConfig::from_typed(
         "PV #1".to_string(),
         "PV".to_string(),
@@ -63,8 +72,8 @@ fn roof_attached_pv(capacity_w: f64, roof_id: u32) -> EquipmentConfig {
             equipment_id: None,
             zone_id: None,
             capacity_w,
-            tilt_deg: Some(20.0),
-            azimuth_deg: Some(180.0),
+            tilt_deg: Some(tilt_deg),
+            azimuth_deg: Some(azimuth_deg),
             attached_boundary_id: Some(roof_id),
             module_type: None,
             noct_c: None,
@@ -261,6 +270,94 @@ fn replacing_pv_uses_the_replacement_capacity() {
         dwelling.environment.pv_roof_coverage(roof.surface_id),
         Some(expected),
         "the replacement's 1,000 W and the surviving 1,500 W array shade the roof"
+    );
+}
+
+/// A replacement whose orientation changes within one surface-resolution
+/// bucket keeps the same surface ID, but its irradiance geometry must still
+/// follow the replacement rather than the evicted panel.
+#[test]
+fn replacing_pv_updates_geometry_when_surface_id_is_unchanged() {
+    let mut dwelling = Dwelling::from_config(base_pv_config("replace-geometry", &base_pv_xml()))
+        .expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let old_orientation = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_orientations().first().copied())
+        .expect("the original panel has an orientation");
+    let config = roof_attached_pv_at_orientation(4000.0, roof.surface_id, 21.0, 180.0);
+    let new_orientation = config
+        .require_typed::<PvConfig>("PV")
+        .and_then(|typed| typed.array_orientations("PV #1"))
+        .expect("the replacement orientation resolves")
+        .first()
+        .copied()
+        .expect("one array orientation");
+    assert_eq!(old_orientation.surface_id, new_orientation.surface_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the replacement is accepted");
+
+    let geometry = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == new_orientation.surface_id)
+        .expect("the live orientation surface remains registered");
+    assert_eq!(
+        (geometry.tilt_deg, geometry.azimuth_deg),
+        (new_orientation.tilt_deg, new_orientation.azimuth_deg),
+        "the unchanged ID must not retain the evicted panel's geometry"
+    );
+}
+
+/// A replacement attachment names an envelope boundary, just as assembly
+/// requires. An unknown boundary must not be accepted and silently lose
+/// the replacement's roof shading.
+#[test]
+fn replacing_pv_rejects_unknown_roof_attachment() {
+    let mut dwelling =
+        Dwelling::from_config(base_pv_config("replace-unknown-roof", &base_pv_xml()))
+            .expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let original_coverage = dwelling.environment.pv_roof_coverage(roof.surface_id);
+    let config = roof_attached_pv(1000.0, u32::MAX);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    let err = dwelling
+        .replace_equipment("PV #1", replacement)
+        .map(|_| ())
+        .expect_err("an unknown roof attachment rejects the replacement");
+
+    assert!(
+        err.to_string().contains(&u32::MAX.to_string()),
+        "the error names the unknown boundary, got: {err}"
+    );
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "PV #1"),
+        "the rejected replacement leaves the original panel in place"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        original_coverage,
+        "the rejected replacement leaves the original shading unchanged"
     );
 }
 

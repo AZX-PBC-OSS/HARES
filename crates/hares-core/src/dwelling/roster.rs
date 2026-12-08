@@ -962,11 +962,12 @@ impl Dwelling {
 
     /// Bring the environment's PV state to what the live roster implies.
     ///
-    /// Orientation surfaces: drop the ones no live panel reads and register
-    /// the ones the live panels read, so a removed, replaced, or reoriented
-    /// panel's old surface leaves with it, a returning or replacement panel
-    /// finds its irradiance surface again, and the solar override contract
-    /// and per-step irradiance work follow the live roster. Registration is
+    /// Orientation surfaces: rebuild the PV suffix from the live panels,
+    /// including geometry when a reorientation stays in the same quantised
+    /// surface-ID bucket, so a removed, replaced, or reoriented panel's old
+    /// surface leaves with it, a returning or replacement panel finds its
+    /// irradiance surface again, and the solar override contract and per-step
+    /// irradiance work follow the live roster. Registration is
     /// the plan's preflighted decision applied (see
     /// [`Self::plan_roster_caches`]), never a new one, so it asserts rather
     /// than fails. Roof shading: replace the coverage map with the one
@@ -982,11 +983,12 @@ impl Dwelling {
             .iter()
             .flat_map(|eq| eq.pv_orientations())
             .collect();
-        let required: Vec<u32> = orientations
-            .iter()
-            .map(|orientation| orientation.surface_id)
-            .collect();
-        self.environment.retain_pv_surfaces(&required);
+        // Rebuild the PV suffix from the live roster, not just its ID set:
+        // two orientations can share a quantised ID, and a replacement may
+        // change its geometry without leaving that bucket. Clearing first
+        // makes the first live panel's geometry authoritative again instead
+        // of retaining the evicted panel's geometry through ID dedup.
+        self.environment.retain_pv_surfaces(&[]);
         for orientation in orientations {
             self.environment
                 .register_pv_orientation(orientation)

@@ -1672,13 +1672,37 @@ impl EnvironmentManager {
         coverage
     }
 
-    /// Reject a prospective roster whose panels put more collector area on
-    /// a roof than the roof has. Runs during roster planning, before commit,
-    /// so the error leaves both the equipment and its current shading intact.
+    /// Reject a prospective roster whose panels attach to an unknown or
+    /// unmeasurable roof, or put more collector area on it than the roof has.
+    /// Runs during roster planning, before commit, so the error leaves both
+    /// the equipment and its current shading intact.
     pub(crate) fn validate_pv_roof_coverage(
         &self,
         attachments: &[(u32, f64)],
     ) -> Result<(), HaresError> {
+        for &(surface_id, _) in attachments {
+            let idx = surface_id as usize;
+            let roof_area = if idx < self.envelope_surface_count {
+                self.surfaces.get(idx).map(|geometry| geometry.area_m2)
+            } else {
+                None
+            };
+            match roof_area {
+                Some(area) if area.is_finite() && area > 0.0 => {}
+                Some(area) => {
+                    return Err(HaresError::Dwelling(format!(
+                        "PV roof surface {surface_id} has non-positive or non-finite area \
+                         {area}; the roof's area is required to register its shading coverage"
+                    )));
+                }
+                None => {
+                    return Err(HaresError::Dwelling(format!(
+                        "PV attaches to boundary {surface_id} which does not exist; \
+                         the roof's area is required to register its shading coverage"
+                    )));
+                }
+            }
+        }
         for (surface_id, coverage) in self.derive_pv_roof_coverage(attachments) {
             if coverage > 1.0 {
                 return Err(HaresError::Dwelling(format!(

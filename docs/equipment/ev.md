@@ -15,7 +15,7 @@ honors the configured value instead of rewriting it into a level band.
 
 **Accepted envelope**: `max_charging_power_w` must satisfy `0 < P <= 43,650 W`
 (`EV_AC_MAX_CHARGING_POWER_W`, the shared constant in `hares-equipment`).
-`EvConfig::validate` enforces it on every equipment construction, so a
+`EvConfig::validate` enforces it during equipment initialization, so a
 Python-built EV holding an out-of-envelope rating is refused when it joins a
 dwelling (its config object alone is not validated), and the HPXML resolver
 enforces it on `ElectricVehicle/MaxChargingPower` at the document boundary.
