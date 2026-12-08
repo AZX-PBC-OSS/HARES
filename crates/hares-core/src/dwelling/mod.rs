@@ -90,6 +90,7 @@ use hares_types::{
     validate_core_contract,
 };
 use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
+#[cfg(test)]
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::{Map, Value};
@@ -2077,32 +2078,9 @@ fn build_from_blueprint_inner_with_seed(
     let mut dwelling = assemble_from_blueprint_with_seed(bp, settings, master_seed, warnings)?;
 
     if let Some(warmup_config) = settings.sim_config.warmup.config() {
-        // Save RNG state before warmup. The clock is reset after warmup for
-        // weather replay; restoring the RNG ensures the production phase
-        // starts from the same RNG position regardless of how many warmup
-        // iterations were needed. Two runs with the same initial seed
-        // produce identical stochastic output even when warmup converges
-        // in a different number of iterations.
-        let rng_seed_before = dwelling.rng.get_seed();
-        let rng_stream_before = dwelling.rng.get_stream();
+        #[cfg(feature = "observe")]
         let rng_word_pos_before = dwelling.rng.get_word_pos();
-        // The actors' decision state before warmup is the construction
-        // state: the warm-up's decides would otherwise carry over - the
-        // EV driver's rolled day, the Occupant's step counter, the
-        // driving sources' draw positions - and production would start
-        // from wherever the last warm-up day stopped, a different place
-        // for every warm-up day count. Actors hold decision state only,
-        // so the snapshot is their complete stochastic state; equipment's
-        // thermal state is warm-up's product and is restored by nothing
-        // here.
-        let actor_states: Vec<Vec<u8>> = dwelling
-            .actors
-            .iter()
-            .map(|actor| actor.save_state())
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| {
-                HaresError::Dwelling(format!("the pre-warm-up actor snapshot failed: {err}"))
-            })?;
+        let production_state = WarmupRunner::capture_production_state(&dwelling)?;
 
         match WarmupRunner::run_silent(&mut dwelling, warmup_config) {
             Err(err) => {
@@ -2125,27 +2103,7 @@ fn build_from_blueprint_inner_with_seed(
             Ok(_) => {}
         }
 
-        // Restore every actor to its pre-warmup decision state and rewind
-        // every equipment's stochastic schedule sources to their
-        // construction position: production starts where a no-warmup run
-        // would, whatever the warm-up drew.
-        for (actor, state) in dwelling.actors.iter_mut().zip(&actor_states) {
-            actor.load_state(state).map_err(|err| {
-                HaresError::Dwelling(format!(
-                    "the post-warm-up restore of actor '{}' failed: {err}",
-                    actor.name()
-                ))
-            })?;
-        }
-        for eq in &mut dwelling.equipment {
-            eq.reset_stochastic_state();
-        }
-
-        // Restore RNG state to pre-warmup position.
-        let mut restored_rng = ChaCha8Rng::from_seed(rng_seed_before);
-        restored_rng.set_stream(rng_stream_before);
-        restored_rng.set_word_pos(rng_word_pos_before);
-        dwelling.rng = restored_rng;
+        WarmupRunner::restore_production_state(&mut dwelling, production_state)?;
 
         let clock = SimClock::new(
             bp.local_start,
@@ -2223,9 +2181,8 @@ fn assemble_from_blueprint_with_seed(
         civil.civil_tz = bp.parsed_civil_tz;
         civil
     };
-    // The weather-year rule's Feb 29 skip, the production clock's own
-    // flag (the warm-up replays the run's first day, which no skip
-    // falls inside).
+    // The weather-year rule's Feb 29 skip, shared by production and by
+    // warm-up's replay when the replay crosses the skipped date.
     let mut clock = clock;
     clock.skip_feb29 = config
         .sim_config
@@ -2257,13 +2214,41 @@ fn assemble_from_blueprint_with_seed(
     .map_err(|err| HaresError::Io(format!("environment initialization failed: {err}")))?;
 
     // The explicitly timestamped schedule's coverage of the production run:
-    // a file that cannot cover [local_start, local_start + duration) is
-    // addressed cyclically from its first timestamp and wraps, which the
-    // caller must see once. Warm-up's Day-1 replay is excluded: it replays
-    // the run's first day, already inside this interval.
+    // a file that cannot cover the run's half-open span is addressed
+    // cyclically from its first timestamp and wraps, which the caller must
+    // see once. Warm-up replays a full day's steps, so its coverage can
+    // extend past start + 24 h when the clock skips Feb 29 during the replay.
+    let production_end = local_start + config.sim_config.duration;
+    let coverage_end = if bp.init_chrono > Duration::zero() {
+        let replay_steps = steps_per_day_exact(config.sim_config.time_res.num_milliseconds())?;
+        let mut warmup_clock = clock.clone();
+        warmup_clock.current_step = replay_steps - 1;
+        // Coverage ends after the last actual read, not at the next
+        // advanceable clock position. When Feb 29 starts exactly after the
+        // final read, the latter maps past the skipped day and would demand
+        // coverage for a day the replay never reads.
+        let replay_end =
+            production_end.max(warmup_clock.current_time() + config.sim_config.time_res);
+        // The assembly clock must be able to advance every one of the
+        // replay's steps: a skipped Feb 29 inside the span can leave
+        // duration + init_chrono shorter than one mapped replay day, and a
+        // clock that cannot hold the replay freezes its tail at the last
+        // advanceable instant. Widen the horizon to the replay's mapped end
+        // (the time-domain analogue of `forcing_horizon_steps`' day floor
+        // above); production reads a fresh clock, so nothing else moves.
+        // The branch condition agrees with `forcing_horizon_steps`' warm-up
+        // arm: `init_chrono` is non-zero exactly when warm-up is configured.
+        let replay_span = replay_end - local_start;
+        if replay_span > clock.duration {
+            clock.duration = replay_span;
+        }
+        replay_end
+    } else {
+        production_end
+    };
     if let Some(warning) = bp
         .resampled_schedule
-        .coverage_warning(local_start, local_start + config.sim_config.duration)
+        .coverage_warning(local_start, coverage_end)
     {
         warnings.push_warning(warning);
     }
@@ -5327,6 +5312,12 @@ impl Dwelling {
     ///
     /// The outcome (days run, convergence, the final day's residuals) is
     /// recorded on [`Self::health`] at every return path once warm-up runs.
+    /// On success the production clock rewinds to step 0 and the stochastic
+    /// state is restored, so the next [`Self::step`] or [`Self::simulate`]
+    /// runs the full configured horizon independently of the warm-up day count.
+    /// A dwelling whose clock cannot hold one replay day is refused before
+    /// any state changes; configure warm-up at build time so assembly can
+    /// size the replay clock and forcing table for it.
     pub fn run_warmup_converged(&mut self, warmup: &hares_input::WarmupConfig) -> Result<u32> {
         WarmupRunner::run_converged(self, warmup)
     }
@@ -18966,6 +18957,73 @@ latent_gain_fraction = 0.08
             "the warning names the zone whose daily-min residual failed: {:?}",
             dwelling.warnings
         );
+    }
+
+    /// The post-build warm-up entry refuses loudly when the dwelling's own
+    /// clock cannot hold one replay day: running it anyway would freeze the
+    /// replay's tail at the horizon's last advanceable instant and leave a
+    /// warmed dwelling whose `simulate()` runs zero steps. The build's own
+    /// warm-up is unaffected: its assembly clock is widened to the replay's
+    /// mapped end, so a 1-hour February build still replays a full day.
+    #[test]
+    fn run_warmup_converged_refusal_leaves_the_production_run_replayable() {
+        let mut config = parity_candidate(
+            "cz4a_ashp_hpwh",
+            "2024-02-27T00:00:00-07:00",
+            900,
+            hares_input::Warmup::default(),
+        );
+        config.settings.sim_config.duration = chrono::Duration::hours(1);
+        let mut dwelling = Dwelling::from_config(config)
+            .expect("the build's own warm-up runs on the widened assembly clock");
+        assert!(
+            matches!(dwelling.health().warmup, WarmupOutcome::Ran { .. }),
+            "the build's default warm-up must have run, got {:?}",
+            dwelling.health().warmup
+        );
+
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig::default())
+            .expect_err("a 1-hour clock cannot hold warm-up's one-day replay");
+        assert!(
+            err.to_string().contains("full day's 96"),
+            "the refusal must name the replay's step need against the clock's \
+             horizon: {err}"
+        );
+
+        // The refusal happens before warm-up changes any state, so the
+        // untouched production run remains exportable for exact replay.
+        let result = dwelling
+            .simulate()
+            .expect("the refused warm-up leaves the production run runnable");
+        let export = tempfile::tempdir().expect("temp dir");
+        result
+            .export_replay(export.path())
+            .expect("a refused warm-up must not record a state-restoration replay blocker");
+    }
+
+    /// A successful caller-driven warm-up replays the first day, then rewinds
+    /// the production clock so the dwelling still runs its full configured
+    /// horizon rather than mistaking the replay's steps for production steps.
+    #[test]
+    fn caller_driven_warmup_rewinds_clock_for_the_production_run() {
+        let mut config = parity_candidate(
+            "cz4a_ashp_hpwh",
+            "2023-07-01T00:00:00-07:00",
+            3600,
+            hares_input::Warmup::Disabled,
+        );
+        config.settings.sim_config.duration = chrono::Duration::hours(24);
+        let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+        dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig::default())
+            .expect("the caller-driven warm-up runs");
+
+        for step in 0..24 {
+            dwelling.step().unwrap_or_else(|err| {
+                panic!("production step {step} of the configured 24 must run: {err}")
+            });
+        }
     }
 
     /// A non-finite residual is never a comparison result: a recorded

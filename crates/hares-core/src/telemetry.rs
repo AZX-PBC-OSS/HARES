@@ -61,8 +61,10 @@ pub struct DwellingTelemetry {
     pub outdoor_temp_c: f64,
     /// Outdoor humidity ratio [kg water / kg dry air], typically 0.001–0.030.
     pub outdoor_humidity_ratio: f64,
-    /// The environment's published schedule row for the step: the row of
-    /// the step's calendar date and time. `None` when the state was built
+    /// The environment's published schedule row for the step, selected by
+    /// the table's timestamp origin: calendar addressing for a synthetic
+    /// annual table, elapsed seconds from the first timestamp for an
+    /// explicitly timestamped one. `None` when the state was built
     /// without one.
     pub schedule_row: Option<usize>,
     /// The occupant count the occupancy gains read this step: the

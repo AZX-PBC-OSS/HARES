@@ -16,6 +16,8 @@ use hares_types::{
     FuelType, PortDeclaration, Telemetry,
 };
 
+#[path = "../tests/support/day_schedule_csv.rs"]
+mod day_schedule_csv;
 #[path = "../tests/support/fixture_start.rs"]
 mod fixture_start;
 
@@ -57,27 +59,20 @@ pub fn write_schedule_csv(path: &PathBuf) {
     // The shipped defaults directory supplies the lighting and plug-load
     // profiles the file omits.
     //
-    // One full day at 15 min: the benches' 24 h runs are covered, so the
-    // explicit schedule raises no coverage warning.
+    // One full day at 15 min: the 24 h bench runs are covered without a
+    // coverage warning, while the longer multi-day runs (48 h, 30 d, 365 d)
+    // wrap cyclically past the day with their expected coverage warning.
     const PATTERN: [&str; 4] = [
         "0.10,0.0,0.0,0.0,0.1,0.0",
         "0.20,0.5,0.0,0.0,0.2,0.0",
         "0.15,0.5,0.3,0.0,0.15,0.3",
         "0.12,0.0,0.0,0.6,0.12,0.0",
     ];
-    let mut rows = String::from(
+    let rows = day_schedule_csv::day_schedule_csv(
         "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
-         hot_water_clothes_washer,hot_water_dishwasher\n",
+         hot_water_clothes_washer,hot_water_dishwasher",
+        &PATTERN,
     );
-    for step in 0..96 {
-        let minutes = step * 15;
-        rows.push_str(&format!(
-            "2021-01-01T{:02}:{:02}:00-07:00,{}\n",
-            minutes / 60,
-            minutes % 60,
-            PATTERN[step % PATTERN.len()]
-        ));
-    }
     fs::write(path, rows).expect("failed to write schedule fixture");
 }
 

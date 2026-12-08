@@ -84,13 +84,13 @@ fn extract_events_from_w_series(w_series: &[f64]) -> Vec<ExtractedEvent> {
     events
 }
 
-/// Deterministic replay of the events extracted from a schedule kW series,
+/// Deterministic replay of the events extracted from a schedule W series,
 /// read at the schedule row the environment publishes for the step, so a
 /// run replays the events of its own calendar dates.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct EventReplay {
     events: Vec<ExtractedEvent>,
-    /// Rows of the kW series, which is the environment's schedule.
+    /// Rows of the W series, which is the environment's schedule.
     schedule_len: usize,
     /// The event under way this step, by index into `events`.
     current: Option<usize>,
@@ -149,8 +149,8 @@ impl EventReplay {
     }
 }
 
-/// Expected mean power [kW] of a deterministic event-replay load: total
-/// event energy divided by the schedule length. `None` when no kW series
+/// Expected mean power [W] of a deterministic event-replay load: total
+/// event energy divided by the schedule length. `None` when no W series
 /// was extracted (stochastic event scheduling has no static expectation).
 ///
 /// `month_multipliers` is the runtime channel `update_outputs` applies on
@@ -324,7 +324,7 @@ pub struct EventBasedLoad {
     /// `None` until `init` (or a checkpoint restore) supplies the stream.
     start_draws: Option<StartDraws>,
 
-    /// Events replayed from a schedule kW series; empty for stochastic starts.
+    /// Events replayed from a schedule W series; empty for stochastic starts.
     replay: EventReplay,
 
     /// Full ZIP model (real + reactive) resolved via
@@ -364,7 +364,7 @@ pub struct WetAppliance {
     /// `None` until `init` (or a checkpoint restore) supplies the stream.
     start_draws: Option<StartDraws>,
 
-    /// Events replayed from a schedule kW series; empty for stochastic starts.
+    /// Events replayed from a schedule W series; empty for stochastic starts.
     replay: EventReplay,
 
     /// Full ZIP model (real + reactive) resolved via
@@ -3374,7 +3374,7 @@ mod tests {
 
     #[test]
     fn expected_mean_power_is_zero_when_every_month_is_zeroed() {
-        // Deterministic replay of a kW series plus month multipliers that
+        // Deterministic replay of a W series plus month multipliers that
         // zero every month: the equipment's step-time draw is
         // `base_w * load_fraction * month_scale` with month_scale = 0 in
         // all twelve months, so it draws nothing year-round (the step-side
@@ -3403,9 +3403,9 @@ mod tests {
 
         match eq.expected_mean_power_w() {
             None => {}
-            Some(crate::ExpectedMeanPower::W(kw)) => assert!(
-                kw.abs() < 1e-12,
-                "a load zeroed in every month has zero expected draw, got {kw}"
+            Some(crate::ExpectedMeanPower::W(w)) => assert!(
+                w.abs() < 1e-12,
+                "a load zeroed in every month has zero expected draw, got {w}"
             ),
             other => panic!("unexpected expected-mean shape: {other:?}"),
         }
@@ -3681,7 +3681,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // extract_events_from_kw_series unit tests
+    // extract_events_from_w_series unit tests
     // -------------------------------------------------------------------------
 
     #[test]
@@ -3776,20 +3776,19 @@ mod tests {
         assert!((events[0].power_w - 3.0).abs() < 1e-12);
     }
 
-    /// Deterministic replay: EventBasedLoad driven by event_power_kw_series emits
+    /// Deterministic replay: EventBasedLoad driven by event_power_w_series emits
     /// power only during the steps that correspond to the non-zero regions, using
     /// the averaged power for that region.
     ///
-    /// Series: [0.0, 2.0, 4.0, 0.0, 0.0, 6.0, 6.0, 0.0]
-    ///   -> event 1: steps 1-3, power 3.0 kW (avg of 2+4)
-    ///   -> event 2: steps 5-7, power 6.0 kW
-    /// Expected per-step output (kW): 0, 3, 3, 0, 0, 6, 6, 0
+    /// Series: [0.0, 2000.0, 4000.0, 0.0, 0.0, 6000.0, 6000.0, 0.0]
+    ///   -> event 1: steps 1-3, power 3000.0 W (avg of 2000+4000)
+    ///   -> event 2: steps 5-7, power 6000.0 W
+    /// Expected per-step output (W): 0, 3000, 3000, 0, 0, 6000, 6000, 0
     #[test]
     fn deterministic_replay_matches_schedule() {
         use super::super::config::ConfigValue;
 
-        // The series enters in W (SI): the kW series' own values times
-        // 1000, the replay's event power unchanged.
+        // The series enters in W (SI), the replay's event power unchanged.
         let w_series = vec![0.0_f64, 2000.0, 4000.0, 0.0, 0.0, 6000.0, 6000.0, 0.0];
         let expected_w: &[f64] = &[0.0, 3000.0, 3000.0, 0.0, 0.0, 6000.0, 6000.0, 0.0];
 

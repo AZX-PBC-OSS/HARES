@@ -270,9 +270,7 @@ impl ScheduleTimeSeries {
             gaps.push(format!("missing end coverage: [{sched_end}, {req_end})"));
         }
         let mut message = gaps.join("; ");
-        if !message.is_empty() {
-            message.push_str("; ");
-        }
+        message.push_str("; ");
         message.push_str(&format!(
             "the schedule covers [{sched_start}, {sched_end}) but the run needs \
              [{req_start}, {req_end}); the schedule is addressed cyclically from its first \

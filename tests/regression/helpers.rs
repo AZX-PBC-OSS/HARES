@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use hares_core::{DwellingConfig, SimulationConfig};
 
+#[path = "../support/day_schedule_csv.rs"]
+mod day_schedule_csv;
+use day_schedule_csv::day_schedule_csv;
 #[path = "../support/fixture_start.rs"]
 mod fixture_start;
 use fixture_start::fixture_start;
@@ -214,19 +217,11 @@ pub fn write_schedule_csv(path: &PathBuf) {
         "1.0,0.15,0.15,0.15,0.15,0.15,0.15",
         "1.0,0.12,0.12,0.12,0.12,0.12,0.12",
     ];
-    let mut rows = String::from(
+    let rows = day_schedule_csv(
         "Time,occupants,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
-         hot_water_clothes_washer,hot_water_dishwasher\n",
+         hot_water_clothes_washer,hot_water_dishwasher",
+        &PATTERN,
     );
-    for step in 0..96 {
-        let minutes = step * 15;
-        rows.push_str(&format!(
-            "2021-01-01T{:02}:{:02}:00-07:00,{}\n",
-            minutes / 60,
-            minutes % 60,
-            PATTERN[step % PATTERN.len()]
-        ));
-    }
     fs::write(path, rows).expect("failed to write schedule fixture");
 }
 

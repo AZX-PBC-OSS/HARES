@@ -151,6 +151,38 @@ fn production_telemetry_is_invariant_to_the_warmup_day_count() {
     );
 }
 
+/// The public warm-up entry follows the same stochastic lifecycle as the
+/// build's warm-up: after different caller-driven day counts, production
+/// starts at step 0 with identical random and actor decision state.
+#[test]
+fn caller_driven_warmup_preserves_production_stochastic_state() {
+    let run = |days: u32| {
+        let toml = neutrality_toml(days, days).replace(
+            &format!("warmup = {{ min_days = {days}, max_days = {days} }}"),
+            "warmup = \"disabled\"",
+        );
+        let tmp = write_toml(&toml);
+        let mut dwelling = Dwelling::from_toml_config(tmp.path()).expect("the dwelling builds");
+        dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: days,
+                max_days: days,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect("the caller-driven warm-up runs");
+        let steps = (86_400 / 900) * 2;
+        (0..steps)
+            .map(|_| step_bits(&mut dwelling))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        run(2),
+        run(4),
+        "caller-driven warm-up must leave production independent of its day count"
+    );
+}
+
 /// The EV-archetype dwelling: the EV equipment with the canonical driver
 /// actor carrying a catalogue archetype's stochastic driving sources (the
 /// Python `add_ev_with_driver` construction), beside a stochastic event

@@ -122,8 +122,10 @@ pub(crate) enum ObservationKind {
     },
     TimeSin,
     TimeCos,
-    /// The environment's published schedule row for the step: the row of
-    /// the step's calendar date and time. NaN when the state carries no
+    /// The environment's published schedule row for the step, selected by
+    /// the table's timestamp origin: calendar addressing for a synthetic
+    /// annual table, elapsed seconds from the first timestamp for an
+    /// explicitly timestamped one. NaN when the state carries no
     /// schedule row.
     ScheduleRow,
     /// The occupant count the occupancy gains read this step: the

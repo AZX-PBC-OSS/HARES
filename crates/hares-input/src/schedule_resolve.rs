@@ -2398,7 +2398,7 @@ fn inject_event_schedule(
             Value::from(col_idx as u64),
         );
 
-        // Compute kW time series from fractions × max_w for deterministic event extraction.
+        // Compute the W time series from fractions × max_w for deterministic event extraction.
         let mean_fraction: f64 = fraction_series
             .iter()
             .flat_map(|f| std::iter::repeat_n(*f, factor))

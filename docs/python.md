@@ -631,6 +631,15 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- Explicitly timestamped schedule CSVs (a `timestamp` column) now address
+  their rows by the elapsed seconds from their first timestamp rather
+  than from Jan 1, so a mid-year file reads its row 0 at the run's first
+  step, and a table that cannot cover the run's span surfaces one
+  schedule coverage warning (the checked span widens to the 24-hour
+  warm-up day on sub-day runs with warm-up enabled). No golden manifest
+  changes: every committed golden uses an index-only schedule with the
+  annual calendar addressing.
+
 - The engine's conditioned zone holds its setpoints: the ideal-capacity
   controller targets the band's bounds inclusively (the mid-band carry
   the heating bound with the delivery's bound-aware sign filter, the

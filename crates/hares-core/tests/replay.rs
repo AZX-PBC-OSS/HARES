@@ -1116,14 +1116,14 @@ fn replay_load_fails_on_defaults_digest_mismatch() {
     );
 }
 
-/// `replay_export_rejects_mutated_run`, one case per pre-existing
-/// `ReplayBlocker` on the same inputs over 1 h: a blueprint with one
+/// `replay_export_rejects_mutated_run`, covering every pre-existing
+/// `ReplayBlocker` on the same inputs: a blueprint with one
 /// `remove_equipment`, a dwelling with one `remove_equipment` after
-/// build, one `add_actor_by_name`, one `apply_control`, one
-/// `load_checkpoint`; each `export_replay` returns `NotReplayable`
-/// naming exactly that category and writes nothing into the directory.
-/// (The tariff replacement and the caller actors joined with equipment
-/// have their own tests above.)
+/// build, one `add_actor_by_name`, one `apply_control`, one caller-driven
+/// warm-up, one `load_checkpoint`; each `export_replay` returns
+/// `NotReplayable` naming exactly that category and writes nothing into
+/// the directory. (The tariff replacement and the caller actors joined
+/// with equipment have their own tests above.)
 #[test]
 fn replay_export_rejects_mutated_run() {
     // BlueprintEdited: the builder's mutator ran before the freeze.
@@ -1176,6 +1176,17 @@ fn replay_export_rejects_mutated_run() {
     );
     let controlled_result = controlled.finish().expect("the finish runs");
     reject_returns(&controlled_result, &[ReplayBlocker::ExternalInput]);
+
+    // StateRestored: a caller drove warm-up after the build. Its thermal
+    // state is not reconstructible from the exported production config,
+    // which had warm-up disabled.
+    let config = consumer_shape_config(inputs.path(), 2 * 86_400, false);
+    let mut warmed = Dwelling::from_config(config).expect("the dwelling builds");
+    warmed
+        .run_warmup_converged(&hares_input::WarmupConfig::default())
+        .expect("the caller-driven warm-up runs");
+    let warmed_result = warmed.simulate().expect("the run completes");
+    reject_returns(&warmed_result, &[ReplayBlocker::StateRestored]);
 
     // StateRestored: a checkpoint loaded.
     let config = consumer_shape_config(inputs.path(), 3600, false);

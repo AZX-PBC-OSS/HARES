@@ -147,7 +147,10 @@ impl DwellingBlueprint {
     /// built dwelling's `resolved_model()` carries. An infeasible input
     /// fails here with the same error the build fails with, in a fraction
     /// of its cost (the warm-up's simulated days are the build's cost the
-    /// caller does not pay to learn the input is infeasible).
+    /// caller does not pay to learn the input is infeasible). The
+    /// assembly's construction-time warnings are emitted through `tracing`
+    /// on both paths, so a read-back that succeeds still reports an
+    /// uncovered explicit schedule.
     ///
     /// # Errors
     ///

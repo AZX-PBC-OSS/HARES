@@ -15,10 +15,14 @@ use arrow::array::{Float64Array, RecordBatch};
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{
     Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RunResult, SimulationEngine,
+    WarmupOutcome,
 };
 use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
 use hares_physics::units::temperature_f_to_c;
 
+#[path = "../../../tests/support/denver_offset.rs"]
+mod denver_offset;
+use denver_offset::denver_offset;
 #[path = "../../../tests/support/tracing_capture.rs"]
 mod tracing_capture;
 use tracing_capture::WarningCapture;
@@ -31,15 +35,18 @@ fn fixture() -> PathBuf {
     project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh")
 }
 
-/// The Denver standard offset the fixture's weather and schedule are written
-/// in.
-fn denver_offset() -> FixedOffset {
-    FixedOffset::west_opt(7 * 3600).expect("UTC-7 offset")
-}
-
 fn denver_start() -> DateTime<FixedOffset> {
     denver_offset()
         .with_ymd_and_hms(2023, 7, 1, 0, 0, 0)
+        .single()
+        .expect("a valid start")
+}
+
+/// Noon before a Feb 29 the typical-year clock skips, so a full warm-up
+/// replay crosses the skipped date.
+fn start_before_skipped_leap_day() -> DateTime<FixedOffset> {
+    denver_offset()
+        .with_ymd_and_hms(2024, 2, 28, 12, 0, 0)
         .single()
         .expect("a valid start")
 }
@@ -432,5 +439,265 @@ fn uncovered_explicit_schedule_surfaces_the_warning_in_every_channel() {
         subscriber.count(),
         1,
         "validate()'s Ok path emits exactly one coverage warning through tracing"
+    );
+}
+
+/// A sub-day run with warm-up enabled replays the full first 24-hour day,
+/// so an explicit schedule that covers the production duration (1 h) but not
+/// the warm-up day (2 h < 24 h) must emit a `schedule` coverage warning
+/// naming the 24-hour end instant.
+#[test]
+fn sub_day_run_with_warmup_warns_when_schedule_does_not_cover_warmup_day() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = denver_start();
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(2)),
+    );
+    let mut dwelling = Dwelling::from_config(config(
+        home_without_hvac_control(dir.path()),
+        schedule,
+        start,
+        1,
+        "",
+    ))
+    .expect("the dwelling builds");
+
+    assert!(
+        matches!(
+            dwelling.health().warmup,
+            WarmupOutcome::Ran { days_run, .. } if days_run >= 1
+        ),
+        "default warm-up must run at least one 24-hour day, got {:?}",
+        dwelling.health().warmup
+    );
+
+    dwelling.simulate().expect("the 1-hour run completes");
+    let warnings = dwelling.take_warnings();
+    let coverage = coverage_warnings(&warnings);
+    assert_eq!(
+        coverage.len(),
+        1,
+        "a 1-hour run with warm-up enabled over a 2-hour explicit schedule \
+         must emit one schedule coverage warning, got {warnings:?}"
+    );
+    let warmup_end = (start + Duration::hours(24)).to_string();
+    assert!(
+        coverage[0].message.contains("missing end coverage")
+            && coverage[0].message.contains(&warmup_end),
+        "the warning must report the uncovered 24-hour warm-up window ending at {warmup_end}: {}",
+        coverage[0].message
+    );
+}
+
+/// Warm-up executes its own full day's steps even when the typical-year
+/// clock skips Feb 29 inside the replay. The production horizon's reduced
+/// step count must not cut that replay short.
+#[test]
+fn warmup_runs_across_a_skipped_leap_day() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = start_before_skipped_leap_day();
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(48)),
+    );
+    let mut dwelling = Dwelling::from_config(config(
+        home_without_hvac_control(dir.path()),
+        schedule,
+        start,
+        1,
+        "",
+    ))
+    .expect("warm-up completes its full replay across the skipped date");
+
+    assert!(
+        matches!(dwelling.health().warmup, WarmupOutcome::Ran { days_run, .. } if days_run >= 1),
+        "default warm-up must run at least one day, got {:?}",
+        dwelling.health().warmup
+    );
+    dwelling.simulate().expect("the 1-hour run completes");
+    assert!(
+        coverage_warnings(&dwelling.take_warnings()).is_empty(),
+        "the 48-row schedule covers both production and the mapped warm-up replay"
+    );
+}
+
+/// Warm-up replays the same mapped first day whatever the production
+/// horizon: a 1-hour run and a 24-hour run over the same February start,
+/// weather and schedule replay identical steps, so their first production
+/// rows must match column for column. A clock that cannot advance the
+/// replay's full day freezes the tail at one instant and the rows diverge.
+#[test]
+fn sub_day_warmup_replay_matches_a_longer_run_over_the_same_day() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = start_before_skipped_leap_day();
+    let home = home_without_hvac_control(dir.path());
+    // The 48 rows cover the production day and the replay's mapped end
+    // (March 1 noon, past the skipped Feb 29), so no coverage warning
+    // fires on either run.
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(48)),
+    );
+
+    let mut short = Dwelling::from_config(config(home.clone(), schedule.clone(), start, 1, ""))
+        .expect("the 1-hour dwelling builds");
+    let mut long = Dwelling::from_config(config(home, schedule, start, 24, ""))
+        .expect("the 24-hour dwelling builds");
+
+    // Both premises must hold or the comparison below is vacuous: warm-up
+    // ran in both builds, and both runs recorded rows to compare.
+    for (label, dwelling) in [("1 h", &short), ("24 h", &long)] {
+        assert!(
+            matches!(dwelling.health().warmup, WarmupOutcome::Ran { .. }),
+            "the {label} run must run default warm-up, got {:?}",
+            dwelling.health().warmup
+        );
+    }
+    short.simulate().expect("the 1-hour run completes");
+    long.simulate().expect("the 24-hour run completes");
+
+    let short_batches = short.flushed_batches().to_vec();
+    let long_batches = long.flushed_batches().to_vec();
+    let short_first = short_batches.first().expect("the 1-hour run records rows");
+    let long_first = long_batches.first().expect("the 24-hour run records rows");
+    assert_eq!(
+        short_first.schema().fields().len(),
+        long_first.schema().fields().len(),
+        "both runs record the same verbosity-7 frame schema"
+    );
+
+    let mut differing: Vec<String> = Vec::new();
+    for (i, field) in short_first.schema().fields().iter().enumerate() {
+        assert_eq!(
+            field.name(),
+            long_first.schema().field(i).name(),
+            "both runs record the same verbosity-7 frame schema"
+        );
+        let short_row0 = short_first.column(i).slice(0, 1);
+        let long_row0 = long_first.column(i).slice(0, 1);
+        if short_row0.to_data() != long_row0.to_data() {
+            differing.push(field.name().clone());
+        }
+    }
+    assert!(
+        differing.is_empty(),
+        "the two runs replay the same day, so the first production row must \
+         match column for column; {} of {} columns differ: {differing:?}",
+        differing.len(),
+        short_first.schema().fields().len()
+    );
+}
+
+/// A typical-year clock skips Feb 29, but warm-up still executes a full
+/// day's steps. A sub-day run starting before that skip needs coverage through
+/// the skipped day's mapped end, not merely through start + 24 h.
+#[test]
+fn warmup_coverage_accounts_for_a_skipped_leap_day() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = start_before_skipped_leap_day();
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(24)),
+    );
+    let mut dwelling = Dwelling::from_config(config(
+        home_without_hvac_control(dir.path()),
+        schedule,
+        start,
+        1,
+        "",
+    ))
+    .expect("the dwelling builds");
+
+    assert!(
+        matches!(dwelling.health().warmup, WarmupOutcome::Ran { days_run, .. } if days_run >= 1),
+        "default warm-up must run at least one day, got {:?}",
+        dwelling.health().warmup
+    );
+    dwelling.simulate().expect("the 1-hour run completes");
+    let warnings = dwelling.take_warnings();
+    let coverage = coverage_warnings(&warnings);
+    assert_eq!(
+        coverage.len(),
+        1,
+        "the 24-row schedule does not cover warm-up's mapped reads through March 1, \
+         got {warnings:?}"
+    );
+    let mapped_warmup_end = (start + Duration::hours(48)).to_string();
+    assert!(
+        coverage[0].message.contains("missing end coverage")
+            && coverage[0].message.contains(&mapped_warmup_end),
+        "the warning names the warm-up end after the skipped Feb 29, {mapped_warmup_end}: {}",
+        coverage[0].message
+    );
+}
+
+/// A skipped day that starts exactly when the replay ends is outside the
+/// replay's half-open reads. The one-past clock position maps to March 1,
+/// but the last actual read is February 28's final row, so a 24-row schedule
+/// is sufficient and must not acquire a false coverage warning.
+#[test]
+fn warmup_coverage_excludes_a_skipped_day_that_begins_at_replay_end() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = denver_offset()
+        .with_ymd_and_hms(2024, 2, 28, 0, 0, 0)
+        .single()
+        .expect("a valid start");
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(24)),
+    );
+    let mut dwelling = Dwelling::from_config(config(
+        home_without_hvac_control(dir.path()),
+        schedule,
+        start,
+        1,
+        "",
+    ))
+    .expect("the dwelling builds");
+
+    assert!(
+        matches!(dwelling.health().warmup, WarmupOutcome::Ran { .. }),
+        "the boundary run must execute its warm-up replay, got {:?}",
+        dwelling.health().warmup
+    );
+    dwelling.simulate().expect("the 1-hour run completes");
+    assert!(
+        coverage_warnings(&dwelling.take_warnings()).is_empty(),
+        "the replay reads only February 28, which the 24-row schedule covers"
+    );
+}
+
+/// The same sub-day run over the same short schedule with warm-up disabled:
+/// the checked span stays the production duration, so a 2-hour schedule
+/// covering a 1-hour run emits no coverage warning.
+#[test]
+fn sub_day_run_without_warmup_emits_no_coverage_warning() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = denver_start();
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(2)),
+    );
+    let mut dwelling = Dwelling::from_config(config(
+        home_without_hvac_control(dir.path()),
+        schedule,
+        start,
+        1,
+        "warmup = \"disabled\"",
+    ))
+    .expect("the dwelling builds");
+
+    assert_eq!(
+        dwelling.health().warmup,
+        WarmupOutcome::Disabled,
+        "the run must run with warm-up disabled"
+    );
+
+    dwelling.simulate().expect("the 1-hour run completes");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        coverage_warnings(&warnings).is_empty(),
+        "a 2-hour schedule covers a 1-hour run without warm-up, got {warnings:?}"
     );
 }

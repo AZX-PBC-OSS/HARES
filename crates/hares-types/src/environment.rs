@@ -691,9 +691,13 @@ pub struct EnvironmentState {
     /// installed custom solver. Written once per step by the environment
     /// manager and the solvers, read without a search.
     pub domains: crate::domain_solver::DomainSlots,
-    /// The schedule row this step reads: the row of the step's calendar
-    /// date and time, with the 365-day schedule's leap-day skip and year
-    /// wrap applied. The environment manager always sets it; it is `None`
+    /// The schedule row this step reads, selected by the table's
+    /// timestamp origin (`ScheduleTimestampOrigin`): the 365-day calendar
+    /// date and time (leap-day skip and year wrap applied, optionally
+    /// converted to civil time under the `dst` feature) for a synthetic
+    /// annual table, or the elapsed seconds from the table's first
+    /// timestamp for an explicitly timestamped one. Every origin wraps
+    /// cyclically. The environment manager always sets it; it is `None`
     /// only in a state built without one.
     #[serde(default)]
     pub schedule_row: Option<usize>,

@@ -55,7 +55,11 @@ drifts the wall-clock alignment by a day.
 ### Coverage warning
 
 An explicitly timestamped table (either explicit origin) must cover the run's
-half-open span `[start, start + duration)`. During dwelling initialization the
+half-open span. With warm-up disabled that span is `[start, start + duration)`.
+With warm-up enabled the checked end is the later of the production end and
+the end of the full warm-up replay: ordinarily `start + 24 h`, and later when
+the typical-year clock skips Feb 29 during that replay. Warm-up replays the
+first day rather than appending to the run. During dwelling initialization the
 assembled schedule is checked once (`ScheduleTimeSeries::coverage_warning`),
 and a table that cannot cover the span reports one warning with source
 `"schedule"` naming the table's covered range and the run's needed range. The

@@ -11,7 +11,17 @@ moved, why, and the golden fixtures re-captured) stays in
 
 Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
-replacement.
+replacement, plus the user-visible behavior changes in the same surfaces.
+
+- Changed: an explicitly timestamped schedule CSV (a `timestamp` column,
+  either explicit origin) addresses its rows by the elapsed seconds from
+  its own first timestamp instead of counting from Jan 1, so a mid-year
+  file reads its row 0 at the run's first step, and a table that cannot
+  cover the run's span surfaces one `schedule` coverage warning (the
+  checked span widens to the 24-hour warm-up day on sub-day runs with
+  warm-up enabled). Index-only CSVs keep the annual calendar addressing
+  and no committed golden manifest changes: every golden uses an
+  index-only schedule.
 
 - Added: `CalibrationDwelling` and `CalibrationRun`, the immutable
   calibration evaluation surface. `CalibrationDwelling.from_dwelling(dwelling)`

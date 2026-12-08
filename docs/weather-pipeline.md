@@ -271,19 +271,32 @@ Output: `Vec<SurfaceIrradiance>` with `direct_w_m2`, `diffuse_w_m2`,
 
 ### Step 3: Schedule Values
 
-Index into schedule columns at `(current_step + schedule_offset) % len`.
-All columns extracted for the current row.
+The row the schedule columns read is `EnvironmentManager::compute_schedule_idx`
+(`crates/hares-core/src/environment.rs`), which dispatches on the table's
+timestamp origin (`ScheduleTimestampOrigin`). Every origin addresses the table
+cyclically: the address wraps modulo the table's span (rows times step). All
+columns extracted for the current row.
+
+- **`SyntheticAnnual`** (index-only CSV or generated default): 365-day calendar
+  addressing from the step's date and time, with February 29 sharing March 1's
+  address and the cycle wrapping at the year end.
+- **`ExplicitOffsetAware`**: elapsed UTC seconds from the table's first
+  timestamp, divided by the sim step to the row.
+- **`ExplicitLocalNaive`**: elapsed local standard-time seconds from the
+  table's first timestamp, divided the same way.
 
 **DST-aware indexing** (optional, behind `dst` cargo feature): When a civil
 timezone is configured via `EnvironmentManager::new(civil_timezone: Some("America/New_York"))`,
-schedule indexing converts simulation time to civil time using `chrono-tz` before
-computing the schedule index. This correctly handles:
-- Spring forward: civil time jumps, schedule index skips one hour
-- Fall back: civil time repeats, schedule index reuses one hour
+the `SyntheticAnnual` origin converts simulation time to civil time using
+`chrono-tz` before computing the calendar address. This correctly handles:
+- Spring forward: civil time jumps, schedule address skips one hour
+- Fall back: civil time repeats, schedule address reuses one hour
 
-Weather indexing is **never** affected by DST — it stays on the fixed UTC offset,
-which is physically correct for outdoor conditions. Only occupancy/rate schedules
-that follow civil time use DST conversion.
+The two explicit origins are never DST-converted: they address by elapsed
+seconds from their own first timestamp, so the file's timestamps already fix
+the mapping. Weather indexing is also never affected by DST: it stays on the
+fixed UTC offset, which is physically correct for outdoor conditions. Only
+synthetic annual schedules follow civil time.
 
 When the `dst` feature is not compiled, supplying a timezone returns
 `EnvironmentManagerError::DstNotEnabled`.
