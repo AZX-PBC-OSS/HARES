@@ -147,11 +147,13 @@ impl WarmupRunner {
         // The replay advances the dwelling's clock one full day of steps
         // from step 0 every iteration. A clock whose horizon cannot hold
         // that day (a skipped Feb 29 can shorten a sub-day production
-        // horizon's step count below one day's steps) would freeze the
-        // replay's tail at its last advanceable instant and run those
-        // iterations at one frozen outdoor condition: refuse before any
-        // state changes instead. The build's own warm-up runs on an
-        // assembly clock widened to the replay's mapped end, so this only
+        // horizon's step count below one day's steps) would make
+        // `Dwelling::run_timestep_inner` reject a step once
+        // `current_step >= total_steps` with
+        // `Simulation("simulation already reached configured end")`, failing
+        // the replay after it has already mutated warm-up state: refuse
+        // before any state changes instead. The build's own warm-up runs on
+        // an assembly clock widened to the replay's mapped end, so this only
         // refuses a post-build call on a dwelling too short to replay.
         if dwelling.clock.total_steps() < steps_per_day {
             return Err(HaresError::Simulation(format!(

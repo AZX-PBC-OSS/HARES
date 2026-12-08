@@ -17,8 +17,9 @@
 //! every skipped Feb 29 at or before the step's linear position. At iterator
 //! exhaustion (`current_step == total_steps()`) it returns that mapped
 //! position, which the typical-year skip can place past the step after the
-//! last simulated read. Use `mapped_end_for_steps` for the half-open end of a
-//! run's actual reads.
+//! last simulated read. A run's reads are half-open: the span they cover ends
+//! one `time_res` past the last simulated step, or at `start_time` when
+//! `total_steps()` is zero.
 
 #[cfg(feature = "observe")]
 use std::cell::Cell;

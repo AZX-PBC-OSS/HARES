@@ -582,12 +582,21 @@ pub(crate) fn parse_schedule_csv_str(
     coverage_period: Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)>,
 ) -> Result<ScheduleTimeSeries, ScheduleError> {
     crate::parse_counts::bump_schedule();
-    let mut lines = contents.lines().filter(|line| !line.trim().is_empty());
+    // Strip a leading UTF-8 BOM so `csv::Position::byte()` offsets index the
+    // input directly and a BOM-prefixed header parses cleanly (`str::trim`
+    // does not remove U+FEFF).
+    let contents = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(contents.as_bytes());
+    let mut record = csv::StringRecord::new();
 
-    let header_line = lines
-        .next()
-        .ok_or_else(|| ScheduleError::Parse("schedule CSV is empty".to_string()))?;
-    let headers = parse_csv_line(header_line)?;
+    // The first non-blank record is the header.
+    if next_record_span(&mut reader, &mut record, contents)?.is_none() {
+        return Err(ScheduleError::Parse("schedule CSV is empty".to_string()));
+    }
+    let headers: Vec<String> = record.iter().map(str::to_string).collect();
     if headers.is_empty() {
         return Err(ScheduleError::Parse(
             "schedule CSV header has no columns".to_string(),
@@ -677,19 +686,33 @@ pub(crate) fn parse_schedule_csv_str(
     let mut saw_offset = false;
     let mut saw_naive = false;
 
-    for (line_no, line) in lines.enumerate() {
-        let row = line_no + 2;
-        let fields = parse_csv_line(line)?;
-        if fields.len() != headers.len() {
+    while let Some((start, end)) = next_record_span(&mut reader, &mut record, contents)? {
+        let row = record.position().map_or(0, |position| position.line());
+        // `csv-core` closes a still-open quoted field at end of input without
+        // reporting it, so a truncated final quoted value would otherwise
+        // parse as if its closing quote were present. Refuse the last
+        // non-blank record before reading any of its fields.
+        if contents
+            .get(end..)
+            .is_none_or(|rest| rest.trim().is_empty())
+            && contents
+                .get(start..end)
+                .is_some_and(ends_inside_quoted_field)
+        {
+            return Err(ScheduleError::Parse(format!(
+                "row {row}: unterminated quoted field at end of CSV"
+            )));
+        }
+        if record.len() != headers.len() {
             return Err(ScheduleError::Parse(format!(
                 "row {row}: expected {} columns, found {}",
                 headers.len(),
-                fields.len()
+                record.len()
             )));
         }
 
         if let Some(tc) = time_col_idx {
-            let timestamp_raw = fields[tc].trim();
+            let timestamp_raw = record.get(tc).unwrap_or("").trim();
             let (timestamp, has_offset) =
                 parse_timestamp(timestamp_raw, fallback_offset).map_err(|msg| {
                     ScheduleError::Parse(format!(
@@ -705,7 +728,7 @@ pub(crate) fn parse_schedule_csv_str(
         }
 
         for (out_col_idx, src_col_idx) in source_col_indices.iter().enumerate() {
-            let raw = fields[*src_col_idx].trim();
+            let raw = record.get(*src_col_idx).unwrap_or("").trim();
             // Two-stage parse (the psm3 precedent): an unreadable number and
             // a non-finite number are different defects and the error must
             // name which one occurred. `f64::from_str` accepts "nan"/"inf",
@@ -1009,38 +1032,75 @@ pub(crate) fn normalize_column_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_csv_line(line: &str) -> Result<Vec<String>, ScheduleError> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && matches!(chars.peek(), Some('"')) {
-                    current.push('"');
-                    let _ = chars.next();
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            ',' if !in_quotes => {
-                values.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
+/// Read the next non-blank CSV record, returning the byte span of its raw
+/// input, or `None` at end of input.
+///
+/// `csv-core` skips truly empty lines but emits a whitespace-only line as a
+/// one-field record; the raw span distinguishes such a line (skipped) from a
+/// quoted empty field (kept).
+fn next_record_span(
+    reader: &mut csv::Reader<&[u8]>,
+    record: &mut csv::StringRecord,
+    contents: &str,
+) -> Result<Option<(usize, usize)>, ScheduleError> {
+    loop {
+        if !reader.read_record(record).map_err(csv_parse_error)? {
+            return Ok(None);
+        }
+        let start = record
+            .position()
+            .map_or(0, |position| position.byte() as usize);
+        let end = reader.position().byte() as usize;
+        if contents
+            .get(start..end)
+            .is_some_and(|raw| !raw.trim().is_empty())
+        {
+            return Ok(Some((start, end)));
         }
     }
+}
 
-    if in_quotes {
-        return Err(ScheduleError::Parse(
-            "unterminated quoted field in CSV line".to_string(),
-        ));
+/// Map a `csv::Error` to a row-numbered schedule parse error.
+fn csv_parse_error(err: csv::Error) -> ScheduleError {
+    let row = err
+        .position()
+        .map_or("unknown row".to_string(), |position| {
+            format!("row {}", position.line())
+        });
+    ScheduleError::Parse(format!("{row}: malformed CSV: {err}"))
+}
+
+/// Whether a raw CSV record ends inside an unterminated quoted field.
+///
+/// `csv-core` closes a still-open quoted field when the input ends instead of
+/// reporting it, so this mirrors its field-start rule: a quote opens a quoted
+/// field only as a field's first byte, a line terminator before any field
+/// content is discarded, and a quote inside an unquoted field stays literal.
+fn ends_inside_quoted_field(raw: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum State {
+        FieldStart,
+        Unquoted,
+        Quoted,
+        AfterQuote,
     }
 
-    values.push(current.trim().to_string());
-    Ok(values)
+    let mut state = State::FieldStart;
+    for byte in raw.bytes() {
+        state = match (state, byte) {
+            (State::FieldStart, b'"') => State::Quoted,
+            (State::FieldStart, b',' | b'\n' | b'\r') => State::FieldStart,
+            (State::FieldStart, _) => State::Unquoted,
+            (State::Unquoted, b',') => State::FieldStart,
+            (State::Unquoted, _) => State::Unquoted,
+            (State::Quoted, b'"') => State::AfterQuote,
+            (State::Quoted, _) => State::Quoted,
+            (State::AfterQuote, b'"') => State::Quoted,
+            (State::AfterQuote, b',') => State::FieldStart,
+            (State::AfterQuote, _) => State::Unquoted,
+        };
+    }
+    matches!(state, State::Quoted)
 }
 
 #[cfg(test)]
@@ -1937,6 +1997,208 @@ mod tests {
             warning.message.contains("different offset"),
             "the warning hints at the offset mismatch: {}",
             warning.message
+        );
+    }
+
+    #[test]
+    fn parses_rfc4180_quoted_multiline_fields_and_escaped_quotes() {
+        let csv = concat!(
+            "Time,\"Clothes\nWasher \"\"Main\"\" (kW)\",\"HVAC\nHeating (C)\"\n",
+            "\"2021-01-01T00:00:00-07:00\",\"0.1\n\",20.0\n",
+            "2021-01-01T00:15:00-07:00,0.2,20.5\n",
+        );
+        let series = parse_schedule_csv_str(
+            csv,
+            &["Clothes Washer \"Main\" (kW)", "HVAC Heating (C)"],
+            None,
+            None,
+        )
+        .expect("RFC 4180 quoted multiline fields and escaped quotes should parse");
+
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.source_step_secs, 900);
+        assert_eq!(
+            series.column_names,
+            vec!["Clothes Washer \"Main\" (kW)", "HVAC Heating (C)"]
+        );
+        assert_eq!(
+            series
+                .get_value("Clothes Washer \"Main\" (kW)", 0)
+                .expect("first row value"),
+            0.1
+        );
+        assert_eq!(
+            series
+                .get_value("Clothes Washer \"Main\" (kW)", 1)
+                .expect("second row value"),
+            0.2
+        );
+        assert_eq!(
+            series
+                .get_value("HVAC Heating (C)", 0)
+                .expect("first row hvac"),
+            20.0
+        );
+    }
+
+    #[test]
+    fn parses_utf8_bom_prefixed_schedule_csv() {
+        let csv = concat!(
+            "\u{FEFF}Time,Load (kW)\n",
+            "2021-01-01T00:00:00-07:00,1.5\n",
+            "2021-01-01T00:15:00-07:00,2.5\n",
+        );
+        let series = parse_schedule_csv_str(csv, &["Load (kW)"], None, None)
+            .expect("UTF-8 BOM prefixed schedule CSV should parse");
+
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.source_step_secs, 900);
+        assert_eq!(series.column_names, vec!["Load (kW)"]);
+        assert_eq!(series.get_value("Load (kW)", 0).expect("row 0"), 1.5);
+        assert_eq!(series.get_value("Load (kW)", 1).expect("row 1"), 2.5);
+    }
+
+    #[test]
+    fn rejects_an_unterminated_quoted_field() {
+        // The quote swallows every later line to end of input.
+        let mid_file = concat!("load\n", "\"1.0\n", "2.0\n");
+        let err = parse_schedule_csv_str(mid_file, &[], None, None)
+            .expect_err("an unterminated quote must be rejected");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+
+        // The final field's closing quote is missing at end of input, which
+        // `csv-core` would otherwise close silently.
+        let final_field = concat!(
+            "Time,Load (kW)\n",
+            "2021-01-01T00:00:00-07:00,0.1\n",
+            "2021-01-01T00:15:00-07:00,\"0.2",
+        );
+        let err = parse_schedule_csv_str(final_field, &[], None, None)
+            .expect_err("a truncated final quoted value must be rejected");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+
+        // A blank line before the unterminated field must not hide it.
+        let after_blank = concat!("load\n", "\n", "\"1.0\n");
+        let err = parse_schedule_csv_str(after_blank, &[], None, None)
+            .expect_err("a blank line must not hide an unterminated quote");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+
+        let crlf_with_trailing_blank = concat!(
+            "Time,Load (kW)\r\n",
+            "2021-01-01T00:00:00-07:00,0.1\r\n",
+            "2021-01-01T00:15:00-07:00,\"0.2\r\n",
+            " \t\r\n",
+        );
+        let err = parse_schedule_csv_str(crlf_with_trailing_blank, &[], None, None)
+            .expect_err("CRLF and trailing whitespace must not hide a truncated quote");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+    }
+
+    #[test]
+    fn accepts_a_closed_quoted_final_field_at_each_record_boundary() {
+        for csv in [
+            concat!(
+                "Time,Load (kW)\n",
+                "2021-01-01T00:00:00-07:00,0.1\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"",
+            ),
+            concat!(
+                "Time,Load (kW)\n",
+                "2021-01-01T00:00:00-07:00,0.1\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"\n",
+            ),
+            concat!(
+                "Time,Load (kW)\r\n",
+                "2021-01-01T00:00:00-07:00,0.1\r\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"\r\n",
+            ),
+            concat!(
+                "Time,Load (kW)\r\n",
+                "2021-01-01T00:00:00-07:00,0.1\r\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"\r\n",
+                " \t\r\n",
+            ),
+        ] {
+            let series = parse_schedule_csv_str(csv, &["Load (kW)"], None, None)
+                .expect("a closed final quoted field is valid at every record boundary");
+            assert_eq!(series.len(), 2);
+            assert_eq!(series.get_value("Load (kW)", 1).expect("final value"), 0.2);
+        }
+    }
+
+    #[test]
+    fn parses_a_bom_before_blank_lines_and_crlf_records() {
+        let csv = concat!(
+            "\u{FEFF}\r\n",
+            " \t\r\n",
+            "Time,\"Load\r\n(kW)\"\r\n",
+            "2021-01-01T00:00:00-07:00,1.5\r\n",
+            "2021-01-01T00:15:00-07:00,2.5\r\n",
+        );
+        let series = parse_schedule_csv_str(csv, &["Load (kW)"], None, None)
+            .expect("a BOM, leading blank lines, and CRLF records should compose");
+
+        assert_eq!(series.column_names, vec!["Load (kW)"]);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.get_value("Load (kW)", 1).expect("final value"), 2.5);
+    }
+
+    #[test]
+    fn rejects_rows_with_the_wrong_column_count() {
+        let too_few = ["Time,Load (kW)", "2021-01-01T00:00:00-07:00"].join("\n");
+        let err = parse_schedule_csv_str(&too_few, &[], None, None)
+            .expect_err("a short row must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "schedule parse error: row 2: expected 2 columns, found 1"
+        );
+
+        let too_many = ["Time,Load (kW)", "2021-01-01T00:00:00-07:00,0.1,extra"].join("\n");
+        let err = parse_schedule_csv_str(&too_many, &[], None, None)
+            .expect_err("a long row must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "schedule parse error: row 2: expected 2 columns, found 3"
+        );
+    }
+
+    #[test]
+    fn skips_blank_lines_but_keeps_a_quoted_whitespace_field() {
+        // Leading, interior, and trailing blank and whitespace-only lines
+        // are ignored, matching the previous line-oriented parser.
+        let csv = concat!(
+            "\n",
+            "Time,Load (kW)\n",
+            "\n",
+            "2021-01-01T00:00:00-07:00,1.0\n",
+            "   \n",
+            "2021-01-01T00:15:00-07:00,2.0\n",
+            "  \n",
+        );
+        let series = parse_schedule_csv_str(csv, &[], None, None)
+            .expect("blank and whitespace-only lines are ignored");
+        assert_eq!(series.len(), 2);
+
+        // A quoted whitespace-only field is data, not a blank line: it is read
+        // and rejected as an unparseable value rather than silently skipped.
+        let quoted_blank = "load\n\"   \"\n1.0\n";
+        let err = parse_schedule_csv_str(quoted_blank, &[], None, None)
+            .expect_err("a quoted whitespace field is a data row");
+        assert!(
+            err.to_string().contains("failed to parse value"),
+            "the quoted field reaches the value parse: {err}"
         );
     }
 }

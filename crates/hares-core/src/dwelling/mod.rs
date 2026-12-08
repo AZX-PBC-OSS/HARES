@@ -2236,8 +2236,10 @@ fn assemble_from_blueprint_with_seed(
         // The assembly clock must be able to advance every one of the
         // replay's steps: a skipped Feb 29 inside the span can leave
         // duration + init_chrono shorter than one mapped replay day, and a
-        // clock that cannot hold the replay freezes its tail at the last
-        // advanceable instant. Widen the horizon to the coverage span's end
+        // clock that cannot hold the replay would fail a replay step once
+        // `current_step >= total_steps` with
+        // `Simulation("simulation already reached configured end")`. Widen
+        // the horizon to the coverage span's end
         // (the time-domain analogue of `forcing_horizon_steps`' day floor
         // above); production reads a fresh clock, so nothing else moves.
         // The branch condition agrees with `forcing_horizon_steps`' warm-up
@@ -18970,11 +18972,13 @@ latent_gain_fraction = 0.08
     }
 
     /// The post-build warm-up entry refuses loudly when the dwelling's own
-    /// clock cannot hold one replay day: running it anyway would freeze the
-    /// replay's tail at the horizon's last advanceable instant and leave a
-    /// warmed dwelling whose `simulate()` runs zero steps. The build's own
-    /// warm-up is unaffected: its assembly clock is widened to the replay's
-    /// mapped end, so a 1-hour February build still replays a full day.
+    /// clock cannot hold one replay day: running it anyway would fail a
+    /// replay step once `current_step >= total_steps` with
+    /// `Simulation("simulation already reached configured end")`, after the
+    /// replay had already mutated warm-up state, so the production run would
+    /// no longer be exportable for exact replay. The build's own warm-up is
+    /// unaffected: its assembly clock is widened to the replay's mapped end,
+    /// so a 1-hour February build still replays a full day.
     #[test]
     fn run_warmup_converged_refusal_leaves_the_production_run_replayable() {
         let mut config = parity_candidate(
@@ -21353,50 +21357,6 @@ occupancy = 1.0"#,
             err.to_string().contains("already initialized"),
             "rejection must be an initialization guard error, got: {:?}",
             err
-        );
-    }
-
-    // Temporary probe; deleted before the commit.
-    #[test]
-    fn probe_level0_union_schema() {
-        let mut dwelling = bestest_dwelling();
-        dwelling.reports = vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(0),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Memory,
-        }];
-        let mut load = TestEquipment::new("Sole Load", ControlCapabilities::empty());
-        load.init(&EquipmentConfig::default(), &dwelling.latest_env)
-            .expect("init load stub");
-        replace_equipment_for_test(&mut dwelling, vec![Box::new(load)]);
-        let catalogue = dwelling.catalogue();
-        let names: Vec<String> = catalogue
-            .variables_at_verbosity(0)
-            .iter()
-            .map(|v| v.name.to_string())
-            .collect();
-        println!("level0 count = {}", names.len());
-        println!(
-            "has total electric: {}",
-            names.iter().any(|n| n == "Total Electric Power (kW)")
-        );
-        println!(
-            "binding: {:?}",
-            dwelling.roster.recording.bindings.dwelling.total_electric
-        );
-        println!(
-            "union columns: {}",
-            dwelling.roster.union_schema.fields().len()
-        );
-        println!(
-            "union has total electric: {}",
-            dwelling
-                .roster
-                .union_schema
-                .fields()
-                .iter()
-                .any(|f| f.name() == "Total Electric Power (kW)")
         );
     }
 

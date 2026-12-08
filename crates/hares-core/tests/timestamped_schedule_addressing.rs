@@ -526,7 +526,7 @@ fn warmup_runs_across_a_skipped_leap_day() {
 /// horizon: a 1-hour run and a 24-hour run over the same February start,
 /// weather and schedule replay identical steps, so their first production
 /// rows must match column for column. A clock that cannot advance the
-/// replay's full day freezes the tail at one instant and the rows diverge.
+/// replay's full day rejects the first step beyond its configured end.
 #[test]
 fn sub_day_warmup_replay_matches_a_longer_run_over_the_same_day() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -748,7 +748,8 @@ fn production_coverage_follows_mapped_reads_across_skipped_leap_day() {
 
 /// Starting just after midnight makes the replay's final step land on the
 /// skipped Feb 29. The mapped replay end must widen the assembly clock enough
-/// to hold all 96 replay steps rather than freezing at the raw horizon.
+/// to hold all 96 replay steps rather than rejecting the step beyond the raw
+/// horizon.
 #[test]
 fn warmup_replay_clock_holds_full_day_across_partial_skipped_leap_day() {
     let dir = tempfile::tempdir().expect("temp dir");
