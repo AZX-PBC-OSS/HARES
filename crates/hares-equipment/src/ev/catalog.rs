@@ -12,7 +12,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use super::config::EvConfig;
+use super::config::{EV_L1_DEFAULT_CHARGING_POWER_W, EvConfig};
 use crate::EquipmentConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -778,7 +778,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::DailyCommuterL1,
         label: "Daily Commuter L1",
         charging_level: ChargingLevel::L1,
-        evse_power_limit_w: Some(1800.0),
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.90,
@@ -856,7 +856,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::WfhL1Minimal,
         label: "WFH L1 Minimal",
         charging_level: ChargingLevel::L1,
-        evse_power_limit_w: Some(1800.0),
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.90,
@@ -962,7 +962,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::WorkplaceCharger,
         label: "Workplace Charger",
         charging_level: ChargingLevel::L1,
-        evse_power_limit_w: Some(1800.0),
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.85,
@@ -985,7 +985,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::RetireeL1,
         label: "Retiree L1",
         charging_level: ChargingLevel::L1,
-        evse_power_limit_w: Some(1800.0),
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.90,

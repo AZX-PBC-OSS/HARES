@@ -10,8 +10,9 @@ use hares_core::{
     DwellingBlueprintBuilder, DwellingCheckpoint, DwellingConfig, PremiseZip,
 };
 use hares_equipment::{
-    BatteryConfig, BatteryLutType, EquipmentConfig, EquipmentRegistry, EvConfig,
-    ProtocolBridgeConfig, PvConfig, config::ConfigValue,
+    BatteryConfig, BatteryLutType, EV_AC_MAX_CHARGING_POWER_W, EV_L1_DEFAULT_CHARGING_POWER_W,
+    EquipmentConfig, EquipmentRegistry, EvConfig, ProtocolBridgeConfig, PvConfig,
+    config::ConfigValue,
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
 use hares_types::{BatteryChemistry, EvConnectionState, HaresError, SurfaceIrradiance};
@@ -94,7 +95,7 @@ use crate::py_actor::PyPriority;
 use crate::py_config::PySimulationConfig;
 use crate::py_control::PyControlSignal;
 use crate::py_enums::PyLutType;
-use crate::py_enums::{PyEvArchetypeId, PyVehicleId};
+use crate::py_enums::{PyChargingLevel, PyEvArchetypeId, PyVehicleId};
 use crate::py_equipment::{
     PyBattery, PyEquipment, PyEquipmentDescriptor, PyEv, PyProtocolBridge, PyPv,
     extract_charging_lut, extract_ocv_table, extract_u_neg_table,
@@ -586,18 +587,44 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
 }
 
 fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
-    // The builder's defaults are datasheet values written in SI: 75 kWh
+    // The L2 builder's defaults are datasheet values written in SI: 75 kWh
     // is 2.7e8 J and 7.2 or 11.5 kW is 7200 or 11500 W, converted once
-    // with uom (the threshold 56.875 kWh is the same test in J).
+    // with uom (the threshold 56.875 kWh is the same test in J). L1 uses
+    // its stated circuit or the shared preset default below instead.
     let capacity_j = ev.capacity_j.unwrap_or(270000000.0);
     let max_charging_power_w = ev.max_charging_power_w.unwrap_or_else(|| {
-        if capacity_j
-            < uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(56.875)
-                .get::<uom::si::energy::joule>()
-        {
-            7200.0
-        } else {
-            11500.0
+        match ev.charging_level {
+            // An L1 vehicle whose power is omitted derives its rating from
+            // the stated circuit when one is present, else the L1 preset
+            // default. A stated circuit outside the AC envelope is left to
+            // `EvConfig::validate`, which reports the exact l1_current_a /
+            // l1_voltage_v error rather than a premature power error.
+            Some(PyChargingLevel::L1) => match (ev.l1_current_a, ev.l1_voltage_v) {
+                (Some(current_a), Some(voltage_v)) => {
+                    let circuit_w = current_a * voltage_v;
+                    if circuit_w.is_finite()
+                        && circuit_w > 0.0
+                        && circuit_w <= EV_AC_MAX_CHARGING_POWER_W
+                    {
+                        circuit_w
+                    } else {
+                        EV_L1_DEFAULT_CHARGING_POWER_W
+                    }
+                }
+                _ => EV_L1_DEFAULT_CHARGING_POWER_W,
+            },
+            // L2 (or an omitted level, which `Ev::init_typed` defaults to
+            // L2) keeps the legacy two-size capacity-tier split.
+            _ => {
+                if capacity_j
+                    < uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(56.875)
+                        .get::<uom::si::energy::joule>()
+                {
+                    7200.0
+                } else {
+                    11500.0
+                }
+            }
         }
     });
     let cfg = EvConfig {

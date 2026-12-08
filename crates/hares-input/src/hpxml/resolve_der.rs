@@ -1,7 +1,7 @@
 //! Distributed energy resource (PV, battery, EV, generator) resolution from HPXML.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hares_equipment::ev::parse_charging_level;
 use hares_equipment::{
@@ -187,10 +187,10 @@ pub(super) fn resolve_batteries(
                 reason:
                     "rated charge/discharge power (W) is required to size the inverter; no silent default permitted",
             })?;
-        // The nominal capacity enters in kWh (the document's declared
-        // unit) and is converted once, with uom, where it is read. An
-        // absent element is a missing field; a present but unusable one
-        // (malformed, unknown-unit, non-positive) is an invalid field.
+        // The nominal capacity's supported energy declaration is converted
+        // once, with uom, where it is read. An absent element is a missing
+        // field; a present but unusable one (malformed, unknown-unit,
+        // non-positive) is an invalid field.
         let capacity_j = required_energy_j(
             battery,
             &NOMINAL_CAPACITY,
@@ -313,9 +313,32 @@ pub(super) fn resolve_ev(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
 ) -> std::result::Result<(), HpxmlError> {
-    let Some(chargers) = details.path(&[&SYSTEMS, &ELECTRIC_VEHICLE_CHARGERS]) else {
-        return Ok(());
-    };
+    let chargers = details.path(&[&SYSTEMS, &ELECTRIC_VEHICLE_CHARGERS]);
+
+    // Every declared charger ID, including a charger marked `<Type>not
+    // present</Type>` (a known-absent charger still resolves its vehicle's
+    // idref). A vehicle's ConnectedCharger/@idref must name one of these;
+    // an absent `<ElectricVehicleChargers>` container leaves the set empty.
+    let mut declared_charger_ids = HashSet::new();
+    for charger in chargers
+        .into_iter()
+        .flat_map(|node| node.children_named(&ELECTRIC_VEHICLE_CHARGER))
+    {
+        if let Some(charger_id) = element_id(charger)
+            && !declared_charger_ids.insert(charger_id.clone())
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "ElectricVehicleCharger/SystemIdentifier",
+                system_kind: "EV",
+                system_id: charger_id.clone(),
+                value_received: charger_id,
+                reason: "charger SystemIdentifier IDs must be unique; a duplicate ID makes \
+                         every ConnectedCharger reference to it ambiguous and could simulate \
+                         one vehicle more than once"
+                    .into(),
+            });
+        }
+    }
 
     // Published HPXML links a charger to its vehicle through the vehicle's
     // ConnectedCharger/@idref; index each linked vehicle's pack capacity by
@@ -326,18 +349,35 @@ pub(super) fn resolve_ev(
             let Some(vehicle_type) = vehicle.child(&VEHICLE_TYPE) else {
                 continue;
             };
+            let vehicle_id = element_id(vehicle).unwrap_or_else(|| "unknown".to_string());
             for kind in [&BATTERY_ELECTRIC_VEHICLE, &PLUG_IN_HYBRID_ELECTRIC_VEHICLE] {
                 let Some(electric_vehicle) = vehicle_type.child(kind) else {
                     continue;
                 };
-                let Some(charger_id) = electric_vehicle
-                    .child(&CONNECTED_CHARGER)
-                    .and_then(|node| node.attrs.get("idref"))
-                    .cloned()
-                else {
+                // A vehicle with no ConnectedCharger is skipped; a present
+                // ConnectedCharger is a required link that must resolve to a
+                // declared charger (missing, empty, and unmatched idrefs all
+                // fail closed rather than silently dropping the vehicle).
+                let Some(connected_charger) = electric_vehicle.child(&CONNECTED_CHARGER) else {
                     continue;
                 };
-                let vehicle_id = element_id(vehicle).unwrap_or_else(|| "unknown".to_string());
+                let idref = connected_charger.attrs.get("idref");
+                let Some(charger_id) = idref
+                    .map(|id| id.trim())
+                    .filter(|id| !id.is_empty() && declared_charger_ids.contains(*id))
+                    .map(str::to_string)
+                else {
+                    return Err(HpxmlError::InvalidField {
+                        path: "Vehicle/VehicleType/ConnectedCharger",
+                        system_kind: "EV",
+                        system_id: vehicle_id,
+                        value_received: idref.cloned().unwrap_or_default(),
+                        reason: "the ConnectedCharger idref must name a declared \
+                                 ElectricVehicleCharger; no vehicle is simulated \
+                                 without a matching charger"
+                            .into(),
+                    });
+                };
                 let (battery_path, capacity_path) = if kind.name
                     == PLUG_IN_HYBRID_ELECTRIC_VEHICLE.name
                 {
@@ -388,6 +428,12 @@ pub(super) fn resolve_ev(
         }
     }
 
+    // The vehicle pass above already validated every ConnectedCharger idref
+    // against `declared_charger_ids`; with no charger container there is no
+    // charger left to resolve.
+    let Some(chargers) = chargers else {
+        return Ok(());
+    };
     for charger in chargers.children_named(&ELECTRIC_VEHICLE_CHARGER) {
         let charger_id_opt = element_id(charger);
         let charger_id = charger_id_opt
@@ -397,6 +443,39 @@ pub(super) fn resolve_ev(
         // to be present is skipped rather than modelled.
         if child_text(charger, &TYPE).is_some_and(|kind| kind.eq_ignore_ascii_case("not present")) {
             continue;
+        }
+        // A present ChargingLevel is validated before anything else, at the
+        // untrusted boundary through the shared parser rather than forwarded
+        // for equipment initialization to reject later: an unrecognised
+        // spelling must fail here, and published HPXML's integer 3 is valid
+        // DC fast charging that HARES does not model, not an unknown
+        // spelling. Validating it first makes a Level-3 DC charger report
+        // the unmodeled-DC diagnostic regardless of any other field it
+        // omits.
+        let charging_level = child_text(charger, &CHARGING_LEVEL);
+        if let Some(level) = charging_level.as_deref() {
+            if level.trim() == "3" {
+                return Err(HpxmlError::InvalidField {
+                    path: "ElectricVehicleCharger/ChargingLevel",
+                    system_kind: "EV",
+                    system_id: charger_id,
+                    value_received: level.to_string(),
+                    reason: "ChargingLevel 3 is valid HPXML DC fast charging, which \
+                             HARES does not model; model AC Level 1 or Level 2"
+                        .into(),
+                });
+            }
+            if parse_charging_level(level).is_err() {
+                return Err(HpxmlError::InvalidField {
+                    path: "ElectricVehicleCharger/ChargingLevel",
+                    system_kind: "EV",
+                    system_id: charger_id,
+                    value_received: level.to_string(),
+                    reason: "unknown charging level; expected L1, Level 1, 1, L2, Level 2 or 2 \
+                             (case/whitespace/underscore-insensitive)"
+                        .into(),
+                });
+            }
         }
         // The pack capacity comes from the vehicle that names this charger;
         // a charger no vehicle links to has no capacity to simulate with.
@@ -451,36 +530,6 @@ pub(super) fn resolve_ev(
                     "maximum charging power must be finite, > 0 and at most",
                 ),
             });
-        }
-        // A present ChargingLevel is validated at the untrusted boundary
-        // through the shared parser rather than forwarded for equipment
-        // initialization to reject later: an unrecognised spelling must fail
-        // here, and published HPXML's integer 3 is valid DC fast charging
-        // that HARES does not model, not an unknown spelling.
-        let charging_level = child_text(charger, &CHARGING_LEVEL);
-        if let Some(level) = charging_level.as_deref() {
-            if level.trim() == "3" {
-                return Err(HpxmlError::InvalidField {
-                    path: "ElectricVehicleCharger/ChargingLevel",
-                    system_kind: "EV",
-                    system_id: charger_id,
-                    value_received: level.to_string(),
-                    reason: "ChargingLevel 3 is valid HPXML DC fast charging, which \
-                             HARES does not model; model AC Level 1 or Level 2"
-                        .into(),
-                });
-            }
-            if parse_charging_level(level).is_err() {
-                return Err(HpxmlError::InvalidField {
-                    path: "ElectricVehicleCharger/ChargingLevel",
-                    system_kind: "EV",
-                    system_id: charger_id,
-                    value_received: level.to_string(),
-                    reason: "unknown charging level; expected L1, Level 1, 1, L2, Level 2 or 2 \
-                             (case/whitespace/underscore-insensitive)"
-                        .into(),
-                });
-            }
         }
         // The L1 circuit fields are read and validated at the boundary: a
         // present but unusable value must not reach equipment init, and an
@@ -1401,6 +1450,373 @@ mod tests {
                 );
             }
             other => panic!("expected InvalidField for ChargingLevel=3, got {other:?}"),
+        }
+    }
+
+    /// A Level-3 DC charger without ChargingPower must still report the
+    /// unmodeled-DC diagnostic rather than complaining about missing power.
+    #[test]
+    fn ev_level_3_without_charging_power_reports_unmodeled_dc() {
+        let err = resolve_ev_systems(
+            r#"<Systems>
+          <Vehicles>
+            <Vehicle><SystemIdentifier id="Vehicle1"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>80</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="DCCharger1"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+          </Vehicles>
+          <ElectricVehicleChargers>
+            <ElectricVehicleCharger><SystemIdentifier id="DCCharger1"/>
+              <ChargingLevel>3</ChargingLevel>
+            </ElectricVehicleCharger>
+          </ElectricVehicleChargers>
+        </Systems>"#,
+        )
+        .expect_err("ChargingLevel=3 without ChargingPower must fail closed");
+
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                reason,
+            } => {
+                assert_eq!(path, "ElectricVehicleCharger/ChargingLevel");
+                assert_eq!(system_kind, "EV");
+                assert_eq!(system_id, "DCCharger1");
+                assert_eq!(value_received, "3");
+                assert!(
+                    reason.to_ascii_lowercase().contains("dc"),
+                    "expected unmodeled DC diagnostic, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for ChargingLevel=3, got {other:?}"),
+        }
+    }
+
+    /// Duplicate charger identifiers make a vehicle's ConnectedCharger link
+    /// ambiguous; they must not instantiate the same vehicle once per copy.
+    #[test]
+    fn ev_rejects_duplicate_charger_ids() {
+        let err = resolve_ev_systems(
+            r#"<Systems>
+          <Vehicles>
+            <Vehicle><SystemIdentifier id="Vehicle1"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="SharedCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+          </Vehicles>
+          <ElectricVehicleChargers>
+            <ElectricVehicleCharger><SystemIdentifier id="SharedCharger"/>
+              <ChargingLevel>2</ChargingLevel><ChargingPower>7200</ChargingPower>
+            </ElectricVehicleCharger>
+            <ElectricVehicleCharger><SystemIdentifier id="SharedCharger"/>
+              <ChargingLevel>2</ChargingLevel><ChargingPower>7200</ChargingPower>
+            </ElectricVehicleCharger>
+          </ElectricVehicleChargers>
+        </Systems>"#,
+        )
+        .expect_err("duplicate charger IDs must not duplicate the linked vehicle's load");
+
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "ElectricVehicleCharger/SystemIdentifier");
+                assert_eq!(system_kind, "EV");
+                assert_eq!(system_id, "SharedCharger");
+                assert_eq!(value_received, "SharedCharger");
+            }
+            other => panic!("expected InvalidField for duplicate charger IDs, got {other:?}"),
+        }
+    }
+
+    /// A vehicle ConnectedCharger/@idref that matches no declared
+    /// ElectricVehicleCharger must fail closed when ElectricVehicleChargers
+    /// is present with other chargers.
+    #[test]
+    fn ev_rejects_unknown_connected_charger_idref() {
+        let unknown_idref_err = resolve_ev_systems(
+            r#"<Systems>
+          <Vehicles>
+            <Vehicle><SystemIdentifier id="Vehicle1"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="EVCharger1"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+            <Vehicle><SystemIdentifier id="Vehicle2"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>60</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="MissingCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+          </Vehicles>
+          <ElectricVehicleChargers>
+            <ElectricVehicleCharger><SystemIdentifier id="EVCharger1"/>
+              <ChargingLevel>2</ChargingLevel>
+              <ChargingPower>7200</ChargingPower>
+            </ElectricVehicleCharger>
+          </ElectricVehicleChargers>
+        </Systems>"#,
+        )
+        .expect_err("a ConnectedCharger referencing an undeclared charger must fail closed");
+
+        match unknown_idref_err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "Vehicle/VehicleType/ConnectedCharger");
+                assert_eq!(system_kind, "EV");
+                assert_eq!(system_id, "Vehicle2");
+                assert_eq!(value_received, "MissingCharger");
+            }
+            other => panic!("expected InvalidField for unknown ConnectedCharger, got {other:?}"),
+        }
+    }
+
+    /// A Vehicles block containing a ConnectedCharger/@idref must fail closed
+    /// even when the ElectricVehicleChargers container is absent altogether.
+    #[test]
+    fn ev_rejects_connected_charger_when_chargers_container_absent() {
+        let absent_chargers_err = resolve_ev_systems(
+            r#"<Systems>
+          <Vehicles>
+            <Vehicle><SystemIdentifier id="OrphanVehicle"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="AbsentCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+          </Vehicles>
+        </Systems>"#,
+        )
+        .expect_err(
+            "a Vehicles block with ConnectedCharger when ElectricVehicleChargers is absent must fail closed",
+        );
+
+        match absent_chargers_err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "Vehicle/VehicleType/ConnectedCharger");
+                assert_eq!(system_kind, "EV");
+                assert_eq!(system_id, "OrphanVehicle");
+                assert_eq!(value_received, "AbsentCharger");
+            }
+            other => panic!(
+                "expected InvalidField when ElectricVehicleChargers is absent, got {other:?}"
+            ),
+        }
+    }
+
+    /// A ConnectedCharger element present without an idref (or with an empty
+    /// one) names no charger and must fail closed rather than silently
+    /// dropping the vehicle.
+    #[test]
+    fn ev_rejects_connected_charger_with_missing_or_empty_idref() {
+        for connected in [
+            "<ConnectedCharger/>",
+            "<ConnectedCharger idref=\"\"/>",
+            "<ConnectedCharger idref=\"   \"/>",
+        ] {
+            let err = resolve_ev_systems(&format!(
+                r#"<Systems>
+                  <Vehicles>
+                    <Vehicle><SystemIdentifier id="Vehicle1"/>
+                      <VehicleType><BatteryElectricVehicle>
+                        <Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>
+                        {connected}
+                      </BatteryElectricVehicle></VehicleType>
+                    </Vehicle>
+                  </Vehicles>
+                  <ElectricVehicleChargers>
+                    <ElectricVehicleCharger><SystemIdentifier id="EVCharger1"/>
+                      <ChargingLevel>2</ChargingLevel>
+                      <ChargingPower>7200</ChargingPower>
+                    </ElectricVehicleCharger>
+                  </ElectricVehicleChargers>
+                </Systems>"#
+            ))
+            .expect_err("a ConnectedCharger with no usable idref must fail closed");
+
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "Vehicle/VehicleType/ConnectedCharger");
+                    assert_eq!(system_kind, "EV");
+                    assert_eq!(system_id, "Vehicle1");
+                    assert!(
+                        value_received.trim().is_empty(),
+                        "a missing/empty idref reports an empty value, got {value_received:?}"
+                    );
+                }
+                other => panic!("expected InvalidField for a missing idref, got {other:?}"),
+            }
+        }
+    }
+
+    /// Published HPXML declares NominalCapacity with maxOccurs="unbounded"
+    /// and units in {kWh, Ah}. Both EV and stationary-battery resolvers must
+    /// select the kWh declaration regardless of order and reject Ah-only
+    /// declarations with a clear kWh diagnostic.
+    #[test]
+    fn nominal_capacity_selects_kwh_when_paired_with_ah_for_ev_and_battery() {
+        let ah_first = "<NominalCapacity><Units>Ah</Units><Value>200</Value></NominalCapacity>\
+                        <NominalCapacity><Units>kWh</Units><Value>60</Value></NominalCapacity>";
+        let kwh_first = "<NominalCapacity><Units>kWh</Units><Value>60</Value></NominalCapacity>\
+                         <NominalCapacity><Units>Ah</Units><Value>200</Value></NominalCapacity>";
+
+        for capacities in [ah_first, kwh_first] {
+            let ev_specs = resolve_ev_systems(&format!(
+                r#"<Systems>
+                  <Vehicles>
+                    <Vehicle><SystemIdentifier id="Vehicle1"/>
+                      <VehicleType><BatteryElectricVehicle>
+                        <Battery>{capacities}</Battery>
+                        <ConnectedCharger idref="EVCharger1"/>
+                      </BatteryElectricVehicle></VehicleType>
+                    </Vehicle>
+                  </Vehicles>
+                  <ElectricVehicleChargers>
+                    <ElectricVehicleCharger><SystemIdentifier id="EVCharger1"/>
+                      <ChargingLevel>2</ChargingLevel>
+                      <ChargingPower>7200</ChargingPower>
+                    </ElectricVehicleCharger>
+                  </ElectricVehicleChargers>
+                </Systems>"#
+            ))
+            .expect("EV with paired Ah and kWh NominalCapacity must resolve");
+            let ev_cfg = ev_typed_config(&ev_specs);
+            assert!(
+                (ev_cfg.capacity_j - 60.0 * 3.6e6).abs() < 1e-3,
+                "EV must read the 60 kWh declaration, got {} J",
+                ev_cfg.capacity_j
+            );
+
+            let bat_xml = format!(
+                r#"<HPXML><Building><BuildingDetails><Systems>
+                  <Batteries><Battery>
+                    <SystemIdentifier id="Bat1"/>
+                    <RatedPowerOutput>5000</RatedPowerOutput>
+                    {capacities}
+                  </Battery></Batteries>
+                </Systems></BuildingDetails></Building></HPXML>"#
+            );
+            let root = parse_xml_document(&bat_xml).expect("XML must parse");
+            let details = root
+                .path(&[&BUILDING, &BUILDING_DETAILS])
+                .expect("details must exist");
+            let mut bat_specs = Vec::new();
+            resolve_batteries(details, &DefaultsStore::empty(), &mut bat_specs)
+                .expect("Battery with paired Ah and kWh NominalCapacity must resolve");
+            let bat_cfg: BatteryConfig = bat_specs[0]
+                .typed_config
+                .as_ref()
+                .expect("typed_config must be present")
+                .typed()
+                .expect("must deserialize to BatteryConfig");
+            assert!(
+                (bat_cfg.capacity_j - 60.0 * 3.6e6).abs() < 1e-3,
+                "Battery must read the 60 kWh declaration, got {} J",
+                bat_cfg.capacity_j
+            );
+        }
+
+        // Ah-only declarations remain fail-closed with a diagnostic stating kWh is required.
+        let ah_only = "<NominalCapacity><Units>Ah</Units><Value>200</Value></NominalCapacity>";
+        let ev_err = resolve_ev_systems(&format!(
+            r#"<Systems>
+              <Vehicles>
+                <Vehicle><SystemIdentifier id="Vehicle1"/>
+                  <VehicleType><BatteryElectricVehicle>
+                    <Battery>{ah_only}</Battery>
+                    <ConnectedCharger idref="EVCharger1"/>
+                  </BatteryElectricVehicle></VehicleType>
+                </Vehicle>
+              </Vehicles>
+              <ElectricVehicleChargers>
+                <ElectricVehicleCharger><SystemIdentifier id="EVCharger1"/>
+                  <ChargingLevel>2</ChargingLevel>
+                  <ChargingPower>7200</ChargingPower>
+                </ElectricVehicleCharger>
+              </ElectricVehicleChargers>
+            </Systems>"#
+        ))
+        .expect_err("EV with Ah-only NominalCapacity must fail closed");
+        match ev_err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                reason,
+                ..
+            } => {
+                assert_eq!(
+                    path,
+                    "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity"
+                );
+                assert_eq!(system_kind, "EV");
+                assert!(
+                    reason.contains("kWh"),
+                    "Ah-only EV error must state kWh is required, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for Ah-only EV, got {other:?}"),
+        }
+
+        let bat_xml = format!(
+            r#"<HPXML><Building><BuildingDetails><Systems>
+              <Batteries><Battery>
+                <SystemIdentifier id="Bat1"/>
+                <RatedPowerOutput>5000</RatedPowerOutput>
+                {ah_only}
+              </Battery></Batteries>
+            </Systems></BuildingDetails></Building></HPXML>"#
+        );
+        let root = parse_xml_document(&bat_xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut bat_specs = Vec::new();
+        let bat_err = resolve_batteries(details, &DefaultsStore::empty(), &mut bat_specs)
+            .expect_err("Battery with Ah-only NominalCapacity must fail closed");
+        match bat_err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                reason,
+                ..
+            } => {
+                assert_eq!(path, "Battery/NominalCapacity");
+                assert_eq!(system_kind, "Battery");
+                assert!(
+                    reason.contains("kWh"),
+                    "Ah-only Battery error must state kWh is required, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for Ah-only Battery, got {other:?}"),
         }
     }
 }

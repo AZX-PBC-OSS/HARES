@@ -25,7 +25,9 @@ mod config;
 mod telemetry;
 
 pub use charging_curve::{ChargingCurveLut, parse_pybamm_lut_csv};
-pub use config::{EV_AC_MAX_CHARGING_POWER_W, EvConfig, parse_charging_level};
+pub use config::{
+    EV_AC_MAX_CHARGING_POWER_W, EV_L1_DEFAULT_CHARGING_POWER_W, EvConfig, parse_charging_level,
+};
 
 use checkpoint::EvCheckpoint;
 use config::*;

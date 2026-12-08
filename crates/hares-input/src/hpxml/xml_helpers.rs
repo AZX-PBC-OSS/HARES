@@ -143,75 +143,108 @@ pub(crate) struct EnergyFieldError {
     pub reason: &'static str,
 }
 
+/// The joule conversion for a supported energy unit, or `None` when
+/// `units` names no energy carrier the reader converts.
+fn energy_converter(units: &str) -> Option<fn(f64) -> f64> {
+    // One uom conversion per arm, at the read: the converter returns J.
+    match units {
+        "kwh" | "kwh/year" | "kwh/yr" => Some(|value| {
+            uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(value)
+                .get::<uom::si::energy::joule>()
+        }),
+        "wh" | "wh/year" | "wh/yr" => Some(|value| {
+            uom::si::f64::Energy::new::<uom::si::energy::watt_hour>(value)
+                .get::<uom::si::energy::joule>()
+        }),
+        "therm" | "therm/year" | "therm/yr" => Some(|value| {
+            uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(value)
+                .get::<uom::si::energy::joule>()
+        }),
+        _ => None,
+    }
+}
+
 /// Read a child energy element (a `<Value>`/`<Units>` pair) as joules.
 ///
-/// `Ok(None)` means the element is absent; `Ok(Some(j))` is its energy in
-/// joules. `Err` means the element is present but unusable: a missing or
-/// malformed `<Value>`, a missing or unrecognised `<Units>`, or a
-/// non-finite or non-positive value. Callers map absence to their
-/// `MissingField` and the error to their `InvalidField`, so a present but
-/// broken declaration is never misreported as absent.
+/// Published HPXML declares some energy elements (notably
+/// `NominalCapacity`) with `maxOccurs="unbounded"` and units in `{kWh,
+/// Ah}`. Among matching children, the first carrying a supported energy
+/// unit (`kWh`, `Wh` or `therm`, including their `/year` and `/yr` forms)
+/// is read, so an `Ah` declaration listed first cannot shadow a sibling
+/// `kWh` one.
+///
+/// `Ok(None)` means no matching child exists; `Ok(Some(j))` is the
+/// selected declaration's energy in joules. `Err` means a matching child
+/// is present but unusable: a missing or malformed `<Value>`, a missing or
+/// unrecognised `<Units>` on the only children present, or a non-finite or
+/// non-positive value. Callers map absence to their `MissingField` and the
+/// error to their `InvalidField`, so a present but broken declaration is
+/// never misreported as absent.
 pub(crate) fn child_energy_j(
     node: &XmlNode,
     element: &'static super::elements::HpxmlElement,
 ) -> std::result::Result<Option<f64>, EnergyFieldError> {
-    let Some(target) = node.child(element) else {
+    let mut children = node.children_named(element);
+    let Some(first) = children.next() else {
         return Ok(None);
     };
-    let value_node = target.child(&VALUE);
-    let raw_value = value_node
+    // The first child's value and units drive the fail-closed diagnostic
+    // when no child carries a supported energy unit.
+    let first_value_received = first
+        .child(&VALUE)
         .map(|n| n.text.trim().to_string())
         .unwrap_or_default();
-    let Some(value) = value_node.and_then(|n| parse_trimmed_f64(&n.text)) else {
+    let first_units = child_text(first, &UNITS).map(|u| u.to_ascii_lowercase());
+
+    for target in std::iter::once(first).chain(children) {
+        let value_node = target.child(&VALUE);
+        let raw_value = value_node
+            .map(|n| n.text.trim().to_string())
+            .unwrap_or_default();
+        let Some(units) = child_text(target, &UNITS) else {
+            continue;
+        };
+        let units = units.to_ascii_lowercase();
+        // A child whose unit names no energy carrier is not the energy
+        // declaration (for example a sibling `Ah` capacity); keep looking.
+        let Some(convert) = energy_converter(&units) else {
+            continue;
+        };
+        // This child declares a supported energy unit: its value must be
+        // usable, never silently skipped for a sibling.
+        let Some(value) = value_node.and_then(|n| parse_trimmed_f64(&n.text)) else {
+            return Err(EnergyFieldError {
+                value_received: raw_value,
+                reason: "energy value must be a finite number",
+            });
+        };
+        let joules = convert(value);
+        if !(joules.is_finite() && joules > 0.0) {
+            return Err(EnergyFieldError {
+                value_received: raw_value,
+                reason: "energy value must be finite and greater than 0",
+            });
+        }
+        return Ok(Some(joules));
+    }
+
+    // Matching children exist but none declares a supported energy unit.
+    let Some(units) = first_units else {
         return Err(EnergyFieldError {
-            value_received: raw_value,
-            reason: "energy value must be a finite number",
-        });
-    };
-    let Some(units) = child_text(target, &UNITS) else {
-        return Err(EnergyFieldError {
-            value_received: raw_value,
+            value_received: first_value_received,
             reason: "energy value requires a <Units> child (kWh, Wh or therm)",
         });
     };
-    let units = units.to_ascii_lowercase();
-    let joules = match units.as_str() {
-        // One uom conversion per arm, at the read: the reader returns J.
-        "kwh" | "kwh/year" | "kwh/yr" => Some(
-            uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(value)
-                .get::<uom::si::energy::joule>(),
-        ),
-        "wh" | "wh/year" | "wh/yr" => Some(
-            uom::si::f64::Energy::new::<uom::si::energy::watt_hour>(value)
-                .get::<uom::si::energy::joule>(),
-        ),
-        "therm" | "therm/year" | "therm/yr" => Some(
-            uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(value)
-                .get::<uom::si::energy::joule>(),
-        ),
-        other => {
-            tracing::warn!(
-                units = other,
-                value,
-                field = element.name,
-                "Unrecognized energy unit; cannot convert child energy to J"
-            );
-            None
-        }
-    };
-    let Some(joules) = joules else {
-        return Err(EnergyFieldError {
-            value_received: raw_value,
-            reason: "energy units must be one of kWh, Wh or therm",
-        });
-    };
-    if !(joules.is_finite() && joules > 0.0) {
-        return Err(EnergyFieldError {
-            value_received: raw_value,
-            reason: "energy value must be finite and greater than 0",
-        });
-    }
-    Ok(Some(joules))
+    tracing::warn!(
+        units = %units,
+        value = %first_value_received,
+        field = element.name,
+        "Unrecognized energy unit; cannot convert child energy to J"
+    );
+    Err(EnergyFieldError {
+        value_received: first_value_received,
+        reason: "energy units must be one of kWh, Wh or therm",
+    })
 }
 
 /// The energy carrier an annual `<Load>`'s `Units` declares: which parser
@@ -996,6 +1029,79 @@ mod tests {
         no_value.children[0].children.retain(|n| n.name != "Value");
         let err = child_energy_j(&no_value, &USAGE).expect_err("a missing value is an error");
         assert_eq!(err.value_received, "");
+    }
+
+    fn multi_energy_node(child_name: &str, entries: &[(&str, Option<&str>)]) -> XmlNode {
+        let children = entries
+            .iter()
+            .map(|(value, units)| {
+                let mut fields = vec![XmlNode {
+                    name: "Value".to_string(),
+                    attrs: HashMap::new(),
+                    text: (*value).to_string(),
+                    children: vec![],
+                }];
+                if let Some(u) = units {
+                    fields.push(XmlNode {
+                        name: "Units".to_string(),
+                        attrs: HashMap::new(),
+                        text: (*u).to_string(),
+                        children: vec![],
+                    });
+                }
+                XmlNode {
+                    name: child_name.to_string(),
+                    attrs: HashMap::new(),
+                    text: String::new(),
+                    children: fields,
+                }
+            })
+            .collect();
+        XmlNode {
+            name: "Parent".to_string(),
+            attrs: HashMap::new(),
+            text: String::new(),
+            children,
+        }
+    }
+
+    #[test]
+    fn child_energy_j_selects_energy_unit_across_multiple_children() {
+        // Published HPXML allows repeated NominalCapacity elements in {Ah, kWh}.
+        // The energy reader must select the energy-unit child regardless of order.
+        for entries in [
+            [("200", Some("Ah")), ("75", Some("kWh"))],
+            [("75", Some("kWh")), ("200", Some("Ah"))],
+        ] {
+            let node = multi_energy_node("NominalCapacity", &entries);
+            let joules = child_energy_j(&node, &crate::hpxml::elements::NOMINAL_CAPACITY)
+                .expect("a pair containing a valid kWh declaration must succeed")
+                .expect("the element is present");
+            assert!(
+                (joules - 75.0 * 3.6e6).abs() < 1e-3,
+                "expected 75 kWh in joules for {entries:?}, got {joules}"
+            );
+        }
+
+        // A malformed kWh child paired with Ah must still fail naming the kWh value.
+        let malformed = multi_energy_node(
+            "NominalCapacity",
+            &[("200", Some("Ah")), ("bad", Some("kWh"))],
+        );
+        let err = child_energy_j(&malformed, &crate::hpxml::elements::NOMINAL_CAPACITY)
+            .expect_err("a malformed kWh child must be rejected");
+        assert_eq!(err.value_received, "bad");
+
+        // Ah-only remains fail-closed with a diagnostic naming kWh.
+        let ah_only = multi_energy_node("NominalCapacity", &[("200", Some("Ah"))]);
+        let err = child_energy_j(&ah_only, &crate::hpxml::elements::NOMINAL_CAPACITY)
+            .expect_err("an Ah-only declaration has no usable energy capacity");
+        assert_eq!(err.value_received, "200");
+        assert!(
+            err.reason.contains("kWh"),
+            "Ah-only error must state a kWh declaration is required, got: {}",
+            err.reason
+        );
     }
 
     #[test]

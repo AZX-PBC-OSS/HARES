@@ -125,6 +125,14 @@ macro_rules! delegate_equipment {
             fn nominal_electric_draw_w(&self) -> Option<f64> {
                 self.$inner.nominal_electric_draw_w()
             }
+
+            fn pv_orientations(&self) -> Vec<$crate::pv::PvOrientation> {
+                self.$inner.pv_orientations()
+            }
+
+            fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+                self.$inner.pv_roof_attachments()
+            }
         }
     };
 }

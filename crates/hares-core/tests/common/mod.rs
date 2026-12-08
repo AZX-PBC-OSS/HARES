@@ -5,6 +5,36 @@
 //! cannot drift apart — the pre-fix copies were byte-identical and the
 //! metric itself counted heater-only days as charge-days.
 
+/// Inject a published-HPXML Level-2 EV (75 kWh pack, 11.5 kW charger) into
+/// `hpxml`'s `<Systems>` element, linking the vehicle to its charger by the
+/// given `vehicle_id` and `charger_id`. The EV reaches the engine through
+/// the same real assembly path as any other equipment.
+pub fn inject_published_ev(hpxml: &str, vehicle_id: &str, charger_id: &str) -> String {
+    let ev = format!(
+        "<Vehicles>\
+         <Vehicle>\
+         <SystemIdentifier id=\"{vehicle_id}\"/>\
+         <VehicleType>\
+         <BatteryElectricVehicle>\
+         <Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>\
+         <ConnectedCharger idref=\"{charger_id}\"/>\
+         </BatteryElectricVehicle>\
+         </VehicleType>\
+         </Vehicle>\
+         </Vehicles>\
+         <ElectricVehicleChargers>\
+         <ElectricVehicleCharger>\
+         <SystemIdentifier id=\"{charger_id}\"/>\
+         <ChargingLevel>2</ChargingLevel>\
+         <ChargingPower>11500</ChargingPower>\
+         </ElectricVehicleCharger>\
+         </ElectricVehicleChargers>"
+    );
+    let marker = "</Systems>";
+    assert!(hpxml.contains(marker), "fixture must contain </Systems>");
+    hpxml.replacen(marker, &format!("{ev}{marker}"), 1)
+}
+
 /// Scans an EV scenario run's CSV output and returns
 /// `(charge_days, cancelled_peak)`:
 ///

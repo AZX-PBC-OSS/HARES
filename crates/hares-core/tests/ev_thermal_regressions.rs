@@ -68,29 +68,7 @@ fn fixture_dir() -> PathBuf {
 /// reported scenario's entry path. The EV reaches the engine through the
 /// same real assembly path as any other equipment.
 fn inject_ev(hpxml: &str) -> String {
-    let ev = concat!(
-        "<Vehicles>",
-        "<Vehicle>",
-        "<SystemIdentifier id=\"ReproEVVehicle\"/>",
-        "<VehicleType>",
-        "<BatteryElectricVehicle>",
-        "<Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>",
-        "<ConnectedCharger idref=\"ReproEV1\"/>",
-        "</BatteryElectricVehicle>",
-        "</VehicleType>",
-        "</Vehicle>",
-        "</Vehicles>",
-        "<ElectricVehicleChargers>",
-        "<ElectricVehicleCharger>",
-        "<SystemIdentifier id=\"ReproEV1\"/>",
-        "<ChargingLevel>2</ChargingLevel>",
-        "<ChargingPower>11500</ChargingPower>",
-        "</ElectricVehicleCharger>",
-        "</ElectricVehicleChargers>"
-    );
-    let marker = "</Systems>";
-    assert!(hpxml.contains(marker), "fixture must contain </Systems>");
-    hpxml.replacen(marker, &format!("{ev}{marker}"), 1)
+    common::inject_published_ev(hpxml, "ReproEVVehicle", "ReproEV1")
 }
 
 /// Writes a synthetic constant-temperature weather CSV (hourly, the fixture

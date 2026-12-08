@@ -245,6 +245,50 @@ class TestAddEvChargingConfiguration:
         # The 16 A x 230 V = 3,680 W circuit governs the L1 session.
         assert self._first_step_power(dw, "L1EV") == pytest.approx(3680.0, rel=1e-9)
 
+    @pytest.mark.parametrize("capacity_j", [144_000_000.0, 270_000_000.0])
+    def test_l1_omitted_power_defaults_to_l1_not_l2(self, capacity_j):
+        from hares import EV, ChargingLevel
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "DefaultL1EV",
+                capacity_j=capacity_j,
+                charging_level=ChargingLevel.L1,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        # Plain L1 without explicit power or circuit defaults to the 1,800 W
+        # L1 preset rating rather than an L2 size-tier default (7,200/11,500 W).
+        assert self._first_step_power(dw, "DefaultL1EV") == pytest.approx(1800.0, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ("current_a", "voltage_v", "field"),
+        [
+            (-1.0, 120.0, "l1_current_a"),
+            (16.0, float("nan"), "l1_voltage_v"),
+            (200.0, 230.0, "l1_current_a"),
+        ],
+        ids=["negative-current", "non-finite-voltage", "above-ac-envelope"],
+    )
+    def test_invalid_l1_circuit_with_omitted_power_reports_circuit_error(
+        self, current_a, voltage_v, field
+    ):
+        from hares import EV, ChargingLevel
+
+        dw = _make_dwelling()
+        with pytest.raises(ValueError, match=field):
+            dw.add_ev(
+                EV(
+                    "InvalidL1EV",
+                    capacity_j=270000000,
+                    charging_level=ChargingLevel.L1,
+                    l1_current_a=current_a,
+                    l1_voltage_v=voltage_v,
+                )
+            )
+
     def test_rejects_power_above_ac_envelope(self):
         from hares import EV
         from hares._hares import HaresEquipmentError

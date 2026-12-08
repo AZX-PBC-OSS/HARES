@@ -54,6 +54,21 @@ through the vehicle's `ConnectedCharger/@idref` to
 `Vehicles/Vehicle/VehicleType/{BatteryElectricVehicle | PlugInHybridElectricVehicle}/Battery/NominalCapacity`;
 a vehicle built from the catalog takes its datasheet rating.
 
+An omitted `charging_level` on any config source defaults to L2
+(`Ev::init_typed`). A Python-built L1 EV with omitted `max_charging_power_w`
+is level-aware instead of using the L2 size-tier split: when the config
+states an L1 circuit, the rating is `l1_current_a × l1_voltage_v`; when it
+states no circuit, the rating is the 1,800 W L1 preset default
+(`EV_L1_DEFAULT_CHARGING_POWER_W`), matching the four L1 archetype presets.
+Because `max_charging_power_w` sets `Ev::rated_power_w`, omitting it on an
+L1 EV also bounds `resolved_parameters["max_charging_power_w"]` and away
+charging (`Ev::effective_charge_ceiling_w`) to that derived L1 rating, and
+lowers the default `charger_capacity_va` (which is
+`max(rated_power_w, v2g_max_discharge_w, v2l_max_discharge_w)`, floored by
+the V2G/V2L discharge defaults). A user modelling a higher vehicle
+onboard-charger rating at away sites than the home L1 circuit passes
+`max_charging_power_w` explicitly.
+
 **Archetype preset EVSE limits**: the four L1 driver presets
 (`DailyCommuterL1`, `WfhL1Minimal`, `WorkplaceCharger`, `RetireeL1`) carry
 `evse_power_limit_w` = 1,800 W; when the preset supplies the rating (with no

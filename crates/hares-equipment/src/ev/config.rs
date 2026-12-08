@@ -19,6 +19,12 @@ pub(super) const DEFAULT_FUEL_ECONOMY_J_PER_M: f64 = 0.325 * 3.6e6 / 1609.344;
 /// envelope is not an AC/DC classifier. The bound catches common W-versus-kW
 /// unit errors and out-of-envelope AC ratings before they reach the physics.
 pub const EV_AC_MAX_CHARGING_POWER_W: f64 = 43_650.0;
+/// The Level 1 default charging power in watts: the nominal 120 V / 15 A
+/// branch-circuit breaker rating the four L1 archetype presets carry. A
+/// Python-built L1 EV that omits `max_charging_power_w` and states no
+/// circuit defaults to this rating; when it states a circuit, that
+/// `current × voltage` rating governs instead.
+pub const EV_L1_DEFAULT_CHARGING_POWER_W: f64 = 1800.0;
 /// The placeholder constructor's Level 2 rate: the top of the OCHRE
 /// vehicle-number table, the deleted raw default rule's value for the
 /// default capacity. `init_typed` replaces it from the config.

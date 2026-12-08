@@ -67,29 +67,7 @@ fn fixture_dir_with_unserved_zones() -> PathBuf {
 /// Injects a 75 kWh / 11.5 kW Level-2 EV into the fixture's `<Systems>`
 /// element, matching the reported scenario.
 fn inject_ev(hpxml: &str) -> String {
-    let ev = concat!(
-        "<Vehicles>",
-        "<Vehicle>",
-        "<SystemIdentifier id=\"EVVehicle\"/>",
-        "<VehicleType>",
-        "<BatteryElectricVehicle>",
-        "<Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>",
-        "<ConnectedCharger idref=\"EV\"/>",
-        "</BatteryElectricVehicle>",
-        "</VehicleType>",
-        "</Vehicle>",
-        "</Vehicles>",
-        "<ElectricVehicleChargers>",
-        "<ElectricVehicleCharger>",
-        "<SystemIdentifier id=\"EV\"/>",
-        "<ChargingLevel>2</ChargingLevel>",
-        "<ChargingPower>11500</ChargingPower>",
-        "</ElectricVehicleCharger>",
-        "</ElectricVehicleChargers>"
-    );
-    let marker = "</Systems>";
-    assert!(hpxml.contains(marker), "fixture must contain </Systems>");
-    hpxml.replacen(marker, &format!("{ev}{marker}"), 1)
+    common::inject_published_ev(hpxml, "EVVehicle", "EV")
 }
 
 /// Writes the EV-injected fixture HPXML into `dir` and returns its path.

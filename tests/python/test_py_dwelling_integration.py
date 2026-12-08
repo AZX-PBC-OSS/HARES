@@ -857,6 +857,66 @@ class TestEvControlSignals:
         # SOC should increase
         assert tel["soc"][idx] > 0.3
 
+    def test_ev_l1_omitted_power_bounds_home_and_away_charging(self):
+        """An L1 EV that omits max_charging_power_w takes its rating from
+        the stated circuit, and that rating bounds both home and away
+        charging. An explicit max_charging_power_w keeps the home circuit
+        limit while allowing away charging up to the onboard rating."""
+        from hares import EV, ChargingLevel, ControlSignal, EvConnectionState
+
+        def telemetry_for(dw, name):
+            for equipment in dw.equipment():
+                if equipment.name == name:
+                    return equipment.telemetry()
+            raise AssertionError(f"equipment {name!r} not found")
+
+        def add_l1_ev(dw, name, explicit_power_w):
+            dw.add_ev(
+                EV(
+                    name,
+                    capacity_j=216000000,
+                    max_charging_power_w=explicit_power_w,
+                    charging_level=ChargingLevel.L1,
+                    l1_current_a=16.0,
+                    l1_voltage_v=230.0,
+                    initial_soc=0.3,
+                    battery_temp_c=20.0,
+                )
+            )
+
+        def charge_away(dw, name):
+            dw.apply_control(name, ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
+            dw.step()
+            dw.apply_control(name, ControlSignal.ev_plug_in(EvConnectionState.AwayPluggedIn))
+            dw.apply_control(name, ControlSignal.ev_away_charge(power_w=11_500.0))
+            dw.step()
+
+        # Omitted power: the stated 16 A x 230 V circuit is the rating, so
+        # both home charging and the away EVSE cap at 3,680 W.
+        omitted = _init_dwelling(duration_s=600, time_res_s=60)
+        add_l1_ev(omitted, "OmittedL1", None)
+        omitted.step()
+        assert telemetry_for(omitted, "OmittedL1")["active_power_kw"] == pytest.approx(
+            3680.0, rel=1e-6
+        )
+        charge_away(omitted, "OmittedL1")
+        assert telemetry_for(omitted, "OmittedL1")[
+            "away_charge_power_kw"
+        ] == pytest.approx(3680.0, rel=1e-6)
+
+        # Explicit 7,200 W onboard rating: the home circuit still caps home
+        # charging at 3,680 W, while away charging reaches 7,200 W.
+        explicit = _init_dwelling(duration_s=600, time_res_s=60)
+        add_l1_ev(explicit, "ExplicitL1", 7200.0)
+        explicit.step()
+        assert telemetry_for(explicit, "ExplicitL1")["active_power_kw"] == pytest.approx(
+            3680.0, rel=1e-6
+        )
+        charge_away(explicit, "ExplicitL1")
+        assert telemetry_for(explicit, "ExplicitL1")[
+            "away_charge_power_kw"
+        ] == pytest.approx(7200.0, rel=1e-6)
+
     def test_ev_home_plugged_in_charges_by_default(self):
         """EV defaults to HomePluggedIn and charges to soc_max without any actor."""
         from hares import EV
