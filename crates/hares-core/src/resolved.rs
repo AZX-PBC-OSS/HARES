@@ -6,7 +6,7 @@
 
 use chrono::NaiveDateTime;
 use hares_envelope::boundary_rc::{
-    BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin,
+    BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin, plan_material_layers,
 };
 use hares_input::hpxml::BoundaryType;
 use hares_input::{SetpointSource, SiteLocation};
@@ -135,7 +135,10 @@ pub struct ResolvedBoundary {
     /// Interior plus exterior film resistance (the exterior film zero
     /// where the assembly applies none).
     pub films_m2k_w: f64,
-    /// The boundary's assembled thermal capacitance.
+    /// The boundary's full-stack thermal capacitance, including layers
+    /// outside a same-zone adiabatic cut (matching
+    /// [`BoundaryDiagnostic::capacitance_j_k`]), not only the sum of the
+    /// kept `layers`.
     pub c_j_k: f64,
     /// Whether the boundary faces no outside: the parser's same-zone
     /// surfaces (the interior partition wall, the furniture mass), whose
@@ -319,12 +322,13 @@ fn resolved_layers(
         };
         return Ok((kept, source));
     }
-    let valid: Vec<_> = input
-        .material_layers
-        .iter()
-        .filter(|l| l.conductivity_w_m_k > 0.0 && l.thickness_m > 0.0)
-        .collect();
-    if valid.is_empty() {
+    let Some(plan) = plan_material_layers(
+        &input.material_layers,
+        input.area_m2,
+        input.framing_factor,
+        same_zone,
+    )?
+    else {
         // The fallback-R path: the one lumped resistance the network
         // builds, reported as the single layer it is. The declared
         // assembly R is the lump's source when one is declared.
@@ -340,52 +344,16 @@ fn resolved_layers(
             }],
             source,
         ));
-    }
-    let layers = valid
-        .iter()
-        .map(|l| {
-            let k = hares_envelope::boundary_rc::parallel_path_conductivity(
-                l.conductivity_w_m_k,
-                input.framing_factor,
-            );
-            ResolvedLayer {
-                r_m2k_w: l.thickness_m / k,
-                c_j_m2k: l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m,
-            }
-        })
-        .collect::<Vec<_>>();
-    let kept = if same_zone {
-        // Match the material builder's cut inputs exactly: areal pairs for
-        // the uniform-area fast path, absolute pairs when layer areas differ.
-        let uniform_area = valid.iter().all(|layer| {
-            let area = if layer.area_m2 > 0.0 {
-                layer.area_m2
-            } else {
-                input.area_m2
-            };
-            area == input.area_m2
-        });
-        let cut_layers = valid
-            .iter()
-            .zip(&layers)
-            .map(|(raw, layer)| {
-                if uniform_area {
-                    (layer.r_m2k_w, layer.c_j_m2k)
-                } else {
-                    let area = if raw.area_m2 > 0.0 {
-                        raw.area_m2
-                    } else {
-                        input.area_m2
-                    };
-                    (layer.r_m2k_w / area, layer.c_j_m2k * area)
-                }
-            })
-            .collect::<Vec<_>>();
-        apply_same_zone_cut(layers, &cut_layers)?
-    } else {
-        layers
     };
-    Ok((kept, RValueSource::MaterialLayers))
+    let layers = plan
+        .layers
+        .iter()
+        .map(|l| ResolvedLayer {
+            r_m2k_w: l.thickness_m / l.conductivity_w_m_k,
+            c_j_m2k: l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m,
+        })
+        .collect();
+    Ok((layers, RValueSource::MaterialLayers))
 }
 
 /// The layers a same-zone boundary's network keeps: the EnergyPlus
@@ -402,16 +370,7 @@ fn same_zone_kept_layers(
         return Ok(layers);
     }
     let areal: Vec<(f64, f64)> = layers.iter().map(|l| (l.r_m2k_w, l.c_j_m2k)).collect();
-    apply_same_zone_cut(layers, &areal)
-}
-
-/// Apply a cut planned from either areal or absolute pairs to the same
-/// read-back layers, scaling each retained areal layer by its fraction.
-fn apply_same_zone_cut(
-    layers: Vec<ResolvedLayer>,
-    cut_layers: &[(f64, f64)],
-) -> Result<Vec<ResolvedLayer>, HaresError> {
-    Ok(cut_same_zone_fin(cut_layers)?
+    Ok(cut_same_zone_fin(&areal)?
         .into_iter()
         .map(|(idx, fraction)| ResolvedLayer {
             r_m2k_w: layers[idx].r_m2k_w * fraction,

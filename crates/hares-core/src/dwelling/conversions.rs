@@ -122,33 +122,33 @@ pub fn building_to_boundary_inputs(
                 }
             };
 
-            // A boundary whose material layers carry a usable resistance
-            // derives its resistance from them, so the 2.5 m²·K/W default is
-            // never selected and neither the fallback log nor the
-            // observe-mode count applies. A boundary with no usable R data at
-            // all (no declared assembly R, no nominal layers, no layer with
-            // positive thickness and conductivity) takes the default. The
-            // predicate mirrors the RC assembly's `valid_layers` filter, so a
-            // stack whose every layer is dropped still reports the fallback.
-            let has_valid_material_layers = bd
+            // The envelope's own view of the material layers, mapped once so
+            // the RC planner and this module's fallback decision read the same
+            // usable-layer predicate: the fallback log and observe-mode count
+            // must fire exactly when the assembly takes the default.
+            let material_layers: Vec<LayerInput> = bd
                 .material_layers
                 .iter()
-                .any(|layer| layer.thickness_m > 0.0 && layer.conductivity_w_m_k > 0.0);
-            let uses_default_r = material_r.is_none() && !has_valid_material_layers;
+                .map(|l| LayerInput {
+                    thickness_m: l.thickness_m,
+                    conductivity_w_m_k: l.conductivity_w_m_k,
+                    density_kg_m3: l.density_kg_m3,
+                    specific_heat_j_kg_k: l.specific_heat_j_kg_k,
+                    area_m2: l.area_m2,
+                })
+                .collect();
 
-            #[cfg(feature = "observe")]
-            let used_default_r = uses_default_r;
+            // A boundary whose material layers carry a usable resistance
+            // derives its resistance from them, so the 2.5 m²·K/W default is
+            // never selected and neither the fallback log nor the observe-mode
+            // count applies. A boundary with no usable R data at all (no
+            // declared assembly R, no nominal layers, no usable layer) takes
+            // the default. The decision itself waits until the slab, LUT, and
+            // fenestration resolutions below have had their chance to supply
+            // the boundary's resistance.
+            let has_valid_material_layers = material_layers.iter().any(LayerInput::is_usable);
 
-            let fallback_r = if uses_default_r {
-                tracing::warn!(
-                    boundary_id = %bd.id,
-                    "No R-value specified for boundary; applying default 2.5 m²·K/W (R-14 IP). Results may significantly understate heat loss."
-                );
-                DEFAULT_R_M2_K_W
-            } else {
-                material_r.unwrap_or(DEFAULT_R_M2_K_W)
-            }
-            .max(1e-6);
+            let fallback_r = material_r.unwrap_or(DEFAULT_R_M2_K_W).max(1e-6);
 
             // ASHRAE F-factor perimeter method for slab-on-grade boundaries.
             // Replaces area-UA conduction with F2 × P × ΔT per ASHRAE HoF 2021
@@ -464,6 +464,33 @@ pub fn building_to_boundary_inputs(
                 )));
             }
 
+            // The default 2.5 m²·K/W resistance is wired only when no other
+            // path supplies one: a fenestration boundary takes its U-factor
+            // decomposition, a slab its F-factor layer, and a LUT match its
+            // row's layers. Only a positive-area, non-same-zone boundary has a
+            // lumped fallback branch; assembly skips zero-area boundaries and
+            // rejects an unusable same-zone stack. Deciding after all three,
+            // and after the fail-closed guards above, keeps the warning and the
+            // observe-mode count off boundaries that never use the default.
+            let same_zone = matches!(
+                exterior,
+                ExteriorTarget::Zone(zone_idx) if zone_idx == interior_zone_idx
+            );
+            let uses_default_r = bd.area_m2 > 0.0
+                && !same_zone
+                && !is_fenestration
+                && precomputed_rc.is_empty()
+                && !has_valid_material_layers
+                && material_r.is_none();
+            #[cfg(feature = "observe")]
+            let used_default_r = uses_default_r;
+            if uses_default_r {
+                tracing::warn!(
+                    boundary_id = %bd.id,
+                    "No R-value specified for boundary; applying default 2.5 m²·K/W (R-14 IP). Results may significantly understate heat loss."
+                );
+            }
+
             // Fenestration boundaries (windows, skylights) must not receive
             // pre-computed RC layers from the envelope LUT.  They use the
             // Window struct's U-factor code path (EnergyPlus Simple Window
@@ -491,17 +518,7 @@ pub fn building_to_boundary_inputs(
                 area_m2: bd.area_m2,
                 interior_zone_idx,
                 exterior,
-                material_layers: bd
-                    .material_layers
-                    .iter()
-                    .map(|l| LayerInput {
-                        thickness_m: l.thickness_m,
-                        conductivity_w_m_k: l.conductivity_w_m_k,
-                        density_kg_m3: l.density_kg_m3,
-                        specific_heat_j_kg_k: l.specific_heat_j_kg_k,
-                        area_m2: l.area_m2,
-                    })
-                    .collect(),
+                material_layers,
                 precomputed_rc,
                 fallback_r_m2_k_w: fallback_r,
                 r_film_interior_m2_k_w: r_film_int,
@@ -5647,9 +5664,9 @@ mod tests {
     }
 
     /// A boundary whose only material layer is unusable (zero conductivity)
-    /// is dropped by the RC assembly's `valid_layers` filter, so the default
-    /// 2.5 m²·K/W resistance is actually applied. It must be reported as a
-    /// default-R fallback, not mistaken for a layer-backed boundary.
+    /// is dropped by `plan_material_layers`'s usable-layer filter, so the
+    /// default 2.5 m²·K/W resistance is actually applied. It must be reported
+    /// as a default-R fallback, not mistaken for a layer-backed boundary.
     #[cfg(feature = "observe")]
     #[test]
     fn boundary_with_only_invalid_material_layers_reports_the_default_r_fallback() {
@@ -5708,6 +5725,123 @@ mod tests {
         assert!(
             inputs[0].used_default_r,
             "a boundary whose only material layer is unusable takes the default R fallback"
+        );
+    }
+
+    /// Boundaries that resolve thermal resistance via the envelope LUT, the
+    /// slab F-factor method, or window U-factor decomposition never apply the
+    /// 2.5 m2*K/W default and must report `used_default_r == false`, whereas a
+    /// boundary that misses the LUT with no declared R still reports `true`.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn lut_slab_and_window_boundaries_do_not_report_default_r_fallback() {
+        let base_boundary =
+            |id: &str,
+             boundary_type: BoundaryType,
+             exterior_zone: Option<ZoneType>,
+             lut_boundary_name: Option<String>| Boundary {
+                id: id.to_string(),
+                boundary_type,
+                area_m2: 20.0,
+                azimuth_deg: Some(180.0),
+                assembly_r_value_m2_k_w: None,
+                r_value_layers_m2_k_w: Vec::new(),
+                interior_zone: Some(ZoneType::Conditioned),
+                exterior_zone,
+                material_layers: Vec::new(),
+                construction_type: None,
+                finish_type: None,
+                insulation_details: None,
+                has_radiant_barrier: false,
+                solar_absorptance: None,
+                emittance: None,
+                tilt_deg: Some(90.0),
+                lut_boundary_name,
+                floor_or_ceiling: None,
+                framing_factor: None,
+                perimeter_m: Some(18.0),
+                perimeter_insulation_r_m2_k_w: Some(0.0),
+                foundation_depth_m: None,
+            };
+        let building = hares_input::Building {
+            boundaries: vec![
+                base_boundary(
+                    "lut-interior-wall",
+                    BoundaryType::Wall,
+                    Some(ZoneType::Conditioned),
+                    Some("Interior Wall".to_string()),
+                ),
+                base_boundary(
+                    "slab-ffactor",
+                    BoundaryType::Slab,
+                    Some(ZoneType::Ground),
+                    None,
+                ),
+                base_boundary(
+                    "window-ufactor",
+                    BoundaryType::Window,
+                    Some(ZoneType::Outdoor),
+                    None,
+                ),
+                base_boundary(
+                    "genuine-missing-r",
+                    BoundaryType::Wall,
+                    Some(ZoneType::Outdoor),
+                    Some("__test_no_match__".to_string()),
+                ),
+            ],
+            windows: vec![Window {
+                id: "window-ufactor".to_string(),
+                area_m2: 20.0,
+                azimuth_deg: Some(180.0),
+                u_factor_w_m2_k: Some(2.0),
+                shgc: Some(0.4),
+                interior_shading_fraction: 1.0,
+                winter_shading_fraction: 1.0,
+                fraction_operable: 0.0,
+                exterior_shading_summer: 1.0,
+                exterior_shading_winter: 1.0,
+                attached_to_wall_id: None,
+            }],
+            ..minimal_building(
+                vec![Zone {
+                    zone_type: ZoneType::Conditioned,
+                    floor_area_m2: Some(100.0),
+                    volume_m3: Some(250.0),
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented: false,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                }],
+                Vec::new(),
+            )
+        };
+        let store = load_defaults_store();
+        let inputs = super::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            .expect("building_to_boundary_inputs");
+        assert_eq!(inputs.len(), 4);
+        assert!(
+            !inputs[0].precomputed_rc.is_empty(),
+            "LUT wall must resolve precomputed layers"
+        );
+        assert!(
+            !inputs[0].used_default_r,
+            "LUT-backed boundary must not report default-R fallback"
+        );
+        assert!(
+            !inputs[1].used_default_r,
+            "F-factor slab boundary must not report default-R fallback"
+        );
+        assert!(
+            !inputs[2].used_default_r,
+            "U-factor window boundary must not report default-R fallback"
+        );
+        assert!(
+            inputs[3].used_default_r,
+            "genuine missing-R LUT-miss boundary must still report default-R fallback"
         );
     }
 

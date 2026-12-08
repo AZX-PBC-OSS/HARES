@@ -1149,9 +1149,23 @@ fn ensure_global_warn_interest() {
     });
 }
 
-/// Count the WARN events naming `boundary_id` while `xml`'s boundary inputs
-/// are resolved through the real conversion path.
-fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
+/// Resolve `building`'s boundary inputs through the real conversion path.
+fn resolve_boundary_inputs(
+    building: &hares_input::hpxml::Building,
+) -> Vec<hares_envelope::BoundaryInput> {
+    use hares_core::dwelling::building_to_boundary_inputs;
+
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    building_to_boundary_inputs(building, building.zones.len(), &defaults, 2.0, 10.0, 10.0)
+        .expect("the boundary inputs resolve")
+}
+
+/// Run `operation` while counting WARN events that name `boundary_id`.
+fn boundary_warn_log_count_during<T>(
+    boundary_id: &'static str,
+    operation: impl FnOnce() -> T,
+) -> (usize, T) {
     use std::sync::Arc;
 
     ensure_global_warn_interest();
@@ -1159,28 +1173,72 @@ fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
         boundary_id,
         count: std::sync::atomic::AtomicUsize::new(0),
     });
-    {
+    let output = {
         let _guard = tracing::subscriber::set_default(subscriber.clone());
-        let _ = assembled_boundary_capacitances(xml);
+        operation()
+    };
+    let count = subscriber.count.load(std::sync::atomic::Ordering::SeqCst);
+    (count, output)
+}
+
+/// Count the WARN events naming `boundary_id` while `building`'s boundary
+/// inputs are resolved through the real conversion path.
+fn boundary_warn_log_count_for_building(
+    building: &hares_input::hpxml::Building,
+    boundary_id: &'static str,
+) -> usize {
+    boundary_warn_log_count_during(boundary_id, || resolve_boundary_inputs(building)).0
+}
+
+/// Count the WARN events naming `boundary_id` while `xml`'s boundary inputs
+/// are resolved through the real conversion path.
+fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    boundary_warn_log_count_for_building(&building, boundary_id)
+}
+
+/// An exterior opaque wall with no declared R, no nominal R layers, no
+/// material layers, and a LUT name that matches no row: the genuine
+/// 2.5 m2*K/W default-R fallback.
+fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
+    use hares_input::hpxml::{Boundary, BoundaryType, ZoneType};
+
+    Boundary {
+        id: "genuine-missing-r".to_string(),
+        boundary_type: BoundaryType::Wall,
+        area_m2: 20.0,
+        azimuth_deg: Some(180.0),
+        assembly_r_value_m2_k_w: None,
+        r_value_layers_m2_k_w: Vec::new(),
+        interior_zone: Some(ZoneType::Conditioned),
+        exterior_zone: Some(ZoneType::Outdoor),
+        material_layers: Vec::new(),
+        construction_type: None,
+        finish_type: None,
+        insulation_details: None,
+        has_radiant_barrier: false,
+        solar_absorptance: None,
+        emittance: None,
+        tilt_deg: Some(90.0),
+        lut_boundary_name: Some("__test_no_match__".to_string()),
+        floor_or_ceiling: None,
+        framing_factor: None,
+        perimeter_m: None,
+        perimeter_insulation_r_m2_k_w: None,
+        foundation_depth_m: None,
     }
-    subscriber.count.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "observe")]
-fn default_r_fallback_count(xml: &str) -> usize {
-    use hares_core::dwelling::{building_to_boundary_inputs, building_to_zone_inputs};
+fn default_r_fallback_count_for_building(building: &hares_input::hpxml::Building) -> usize {
+    use hares_core::dwelling::building_to_zone_inputs;
     use hares_envelope::boundary_rc::{
         InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
     };
 
-    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
-    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
-        .expect("the defaults tree loads");
     let n_zones = building.zones.len();
-    let zone_inputs = building_to_zone_inputs(&building, n_zones);
-    let boundary_inputs =
-        building_to_boundary_inputs(&building, n_zones, &defaults, 2.0, 10.0, 10.0)
-            .expect("the boundary inputs resolve");
+    let zone_inputs = building_to_zone_inputs(building, n_zones);
+    let boundary_inputs = resolve_boundary_inputs(building);
     let zone_caps = derive_zone_capacitances(
         &zone_inputs,
         hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
@@ -1194,6 +1252,12 @@ fn default_r_fallback_count(xml: &str) -> usize {
     )
     .expect("the RC network assembles");
     diagnostics.default_r_fallback_count
+}
+
+#[cfg(feature = "observe")]
+fn default_r_fallback_count(xml: &str) -> usize {
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    default_r_fallback_count_for_building(&building)
 }
 
 /// A declared-default PartitionWallMass parses to the same building an
@@ -1282,11 +1346,11 @@ fn partition_wall_mass_non_default_thickness_scales_the_wired_partition_mass() {
     );
 }
 
-/// The synthesized material stack supplies the boundary's resistance, so the
-/// shipped LUT-row partition wall logs the missing-R fallback and the
-/// synthesized one does not.
+/// Neither the shipped LUT-row partition wall nor a synthesized material
+/// stack takes the 2.5 m2*K/W default-R fallback: both resolve their own
+/// resistance, so neither emits the missing-R fallback warning.
 #[test]
-fn partition_wall_mass_synthesized_stack_silences_the_missing_r_fallback_log() {
+fn partition_wall_mass_stacks_do_not_emit_the_missing_r_fallback_log() {
     let default = boundary_warn_log_count(
         &multifamily_with_partition_wall_mass(
             "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
@@ -1301,8 +1365,8 @@ fn partition_wall_mass_synthesized_stack_silences_the_missing_r_fallback_log() {
         "interior_wall",
     );
     assert_eq!(
-        default, 1,
-        "the shipped interior wall takes the missing-R fallback exactly once"
+        default, 0,
+        "the shipped interior wall resolves the Interior Wall LUT row and must not fall back"
     );
     assert_eq!(
         synthesized, 0,
@@ -1333,20 +1397,238 @@ fn partition_wall_mass_unrepresented_finish_warning_reaches_the_dwelling() {
 }
 
 /// Under observe, the synthesized partition wall's material stack is not a
-/// default-R fallback: it adds nothing to the count the shipped LUT-row
-/// partition wall would.
+/// default-R fallback, and the count is non-vacuous: a genuine missing-R
+/// boundary raises it.
 #[cfg(feature = "observe")]
 #[test]
 fn partition_wall_mass_synthesized_stack_does_not_increment_the_default_r_fallback_count() {
-    let omitted = default_r_fallback_count(&multifamily_with_partition_wall_mass(
-        "<PartitionWallMass><AreaFraction>0.0</AreaFraction></PartitionWallMass>",
-    ));
-    let synthesized = default_r_fallback_count(&multifamily_with_partition_wall_mass(
+    let xml = multifamily_with_partition_wall_mass(
         "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
          <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
-    ));
+    );
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
     assert_eq!(
-        synthesized, omitted,
+        default_r_fallback_count_for_building(&building),
+        0,
         "the synthesized partition wall's material stack must not count as a default-R fallback"
+    );
+    building.boundaries.push(genuine_missing_r_boundary());
+    assert_eq!(
+        default_r_fallback_count_for_building(&building),
+        1,
+        "adding a genuine missing-R boundary must increment default_r_fallback_count"
+    );
+}
+
+/// A boundary with no declared R, no nominal R layers, no usable material
+/// layers, and a LUT miss genuinely takes the 2.5 m2*K/W default and must
+/// emit the missing-R fallback warning exactly once.
+#[test]
+fn genuine_missing_r_fallback_emits_the_missing_r_warning_log() {
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    building.boundaries.push(genuine_missing_r_boundary());
+    assert_eq!(
+        boundary_warn_log_count_for_building(&building, "genuine-missing-r"),
+        1,
+        "a genuine missing-R fallback must emit the missing-R warning once"
+    );
+}
+
+/// A same-zone stack with no usable layer is rejected by assembly rather than
+/// taking the non-same-zone lumped fallback, so conversion must not warn or
+/// mark its input as a default-R fallback.
+#[test]
+fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
+    use hares_core::dwelling::building_to_zone_inputs;
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+    use hares_input::hpxml::{MaterialLayer, ZoneType};
+
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    let mut boundary = genuine_missing_r_boundary();
+    boundary.id = "invalid-party-wall".to_string();
+    boundary.exterior_zone = Some(ZoneType::Conditioned);
+    boundary.material_layers.push(MaterialLayer {
+        thickness_m: 0.02,
+        conductivity_w_m_k: 0.0,
+        density_kg_m3: 545.0,
+        specific_heat_j_kg_k: 1215.0,
+        area_m2: 20.0,
+    });
+    let boundary_idx = building.boundaries.len();
+    building.boundaries.push(boundary);
+
+    let (warning_count, (_inputs, assembly_error)) =
+        boundary_warn_log_count_during("invalid-party-wall", || {
+            let inputs = resolve_boundary_inputs(&building);
+            let zone_inputs = building_to_zone_inputs(&building, building.zones.len());
+            let zone_caps = derive_zone_capacitances(
+                &zone_inputs,
+                hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+            )
+            .expect("the zone capacitances derive");
+            let assembly_error = match assemble_building_rc(
+                &inputs,
+                building.zones.len(),
+                &zone_caps,
+                InteriorLwrMethod::StarMesh,
+            ) {
+                Ok(_) => panic!("the unusable same-zone stack must be rejected"),
+                Err(error) => error,
+            };
+            (inputs, assembly_error)
+        });
+
+    assert!(
+        assembly_error.contains(&format!("boundary {boundary_idx}"))
+            && assembly_error.contains("material-layer definitions"),
+        "assembly must reject the invalid stack with its boundary identity: {assembly_error}"
+    );
+    #[cfg(feature = "observe")]
+    assert!(
+        !_inputs[boundary_idx].used_default_r,
+        "a rejected same-zone stack never takes the lumped default-R fallback"
+    );
+    assert_eq!(
+        warning_count, 0,
+        "a rejected same-zone stack must not emit the default-R warning"
+    );
+}
+
+/// A zero-area foundation wall is a supported parser placeholder that RC
+/// assembly skips, so it neither takes nor reports the lumped default-R fallback.
+#[test]
+fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
+    use hares_input::hpxml::{BoundaryType, ZoneType};
+
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    let mut boundary = genuine_missing_r_boundary();
+    boundary.id = "zero-area-foundation".to_string();
+    boundary.boundary_type = BoundaryType::FoundationWall;
+    boundary.exterior_zone = Some(ZoneType::Ground);
+    boundary.area_m2 = 0.0;
+    let _boundary_idx = building.boundaries.len();
+    building.boundaries.push(boundary);
+
+    let (warning_count, _inputs) = boundary_warn_log_count_during("zero-area-foundation", || {
+        resolve_boundary_inputs(&building)
+    });
+    assert_eq!(
+        warning_count, 0,
+        "a boundary the assembly skips must not emit the default-R warning"
+    );
+    #[cfg(feature = "observe")]
+    {
+        assert!(
+            !_inputs[_boundary_idx].used_default_r,
+            "a zero-area boundary never takes the lumped default-R fallback"
+        );
+        assert_eq!(
+            default_r_fallback_count_for_building(&building),
+            0,
+            "a skipped boundary must not increment default_r_fallback_count"
+        );
+    }
+}
+
+/// Conversion-time validation failures return before any default is wired,
+/// so none of the fail-closed guards may emit the fallback warning.
+#[test]
+fn failed_boundary_resolution_does_not_emit_default_r_warning() {
+    use hares_core::dwelling::building_to_boundary_inputs;
+    use hares_input::hpxml::{Boundary, ZoneType};
+
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let base = hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+
+    let mut missing_u = base.clone();
+    missing_u.windows[0].u_factor_w_m2_k = None;
+
+    let mut party_lut_miss = base.clone();
+    party_lut_miss.boundaries.push(Boundary {
+        id: "party-lut-miss".to_string(),
+        exterior_zone: Some(ZoneType::Conditioned),
+        ..genuine_missing_r_boundary()
+    });
+
+    let mut steel_frame = base.clone();
+    steel_frame.boundaries.push(Boundary {
+        id: "steel-frame-miss".to_string(),
+        construction_type: Some("SteelFrame".to_string()),
+        ..genuine_missing_r_boundary()
+    });
+
+    let mut declared_below_films = base;
+    declared_below_films.boundaries.push(Boundary {
+        id: "declared-below-films".to_string(),
+        assembly_r_value_m2_k_w: Some(0.0),
+        lut_boundary_name: Some("Interior Wall".to_string()),
+        ..genuine_missing_r_boundary()
+    });
+
+    for (boundary_id, building) in [
+        ("Window1", missing_u),
+        ("party-lut-miss", party_lut_miss),
+        ("steel-frame-miss", steel_frame),
+        ("declared-below-films", declared_below_films),
+    ] {
+        let (warning_count, result) = boundary_warn_log_count_during(boundary_id, || {
+            building_to_boundary_inputs(&building, building.zones.len(), &defaults, 2.0, 10.0, 10.0)
+        });
+        assert!(
+            result.is_err(),
+            "{boundary_id}: the invalid boundary must fail closed"
+        );
+        assert_eq!(
+            warning_count, 0,
+            "{boundary_id}: a rejected boundary must not emit the default-R warning"
+        );
+    }
+}
+
+/// LUT-backed boundaries (interior wall, furniture mass) and fenestration
+/// boundaries with U-factors never use the 2.5 m2*K/W default-R fallback and
+/// must not emit the missing-R fallback warning.
+#[test]
+fn lut_and_fenestration_boundaries_do_not_emit_missing_r_fallback_log() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
+    );
+    for boundary_id in ["interior_wall", "furniture_mass", "Window1"] {
+        assert_eq!(
+            boundary_warn_log_count(&xml, boundary_id),
+            0,
+            "{boundary_id} resolves its own thermal resistance and must not emit \
+             the default-R fallback warning"
+        );
+    }
+}
+
+/// Under observe, a dwelling whose boundaries are all backed by declared R,
+/// LUT rows, or window U-factors must report zero default-R fallbacks.
+#[cfg(feature = "observe")]
+#[test]
+fn lut_and_fenestration_boundaries_do_not_increment_default_r_fallback_count() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
+    );
+    assert_eq!(
+        default_r_fallback_count(&xml),
+        0,
+        "LUT-backed and fenestration boundaries must not increment default_r_fallback_count"
     );
 }

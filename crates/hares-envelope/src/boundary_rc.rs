@@ -273,6 +273,125 @@ pub fn cut_same_zone_fin(layers: &[(f64, f64)]) -> Result<Vec<(usize, f64)>, Har
     ))
 }
 
+/// One material layer as [`plan_material_layers`] resolves it: the kept
+/// thickness (scaled by its same-zone cut fraction when the stack is cut),
+/// the post-framing conductivity, the layer's density and specific heat, and
+/// its effective area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlannedMaterialLayer {
+    pub thickness_m: f64,
+    pub conductivity_w_m_k: f64,
+    pub density_kg_m3: f64,
+    pub specific_heat_j_kg_k: f64,
+    pub area_m2: f64,
+}
+
+/// A boundary's planned material stack: the kept layers its chain builds
+/// from, exterior to interior, and the boundary's full-stack thermal
+/// capacitance in joules per kelvin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedMaterialStack {
+    pub layers: Vec<PlannedMaterialLayer>,
+    /// The uncut stack's capacitance, including layers outside a same-zone
+    /// cut: the mass the boundary carries, not only the kept layers'.
+    pub full_capacitance_j_k: f64,
+}
+
+/// Plan the material layers a boundary's RC chain builds from: the single
+/// source of truth the RC assembly and the resolved-model read-back share.
+///
+/// Filters out layers without usable resistance (a non-positive thickness or
+/// conductivity), applies the parallel-path framing correction to each
+/// layer's conductivity, and, for a same-zone (adiabatic) boundary, cuts the
+/// stack at the EnergyPlus zero-flux plane ([`cut_same_zone_fin`]) and scales
+/// each kept layer's thickness by its kept fraction. `full_capacitance_j_k` is
+/// the uncut stack's capacitance, so a same-zone boundary reports the mass it
+/// carries rather than only the kept interior half.
+///
+/// Returns `Ok(None)` when no layer has usable resistance: a positive-area,
+/// non-same-zone boundary then falls back to its lumped resistance, while
+/// assembly rejects a same-zone boundary that supplied only unusable material
+/// layers and skips a zero-area boundary. Returns
+/// `Ok(Some(plan))` with an empty `layers` when usable layers exist but the
+/// same-zone cut keeps none (a capacitance-free stack).
+pub fn plan_material_layers(
+    layers: &[LayerInput],
+    boundary_area: f64,
+    framing_factor: Option<f64>,
+    same_zone: bool,
+) -> Result<Option<PlannedMaterialStack>, HaresError> {
+    let usable: Vec<&LayerInput> = layers.iter().filter(|l| l.is_usable()).collect();
+    if usable.is_empty() {
+        return Ok(None);
+    }
+    let full_capacitance_j_k: f64 = usable
+        .iter()
+        .map(|l| {
+            l.density_kg_m3
+                * l.specific_heat_j_kg_k
+                * l.thickness_m
+                * l.effective_area(boundary_area)
+        })
+        .sum();
+
+    let planned = if same_zone {
+        // The cut equation weights absolute resistance and capacitance.
+        // Keep the areal calculation bit-for-bit for the usual uniform-area
+        // stack; otherwise use each layer's effective area.
+        let uniform_area = usable
+            .iter()
+            .all(|layer| layer.effective_area(boundary_area) == boundary_area);
+        let cut_layers: Vec<(f64, f64)> = usable
+            .iter()
+            .map(|layer| {
+                let k_eff = parallel_path_conductivity(layer.conductivity_w_m_k, framing_factor);
+                let r = layer.thickness_m / k_eff;
+                let c = layer.density_kg_m3 * layer.specific_heat_j_kg_k * layer.thickness_m;
+                if uniform_area {
+                    (r, c)
+                } else {
+                    let area = layer.effective_area(boundary_area);
+                    (r / area, c * area)
+                }
+            })
+            .collect();
+        cut_same_zone_fin(&cut_layers)?
+            .into_iter()
+            .map(|(idx, fraction)| {
+                let layer = usable[idx];
+                PlannedMaterialLayer {
+                    thickness_m: layer.thickness_m * fraction,
+                    conductivity_w_m_k: parallel_path_conductivity(
+                        layer.conductivity_w_m_k,
+                        framing_factor,
+                    ),
+                    density_kg_m3: layer.density_kg_m3,
+                    specific_heat_j_kg_k: layer.specific_heat_j_kg_k,
+                    area_m2: layer.effective_area(boundary_area),
+                }
+            })
+            .collect()
+    } else {
+        usable
+            .iter()
+            .map(|layer| PlannedMaterialLayer {
+                thickness_m: layer.thickness_m,
+                conductivity_w_m_k: parallel_path_conductivity(
+                    layer.conductivity_w_m_k,
+                    framing_factor,
+                ),
+                density_kg_m3: layer.density_kg_m3,
+                specific_heat_j_kg_k: layer.specific_heat_j_kg_k,
+                area_m2: layer.effective_area(boundary_area),
+            })
+            .collect()
+    };
+    Ok(Some(PlannedMaterialStack {
+        layers: planned,
+        full_capacitance_j_k,
+    }))
+}
+
 // ── The band-limited ladder reduction ───────────────────────────────────────
 //
 // A material layer resolving more than [`MAX_RESOLVED_SUBNODES`] sub-layer
@@ -747,6 +866,14 @@ impl LayerInput {
             fallback
         }
     }
+
+    /// Whether the layer carries usable thermal resistance: a positive
+    /// thickness and conductivity. [`plan_material_layers`] filters on this,
+    /// and the default-R fallback decision calls it, so the fallback log and
+    /// count fire exactly when the assembly takes the default.
+    pub fn is_usable(&self) -> bool {
+        self.conductivity_w_m_k > 0.0 && self.thickness_m > 0.0
+    }
 }
 
 /// Where the exterior side of a boundary connects.
@@ -881,8 +1008,8 @@ pub struct BoundaryInput {
     ///
     /// Default: 0.0 m (grade surface — matches pre-fix behaviour).
     pub foundation_depth_m: f64,
-    /// Whether this boundary used the default 2.5 m²·K/W R-value fallback
-    /// because no usable R-value data was specified: no
+    /// Whether this positive-area boundary used the default 2.5 m²·K/W R-value
+    /// fallback because no usable R-value data was specified: no
     /// `AssemblyEffectiveRValue`, no `NominalRValue` layers, and no material
     /// layer with a positive thickness and conductivity. A boundary whose
     /// resistance comes from a usable material layer is not a fallback.
@@ -1252,12 +1379,12 @@ fn validate_surface_layer_info(
 }
 
 /// The same-zone cut planner's error as the assembly's own `String` error,
-/// unwrapping the `Envelope` variant so the message is not double-labelled
-/// when the production caller re-wraps it.
-fn same_zone_cut_error(err: HaresError) -> String {
+/// naming the failing boundary and unwrapping the `Envelope` variant so the
+/// message is not double-labelled when the production caller re-wraps it.
+fn same_zone_cut_error(bd_idx: usize, err: HaresError) -> String {
     match err {
-        HaresError::Envelope(msg) => msg,
-        other => other.to_string(),
+        HaresError::Envelope(msg) => format!("boundary {bd_idx}: {msg}"),
+        other => format!("boundary {bd_idx}: {other}"),
     }
 }
 
@@ -1410,7 +1537,6 @@ pub fn assemble_building_rc(
             same_zone,
             r_film_interior: bd.r_film_interior_m2_k_w,
             r_film_exterior: bd.r_film_exterior_m2_k_w,
-            framing_factor: bd.framing_factor,
             interior_lwr_method,
         };
 
@@ -1419,7 +1545,7 @@ pub fn assemble_building_rc(
             let nodes_before = graph.next_layer_id;
             let built = graph
                 .build_precomputed_boundary(&bd.precomputed_rc, &bp)
-                .map_err(same_zone_cut_error)?;
+                .map_err(|err| same_zone_cut_error(bd_idx, err))?;
             if let (Some(inner), Some(outer)) = (built.inner_node, built.outer_node) {
                 layer_info.insert(
                     bd_idx,
@@ -1518,24 +1644,24 @@ pub fn assemble_building_rc(
             continue;
         }
 
-        let valid_layers: Vec<&LayerInput> = bd
-            .material_layers
-            .iter()
-            .filter(|l| l.conductivity_w_m_k > 0.0 && l.thickness_m > 0.0)
-            .collect();
+        let plan = plan_material_layers(
+            &bd.material_layers,
+            bd.area_m2,
+            bd.framing_factor,
+            same_zone,
+        )
+        .map_err(|err| same_zone_cut_error(bd_idx, err))?;
 
-        if same_zone && !bd.material_layers.is_empty() && valid_layers.is_empty() {
+        if same_zone && !bd.material_layers.is_empty() && plan.is_none() {
             return Err(format!(
                 "boundary {bd_idx}: same-zone material-layer definitions contain no usable \
                  layer; no layer has positive conductivity and thickness"
             ));
         }
 
-        if !valid_layers.is_empty() {
+        if let Some(plan) = plan {
             let nodes_before = graph.next_layer_id;
-            let built = graph
-                .build_layered_boundary(&valid_layers, &bp, &mut ladder_cache)
-                .map_err(same_zone_cut_error)?;
+            let built = graph.build_layered_boundary(&plan.layers, &bp, &mut ladder_cache);
             if let (Some(inner), Some(outer)) = (built.inner_node, built.outer_node) {
                 layer_info.insert(
                     bd_idx,
@@ -1558,13 +1684,7 @@ pub fn assemble_building_rc(
                 } else {
                     bd.r_film_exterior_m2_k_w
                 };
-            let cap_total: f64 = valid_layers
-                .iter()
-                .map(|l| {
-                    let a = l.effective_area(bd.area_m2);
-                    l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m * a
-                })
-                .sum();
+            let cap_total = plan.full_capacitance_j_k;
             assert!(
                 cap_total >= 0.0,
                 "boundary {bd_idx}: capacitance must be >= 0, got {cap_total}"
@@ -2225,36 +2345,27 @@ pub fn assemble_building_rc(
 
 // ── Private helpers ─────────────────────────────────────────────────────────
 
-/// Remove massless nodes from a node-centered chain, moving each removed
-/// node's opening resistor into its closing resistor. The resistance lists
-/// carry one more edge than the capacitance list, so this also handles an
-/// interior-most massless layer by folding its resistance into the zone edge.
+/// Remove massless nodes from a node-centered chain, merging each removed
+/// node's opening and closing resistors into the single series resistor that
+/// replaces it. The resistance list carries one more edge than the
+/// capacitance list, so this also handles an interior-most massless layer by
+/// folding its resistance into the zone edge.
 ///
-/// When `opening_is_unwired` is true, the first resistor is the same-zone
-/// fin's cut stub. For a massless outermost node, leave that stub in place
-/// for the caller to discard and fold the node's closing resistor inward;
-/// merging the opening resistor instead would discard live fin resistance
-/// with the stub.
+/// A same-zone fin's leading massless layer is no exception: its merge leaves
+/// the combined dead-end resistance at the cut-side edge the callers already
+/// discard, so the live zone-facing and inter-node edges keep their physical
+/// values.
 ///
 /// Returns whether any node was removed.
-fn merge_zero_capacitance_nodes(
-    capacitances: &mut Vec<f64>,
-    resistances: &mut Vec<f64>,
-    opening_is_unwired: bool,
-) -> bool {
+fn merge_zero_capacitance_nodes(capacitances: &mut Vec<f64>, resistances: &mut Vec<f64>) -> bool {
     let mut merged = false;
     let mut i = 0;
     while i < capacitances.len() {
         if capacitances[i] == 0.0 {
             capacitances.remove(i);
-            let (remove, merge_into) = if opening_is_unwired && i == 0 {
-                (1, 1)
-            } else {
-                (i, i)
-            };
-            let r_to_move = resistances.remove(remove);
-            if merge_into < resistances.len() {
-                resistances[merge_into] += r_to_move;
+            let r_to_move = resistances.remove(i);
+            if i < resistances.len() {
+                resistances[i] += r_to_move;
             }
             merged = true;
         } else {
@@ -2354,71 +2465,28 @@ impl RcGraphState {
     /// the exterior) and the diagnostic resistances the wiring produced.
     fn build_layered_boundary(
         &mut self,
-        layers: &[&LayerInput],
+        plan_layers: &[PlannedMaterialLayer],
         params: &BoundaryParams,
         ladder_cache: &mut LadderMemo,
-    ) -> Result<BuiltBoundary, HaresError> {
-        // The layer specifications the chains resolve from: thickness,
-        // post-framing conductivity, density, specific heat, area. A
-        // same-zone stack is cut first, so its cut layer's thickness is the
-        // scaled one; a two-faced boundary takes every layer whole.
-        let ff = params.framing_factor;
-        let specs: Vec<(f64, f64, f64, f64, f64)> = if params.same_zone {
-            // The cut equation weights absolute resistance and capacitance.
-            // Keep the areal calculation bit-for-bit for the usual uniform-
-            // area stack; otherwise use each layer's effective area.
-            let uniform_area = layers
-                .iter()
-                .all(|layer| layer.effective_area(params.boundary_area) == params.boundary_area);
-            let cut_layers: Vec<(f64, f64)> = layers
-                .iter()
-                .map(|layer| {
-                    let k_eff = parallel_path_conductivity(layer.conductivity_w_m_k, ff);
-                    let r = layer.thickness_m / k_eff;
-                    let c = layer.density_kg_m3 * layer.specific_heat_j_kg_k * layer.thickness_m;
-                    if uniform_area {
-                        (r, c)
-                    } else {
-                        let area = layer.effective_area(params.boundary_area);
-                        (r / area, c * area)
-                    }
-                })
-                .collect();
-            cut_same_zone_fin(&cut_layers)?
-                .into_iter()
-                .map(|(idx, fraction)| {
-                    let layer = layers[idx];
-                    let k_eff = parallel_path_conductivity(layer.conductivity_w_m_k, ff);
-                    (
-                        layer.thickness_m * fraction,
-                        k_eff,
-                        layer.density_kg_m3,
-                        layer.specific_heat_j_kg_k,
-                        layer.effective_area(params.boundary_area),
-                    )
-                })
-                .collect()
-        } else {
-            layers
-                .iter()
-                .map(|layer| {
-                    (
-                        layer.thickness_m,
-                        parallel_path_conductivity(layer.conductivity_w_m_k, ff),
-                        layer.density_kg_m3,
-                        layer.specific_heat_j_kg_k,
-                        layer.effective_area(params.boundary_area),
-                    )
-                })
-                .collect()
-        };
-        if specs.is_empty() {
-            return Ok(BuiltBoundary::empty());
+    ) -> BuiltBoundary {
+        // The layer specifications the chains resolve from, already filtered,
+        // framing-corrected, area-resolved, and (for a same-zone fin) cut and
+        // fraction-scaled by `plan_material_layers`.
+        if plan_layers.is_empty() {
+            return BuiltBoundary::empty();
         }
-        let r_fin_m2_k_w: f64 = specs.iter().map(|&(t, k, _, _, _)| t / k).sum();
+        let r_fin_m2_k_w: f64 = plan_layers
+            .iter()
+            .map(|l| l.thickness_m / l.conductivity_w_m_k)
+            .sum();
 
-        let mut resolved: Vec<ResolvedLayerChain> = Vec::with_capacity(specs.len());
-        for &(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k, area) in &specs {
+        let mut resolved: Vec<ResolvedLayerChain> = Vec::with_capacity(plan_layers.len());
+        for layer in plan_layers {
+            let thickness_m = layer.thickness_m;
+            let k_eff = layer.conductivity_w_m_k;
+            let density_kg_m3 = layer.density_kg_m3;
+            let specific_heat_j_kg_k = layer.specific_heat_j_kg_k;
+            let area = layer.area_m2;
             let n = split_layer_count(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k);
             if n > MAX_RESOLVED_SUBNODES && !params.same_zone {
                 // The same layer material reduces to the same ladder: the
@@ -2499,22 +2567,22 @@ impl RcGraphState {
         // it exactly as the precomputed path does, after cut and subdivision,
         // rather than inflating it to the minimum node capacitance.
         let merged_zero_cap = if params.same_zone {
-            merge_zero_capacitance_nodes(&mut caps_abs, &mut edges_abs, true)
+            merge_zero_capacitance_nodes(&mut caps_abs, &mut edges_abs)
         } else {
             false
         };
         if caps_abs.is_empty() {
-            return Ok(BuiltBoundary {
+            return BuiltBoundary {
                 r_fin_m2_k_w,
                 ..BuiltBoundary::empty()
-            });
+            };
         }
         let n_layers = caps_abs.len();
         if merged_zero_cap {
             // The merge can change which physical resistance forms the
             // zone-facing edge. Report that wired edge, not the removed
             // massless layer's unmerged half-resistance.
-            r_inner_half = edges_abs[n_layers] * specs[specs.len() - 1].4;
+            r_inner_half = edges_abs[n_layers] * plan_layers[plan_layers.len() - 1].area_m2;
         }
 
         // The chains' end edges carry the outermost/innermost half-layers;
@@ -2537,7 +2605,7 @@ impl RcGraphState {
         // Outermost node (exterior-facing) → exterior node (film R + half-layer R).
         // Film R folded into the edge, matching OCHRE's Boundary.__init__ which
         // prepends/appends film R to the resistance list.
-        let outer_area = specs[0].4;
+        let outer_area = plan_layers[0].area_m2;
         if !params.same_zone {
             let r_ext = params.r_film_exterior / outer_area + edges_abs[0];
             self.add_resistance(params.exterior_node, layer_nodes[0], r_ext);
@@ -2559,7 +2627,7 @@ impl RcGraphState {
         // radiation_frac voltage-divider handles surface temperature interpolation
         // for the iterative LWR solver.
         let mut surface_node: Option<NodeId> = None;
-        let inner_area = specs[specs.len() - 1].4;
+        let inner_area = plan_layers[plan_layers.len() - 1].area_m2;
         let r_conv_film_abs = params.r_film_interior / inner_area;
         let r_inner_half_abs = edges_abs[n_layers];
 
@@ -2580,14 +2648,14 @@ impl RcGraphState {
             self.add_resistance(layer_nodes[n_layers - 1], params.interior_node, r_int);
         }
 
-        Ok(BuiltBoundary {
+        BuiltBoundary {
             inner_node: Some(layer_nodes[n_layers - 1]),
             outer_node: Some(layer_nodes[0]),
             surface_node,
             r_fin_m2_k_w,
             r_inner_half_m2_k_w: Some(r_inner_half),
             r_outer_half_m2_k_w: Some(r_outer_half),
-        })
+        }
     }
 
     /// Build RC nodes from pre-computed OCHRE layer data.
@@ -2679,7 +2747,7 @@ impl RcGraphState {
             .collect();
 
         // Step 3: remove zero-capacitance nodes by merging R into next resistor
-        merge_zero_capacitance_nodes(&mut cap_list, &mut res_list, params.same_zone);
+        merge_zero_capacitance_nodes(&mut cap_list, &mut res_list);
         nodes = cap_list.len();
 
         // Step 4: for same-zone boundaries drop the cut-surface stub.
@@ -2887,7 +2955,6 @@ struct BoundaryParams {
     same_zone: bool,
     r_film_interior: f64,
     r_film_exterior: f64,
-    framing_factor: Option<f64>,
     interior_lwr_method: InteriorLwrMethod,
 }
 
@@ -5187,8 +5254,9 @@ mod tests {
     }
 
     /// A symmetric stack with a massless middle keeps that layer's interior
-    /// half at the cut. Both paths merge its leading zero-capacitance node
-    /// without inventing mass or losing the physical fin series diagnostic.
+    /// half at the cut. Both paths merge its leading zero-capacitance node by
+    /// folding the dead-end cut stub into itself, leaving the zone-facing edge
+    /// at the kept interior layer's physical half-resistance.
     #[test]
     fn same_zone_leading_zero_capacitance_layer_merges_on_both_paths() {
         let caps = derive_zone_capacitances(
@@ -5239,7 +5307,7 @@ mod tests {
                 ("precomputed", &diag_pre.boundaries[0]),
             ] {
                 assert_eq!(diagnostic.n_rc_nodes, 1, "{method:?}: {label} path");
-                assert_eq!(diagnostic.r_inner_half_m2_k_w, Some(1.5));
+                assert_eq!(diagnostic.r_inner_half_m2_k_w, Some(0.5));
                 assert_eq!(diagnostic.r_total_m2_k_w, 2.12);
             }
             for (label, rc) in [("material", &rc_mat), ("precomputed", &rc_pre)] {
@@ -5252,9 +5320,9 @@ mod tests {
                     .sum();
                 assert_eq!(wired, 100_000.0, "{method:?}: {label} path");
 
-                // Eliminating the massless cut layer must retain its closing
-                // resistance and the junction to the innermost capacitor.
-                // Only the unwired opening half-resistor may disappear.
+                // Eliminating the massless cut layer folds its opening stub
+                // into the dead-end cut-side edge, so the zone-facing edge
+                // stays the kept interior layer's physical half-resistance.
                 let inner = rc.layer_info[&0].inner_node;
                 let zone = NodeId(1);
                 let zone_edge = rc
@@ -5263,9 +5331,9 @@ mod tests {
                     .or_else(|| rc.resistances.get(&(zone, inner)))
                     .expect("the remaining capacitor connects to the zone");
                 assert!(
-                    (zone_edge * area - (1.5 + 0.12)).abs() < 1e-12,
-                    "{method:?}: {label} path: the wired zone edge must retain \
-                     the massless cut layer's resistance, got {}",
+                    (zone_edge * area - (0.5 + 0.12)).abs() < 1e-12,
+                    "{method:?}: {label} path: the wired zone edge must be the kept \
+                     interior layer's half-resistance, got {}",
                     zone_edge * area
                 );
             }
@@ -5423,6 +5491,61 @@ mod tests {
         );
     }
 
+    /// Same-zone cut failures during assembly must name the failing boundary
+    /// index alongside the cut planner's reason on both build paths.
+    #[test]
+    fn same_zone_cut_assembly_errors_name_the_failing_boundary() {
+        let valid_first = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+        let invalid_material = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![make_layer(0.1, 1.0, -50.0, 900.0, 0.0)],
+            2.5,
+        );
+        let invalid_precomputed = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 0.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+
+        for (label, invalid, expected_reason) in [
+            ("material", invalid_material, "finite and non-negative"),
+            ("precomputed", invalid_precomputed, "underdetermined"),
+        ] {
+            let Err(err) = assemble_building_rc(
+                &[valid_first.clone(), invalid],
+                1,
+                &[100_000.0],
+                InteriorLwrMethod::ScriptF,
+            ) else {
+                panic!("{label}: an invalid same-zone stack must not assemble");
+            };
+            assert!(
+                err.contains("boundary 1"),
+                "{label}: the assembly error must identify boundary 1, got: {err}"
+            );
+            assert!(
+                err.contains(expected_reason),
+                "{label}: the assembly error must preserve the cut planner's reason, got: {err}"
+            );
+        }
+    }
+
     #[test]
     fn cut_same_zone_fin_takes_the_exact_half_cut_on_a_palindrome() {
         // Even: the interior n/2 layers whole.
@@ -5505,6 +5628,12 @@ mod tests {
     /// thickness is `z = (1+i) sqrt(omega r c / 2)`, so `D = cosh(z)`,
     /// `S = r sinh(z)/z`, `G = (z/r) sinh(z)`.
     fn exact_layer_propagator(r: f64, c: f64, omega: f64) -> Propagator {
+        if c == 0.0 {
+            return [
+                [Complex::new(1.0, 0.0), Complex::new(-r, 0.0)],
+                [Complex::new(0.0, 0.0), Complex::new(1.0, 0.0)],
+            ];
+        }
         let z = Complex::new(1.0, 1.0) * (omega * r * c / 2.0).sqrt();
         [
             [z.cosh(), -r * z.sinh() / z],
@@ -5849,6 +5978,107 @@ mod tests {
             "the full-stack adiabatic response mismatches:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// A same-zone fin whose outermost kept layer is massless must discard
+    /// that layer's dead-end cut-side resistance instead of folding it onto
+    /// the live zone-facing or inter-node edge, so both material and
+    /// precomputed paths hold the full-stack EnergyPlus `Adiabatic` diurnal
+    /// admittance within the 0.8 percent / 1.0 degree acceptance bound.
+    #[test]
+    fn same_zone_leading_massless_layer_matches_the_full_adiabatic_stack() {
+        let caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap();
+        let area = 100.0;
+        let r_film = 1.0 / 3.076;
+
+        let cases: &[(&str, &[(f64, f64)])] = &[
+            (
+                "3-layer leading massless (1 capacitor)",
+                &[(1.0, 1000.0), (2.0, 0.0), (1.0, 1000.0)],
+            ),
+            (
+                "5-layer leading massless (2 capacitors)",
+                &[
+                    (1.0, 1000.0),
+                    (1.0, 1000.0),
+                    (2.0, 0.0),
+                    (1.0, 1000.0),
+                    (1.0, 1000.0),
+                ],
+            ),
+        ];
+
+        for &(case_name, full_stack) in cases {
+            let material_layers: Vec<LayerInput> = full_stack
+                .iter()
+                .map(|&(r, c)| {
+                    // thickness = r * 0.1, k = 0.1 => R = r;
+                    // density * cp * thickness = c => density = c / (1000 * thickness)
+                    let thickness = r * 0.1;
+                    let density = if c == 0.0 {
+                        0.0
+                    } else {
+                        c / (1000.0 * thickness)
+                    };
+                    let cp = if c == 0.0 { 0.0 } else { 1000.0 };
+                    make_layer(thickness, 0.1, density, cp, 0.0)
+                })
+                .collect();
+            let mut material =
+                make_boundary(area, 0, ExteriorTarget::Zone(0), material_layers, 2.5);
+            material.r_film_interior_m2_k_w = r_film;
+
+            let precomputed_layers: Vec<PrecomputedRCLayer> = full_stack
+                .iter()
+                .map(|&(r, c)| PrecomputedRCLayer {
+                    resistance_m2_k_w: r,
+                    capacitance_kj_m2_k: c / 1000.0,
+                })
+                .collect();
+            let mut precomputed = make_precomputed_boundary(
+                area,
+                0,
+                ExteriorTarget::Zone(0),
+                precomputed_layers,
+                2.5,
+            );
+            precomputed.r_film_interior_m2_k_w = r_film;
+
+            let exact = exact_adiabatic_admittance(full_stack, r_film, DIURNAL_OMEGA);
+
+            for (path_label, bd) in [("material", &material), ("precomputed", &precomputed)] {
+                let (rc, diag) = assemble_building_rc(
+                    std::slice::from_ref(bd),
+                    1,
+                    &caps,
+                    InteriorLwrMethod::ScriptF,
+                )
+                .expect("the leading-massless fin assembles");
+                assert!(
+                    (diag.boundaries[0].r_inner_half_m2_k_w.unwrap() - 0.5).abs() < 1e-12,
+                    "{case_name} ({path_label}): zone-facing material resistance must be 0.5, got {:?}",
+                    diag.boundaries[0].r_inner_half_m2_k_w
+                );
+
+                let network = network_fin_admittance(&rc, area, r_film, r_film, DIURNAL_OMEGA);
+                let k_err = (network.norm() / exact.norm() - 1.0).abs() * 100.0;
+                let phase_err = (network.arg() - exact.arg()).abs().to_degrees();
+                assert!(
+                    k_err <= 0.8 && phase_err <= 1.0,
+                    "{case_name} ({path_label}): full-stack Adiabatic mismatch \
+                     (kappa_24h error {k_err:.3} percent, phase error {phase_err:.3} deg; \
+                     bounds 0.8 percent / 1.0 deg)"
+                );
+            }
+        }
     }
 
     // ── Framing factor parallel-path tests ─────────────────────────
