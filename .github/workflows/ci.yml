@@ -30,7 +30,7 @@ jobs:
   # floor and runner spin-up on every push. The magic-config guard joins them
   # so the Makefile target and CI run the same check.
   static-checks:
-    name: "static checks (docs, version, magic config)"
+    name: "static checks"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

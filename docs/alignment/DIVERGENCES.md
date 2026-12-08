@@ -1569,7 +1569,13 @@ the references' differing scopes.
   `Adjacent Rim Joist`) and a door attached to a party wall to the
   `Door` row (or `Garage Door` for a garage party wall), never to the
   same-zone `Indoor Furniture` mass the flattened pair would otherwise
-  select. The skylight's conditioned-seating rule consequently reads
+  select. Name resolution and construction lookup are separate steps:
+  the shipped defaults carry no `Adjacent Garage Wall` rows in
+  `Envelope Boundary Types.csv` or `Envelope Materials.csv`, so a
+  garage party wall against the shipped defaults fails closed, naming
+  the boundary and `Adjacent Garage Wall`, and resolves only when an
+  overlay supplies the backing construction and material rows. The
+  skylight's conditioned-seating rule consequently reads
   the REWRITTEN adjacency: its comment lists only the labels the OS-HPXML
   list holds that survive the rewrite as conditioned, and no Adjacent
   survives to it (the parse_boundaries invariant).
@@ -1597,7 +1603,11 @@ the references' differing scopes.
   by `crates/hares-input/tests/hpxml_parity.rs` (party surfaces, same-label
   surfaces, and party-wall doors) and by
   `crates/hares-core/tests/resolved_model.rs` (the assembled capacitance
-  the party constructions produce).
+  the party constructions produce). The fail-closed garage boundary is
+  pinned by `crates/hares-core/src/dwelling/conversions.rs`'s
+  `garage_party_wall_fails_closed_without_backing_rows` and
+  `garage_party_wall_resolves_with_backing_rows`.
+
 ## D-034: Schedule addressing is cyclic past the table's span
 
 - **Quantity:** the environment's schedule table read past the table's own

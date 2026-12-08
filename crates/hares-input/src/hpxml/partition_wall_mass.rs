@@ -207,7 +207,8 @@ fn parse_finish_thickness_m(node: Option<&XmlNode>) -> Result<Option<f64>, Hpxml
             return Err(HpxmlError::Parse(
                 format!(
                     "PartitionWallMass/InteriorFinish/Thickness has unknown unit '{unit}'; \
-                     expected one of in, inch, inches, mm, cm, m, ft"
+                     expected one of in, inch, inches, mm, millimeter, millimeters, cm, \
+                     centimeter, centimeters, m, meter, meters, ft, feet"
                 )
                 .into(),
             ));
@@ -296,9 +297,16 @@ mod tests {
             ("0.5", "inch", 0.5 * 0.0254),
             ("0.5", "inches", 0.5 * 0.0254),
             ("12.7", "mm", 12.7e-3),
+            ("12.7", "millimeter", 12.7e-3),
+            ("12.7", "millimeters", 12.7e-3),
             ("1.27", "cm", 1.27e-2),
+            ("1.27", "centimeter", 1.27e-2),
+            ("1.27", "centimeters", 1.27e-2),
             ("0.0127", "m", 0.0127),
+            ("0.0127", "meter", 0.0127),
+            ("0.0127", "meters", 0.0127),
             ("0.041666666666666664", "ft", 0.0127),
+            ("0.041666666666666664", "feet", 0.0127),
         ] {
             let parsed = parse_finish_thickness_m(Some(&with_units("Thickness", text, units)))
                 .expect("thickness parses");

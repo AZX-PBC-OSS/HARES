@@ -3,14 +3,17 @@
 
 This is a static repository check, not a runtime test. The ledger's backtick-
 quoted lowercase names identify golden manifests under tests/fixtures/golden.
-A renamed fixture or stale ledger entry fails with the missing manifest path.
+A renamed fixture or stale ledger entry fails with the missing manifest path,
+and a manifest whose stem the ledger grammar does not recognize fails closed
+so a new bare-named golden cannot land unregistered.
 
 Usage::
 
     check_numeric_changes.py              check this repository
     check_numeric_changes.py <root>       check the tree at <root>
-    check_numeric_changes.py --self-test  prove a bare fleet name is checked
-                                          and a missing manifest is rejected
+    check_numeric_changes.py --self-test  prove the bare-name, missing-manifest,
+                                          unrecognized-manifest, and section-
+                                          boundary contracts
 """
 
 from __future__ import annotations
@@ -21,37 +24,59 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from typing import Final
 
-SECTION = "## Numeric changes"
-GOLDEN_SUFFIXES = ("_900s", "_3600s", "_hourly", "_300s", "_dst")
-UNSUFFIXED_GOLDENS = {"resstock_2025_fleet", "fleet_mixed_offset"}
+SECTION: Final[str] = "## Numeric changes"
+GOLDEN_SUFFIXES: Final[tuple[str, ...]] = ("_900s", "_3600s", "_hourly", "_300s", "_dst")
+# Bare-named goldens carry no suffix the grammar can key on, so each is
+# registered here; the on-disk manifest check keeps the set honest.
+UNSUFFIXED_GOLDENS: Final[frozenset[str]] = frozenset(
+    {"resstock_2025_fleet", "fleet_mixed_offset", "economizer_shoulder_season"}
+)
+_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9_]+")
+_INLINE_CODE_RE: Final[re.Pattern[str]] = re.compile(r"`([^`\n]+)`")
 
 
 def fail(message: str) -> None:
     print(f"FAIL: {message}", file=sys.stderr)
 
 
+def is_golden_name(name: str) -> bool:
+    """Whether ``name`` is a golden manifest stem the ledger grammar recognizes."""
+    return bool(_NAME_RE.fullmatch(name)) and (
+        name.endswith(GOLDEN_SUFFIXES) or name in UNSUFFIXED_GOLDENS
+    )
+
+
+def _ledger_section(docs: str) -> str:
+    """The ``## Numeric changes`` body, ending at the next level-2 heading."""
+    lines = docs.splitlines()
+    try:
+        start = next(i for i, line in enumerate(lines) if line.rstrip() == SECTION)
+    except StopIteration:
+        raise ValueError(f"docs/python.md carries no {SECTION!r} section") from None
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")),
+        len(lines),
+    )
+    return "\n".join(lines[start + 1 : end])
+
+
 def named_goldens(docs: str) -> list[str]:
     """Return the unique golden names mentioned in the numeric-change ledger."""
-    start = docs.find(SECTION)
-    if start < 0:
-        raise ValueError(f"docs/python.md carries no {SECTION!r} section")
-
     names = []
-    for part in docs[start:].split("`"):
-        part = part.strip()
-        if re.fullmatch(r"[a-z0-9_]+", part) and (
-            part.endswith(GOLDEN_SUFFIXES) or part in UNSUFFIXED_GOLDENS
-        ):
-            names.append(part)
+    for match in _INLINE_CODE_RE.finditer(_ledger_section(docs)):
+        name = match.group(1).strip()
+        if is_golden_name(name):
+            names.append(name)
     return list(dict.fromkeys(names))
 
 
 def check(root: Path) -> bool:
-    """Check the ledger at root, naming every referenced manifest that is absent."""
+    """Check the ledger at root, naming every missing or unregistered manifest."""
     docs_path = root / "docs" / "python.md"
     try:
-        names = named_goldens(docs_path.read_text())
+        names = named_goldens(docs_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         fail(str(error))
         return False
@@ -59,14 +84,24 @@ def check(root: Path) -> bool:
         fail(f"{docs_path} names no golden manifests in its {SECTION!r} section")
         return False
 
-    missing = []
+    failures = []
+    golden_dir = root / "tests" / "fixtures" / "golden"
     for name in names:
-        manifest = root / "tests" / "fixtures" / "golden" / f"{name}.toml"
+        manifest = golden_dir / f"{name}.toml"
         if not manifest.is_file():
-            missing.append(manifest)
-    for manifest in missing:
-        fail(f"the numeric-change ledger names a missing golden manifest: {manifest}")
-    if missing:
+            failures.append(
+                f"the numeric-change ledger names a missing golden manifest: {manifest}"
+            )
+    for manifest in sorted(golden_dir.glob("*.toml")):
+        if not is_golden_name(manifest.stem):
+            failures.append(
+                f"golden manifest {manifest} is not recognized by the ledger "
+                "grammar; register its bare name in UNSUFFIXED_GOLDENS or give "
+                "it a golden suffix"
+            )
+    for failure in failures:
+        fail(failure)
+    if failures:
         return False
 
     print(f"OK: all {len(names)} golden manifests named by the numeric-change ledger exist")
@@ -81,36 +116,95 @@ def check_quietly(root: Path) -> tuple[bool, str]:
     return ok, stderr.getvalue()
 
 
-def self_test() -> bool:
-    """A complete ledger passes; removing its bare-named fleet manifest fails."""
-    with tempfile.TemporaryDirectory(prefix="numeric-changes-selftest-") as tmp:
-        root = Path(tmp)
-        (root / "docs").mkdir()
-        (root / "docs" / "python.md").write_text(
-            "## Numeric changes\n\nRe-captured: `fleet_mixed_offset`, "
-            "`resstock_2025_fleet`, and `full_year_hourly`.\n"
-        )
-        golden = root / "tests" / "fixtures" / "golden"
-        golden.mkdir(parents=True)
-        for name in ("fleet_mixed_offset", "resstock_2025_fleet", "full_year_hourly"):
-            (golden / f"{name}.toml").touch()
+def _write_fixture(root: Path, docs: str, manifests: tuple[str, ...]) -> None:
+    """A minimal docs/python.md ledger plus golden manifests at ``root``."""
+    (root / "docs").mkdir(parents=True)
+    (root / "docs" / "python.md").write_text(docs, encoding="utf-8")
+    golden = root / "tests" / "fixtures" / "golden"
+    golden.mkdir(parents=True)
+    for name in manifests:
+        (golden / f"{name}.toml").touch()
 
-        ok, errors = check_quietly(root)
+
+def self_test() -> bool:
+    """Prove the ledger grammar, manifest coverage, and section scoping."""
+    with tempfile.TemporaryDirectory(prefix="numeric-changes-selftest-") as tmp:
+        base = Path(tmp)
+
+        complete = base / "complete"
+        _write_fixture(
+            complete,
+            "## Numeric changes\n\nRe-captured: `fleet_mixed_offset`, "
+            "`resstock_2025_fleet`, `economizer_shoulder_season`, and "
+            "`full_year_hourly`.\n",
+            (
+                "fleet_mixed_offset",
+                "resstock_2025_fleet",
+                "economizer_shoulder_season",
+                "full_year_hourly",
+            ),
+        )
+        ok, errors = check_quietly(complete)
         if not ok:
             fail(f"self-test: the complete ledger must pass; stderr:\n{errors}")
             return False
 
-        missing = golden / "fleet_mixed_offset.toml"
-        missing.unlink()
-        ok, errors = check_quietly(root)
-        if ok or str(missing) not in errors:
+        missing = base / "missing"
+        _write_fixture(
+            missing,
+            "## Numeric changes\n\nRe-captured: `full_year_hourly` and "
+            "`economizer_shoulder_season`.\n",
+            ("full_year_hourly",),
+        )
+        ok, errors = check_quietly(missing)
+        absent = (
+            missing
+            / "tests"
+            / "fixtures"
+            / "golden"
+            / "economizer_shoulder_season.toml"
+        )
+        if ok or str(absent) not in errors:
             fail(
-                "self-test: removing fleet_mixed_offset.toml must fail and name "
+                "self-test: omitting economizer_shoulder_season.toml must fail and name "
                 f"the missing manifest; stderr:\n{errors}"
             )
             return False
 
-    print("OK: self-test passed (bare fleet names are checked and missing manifests fail)")
+        unregistered = base / "unregistered"
+        _write_fixture(
+            unregistered,
+            "## Numeric changes\n\nRe-captured: `full_year_hourly`.\n",
+            ("full_year_hourly", "mystery_golden"),
+        )
+        ok, errors = check_quietly(unregistered)
+        stray = unregistered / "tests" / "fixtures" / "golden" / "mystery_golden.toml"
+        if ok or str(stray) not in errors:
+            fail(
+                "self-test: an unrecognized bare-named manifest must fail closed "
+                f"and name it; stderr:\n{errors}"
+            )
+            return False
+
+        bounded = base / "bounded"
+        _write_fixture(
+            bounded,
+            "## Numeric changes\n\nRe-captured: `full_year_hourly`.\n\n"
+            "## Appendix\n\nAn unrelated note mentions `not_a_golden_900s`.\n",
+            ("full_year_hourly",),
+        )
+        ok, errors = check_quietly(bounded)
+        if not ok:
+            fail(
+                "self-test: a token after the next heading must be ignored; "
+                f"stderr:\n{errors}"
+            )
+            return False
+
+    print(
+        "OK: self-test passed (bare names are checked, missing and unrecognized "
+        "manifests fail, and later sections are ignored)"
+    )
     return True
 
 

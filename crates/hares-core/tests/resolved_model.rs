@@ -1108,11 +1108,48 @@ impl tracing::Subscriber for BoundaryWarnCounter {
     }
 }
 
+/// A zero-sized subscriber that keeps every WARN callsite enabled for the
+/// whole test binary. `boundary_warn_log_count` installs its per-test counter
+/// with `set_default`, but a sibling test thread that registers the shared
+/// `tracing::warn!` callsite first would otherwise cache `Interest::never()`
+/// from the absent global subscriber and silence the counter.
+struct GlobalWarnInterest;
+
+impl tracing::Subscriber for GlobalWarnInterest {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// Install `GlobalWarnInterest` once, then rebuild the callsite interest cache
+/// so a WARN callsite registered before the global subscriber existed is
+/// re-enabled rather than staying cached as disabled.
+fn ensure_global_warn_interest() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        tracing::subscriber::set_global_default(GlobalWarnInterest)
+            .expect("resolved_model installs its global WARN subscriber once");
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
 /// Count the WARN events naming `boundary_id` while `xml`'s boundary inputs
 /// are resolved through the real conversion path.
 fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
     use std::sync::Arc;
 
+    ensure_global_warn_interest();
     let subscriber = Arc::new(BoundaryWarnCounter {
         boundary_id,
         count: std::sync::atomic::AtomicUsize::new(0),

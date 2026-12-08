@@ -1,7 +1,7 @@
 //! The committed fixture corpus parses through the production HPXML entry
-//! point and assembles its envelope through the real conversion path. Every
-//! committed document that the parser accepts resolves its boundary inputs,
-//! so a party-surface or partition-wall change that breaks one document
+//! point and resolves its envelope boundary inputs through the real conversion
+//! path. Every committed document that the parser accepts resolves its boundary
+//! inputs, so a party-surface or partition-wall change that breaks one document
 //! cannot ship while the per-fixture oracles stay green.
 
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ fn project_root() -> PathBuf {
 /// windows carry no U-factor, so the parser has to fail closed rather than
 /// let the conversion invent a resistance.
 #[test]
-fn committed_fixtures_assemble_their_envelope() {
+fn committed_fixtures_resolve_their_envelope_boundary_inputs() {
     let root = project_root();
     let mut fixtures = Vec::new();
     collect_xml_fixtures(&root.join("tests/fixtures"), &mut fixtures);
@@ -76,8 +76,8 @@ fn committed_fixtures_assemble_their_envelope() {
     }
     assert!(
         failures.is_empty(),
-        "every committed fixture must parse and assemble its envelope except the \
-         documented fail-closed case:\n{}",
+        "every committed fixture must parse and resolve its envelope boundary inputs except \
+         the documented fail-closed case:\n{}",
         failures.join("\n")
     );
 }

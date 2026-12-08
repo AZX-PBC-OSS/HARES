@@ -1,4 +1,5 @@
-//! OCHRE parity tests for HPXML config extraction.
+//! OCHRE parity and regression tests for HPXML extraction, party surfaces,
+//! partition mass, and zone lifecycle.
 //!
 //! Testable coverage against the current HARES implementation:
 //! - number_of_speeds derivation from CompressorType (variable/single stage)
