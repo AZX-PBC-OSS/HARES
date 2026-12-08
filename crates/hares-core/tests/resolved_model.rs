@@ -992,10 +992,12 @@ fn multifamily_party_surface_assembly_capacitance() {
     assert!((full_kj_m2k("Floor2") - 3.706_094_118).abs() < 1e-6);
 }
 
-/// The CMU multifamily fixture's party walls and attached door take the
-/// adjacent constructions: the CMU stack's full mass is wired at half for
-/// the wall, the party floor keeps its floor-covering half, and the party
-/// door takes the Door row.
+/// The CMU multifamily fixture's party walls take the adjacent construction
+/// through the real assembly: the CMU stack's full mass is wired at half for
+/// the wall, the party floor keeps its floor-covering half, the party door
+/// attached to Wall3 is skipped (EnergyPlus prohibits subsurfaces on
+/// adiabatic surfaces), so Door1 is absent from the assembled network and
+/// Wall3 keeps its full gross area.
 #[test]
 fn resstock_cmu_party_surface_assembly_capacitance() {
     let path = project_root().join("tests/fixtures/resstock/2025.1/bldg0162486/home.xml");
@@ -1016,6 +1018,18 @@ fn resstock_cmu_party_surface_assembly_capacitance() {
         );
     }
 
+    let wall3 = capacitance_of(&caps, "Wall3");
+    assert!(
+        (wall3.area_m2 - hares_physics::units::area_ft2_to_m2(201.2)).abs() < 1e-6,
+        "Wall3 must keep its full gross area (201.2 ft2) with the party door \
+         skipped, got {} m2",
+        wall3.area_m2
+    );
+    assert!(
+        !caps.iter().any(|c| c.id == "Door1"),
+        "the party door attached to Wall3 must be absent from the assembled network"
+    );
+
     let floor = capacitance_of(&caps, "Floor1");
     assert!(
         (floor.full_kj_m2k - 5.686_386_471).abs() < 1e-6,
@@ -1026,18 +1040,6 @@ fn resstock_cmu_party_surface_assembly_capacitance() {
         (floor.wired_kj_m2k - 0.926_825_745).abs() < 1e-6,
         "Floor1's wired mass must be the floor-covering half, got {}",
         floor.wired_kj_m2k
-    );
-
-    let door = capacitance_of(&caps, "Door1");
-    assert!(
-        (door.full_kj_m2k - 27.699_597_59).abs() < 1e-6,
-        "Door1's full stack must be the Door row, got {}",
-        door.full_kj_m2k
-    );
-    assert!(
-        (door.wired_kj_m2k - 13.849_798_795).abs() < 1e-6,
-        "Door1's wired mass must be the party door's half, got {}",
-        door.wired_kj_m2k
     );
 }
 

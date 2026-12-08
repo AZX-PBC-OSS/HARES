@@ -1035,7 +1035,10 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         None => None,
     };
 
-    let (mut boundaries, pitch_absent_ids) = parse_boundaries(details, &mut parse_warnings)?;
+    let parsed = parse_boundaries(details, &mut parse_warnings)?;
+    let mut boundaries = parsed.boundaries;
+    let door_attachments = parsed.door_attachments;
+    let pitch_absent_ids = parsed.pitch_absent_ids;
     let windows = parse_windows(details, &mut boundaries)?;
     let skylights = parse_skylights(details, &mut boundaries)?;
 
@@ -1054,22 +1057,13 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 *boundary_reductions.entry(roof_id.clone()).or_default() += skylight.area_m2;
             }
         }
-        // Doors also have AttachedToWall in HPXML.
-        if let Some(enclosure) = details.child(&ENCLOSURE)
-            && let Some(doors) = enclosure.child(&DOORS)
-        {
-            for door in doors.children_named(&DOOR) {
-                if let Some(wall_id) = door
-                    .child(&ATTACHED_TO_WALL)
-                    .and_then(|n| n.attrs.get("idref"))
-                {
-                    let area =
-                        parse_value_with_units(door.child(&AREA), ValueKind::Area)?.unwrap_or(0.0);
-                    if area > 0.0 {
-                        *boundary_reductions.entry(wall_id.clone()).or_default() += area;
-                    }
-                }
-            }
+        // Doors: only the doors parse_boundaries kept are attached to their
+        // parent walls; a door skipped as an adiabatic-party subsurface
+        // never subtracts area from the wall it would pierce.
+        for attachment in &door_attachments {
+            *boundary_reductions
+                .entry(attachment.wall_id.clone())
+                .or_default() += attachment.area_m2;
         }
         for bd in &mut boundaries {
             if let Some(&reduction) = boundary_reductions.get(&bd.id) {
@@ -1562,9 +1556,10 @@ fn parse_hvac_setpoints(
 fn parse_boundaries(
     details: &XmlNode,
     _parse_warnings: &mut Vec<Warning>,
-) -> Result<(Vec<Boundary>, Vec<String>), HpxmlError> {
+) -> Result<ParsedBoundaries, HpxmlError> {
     let mut out = Vec::new();
     let mut pitch_absent_ids = Vec::new();
+    let mut door_attachments = Vec::new();
     let boundary_specs = [
         (&WALLS, &WALL, BoundaryType::Wall),
         (&ROOFS, &ROOF, BoundaryType::Roof),
@@ -1586,7 +1581,13 @@ fn parse_boundaries(
 
     let enclosure = match details.child(&ENCLOSURE) {
         Some(node) => node,
-        None => return Ok((out, pitch_absent_ids)),
+        None => {
+            return Ok(ParsedBoundaries {
+                boundaries: out,
+                door_attachments,
+                pitch_absent_ids,
+            });
+        }
     };
 
     for (container, item_name, boundary_type) in boundary_specs {
@@ -1601,16 +1602,23 @@ fn parse_boundaries(
         }
     }
 
-    // A subsurface (door) inherits the zones of the wall it is attached to:
-    // OS-HPXML gives a subsurface its parent surface's outside boundary
-    // condition (hpxml.rb subsurface handling, `OutsideBoundaryCondition`
-    // from AttachedToWall), so an exterior adjacency the door does not state
-    // is derived from the wall, never defaulted to Outdoor. An attached
-    // wall the boundary list does not hold is an error naming both ids.
-    // The derivation is recorded as a parse warning naming the door and the
-    // wall it was taken from.
-    // Windows inherit the same way, from their own parse pass (their
-    // boundary entries join the list after this block); see
+    // A door attached to an adiabatic party wall (both its sides naming the
+    // same modelled zone) is skipped: EnergyPlus prohibits subsurfaces on
+    // adiabatic surfaces (SurfaceGeometry.cc:5246, 5661), and OS-HPXML v1.12.0
+    // (hpxml.rb delete_adiabatic_subsurfaces, :1995-2008) and OCHRE
+    // (hpxml.py:109-133) drop such subsurfaces before parent area
+    // subtraction. The skip runs in this post-wall pass, so the party
+    // parent's zones are final and the door never subtracts area from the
+    // wall it would otherwise pierce.
+    // Every other attached door inherits the zones of the wall it is
+    // attached to: OS-HPXML gives a subsurface its parent surface's outside
+    // boundary condition (hpxml.rb subsurface handling,
+    // `OutsideBoundaryCondition` from AttachedToWall), so an exterior
+    // adjacency the door does not state is derived from the wall, never
+    // defaulted to Outdoor. An attached wall the boundary list does not
+    // hold is an error naming both ids.
+    // Windows follow the same skip-and-inherit rules, from their own parse
+    // pass (their boundary entries join the list after this block); see
     // `inherit_subsurface_interior_zone`. Skylights follow the skylight
     // rule in their own parse pass (`skylight_interior_zone`): the
     // conditioned space their attached roof or floor names, failing when
@@ -1634,6 +1642,16 @@ fn parse_boundaries(
                              the door's zones cannot be derived from it",
                 });
             };
+            if is_adiabatic_party_parent(wall) {
+                tracing::debug!(
+                    subsurface = %door_id,
+                    parent_wall = %wall_id,
+                    kind = "door",
+                    "subsurface skipped: its parent wall is an adiabatic party surface"
+                );
+                out.retain(|bd| !(bd.boundary_type == BoundaryType::Door && bd.id == door_id));
+                continue;
+            }
             let (wall_interior, wall_exterior) =
                 (wall.interior_zone.clone(), wall.exterior_zone.clone());
             let Some(bd) = out
@@ -1663,9 +1681,9 @@ fn parse_boundaries(
                      parent surface's boundary condition, as OS-HPXML does)"
                 );
             }
-            // A door attached to a party wall inherits the wall's rewritten
-            // same-zone pair: its construction is the party door row, not the
-            // standard exterior door.
+            // The door's own stated zones (or the wall pair it inherited)
+            // decide its construction: a same-zone pair takes the party door
+            // row, not the standard exterior door.
             if bd.lut_boundary_name.is_none()
                 && let Some(name) = door_lut_name(
                     &bd.boundary_type,
@@ -1675,10 +1693,46 @@ fn parse_boundaries(
             {
                 bd.lut_boundary_name = Some(name);
             }
+            door_attachments.push(DoorAttachment {
+                wall_id,
+                area_m2: bd.area_m2,
+            });
         }
     }
 
-    Ok((out, pitch_absent_ids))
+    Ok(ParsedBoundaries {
+        boundaries: out,
+        door_attachments,
+        pitch_absent_ids,
+    })
+}
+
+/// What a boundary parse produces: the parsed boundaries, the kept doors'
+/// parent attachments for gross-area subtraction, and the ids of roofs
+/// whose Pitch was absent.
+struct ParsedBoundaries {
+    boundaries: Vec<Boundary>,
+    door_attachments: Vec<DoorAttachment>,
+    pitch_absent_ids: Vec<String>,
+}
+
+/// Whether a parsed boundary is an adiabatic party parent: both its sides
+/// name the same zone, the pair `rewrite_adjacent_zone_pair` leaves a party
+/// surface with. Equal sides carry no temperature difference, so a
+/// subsurface on them is prohibited whatever zone the pair names. This is
+/// the adiabatic question, not the narrower construction-row question
+/// `adiabatic_party_zone` answers (opaque surfaces, modelled shared zone).
+fn is_adiabatic_party_parent(bd: &Boundary) -> bool {
+    bd.interior_zone.is_some() && bd.interior_zone == bd.exterior_zone
+}
+
+/// A kept door attached to its parent wall, reported by `parse_boundaries`
+/// so the parent wall's gross-area subtraction has one source of truth: the
+/// same pass that decides which doors stay in the model records the areas
+/// to subtract.
+struct DoorAttachment {
+    wall_id: String,
+    area_m2: f64,
 }
 
 /// A subsurface's interior zone when it states none: its attached parent
@@ -1701,19 +1755,18 @@ pub(crate) fn inherit_subsurface_interior_zone(
     let Some(wall_id) = attached_id else {
         return Ok(interior_zone);
     };
-    if interior_zone.is_some() {
-        return Ok(interior_zone);
-    }
     let Some(wall) = boundaries.iter().find(|bd| bd.id == wall_id) else {
         return Err(HpxmlError::Parse(
             format!(
                 "{subsurface_kind} '{subsurface_id}': its AttachedToWall idref \
-                 '{wall_id}' matches no parsed boundary, so the subsurface's \
-                 interior zone cannot be derived from it"
+                 '{wall_id}' matches no parsed boundary"
             )
             .into(),
         ));
     };
+    if interior_zone.is_some() {
+        return Ok(interior_zone);
+    }
     if wall.interior_zone.is_none() {
         return Err(HpxmlError::Parse(
             format!(
@@ -1831,6 +1884,23 @@ fn parse_windows(
 
         let (window_interior, window_exterior) =
             rewrite_adjacent_zone_pair(window_interior, window_exterior);
+
+        // A window attached to an adiabatic party wall is skipped, exactly
+        // like a party door (see the door pass in `parse_boundaries`):
+        // EnergyPlus prohibits subsurfaces on adiabatic surfaces, and
+        // OS-HPXML and OCHRE drop them before parent area subtraction.
+        if let Some(wall_id) = attached_to_wall_id.as_deref()
+            && let Some(wall) = boundaries.iter().find(|bd| bd.id == wall_id)
+            && is_adiabatic_party_parent(wall)
+        {
+            tracing::debug!(
+                subsurface = %id,
+                parent_wall = %wall_id,
+                kind = "window",
+                "subsurface skipped: its parent wall is an adiabatic party surface"
+            );
+            continue;
+        }
 
         // The subsurface's interior zone derives from its attached wall when
         // it states none (the OS-HPXML subsurface rule).
@@ -4727,6 +4797,39 @@ mod tests {
         assert!(
             shown.contains("Window1") && shown.contains("WallN"),
             "the error names the window and the missing wall: {shown}"
+        );
+    }
+
+    /// A window's own interior adjacency does not make a dangling parent
+    /// reference valid: AttachedToWall must still name a parsed boundary.
+    #[test]
+    fn window_with_explicit_adjacency_and_dangling_wall_fails_closed() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let with_adjacency = base.replacen(
+            "<SystemIdentifier id='Window1'/>\n            <Area>108.0</Area>",
+            "<SystemIdentifier id='Window1'/>\n            \
+             <InteriorAdjacentTo>living space</InteriorAdjacentTo>\n            \
+             <Area>108.0</Area>",
+            1,
+        );
+        assert_ne!(with_adjacency, base);
+        let dangling = with_adjacency.replacen(
+            "<AttachedToWall idref='Wall1'/>\n          </Window>",
+            "<AttachedToWall idref='WallN'/>\n          </Window>",
+            1,
+        );
+        assert_ne!(dangling, with_adjacency);
+
+        let err = crate::hpxml::parse_hpxml_str(&dangling)
+            .expect_err("an explicit interior zone must not excuse a dangling parent");
+        assert!(
+            matches!(err, HpxmlError::Parse(_)),
+            "a dangling window parent must be a typed Parse error: {err}"
+        );
+        let shown = err.to_string();
+        assert!(
+            shown.contains("Window1") && shown.contains("WallN"),
+            "the error names the window and missing wall: {shown}"
         );
     }
 

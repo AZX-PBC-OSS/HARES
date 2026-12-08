@@ -2853,25 +2853,92 @@ fn same_label_conditioned_garage_and_roof_surfaces_resolve_to_adjacent_construct
     }
 }
 
-/// A door attached to a party wall is a party door: it takes the Door row,
-/// not the same-zone furniture row.
+/// Every committed ResStock fixture's party-wall doors are skipped: a door
+/// whose AttachedToWall parent is an adiabatic party wall never enters the
+/// parsed boundaries, while every attached door on a non-party wall stays.
 #[test]
-fn party_wall_doors_resolve_to_the_door_construction() {
-    let defaults = repo_defaults();
-    for bldg_id in ["bldg0000004", "bldg0019694", "bldg0162486"] {
+fn committed_resstock_party_wall_doors_are_skipped() {
+    let resstock_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("resstock");
+    let mut fixtures = Vec::new();
+    collect_xml_fixtures(&resstock_root, &mut fixtures);
+    let mut skipped = Vec::new();
+    for path in fixtures {
+        let xml = std::fs::read_to_string(&path).expect("the fixture reads");
+        let building = parse_building(&xml).expect("the fixture parses");
+        let party_walls: std::collections::HashSet<String> = building
+            .boundaries
+            .iter()
+            .filter(|bd| {
+                bd.boundary_type == hares_input::hpxml::building::BoundaryType::Wall
+                    && bd.interior_zone.is_some()
+                    && bd.interior_zone == bd.exterior_zone
+            })
+            .map(|bd| bd.id.clone())
+            .collect();
+        for (door_id, wall_id) in attached_doors(&xml) {
+            let present = building.boundaries.iter().any(|bd| bd.id == door_id);
+            if party_walls.contains(&wall_id) {
+                assert!(
+                    !present,
+                    "{path:?}: door {door_id} is attached to the adiabatic \
+                     party wall {wall_id} and must be skipped"
+                );
+                skipped.push((path.clone(), door_id));
+            } else {
+                assert!(
+                    present,
+                    "{path:?}: door {door_id} is attached to the non-party \
+                     wall {wall_id} and must stay in the model"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        skipped.len(),
+        9,
+        "the committed corpus must still carry the nine party-wall doors this \
+         regression protects; the corpus changed and the count needs a look: \
+         {skipped:?}"
+    );
+}
+
+/// A party wall a party door is skipped from keeps its gross area: no door
+/// area is subtracted from a wall the door is dropped from.
+#[test]
+fn party_wall_keeps_its_gross_area_after_party_door_subtraction() {
+    for (bldg_id, area_ft2) in [
+        ("bldg0000004", 174.3),
+        ("bldg0019694", 201.2),
+        ("bldg0162486", 201.2),
+    ] {
         let xml = resstock_fixture_xml(bldg_id);
         let building = parse_building(&xml).expect("fixture parses");
-        assert_eq!(
-            resolved_boundary_name(&building, &defaults, "Door1").as_deref(),
-            Some("Door"),
-            "{bldg_id} Door1 is attached to a party wall and must resolve to Door"
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|bd| bd.id == "Wall3")
+            .unwrap_or_else(|| panic!("{bldg_id} declares Wall3"));
+        let expected = hares_physics::units::area_ft2_to_m2(area_ft2);
+        assert!(
+            (wall.area_m2 - expected).abs() < 1e-6,
+            "{bldg_id} Wall3 must keep its full gross area ({area_ft2} ft2), got {} m2",
+            wall.area_m2
         );
     }
 }
 
-/// A door attached to a garage party wall takes the Garage Door row.
+/// A door attached to an adiabatic garage party wall is skipped, and the
+/// wall keeps its gross area while still resolving to Adjacent Garage Wall
+/// (failing closed when no backing overlay rows exist).
 #[test]
-fn garage_party_wall_doors_resolve_to_the_garage_door_construction() {
+fn garage_party_wall_door_is_skipped_and_the_wall_keeps_its_gross_area() {
     let base = ochre_fixture_xml("base-enclosure-garage.xml");
     let anchor = "<SystemIdentifier id='Wall1'/>\n            \
                   <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            \
@@ -2896,15 +2963,299 @@ fn garage_party_wall_doors_resolve_to_the_garage_door_construction() {
         Some("Adjacent Garage Wall"),
         "the garage party wall must resolve to Adjacent Garage Wall"
     );
+    assert!(
+        !building.boundaries.iter().any(|bd| bd.id == "Door2"),
+        "the door attached to the garage party wall must be skipped"
+    );
+    let wall = building
+        .boundaries
+        .iter()
+        .find(|bd| bd.id == "Wall1")
+        .expect("Wall1 stays in the model");
+    let expected = hares_physics::units::area_ft2_to_m2(560.0);
+    assert!(
+        (wall.area_m2 - expected).abs() < 1e-6,
+        "the garage party wall must keep its full gross area (560 ft2), got {} m2",
+        wall.area_m2
+    );
+}
+
+/// The (id, AttachedToWall idref) pairs of a fixture's raw door elements.
+fn attached_doors(xml: &str) -> Vec<(String, String)> {
+    xml.split("<Door>")
+        .skip(1)
+        .filter_map(|block| {
+            let block = &block[..block.find("</Door>")?];
+            let id = between(block, "<SystemIdentifier id='", "'/>")?;
+            let wall = between(block, "<AttachedToWall idref='", "'/>")?;
+            Some((id.to_string(), wall.to_string()))
+        })
+        .collect()
+}
+
+/// The text between the first `open` and the `close` that follows it.
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = start + text[start..].find(close)?;
+    Some(&text[start..end])
+}
+
+/// An ordinary attached door remains in the model and reduces its parent's
+/// area exactly once, alongside the parent's windows.
+#[test]
+fn exterior_attached_door_still_subtracts_its_area_once() {
+    let building = parse_building(&ochre_fixture_xml("base.xml")).expect("the fixture parses");
+    assert!(
+        building.boundaries.iter().any(|bd| bd.id == "Door1"
+            && bd.boundary_type == hares_input::hpxml::building::BoundaryType::Door),
+        "the exterior door stays in the model"
+    );
+    let wall = building
+        .boundaries
+        .iter()
+        .find(|bd| bd.id == "Wall1")
+        .expect("Wall1 stays in the model");
+    let expected = hares_physics::units::area_ft2_to_m2(1200.0 - 360.0 - 40.0);
+    assert!(
+        (wall.area_m2 - expected).abs() < 1e-6,
+        "Wall1 must lose 360 ft2 of windows and 40 ft2 of door exactly once, got {} m2",
+        wall.area_m2
+    );
+}
+
+/// A door whose AttachedToWall idref matches no parsed boundary fails the
+/// parse with a typed error naming the door: the fail-closed parent
+/// resolution survives the party-door skip.
+#[test]
+fn dangling_door_attached_wall_fails_the_parse() {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let anchor = "<SystemIdentifier id='Door1'/>\n            \
+                  <AttachedToWall idref='Wall1'/>";
     assert_eq!(
-        resolved_boundary_name(&building, &defaults, "Door2").as_deref(),
-        Some("Garage Door"),
-        "the door attached to the garage party wall must resolve to Garage Door"
+        base.matches(anchor).count(),
+        1,
+        "the door anchor must match exactly the attached door"
+    );
+    let edited = base.replacen(
+        anchor,
+        "<SystemIdentifier id='Door1'/>\n            \
+         <AttachedToWall idref='WallN'/>",
+        1,
+    );
+    let err =
+        parse_building(&edited).expect_err("a door's dangling AttachedToWall must fail the parse");
+    assert!(
+        matches!(err, hares_input::hpxml::HpxmlError::MissingField { .. }),
+        "a door's dangling parent must be a typed MissingField error: {err}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("Door1"), "the error must name the door: {msg}");
+}
+
+/// Move the multifamily fixture's first door and window to Wall2, whose
+/// exterior adjacency is the supplied HPXML party-location label.
+fn multifamily_with_party_subsurfaces(adjacent_to: &str) -> String {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let wall_anchor = "<SystemIdentifier id='Wall2'/>\n            \
+                       <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>";
+    let door_anchor = "<SystemIdentifier id='Door1'/>\n            \
+                       <AttachedToWall idref='Wall1'/>";
+    let window_anchor = "<FractionOperable>0.67</FractionOperable>\n            \
+                         <AttachedToWall idref='Wall1'/>";
+    assert_eq!(base.matches(wall_anchor).count(), 1);
+    assert_eq!(base.matches(door_anchor).count(), 1);
+    assert_eq!(base.matches(window_anchor).count(), 3);
+    base.replacen(
+        wall_anchor,
+        &format!(
+            "<SystemIdentifier id='Wall2'/>\n            \
+             <ExteriorAdjacentTo>{adjacent_to}</ExteriorAdjacentTo>"
+        ),
+        1,
+    )
+    .replacen(
+        door_anchor,
+        "<SystemIdentifier id='Door1'/>\n            \
+         <AttachedToWall idref='Wall2'/>",
+        1,
+    )
+    .replacen(
+        window_anchor,
+        "<FractionOperable>0.67</FractionOperable>\n            \
+         <AttachedToWall idref='Wall2'/>",
+        1,
+    )
+}
+
+/// Doors and windows attached to an adiabatic party wall are skipped for
+/// every HPXML adjacent-location label. Neither enters the parsed model or
+/// reduces the parent's gross area, while exterior-wall windows stay.
+#[test]
+fn party_wall_subsurfaces_are_skipped_for_all_adjacent_locations() {
+    for adjacent_to in [
+        "other housing unit",
+        "other heated space",
+        "other multifamily buffer space",
+    ] {
+        let edited = multifamily_with_party_subsurfaces(adjacent_to);
+        let building = parse_building(&edited)
+            .unwrap_or_else(|err| panic!("{adjacent_to} fixture parses: {err}"));
+
+        for id in ["Door1", "Window1"] {
+            assert!(
+                !building.boundaries.iter().any(|bd| bd.id == id),
+                "{id} on the {adjacent_to} party wall must enter no boundary"
+            );
+        }
+        assert!(
+            !building.windows.iter().any(|w| w.id == "Window1"),
+            "the window on the {adjacent_to} party wall must be skipped"
+        );
+        for id in ["Window2", "Window3"] {
+            assert!(
+                building.windows.iter().any(|w| w.id == id)
+                    && building.boundaries.iter().any(|bd| bd.id == id),
+                "{id} on the exterior wall must stay in the model"
+            );
+        }
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|bd| bd.id == "Wall2")
+            .expect("the party wall stays in the model");
+        let expected = hares_physics::units::area_ft2_to_m2(293.9);
+        assert!(
+            (wall.area_m2 - expected).abs() < 1e-6,
+            "the {adjacent_to} party wall must keep its gross area, got {} m2",
+            wall.area_m2
+        );
+    }
+}
+
+/// A no-op subscriber installed once per process so every DEBUG callsite
+/// registers an enabled interest: a callsite first evaluated with no
+/// subscriber anywhere caches a disabled interest, which would silence the
+/// thread-local recorder below even after `with_default` installs it.
+struct DebugCallsiteInterest;
+
+impl tracing::Subscriber for DebugCallsiteInterest {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// One captured event's fields.
+struct FieldCapture(Vec<(String, String)>);
+
+/// The fields of one DEBUG event.
+type EventFields = Vec<(String, String)>;
+
+/// Captures the key-value fields of every DEBUG event the parse emits, so
+/// a test can observe the structured skip event by its fields rather than
+/// its message wording.
+#[derive(Clone, Default)]
+struct DebugEventFields {
+    events: std::sync::Arc<std::sync::Mutex<Vec<EventFields>>>,
+}
+
+impl tracing::field::Visit for FieldCapture {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .push((field.name().to_string(), format!("{value:?}")));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.push((field.name().to_string(), value.to_string()));
+    }
+}
+
+impl tracing::Subscriber for DebugEventFields {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::DEBUG
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::DEBUG {
+            return;
+        }
+        let mut visitor = FieldCapture(Vec::new());
+        event.record(&mut visitor);
+        self.events
+            .lock()
+            .expect("the recorder lock")
+            .push(visitor.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// Parse through the real entry point while capturing structured DEBUG fields.
+fn parse_capturing_debug_events(xml: &str) -> (hares_input::Building, Vec<EventFields>) {
+    static CALLSITE_INTEREST: std::sync::Once = std::sync::Once::new();
+    CALLSITE_INTEREST.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(DebugCallsiteInterest);
+    });
+    let recorder = DebugEventFields::default();
+    let building = tracing::subscriber::with_default(recorder.clone(), || {
+        parse_building(xml).expect("the fixture parses")
+    });
+    let events = recorder.events.lock().expect("the recorder lock").clone();
+    (building, events)
+}
+
+fn has_skip_event(events: &[EventFields], subsurface: &str, parent_wall: &str, kind: &str) -> bool {
+    let has_field = |event: &EventFields, name: &str, value: &str| {
+        event.iter().any(|(field, v)| field == name && v == value)
+    };
+    events.iter().any(|event| {
+        has_field(event, "subsurface", subsurface)
+            && has_field(event, "parent_wall", parent_wall)
+            && has_field(event, "kind", kind)
+    })
+}
+
+/// Skipping either kind of party subsurface emits a structured DEBUG event
+/// carrying its id, parent wall id, and kind as key-value fields.
+#[test]
+fn skipping_party_subsurfaces_emits_structured_debug_events() {
+    let xml = resstock_fixture_xml("bldg0000004");
+    let (building, events) = parse_capturing_debug_events(&xml);
+    assert!(!building.boundaries.iter().any(|bd| bd.id == "Door1"));
+    assert!(
+        has_skip_event(&events, "Door1", "Wall3", "door"),
+        "the door skip event must carry its structured fields: {events:?}"
+    );
+
+    let xml = multifamily_with_party_subsurfaces("other heated space");
+    let (building, events) = parse_capturing_debug_events(&xml);
+    assert!(!building.windows.iter().any(|w| w.id == "Window1"));
+    assert!(
+        has_skip_event(&events, "Window1", "Wall2", "window"),
+        "the window skip event must carry its structured fields: {events:?}"
     );
 }
 
 /// A door that states its own same-zone adjacency needs no attached-wall
-/// inheritance to select the party door construction.
+/// inheritance to select the party door construction: `Door` in the
+/// conditioned space, `Garage Door` in a garage.
 #[test]
 fn explicitly_same_zone_door_resolves_to_the_door_construction() {
     let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
@@ -2912,20 +3263,27 @@ fn explicitly_same_zone_door_resolves_to_the_door_construction() {
                   <AttachedToWall idref='Wall1'/>\n            \
                   <Area>20.0</Area>";
     assert_eq!(base.matches(anchor).count(), 1);
-    let edited = base.replacen(
-        anchor,
-        "<SystemIdentifier id='Door1'/>\n            \
-         <InteriorAdjacentTo>living space</InteriorAdjacentTo>\n            \
-         <ExteriorAdjacentTo>living space</ExteriorAdjacentTo>\n            \
-         <Area>20.0</Area>",
-        1,
-    );
-    let building = parse_building(&edited).expect("the same-zone door parses");
+    let defaults = repo_defaults();
 
-    assert_eq!(
-        resolved_boundary_name(&building, &repo_defaults(), "Door1").as_deref(),
-        Some("Door")
-    );
+    for (zone_label, expected) in [("living space", "Door"), ("garage", "Garage Door")] {
+        let edited = base.replacen(
+            anchor,
+            &format!(
+                "<SystemIdentifier id='Door1'/>\n            \
+                 <InteriorAdjacentTo>{zone_label}</InteriorAdjacentTo>\n            \
+                 <ExteriorAdjacentTo>{zone_label}</ExteriorAdjacentTo>\n            \
+                 <Area>20.0</Area>"
+            ),
+            1,
+        );
+        let building = parse_building(&edited).expect("the same-zone door parses");
+
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, "Door1").as_deref(),
+            Some(expected),
+            "a door naming {zone_label} on both sides must resolve to {expected}"
+        );
+    }
 }
 
 /// An adiabatic party floor must declare its orientation: the floor and
