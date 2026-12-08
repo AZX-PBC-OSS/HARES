@@ -1537,7 +1537,10 @@ impl PyDwelling {
     /// overrides and before warm-up. A dict of SI floats and strings: per
     /// equipment its resolved parameters and the active setpoint sources
     /// (their provenance labels), the boundaries' effective R, C and
-    /// layers, the resolved windows, the infiltration inputs and the site.
+    /// layers, the resolved windows, the infiltration inputs, the site,
+    /// the clock and the assembly's construction-time warnings (one
+    /// `"{source}: {message}"` string each, as `take_warnings()` returns
+    /// them).
     pub fn resolved_model(&self) -> PyResult<Py<PyAny>> {
         let dwelling = self.acquire()?;
         Python::attach(|py| resolved_model_to_py(py, dwelling.resolved_model()))
@@ -3148,6 +3151,20 @@ fn boundary_kind_label(kind: &hares_input::hpxml::BoundaryType) -> String {
     }
 }
 
+/// The assembly warnings as the Python read-back reports them: one
+/// `"{source}: {message}"` string per warning, the shape
+/// `Dwelling.take_warnings()` returns.
+pub(crate) fn warnings_to_py<'py>(
+    py: Python<'py>,
+    warnings: &[hares_types::Warning],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for warning in warnings {
+        list.append(warning.to_string())?;
+    }
+    Ok(list)
+}
+
 /// The resolved-parameter read-back as a dict of SI floats and strings,
 /// the same values the Rust `resolved_model()` returns.
 fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> PyResult<Py<PyAny>> {
@@ -3250,6 +3267,8 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
     clock.set_item("time_res_s", model.clock.time_res_s)?;
     clock.set_item("steps", model.clock.steps)?;
     dict.set_item("clock", clock)?;
+
+    dict.set_item("warnings", warnings_to_py(py, &model.warnings)?)?;
 
     Ok(dict.into_any().unbind())
 }

@@ -92,8 +92,9 @@ impl WarmupRunner {
         }
     }
 
-    /// The public entry's body: refuse a clock that cannot replay before
-    /// changing anything, capture production's stochastic state, record the
+    /// The public entry's body: refuse a run that has already committed a
+    /// production step or whose clock cannot replay before changing anything,
+    /// capture production's stochastic state, record the
     /// state-restored replay blocker (a warm-up replay is not a production
     /// step the checkpoint's audit may count), run the convergence loop, then
     /// restore that state and rewind the production clock on both the success
@@ -102,6 +103,14 @@ impl WarmupRunner {
         dwelling: &mut Dwelling,
         warmup: &hares_input::WarmupConfig,
     ) -> Result<u32> {
+        if dwelling.clock.current_step() != 0 {
+            return Err(HaresError::Simulation(format!(
+                "warm-up must run before production stepping; the dwelling has already \
+                 committed {} production step(s), whose thermal and run state a replay cannot \
+                 reconstruct",
+                dwelling.clock.current_step()
+            )));
+        }
         Self::ensure_clock_can_replay(dwelling)?;
         let production_state = Self::capture_production_state(dwelling)?;
         dwelling.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);

@@ -631,8 +631,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
-- Explicitly timestamped schedule CSVs (a `timestamp` column) now address
-  their rows by the elapsed seconds from their first timestamp rather
+- Explicitly timestamped schedule CSVs (a `timestamp` or `time` column) now
+  address their rows by the elapsed seconds from their first timestamp rather
   than from Jan 1, so a mid-year file reads its row 0 at the run's first
   step, and a table that cannot cover the run's span surfaces one
   schedule coverage warning (the checked span widens to the 24-hour

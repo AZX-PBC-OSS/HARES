@@ -425,8 +425,20 @@ fn uncovered_explicit_schedule_surfaces_the_warning_in_every_channel() {
         result.warnings
     );
 
-    // Channel 3: a successful validate() emits the assembled warnings through
-    // tracing.
+    // Channel 3: a successful validate() carries the assembled warnings as
+    // caller-readable values on the returned model, with no tracing
+    // subscriber installed.
+    let blueprint = DwellingBlueprint::from_config(config.clone()).expect("the blueprint builds");
+    let model = blueprint.validate().expect("the blueprint validates");
+    assert_eq!(
+        coverage_warnings(&model.warnings).len(),
+        1,
+        "validate()'s Ok path returns the coverage warning on the model, got {:?}",
+        model.warnings
+    );
+
+    // Channel 4: the same validate() also emits the assembled warnings
+    // through tracing, the additional log signal.
     let blueprint = DwellingBlueprint::from_config(config).expect("the blueprint builds");
     let subscriber = WarningCapture::new("the schedule covers");
     {
@@ -561,6 +573,10 @@ fn sub_day_warmup_replay_matches_a_longer_run_over_the_same_day() {
     let long_batches = long.flushed_batches().to_vec();
     let short_first = short_batches.first().expect("the 1-hour run records rows");
     let long_first = long_batches.first().expect("the 24-hour run records rows");
+    assert!(
+        !short_first.schema().fields().is_empty(),
+        "the comparison must cover a non-empty verbosity-7 schema"
+    );
     assert_eq!(
         short_first.schema().fields().len(),
         long_first.schema().fields().len(),

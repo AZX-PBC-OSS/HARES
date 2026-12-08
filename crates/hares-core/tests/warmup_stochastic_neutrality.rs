@@ -163,13 +163,17 @@ fn caller_driven_warmup_preserves_production_stochastic_state() {
         );
         let tmp = write_toml(&toml);
         let mut dwelling = Dwelling::from_toml_config(tmp.path()).expect("the dwelling builds");
-        dwelling
+        let returned_days = dwelling
             .run_warmup_converged(&hares_input::WarmupConfig {
                 min_days: days,
                 max_days: days,
                 ..hares_input::WarmupConfig::default()
             })
             .expect("the caller-driven warm-up runs");
+        assert_eq!(
+            returned_days, days,
+            "the forced warm-up day count must be exact for this comparison"
+        );
         let steps = (86_400 / 900) * 2;
         (0..steps)
             .map(|_| step_bits(&mut dwelling))
@@ -180,6 +184,50 @@ fn caller_driven_warmup_preserves_production_stochastic_state() {
         run(2),
         run(4),
         "caller-driven warm-up must leave production independent of its day count"
+    );
+}
+
+/// Warm-up is a pre-production replay. Once a production step has committed,
+/// rewinding only the clock and stochastic channels cannot reconstruct that
+/// step's thermal and run state, so the public entry must refuse before it
+/// changes anything and leave the next production step intact.
+#[test]
+fn caller_driven_warmup_rejects_a_run_that_has_already_stepped() {
+    let toml = neutrality_toml(2, 2).replace(
+        "warmup = { min_days = 2, max_days = 2 }",
+        "warmup = \"disabled\"",
+    );
+    let control_tmp = write_toml(&toml);
+    let mut control =
+        Dwelling::from_toml_config(control_tmp.path()).expect("the control dwelling builds");
+    let dwelling_tmp = write_toml(&toml);
+    let mut dwelling =
+        Dwelling::from_toml_config(dwelling_tmp.path()).expect("the dwelling builds");
+
+    assert_eq!(step_bits(&mut control), step_bits(&mut dwelling));
+    let expected_second = step_bits(&mut control);
+    let before_warmup = dwelling.telemetry().expect("telemetry before warm-up");
+
+    let err = dwelling
+        .run_warmup_converged(&hares_input::WarmupConfig {
+            min_days: 2,
+            max_days: 2,
+            ..hares_input::WarmupConfig::default()
+        })
+        .expect_err("warm-up after a committed production step must be refused");
+    assert!(
+        err.to_string().contains("before production"),
+        "the refusal names the lifecycle violation: {err}"
+    );
+    assert_eq!(
+        dwelling.telemetry().expect("telemetry after warm-up"),
+        before_warmup,
+        "the refused warm-up leaves the committed state untouched"
+    );
+    assert_eq!(
+        step_bits(&mut dwelling),
+        expected_second,
+        "the refused warm-up leaves the second production step unchanged"
     );
 }
 

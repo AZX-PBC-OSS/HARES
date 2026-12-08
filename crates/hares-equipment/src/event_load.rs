@@ -3414,10 +3414,10 @@ mod tests {
     #[test]
     fn uniform_month_multipliers_scale_the_published_expectation_exactly() {
         // A uniform multiplier applies to every replay step equally, so the
-        // expected mean scales exactly: series [0, 2000, 4000, 0] W has mean 1500 W
-        // kW, and a uniform 0.5 month scale halves every step's draw, so
-        // the honest expectation is 0.75 kW — not the unscaled 1.5 kW the
-        // premise aggregate would otherwise use as this equipment's weight.
+        // expected mean scales exactly: series [0, 2000, 4000, 0] W has mean
+        // 1500 W, and a uniform 0.5 month scale halves every step's draw, so
+        // the honest expectation is 750 W, not the unscaled 1500 W the premise
+        // aggregate would otherwise use as this equipment's weight.
         let mut config = event_config("Half Year Load", "EventBasedLoad");
         let extras = config.test_extras_mut();
         extras.insert(
@@ -3443,7 +3443,7 @@ mod tests {
     #[test]
     fn partial_month_multipliers_are_honestly_not_computable() {
         // With multipliers that vary by month, the expected mean depends on
-        // which month each replay step falls in — not derivable from the kW
+        // which month each replay step falls in, not derivable from the W
         // series alone. The honest answer is "not computable" (`None`),
         // never an unscaled or naively scaled mean presented as a weight.
         let mut config = event_config("Shoulder Season Load", "EventBasedLoad");

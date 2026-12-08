@@ -1269,16 +1269,6 @@ impl EnvironmentManager {
     /// schedule injection write it. The forcing table resolves on the
     /// weather handle the blueprint was built from, so every dwelling the
     /// blueprint builds on one grid reads one table, and the table's
-    /// lifetime is the handle's.
-    /// The blueprint build's constructor: the weather and schedule already
-    /// resampled to the blueprint's step (shared parses, one resample per
-    /// unique input), the resolved site location the manager's own
-    /// metadata copy carries (the shared series are never mutated). The
-    /// schedule is the build's own copy, cloned from the blueprint's
-    /// shared series: the assembly's unavailable-period zeroing and the
-    /// schedule injection write it. The forcing table resolves on the
-    /// weather handle the blueprint was built from, so every dwelling the
-    /// blueprint builds on one grid reads one table, and the table's
     /// lifetime is the handle's. The blueprint's per-surface irradiance
     /// cell rides along: the table builds on the blueprint's first build
     /// and every later construction shares it.

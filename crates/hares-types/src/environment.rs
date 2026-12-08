@@ -691,14 +691,19 @@ pub struct EnvironmentState {
     /// installed custom solver. Written once per step by the environment
     /// manager and the solvers, read without a search.
     pub domains: crate::domain_solver::DomainSlots,
-    /// The schedule row this step reads, selected by the table's
-    /// timestamp origin (`ScheduleTimestampOrigin`): the 365-day calendar
-    /// date and time (leap-day skip and year wrap applied, optionally
-    /// converted to civil time under the `dst` feature) for a synthetic
-    /// annual table, or the elapsed seconds from the table's first
-    /// timestamp for an explicitly timestamped one. Every origin wraps
-    /// cyclically. The environment manager always sets it; it is `None`
-    /// only in a state built without one.
+    /// The schedule row this step reads: a zero-based row index on the
+    /// simulation step grid, not an elapsed-second count. Selected by the
+    /// table's timestamp origin (`ScheduleTimestampOrigin`): for a
+    /// synthetic annual table the row of the step's 365-day calendar date
+    /// and time (leap-day skip and year wrap applied, optionally converted
+    /// to civil time under the `dst` feature); for an explicitly
+    /// timestamped table the elapsed seconds from the table's first
+    /// timestamp divided by the sim step. Every origin wraps cyclically
+    /// past the table's span. An upsampled table holds its
+    /// source-resolution rows, each standing for `schedule_upsample_factor`
+    /// steps, so a column read divides the published row once more to
+    /// reach the held source row. The environment manager always sets it;
+    /// it is `None` only in a state built without one.
     #[serde(default)]
     pub schedule_row: Option<usize>,
     /// The step's unavailable-period state beside

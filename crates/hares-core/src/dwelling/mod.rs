@@ -2929,6 +2929,10 @@ fn assemble_from_blueprint_with_seed(
             windows: resolved_windows,
             infiltration: solvers.resolved_infiltration.clone(),
             site: bp.site_location,
+            // Filled after assembly finishes (including actor
+            // registration), so every construction-time warning is in
+            // report order.
+            warnings: Vec::new(),
             clock: crate::resolved::ResolvedClock {
                 start: local_start.naive_local(),
                 utc_offset_s: (bp.site_location.utc_offset_h * 3600.0).round() as i32,
@@ -3160,6 +3164,13 @@ fn assemble_from_blueprint_with_seed(
         }
         return Err(err);
     }
+
+    // The assembly warnings as a caller-readable value: `validate()`
+    // returns the `ResolvedModel` and `Dwelling::resolved_model()` reads
+    // it back, so the warnings travel on the model (the `hares-types`
+    // warning contract). The read is non-destructive: the dwelling's own
+    // drain (`Dwelling::take_warnings`) and run record keep every entry.
+    dwelling.resolved.warnings = dwelling.warnings.pending_warnings();
 
     Ok(dwelling)
 }
@@ -3706,8 +3717,11 @@ impl Dwelling {
     /// overrides and before warm-up. Per equipment its resolved values
     /// (SI) and the active setpoint sources; per boundary the assembled
     /// RC network's effective R, C and layers; the resolved windows, the
-    /// infiltration inputs and the resolved site. Immutable from build on:
-    /// the value before the first step is the value after a full run.
+    /// infiltration inputs, the resolved site, and the assembly's
+    /// construction-time warnings as caller-readable values (the same
+    /// read-back `DwellingBlueprint::validate` returns). Immutable from
+    /// build on: the value before the first step is the value after a
+    /// full run, warnings included.
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
@@ -5329,7 +5343,9 @@ impl Dwelling {
     /// `"warmup"` warning while the primary warm-up error is returned when
     /// warm-up also failed. A dwelling whose clock cannot hold one replay day
     /// is refused before any state changes; configure warm-up at build time so
-    /// assembly can size the replay clock and forcing table for it.
+    /// assembly can size the replay clock and forcing table for it. A dwelling
+    /// that has already committed a production step is likewise refused:
+    /// rewinding its clock cannot reconstruct that step's thermal and run state.
     pub fn run_warmup_converged(&mut self, warmup: &hares_input::WarmupConfig) -> Result<u32> {
         WarmupRunner::run_converged(self, warmup)
     }

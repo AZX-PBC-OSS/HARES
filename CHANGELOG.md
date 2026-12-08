@@ -13,8 +13,8 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
-- Changed: an explicitly timestamped schedule CSV (a `timestamp` column,
-  either explicit origin) addresses its rows by the elapsed seconds from
+- Changed: an explicitly timestamped schedule CSV (a `timestamp` or `time`
+  column, either explicit origin) addresses its rows by the elapsed seconds from
   its own first timestamp instead of counting from Jan 1, so a mid-year
   file reads its row 0 at the run's first step, and a table that cannot
   cover the run's span surfaces one `schedule` coverage warning (the
@@ -249,7 +249,12 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `utc_offset_s`, `time_res_s` and the simulated step count `steps`) and
   `boundaries` (each boundary's `id`, `kind`, `area_m2`,
   `r_effective_m2k_w`, `films_m2k_w`, `c_j_k` and its construction
-  `layers`, outside to inside, each layer's `r_m2k_w` and `c_j_m2k`).
+  `layers`, outside to inside, each layer's `r_m2k_w` and `c_j_m2k`),
+  `equipment` (each entry's `name`, `id`, `end_use` and typed
+  `parameters`), `setpoints` (each side's active setpoint source) and
+  `warnings` (the assembly's construction-time warnings, one
+  `"{source}: {message}"` string each, as `take_warnings()` returns
+  them).
   An infeasible input raises here with the same message `build()` fails
   with, and a fraction of its cost: the build's warm-up never runs.
   `catalogue()` returns the `Catalogue` the built dwelling's
@@ -343,8 +348,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `cooling_setpoint` provenance labels), `boundaries` (the RC network's
   `r_effective_m2k_w`, `films_m2k_w`, `c_j_k` and the layers'
   `r_m2k_w`/`c_j_m2k`), `windows` (the resolved effective `u_w_m2k` and
-  `shgc`), `infiltration` (`ach50`, `ela_m2`, `constant_ach`) and
-  `site`.
+  `shgc`), `infiltration` (`ach50`, `ela_m2`, `constant_ach`), `site`,
+  `clock` (the first step's local wall clock, the site offset, the step
+  and the simulated step count) and `warnings` (the assembly's
+  construction-time warnings, one `"{source}: {message}"` string each,
+  as `take_warnings()` returns them).
 - Added: `RunResult.export_replay(dir)`, `replay(dir, defaults=None)`
   and `Provenance.tariff`: the replay export. `export_replay` writes the
   run's resolved configuration, inputs, seeds and build identity into
