@@ -4,6 +4,7 @@
 
 use serde_json::{Map, Value, json};
 
+use hares_equipment::hvac::SpeedControlMode;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig,
 };
@@ -683,6 +684,29 @@ fn n_speeds_from_params(params: &Map<String, Value>) -> u8 {
         .unwrap_or(1) as u8
 }
 
+/// Map the resolver's `speed_control_mode` parameter onto the typed
+/// [`SpeedControlMode`].
+///
+/// The two-speed token is axis-specific: cooling stages by setpoint error,
+/// heating by elapsed time, matching the equipment layer's own conventions.
+/// An absent or unrecognized token yields `None`, leaving the typed config to
+/// derive its mode from the declared stage count.
+fn speed_control_mode_from_params(
+    params: &Map<String, Value>,
+    is_heating: bool,
+) -> Option<SpeedControlMode> {
+    match params.get("speed_control_mode").and_then(Value::as_str)? {
+        "single_speed" => Some(SpeedControlMode::SingleSpeed),
+        "two_speed" => Some(if is_heating {
+            SpeedControlMode::TwoSpeedTime
+        } else {
+            SpeedControlMode::TwoSpeedSetpoint
+        }),
+        "variable_speed" => Some(SpeedControlMode::VariableSpeedIdeal),
+        _ => None,
+    }
+}
+
 fn schedule_source_from_params(
     params: &Map<String, Value>,
     prefix: &str,
@@ -1304,6 +1328,7 @@ fn try_build_central_ac_config(
 
     let zone_id = zone_id_from_params(params);
     let cfg = CentralAirConditionerConfig {
+        speed_control_mode: speed_control_mode_from_params(params, false),
         equipment_id: None,
         zone_id,
         capacity_w,
@@ -1530,11 +1555,7 @@ fn try_build_heat_pump_heater_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
-    let n_speeds = if is_mini_split {
-        4
-    } else {
-        n_speeds_from_params(params)
-    };
+    let n_speeds = n_speeds_from_params(params);
     let heating_eir = hspf_from_params(params)
         .map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6))
         .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
@@ -1593,6 +1614,7 @@ fn try_build_heat_pump_heater_config(
     let cfg = HeatPumpHeaterConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            speed_control_mode: speed_control_mode_from_params(params, true),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -1753,11 +1775,7 @@ fn try_build_heat_pump_cooler_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
-    let n_speeds = if is_mini_split {
-        4
-    } else {
-        n_speeds_from_params(params)
-    };
+    let n_speeds = n_speeds_from_params(params);
     let heating_eir = hspf_from_params(params)
         .map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6))
         .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
@@ -1835,6 +1853,7 @@ fn try_build_heat_pump_cooler_config(
     let cfg = HeatPumpCoolerConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            speed_control_mode: speed_control_mode_from_params(params, false),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -2460,12 +2479,19 @@ pub(super) fn resolve_hvac(
             warnings,
         )?;
         params.insert("system_type".to_string(), Value::String(system_type));
+        let compressor_type = child_text(cooling, &COMPRESSOR_TYPE);
         insert_mode_and_speed_metadata(
             &mut params,
-            child_text(cooling, &COMPRESSOR_TYPE).as_deref(),
+            compressor_type.as_deref(),
             "CoolingSystem",
             &name,
         )?;
+        // A mini-split with no CompressorType keeps the four-speed
+        // variable-speed mini-split model; an explicit CompressorType above
+        // already fixed the count and mode.
+        if name == "MSHP Cooler" && compressor_type.is_none() {
+            set_speed_fallback(&mut params, 4);
+        }
         apply_default_hvac_speed_fallback(
             &mut params,
             "CoolingSystem/AnnualCoolingEfficiency",
@@ -2720,25 +2746,25 @@ pub(super) fn resolve_hvac(
             );
         }
 
+        let compressor_type = child_text(heat_pump, &COMPRESSOR_TYPE);
         insert_mode_and_speed_metadata(
             &mut params,
-            child_text(heat_pump, &COMPRESSOR_TYPE).as_deref(),
+            compressor_type.as_deref(),
             "HeatPump",
             cooler_name,
         )?;
+        // A mini-split with no CompressorType keeps the four-speed
+        // variable-speed mini-split model; an explicit CompressorType above
+        // already fixed the count and mode.
+        if heat_pump_type == "mini-split" && compressor_type.is_none() {
+            set_speed_fallback(&mut params, 4);
+        }
         apply_default_hvac_speed_fallback(
             &mut params,
             "HeatPump/AnnualCoolingEfficiency",
             "HeatPump",
             cooler_name,
         )?;
-        if heat_pump_type == "mini-split" {
-            params.insert("number_of_speeds".to_string(), json!(4));
-            params.insert(
-                "speed_control_mode".to_string(),
-                Value::String("variable_speed".to_string()),
-            );
-        }
 
         if let Some(shr) = child_f64(heat_pump, &COOLING_SENSIBLE_HEAT_FRACTION) {
             params.insert("shr".to_string(), json!(shr));
@@ -3015,11 +3041,12 @@ fn canonical_hvac_cooling_name(
         "central air conditioner" => "Air Conditioner",
         "room air conditioner" => "Room AC",
         "packaged terminal air conditioner" => "Room AC",
-        // Mini-split cooling-only systems use the MSHP Cooler model (4-speed,
-        // variable-speed, SEER-based) — the same model used for mini-split
-        // HeatPumps.  Mapping to Room AC was incorrect: Room AC requires EER
-        // (not SEER) and is single-speed only.  OCHRE also maps mini-split to
-        // "MSHP Cooler" (vendors/OCHRE/ochre/utils/equipment.py:24).
+        // Mini-split cooling-only systems use the MSHP Cooler model (SEER-based;
+        // four-speed variable-speed by default, honoring an explicit
+        // CompressorType): the same model used for mini-split HeatPumps.
+        // Mapping to Room AC was incorrect: Room AC requires EER (not SEER) and
+        // is single-speed only. OCHRE also maps mini-split to "MSHP Cooler"
+        // (vendors/OCHRE/ochre/utils/equipment.py:24).
         "mini-split" => "MSHP Cooler",
         _ => {
             return Err(HpxmlError::Parse(
@@ -3631,26 +3658,31 @@ fn insert_startup_degradation(
 /// rating against SEER rows or a COP rating against HSPF rows would fabricate
 /// stage tables from incompatible physics. The caller decides whether the
 /// axis collapses to one speed (non-mini-split equipment and furnaces) or
-/// keeps its existing variable-speed fallback (mini-splits).
+/// keeps its declared mini-split fallback.
 fn warn_multispeed_resolve_miss(
     equipment_name: &str,
     n_speeds: usize,
     kind: HvacRatingKind,
     value: f64,
     error: &MultispeedResolveError,
+    curve_fallback: Option<&str>,
     warnings: &mut Vec<Warning>,
 ) {
-    let message = format!(
+    let mut message = format!(
         "equipment '{equipment_name}' with {n_speeds} speeds requests {} {value}, \
          but multi-speed defaults resolution failed: {error}",
         kind.as_str(),
     );
+    if let Some(fallback) = curve_fallback {
+        message.push_str(&format!("; using curve fallback '{fallback}'"));
+    }
     tracing::warn!(
         equipment = %equipment_name,
         n_speeds,
         requested_kind = kind.as_str(),
         requested_value = value,
         error = %error,
+        curve_fallback = ?curve_fallback,
         "{message}"
     );
     warnings.push(Warning::new("hpxml", message));
@@ -3784,6 +3816,7 @@ fn apply_multispeed_furnace_parameters(
                 HvacRatingKind::Afue,
                 rating,
                 &error,
+                None,
                 warnings,
             );
             if defaults.hvac_multispeed_has_data() {
@@ -3920,11 +3953,33 @@ fn apply_multispeed_parameters(
         .and_then(Value::as_u64)
         .unwrap_or(1) as usize;
 
+    let is_mshp = matches!(equipment_name, "MSHP Heater" | "MSHP Cooler");
+    // The equipment's own shipped curve family, or the mini-split fallback
+    // family when that family carries no variant for the stage count.
+    let own_curve_set = if is_heating {
+        defaults.hvac_heating_curves(equipment_name)
+    } else {
+        defaults.hvac_cooling_curves(equipment_name)
+    };
+    let (curve_set, curve_fallback) =
+        minisplit_curve_selection(defaults, equipment_name, n_speeds, own_curve_set);
+
     if n_speeds <= 1 {
+        // Single-speed resolution stays analytical (no CSV stage COP lookup),
+        // but a mini-split still attaches its single-stage curve family so the
+        // biquadratic/PLF/flow-fraction correction is not the identity. A
+        // fallback family (a mini-split cooler borrowing the ASHP Single_1
+        // curve) is reported once, naming the substitution.
+        if is_mshp {
+            if let Some(set) = curve_set {
+                emit_axis_curves(params, set, n_speeds);
+            }
+            if let Some(fallback) = curve_fallback {
+                warn_curve_fallback(equipment_name, is_heating, fallback, warnings);
+            }
+        }
         return;
     }
-
-    let is_mshp = matches!(equipment_name, "MSHP Heater" | "MSHP Cooler");
 
     let (
         primary_eff_key,
@@ -3933,7 +3988,6 @@ fn apply_multispeed_parameters(
         stage_cap_prefix,
         stage_eir_prefix,
         stage_ratio_prefix,
-        curves,
     ) = if is_heating {
         (
             "efficiency_hspf",
@@ -3942,7 +3996,6 @@ fn apply_multispeed_parameters(
             "heating_capacity_w_stage",
             "heating_eir_stage",
             "heating_capacity_ratio_stage",
-            defaults.hvac_heating_curves(equipment_name),
         )
     } else {
         (
@@ -3952,7 +4005,6 @@ fn apply_multispeed_parameters(
             "cooling_capacity_w_stage",
             "cooling_eir_stage",
             "cooling_capacity_ratio_stage",
-            defaults.hvac_cooling_curves(equipment_name),
         )
     };
 
@@ -3988,14 +4040,24 @@ fn apply_multispeed_parameters(
         });
 
     let Some((_eff_key_used, eff_kind_used, efficiency_value)) = efficiency_key_and_kind else {
+        if is_mshp && let Some(set) = curve_set {
+            emit_degraded_minisplit_curves(params, set, is_heating, n_speeds);
+        }
         let eff_label = if is_heating { "heating" } else { "cooling" };
-        warnings.push(Warning::new(
-            "hpxml",
-            format!(
-                "equipment '{equipment_name}' has {n_speeds} speeds but no {eff_label} \
-                 efficiency found; cannot apply per-stage data"
-            ),
-        ));
+        let mut message = format!(
+            "equipment '{equipment_name}' has {n_speeds} speeds but no {eff_label} \
+             efficiency found; cannot apply per-stage data"
+        );
+        if let Some(fallback) = curve_fallback {
+            message.push_str(&format!("; using curve fallback '{fallback}'"));
+        }
+        tracing::warn!(
+            equipment = %equipment_name,
+            axis = eff_label,
+            curve_fallback = ?curve_fallback,
+            "{message}"
+        );
+        warnings.push(Warning::new("hpxml", message));
         return;
     };
 
@@ -4005,7 +4067,7 @@ fn apply_multispeed_parameters(
     // substituted across kinds (COP is never matched against HSPF rows, EER
     // never against SEER rows), because the units are not interchangeable and
     // the substitution would fabricate stages from incompatible physics.
-    let resolved = match defaults.resolve_hvac_multispeed(MultispeedQuery {
+    let mut resolved = match defaults.resolve_hvac_multispeed(MultispeedQuery {
         equipment_name,
         kind: eff_kind_used,
         value: efficiency_value,
@@ -4013,18 +4075,23 @@ fn apply_multispeed_parameters(
     }) {
         Ok(resolved) => resolved,
         Err(error) => {
+            if is_mshp && let Some(set) = curve_set {
+                emit_degraded_minisplit_curves(params, set, is_heating, n_speeds);
+            }
             warn_multispeed_resolve_miss(
                 equipment_name,
                 n_speeds,
                 eff_kind_used,
                 efficiency_value,
                 &error,
+                curve_fallback,
                 warnings,
             );
-            // A mini-split keeps its existing per-axis variable-speed fallback
-            // (the heater's 4-stage default table, the cooler's 1-capacity
-            // variable-speed path). Everything else collapses this axis to one
-            // speed so a builder never sees a multi-speed count without stages,
+            // A mini-split keeps its declared fallback: fixed two-stage modes
+            // build endpoint ladders, while continuous modes keep the heater's
+            // four-stage table and the cooler's one-capacity path. Everything
+            // else collapses this axis to one speed so a builder never sees a
+            // multi-speed count without stages,
             // but only when the store actually carries multi-speed data: the
             // synthetic empty store leaves the HPXML-derived speed standing.
             if !is_mshp && defaults.hvac_multispeed_has_data() {
@@ -4033,6 +4100,10 @@ fn apply_multispeed_parameters(
             return;
         }
     };
+    // The store resolves stage tables, not curves: the mini-split curve
+    // fallback is a resolver decision, so it rides the match the consolidated
+    // warning formatter reads.
+    resolved.match_kind.curve_fallback = curve_fallback.map(str::to_string);
     report_multispeed_resolution(
         equipment_name,
         axis,
@@ -4104,92 +4175,174 @@ fn apply_multispeed_parameters(
     // as the conversion factor for SEER/EER to COP. Checked as a unit test
     // over the shipped multispeed CSV (`top_speed_cop_not_far_below_seer_derivation`).
 
-    if let Some(curve_set) = curves {
-        if let Some(coeff_text) = serialize_stage_plr_coefficients(curve_set, n_speeds) {
-            params.insert(
-                "eir_plr_coefficients".to_string(),
-                Value::String(coeff_text),
-            );
-        }
-        let all_pairs = select_all_curve_pairs(curve_set, n_speeds);
-        if let Some(primary) = all_pairs.last() {
-            // Emit per-stage biquadratic coefficients as a flat list.
-            // The equipment loader splits on 6-element chunks to get per-stage curves.
-            // Index 0 in the list = lowest speed stage.
-            let cap_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.cap_coeffs.iter().copied())
-                .collect();
-            let eir_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.eir_coeffs.iter().copied())
-                .collect();
-            params.insert(
-                "capacity_biquadratic_coeffs".to_string(),
-                Value::String(format!("{cap_flat:?}")),
-            );
-            params.insert(
-                "eir_biquadratic_coeffs".to_string(),
-                Value::String(format!("{eir_flat:?}")),
-            );
-            params.insert("biquadratic_x1_min".to_string(), json!(primary.x1_bounds.0));
-            params.insert("biquadratic_x1_max".to_string(), json!(primary.x1_bounds.1));
-            params.insert("biquadratic_x2_min".to_string(), json!(primary.x2_bounds.0));
-            params.insert("biquadratic_x2_max".to_string(), json!(primary.x2_bounds.1));
-            if let Some((ff_min, ff_max)) = primary.ff_bounds {
-                params.insert("ff_min".to_string(), json!(ff_min));
-                params.insert("ff_max".to_string(), json!(ff_max));
-            }
-            // PLF bounds span the stages: the lowest stage floor and the
-            // highest stage ceiling describe the unit's cycling range.
-            let plf_bounds: Vec<(f64, f64)> =
-                all_pairs.iter().filter_map(|p| p.plf_bounds).collect();
-            if plf_bounds.len() == all_pairs.len() {
-                let plf_min = plf_bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
-                let plf_max = plf_bounds
-                    .iter()
-                    .map(|b| b.1)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                params.insert("plf_min".to_string(), json!(plf_min));
-                params.insert("plf_max".to_string(), json!(plf_max));
-            }
-            // The flow-fraction curves are per-stage: a 1-entry list would
-            // broadcast, but the shipped curve sets carry a distinct quadratic
-            // per stage, so serialize every stage's triple in speed order.
-            let cap_ff_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.cap_ff.iter().copied())
-                .collect();
-            let eir_ff_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.eir_ff.iter().copied())
-                .collect();
-            params.insert(
-                "cap_ff_coeffs".to_string(),
-                Value::String(format!("{cap_ff_flat:?}")),
-            );
-            params.insert(
-                "eir_ff_coeffs".to_string(),
-                Value::String(format!("{eir_ff_flat:?}")),
-            );
-        }
+    if let Some(curve_set) = curve_set {
+        emit_axis_curves(params, curve_set, n_speeds);
     }
 }
 
-fn serialize_stage_plr_coefficients(
+/// The curve family one axis draws its per-stage variants from, plus the
+/// operator-facing name of the fallback family when the equipment's own
+/// shipped family carries no variant for the stage count.
+///
+/// A 4-speed mini-split draws from its own `MSHP Cooler`/`MSHP Heater` family.
+/// A 2-speed mini-split borrows the ASHP `Double_1..2` curves, and a 1-speed
+/// mini-split cooler borrows `ASHP Cooler` `Single_1`; a 1-speed mini-split
+/// heater keeps `MSHP Heater` `Single_1`. Every other equipment keeps its own
+/// family with no fallback.
+fn minisplit_curve_selection<'a>(
+    defaults: &'a DefaultsStore,
+    equipment_name: &str,
+    n_speeds: usize,
+    own: Option<&'a crate::defaults::HvacCurveSet>,
+) -> (
+    Option<&'a crate::defaults::HvacCurveSet>,
+    Option<&'static str>,
+) {
+    match (equipment_name, n_speeds) {
+        ("MSHP Cooler", 1) => (
+            defaults.hvac_cooling_curves("ASHP Cooler"),
+            Some("ASHP Cooler Single_1"),
+        ),
+        ("MSHP Cooler", 2) => (
+            defaults.hvac_cooling_curves("ASHP Cooler"),
+            Some("ASHP Cooler Double_1..2"),
+        ),
+        ("MSHP Heater", 2) => (
+            defaults.hvac_heating_curves("ASHP Heater"),
+            Some("ASHP Heater Double_1..2"),
+        ),
+        _ => (own, None),
+    }
+}
+
+/// Report the one curve-family substitution a mini-split axis made when its
+/// own shipped family carried no variant for the stage count.
+fn warn_curve_fallback(
+    equipment_name: &str,
+    is_heating: bool,
+    fallback: &str,
+    warnings: &mut Vec<Warning>,
+) {
+    let axis = if is_heating { "heating" } else { "cooling" };
+    let message = format!(
+        "equipment '{equipment_name}' {axis} axis resolved analytically at one speed with \
+         degraded multi-speed defaults: using curve fallback '{fallback}'"
+    );
+    tracing::warn!(
+        equipment = %equipment_name,
+        axis,
+        curve_fallback = fallback,
+        "{message}"
+    );
+    warnings.push(Warning::new("hpxml", message));
+}
+
+/// Emit one axis's per-stage biquadratic capacity/EIR curves, the PLR
+/// quadratic, the flow-fraction quadratics, and the curve operating bounds.
+///
+/// The per-stage biquadratic coefficients go out as a flat list the equipment
+/// loader splits on 6-element chunks; index 0 is the lowest speed stage. The
+/// PLF bounds span the stages: the lowest stage floor and the highest stage
+/// ceiling describe the unit's cycling range.
+fn emit_axis_curves(
+    params: &mut Map<String, Value>,
     curve_set: &crate::defaults::HvacCurveSet,
     n_speeds: usize,
-) -> Option<String> {
+) {
     let variants = select_variants_for_speed_count(curve_set, n_speeds);
-    if variants.is_empty() {
-        return None;
+    emit_axis_curve_variants(params, &variants);
+}
+
+/// Emit the degraded mini-split curve shape that matches the runtime ladder.
+/// The four-speed cooler's kind-miss fallback keeps one rated capacity, so it
+/// broadcasts the lowest variable-speed variant rather than attaching four
+/// stage-specific curves. Other degraded ladders take every selected variant.
+fn emit_degraded_minisplit_curves(
+    params: &mut Map<String, Value>,
+    curve_set: &crate::defaults::HvacCurveSet,
+    is_heating: bool,
+    n_speeds: usize,
+) {
+    if !is_heating && n_speeds == 4 {
+        let variants = select_variants_for_speed_count(curve_set, n_speeds);
+        emit_axis_curve_variants(params, &variants[..variants.len().min(1)]);
+    } else {
+        emit_axis_curves(params, curve_set, n_speeds);
     }
-    let coeffs: Vec<String> = variants
+}
+
+fn emit_axis_curve_variants(
+    params: &mut Map<String, Value>,
+    variants: &[&crate::defaults::HvacCurveVariant],
+) {
+    if !variants.is_empty() {
+        let coeffs: Vec<String> = variants
+            .iter()
+            .flat_map(|v| v.eir_plr.iter())
+            .map(|x| x.to_string())
+            .collect();
+        params.insert(
+            "eir_plr_coefficients".to_string(),
+            Value::String(format!("[{}]", coeffs.join(", "))),
+        );
+    }
+    let all_pairs = curve_pairs(variants);
+    let Some(primary) = all_pairs.last() else {
+        return;
+    };
+    let cap_flat: Vec<f64> = all_pairs
         .iter()
-        .flat_map(|v| v.eir_plr.iter())
-        .map(|x| x.to_string())
+        .flat_map(|p| p.cap_coeffs.iter().copied())
         .collect();
-    Some(format!("[{}]", coeffs.join(", ")))
+    let eir_flat: Vec<f64> = all_pairs
+        .iter()
+        .flat_map(|p| p.eir_coeffs.iter().copied())
+        .collect();
+    params.insert(
+        "capacity_biquadratic_coeffs".to_string(),
+        Value::String(format!("{cap_flat:?}")),
+    );
+    params.insert(
+        "eir_biquadratic_coeffs".to_string(),
+        Value::String(format!("{eir_flat:?}")),
+    );
+    params.insert("biquadratic_x1_min".to_string(), json!(primary.x1_bounds.0));
+    params.insert("biquadratic_x1_max".to_string(), json!(primary.x1_bounds.1));
+    params.insert("biquadratic_x2_min".to_string(), json!(primary.x2_bounds.0));
+    params.insert("biquadratic_x2_max".to_string(), json!(primary.x2_bounds.1));
+    if let Some((ff_min, ff_max)) = primary.ff_bounds {
+        params.insert("ff_min".to_string(), json!(ff_min));
+        params.insert("ff_max".to_string(), json!(ff_max));
+    }
+    let plf_bounds: Vec<(f64, f64)> = all_pairs.iter().filter_map(|p| p.plf_bounds).collect();
+    if plf_bounds.len() == all_pairs.len() {
+        let plf_min = plf_bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
+        let plf_max = plf_bounds
+            .iter()
+            .map(|b| b.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        params.insert("plf_min".to_string(), json!(plf_min));
+        params.insert("plf_max".to_string(), json!(plf_max));
+    }
+    // The flow-fraction curves are per-stage: a 1-entry list would broadcast,
+    // but the shipped curve sets carry a distinct quadratic per stage, so
+    // serialize every stage's triple in speed order.
+    let cap_ff_flat: Vec<f64> = all_pairs
+        .iter()
+        .flat_map(|p| p.cap_ff.iter().copied())
+        .collect();
+    let eir_ff_flat: Vec<f64> = all_pairs
+        .iter()
+        .flat_map(|p| p.eir_ff.iter().copied())
+        .collect();
+    params.insert(
+        "cap_ff_coeffs".to_string(),
+        Value::String(format!("{cap_ff_flat:?}")),
+    );
+    params.insert(
+        "eir_ff_coeffs".to_string(),
+        Value::String(format!("{eir_ff_flat:?}")),
+    );
 }
 
 struct PrimaryCurvePair {
@@ -4214,11 +4367,15 @@ fn select_primary_curve_pair(
 }
 
 /// Return all matched curve variants in speed order (lowest speed first).
+#[cfg(test)]
 fn select_all_curve_pairs(
     curve_set: &crate::defaults::HvacCurveSet,
     n_speeds: usize,
 ) -> Vec<PrimaryCurvePair> {
-    let variants = select_variants_for_speed_count(curve_set, n_speeds);
+    curve_pairs(&select_variants_for_speed_count(curve_set, n_speeds))
+}
+
+fn curve_pairs(variants: &[&crate::defaults::HvacCurveVariant]) -> Vec<PrimaryCurvePair> {
     variants
         .iter()
         .map(|v| PrimaryCurvePair {
@@ -6947,23 +7104,49 @@ mod tests {
     }
 
     #[test]
-    fn heat_pump_cooler_builder_forces_four_speeds_for_minisplit() {
-        let mut params = Map::new();
-        params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
-        params.insert("efficiency_seer".to_string(), json!(18.0));
-        params.insert("number_of_speeds".to_string(), json!(1));
-        let ec = try_build_heat_pump_cooler_config(
-            "MSHP Cooler",
-            &params,
-            &DuctDseParams::default(),
-            true,
-        )
-        .expect("MSHP cooler typed config should be built");
+    fn heat_pump_cooler_builder_honors_declared_minisplit_speeds() {
+        let build = |n_speeds: u64, mode: Option<&str>| {
+            let mut params = Map::new();
+            params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
+            params.insert("efficiency_seer".to_string(), json!(18.0));
+            params.insert("number_of_speeds".to_string(), json!(n_speeds));
+            if let Some(mode) = mode {
+                params.insert("speed_control_mode".to_string(), json!(mode));
+            }
+            let ec = try_build_heat_pump_cooler_config(
+                "MSHP Cooler",
+                &params,
+                &DuctDseParams::default(),
+                true,
+            )
+            .expect("MSHP cooler typed config should be built");
+            use hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig;
+            ec.typed::<HeatPumpCoolerConfig>()
+                .expect("typed cooler config")
+        };
 
-        use hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig;
-        let cfg: HeatPumpCoolerConfig = ec.typed().expect("typed cooler config");
-        assert!(cfg.common.is_mini_split);
-        assert_eq!(cfg.common.number_of_speeds, 4);
+        let two = build(2, Some("two_speed"));
+        assert!(two.common.is_mini_split);
+        assert_eq!(two.common.number_of_speeds, 2);
+        assert_eq!(
+            two.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(two.effective_number_of_speeds(), 2);
+
+        let single = build(1, Some("single_speed"));
+        assert_eq!(single.common.number_of_speeds, 1);
+        assert_eq!(
+            single.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(single.effective_number_of_speeds(), 1);
+
+        // No declared mode: the mini-split keeps its four-speed default.
+        let variable = build(4, None);
+        assert_eq!(variable.common.number_of_speeds, 4);
+        assert_eq!(variable.common.speed_control_mode, None);
+        assert_eq!(variable.effective_number_of_speeds(), 4);
     }
 
     #[test]
@@ -8139,11 +8322,14 @@ mod tests {
     // ---- MSHP resolver-level speed forcing ----
 
     #[test]
-    fn mshp_heater_forces_four_speeds_with_no_compressor_type() {
+    fn mshp_heater_defaults_to_four_speeds_with_no_compressor_type() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(10_000.0));
         params.insert("efficiency_hspf".to_string(), json!(9.0));
-        // No CompressorType → n_speeds from defaults should be 1, but MSHP forces 4.
+        // No CompressorType and no explicit speed metadata: the mini-split
+        // model defaults to four variable-speed stages.
+        params.insert("number_of_speeds".to_string(), json!(4));
+        params.insert("speed_control_mode".to_string(), json!("variable_speed"));
         let ec = try_build_heat_pump_heater_config(
             "MSHP Heater",
             &params,
@@ -8156,15 +8342,19 @@ mod tests {
         let cfg: HeatPumpHeaterConfig = ec.typed().expect("typed heater config");
         assert!(cfg.common.is_mini_split);
         assert_eq!(cfg.common.number_of_speeds, 4);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::VariableSpeedIdeal)
+        );
     }
 
     #[test]
-    fn mshp_heater_forces_four_speeds_even_with_single_stage_compressor_type() {
+    fn mshp_heater_honors_single_stage_compressor_type() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(10_000.0));
         params.insert("efficiency_hspf".to_string(), json!(9.0));
         params.insert("number_of_speeds".to_string(), json!(1));
-        // Even if CompressorType says single_stage → MSHP still forces 4.
+        params.insert("speed_control_mode".to_string(), json!("single_speed"));
         let ec = try_build_heat_pump_heater_config(
             "MSHP Heater",
             &params,
@@ -8176,7 +8366,12 @@ mod tests {
         use hares_equipment::hvac::heat_pump_config::HeatPumpHeaterConfig;
         let cfg: HeatPumpHeaterConfig = ec.typed().expect("typed heater config");
         assert!(cfg.common.is_mini_split);
-        assert_eq!(cfg.common.number_of_speeds, 4);
+        assert_eq!(cfg.common.number_of_speeds, 1);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 1);
     }
 
     // ---- HeatPump FractionHeatLoadServed / FractionCoolLoadServed ----
@@ -8410,6 +8605,366 @@ mod tests {
                <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
                {fraction_element}"#
         ))
+    }
+
+    /// A cooling-only mini-split carrying an optional `<CompressorType>`.
+    fn mini_split_cooling_of(compressor_type: Option<&str>) -> String {
+        let compressor = compressor_type
+            .map(|ct| format!("<CompressorType>{ct}</CompressorType>"))
+            .unwrap_or_default();
+        cooling_systems(&format!(
+            r#"<CoolingSystemType>mini-split</CoolingSystemType>
+               <CoolingSystemFuel>electricity</CoolingSystemFuel>
+               <CoolingCapacity>12000.0</CoolingCapacity>
+               {compressor}
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>"#
+        ))
+    }
+
+    fn curve_coefficients(params: &Map<String, Value>) -> Vec<f64> {
+        let raw = params["capacity_biquadratic_coeffs"]
+            .as_str()
+            .expect("the axis attached a capacity curve");
+        serde_json::from_str(raw).expect("the capacity curve list parses")
+    }
+
+    /// A cooling-only mini-split that omits `<CompressorType>` keeps the
+    /// four-speed variable-speed model with its own `Variable_1..4` curves and
+    /// no degraded-path warning.
+    #[test]
+    fn cooling_only_mini_split_without_compressor_type_stays_four_speed_variable() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &mini_split_cooling_of(None),
+            &repo_defaults(),
+        )
+        .expect("a cooling-only mini-split resolves");
+        assert!(warnings.is_empty(), "no degraded path: {warnings:?}");
+
+        let params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(4));
+        assert_eq!(
+            params["speed_control_mode"].as_str(),
+            Some("variable_speed")
+        );
+        assert!(
+            params.contains_key("cooling_capacity_ratio_stage_3"),
+            "the four-stage ladder is populated"
+        );
+        // MSHP Cooler.csv Variable_1..4: the first capacity curve's leading
+        // coefficient is 1.008993522, not the ASHP fallback's 1.55736.
+        assert_eq!(curve_coefficients(params)[0], 1.008993522);
+
+        let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cfg.common.number_of_speeds, 4);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::VariableSpeedIdeal)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 4);
+        assert_eq!(
+            cfg.cooling_speed_control_mode(),
+            SpeedControlMode::VariableSpeedIdeal
+        );
+    }
+
+    /// A two-stage cooling-only mini-split downsamples `4 -> 2`, preserves the
+    /// `1.2` top-capacity ratio, attaches the ASHP `Double_1..2` fallback
+    /// curves, and reports both the downsampling and the fallback in one
+    /// consolidated warning.
+    #[test]
+    fn cooling_only_mini_split_two_stage_downsamples_with_ashp_double_curves() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &mini_split_cooling_of(Some("two stage")),
+            &repo_defaults(),
+        )
+        .expect("a two-stage cooling-only mini-split resolves");
+        assert_eq!(warnings.len(), 1, "one consolidated warning: {warnings:?}");
+        let message = &warnings[0].message;
+        assert!(message.contains("downsampled"), "{message}");
+        assert!(message.contains("ASHP Cooler Double_1..2"), "{message}");
+
+        let params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(2));
+        assert_eq!(params["speed_control_mode"].as_str(), Some("two_speed"));
+        assert_eq!(params["cooling_capacity_ratio_stage_0"], json!(0.48889));
+        assert_eq!(params["cooling_capacity_ratio_stage_1"], json!(1.2));
+        // ASHP Cooler.csv Double_1: leading capacity coefficient 1.658788.
+        assert_eq!(curve_coefficients(params)[0], 1.658788);
+
+        let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cfg.common.number_of_speeds, 2);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 2);
+        assert_eq!(
+            cfg.cooling_speed_control_mode(),
+            SpeedControlMode::TwoSpeedSetpoint
+        );
+        assert_eq!(
+            cfg.common.stage_cooling_capacities_w.as_ref().map(Vec::len),
+            Some(2)
+        );
+    }
+
+    /// A single-stage cooling-only mini-split stays analytical (no CSV stage
+    /// COP lookup), attaches the `ASHP Cooler` `Single_1` fallback curve, and
+    /// reports that substitution once.
+    #[test]
+    fn cooling_only_mini_split_single_stage_stays_analytical_with_ashp_single_curve() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &mini_split_cooling_of(Some("single stage")),
+            &repo_defaults(),
+        )
+        .expect("a single-stage cooling-only mini-split resolves");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one curve-fallback warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].message.contains("ASHP Cooler Single_1"),
+            "{}",
+            warnings[0].message
+        );
+
+        let params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+        assert_eq!(params["speed_control_mode"].as_str(), Some("single_speed"));
+        assert!(
+            !params.contains_key("cooling_capacity_ratio_stage_0"),
+            "the analytical single-speed path emits no CSV stage ratios"
+        );
+        // ASHP Cooler.csv Single_1: leading capacity coefficient 1.55736.
+        assert_eq!(curve_coefficients(params)[0], 1.55736);
+
+        let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cfg.common.number_of_speeds, 1);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 1);
+        assert_eq!(
+            cfg.cooling_speed_control_mode(),
+            SpeedControlMode::SingleSpeed
+        );
+        assert_eq!(cfg.common.stage_cooling_capacities_w, None);
+        assert!(
+            (cfg.common.cooling_eir.expect("analytical EIR") - BTU_PER_HR_PER_W / 16.0).abs()
+                < 1e-12
+        );
+    }
+
+    /// A two-stage mini-split heat pump runs both axes at two speeds with
+    /// genuine two-speed control modes and the ASHP `Double_1..2` fallback
+    /// curves, reporting one consolidated warning per axis.
+    #[test]
+    fn mini_split_heat_pump_two_stage_runs_both_axes_at_two_speeds() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &heat_pump_of_type("mini-split", "<CompressorType>two stage</CompressorType>"),
+            &repo_defaults(),
+        )
+        .expect("a two-stage mini-split heat pump resolves");
+        assert_eq!(warnings.len(), 2, "one per axis: {warnings:?}");
+
+        let heater_params = spec_params(&specs, "MSHP Heater");
+        assert_eq!(heater_params["number_of_speeds"].as_u64(), Some(2));
+        assert_eq!(heater_params["heating_capacity_ratio_stage_0"], json!(0.4));
+        assert_eq!(heater_params["heating_capacity_ratio_stage_1"], json!(1.2));
+        assert_eq!(curve_coefficients(heater_params)[0], 0.84077409);
+
+        let cooler_params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(cooler_params["number_of_speeds"].as_u64(), Some(2));
+        assert_eq!(
+            cooler_params["cooling_capacity_ratio_stage_0"],
+            json!(0.48889)
+        );
+        assert_eq!(cooler_params["cooling_capacity_ratio_stage_1"], json!(1.2));
+        assert_eq!(curve_coefficients(cooler_params)[0], 1.658788);
+
+        let heater = heat_pump_heater_config(&specs);
+        assert_eq!(heater.common.number_of_speeds, 2);
+        assert_eq!(
+            heater.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedTime)
+        );
+        assert_eq!(heater.effective_number_of_speeds(), 2);
+
+        let cooler = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cooler.common.number_of_speeds, 2);
+        assert_eq!(
+            cooler.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(cooler.effective_number_of_speeds(), 2);
+    }
+
+    /// A mini-split heat pump that omits `<CompressorType>` keeps the
+    /// four-speed variable-speed model on both axes with no degraded-path
+    /// warning.
+    #[test]
+    fn mini_split_heat_pump_without_compressor_type_stays_four_speed_variable() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &heat_pump_of_type("mini-split", ""),
+            &repo_defaults(),
+        )
+        .expect("a mini-split heat pump resolves");
+        assert!(warnings.is_empty(), "no degraded path: {warnings:?}");
+
+        for name in ["MSHP Heater", "MSHP Cooler"] {
+            let params = spec_params(&specs, name);
+            assert_eq!(params["number_of_speeds"].as_u64(), Some(4), "{name}");
+            assert_eq!(
+                params["speed_control_mode"].as_str(),
+                Some("variable_speed"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            heat_pump_heater_config(&specs).effective_number_of_speeds(),
+            4
+        );
+        assert_eq!(
+            heat_pump_cooler_config(&specs, "MSHP Cooler").effective_number_of_speeds(),
+            4
+        );
+    }
+
+    /// A single-stage mini-split heat pump runs both axes at one speed. The
+    /// heater keeps its own `MSHP Heater` `Single_1` curve with no fallback
+    /// warning; only the cooler borrows `ASHP Cooler` `Single_1` and reports it.
+    #[test]
+    fn mini_split_heat_pump_single_stage_runs_both_axes_at_one_speed() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &heat_pump_of_type(
+                "mini-split",
+                "<CompressorType>single stage</CompressorType>",
+            ),
+            &repo_defaults(),
+        )
+        .expect("a single-stage mini-split heat pump resolves");
+        assert_eq!(warnings.len(), 1, "only the cooler fallback: {warnings:?}");
+        assert!(
+            warnings[0].message.contains("ASHP Cooler Single_1"),
+            "{}",
+            warnings[0].message
+        );
+
+        let heater_params = spec_params(&specs, "MSHP Heater");
+        assert_eq!(heater_params["number_of_speeds"].as_u64(), Some(1));
+        assert!(
+            !heater_params.contains_key("heating_capacity_ratio_stage_0"),
+            "the heater stays analytical"
+        );
+        // MSHP Heater.csv Single_1: leading capacity coefficient 1.002928121.
+        assert_eq!(curve_coefficients(heater_params)[0], 1.002928121);
+
+        let heater = heat_pump_heater_config(&specs);
+        assert_eq!(heater.common.number_of_speeds, 1);
+        assert_eq!(
+            heater.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(heater.effective_number_of_speeds(), 1);
+        assert_eq!(heater.common.stage_heating_capacities_w, None);
+
+        let cooler = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cooler.common.number_of_speeds, 1);
+        assert_eq!(
+            cooler.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(cooler.effective_number_of_speeds(), 1);
+    }
+
+    /// The post-autosize rebuild reproduces the direct resolution's stage
+    /// tables, control modes, and curves bit for bit across 1-, 2-, and
+    /// 4-speed cooling-only mini-splits.
+    #[test]
+    fn autosized_mini_split_rebuild_reproduces_stage_tables_modes_and_curves() {
+        for compressor in [Some("single stage"), Some("two stage"), None] {
+            let direct = resolve_systems_with_defaults_and_warnings(
+                &mini_split_cooling_of(compressor),
+                &repo_defaults(),
+            )
+            .expect("the sized mini-split resolves");
+            let direct_cfg = heat_pump_cooler_config(&direct.0, "MSHP Cooler");
+            let direct_params = spec_params(&direct.0, "MSHP Cooler");
+
+            // Autosize: drop the capacity so the typed config is deferred.
+            let autosized_xml = mini_split_cooling_of(compressor)
+                .replace("<CoolingCapacity>12000.0</CoolingCapacity>", "");
+            let (autosized, _) =
+                resolve_systems_with_defaults_and_warnings(&autosized_xml, &repo_defaults())
+                    .expect("the autosized mini-split resolves");
+            let autosized_params = spec_params(&autosized, "MSHP Cooler");
+            assert!(
+                autosized_params.contains_key("autosize_cooling"),
+                "the capacity is deferred to autosizing"
+            );
+
+            // The rebuild takes the same params plus the sized capacity.
+            let mut rebuilt_params = autosized_params.clone();
+            let rated_capacity_w = direct_params["cooling_capacity_w"]
+                .as_f64()
+                .expect("the sized capacity");
+            rebuilt_params.insert("cooling_capacity_w".to_string(), json!(rated_capacity_w));
+            let rebuilt = rebuild_hvac_typed_config(
+                "MSHP Cooler",
+                &rebuilt_params,
+                &DuctDseParams::default(),
+            )
+            .expect("the autosized mini-split rebuilds");
+            let rebuilt_cfg: HeatPumpCoolerConfig = rebuilt.typed().expect("typed cooler config");
+
+            assert_eq!(
+                rebuilt_cfg, direct_cfg,
+                "{compressor:?}: the rebuild must reproduce the direct typed config"
+            );
+        }
+    }
+
+    /// The post-autosize rebuild reproduces the direct resolution's heater
+    /// stage table, control mode, and curves for single-, two-, and default
+    /// four-speed mini-split heat pumps.
+    #[test]
+    fn autosized_mini_split_heat_pump_heater_rebuild_matches_direct_resolution() {
+        for compressor in [Some("single stage"), Some("two stage"), None] {
+            let declaration = compressor
+                .map(|value| format!("<CompressorType>{value}</CompressorType>"))
+                .unwrap_or_default();
+            let direct = resolve_systems_with_defaults_and_warnings(
+                &heat_pump_of_type("mini-split", &declaration),
+                &repo_defaults(),
+            )
+            .expect("the sized mini-split heat pump resolves");
+            let direct_heater = heat_pump_heater_config(&direct.0);
+            let direct_params = spec_params(&direct.0, "MSHP Heater");
+
+            let autosized_xml = heat_pump_of_type("mini-split", &declaration)
+                .replace("<HeatingCapacity>36000.0</HeatingCapacity>", "");
+            let (autosized, _) =
+                resolve_systems_with_defaults_and_warnings(&autosized_xml, &repo_defaults())
+                    .expect("the autosized mini-split heat pump resolves");
+            let mut rebuilt_params = spec_params(&autosized, "MSHP Heater").clone();
+            let rated_capacity_w = direct_params["heating_capacity_w"]
+                .as_f64()
+                .expect("the sized capacity");
+            rebuilt_params.insert("heating_capacity_w".to_string(), json!(rated_capacity_w));
+            let rebuilt = rebuild_hvac_typed_config(
+                "MSHP Heater",
+                &rebuilt_params,
+                &DuctDseParams::default(),
+            )
+            .expect("the autosized heater rebuilds");
+            let rebuilt_cfg: HeatPumpHeaterConfig = rebuilt.typed().expect("typed heater config");
+            assert_eq!(
+                rebuilt_cfg, direct_heater,
+                "{compressor:?}: the rebuild must reproduce the direct heater config"
+            );
+        }
     }
 
     /// A cooling-only mini-split carries `FractionCoolLoadServed` through to

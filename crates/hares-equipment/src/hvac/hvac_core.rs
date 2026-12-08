@@ -866,38 +866,35 @@ impl HvacEquipment {
         // curves cause maybe_substitute_defaults to return User before speed_count
         // is ever consulted.
         //
-        // Mini-split types hardcode 4 speeds to match the HPXML auto-generation
-        // convention (resolve_hvac.rs forces n_speeds = 4 when is_mini_split is
-        // true). This duplicates HeatPumpHeaterConfig::effective_number_of_speeds()
-        // / HeatPumpCoolerConfig::effective_number_of_speeds(), which encode the
-        // same rule from the is_mini_split config flag. The duplication is
-        // intentional: at this point in init the config is an opaque
-        // EquipmentConfig, and unwrapping the typed payload for every possible
-        // equipment type variant would add coupling without benefit — the rule is
-        // simple and the two copies agree in practice for all real HPXML-sourced
-        // configs. MiniSplitCool is included here despite having no defaults in
-        // default_biquadratic_coeffs (maybe_substitute_defaults returns Identity
-        // immediately for that variant); the cost of computing an unused value is
-        // trivial and keeping the branch uniform avoids a special case.
+        // Mini-split types default to four stages to match the HPXML
+        // auto-generation convention, but an explicit one- or two-stage
+        // declaration (HPXML CompressorType) keeps its declared count so the
+        // default-curve substitution and the flow-fraction validation agree
+        // with the stage ladder the equipment will build. MiniSplitCool is
+        // included here despite having no defaults in
+        // default_biquadratic_coeffs (maybe_substitute_defaults returns
+        // Identity immediately for that variant); the cost of computing an
+        // unused value is trivial and keeping the branch uniform avoids a
+        // special case.
+        let configured = config
+            .get_f64("number_of_speeds")
+            .or_else(|| extract_numeric(config, "number_of_speeds"));
+        if let Some(n) = configured
+            && (!n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > MAX_SPEEDS as f64)
+        {
+            return Err(HaresError::Equipment(format!(
+                "number_of_speeds must be a finite non-negative integer no greater than {MAX_SPEEDS}, got {n}"
+            )));
+        }
         let speed_count = if matches!(
             self.config.equipment_type,
             HvacEquipmentType::MiniSplitHeat | HvacEquipmentType::MiniSplitCool
         ) {
-            4
+            super::core_config::typed_declared_speed_count(config).unwrap_or(4)
         } else {
             // Raw custom HVAC declares its stage count through the same key as
             // typed equipment. Read that boundary explicitly: the general
             // numeric extractor is typed-only in production builds.
-            let configured = config
-                .get_f64("number_of_speeds")
-                .or_else(|| extract_numeric(config, "number_of_speeds"));
-            if let Some(n) = configured
-                && (!n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > MAX_SPEEDS as f64)
-            {
-                return Err(HaresError::Equipment(format!(
-                    "number_of_speeds must be a finite non-negative integer no greater than {MAX_SPEEDS}, got {n}"
-                )));
-            }
             configured.map(|n| (n as usize).max(1)).unwrap_or(1)
         };
         let curve_stage_count =

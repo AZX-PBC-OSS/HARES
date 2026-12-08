@@ -1073,8 +1073,9 @@ impl DefaultsStore {
             rating,
             speed,
             airflow_mismatch,
-            // Non-`None` curve-fallback population for 1-speed and 2-speed
-            // mini-splits is owned by the mini-split wiring work item.
+            // Curve-family selection is a resolver decision (the store
+            // resolves stage tables, not curves): the resolver sets this on
+            // the returned match before it reports the resolution.
             curve_fallback: None,
         };
 

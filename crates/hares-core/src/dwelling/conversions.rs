@@ -3697,6 +3697,7 @@ mod tests {
     fn heat_pump_heater_spec_with_backup_fuel(fuel: FuelType) -> hares_input::EquipmentSpec {
         let typed_cfg = hares_equipment::HeatPumpHeaterConfig {
             common: hares_equipment::HeatPumpCommonConfig {
+                speed_control_mode: None,
                 backup_fuel: Some(fuel),
                 ..hares_equipment::HeatPumpCommonConfig::default()
             },

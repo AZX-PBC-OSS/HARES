@@ -147,6 +147,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
     let mut duct = sample_duct_config();
     duct.airflow_m3_s_per_w = None;
     CentralAirConditionerConfig {
+        speed_control_mode: None,
         equipment_id: Some(7),
         zone_id: Some(1),
         capacity_w: 12_000.0,
@@ -227,6 +228,7 @@ fn sample_heat_pump_config() -> HeatPumpConfig {
     duct.airflow_m3_s_per_w = None;
     HeatPumpConfig {
         common: HeatPumpCommonConfig {
+            speed_control_mode: None,
             equipment_id: Some(9),
             zone_id: Some(1),
             heating_capacity_w: Some(12_000.0),

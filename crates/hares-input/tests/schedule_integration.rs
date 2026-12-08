@@ -591,6 +591,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
                     "ASHP Heater".to_string(),
                     HeatPumpHeaterConfig {
                         common: HeatPumpCommonConfig {
+                            speed_control_mode: None,
                             zone_id: Some(1),
                             ..HeatPumpCommonConfig::default()
                         },
@@ -618,6 +619,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
                     "ASHP Cooler".to_string(),
                     HeatPumpCoolerConfig {
                         common: HeatPumpCommonConfig {
+                            speed_control_mode: None,
                             zone_id: Some(1),
                             ..HeatPumpCommonConfig::default()
                         },

@@ -136,6 +136,7 @@ impl HpCooler {
             eir,
             shr: hp_cfg.common.shr,
             number_of_speeds: hp_cfg.effective_number_of_speeds(),
+            speed_control_mode: hp_cfg.common.speed_control_mode,
             stage_capacities_w: hp_cfg.common.stage_cooling_capacities_w.clone(),
             stage_eirs: hp_cfg.common.stage_cooling_eirs.clone(),
             stage_shrs: hp_cfg.stage_shrs.clone(),
@@ -452,6 +453,7 @@ impl GshpCooler {
             eir,
             shr: hp_cfg.common.shr,
             number_of_speeds: hp_cfg.effective_number_of_speeds(),
+            speed_control_mode: hp_cfg.common.speed_control_mode,
             stage_capacities_w: hp_cfg.common.stage_cooling_capacities_w.clone(),
             stage_eirs: hp_cfg.common.stage_cooling_eirs.clone(),
             stage_shrs: hp_cfg.stage_shrs.clone(),
@@ -938,6 +940,7 @@ impl WshpCooler {
             eir,
             shr: hp_cfg.common.shr,
             number_of_speeds: hp_cfg.effective_number_of_speeds(),
+            speed_control_mode: hp_cfg.common.speed_control_mode,
             stage_capacities_w: hp_cfg.common.stage_cooling_capacities_w.clone(),
             stage_eirs: hp_cfg.common.stage_cooling_eirs.clone(),
             stage_shrs: hp_cfg.stage_shrs.clone(),
@@ -1290,6 +1293,7 @@ mod tests {
             crate::HeatPumpCoolerConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
                     heating_capacity_w: None,
@@ -1355,6 +1359,7 @@ mod tests {
     #[test]
     fn heat_pump_coolers_pass_zone_capacitance_to_the_inner_air_conditioner() {
         let hp_common = || crate::HeatPumpCommonConfig {
+            speed_control_mode: None,
             zone_id: Some(1),
             cooling_capacity_w: Some(8_000.0),
             cooling_eir: Some(0.33),
@@ -1536,6 +1541,151 @@ mod tests {
         );
     }
 
+    /// A two-stage mini-split cooler runs its declared two-stage ladder with
+    /// setpoint-based two-speed control.
+    #[test]
+    fn mshp_two_stage_typed_config_runs_two_speed_setpoint() {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        typed.common.number_of_speeds = 2;
+        typed.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+        typed.common.stage_cooling_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        typed.common.stage_cooling_eirs = Some(vec![0.35, 0.33]);
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_two_stage".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        let env = cooling_env(28.0, 35.0);
+        eq.init(&cfg, &env)
+            .expect("a two-stage mini-split cooler initializes");
+        assert_eq!(
+            eq.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::TwoSpeedSetpoint
+        );
+        assert_eq!(eq.inner.core.hvac.config.cooling_capacities_w.len(), 2);
+        eq.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: None,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("the two-stage cooler steps");
+        assert!(
+            ports.thermal[0].sensible_gain_w < 0.0,
+            "two-speed cooling must remove heat, got {}",
+            ports.thermal[0].sensible_gain_w
+        );
+    }
+
+    /// A declared two-stage mini-split cooler with only a rated capacity still
+    /// builds the two-stage endpoint ladder when no stage table resolved.
+    #[test]
+    fn mshp_two_stage_without_stage_table_expands_to_two_stage_fallback() {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        typed.common.number_of_speeds = 2;
+        typed.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+        typed.common.stage_cooling_capacities_w = None;
+        typed.common.stage_cooling_eirs = None;
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_two_stage_fallback".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        let env = cooling_env(28.0, 35.0);
+        eq.init(&cfg, &env)
+            .expect("a two-stage mini-split without a stage table initializes");
+        assert_eq!(
+            eq.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::TwoSpeedSetpoint
+        );
+        assert_eq!(
+            eq.inner.core.hvac.config.cooling_capacities_w,
+            vec![8_000.0 * 0.48889, 8_000.0 * 1.2],
+            "the declared two-stage fallback keeps the downsampled endpoints"
+        );
+        assert_eq!(eq.inner.core.hvac.config.eir_by_stage.len(), 2);
+        eq.inner.core.hvac.config.min_time_per_speed_s = 0.0;
+        eq.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: None,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("the two-stage fallback cooler steps");
+        assert_eq!(eq.telemetry().get(tk::SPEED_INDEX), Some(1.0));
+        assert!(ports.thermal[0].sensible_gain_w < 0.0);
+    }
+
+    /// A single-stage mini-split cooler stays single-speed without expanding
+    /// to the generated four-stage ladder.
+    #[test]
+    fn mshp_single_stage_typed_config_stays_single_speed() {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        typed.common.number_of_speeds = 1;
+        typed.common.speed_control_mode = Some(SpeedControlMode::SingleSpeed);
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_single_stage".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        let env = cooling_env(28.0, 35.0);
+        eq.init(&cfg, &env)
+            .expect("a single-stage mini-split cooler initializes");
+        assert_eq!(
+            eq.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::SingleSpeed
+        );
+        assert_eq!(eq.inner.core.hvac.config.cooling_capacities_w.len(), 1);
+        eq.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: None,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("the single-stage cooler steps");
+        assert!(
+            ports.thermal[0].sensible_gain_w < 0.0,
+            "single-speed cooling must remove heat, got {}",
+            ports.thermal[0].sensible_gain_w
+        );
+    }
+
     /// MSHP cooler must use the canonical SI airflow ratio for mini-split cooling.
     #[test]
     fn mshp_cooler_uses_mini_split_cool_default_airflow_ratio() {
@@ -1571,6 +1721,7 @@ mod tests {
             "MSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(10_000.0),
                     cooling_eir: Some(0.30),
@@ -1851,6 +2002,7 @@ mod tests {
                 "MSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
                         cooling_eir: Some(0.33),
@@ -1951,6 +2103,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -1977,6 +2130,7 @@ mod tests {
                     crate::HeatPumpCoolerConfig {
                         reject_unknown_keys: crate::RejectUnknownKeys,
                         common: crate::HeatPumpCommonConfig {
+                            speed_control_mode: None,
                             zone_id: Some(1),
                             cooling_capacity_w: Some(8_000.0),
                             cooling_eir: Some(0.33),
@@ -2011,6 +2165,7 @@ mod tests {
                 "WSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
                         cooling_eir: Some(0.33),
@@ -2050,6 +2205,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2088,6 +2244,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2136,6 +2293,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2154,6 +2312,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2246,6 +2405,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2305,6 +2465,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2342,6 +2503,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2398,6 +2560,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
@@ -2536,6 +2699,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),

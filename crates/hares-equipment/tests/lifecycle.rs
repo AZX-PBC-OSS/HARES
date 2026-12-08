@@ -703,6 +703,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Air Conditioner" => typed_alias_config(
             class,
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_w: 8_000.0,
@@ -792,6 +793,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 HeatPumpHeaterConfig {
                     reject_unknown_keys: RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        speed_control_mode: None,
                         equipment_id: None,
                         zone_id: None,
                         heating_capacity_w: Some(8_000.0),
@@ -847,6 +849,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
             HeatPumpCoolerConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: None,
                     heating_capacity_w: Some(8_000.0),
@@ -1707,6 +1710,7 @@ fn gshp_heater_pump_power_in_telemetry_and_ports() {
     let typed = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            speed_control_mode: None,
             zone_id: Some(1),
             heating_capacity_w: Some(8_000.0),
             heating_eir: Some(3.412_141_633 / 9.0),
@@ -1785,6 +1789,7 @@ fn gshp_cooler_pump_power_in_telemetry_and_ports() {
     let typed = HeatPumpCoolerConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            speed_control_mode: None,
             zone_id: Some(1),
             heating_capacity_w: Some(8_000.0),
             heating_eir: Some(3.412_141_633 / 9.0),

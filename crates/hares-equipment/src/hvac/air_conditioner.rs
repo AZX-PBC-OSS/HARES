@@ -66,6 +66,7 @@ use crate::config::constructor_equipment_id;
 
 const CRANKCASE_HEATER_W: f64 = 50.0;
 const CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.8;
+const MSHP_TWO_STAGE_COOLING_CAPACITY_RATIOS: [f64; 2] = [0.48889, 1.2];
 
 pub struct AirConditioner {
     pub(super) core: CoolingCore,
@@ -916,6 +917,20 @@ impl CoolingCore {
 
             self.hvac.config.cooling_capacities_w = if let Some(stages) = &cfg.stage_capacities_w {
                 stages.clone()
+            } else if cfg.system_type.as_deref() == Some("mini-split")
+                && cfg
+                    .speed_control_mode
+                    .and_then(SpeedControlMode::declared_stage_count)
+                    == Some(2)
+            {
+                // A declared two-stage mini-split whose rating kind has no
+                // stage-table match still needs a two-stage runtime ladder.
+                // Use the same endpoint ratios as the resolver's 4 -> 2
+                // downsample; the continuous four-speed fallback remains a
+                // single rated capacity, as before.
+                MSHP_TWO_STAGE_COOLING_CAPACITY_RATIOS
+                    .map(|ratio| cfg.capacity_w * ratio)
+                    .to_vec()
             } else {
                 vec![cfg.capacity_w]
             };
@@ -2688,6 +2703,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
         "AC".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 8_000.0,
@@ -5676,6 +5692,7 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -6822,6 +6839,7 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 charge_defect_ratio,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -7223,6 +7241,7 @@ mod tests {
     /// Create and init an AirConditioner with a specific `min_oat_cooling_c` and speed mode.
     fn init_ac_with_lockout(min_oat_cooling_c: f64, n_speeds: u8) -> AirConditioner {
         let inner_cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -8235,6 +8254,7 @@ mod dr_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -8852,6 +8872,7 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -8956,6 +8977,7 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -9574,6 +9596,7 @@ mod ideal_capacity_tests {
             "ac_par".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -9799,6 +9822,7 @@ mod defaults_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
@@ -10018,6 +10042,7 @@ mod defaults_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -10280,6 +10305,7 @@ mod speed_selection_parity_tests {
     /// cooling_capacities_w directly so both sides use the same stage values.
     fn make_cooling_core(capacities_w: Vec<f64>) -> CoolingCore {
         let typed = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: *capacities_w.last().unwrap_or(&10_000.0),
@@ -10565,6 +10591,7 @@ mod speed_selection_parity_tests {
             "CAC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -10642,6 +10669,7 @@ mod speed_selection_parity_tests {
         n_eir_curves: usize,
     ) -> EquipmentConfig {
         let typed = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: *capacities_w.last().unwrap_or(&10_000.0),

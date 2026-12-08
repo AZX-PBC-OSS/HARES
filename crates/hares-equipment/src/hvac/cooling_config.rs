@@ -34,6 +34,15 @@ pub struct CentralAirConditionerConfig {
     /// Number of compressor speeds (1, 2, or 4 for variable-speed).
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
+    /// The speed-control mode the input declared, when it stated one.
+    ///
+    /// `None` (the serde default) keeps the established derivation from
+    /// [`Self::number_of_speeds`] and the mini-split `system_type`. An
+    /// explicit value wins, so an HPXML `<CompressorType>` reaches the
+    /// equipment unchanged; it must agree with `number_of_speeds` and any
+    /// per-stage tables or [`Self::validate`] refuses the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_control_mode: Option<SpeedControlMode>,
     /// Per-stage cooling capacities (W), the unit's capacity ladder when
     /// present: the init builds the stage table from it and reads
     /// [`Self::capacity_w`] only as the fallback a no-table config takes.
@@ -158,6 +167,9 @@ impl EquipmentTypedConfig for CentralAirConditionerConfig {
 
 impl CentralAirConditionerConfig {
     pub fn cooling_speed_control_mode(&self) -> SpeedControlMode {
+        if let Some(mode) = self.speed_control_mode {
+            return mode;
+        }
         if self.system_type.as_deref() == Some("mini-split") {
             return SpeedControlMode::VariableSpeedIdeal;
         }
@@ -216,6 +228,16 @@ impl CentralAirConditionerConfig {
                 self.number_of_speeds
             )));
         }
+        super::core_config::validate_speed_control_consistency(
+            "CentralAirConditionerConfig",
+            self.speed_control_mode,
+            self.number_of_speeds,
+            &[
+                ("stage_capacities_w", self.stage_capacities_w.as_deref()),
+                ("stage_eirs", self.stage_eirs.as_deref()),
+                ("stage_shrs", self.stage_shrs.as_deref()),
+            ],
+        )?;
         for (name, value) in [
             ("cooling_setpoint_c", self.setpoint.cooling_setpoint_c),
             ("heating_setpoint_c", self.setpoint.heating_setpoint_c),
@@ -717,6 +739,13 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                 "number_of_speeds",
                 hares_types::FieldMeta {
                     description: Some("the number of speed stages"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "speed_control_mode",
+                hares_types::FieldMeta {
+                    description: Some("the explicit speed-control mode, when the input states one"),
                     ..Default::default()
                 },
             ),
@@ -1235,6 +1264,7 @@ mod tests {
     #[test]
     fn central_ac_config_round_trips() {
         let cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: Some(1),
             zone_id: Some(1),
             capacity_w: 12_000.0,
@@ -1311,6 +1341,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_zero_capacity() {
         let cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 0.0,
@@ -1355,6 +1386,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_negative_seer() {
         let cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1399,6 +1431,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_unsupported_speed_count() {
         let cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1443,6 +1476,7 @@ mod tests {
     #[test]
     fn central_ac_rejects_stage_length_mismatch() {
         let cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1487,6 +1521,7 @@ mod tests {
     #[test]
     fn central_ac_typed_speed_mode_and_cd_follow_speed_count() {
         let mut cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1545,6 +1580,7 @@ mod tests {
     fn single_speed_ac_cd_derived_from_seer() {
         fn make_single_speed(eir: f64) -> CentralAirConditionerConfig {
             CentralAirConditionerConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_w: 10_000.0,
@@ -2020,6 +2056,7 @@ mod tests {
     fn central_ac_derived_plf_cd_ignores_explicit_startup_cd() {
         let eir = 3.412_141_633 / 10.0;
         let cfg = CentralAirConditionerConfig {
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 10_000.0,
@@ -2194,5 +2231,80 @@ mod tests {
                 "load fraction {good:?} must validate"
             );
         }
+    }
+
+    /// An explicit `speed_control_mode` round-trips, and an absent one
+    /// deserializes to `None` without appearing in the serialized form.
+    #[test]
+    fn speed_control_mode_round_trips_and_stays_absent_when_unset() {
+        let absent: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 4,
+        }))
+        .expect("a config without the field deserializes");
+        assert_eq!(absent.speed_control_mode, None);
+        let serialized = serde_json::to_value(&absent).expect("serializes");
+        assert!(
+            serialized.get("speed_control_mode").is_none(),
+            "an unset field must not be serialized: {serialized}"
+        );
+
+        let present: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 2,
+            "speed_control_mode": "TwoSpeedSetpoint",
+        }))
+        .expect("a config with the field deserializes");
+        assert_eq!(
+            present.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(
+            present.cooling_speed_control_mode(),
+            SpeedControlMode::TwoSpeedSetpoint,
+            "the explicit mode wins over the mini-split/system derivation"
+        );
+        let round_tripped: CentralAirConditionerConfig =
+            serde_json::from_value(serde_json::to_value(&present).expect("serializes"))
+                .expect("round-trips");
+        assert_eq!(round_tripped.speed_control_mode, present.speed_control_mode);
+    }
+
+    /// A `speed_control_mode` that contradicts the declared stage count or a
+    /// per-stage table is rejected fail-closed.
+    #[test]
+    fn validate_rejects_contradictory_speed_control_mode() {
+        let cfg: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 4,
+            "speed_control_mode": "SingleSpeed",
+        }))
+        .expect("deserializes");
+        let err = cfg
+            .validate()
+            .expect_err("SingleSpeed with four declared speeds must fail");
+        assert!(
+            err.to_string().contains("SingleSpeed") && err.to_string().contains("number_of_speeds"),
+            "the error must name the mode and the contradiction: {err}"
+        );
+
+        let cfg: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 2,
+            "speed_control_mode": "TwoSpeedSetpoint",
+            "stage_capacities_w": [5_000.0],
+        }))
+        .expect("deserializes");
+        let err = cfg
+            .validate()
+            .expect_err("a two-speed mode with a one-stage table must fail");
+        assert!(
+            err.to_string().contains("stage_capacities_w"),
+            "the error must name the offending table: {err}"
+        );
     }
 }

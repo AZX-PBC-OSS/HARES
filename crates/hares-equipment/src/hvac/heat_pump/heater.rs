@@ -946,24 +946,44 @@ impl HeatPumpHeaterCore {
         }
 
         if cfg.common.is_mini_split || matches!(self.variant, HeaterVariant::Minisplit) {
-            self.hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
-            if self.hvac.config.heating_capacities_w.len() == 1 {
+            // The declared control mode wins: a single- or two-stage mini-split
+            // runs its declared ladder, and a mini-split whose mode fixes no
+            // stage count (variable-speed, multi-speed, or unstated) expands a
+            // bare rated capacity to the four-stage default table. A declared
+            // two-stage mode with only a rated capacity present (a degraded
+            // resolution that attached no stage table) still expands to a
+            // two-stage fallback ladder, so the built ladder matches the
+            // declared stage count rather than leaving one stage under a
+            // two-speed control mode.
+            let speed_mode = cfg
+                .common
+                .speed_control_mode
+                .unwrap_or(SpeedControlMode::VariableSpeedIdeal);
+            self.hvac.config.speed_control_mode = speed_mode;
+            let declared_stages = speed_mode.declared_stage_count().map_or(4, usize::from);
+            if declared_stages > 1 && self.hvac.config.heating_capacities_w.len() == 1 {
                 let base_cap = self.hvac.config.heating_capacities_w[0];
                 let base_eir = self.hvac.config.eir_by_stage[0];
-                let n: usize = 4;
+                let n: usize = declared_stages;
                 // The default stage table is OCHRE's `MSHP Heater` row
                 // (MSHP_DEFAULT_STAGE_RATIOS): the top stage exceeds rated and
                 // the CSV's per-stage COP columns are adopted at the resolve
-                // layer for HPXML inputs. EnergyPlus's Coil:Heating:DX:MultiSpeed
-                // takes explicit stage capacities and has no spacing default.
-                // A declared min_compressor_fraction (HPXML MinimumCapacity),
-                // including exactly 0.25, keeps the even family from that
-                // fraction as the explicit override; undeclared takes OCHRE's
-                // table.
+                // layer for HPXML inputs. A two-stage declaration takes the
+                // table's endpoint pair, the same `[0.4, 1.2]` the resolver's
+                // `4 -> 2` downsampling selects. EnergyPlus's
+                // Coil:Heating:DX:MultiSpeed takes explicit stage capacities and
+                // has no spacing default. A declared min_compressor_fraction
+                // (HPXML MinimumCapacity), including exactly 0.25, keeps the even
+                // family from that fraction as the explicit override; undeclared
+                // takes OCHRE's table.
                 let ratios: Vec<f64> = match cfg.common.min_compressor_fraction {
                     Some(min_frac) => (0..n)
                         .map(|i| min_frac + (1.0 - min_frac) * i as f64 / (n - 1) as f64)
                         .collect(),
+                    None if n == 2 => vec![
+                        MSHP_DEFAULT_STAGE_RATIOS[0],
+                        MSHP_DEFAULT_STAGE_RATIOS[MSHP_DEFAULT_STAGE_RATIOS.len() - 1],
+                    ],
                     None => MSHP_DEFAULT_STAGE_RATIOS.to_vec(),
                 };
                 self.hvac.config.heating_capacities_w =
@@ -1031,9 +1051,10 @@ impl HeatPumpHeaterCore {
         }
 
         // Shared init resolves Cd before this equipment selects its final
-        // speed mode. Re-resolve variable-speed Cd now so the no-curve PLF
-        // fallback keeps its identity value; explicit Cd overrides still win.
-        if self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
+        // speed mode. Re-resolve the mini-split's declared mode now so the
+        // no-curve PLF fallback uses the matching coefficient; explicit Cd
+        // overrides still win.
+        if is_mini_split {
             self.hvac.runtime.plf_cooling_degradation_coeff = super::super::core_config::resolve_cd(
                 config,
                 self.hvac.config.speed_control_mode,
@@ -3129,6 +3150,7 @@ mod tests {
         DefrostConfig, DefrostControl, Equipment, EquipmentConfig, HeatPumpCommonConfig,
         HeatPumpHeaterConfig,
     };
+    use hares_physics::constants::KW_TO_W;
 
     fn env(zone_temp_c: f64, outdoor_c: f64, outdoor_w: f64) -> EnvironmentState {
         EnvironmentState {
@@ -3180,6 +3202,7 @@ mod tests {
         HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -3244,6 +3267,7 @@ mod tests {
         HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(rated_w),
@@ -3493,6 +3517,143 @@ mod tests {
             "1-entry mini-split table expands to 4 stages and must accept 4-stage flow curves",
         );
         assert_eq!(eq.core.hvac.config.heating_capacities_w.len(), 4);
+    }
+
+    /// A two-stage mini-split heater runs its declared two-stage ladder with
+    /// time-based two-speed control, keeping the ductless `duct_dse = 1.0` and
+    /// the pan heater intact.
+    #[test]
+    fn mshp_two_stage_typed_config_runs_two_speed_time() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.number_of_speeds = 2;
+        typed.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedTime);
+        typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 10_000.0]);
+        typed.common.stage_heating_eirs = Some(vec![0.30, 0.28]);
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_two_stage".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let e = env(15.0, -5.0, 0.004);
+        eq.init(&cfg, &e)
+            .expect("a two-stage mini-split initializes");
+        assert_eq!(
+            eq.core.hvac.config.speed_control_mode,
+            SpeedControlMode::TwoSpeedTime
+        );
+        assert_eq!(
+            eq.core.hvac.config.heating_capacities_w,
+            vec![4_000.0, 10_000.0]
+        );
+        assert_eq!(eq.core.hvac.config.duct_dse, 1.0);
+        assert_eq!(
+            eq.core.pan_heater_w,
+            super::super::constants::MSHP_PAN_HEATER_DEFAULT_KW * KW_TO_W
+        );
+        eq.update_control(&e);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&e, Duration::from_secs(60), &mut ports)
+            .expect("the two-stage heater steps");
+        assert!(
+            ports.thermal[0].sensible_gain_w > 0.0,
+            "two-speed heating must add heat, got {}",
+            ports.thermal[0].sensible_gain_w
+        );
+    }
+
+    /// A two-stage mini-split heater declared with only a rated capacity (no
+    /// resolved stage table, as a degraded multi-speed resolution leaves it)
+    /// still builds a two-stage ladder, so the built ladder matches the
+    /// declared stage count instead of failing the curve-count contract with a
+    /// single stage.
+    #[test]
+    fn mshp_two_stage_without_stage_table_expands_to_two_stage_fallback() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.number_of_speeds = 2;
+        typed.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedTime);
+        typed.common.stage_heating_capacities_w = None;
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_two_stage_fallback".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let e = env(15.0, -5.0, 0.004);
+        eq.init(&cfg, &e)
+            .expect("a two-stage mini-split without a stage table initializes");
+        assert_eq!(
+            eq.core.hvac.config.speed_control_mode,
+            SpeedControlMode::TwoSpeedTime
+        );
+        assert_eq!(
+            eq.core.hvac.config.heating_capacities_w,
+            vec![4_000.0, 12_000.0],
+            "the declared two-stage fallback keeps the 0.4/1.2 endpoints"
+        );
+        assert_eq!(eq.core.hvac.config.duct_dse, 1.0);
+        assert_eq!(
+            eq.core.hvac.runtime.plf_cooling_degradation_coeff, 0.11,
+            "two-speed control uses its own cycling degradation coefficient"
+        );
+        eq.update_control(&e);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&e, Duration::from_secs(60), &mut ports)
+            .expect("the two-stage fallback heater steps");
+        assert!(
+            ports.thermal[0].sensible_gain_w > 0.0,
+            "two-speed heating must add heat, got {}",
+            ports.thermal[0].sensible_gain_w
+        );
+    }
+
+    /// A single-stage mini-split heater runs its single declared stage without
+    /// expanding to the four-stage default ladder.
+    #[test]
+    fn mshp_single_stage_typed_config_does_not_expand() {
+        let mut typed = mshp_typed_config(10_000.0);
+        typed.common.number_of_speeds = 1;
+        typed.common.speed_control_mode = Some(SpeedControlMode::SingleSpeed);
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_single_stage".to_string(),
+            "MSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        let e = env(15.0, -5.0, 0.004);
+        eq.init(&cfg, &e)
+            .expect("a single-stage mini-split initializes");
+        assert_eq!(
+            eq.core.hvac.config.speed_control_mode,
+            SpeedControlMode::SingleSpeed
+        );
+        assert_eq!(eq.core.hvac.config.heating_capacities_w, vec![10_000.0]);
+        assert_eq!(eq.core.hvac.config.duct_dse, 1.0);
+        assert_eq!(
+            eq.core.pan_heater_w,
+            super::super::constants::MSHP_PAN_HEATER_DEFAULT_KW * KW_TO_W
+        );
+        eq.update_control(&e);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&e, Duration::from_secs(60), &mut ports)
+            .expect("the single-stage heater steps");
+        assert!(
+            ports.thermal[0].sensible_gain_w > 0.0,
+            "single-speed heating must add heat, got {}",
+            ports.thermal[0].sensible_gain_w
+        );
     }
 
     /// An empty `stage_heating_capacities_w` must fall through to the heater's
@@ -5559,6 +5720,7 @@ mod tests {
     fn er_stages_validation_rejects_zero() {
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                speed_control_mode: None,
                 er_stages: 0,
                 ..HeatPumpCommonConfig::default()
             },
@@ -5575,6 +5737,7 @@ mod tests {
     fn er_stages_validation_rejects_five() {
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                speed_control_mode: None,
                 er_stages: 5,
                 ..HeatPumpCommonConfig::default()
             },
@@ -7231,6 +7394,7 @@ mod tests {
 
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                speed_control_mode: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
                 heating_eir: Some(1.0 / 3.0),
@@ -7267,6 +7431,7 @@ mod tests {
         use crate::config::EquipmentTypedConfig;
         let mut typed = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                speed_control_mode: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
                 heating_eir: Some(0.33),
@@ -9150,6 +9315,7 @@ mod tests {
             HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     charge_defect_ratio,
                     equipment_id: None,
                     zone_id: Some(1),
@@ -9753,6 +9919,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(8_000.0),
@@ -9973,6 +10140,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(6_000.0),
@@ -10140,6 +10308,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(6_000.0),
@@ -10244,6 +10413,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
                     heating_capacity_w: None,
@@ -10337,6 +10507,7 @@ mod ideal_capacity_tests {
         let mut typed = crate::HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: crate::HeatPumpCommonConfig {
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: None,
@@ -10684,6 +10855,7 @@ mod ideal_capacity_tests {
             "ASHP Heater".to_string(),
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(*capacities_w.last().unwrap_or(&8_000.0)),
                     heating_eir: Some(0.33),
