@@ -483,7 +483,7 @@ pub struct ArchetypePreset {
     pub id: EvArchetypeId,
     pub label: &'static str,
     pub charging_level: ChargingLevel,
-    /// The EVSE's AC power limit [W] for this archetype, or `None` when the
+    /// The EVSE's AC power limit \[W\] for this archetype, or `None` when the
     /// archetype leaves the vehicle's onboard charger to govern. The four L1
     /// archetypes model a standard 120 V / 15 A branch circuit (1,800 W).
     pub evse_power_limit_w: Option<f64>,
@@ -550,7 +550,7 @@ fn apply_source_tag(mut seed: [u8; 32], (byte_index, tag): (usize, u8)) -> [u8; 
 }
 
 impl ArchetypePreset {
-    /// The AC EVSE charging-power rating [W] for a vehicle of `spec` under
+    /// The AC EVSE charging-power rating \[W\] for a vehicle of `spec` under
     /// this archetype: the vehicle's Level 2 rating, bounded by the
     /// archetype's EVSE limit when it carries one.
     #[must_use]

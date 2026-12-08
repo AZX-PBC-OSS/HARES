@@ -164,6 +164,53 @@ fn removing_pv_releases_its_roof_coverage() {
     );
 }
 
+/// Re-adding the removed panel must restore a usable irradiance surface,
+/// not just its roster entry and roof coverage.
+#[test]
+fn readding_removed_pv_restores_irradiance_surface() {
+    let mut dwelling = Dwelling::from_config(base_pv_config("readd", &base_pv_xml()))
+        .expect("the dwelling builds");
+    let removed = dwelling
+        .remove_equipment("PV #1")
+        .expect("the panel removes");
+    let orientations = removed.pv_orientations();
+    assert!(
+        !orientations.is_empty(),
+        "the assembled panel has an orientation"
+    );
+    let registered = |dwelling: &Dwelling, surface_id: u32| {
+        dwelling
+            .environment
+            .surface_geometry()
+            .iter()
+            .find(|surface| surface.surface_id == surface_id)
+            .cloned()
+    };
+    assert!(
+        orientations
+            .iter()
+            .all(|orientation| registered(&dwelling, orientation.surface_id).is_none()),
+        "the removal drops the panel's irradiance surface"
+    );
+
+    dwelling
+        .add_equipment(removed)
+        .expect("the removed panel can join again");
+    for orientation in &orientations {
+        let surface = registered(&dwelling, orientation.surface_id)
+            .expect("the re-added panel's irradiance surface registers again");
+        assert_eq!(
+            (surface.tilt_deg, surface.azimuth_deg),
+            (orientation.tilt_deg, orientation.azimuth_deg),
+            "the restored surface carries the panel's own orientation, so it \
+             computes the orientation's irradiance"
+        );
+    }
+    dwelling
+        .step()
+        .expect("the re-added panel must find its irradiance surface");
+}
+
 /// Clearing the roster leaves no panel to shade the roof: the coverage
 /// entry drops out rather than surviving the equipment that produced it.
 #[test]

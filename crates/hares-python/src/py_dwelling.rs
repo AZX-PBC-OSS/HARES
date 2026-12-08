@@ -8,7 +8,6 @@ use chrono::{DateTime, Duration, FixedOffset};
 use hares_core::{
     ActorConfig, ActorRegistry, BatteryLutData, Dwelling, DwellingBlueprint,
     DwellingBlueprintBuilder, DwellingCheckpoint, DwellingConfig, PremiseZip,
-    environment::SurfaceGeometry,
 };
 use hares_equipment::{
     BatteryConfig, BatteryLutType, EquipmentConfig, EquipmentRegistry, EvConfig,
@@ -1767,9 +1766,10 @@ impl PyDwelling {
 
     pub fn add_pv(&mut self, pv: &PyPv) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
-        let (eq, orientations) = self.prepare_pv(pv, &dwelling)?;
+        let eq = self.prepare_pv(pv, &dwelling)?;
+        // The accepted roster change registers the panel's irradiance
+        // surfaces: the dwelling's PV reconciliation owns that lifecycle.
         dwelling.add_equipment(eq).map_err(to_py_err)?;
-        register_pv_orientations(&mut dwelling, orientations)?;
         Ok(())
     }
 
@@ -1928,9 +1928,8 @@ impl PyDwelling {
         let mut dwelling = self.acquire()?;
         let prepared = self.prepare_equipment(equipment, &dwelling)?;
         dwelling
-            .replace_equipment(&name, prepared.equipment)
+            .replace_equipment(&name, prepared)
             .map_err(to_py_err)?;
-        register_pv_orientations(&mut dwelling, prepared.pv_orientations)?;
         Ok(())
     }
 
@@ -2953,10 +2952,10 @@ impl PyDwelling {
         Ok(eq)
     }
 
-    /// Build and initialize a PV panel, returning it with the orientations
-    /// whose irradiance surfaces register once the panel is accepted. The
-    /// caller holds the dwelling guard, so the preflight, init, roster
-    /// change, and surface registration are one atomic step.
+    /// Build and initialize a PV panel. The caller holds the dwelling
+    /// guard, so the preflight, init, and roster change are one atomic
+    /// step; the accepted roster change registers the panel's irradiance
+    /// surfaces (the dwelling's PV reconciliation owns that lifecycle).
     ///
     /// PV init requires an irradiance entry per array. The environment
     /// computes real irradiance during simulation, so a zero placeholder
@@ -2966,10 +2965,7 @@ impl PyDwelling {
         &self,
         pv: &PyPv,
         dwelling: &Dwelling,
-    ) -> PyResult<(
-        Box<dyn hares_equipment::Equipment>,
-        Vec<hares_equipment::PvOrientation>,
-    )> {
+    ) -> PyResult<Box<dyn hares_equipment::Equipment>> {
         let config = pv_config_from_py(pv)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let mut eq = self
@@ -3003,7 +2999,7 @@ impl PyDwelling {
             }
         }
         eq.init(&config, &init_env).map_err(to_py_err)?;
-        Ok((eq, orientations))
+        Ok(eq)
     }
 
     /// Build, initialize, and apply the configured charging curve of an EV.
@@ -3056,67 +3052,23 @@ impl PyDwelling {
         &self,
         obj: &Bound<'_, PyAny>,
         dwelling: &Dwelling,
-    ) -> PyResult<PreparedEquipment> {
+    ) -> PyResult<Box<dyn hares_equipment::Equipment>> {
         if let Ok(battery) = obj.extract::<PyRef<'_, PyBattery>>() {
-            return Ok(PreparedEquipment {
-                equipment: self.prepare_battery(&battery, dwelling)?,
-                pv_orientations: Vec::new(),
-            });
+            return self.prepare_battery(&battery, dwelling);
         }
         if let Ok(pv) = obj.extract::<PyRef<'_, PyPv>>() {
-            let (equipment, pv_orientations) = self.prepare_pv(&pv, dwelling)?;
-            return Ok(PreparedEquipment {
-                equipment,
-                pv_orientations,
-            });
+            return self.prepare_pv(&pv, dwelling);
         }
         if let Ok(ev) = obj.extract::<PyRef<'_, PyEv>>() {
-            return Ok(PreparedEquipment {
-                equipment: self.prepare_ev(&ev, dwelling)?,
-                pv_orientations: Vec::new(),
-            });
+            return self.prepare_ev(&ev, dwelling);
         }
         if let Ok(bridge) = obj.extract::<PyRef<'_, PyProtocolBridge>>() {
-            return Ok(PreparedEquipment {
-                equipment: self.prepare_protocol_bridge(&bridge, dwelling)?,
-                pv_orientations: Vec::new(),
-            });
+            return self.prepare_protocol_bridge(&bridge, dwelling);
         }
         Err(PyValueError::new_err(
             "equipment must be a Battery, PV, EV, or ProtocolBridge instance",
         ))
     }
-}
-
-/// Register a PV panel's orientations so Perez irradiance is computed for
-/// them during simulation. Called only once the dwelling accepts the panel,
-/// so a refused panel leaves the registered surfaces unchanged.
-fn register_pv_orientations(
-    dwelling: &mut Dwelling,
-    orientations: Vec<hares_equipment::PvOrientation>,
-) -> PyResult<()> {
-    for orientation in orientations {
-        dwelling
-            .environment
-            .register_pv_surface(SurfaceGeometry {
-                surface_id: orientation.surface_id,
-                azimuth_deg: orientation.azimuth_deg,
-                tilt_deg: orientation.tilt_deg,
-                area_m2: 1.0,
-                omni_directional: false,
-            })
-            .map_err(to_py_err)?;
-    }
-    Ok(())
-}
-
-/// Equipment built from a Python config, initialized and carrying its
-/// configured LUTs, ready to join or replace a roster entry. A PV also
-/// carries the orientations whose irradiance surfaces register only once
-/// the panel is accepted, so a refused panel changes nothing.
-struct PreparedEquipment {
-    equipment: Box<dyn hares_equipment::Equipment>,
-    pv_orientations: Vec<hares_equipment::PvOrientation>,
 }
 
 #[pyclass(name = "TimestepsIter")]

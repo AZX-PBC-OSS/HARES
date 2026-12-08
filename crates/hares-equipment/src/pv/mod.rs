@@ -1023,10 +1023,16 @@ impl Equipment for PV {
         &self.ports
     }
 
-    fn pv_surface_ids(&self) -> Vec<u32> {
+    fn pv_orientations(&self) -> Vec<PvOrientation> {
         self.arrays
             .iter()
-            .filter_map(|array| array.surface_id)
+            .filter_map(|array| {
+                array.surface_id.map(|surface_id| PvOrientation {
+                    tilt_deg: array.tilt_deg,
+                    azimuth_deg: array.azimuth_deg,
+                    surface_id,
+                })
+            })
             .collect()
     }
 

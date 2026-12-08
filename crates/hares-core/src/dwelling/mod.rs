@@ -589,13 +589,7 @@ fn register_pv_surfaces(
 ) -> Result<()> {
     for spec in specs.iter().filter(|s| s.name == "PV") {
         for orientation in pv_orientations(spec)? {
-            env.register_pv_surface(crate::environment::SurfaceGeometry {
-                surface_id: orientation.surface_id,
-                azimuth_deg: orientation.azimuth_deg,
-                tilt_deg: orientation.tilt_deg,
-                area_m2: 1.0, // area irrelevant for Perez -- only orientation matters
-                omni_directional: false,
-            })?;
+            env.register_pv_orientation(orientation)?;
         }
     }
     Ok(())

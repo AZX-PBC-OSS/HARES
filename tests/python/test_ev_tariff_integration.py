@@ -55,6 +55,35 @@ def _ev_power_col(df, vehicle_label: str) -> str:
     pytest.fail(f"No power column for '{vehicle_label}' in {df.columns}")
 
 
+def _hpxml_with_ev(
+    tmp_path,
+    name: str,
+    *,
+    max_charging_power_kw: float,
+    capacity_kwh: float,
+):
+    """The committed base sample with one Level 2 ``ElectricVehicle`` injected."""
+    from conftest import HPXML
+
+    with open(HPXML) as base:
+        xml = base.read().replace(
+            "</Systems>",
+            "<ElectricVehicles>"
+            "<ElectricVehicle>"
+            "<SystemIdentifier id='ev1'/>"
+            "<ChargingLevel>Level 2</ChargingLevel>"
+            f"<MaxChargingPower>{max_charging_power_kw}</MaxChargingPower>"
+            f"<BatteryCapacity><Value>{capacity_kwh}</Value><Units>kWh</Units></BatteryCapacity>"
+            "</ElectricVehicle>"
+            "</ElectricVehicles>"
+            "</Systems>",
+        )
+    assert "ElectricVehicle" in xml, "injection point </Systems> not found"
+    path = tmp_path / f"{name}.xml"
+    path.write_text(xml)
+    return path
+
+
 class TestArchetypeTariffIntegration:
 
     def test_ev_with_tariff_produces_nonempty_billing(self):
@@ -307,7 +336,7 @@ class TestChargingLoadProfile:
         )
 
     def test_l1_charge_power_realistic(self):
-        """L1 charging should be in the 1.0-1.8 kW range (120V/12-15A)."""
+        """An L1 archetype charges within its preset's 1.8 kW EVSE limit."""
         from hares import EvArchetypeId, VehicleId
 
         dw = make_dwelling(
@@ -329,10 +358,11 @@ class TestChargingLoadProfile:
         max_power = charging[col].max()
 
         assert isinstance(max_power, (int, float)) and max_power <= 1.9, (
-            f"L1 max power {max_power:.2f} kW exceeds L1 limit (~1.8 kW)"
+            f"L1 max power {max_power:.2f} kW exceeds the archetype's 1.8 kW EVSE limit"
         )
         assert isinstance(median_power, (int, float)) and median_power >= 0.5, (
-            f"L1 median power {median_power:.2f} kW too low -- L1 should draw ~1.4 kW"
+            f"L1 median power {median_power:.2f} kW too low -- the archetype's "
+            "EVSE limit is 1.8 kW"
         )
 
     @pytest.mark.parametrize(
@@ -380,25 +410,13 @@ class TestHpxmlDeclaredEv:
     """
 
     def test_hpxml_declared_ev_default_strategy_charges(self, tmp_path):
-        from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+        from conftest import HARES_DEFAULTS, SCHEDULE, WEATHER
 
         from hares import Dwelling
 
-        xml = open(HPXML).read().replace(
-            "</Systems>",
-            "<ElectricVehicles>"
-            "<ElectricVehicle>"
-            "<SystemIdentifier id='ev1'/>"
-            "<ChargingLevel>Level 2</ChargingLevel>"
-            "<MaxChargingPower>7.2</MaxChargingPower>"
-            "<BatteryCapacity><Value>60</Value><Units>kWh</Units></BatteryCapacity>"
-            "</ElectricVehicle>"
-            "</ElectricVehicles>"
-            "</Systems>",
+        hpxml_path = _hpxml_with_ev(
+            tmp_path, "with_ev", max_charging_power_kw=7.2, capacity_kwh=60
         )
-        assert "ElectricVehicle" in xml, "injection point </Systems> not found"
-        hpxml_path = tmp_path / "with_ev.xml"
-        hpxml_path.write_text(xml)
 
         dw = Dwelling.from_hpxml(
             str(hpxml_path),
@@ -423,6 +441,50 @@ class TestHpxmlDeclaredEv:
             f"HPXML-declared default-strategy EV must charge over 3 days "
             f"(got {charge_kwh:.1f} kWh); a flat column means no driver actor "
             "was attached at construction to simulate driving"
+        )
+
+    def test_hpxml_22kw_ev_charges_at_declared_rating(self, tmp_path):
+        """A 22 kW HPXML ElectricVehicle reaches the physics unclamped.
+
+        The unified AC contract honors every valid rating within the
+        43,650 W envelope; the retired contract clamped L2 to 11.5 kW, so
+        a 22.0 kW peak through the Python entry point proves the HPXML
+        resolver, the assembly, and the charging physics share one
+        envelope with no silent rewriting in between.
+        """
+        from conftest import HARES_DEFAULTS, SCHEDULE, WEATHER
+
+        from hares import Dwelling
+
+        hpxml_path = _hpxml_with_ev(
+            tmp_path, "with_ev_22kw", max_charging_power_kw=22.0, capacity_kwh=75
+        )
+
+        dw = Dwelling.from_hpxml(
+            str(hpxml_path),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            # A summer start keeps the pack above the plating cutoff, so
+            # the peak draw is the EVSE rating itself, not a heater leg.
+            config=SimulationConfig(
+                start_time="2019-07-01T00:00:00",
+                duration=3 * 86400,
+                time_res=900,
+                master_seed=42,
+                reports=_frame_report(1),
+            ),
+        )
+        dw.initialize()
+        df = dw.simulate().reports[0].table()
+
+        col = _ev_power_col(df, "EV")
+        peak_kw = _scalar(df[col].max(), "peak EV power")
+        assert peak_kw == pytest.approx(22.0, rel=1e-9), (
+            f"the 22 kW HPXML EV must charge at its declared rating "
+            f"(peak {peak_kw:.2f} kW); a lower peak means the rating was "
+            "rewritten between the resolver and the physics"
         )
 
 

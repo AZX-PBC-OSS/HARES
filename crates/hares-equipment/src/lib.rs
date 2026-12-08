@@ -606,12 +606,11 @@ pub trait Equipment: Send + Sync {
     /// clear the flag.
     fn unmark_initialized(&mut self) {}
 
-    /// The PV orientation surface IDs this equipment reads irradiance
-    /// from, empty for every non-PV equipment. `Dwelling` reconciles the
-    /// environment's registered PV surfaces against this after a roster
-    /// change, so a removed or reoriented panel leaves no stale surface
-    /// behind while an orientation another live panel still reads stays.
-    fn pv_surface_ids(&self) -> Vec<u32> {
+    /// The PV orientations this equipment reads irradiance from, empty for
+    /// every non-PV equipment. `Dwelling` uses the geometry to register a
+    /// returning or replacement panel and reconciles the environment's
+    /// registered surfaces against the live roster after every change.
+    fn pv_orientations(&self) -> Vec<crate::pv::PvOrientation> {
         Vec::new()
     }
 

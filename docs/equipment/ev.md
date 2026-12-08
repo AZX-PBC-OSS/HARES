@@ -8,12 +8,68 @@ The EV charger models Level 1 and Level 2 residential charging with stochastic d
 
 ## Charging Model
 
-### Charging Levels
+### Charging Power Contract
 
-| Level | Power Range | Default |
-|-------|-------------|---------|
-| L1 | 1.0-1.8 kW | 1.4 kW (12A x 120V) |
-| L2 | 3.6-11.5 kW | Capacity-tiered: 1-2 (3.6), 3 (7.2), 4+ (11.5) |
+Every configured EVSE rating lives in one shared AC envelope, and each layer
+honors the configured value instead of rewriting it into a level band.
+
+**Accepted envelope**: `max_charging_power_w` must satisfy `0 < P <= 43,650 W`
+(`EV_AC_MAX_CHARGING_POWER_W`, the shared constant in `hares-equipment`).
+`EvConfig::validate` enforces it on every equipment construction, so a
+Python-built EV holding an out-of-envelope rating is refused when it joins a
+dwelling (its config object alone is not validated), and the HPXML resolver
+enforces it on `ElectricVehicle/MaxChargingPower` at the document boundary.
+The ceiling is the model-supported AC EVSE envelope for nominal 400 V
+line-to-line at 63 A three-phase (`sqrt(3) × 400 V × 63 A = 43,647.68 W` under
+the IEC 60038 nominal-voltage convention, rounded up to 43,650 W), sized to
+catch W-versus-kW unit errors and out-of-envelope ratings. It is a model
+envelope, not a standards maximum: IEC 61851-1 scopes AC charging up to
+1,000 V and IEC 62196-2 rates the Type 2 connector up to 480 V / 63 A, so the
+bound is neither a universal IEC maximum nor an AC/DC classifier. The Level 1
+/ Level 2 terminology itself follows SAE J1772 (AC Level 1: 120 V branch
+circuits; AC Level 2: 240 V single-phase EVSE).
+
+| Level | Rating source |
+|-------|---------------|
+| L1 | `max_charging_power_w`, bounded by `l1_current_a × l1_voltage_v` when the circuit is stated explicitly |
+| L2 | `max_charging_power_w` |
+
+**No silent clamping**: a valid rating is honored verbatim. A 15 kW L2, a
+22 kW three-phase, or a 3.68 kW L1 rating reaches the physics unchanged; the
+only bounds are the envelope above, an explicit L1 circuit, and the
+operational caps; preset-supplied ratings also carry the preset limit described
+below.
+
+**Defaults when charging power is omitted** (legacy ratings, kept for sources
+that never state a power): a Python-built EV and an HPXML plug-load
+`electric vehicle charging` entry default by size tier, the legacy two-size
+EV split: 7.2 kW for the smaller tier, 11.5 kW for the larger. The Python
+builder keys on pack capacity (below 56.875 kWh is the smaller tier) and the
+plug-load entry on its annual energy (below 1,500 kWh/yr).
+An explicit HPXML `<ElectricVehicle>` system instead requires `MaxChargingPower`
+(no silent default), and a vehicle built from the catalog takes its datasheet
+rating.
+
+**Archetype preset EVSE limits**: the four L1 driver presets
+(`DailyCommuterL1`, `WfhL1Minimal`, `WorkplaceCharger`, `RetireeL1`) carry
+`evse_power_limit_w` = 1,800 W; when the preset supplies the rating (with no
+explicit power override), that rating is `min(vehicle rating, 1,800 W)`
+(`ArchetypePreset::effective_charging_power_w`). The eight L2 presets carry no
+limit.
+
+**Explicit L1 circuit limits**: `l1_current_a` requires `l1_voltage_v`; there
+is no implicit 120 V default, because a current without a voltage has no
+physical circuit rating to derive. `l1_voltage_v` without `l1_current_a`
+remains allowed (descriptive metadata; the rating is unchanged), and L1
+fields on an L2 configuration remain allowed for round-trip compatibility.
+
+**Operational caps** (runtime, layered over the rating): `power_limit_w` is a
+hard external ceiling on the home charger's AC input (charge leg plus heater
+AC-equivalent, default none); away charging sits on the away site's own EVSE
+rating and is not dispatched through it. Demand-response events scale the
+allocated total (a commanded zero zeroes the port), and the Ready-By mandate
+paces at the average power that lands its target SOC, bounded by the home
+EVSE rating.
 
 ### Power Tapering
 
@@ -22,7 +78,7 @@ The EV charger models Level 1 and Level 2 residential charging with stochastic d
 - **Temperature derating** (no LUT): linear ramp from 0% (below `min_charge_temp_c` = 0 °C, the Li-plating cutoff — Battery University BU-410) to 100% (above `full_power_temp_c` = 10 °C)
 - **Plating cutoff**: charge power is zero at/below `min_charge_temp_c` unconditionally — including with a LUT, whose measurement regime normally starts above the cutoff; a curve cannot grant permission the BMS physics denies
 - **Taper limit**: prevents SOC overshoot: the taper power `(soc_limit - soc) * capacity / dt / efficiency` (W) on the charge leg
-- **Supply cap & priority**: the charger's AC input (charge leg + heater AC-equivalent) is bounded by `min(rating, power_limit)`; below the plating cutoff the heater takes the bound, above it charging draws first and the heater takes the remainder
+- **Supply cap & priority**: at home the charger's AC input (charge leg + heater AC-equivalent) is bounded by `min(rating, power_limit)`; below the plating cutoff the heater takes the bound, above it charging draws first and the heater takes the remainder
 - **DR**: the demand-response fraction is a multiplier on the allocated total (a commanded zero zeroes the port)
 
 ### Pack Thermal Model
@@ -78,7 +134,7 @@ Gaussian parameterisation.
 Applied in priority order:
 1. **Immediate Charge Hold**: if `immediate_target_soc` set and SOC >= threshold, charge blocked until `delay_until_hour`
 2. **TOU Peak Avoidance**: charging blocked during peak window `[start_hour, end_hour)` (wrap-around supported)
-3. **Ready-By Mandate**: paces the deficit at the average power that lands `ready_target_soc` by `ready_by_hour` (clamped to the rated power; a deadline in the past reads as tomorrow's - the departure recurs daily). A cancelled trip's deadline is cleared by the driver (`EvClearReadyBy`), so the mandate never outlives its trip.
+3. **Ready-By Mandate**: paces the deficit at the average power that lands `ready_target_soc` by `ready_by_hour` (bounded by the home EVSE rating; a deadline in the past reads as tomorrow's - the departure recurs daily). A cancelled trip's deadline is cleared by the driver (`EvClearReadyBy`), so the mandate never outlives its trip.
 
 ## V2L / V2G Discharge
 

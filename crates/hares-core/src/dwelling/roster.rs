@@ -5,8 +5,10 @@
 //! discipline: validate the candidate, plan every derived cache against the
 //! prospective roster with [`Dwelling::plan_roster_caches`] (which reads
 //! `self` and may fail), and only on `Ok` mutate the roster and install the
-//! plan with [`Dwelling::install_roster_caches`] (which cannot fail). A
-//! rejected change therefore leaves the dwelling exactly as it was.
+//! plan with [`Dwelling::install_roster_caches`], which applies the plan and
+//! decides nothing (its PV reconciliation registers the surfaces the plan
+//! preflighted, asserting that preflight). A rejected change therefore
+//! leaves the dwelling exactly as it was.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -960,10 +962,14 @@ impl Dwelling {
 
     /// Bring the environment's PV state to what the live roster implies.
     ///
-    /// Orientation surfaces: drop the ones no live panel reads, so a
-    /// removed, replaced, or reoriented panel's old surface leaves with it
-    /// and the solar override contract and per-step irradiance work follow
-    /// the live roster. Roof shading: replace the coverage map with the one
+    /// Orientation surfaces: drop the ones no live panel reads and register
+    /// the ones the live panels read, so a removed, replaced, or reoriented
+    /// panel's old surface leaves with it, a returning or replacement panel
+    /// finds its irradiance surface again, and the solar override contract
+    /// and per-step irradiance work follow the live roster. Registration is
+    /// the plan's preflighted decision applied (see
+    /// [`Self::plan_roster_caches`]), never a new one, so it asserts rather
+    /// than fails. Roof shading: replace the coverage map with the one
     /// the live panels' attachments and capacities imply, so a departed
     /// panel stops shading its roof and a resized one stops shading it by
     /// its old area. Envelope surfaces are never touched. Called by
@@ -971,12 +977,21 @@ impl Dwelling {
     /// change funnels through, only after the change commits, so a
     /// rejected change leaves the environment's PV state as it was.
     fn reconcile_pv_environment(&mut self) {
-        let required: Vec<u32> = self
+        let orientations: Vec<hares_equipment::PvOrientation> = self
             .equipment
             .iter()
-            .flat_map(|eq| eq.pv_surface_ids())
+            .flat_map(|eq| eq.pv_orientations())
+            .collect();
+        let required: Vec<u32> = orientations
+            .iter()
+            .map(|orientation| orientation.surface_id)
             .collect();
         self.environment.retain_pv_surfaces(&required);
+        for orientation in orientations {
+            self.environment
+                .register_pv_orientation(orientation)
+                .expect("roster planning preflighted every live PV orientation");
+        }
         let attachments: Vec<(u32, f64)> = self
             .equipment
             .iter()
@@ -1399,6 +1414,9 @@ impl Dwelling {
         let ambient_locations = self
             .environment
             .plan_ambient_locations(equipment.iter().filter_map(|eq| eq.ambient_location()))?;
+        for orientation in equipment.iter().flat_map(|eq| eq.pv_orientations()) {
+            self.environment.check_pv_surface(orientation.surface_id)?;
+        }
         let pv_roof_attachments: Vec<(u32, f64)> = equipment
             .iter()
             .flat_map(|eq| eq.pv_roof_attachments())
@@ -1740,11 +1758,13 @@ impl Dwelling {
 
     /// Installs a plan computed by [`Self::plan_roster_caches`]. Every
     /// fallible decision, and every read of equipment output, already
-    /// happened in the plan, so nothing here can fail or run equipment
-    /// code; the only actor code it runs is the name accessor and
-    /// [`Actor::resolve_equipment_id`], which must not panic. Every
-    /// entrance commits its new equipment and actor rosters immediately
-    /// before calling this.
+    /// happened in the plan, so nothing here decides: the PV reconciliation
+    /// reads the equipment's orientation and attachment accessors and
+    /// applies the surfaces the plan preflighted (asserting that preflight
+    /// rather than repeating it), and the only actor code it runs is the
+    /// name accessor and [`Actor::resolve_equipment_id`], which must not
+    /// panic. Every entrance commits its new equipment and actor rosters
+    /// immediately before calling this.
     fn install_roster_caches(&mut self, plan: RosterPlan) {
         // Every roster change funnels here (add, remove, replace, actor
         // changes, the assembly install). The step path's persistent

@@ -1592,6 +1592,26 @@ impl EnvironmentManager {
         Ok(())
     }
 
+    /// Register a PV array's orientation as the surface its irradiance is
+    /// computed for: the one mapping from an equipment orientation to the
+    /// geometry Perez reads. An orientation carries no area and Perez needs
+    /// only the tilt and azimuth, so the surface's area is a 1 m²
+    /// placeholder (a panel's collector area enters the roof shading it
+    /// implies, never its own irradiance) and it is never omnidirectional:
+    /// an array always states its azimuth.
+    pub fn register_pv_orientation(
+        &mut self,
+        orientation: hares_equipment::PvOrientation,
+    ) -> Result<(), HaresError> {
+        self.register_pv_surface(SurfaceGeometry {
+            surface_id: orientation.surface_id,
+            azimuth_deg: orientation.azimuth_deg,
+            tilt_deg: orientation.tilt_deg,
+            area_m2: 1.0, // area irrelevant for Perez -- only orientation matters
+            omni_directional: false,
+        })
+    }
+
     /// Whether a PV surface can be registered: an active solar override must
     /// carry it. Checked before a panel joins, so a refused panel leaves the
     /// dwelling as it was.

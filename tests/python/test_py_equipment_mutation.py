@@ -338,6 +338,57 @@ class TestRemoveEquipment:
 
         assert set(dw.surface_ids()) == envelope_surfaces
 
+    def test_removing_pv_preserves_surviving_array_output(self):
+        """The remaining array reads its own irradiance after cleanup."""
+        from pathlib import Path
+
+        from hares import Dwelling, DwellingBlueprint, SimulationConfig
+
+        hpxml = str(Path(HPXML).with_name("base-pv.xml"))
+
+        def config():
+            return SimulationConfig(
+                start_time="2019-07-01T12:00:00",
+                duration=120,
+                time_res=60,
+                master_seed=0,
+            )
+
+        changed = Dwelling.from_hpxml(
+            hpxml,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        changed.initialize()
+        changed.remove_equipment("PV #1")
+
+        blueprint = DwellingBlueprint.from_hpxml(
+            hpxml,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        blueprint.remove_equipment("PV #1")
+        control = blueprint.build()
+        control.initialize()
+
+        changed.step()
+        control.step()
+        changed_telemetry = changed.telemetry().equipment()
+        control_telemetry = control.telemetry().equipment()
+        changed_power = changed_telemetry["power_w"][
+            changed_telemetry["names"].index("PV #2")
+        ]
+        control_power = control_telemetry["power_w"][
+            control_telemetry["names"].index("PV #2")
+        ]
+        assert changed_power == pytest.approx(control_power, rel=1e-9)
+
 
 class TestReplaceEquipment:
     def test_replace_battery_with_new_battery(self):
@@ -589,6 +640,32 @@ class TestReplaceEquipment:
         tel = dw.telemetry().equipment()
         idx = tel["names"].index("TestEV")
         assert tel["power_w"][idx] == pytest.approx(3680.0, rel=1e-9)
+
+    def test_invalid_ev_replacement_leaves_the_original_unchanged(self):
+        from hares import EV
+        from hares._hares import HaresEquipmentError
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+
+        with pytest.raises(HaresEquipmentError, match="max_charging_power_w"):
+            dw.replace_equipment(
+                "TestEV",
+                EV("TestEV", capacity_j=270000000, max_charging_power_w=50000),
+            )
+
+        dw.step()
+        tel = dw.telemetry().equipment()
+        idx = tel["names"].index("TestEV")
+        assert tel["power_w"][idx] == pytest.approx(7200.0, rel=1e-9)
 
 
 class TestUpdateEquipment:
