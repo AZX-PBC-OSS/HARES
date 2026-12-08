@@ -27,6 +27,7 @@
 //! numbers, so the loader has one behaviour, the strict one: there is no
 //! environment variable and no relaxed mode.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,6 +48,14 @@ use hares_physics::constants::BTU_PER_HR_PER_W;
 /// representations of the same data — a drift test in this module keeps them
 /// in exact agreement.
 pub use hares_physics::zip::ZipLoad;
+
+pub use crate::hvac_rating::{
+    COMBUSTION_EXTRAPOLATED_EFF_MAX, COMBUSTION_EXTRAPOLATED_EFF_MIN, CanonicalRating,
+    DX_EXTRAPOLATED_COP_MAX, DX_EXTRAPOLATED_COP_MIN, HVAC_MULTISPEED_EXACT_TOL,
+    HvacMultispeedParameters, HvacRating, HvacRatingKind, MultispeedMatch, MultispeedQuery,
+    MultispeedResolveError, RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch,
+    canonicalize_rating,
+};
 use hares_types::parse_trimmed_f64;
 use serde::Deserialize;
 use thiserror::Error;
@@ -72,19 +81,6 @@ pub struct HvacCurveVariant {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HvacCurveSet {
     pub variants: Vec<HvacCurveVariant>,
-}
-
-/// One row from `defaults/HVAC Multispeed Parameters.csv`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HvacMultispeedParameters {
-    pub hvac_name: String,
-    pub efficiency_kind: String,
-    pub efficiency_value: f64,
-    pub number_of_speeds: usize,
-    pub capacity_ratios: Vec<f64>,
-    pub airflow_ratios: Vec<f64>,
-    pub cops: Vec<f64>,
-    pub shrs: Vec<f64>,
 }
 
 /// API alias for HVAC coefficient lookups.
@@ -403,6 +399,8 @@ pub struct DefaultsStore {
     hvac_cooling: Arc<HashMap<String, HvacCurveSet>>,
     hvac_heating: Arc<HashMap<String, HvacCurveSet>>,
     hvac_multispeed: Arc<Vec<HvacMultispeedParameters>>,
+    /// The load-time sorted family index over `hvac_multispeed`.
+    hvac_multispeed_index: Arc<HvacMultispeedIndex>,
     battery: Arc<HashMap<String, EquipmentDefaults>>,
     envelope: Arc<HashMap<String, EquipmentDefaults>>,
     ev: Arc<HashMap<String, EquipmentDefaults>>,
@@ -425,6 +423,88 @@ pub struct DefaultsStore {
     input_log: DefaultsInputLog,
 }
 
+/// The load-time sorted family index over the multispeed rows.
+///
+/// Keyed by `(normalized equipment name, rating kind, stage count)`, each
+/// entry lists the row indices of that family sorted ascending by
+/// `efficiency_value` (`f64::total_cmp`). The shipped CSV carries families in
+/// input order rather than efficiency order (for example the 2-speed
+/// `ASHP Heater` rows), so the sort is what makes `partition_point` valid.
+#[derive(Debug, Clone, Default)]
+struct HvacMultispeedIndex {
+    /// `equipment key -> (rating kind, stage count) -> sorted row indices`.
+    /// The outer key is a `String` so a lookup borrows the caller's key as
+    /// `&str` without allocating a composite key.
+    families: HashMap<String, HashMap<(HvacRatingKind, usize), Vec<usize>>>,
+}
+
+impl HvacMultispeedIndex {
+    /// Build the index from validated rows.
+    fn build(rows: &[HvacMultispeedParameters]) -> Self {
+        let mut families: HashMap<String, HashMap<(HvacRatingKind, usize), Vec<usize>>> =
+            HashMap::new();
+        for (idx, row) in rows.iter().enumerate() {
+            families
+                .entry(normalize_equipment_key(&row.hvac_name))
+                .or_default()
+                .entry((row.efficiency_kind, row.number_of_speeds))
+                .or_default()
+                .push(idx);
+        }
+        for stage_map in families.values_mut() {
+            for indices in stage_map.values_mut() {
+                indices.sort_by(|&a, &b| {
+                    rows[a]
+                        .efficiency_value
+                        .total_cmp(&rows[b].efficiency_value)
+                });
+            }
+        }
+        Self { families }
+    }
+
+    /// The sorted row indices of one family, when present.
+    fn family(&self, equipment_key: &str, kind: HvacRatingKind, speeds: usize) -> Option<&[usize]> {
+        self.families
+            .get(equipment_key)?
+            .get(&(kind, speeds))
+            .map(Vec::as_slice)
+    }
+
+    /// The smallest available stage count strictly greater than `speeds` for
+    /// the same equipment and rating kind, when one exists.
+    fn smallest_larger_family(
+        &self,
+        equipment_key: &str,
+        kind: HvacRatingKind,
+        speeds: usize,
+    ) -> Option<usize> {
+        self.families
+            .get(equipment_key)?
+            .keys()
+            .filter(|(k, m)| *k == kind && *m > speeds)
+            .map(|(_, m)| *m)
+            .min()
+    }
+
+    /// The rating kinds and stage counts the store carries for an equipment,
+    /// sorted and deduplicated.
+    fn available(&self, equipment_key: &str) -> (Vec<HvacRatingKind>, Vec<usize>) {
+        let Some(stage_map) = self.families.get(equipment_key) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut kinds: Vec<HvacRatingKind> = stage_map.keys().map(|(k, _)| *k).collect();
+        // Sort by the canonical spelling so the operator-facing order is
+        // stable and alphabetical rather than following variant declaration.
+        kinds.sort_by_key(|kind| kind.as_str());
+        kinds.dedup();
+        let mut speeds: Vec<usize> = stage_map.keys().map(|(_, m)| *m).collect();
+        speeds.sort_unstable();
+        speeds.dedup();
+        (kinds, speeds)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum DefaultsError {
     #[error("missing defaults file: {0}")]
@@ -438,6 +518,8 @@ pub enum DefaultsError {
     },
     #[error("missing critical row '{row_name}' in {path}")]
     MissingRow { path: PathBuf, row_name: String },
+    #[error("invalid multispeed row in {path}: {reason}")]
+    InvalidMultispeedRow { path: PathBuf, reason: String },
     /// An EV vehicle-mapping load failure from
     /// `load_vehicle_mapping_csv`: the message names the path, the row
     /// number and the field.
@@ -601,6 +683,7 @@ impl DefaultsStore {
             &defaults_dir.join("HVAC Multispeed Parameters.csv"),
             None,
         )?);
+        store.hvac_multispeed_index = Arc::new(HvacMultispeedIndex::build(&store.hvac_multispeed));
 
         // The envelope LUT: a load failure is an error naming the CSV,
         // never a warning plus the lumped fallback-R path.
@@ -753,6 +836,8 @@ impl DefaultsStore {
             "HVAC Multispeed Parameters.csv" => {
                 self.hvac_multispeed =
                     Arc::new(load_hvac_multispeed_csv(base, &mut log, &display, swap)?);
+                self.hvac_multispeed_index =
+                    Arc::new(HvacMultispeedIndex::build(&self.hvac_multispeed));
             }
             "water_heating/default_paramters.csv" => {
                 self.water_heating_csv =
@@ -910,30 +995,114 @@ impl DefaultsStore {
             .get(&normalize_equipment_key(equipment_type))
     }
 
-    /// Find the closest multispeed parameter row by efficiency for one HVAC type.
-    #[must_use]
-    pub fn hvac_multispeed_parameters(
+    /// Resolve a continuous multi-speed stage table for one equipment family.
+    ///
+    /// The lookup is strictly within the query's rating kind: a `CSPF` query
+    /// never falls back to `SEER` rows. Within a family the efficiency axis is
+    /// sorted at load, so a rating within [`HVAC_MULTISPEED_EXACT_TOL`] of an
+    /// anchor is an exact hit returning `Cow::Borrowed(row)`; a rating between
+    /// anchors is linearly interpolated; a rating outside the range is
+    /// extrapolated proportionally from the boundary anchor and clamped to the
+    /// metric's physical bounds. A family with more stages than requested is
+    /// downsampled; a family with fewer is never upsampled.
+    pub fn resolve_hvac_multispeed(
         &self,
-        equipment_type: &str,
-        efficiency_kind: &str,
-        number_of_speeds: usize,
-        efficiency_value: f64,
-    ) -> Option<&HvacMultispeedParameters> {
-        let eq_key = normalize_equipment_key(equipment_type);
-        let eff_key = efficiency_kind.trim().to_ascii_uppercase();
+        query: MultispeedQuery<'_>,
+    ) -> Result<ResolvedMultispeed<'_>, MultispeedResolveError> {
+        if !query.value.is_finite() || query.value <= 0.0 {
+            return Err(MultispeedResolveError::InvalidRating);
+        }
+        if query.speeds == 0 {
+            return Err(MultispeedResolveError::UnsupportedSpeedCount);
+        }
+        let eq_key = normalize_equipment_key(query.equipment_name);
 
-        self.hvac_multispeed
-            .iter()
-            .filter(|row| {
-                normalize_equipment_key(&row.hvac_name) == eq_key
-                    && row.number_of_speeds == number_of_speeds
-                    && row.efficiency_kind.eq_ignore_ascii_case(&eff_key)
-            })
-            .min_by(|a, b| {
-                let da = (a.efficiency_value - efficiency_value).abs();
-                let db = (b.efficiency_value - efficiency_value).abs();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
+        // An exact `(equipment, kind, speeds)` family first; otherwise, for a
+        // request of two or more speeds, the smallest larger family of the
+        // same kind. A one-speed request never borrows a multi-speed family:
+        // the single-speed policy is analytical and belongs to the resolver.
+        let (source_speeds, indices) = if let Some(indices) =
+            self.hvac_multispeed_index
+                .family(&eq_key, query.kind, query.speeds)
+        {
+            (query.speeds, indices)
+        } else if query.speeds >= 2 {
+            match self.hvac_multispeed_index.smallest_larger_family(
+                &eq_key,
+                query.kind,
+                query.speeds,
+            ) {
+                Some(source_speeds) => (
+                    source_speeds,
+                    self.hvac_multispeed_index
+                        .family(&eq_key, query.kind, source_speeds)
+                        .expect("a selected larger family is present in the index"),
+                ),
+                None => {
+                    return Err(self.no_family_error(&eq_key));
+                }
+            }
+        } else {
+            return Err(self.no_family_error(&eq_key));
+        };
+
+        let (source_row, rating, airflow_mismatch) = resolve_multispeed_rating_axis(
+            &self.hvac_multispeed,
+            indices,
+            query.kind,
+            query.value,
+            source_speeds,
+        )?;
+
+        let speed = if source_speeds == query.speeds {
+            SpeedMatch::Declared
+        } else {
+            let indices = downsample_indices(source_speeds, query.speeds);
+            SpeedMatch::Downsampled {
+                source_speeds,
+                source_top_capacity_ratio: source_row
+                    .capacity_ratios
+                    .last()
+                    .copied()
+                    .unwrap_or(1.0),
+                indices,
+            }
+        };
+
+        let match_kind = MultispeedMatch {
+            rating,
+            speed,
+            airflow_mismatch,
+            // Non-`None` curve-fallback population for 1-speed and 2-speed
+            // mini-splits is owned by the mini-split wiring work item.
+            curve_fallback: None,
+        };
+
+        let row = match &match_kind.speed {
+            SpeedMatch::Declared => source_row,
+            SpeedMatch::Downsampled { indices, .. } => {
+                let mut row = source_row.into_owned();
+                row.capacity_ratios = pick_stages(&row.capacity_ratios, indices);
+                row.airflow_ratios = pick_stages(&row.airflow_ratios, indices);
+                row.cops = pick_stages(&row.cops, indices);
+                row.shrs = pick_stages(&row.shrs, indices);
+                row.number_of_speeds = query.speeds;
+                Cow::Owned(row)
+            }
+        };
+
+        Ok(ResolvedMultispeed { row, match_kind })
+    }
+
+    /// The [`MultispeedResolveError::NoFamily`] carrying what the store does
+    /// carry for the equipment.
+    fn no_family_error(&self, equipment_key: &str) -> MultispeedResolveError {
+        let (available_kinds, available_speeds) =
+            self.hvac_multispeed_index.available(equipment_key);
+        MultispeedResolveError::NoFamily {
+            available_kinds,
+            available_speeds,
+        }
     }
 
     /// Whether the multispeed CSV carries any rows at all.
@@ -948,31 +1117,16 @@ impl DefaultsStore {
         !self.hvac_multispeed.is_empty()
     }
 
-    /// The efficiency kinds the multispeed CSV carries for one
-    /// `(equipment_type, number_of_speeds)` pair, sorted and deduplicated.
+    /// The rating kinds the multispeed CSV carries for one equipment, sorted
+    /// and deduplicated.
     ///
-    /// A caller whose requested kind found no row reports these so the
-    /// operator can see which unit the equipment must be rated in; the
-    /// lookup itself never substitutes a different kind.
+    /// A caller whose requested kind found no family reports these so the
+    /// operator can see which unit the equipment must be rated in; the lookup
+    /// itself never substitutes a different kind.
     #[must_use]
-    pub fn hvac_multispeed_available_kinds(
-        &self,
-        equipment_type: &str,
-        number_of_speeds: usize,
-    ) -> Vec<&str> {
+    pub fn hvac_multispeed_available_kinds(&self, equipment_type: &str) -> Vec<HvacRatingKind> {
         let eq_key = normalize_equipment_key(equipment_type);
-        let mut kinds: Vec<&str> = self
-            .hvac_multispeed
-            .iter()
-            .filter(|row| {
-                normalize_equipment_key(&row.hvac_name) == eq_key
-                    && row.number_of_speeds == number_of_speeds
-            })
-            .map(|row| row.efficiency_kind.as_str())
-            .collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        kinds
+        self.hvac_multispeed_index.available(&eq_key).0
     }
 
     /// Look up generic defaults for a category and equipment type.
@@ -1728,12 +1882,189 @@ fn load_hvac_csv_file(
     Ok(HvacCurveSet { variants })
 }
 
+/// The source stage indices selected when a family with `source_speeds`
+/// stages is downsampled to `target_speeds`: `round(k * (m - 1) / (n - 1))`,
+/// which preserves both endpoints and therefore the source top-capacity
+/// ratio.
+fn downsample_indices(source_speeds: usize, target_speeds: usize) -> Vec<usize> {
+    debug_assert!(target_speeds >= 2 && source_speeds > target_speeds);
+    (0..target_speeds)
+        .map(|k| {
+            let numerator = (k * (source_speeds - 1)) as f64;
+            let index = numerator / (target_speeds - 1) as f64;
+            index.round() as usize
+        })
+        .collect()
+}
+
+/// Select `indices` from a per-stage vector, dropping any index the source
+/// vector does not carry.
+fn pick_stages(values: &[f64], indices: &[usize]) -> Vec<f64> {
+    indices
+        .iter()
+        .filter_map(|&i| values.get(i).copied())
+        .collect()
+}
+
+/// Interpolate two equal-length per-stage vectors.
+fn interpolate_stage_values(lower: &[f64], upper: &[f64], t: f64) -> Vec<f64> {
+    lower
+        .iter()
+        .zip(upper)
+        .map(|(&a, &b)| if a == b { a } else { (1.0 - t) * a + t * b })
+        .collect()
+}
+
+/// Resolve one family's efficiency axis at `value`.
+///
+/// Returns the stage row (borrowed on an exact anchor hit, owned otherwise),
+/// how the rating was obtained, and whether the interpolation brackets'
+/// airflow ratios disagreed. The `indices` are the family's row indices
+/// sorted ascending by `efficiency_value`.
+fn resolve_multispeed_rating_axis<'a>(
+    rows: &'a [HvacMultispeedParameters],
+    indices: &[usize],
+    kind: HvacRatingKind,
+    value: f64,
+    source_speeds: usize,
+) -> Result<(Cow<'a, HvacMultispeedParameters>, RatingMatch, bool), MultispeedResolveError> {
+    // `indices` is sorted ascending, so the predicate is monotonic and
+    // `partition_point` gives the first anchor not below `value`.
+    let pos = indices.partition_point(|&i| rows[i].efficiency_value < value);
+    // The nearest anchors are `pos` and `pos - 1`; a value just above an
+    // anchor lands on the next one, so both sides must be checked for an
+    // exact hit. Anchors are unique within the tolerance, so at most one
+    // matches.
+    if pos < indices.len()
+        && (rows[indices[pos]].efficiency_value - value).abs() <= HVAC_MULTISPEED_EXACT_TOL
+    {
+        return Ok((
+            Cow::Borrowed(&rows[indices[pos]]),
+            RatingMatch::Exact,
+            false,
+        ));
+    }
+    if pos > 0
+        && (rows[indices[pos - 1]].efficiency_value - value).abs() <= HVAC_MULTISPEED_EXACT_TOL
+    {
+        return Ok((
+            Cow::Borrowed(&rows[indices[pos - 1]]),
+            RatingMatch::Exact,
+            false,
+        ));
+    }
+
+    if pos == 0 {
+        return Ok(extrapolate_multispeed_axis(
+            &rows[indices[0]],
+            kind,
+            value,
+            source_speeds,
+        ));
+    }
+    if pos == indices.len() {
+        return Ok(extrapolate_multispeed_axis(
+            &rows[indices[indices.len() - 1]],
+            kind,
+            value,
+            source_speeds,
+        ));
+    }
+
+    let lower = &rows[indices[pos - 1]];
+    let upper = &rows[indices[pos]];
+    if lower.capacity_ratios.len() != upper.capacity_ratios.len()
+        || lower.cops.len() != upper.cops.len()
+        || lower.shrs.len() != upper.shrs.len()
+        || lower
+            .capacity_ratios
+            .iter()
+            .zip(&upper.capacity_ratios)
+            .any(|(a, b)| (a - b).abs() > HVAC_MULTISPEED_EXACT_TOL)
+    {
+        return Err(MultispeedResolveError::IncompatibleBracketShape);
+    }
+
+    let span = upper.efficiency_value - lower.efficiency_value;
+    let t = if span == 0.0 {
+        0.0
+    } else {
+        (value - lower.efficiency_value) / span
+    };
+    let cops = interpolate_stage_values(&lower.cops, &upper.cops, t);
+    let shrs = interpolate_stage_values(&lower.shrs, &upper.shrs, t);
+    let airflow_mismatch = lower.airflow_ratios.len() != upper.airflow_ratios.len()
+        || lower
+            .airflow_ratios
+            .iter()
+            .zip(&upper.airflow_ratios)
+            .any(|(a, b)| (a - b).abs() > HVAC_MULTISPEED_EXACT_TOL);
+
+    let row = HvacMultispeedParameters {
+        hvac_name: lower.hvac_name.clone(),
+        efficiency_kind: kind,
+        efficiency_value: value,
+        number_of_speeds: source_speeds,
+        capacity_ratios: lower.capacity_ratios.clone(),
+        airflow_ratios: lower.airflow_ratios.clone(),
+        cops,
+        shrs,
+    };
+    let rating = RatingMatch::Interpolated {
+        lower: HvacRating::new(kind, lower.efficiency_value),
+        upper: HvacRating::new(kind, upper.efficiency_value),
+        fraction: t,
+    };
+    Ok((Cow::Owned(row), rating, airflow_mismatch))
+}
+
+/// Extrapolate one family's boundary anchor to `value` proportionally,
+/// holding the capacity ratios, airflow ratios, and SHRs at the anchor and
+/// clamping the scaled COPs to the metric's physical bounds.
+fn extrapolate_multispeed_axis<'a>(
+    anchor: &'a HvacMultispeedParameters,
+    kind: HvacRatingKind,
+    value: f64,
+    source_speeds: usize,
+) -> (Cow<'a, HvacMultispeedParameters>, RatingMatch, bool) {
+    let factor = value / anchor.efficiency_value;
+    let (min, max) = kind.extrapolation_bounds();
+    let mut clamped = false;
+    let cops = anchor
+        .cops
+        .iter()
+        .map(|&cop| {
+            let raw = cop * factor;
+            let bounded = raw.clamp(min, max);
+            if bounded != raw {
+                clamped = true;
+            }
+            bounded
+        })
+        .collect();
+    let row = HvacMultispeedParameters {
+        hvac_name: anchor.hvac_name.clone(),
+        efficiency_kind: kind,
+        efficiency_value: value,
+        number_of_speeds: source_speeds,
+        capacity_ratios: anchor.capacity_ratios.clone(),
+        airflow_ratios: anchor.airflow_ratios.clone(),
+        cops,
+        shrs: anchor.shrs.clone(),
+    };
+    let rating = RatingMatch::Extrapolated {
+        anchor: HvacRating::new(kind, anchor.efficiency_value),
+        clamped,
+    };
+    (Cow::Owned(row), rating, false)
+}
+
 /// Load multispeed HVAC parameters from `defaults/HVAC Multispeed Parameters.csv`.
 ///
 /// The file is required: a missing or unreadable file is a
-/// [`DefaultsError::MissingFile`] naming the path: the multispeed
-/// lookup returning `None` would silently run single-speed curves for
-/// a multispeed system.
+/// [`DefaultsError::MissingFile`] naming the path: a failed multispeed
+/// resolution would otherwise run single-speed curves for a multispeed
+/// system.
 fn load_hvac_multispeed_csv(
     base: &Path,
     log: &mut DefaultsInputLog,
@@ -1770,41 +2101,78 @@ fn load_hvac_multispeed_csv(
             continue;
         }
 
-        let speeds = record
-            .get("Number of Speeds")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(1);
+        let speeds = match record.get("Number of Speeds").map(|s| s.trim()) {
+            None | Some("") => 1,
+            Some(raw) => raw
+                .parse::<usize>()
+                .map_err(|_| DefaultsError::InvalidMultispeedRow {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "row {} ({hvac_name}) has invalid Number of Speeds '{raw}'; \
+                         expected an integer from 1 to {MAX_HVAC_STAGES}",
+                        row_idx + 1,
+                    ),
+                })?,
+        };
+        if !(1..=MAX_HVAC_STAGES).contains(&speeds) {
+            return Err(DefaultsError::InvalidMultispeedRow {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "row {} ({hvac_name}) has Number of Speeds {speeds}; \
+                     expected an integer from 1 to {MAX_HVAC_STAGES}",
+                    row_idx + 1,
+                ),
+            });
+        }
 
-        let (efficiency_value, efficiency_kind) = parse_efficiency_cell(
+        let (efficiency_value, efficiency_label) = parse_efficiency_cell(
             record
                 .get("HVAC Efficiency")
                 .map(String::as_str)
                 .unwrap_or(""),
         );
+        let Some(efficiency_kind) = efficiency_label else {
+            return Err(DefaultsError::InvalidMultispeedRow {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "row {} ({hvac_name}) states an unrecognized efficiency kind",
+                    row_idx + 1,
+                ),
+            });
+        };
 
-        let stage_limit = speeds.clamp(1, MAX_HVAC_STAGES);
         let (capacity_ratios, airflow_ratios, cops, shrs) =
-            parse_multispeed_stage_values(&record, stage_limit);
+            parse_multispeed_stage_values(&record, speeds);
 
-        if capacity_ratios.is_empty() || cops.is_empty() {
-            continue;
-        }
+        let row = HvacMultispeedParameters {
+            hvac_name,
+            efficiency_kind,
+            efficiency_value,
+            number_of_speeds: speeds,
+            capacity_ratios,
+            airflow_ratios,
+            cops,
+            shrs,
+        };
+        validate_multispeed_row(path, row_idx + 1, &row)?;
 
         // Validate that the rated-speed COP is not anomalously low relative to the
         // SEER/EER-derived expectation.  HSPF→COP involves regional climate factors
         // and AFUE is a percentage, so this check is restricted to SEER and EER
         // entries where COP ≈ efficiency_value / BTU_PER_HR_PER_W.
         // EnergyPlus StandardRatings.hh:71 defines ConvFromSIToIP = 3.412141633.
-        if (efficiency_kind == "SEER" || efficiency_kind == "EER")
-            && let Some(&last_cop) = cops.last()
+        if matches!(
+            row.efficiency_kind,
+            HvacRatingKind::Seer | HvacRatingKind::Eer
+        ) && let Some(&last_cop) = row.cops.last()
         {
-            let expected = efficiency_value / BTU_PER_HR_PER_W;
+            let expected = row.efficiency_value / BTU_PER_HR_PER_W;
             let deviation = (last_cop - expected).abs() / expected;
             if deviation > 0.30 {
                 tracing::warn!(
-                    hvac_name = %hvac_name,
-                    %efficiency_kind,
-                    efficiency_value,
+                    hvac_name = %row.hvac_name,
+                    efficiency_kind = row.efficiency_kind.as_str(),
+                    efficiency_value = row.efficiency_value,
                     last_cop,
                     expected_cop = expected,
                     deviation_pct = deviation * 100.0,
@@ -1815,17 +2183,10 @@ fn load_hvac_multispeed_csv(
             }
         }
 
-        rows.push(HvacMultispeedParameters {
-            hvac_name,
-            efficiency_kind,
-            efficiency_value,
-            number_of_speeds: speeds,
-            capacity_ratios,
-            airflow_ratios,
-            cops,
-            shrs,
-        });
+        rows.push(row);
     }
+
+    validate_multispeed_families(path, &rows)?;
 
     // Invariant: for equipment rows with the same name, speed count, and
     // efficiency kind, COP at each speed should increase with the efficiency
@@ -1893,16 +2254,121 @@ fn parse_optional_f64(raw: Option<&String>) -> Option<f64> {
     })
 }
 
-fn parse_efficiency_cell(raw: &str) -> (f64, String) {
+fn parse_efficiency_cell(raw: &str) -> (f64, Option<HvacRatingKind>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (0.0, "SEER".to_string());
+        return (0.0, Some(HvacRatingKind::Seer));
     }
 
     let mut parts = trimmed.split_whitespace();
     let value = parts.next().and_then(parse_trimmed_f64).unwrap_or(0.0);
-    let kind = parts.next().unwrap_or("SEER").to_ascii_uppercase();
+    let kind = HvacRatingKind::from_label(parts.next().unwrap_or("SEER"));
     (value, kind)
+}
+
+/// Reject a multispeed row whose values are not physically meaningful.
+///
+/// A malformed row would silently produce a stage table with a negative
+/// capacity, a zero or non-finite COP, or an out-of-range SHR, so the load
+/// fails naming the row rather than resolving with it.
+fn validate_multispeed_row(
+    path: &Path,
+    row_number: usize,
+    row: &HvacMultispeedParameters,
+) -> Result<(), DefaultsError> {
+    let invalid = |reason: String| DefaultsError::InvalidMultispeedRow {
+        path: path.to_path_buf(),
+        reason: format!(
+            "row {row_number} ({}, {}): {reason}",
+            row.hvac_name,
+            row.efficiency_kind.as_str()
+        ),
+    };
+    let speeds = row.number_of_speeds;
+    if row.capacity_ratios.len() != speeds
+        || row.airflow_ratios.len() != speeds
+        || row.cops.len() != speeds
+        || (!row.shrs.is_empty() && row.shrs.len() != speeds)
+    {
+        return Err(invalid(format!(
+            "declares {speeds} speeds, but capacity/airflow/COP/SHR stage counts are \
+             {}/{}/{}/{}; every stage must be complete (SHR may be empty)",
+            row.capacity_ratios.len(),
+            row.airflow_ratios.len(),
+            row.cops.len(),
+            row.shrs.len()
+        )));
+    }
+    if !row.efficiency_value.is_finite() || row.efficiency_value <= 0.0 {
+        return Err(invalid(format!(
+            "efficiency value {} must be finite and positive",
+            row.efficiency_value
+        )));
+    }
+    if let Some(&bad) = row
+        .capacity_ratios
+        .iter()
+        .find(|c| !c.is_finite() || **c <= 0.0)
+    {
+        return Err(invalid(format!(
+            "capacity ratio {bad} must be finite and positive"
+        )));
+    }
+    if let Some(&bad) = row.cops.iter().find(|c| !c.is_finite() || **c <= 0.0) {
+        return Err(invalid(format!("COP {bad} must be finite and positive")));
+    }
+    if let Some(&bad) = row
+        .shrs
+        .iter()
+        .find(|s| !s.is_finite() || **s <= 0.0 || **s > 1.0)
+    {
+        return Err(invalid(format!(
+            "SHR {bad} must be finite and within (0, 1]"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject duplicate efficiency anchors within one
+/// `(equipment, rating kind, stage count)` family.
+///
+/// Two anchors within [`HVAC_MULTISPEED_EXACT_TOL`] make the family's
+/// efficiency axis ambiguous, so the load fails rather than resolving to
+/// whichever anchor the sort happened to place first.
+fn validate_multispeed_families(
+    path: &Path,
+    rows: &[HvacMultispeedParameters],
+) -> Result<(), DefaultsError> {
+    let mut families: HashMap<(String, HvacRatingKind, usize), Vec<f64>> = HashMap::new();
+    for row in rows {
+        families
+            .entry((
+                normalize_equipment_key(&row.hvac_name),
+                row.efficiency_kind,
+                row.number_of_speeds,
+            ))
+            .or_default()
+            .push(row.efficiency_value);
+    }
+    for ((equipment, kind, speeds), mut values) in families {
+        values.sort_by(f64::total_cmp);
+        if let Some(window) = values
+            .windows(2)
+            .find(|w| w[1] - w[0] <= HVAC_MULTISPEED_EXACT_TOL)
+        {
+            return Err(DefaultsError::InvalidMultispeedRow {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "family '{equipment}' {} {speeds}-speed has duplicate efficiency anchors \
+                     {} and {}",
+                    kind.as_str(),
+                    window[0],
+                    window[1],
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1914,13 +2380,13 @@ fn check_hspf_cop_monotonicity(rows: &[HvacMultispeedParameters]) -> Vec<(String
     use std::collections::HashMap;
 
     let mut findings = Vec::new();
-    let mut groups: HashMap<(String, usize, String), Vec<&HvacMultispeedParameters>> =
+    let mut groups: HashMap<(String, usize, HvacRatingKind), Vec<&HvacMultispeedParameters>> =
         HashMap::new();
     for row in rows {
         let key = (
             normalize_equipment_key(&row.hvac_name),
             row.number_of_speeds,
-            row.efficiency_kind.clone(),
+            row.efficiency_kind,
         );
         groups.entry(key).or_default().push(row);
     }
@@ -3044,8 +3510,14 @@ ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748,1.0,1.0,3.99889,0.71597,0.72878\n",
 
         let store = DefaultsStore::load(dir.path()).expect("load defaults");
         let row = store
-            .hvac_multispeed_parameters("ASHP Cooler", "SEER", 2, 16.0)
-            .expect("multispeed row");
+            .resolve_hvac_multispeed(MultispeedQuery {
+                equipment_name: "ASHP Cooler",
+                kind: HvacRatingKind::Seer,
+                value: 16.0,
+                speeds: 2,
+            })
+            .expect("multispeed row")
+            .row;
         assert_eq!(row.capacity_ratios, vec![0.72, 1.0]);
         assert_eq!(row.cops, vec![4.33748, 3.99889]);
         assert_eq!(row.shrs, vec![0.71597, 0.72878]);
@@ -3058,30 +3530,30 @@ ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748,1.0,1.0,3.99889,0.71597,0.72878\n",
         write_complete_ev_mapping(dir.path());
         std::fs::write(
             dir.path().join("HVAC Multispeed Parameters.csv"),
-            "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1\n\
-ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748\n\
-ASHP Cooler,17.0 SEER,2,0.72,0.86,4.64342\n\
-ASHP Cooler,16.0 EER,2,0.72,0.86,4.33748\n\
-ASHP Cooler,20.0 SEER,4,0.36,0.42,4.5\n\
-ASHP Heater,9.0 HSPF,2,0.72,0.86,4.3\n",
+            "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1,Capacity Ratio 2,Air Flow Ratio 2,COP 2,Capacity Ratio 3,Air Flow Ratio 3,COP 3,Capacity Ratio 4,Air Flow Ratio 4,COP 4\n\
+ASHP Cooler,16.0 SEER,2,0.72,0.86,4.33748,1.0,1.0,3.99889,,,,,,\n\
+ASHP Cooler,17.0 SEER,2,0.72,0.86,4.64342,1.0,1.0,4.29226,,,,,,\n\
+ASHP Cooler,16.0 EER,2,0.72,0.86,4.33748,1.0,1.0,3.99889,,,,,,\n\
+ASHP Cooler,20.0 SEER,4,0.36,0.42,4.5,0.51,0.60,4.4,0.67,0.80,4.3,1.0,1.0,4.2\n\
+ASHP Heater,9.0 HSPF,2,0.72,0.86,4.3,1.0,1.0,4.0,,,,,,\n",
         )
         .unwrap();
 
         let store = DefaultsStore::load(dir.path()).expect("load defaults");
         assert_eq!(
-            store.hvac_multispeed_available_kinds("ASHP Cooler", 2),
-            vec!["EER", "SEER"],
-            "kinds are sorted and deduplicated for the requested speed count"
+            store.hvac_multispeed_available_kinds("ASHP Cooler"),
+            vec![HvacRatingKind::Eer, HvacRatingKind::Seer],
+            "kinds are sorted and deduplicated across the equipment's families"
         );
         assert_eq!(
-            store.hvac_multispeed_available_kinds("ASHP Cooler", 4),
-            vec!["SEER"]
+            store.hvac_multispeed_available_kinds("ASHP Heater"),
+            vec![HvacRatingKind::Hspf]
         );
         assert!(
             store
-                .hvac_multispeed_available_kinds("ASHP Heater", 4)
+                .hvac_multispeed_available_kinds("Gas Furnace")
                 .is_empty(),
-            "an equipment with no rows for the speed count has no kinds"
+            "an equipment with no rows has no kinds"
         );
         assert!(
             store.hvac_multispeed_has_data(),
@@ -3202,9 +3674,17 @@ ASHP Heater,9.0 HSPF,2,0.72,0.86,4.3\n",
             "multispeed vec should be empty when CSV has only headers"
         );
         assert_eq!(
-            store.hvac_multispeed_parameters("ASHP Cooler", "SEER", 2, 16.0),
-            None,
-            "multispeed lookup should return None when CSV produced no valid rows"
+            store.resolve_hvac_multispeed(MultispeedQuery {
+                equipment_name: "ASHP Cooler",
+                kind: HvacRatingKind::Seer,
+                value: 16.0,
+                speeds: 2,
+            }),
+            Err(MultispeedResolveError::NoFamily {
+                available_kinds: Vec::new(),
+                available_speeds: Vec::new(),
+            }),
+            "the empty table has no family to resolve"
         );
     }
 
@@ -3762,8 +4242,8 @@ max_Tdb,{tdb_max}\n",
         .expect("shipped multispeed CSV loads");
         let mut violations = Vec::new();
         for row in &rows {
-            let kind = row.efficiency_kind.to_ascii_uppercase();
-            if !(kind == "SEER" || kind == "EER") {
+            let kind = row.efficiency_kind;
+            if !matches!(kind, HvacRatingKind::Seer | HvacRatingKind::Eer) {
                 continue;
             }
             let Some(&last_cop) = row.cops.last() else {
@@ -3774,7 +4254,7 @@ max_Tdb,{tdb_max}\n",
                 violations.push(format!(
                     "{} ({} {}: top-speed COP {last_cop:.3}, expected >= {:.3})",
                     row.hvac_name,
-                    kind,
+                    kind.as_str(),
                     row.efficiency_value,
                     expected_cop * 0.5
                 ));
@@ -3992,7 +4472,7 @@ system_losses_fraction = 0.14
             .filter(|r| {
                 normalize_equipment_key(&r.hvac_name) == "ashp_heater"
                     && r.number_of_speeds == 4
-                    && r.efficiency_kind == "HSPF"
+                    && r.efficiency_kind == HvacRatingKind::Hspf
             })
             .collect();
         ashp_heater_4sp.sort_by(|a, b| {
@@ -4040,8 +4520,14 @@ system_losses_fraction = 0.14
         let store = DefaultsStore::load(&defaults_dir).expect("load defaults");
 
         let row = store
-            .hvac_multispeed_parameters("ASHP Heater", "HSPF", 4, 11.0)
-            .expect("11.0 HSPF ASHP Heater 4-speed row should exist");
+            .resolve_hvac_multispeed(MultispeedQuery {
+                equipment_name: "ASHP Heater",
+                kind: HvacRatingKind::Hspf,
+                value: 11.0,
+                speeds: 4,
+            })
+            .expect("11.0 HSPF ASHP Heater 4-speed row should exist")
+            .row;
 
         // OCHRE's row ("Manual"): COPs [4.55, 4.36, 4.17, 3.98]. A previous
         // state of the CSV scaled the 10.47 HSPF BEopt row by 11.0/10.47;

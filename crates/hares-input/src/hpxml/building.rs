@@ -1493,11 +1493,11 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         hvac_capacity_w: super::hvac_values::legacy_whole_building_capacity_w(&hvac_systems),
         seer2: super::hvac_values::first_metric_value(
             &hvac_systems,
-            super::hvac_values::EfficiencyMetric::Seer2,
+            crate::hvac_rating::HvacRatingKind::Seer2,
         ),
         hspf2: super::hvac_values::first_metric_value(
             &hvac_systems,
-            super::hvac_values::EfficiencyMetric::Hspf2,
+            crate::hvac_rating::HvacRatingKind::Hspf2,
         ),
         water_heater_setpoint_c: match details.first_descendant(&WATER_HEATING_SYSTEM) {
             Some(wh) => find_descendant_f64(wh, &HOT_WATER_TEMPERATURE, ValueKind::Temperature)?,

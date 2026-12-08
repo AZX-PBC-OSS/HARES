@@ -8,7 +8,7 @@ use hares_physics::units as conv;
 
 use super::building::{Building, Window, ZoneType, parse_xml_document};
 use super::elements::*;
-use super::hvac_values::EfficiencyMetric;
+use crate::hvac_rating::HvacRatingKind;
 use crate::schedule::{ScheduleTimeSeries, normalize_column_name};
 use crate::weather::{WeatherMeta, WeatherTimeSeries};
 
@@ -416,8 +416,8 @@ fn validate_hvac_scalars(report: &mut ValidationReport, building: &Building) {
         ));
     }
     for (metric, value) in [
-        (EfficiencyMetric::Seer2, building.seer2),
-        (EfficiencyMetric::Hspf2, building.hspf2),
+        (HvacRatingKind::Seer2, building.seer2),
+        (HvacRatingKind::Hspf2, building.hspf2),
     ] {
         if let Some(value) = value {
             validate_hvac_efficiency(report, "whole-building", "unknown", metric, value);
@@ -489,10 +489,10 @@ fn validate_hvac_efficiency(
     report: &mut ValidationReport,
     label: &str,
     id: &str,
-    metric: EfficiencyMetric,
+    metric: HvacRatingKind,
     value: f64,
 ) {
-    use super::hvac_values::EfficiencyMetric::*;
+    use crate::hvac_rating::HvacRatingKind::*;
     let field = metric.error_field();
     let unit = metric.unit_label();
     match metric {
@@ -521,6 +521,9 @@ fn validate_hvac_efficiency(
             reject_efficiency(report, field, label, id, unit, value, "(0, 1]");
         }
         Percent => validate_hvac_percent(report, label, id, value),
+        // CSPF bounds validation is owned by the native CSPF work item, which
+        // is also what parses the metric from HPXML.
+        Cspf => {}
         Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Hspf | Hspf2 | Afue | Cop => {}
     }
 }

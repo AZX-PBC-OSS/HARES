@@ -813,7 +813,7 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
             warnings.iter().any(|warning| {
                 warning.source.as_ref() == "hpxml"
                     && warning.message.contains(equipment_name)
-                    && warning.message.contains("available efficiency kinds:")
+                    && warning.message.contains("available kinds:")
             }),
             "the public entry point returns the {equipment_name} miss: {warnings:?}"
         );

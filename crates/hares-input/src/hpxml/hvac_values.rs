@@ -12,6 +12,8 @@
 
 use hares_types::parse_trimmed_f64;
 
+use crate::hvac_rating::HvacRatingKind;
+
 use super::HpxmlError;
 use super::building::{ValueKind, XmlNode, parse_value_with_units};
 use super::elements::*;
@@ -43,62 +45,6 @@ pub(super) enum EfficiencyChannel {
     BackupHeating,
 }
 
-/// One HPXML efficiency metric: the typed form of the `<Units>` token.
-///
-/// The variants are explicit so a future seasonal metric (for example a
-/// CSPF channel) extends the enum with compiler-enforced exhaustiveness
-/// rather than a stringly-typed fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EfficiencyMetric {
-    Seer,
-    Seer2,
-    Eer,
-    Eer2,
-    Ceer,
-    KwPerTon,
-    Hspf,
-    Hspf2,
-    Afue,
-    Percent,
-    Cop,
-}
-
-impl EfficiencyMetric {
-    /// The canonical HPXML `<Units>` spelling.
-    pub(super) fn unit_label(self) -> &'static str {
-        match self {
-            EfficiencyMetric::Seer => "SEER",
-            EfficiencyMetric::Seer2 => "SEER2",
-            EfficiencyMetric::Eer => "EER",
-            EfficiencyMetric::Eer2 => "EER2",
-            EfficiencyMetric::Ceer => "CEER",
-            EfficiencyMetric::KwPerTon => "kW/ton",
-            EfficiencyMetric::Hspf => "HSPF",
-            EfficiencyMetric::Hspf2 => "HSPF2",
-            EfficiencyMetric::Afue => "AFUE",
-            EfficiencyMetric::Percent => "Percent",
-            EfficiencyMetric::Cop => "COP",
-        }
-    }
-
-    /// The domain validation error field this metric reports under.
-    pub(super) fn error_field(self) -> &'static str {
-        match self {
-            EfficiencyMetric::Seer => "SEER",
-            EfficiencyMetric::Seer2 => "SEER2",
-            EfficiencyMetric::Eer => "EER",
-            EfficiencyMetric::Eer2 => "EER2",
-            EfficiencyMetric::Ceer => "CEER",
-            EfficiencyMetric::KwPerTon => "CoolingEfficiency",
-            EfficiencyMetric::Hspf => "HSPF",
-            EfficiencyMetric::Hspf2 => "HSPF2",
-            EfficiencyMetric::Afue => "AFUE",
-            EfficiencyMetric::Percent => "HeatingEfficiency",
-            EfficiencyMetric::Cop => "COP",
-        }
-    }
-}
-
 /// One raw efficiency rating read from a system.
 ///
 /// `is_legacy_direct` records that the rating came from a non-standard
@@ -110,7 +56,7 @@ impl EfficiencyMetric {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct HvacEfficiency {
     pub(super) channel: EfficiencyChannel,
-    pub(super) metric: EfficiencyMetric,
+    pub(super) metric: HvacRatingKind,
     pub(super) value: f64,
     pub(super) is_legacy_direct: bool,
 }
@@ -134,7 +80,7 @@ pub(super) struct HvacSystem {
 
 impl HvacSystem {
     /// The system's rating for one metric, if it declares one.
-    pub(super) fn rating(&self, metric: EfficiencyMetric) -> Option<&HvacEfficiency> {
+    pub(super) fn rating(&self, metric: HvacRatingKind) -> Option<&HvacEfficiency> {
         self.efficiencies.iter().find(|r| r.metric == metric)
     }
 }
@@ -210,7 +156,7 @@ pub(super) fn legacy_whole_building_capacity_w(systems: &[HvacSystem]) -> Option
 }
 
 /// The first system's value for one metric, in document order.
-pub(super) fn first_metric_value(systems: &[HvacSystem], metric: EfficiencyMetric) -> Option<f64> {
+pub(super) fn first_metric_value(systems: &[HvacSystem], metric: HvacRatingKind) -> Option<f64> {
     systems
         .iter()
         .find_map(|system| system.rating(metric).map(|rating| rating.value))
@@ -413,17 +359,17 @@ fn collect_efficiencies(
 /// metric elsewhere.
 fn legacy_metrics(
     kind: HvacSystemKind,
-) -> Vec<(&'static HpxmlElement, EfficiencyMetric, EfficiencyChannel)> {
+) -> Vec<(&'static HpxmlElement, HvacRatingKind, EfficiencyChannel)> {
     use EfficiencyChannel::{Cooling, Heating};
-    use EfficiencyMetric::*;
-    let cooling: [(&'static HpxmlElement, EfficiencyMetric); 5] = [
+    use HvacRatingKind::*;
+    let cooling: [(&'static HpxmlElement, HvacRatingKind); 5] = [
         (&SEER, Seer),
         (&SEER_2, Seer2),
         (&EER, Eer),
         (&EER_2, Eer2),
         (&COP, Cop),
     ];
-    let heating: [(&'static HpxmlElement, EfficiencyMetric); 4] =
+    let heating: [(&'static HpxmlElement, HvacRatingKind); 4] =
         [(&HSPF, Hspf), (&HSPF_2, Hspf2), (&AFUE, Afue), (&COP, Cop)];
     match kind {
         HvacSystemKind::CoolingSystem => cooling
@@ -455,7 +401,7 @@ fn read_annual_rating(
     channel: EfficiencyChannel,
     system: &XmlNode,
     kind: HvacSystemKind,
-) -> Result<(EfficiencyMetric, f64), HpxmlError> {
+) -> Result<(HvacRatingKind, f64), HpxmlError> {
     let path = annual_element.name;
     let Some(units_node) = annual.child(&UNITS) else {
         return Err(invalid_field(
@@ -467,7 +413,7 @@ fn read_annual_rating(
         ));
     };
     let units = units_node.text.trim();
-    let Some(metric) = metric_from_unit(units) else {
+    let Some(metric) = HvacRatingKind::from_label(units) else {
         return Err(invalid_field(
             system,
             kind,
@@ -506,25 +452,8 @@ fn read_annual_rating(
     Ok((metric, value))
 }
 
-fn metric_from_unit(units: &str) -> Option<EfficiencyMetric> {
-    match units.trim().to_ascii_uppercase().as_str() {
-        "SEER" => Some(EfficiencyMetric::Seer),
-        "SEER2" => Some(EfficiencyMetric::Seer2),
-        "EER" => Some(EfficiencyMetric::Eer),
-        "EER2" => Some(EfficiencyMetric::Eer2),
-        "CEER" => Some(EfficiencyMetric::Ceer),
-        "KW/TON" => Some(EfficiencyMetric::KwPerTon),
-        "HSPF" => Some(EfficiencyMetric::Hspf),
-        "HSPF2" => Some(EfficiencyMetric::Hspf2),
-        "AFUE" => Some(EfficiencyMetric::Afue),
-        "PERCENT" => Some(EfficiencyMetric::Percent),
-        "COP" => Some(EfficiencyMetric::Cop),
-        _ => None,
-    }
-}
-
-fn channel_accepts(channel: EfficiencyChannel, metric: EfficiencyMetric) -> bool {
-    use EfficiencyMetric::*;
+fn channel_accepts(channel: EfficiencyChannel, metric: HvacRatingKind) -> bool {
+    use HvacRatingKind::*;
     match channel {
         EfficiencyChannel::Cooling => {
             matches!(metric, Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Cop)
@@ -539,7 +468,7 @@ fn channel_accepts(channel: EfficiencyChannel, metric: EfficiencyMetric) -> bool
 fn push_rating(
     out: &mut Vec<HvacEfficiency>,
     channel: EfficiencyChannel,
-    metric: EfficiencyMetric,
+    metric: HvacRatingKind,
     value: f64,
     is_legacy_direct: bool,
     system: &XmlNode,
@@ -925,8 +854,8 @@ mod tests {
             legacy_whole_building_capacity_w(&systems),
             Some(hares_physics::units::power_btu_h_to_w(40_000.0))
         );
-        assert_eq!(first_metric_value(&systems, EfficiencyMetric::Seer2), None);
-        assert_eq!(first_metric_value(&systems, EfficiencyMetric::Hspf2), None);
+        assert_eq!(first_metric_value(&systems, HvacRatingKind::Seer2), None);
+        assert_eq!(first_metric_value(&systems, HvacRatingKind::Hspf2), None);
     }
 
     /// Both the standard `Systems/HVAC/HVACPlant` layout and the minimal
@@ -964,7 +893,7 @@ mod tests {
         ))
         .expect("valid document");
         let seer2 = systems[0]
-            .rating(EfficiencyMetric::Seer2)
+            .rating(HvacRatingKind::Seer2)
             .expect("the annual SEER2 rating");
         assert_eq!(seer2.value, 55.0);
         assert!(
@@ -983,11 +912,11 @@ mod tests {
         ))
         .expect("valid dual-axis heat pump");
         assert_eq!(
-            first_metric_value(&systems, EfficiencyMetric::Seer2),
+            first_metric_value(&systems, HvacRatingKind::Seer2),
             Some(14.0)
         );
         let hspf2 = systems[0]
-            .rating(EfficiencyMetric::Hspf2)
+            .rating(HvacRatingKind::Hspf2)
             .expect("the heating axis still reads its legacy fallback");
         assert_eq!(hspf2.value, 8.0);
         assert!(hspf2.is_legacy_direct);
@@ -999,7 +928,7 @@ mod tests {
     fn legacy_direct_child_is_the_axis_fallback() {
         let systems = extract(&cooling_system("<SEER2>15</SEER2>")).expect("valid document");
         let seer2 = systems[0]
-            .rating(EfficiencyMetric::Seer2)
+            .rating(HvacRatingKind::Seer2)
             .expect("the legacy SEER2 rating");
         assert_eq!(seer2.value, 15.0);
         assert!(seer2.is_legacy_direct);
@@ -1014,14 +943,8 @@ mod tests {
                <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>"#,
         ))
         .expect("valid document");
-        assert_eq!(
-            systems[0].rating(EfficiencyMetric::Eer).unwrap().value,
-            11.0
-        );
-        assert_eq!(
-            systems[0].rating(EfficiencyMetric::Seer).unwrap().value,
-            16.0
-        );
+        assert_eq!(systems[0].rating(HvacRatingKind::Eer).unwrap().value, 11.0);
+        assert_eq!(systems[0].rating(HvacRatingKind::Seer).unwrap().value, 16.0);
     }
 
     /// A transition-era pair (`SEER` plus `SEER2`) is collected, and the
@@ -1033,12 +956,9 @@ mod tests {
                <AnnualCoolingEfficiency><Units>SEER2</Units><Value>14.0</Value></AnnualCoolingEfficiency>"#,
         ))
         .expect("valid document");
+        assert_eq!(systems[0].rating(HvacRatingKind::Seer).unwrap().value, 16.0);
         assert_eq!(
-            systems[0].rating(EfficiencyMetric::Seer).unwrap().value,
-            16.0
-        );
-        assert_eq!(
-            first_metric_value(&systems, EfficiencyMetric::Seer2),
+            first_metric_value(&systems, HvacRatingKind::Seer2),
             Some(14.0)
         );
     }
@@ -1124,7 +1044,7 @@ mod tests {
             .iter()
             .find(|r| r.channel == EfficiencyChannel::BackupHeating)
             .expect("the backup rating");
-        assert_eq!(backup.metric, EfficiencyMetric::Percent);
+        assert_eq!(backup.metric, HvacRatingKind::Percent);
         assert_eq!(backup.value, 0.95);
     }
 
