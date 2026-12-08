@@ -121,6 +121,31 @@ fn pv_capacity_kw_override_changes_generation() {
 }
 
 #[test]
+fn pv_shading_override_reduces_generation_through_the_dwelling() {
+    let baseline = net_electric_for(None, "base-pv.xml", 4);
+    let shaded = net_electric_for(
+        Some(json!({"PV": {"shading": {"model": "fixed", "annual_fraction": 0.5}}})),
+        "base-pv.xml",
+        4,
+    );
+
+    assert!(
+        baseline != shaded,
+        "a typed shading override must reach the stepped PV generation; \
+         baseline {baseline:?} vs shaded {shaded:?}"
+    );
+    // Net electric power is load minus generation, so less PV generation
+    // raises it across the run.
+    let baseline_total: f64 = baseline.iter().sum();
+    let shaded_total: f64 = shaded.iter().sum();
+    assert!(
+        shaded_total > baseline_total,
+        "shading must reduce PV generation and raise net electric power; \
+         baseline total {baseline_total} vs shaded total {shaded_total}"
+    );
+}
+
+#[test]
 fn pv_orientation_override_builds_and_changes_generation() {
     let baseline = net_electric_for(None, "base-pv.xml", 4);
     let mut dwelling = Dwelling::from_config(config(
@@ -644,6 +669,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             surface_resolution_deg: None,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         };

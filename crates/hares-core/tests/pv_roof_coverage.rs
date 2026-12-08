@@ -70,6 +70,7 @@ fn multi_array_pv(capacities: [f64; 2], roof_id: u32) -> EquipmentConfig {
         array_type: None,
         sam_lut_path: None,
         attached_boundary_id: Some(roof_id),
+        shading: None,
     };
     EquipmentConfig::from_typed(
         "PV Multi".to_string(),
@@ -91,6 +92,7 @@ fn multi_array_pv(capacities: [f64; 2], roof_id: u32) -> EquipmentConfig {
             surface_resolution_deg: None,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: Some(vec![array(capacities[0]), array(capacities[1])]),
             der_1547: None,
         },
@@ -124,6 +126,7 @@ fn roof_attached_pv_at_orientation(
             surface_resolution_deg: None,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         },

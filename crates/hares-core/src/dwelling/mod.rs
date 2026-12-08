@@ -14727,6 +14727,7 @@ occupancy = 0.0
             surface_resolution_deg: resolution_deg,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         };

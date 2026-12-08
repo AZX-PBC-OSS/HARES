@@ -15,6 +15,7 @@ use hares_equipment::BatteryConfig;
 use hares_equipment::EvConfig;
 use hares_equipment::GeneratorConfig;
 use hares_equipment::PvConfig;
+use hares_equipment::PvShadingConfig;
 use hares_equipment::hvac::CentralAirConditionerConfig;
 use hares_equipment::hvac::HeatPumpCoolerConfig;
 use hares_equipment::hvac::RoomAcConfig;
@@ -106,6 +107,13 @@ fn full_pv_config() -> PvConfig {
         surface_resolution_deg: Some(360.0),
         sam_lut_path: None,
         soiling: None,
+        shading: Some(PvShadingConfig::Obstruction {
+            azimuth_deg: 90.0,
+            elevation_deg: 25.0,
+            width_deg: 40.0,
+            sky_view_factor: None,
+            ground_view_factor: None,
+        }),
         arrays: Some(vec![PvArraySpec {
             capacity_w: 3000.0,
             tilt_deg: Some(30.0),
@@ -115,6 +123,9 @@ fn full_pv_config() -> PvConfig {
             array_type: None,
             sam_lut_path: None,
             attached_boundary_id: Some(2),
+            shading: Some(PvShadingConfig::Fixed {
+                annual_fraction: 0.1,
+            }),
         }]),
         der_1547: None,
     }

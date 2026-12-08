@@ -534,6 +534,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 surface_resolution_deg: Some(360.0),
                 sam_lut_path: None,
                 soiling: None,
+                shading: None,
                 arrays: None,
                 der_1547: None,
             },

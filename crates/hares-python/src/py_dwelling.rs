@@ -580,6 +580,7 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         surface_resolution_deg: None,
         sam_lut_path: pv.sam_lut_path.clone(),
         soiling,
+        shading: None,
         arrays: None,
         der_1547: pv.der_1547.clone(),
     };
