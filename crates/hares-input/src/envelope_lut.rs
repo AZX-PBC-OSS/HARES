@@ -104,7 +104,7 @@ pub struct BoundaryLookupKey {
 pub struct PrecomputedLayer {
     pub resistance_m2_k_w: f64,
     pub capacitance_kj_m2_k: f64,
-    /// The row's material thickness [m] when the CSV declares one; `None`
+    /// The row's material thickness (m) when the CSV declares one; `None`
     /// for a fixture whose `Thickness (m)` column is absent.
     pub thickness_m: Option<f64>,
 }
