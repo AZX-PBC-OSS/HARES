@@ -19,7 +19,7 @@ use hares_physics::units as conv;
 use super::HpxmlError;
 use super::ParseError;
 use super::elements::*;
-use super::partition_wall_mass::parse_partition_wall_mass;
+use super::partition_wall_mass::{PartitionWallFinish, parse_partition_wall_mass};
 use super::xml_helpers::{element_id, xs_boolean};
 use crate::envelope_lut::resolve_boundary_name;
 
@@ -149,6 +149,11 @@ pub struct Boundary {
     /// Used for auto-generated boundaries (interior walls, furniture) and for
     /// party surfaces and doors classified before their adjacency is rewritten.
     pub lut_boundary_name: Option<String>,
+    /// The non-default partition interior finish an auto-generated
+    /// `interior_wall` carries. `None` for every other boundary and for the
+    /// shipped `Interior Wall` row; the boundary conversion derives the
+    /// finish's layers from the loaded `Interior Wall,Standard` LUT rows.
+    pub partition_finish: Option<PartitionWallFinish>,
     /// HPXML `<FloorOrCeiling>` -- distinguishes adjacent floors from ceilings.
     pub floor_or_ceiling: Option<FloorOrCeiling>,
     /// Surface tilt angle (degrees).
@@ -1243,8 +1248,10 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
 
     // Auto-generate interior wall boundary (partition thermal mass).
     // Area = conditioned floor area scaled by the PartitionWallMass area
-    // fraction, same-zone (Conditioned->Conditioned). The declared finish
-    // keeps the shipped "Interior Wall" row or synthesizes a material stack.
+    // fraction, same-zone (Conditioned->Conditioned). The boundary always
+    // takes the shipped "Interior Wall" row; a non-default finish rides on
+    // `partition_finish` for the boundary conversion to derive from the
+    // loaded row.
     if let Some(cond_zone) = zones
         .values()
         .find(|z| z.zone_type == ZoneType::Conditioned)
@@ -1265,7 +1272,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 r_value_layers_m2_k_w: Vec::new(),
                 interior_zone: Some(ZoneType::Conditioned),
                 exterior_zone: Some(ZoneType::Conditioned),
-                material_layers: partition.material_layers,
+                material_layers: Vec::new(),
                 framing_factor: None,
                 construction_type: None,
                 finish_type: None,
@@ -1274,7 +1281,8 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 solar_absorptance: None,
                 emittance: None,
                 tilt_deg: Some(90.0),
-                lut_boundary_name: partition.lut_boundary_name.map(str::to_string),
+                lut_boundary_name: Some("Interior Wall".to_string()),
+                partition_finish: partition.partition_finish,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -1335,6 +1343,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                     emittance: None,
                     tilt_deg: Some(90.0),
                     lut_boundary_name: Some(lut_name.to_string()),
+                    partition_finish: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -1945,6 +1954,7 @@ fn parse_windows(
             tilt_deg: Some(90.0),
             framing_factor: None,
             lut_boundary_name: None,
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -2100,6 +2110,7 @@ fn parse_skylights(
             tilt_deg: Some(0.0),
             framing_factor: None,
             lut_boundary_name: None,
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -2419,6 +2430,7 @@ fn parse_boundary(
         emittance,
         tilt_deg,
         lut_boundary_name,
+        partition_finish: None,
         floor_or_ceiling,
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,

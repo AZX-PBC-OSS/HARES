@@ -60,6 +60,81 @@ pub fn building_to_zone_inputs(building: &Building, n_zones: usize) -> Vec<ZoneI
         .collect()
 }
 
+/// Derive a non-default partition finish's RC layers from the loaded
+/// `Interior Wall,Standard` rows the boundary resolved.
+///
+/// The row is the face/core/face stack the shipped `Envelope Materials.csv`
+/// declares: `BareStud` keeps the core alone, and `GypsumBoard` scales each
+/// face's resistance and capacitance from the row's own thickness to the
+/// declared thickness. Every value comes from the loaded rows, so an
+/// override drives the default, non-default, and bare-stud shapes alike.
+/// Fails closed naming the boundary when the row is not the expected
+/// three-layer stack or a face carries no usable thickness.
+fn derive_partition_finish_layers(
+    boundary_id: &str,
+    finish: hares_input::hpxml::PartitionWallFinish,
+    layers: &[hares_input::PrecomputedLayer],
+) -> Result<Vec<hares_envelope::PrecomputedRCLayer>> {
+    use hares_input::hpxml::PartitionWallFinish;
+
+    if layers.len() != 3 {
+        return Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}': the Interior Wall partition construction resolved {} \
+             layers; a non-default partition finish derives from the three-layer \
+             face/core/face stack",
+            layers.len()
+        )));
+    }
+    match finish {
+        PartitionWallFinish::BareStud => Ok(vec![hares_envelope::PrecomputedRCLayer {
+            resistance_m2_k_w: layers[1].resistance_m2_k_w,
+            capacitance_kj_m2_k: layers[1].capacitance_kj_m2_k,
+        }]),
+        PartitionWallFinish::GypsumBoard { thickness_m } => {
+            if !(thickness_m.is_finite() && thickness_m > 0.0) {
+                return Err(HaresError::Dwelling(format!(
+                    "boundary '{boundary_id}': the partition gypsum thickness {thickness_m} m \
+                     must be finite and positive"
+                )));
+            }
+            let mut derived = Vec::with_capacity(3);
+            for (idx, layer) in layers.iter().enumerate() {
+                if idx == 1 {
+                    derived.push(hares_envelope::PrecomputedRCLayer {
+                        resistance_m2_k_w: layer.resistance_m2_k_w,
+                        capacitance_kj_m2_k: layer.capacitance_kj_m2_k,
+                    });
+                    continue;
+                }
+                let row_thickness = layer
+                    .thickness_m
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .ok_or_else(|| {
+                        HaresError::Dwelling(format!(
+                            "boundary '{boundary_id}': the Interior Wall partition face has no \
+                             usable 'Thickness (m)' in Envelope Materials.csv, so the declared \
+                             gypsum thickness cannot be applied"
+                        ))
+                    })?;
+                let scale = thickness_m / row_thickness;
+                let r = layer.resistance_m2_k_w * scale;
+                let c = layer.capacitance_kj_m2_k * scale;
+                if !(r.is_finite() && c.is_finite()) {
+                    return Err(HaresError::Dwelling(format!(
+                        "boundary '{boundary_id}': scaling the Interior Wall partition face to \
+                         {thickness_m} m overflows the row's resistance or capacitance"
+                    )));
+                }
+                derived.push(hares_envelope::PrecomputedRCLayer {
+                    resistance_m2_k_w: r,
+                    capacitance_kj_m2_k: c,
+                });
+            }
+            Ok(derived)
+        }
+    }
+}
+
 /// Convert building boundaries to envelope-crate BoundaryInput with pre-resolved zone indices.
 ///
 /// When the defaults store contains an envelope LUT, attempts to resolve each
@@ -307,15 +382,25 @@ pub fn building_to_boundary_inputs(
                                             "envelope LUT match"
                                         );
                                         // LUT layers are exterior→interior (OCHRE CSV convention),
-                                        // matching boundary_rc's expected ordering.
-                                        let mut layers: Vec<_> = result
-                                            .layers
-                                            .into_iter()
-                                            .map(|l| PrecomputedRCLayer {
-                                                resistance_m2_k_w: l.resistance_m2_k_w,
-                                                capacitance_kj_m2_k: l.capacitance_kj_m2_k,
-                                            })
-                                            .collect();
+                                        // matching boundary_rc's expected ordering. A non-default
+                                        // partition finish derives its faces from the same loaded
+                                        // rows, so an override of `Interior Wall,Standard` drives
+                                        // the default, non-default, and bare-stud shapes alike.
+                                        let mut layers = match bd.partition_finish {
+                                            Some(finish) => derive_partition_finish_layers(
+                                                &bd.id,
+                                                finish,
+                                                &result.layers,
+                                            )?,
+                                            None => result
+                                                .layers
+                                                .into_iter()
+                                                .map(|l| PrecomputedRCLayer {
+                                                    resistance_m2_k_w: l.resistance_m2_k_w,
+                                                    capacitance_kj_m2_k: l.capacitance_kj_m2_k,
+                                                })
+                                                .collect(),
+                                        };
                                         if let Some(declared) = bd.assembly_r_value_m2_k_w {
                                             let films = lut.convention_films(&boundary_name);
                                             let row_sum: f64 =
@@ -372,7 +457,22 @@ pub fn building_to_boundary_inputs(
                             }
                         }
                     }
-                    None => Vec::new(),
+                    None => {
+                        // A non-default partition finish has no source of truth
+                        // without the construction table: its faces and core
+                        // derive from the loaded `Interior Wall,Standard` rows,
+                        // so an absent LUT must fail closed rather than drop
+                        // the partition's thermal mass.
+                        if bd.partition_finish.is_some() {
+                            return Err(HaresError::Dwelling(format!(
+                                "boundary '{}': a non-default partition finish requires the \
+                                 envelope construction table to derive its layers, but no \
+                                 envelope LUT is loaded",
+                                bd.id
+                            )));
+                        }
+                        Vec::new()
+                    }
                 }
             };
 
@@ -491,10 +591,6 @@ pub fn building_to_boundary_inputs(
                 );
             }
 
-            // Fenestration boundaries (windows, skylights) must not receive
-            // pre-computed RC layers from the envelope LUT.  They use the
-            // Window struct's U-factor code path (EnergyPlus Simple Window
-            // Model Step 1), not the LUT.
             // Fenestration boundaries (windows, skylights) must not receive
             // pre-computed RC layers from the envelope LUT; they use the
             // Window struct's U-factor code path. Debug-build check of the
@@ -2496,8 +2592,9 @@ mod tests {
 
     use super::{
         apply_spec_bag_to_typed_config, building_to_boundary_inputs, building_to_zone_inputs,
-        chrono_to_std_duration, duration_to_u32_secs, equipment_config_from_spec, find_zone_idx,
-        merged_equipment_config, resolve_exterior, validate_wildcard_override, zone_type_to_label,
+        chrono_to_std_duration, derive_partition_finish_layers, duration_to_u32_secs,
+        equipment_config_from_spec, find_zone_idx, merged_equipment_config, resolve_exterior,
+        validate_wildcard_override, zone_type_to_label,
     };
     use hares_types::HaresError;
 
@@ -2578,6 +2675,7 @@ mod tests {
             emittance: None,
             tilt_deg: Some(90.0),
             lut_boundary_name: None,
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -4284,6 +4382,7 @@ mod tests {
             emittance: None,
             tilt_deg: Some(180.0),
             lut_boundary_name: None,
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m,
             perimeter_insulation_r_m2_k_w: insulation_r,
@@ -4575,6 +4674,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -4653,6 +4753,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -4759,6 +4860,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
+                partition_finish: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -4843,6 +4945,7 @@ mod tests {
                     emittance: None,
                     tilt_deg: Some(90.0),
                     lut_boundary_name: None,
+                    partition_finish: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -4867,6 +4970,7 @@ mod tests {
                     emittance: None,
                     tilt_deg: Some(90.0),
                     lut_boundary_name: None,
+                    partition_finish: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -5193,6 +5297,7 @@ mod tests {
                 solar_absorptance: None,
                 emittance: None,
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -5275,6 +5380,7 @@ mod tests {
                 solar_absorptance: None,
                 emittance: None,
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -5353,6 +5459,7 @@ mod tests {
                 solar_absorptance: None,
                 emittance: None,
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -5426,6 +5533,7 @@ mod tests {
                 solar_absorptance: None,
                 emittance: None,
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(0.0),
                 framing_factor: None,
@@ -5520,6 +5628,7 @@ mod tests {
                     solar_absorptance: None,
                     emittance: None,
                     lut_boundary_name: None,
+                    partition_finish: None,
                     floor_or_ceiling: None,
                     tilt_deg: Some(90.0),
                     framing_factor: None,
@@ -5628,6 +5737,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
+                partition_finish: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: None,
@@ -5696,6 +5806,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
+                partition_finish: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: None,
@@ -5757,6 +5868,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: Some(18.0),
@@ -5870,6 +5982,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
+                partition_finish: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: None,
@@ -6038,6 +6151,7 @@ mod tests {
             emittance: None,
             tilt_deg: Some(90.0),
             lut_boundary_name: None,
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -6090,6 +6204,7 @@ mod tests {
             emittance: None,
             tilt_deg: Some(90.0),
             lut_boundary_name: None,
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -7469,6 +7584,7 @@ mod tests {
             emittance: None,
             tilt_deg: Some(90.0),
             lut_boundary_name: lut_boundary_name.map(str::to_string),
+            partition_finish: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -7549,6 +7665,39 @@ mod tests {
             .expect("explicit material layers are exempt from the same-zone fail-closure");
     }
 
+    /// A non-default partition finish needs the loaded `Interior Wall,Standard`
+    /// rows to derive its faces and core: with no envelope LUT the conversion
+    /// must fail closed naming the boundary rather than drop the partition's
+    /// thermal mass.
+    #[test]
+    fn partition_finish_without_an_envelope_lut_fails_closed() {
+        let mut wall = same_zone_wall(
+            "interior_wall",
+            ZoneType::Conditioned,
+            Some("Interior Wall"),
+            Vec::new(),
+        );
+        wall.partition_finish = Some(hares_input::hpxml::PartitionWallFinish::BareStud);
+        let building = hares_input::Building {
+            boundaries: vec![wall],
+            ..minimal_building(vec![test_zone(ZoneType::Conditioned)], Vec::new())
+        };
+        let err = building_to_boundary_inputs(
+            &building,
+            1,
+            &hares_input::DefaultsStore::empty(),
+            2.0,
+            10.0,
+            10.0,
+        )
+        .expect_err("a non-default partition finish with no envelope LUT must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("interior_wall"),
+            "the error must name the boundary, got: {msg}"
+        );
+    }
+
     /// A same-zone fenestration boundary takes its own U-factor path and is
     /// exempt from the same-zone LUT fail-closure.
     #[test]
@@ -7573,6 +7722,7 @@ mod tests {
                 emittance: None,
                 tilt_deg: Some(90.0),
                 lut_boundary_name: None,
+                partition_finish: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -7710,5 +7860,119 @@ mod tests {
         }
         let store = hares_input::DefaultsStore::load(dir.path()).expect("the custom defaults load");
         (dir, store)
+    }
+
+    /// The three shipped `Interior Wall,Standard` rows as the boundary
+    /// conversion receives them from `Envelope Materials.csv`.
+    fn interior_wall_rows() -> Vec<hares_input::PrecomputedLayer> {
+        vec![
+            hares_input::PrecomputedLayer {
+                resistance_m2_k_w: 0.07923,
+                capacitance_kj_m2_k: 8.51861898,
+                thickness_m: Some(0.0127),
+            },
+            hares_input::PrecomputedLayer {
+                resistance_m2_k_w: 0.2269,
+                capacitance_kj_m2_k: 8.94424135,
+                thickness_m: Some(0.0889),
+            },
+            hares_input::PrecomputedLayer {
+                resistance_m2_k_w: 0.07923,
+                capacitance_kj_m2_k: 8.51861898,
+                thickness_m: Some(0.0127),
+            },
+        ]
+    }
+
+    #[test]
+    fn partition_finish_bare_stud_keeps_the_core_row() {
+        let derived = derive_partition_finish_layers(
+            "interior_wall",
+            hares_input::hpxml::PartitionWallFinish::BareStud,
+            &interior_wall_rows(),
+        )
+        .expect("the bare-stud finish derives");
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].resistance_m2_k_w.to_bits(), 0.2269_f64.to_bits());
+        assert_eq!(
+            derived[0].capacitance_kj_m2_k.to_bits(),
+            8.94424135_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn partition_finish_gypsum_scales_both_faces_to_the_declared_thickness() {
+        let derived = derive_partition_finish_layers(
+            "interior_wall",
+            hares_input::hpxml::PartitionWallFinish::GypsumBoard {
+                thickness_m: 0.0254,
+            },
+            &interior_wall_rows(),
+        )
+        .expect("the gypsum finish derives");
+        assert_eq!(derived.len(), 3);
+        for idx in [0, 2] {
+            assert_eq!(
+                derived[idx].resistance_m2_k_w.to_bits(),
+                (0.07923_f64 * 2.0).to_bits()
+            );
+            assert_eq!(
+                derived[idx].capacitance_kj_m2_k.to_bits(),
+                (8.51861898_f64 * 2.0).to_bits()
+            );
+        }
+        assert_eq!(derived[1].resistance_m2_k_w.to_bits(), 0.2269_f64.to_bits());
+        assert_eq!(
+            derived[1].capacitance_kj_m2_k.to_bits(),
+            8.94424135_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn partition_finish_rejects_rows_that_are_not_the_face_core_face_stack() {
+        let err = derive_partition_finish_layers(
+            "interior_wall",
+            hares_input::hpxml::PartitionWallFinish::BareStud,
+            &interior_wall_rows()[..2],
+        )
+        .expect_err("a two-layer row must fail closed");
+        assert!(
+            matches!(err, HaresError::Dwelling(msg) if msg.contains("interior_wall")),
+            "the error must name the boundary"
+        );
+    }
+
+    #[test]
+    fn partition_finish_rejects_a_face_without_a_usable_thickness() {
+        let mut rows = interior_wall_rows();
+        rows[0].thickness_m = None;
+        let err = derive_partition_finish_layers(
+            "interior_wall",
+            hares_input::hpxml::PartitionWallFinish::GypsumBoard {
+                thickness_m: 0.0254,
+            },
+            &rows,
+        )
+        .expect_err("a face without a thickness must fail closed");
+        assert!(
+            matches!(err, HaresError::Dwelling(msg) if msg.contains("interior_wall")),
+            "the error must name the boundary"
+        );
+    }
+
+    #[test]
+    fn partition_finish_rejects_scaling_overflow() {
+        let err = derive_partition_finish_layers(
+            "interior_wall",
+            hares_input::hpxml::PartitionWallFinish::GypsumBoard {
+                thickness_m: f64::MAX,
+            },
+            &interior_wall_rows(),
+        )
+        .expect_err("an overflowing declared thickness must fail closed");
+        assert!(
+            matches!(err, HaresError::Dwelling(msg) if msg.contains("interior_wall")),
+            "the error must name the boundary"
+        );
     }
 }

@@ -23,6 +23,7 @@ use hares_equipment::{
     GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
 use hares_input::defaults::DefaultsStore;
+use hares_input::hpxml::PartitionWallFinish;
 use hares_input::hpxml::building::{ZoneType, parse_building};
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_input::hpxml::resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config};
@@ -3461,7 +3462,7 @@ fn partition_wall_mass_area_fraction_scales_the_partition_area() {
 }
 
 /// A scaled AreaFraction and a non-default finish combine: the partition
-/// area scales and the synthesized stack replaces the shipped row.
+/// area scales and the declared finish is carried for derivation from the row.
 #[test]
 fn partition_wall_mass_scaled_area_and_non_default_finish_combine() {
     let building = parse_building(&multifamily_with_partition_wall_mass(
@@ -3478,26 +3479,24 @@ fn partition_wall_mass_scaled_area_and_non_default_finish_combine() {
         "the AreaFraction must scale the partition area, got {} m2 for {area} m2",
         wall.area_m2
     );
-    assert!(wall.lut_boundary_name.is_none());
-    assert_eq!(wall.material_layers.len(), 3);
-    assert!(
-        wall.material_layers
-            .iter()
-            .all(|layer| layer.area_m2 == wall.area_m2),
-        "each synthesized layer must carry the scaled partition area"
-    );
-    assert!(
-        (wall.material_layers[0].thickness_m - 0.25 * 0.0254).abs() < 1e-12,
-        "the declared 0.25 in gypsum face must reach the stack"
+    assert_eq!(wall.lut_boundary_name.as_deref(), Some("Interior Wall"));
+    assert!(wall.material_layers.is_empty());
+    assert_eq!(
+        wall.partition_finish,
+        Some(PartitionWallFinish::GypsumBoard {
+            thickness_m: 0.25 * 0.0254
+        }),
+        "the declared 0.25 in gypsum face must reach the boundary as its finish"
     );
     assert!(partition_wall_warning(&building).is_none());
 }
 
-/// A non-default gypsum thickness, in any accepted unit, synthesizes the
-/// symmetric three-layer stack from the shipped `Interior Wall` constants,
-/// with no LUT row and no warning.
+/// A non-default gypsum thickness, in any accepted unit, carries the
+/// declared face thickness on the boundary for the conversion to derive
+/// from the loaded `Interior Wall,Standard` rows, with no synthesized
+/// material layers and no warning.
 #[test]
-fn partition_wall_mass_non_default_gypsum_synthesizes_the_symmetric_stack() {
+fn partition_wall_mass_non_default_gypsum_carries_the_declared_thickness() {
     // 0.25 in, expressed in each accepted unit.
     let declarations = [
         ("0.25", ""),
@@ -3521,40 +3520,19 @@ fn partition_wall_mass_non_default_gypsum_synthesizes_the_symmetric_stack() {
         )))
         .unwrap_or_else(|err| panic!("the '{text} {units}' declaration parses: {err}"));
         let wall = interior_wall(&building);
-        assert!(wall.lut_boundary_name.is_none(), "{text} {units}");
-        assert_eq!(wall.material_layers.len(), 3, "{text} {units}");
-
-        let expected_face_m = 0.25 * 0.0254;
-        for face in [&wall.material_layers[0], &wall.material_layers[2]] {
-            assert!(
-                (face.thickness_m - expected_face_m).abs() < 1e-9,
-                "{text} {units}: gypsum face thickness {}",
-                face.thickness_m
-            );
-            assert!(
-                (face.conductivity_w_m_k - 0.16).abs() < 1e-12,
-                "{text} {units}"
-            );
-            assert!((face.density_kg_m3 - 801.0).abs() < 1e-12, "{text} {units}");
-            assert!(
-                (face.specific_heat_j_kg_k - 837.4).abs() < 1e-12,
-                "{text} {units}"
-            );
+        assert_eq!(
+            wall.lut_boundary_name.as_deref(),
+            Some("Interior Wall"),
+            "{text} {units}"
+        );
+        assert!(wall.material_layers.is_empty(), "{text} {units}");
+        match wall.partition_finish {
+            Some(PartitionWallFinish::GypsumBoard { thickness_m }) => assert!(
+                (thickness_m - 0.25 * 0.0254).abs() < 1e-9,
+                "{text} {units}: gypsum face thickness {thickness_m}"
+            ),
+            other => panic!("{text} {units}: expected a gypsum finish, got {other:?}"),
         }
-        let stud = &wall.material_layers[1];
-        assert!((stud.thickness_m - 0.0889).abs() < 1e-12, "{text} {units}");
-        assert!(
-            (stud.conductivity_w_m_k - 0.391803).abs() < 1e-12,
-            "{text} {units}"
-        );
-        assert!(
-            (stud.density_kg_m3 - 83.034).abs() < 1e-12,
-            "{text} {units}"
-        );
-        assert!(
-            (stud.specific_heat_j_kg_k - 1211.674).abs() < 1e-12,
-            "{text} {units}"
-        );
         assert!(
             partition_wall_warning(&building).is_none(),
             "{text} {units}: a represented finish warns nothing"
@@ -3563,9 +3541,10 @@ fn partition_wall_mass_non_default_gypsum_synthesizes_the_symmetric_stack() {
 }
 
 /// A bare stud wall (no finish, or a zero-thickness finish of any type) is
-/// the cavity layer alone, with no LUT row and no warning.
+/// the core layer alone: the boundary carries the bare-stud finish and no
+/// synthesized layers, with no warning.
 #[test]
-fn partition_wall_mass_bare_stud_synthesizes_the_cavity_layer() {
+fn partition_wall_mass_bare_stud_carries_the_finish() {
     for declaration in [
         "<PartitionWallMass><InteriorFinish><Type>none</Type></InteriorFinish></PartitionWallMass>",
         "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type><Thickness>0</Thickness>\
@@ -3576,10 +3555,15 @@ fn partition_wall_mass_bare_stud_synthesizes_the_cavity_layer() {
         let building = parse_building(&multifamily_with_partition_wall_mass(declaration))
             .unwrap_or_else(|err| panic!("the bare stud declaration parses: {err}"));
         let wall = interior_wall(&building);
-        assert!(wall.lut_boundary_name.is_none(), "{declaration}");
-        assert_eq!(wall.material_layers.len(), 1, "{declaration}");
-        assert!(
-            (wall.material_layers[0].thickness_m - 0.0889).abs() < 1e-12,
+        assert_eq!(
+            wall.lut_boundary_name.as_deref(),
+            Some("Interior Wall"),
+            "{declaration}"
+        );
+        assert!(wall.material_layers.is_empty(), "{declaration}");
+        assert_eq!(
+            wall.partition_finish,
+            Some(PartitionWallFinish::BareStud),
             "{declaration}"
         );
         assert!(partition_wall_warning(&building).is_none(), "{declaration}");

@@ -171,6 +171,58 @@ pub fn split_rc_layer_count(r_m2_k_w: f64, c_j_m2_k: f64) -> usize {
     }
 }
 
+/// The per-boundary ceiling on a same-zone fin's resolved sub-layer nodes.
+///
+/// A same-zone fin's chain is a dead-end that never takes the band-limited
+/// ladder reduction, so its sub-layer count is the only bound on the nodes
+/// one boundary contributes to `RCNetwork::build_matrices` and on the
+/// quadratic dense matrix that allocation sizes. Every shipped same-zone
+/// construction resolves to at most five nodes and a one-metre solid
+/// concrete party wall to eleven, so this ceiling covers multi-metre
+/// masonry while rejecting the unbounded fan-out an out-of-range thickness
+/// or scaled assembly R drives.
+const MAX_SAME_ZONE_SUBNODES: usize = 64;
+
+/// Resolve one same-zone fin layer's ISO 13786 diurnal sub-layer count and
+/// charge it against `total`, failing closed when the layer's `(r, c)`
+/// cannot be bounded or the boundary exceeds [`MAX_SAME_ZONE_SUBNODES`].
+///
+/// `r` and `c` are areal [m2*K/W] and [J/(m2*K)]. The shared
+/// [`split_rc_layer_count`] silently collapses a finite `r * c` that
+/// overflows `f64` to a single node; a same-zone fin must not hide that
+/// under a lump, so the overflow is rejected here before the count is
+/// computed. A non-positive `r` or `c` stays the shared rule's lumped case
+/// (one node).
+fn charge_same_zone_subnodes(
+    r_m2_k_w: f64,
+    c_j_m2_k: f64,
+    total: &mut usize,
+) -> Result<usize, HaresError> {
+    if !r_m2_k_w.is_finite() || !c_j_m2_k.is_finite() || r_m2_k_w < 0.0 || c_j_m2_k < 0.0 {
+        return Err(HaresError::Envelope(format!(
+            "same-zone fin layer resistance {r_m2_k_w} m2*K/W and capacitance \
+             {c_j_m2_k} J/(m2*K) must be finite and non-negative"
+        )));
+    }
+    if r_m2_k_w > 0.0 && c_j_m2_k > 0.0 && !(r_m2_k_w * c_j_m2_k).is_finite() {
+        return Err(HaresError::Envelope(format!(
+            "same-zone fin layer resistance {r_m2_k_w} m2*K/W times capacitance \
+             {c_j_m2_k} J/(m2*K) overflows f64, so the diurnal sub-layer count cannot \
+             be resolved"
+        )));
+    }
+    let n = split_rc_layer_count(r_m2_k_w, c_j_m2_k);
+    *total = total.saturating_add(n);
+    if *total > MAX_SAME_ZONE_SUBNODES {
+        return Err(HaresError::Envelope(format!(
+            "same-zone fin resolves {total} sub-layer nodes, above the \
+             {MAX_SAME_ZONE_SUBNODES}-node per-boundary ceiling: the layer thickness or \
+             resistance is outside the modelled range"
+        )));
+    }
+    Ok(n)
+}
+
 /// Plan the EnergyPlus `Adiabatic` zero-flux plane cut of a same-zone
 /// (party or interior) layer stack.
 ///
@@ -1055,7 +1107,8 @@ pub enum RCPath {
 )]
 pub struct BoundaryDiagnostic {
     pub boundary_idx: usize,
-    /// Effective steady-state UA [W/K]: area / R_total.
+    /// Effective steady-state UA [W/K]: area / R_total, or zero for an
+    /// empty same-zone fin, which has no steady-state conduction path.
     pub ua_w_per_k: f64,
     /// Total thermal resistance including film [m²·K/W].
     pub r_total_m2_k_w: f64,
@@ -1661,7 +1714,9 @@ pub fn assemble_building_rc(
 
         if let Some(plan) = plan {
             let nodes_before = graph.next_layer_id;
-            let built = graph.build_layered_boundary(&plan.layers, &bp, &mut ladder_cache);
+            let built = graph
+                .build_layered_boundary(&plan.layers, &bp, &mut ladder_cache)
+                .map_err(|err| same_zone_cut_error(bd_idx, err))?;
             if let (Some(inner), Some(outer)) = (built.inner_node, built.outer_node) {
                 layer_info.insert(
                     bd_idx,
@@ -2463,23 +2518,28 @@ impl RcGraphState {
     ///
     /// The built boundary names its end nodes (closest to zone air and to
     /// the exterior) and the diagnostic resistances the wiring produced.
+    ///
+    /// Returns `Err` when a same-zone fin layer cannot be bounded: a
+    /// non-finite or overflowing `(r, c)`, or a boundary whose resolved
+    /// sub-layer total exceeds [`MAX_SAME_ZONE_SUBNODES`].
     fn build_layered_boundary(
         &mut self,
         plan_layers: &[PlannedMaterialLayer],
         params: &BoundaryParams,
         ladder_cache: &mut LadderMemo,
-    ) -> BuiltBoundary {
+    ) -> Result<BuiltBoundary, HaresError> {
         // The layer specifications the chains resolve from, already filtered,
         // framing-corrected, area-resolved, and (for a same-zone fin) cut and
         // fraction-scaled by `plan_material_layers`.
         if plan_layers.is_empty() {
-            return BuiltBoundary::empty();
+            return Ok(BuiltBoundary::empty());
         }
         let r_fin_m2_k_w: f64 = plan_layers
             .iter()
             .map(|l| l.thickness_m / l.conductivity_w_m_k)
             .sum();
 
+        let mut same_zone_nodes = 0usize;
         let mut resolved: Vec<ResolvedLayerChain> = Vec::with_capacity(plan_layers.len());
         for layer in plan_layers {
             let thickness_m = layer.thickness_m;
@@ -2487,7 +2547,19 @@ impl RcGraphState {
             let density_kg_m3 = layer.density_kg_m3;
             let specific_heat_j_kg_k = layer.specific_heat_j_kg_k;
             let area = layer.area_m2;
-            let n = split_layer_count(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k);
+            // A same-zone fin has no ladder reduction, so its sub-layer
+            // count is charged against the boundary ceiling before that
+            // layer's chain is allocated; a two-faced layer keeps the shared
+            // rule untouched.
+            let n = if params.same_zone {
+                charge_same_zone_subnodes(
+                    thickness_m / k_eff,
+                    density_kg_m3 * specific_heat_j_kg_k * thickness_m,
+                    &mut same_zone_nodes,
+                )?
+            } else {
+                split_layer_count(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k)
+            };
             if n > MAX_RESOLVED_SUBNODES && !params.same_zone {
                 // The same layer material reduces to the same ladder: the
                 // memo keys the layer's own quantities to the bits (the
@@ -2572,10 +2644,10 @@ impl RcGraphState {
             false
         };
         if caps_abs.is_empty() {
-            return BuiltBoundary {
+            return Ok(BuiltBoundary {
                 r_fin_m2_k_w,
                 ..BuiltBoundary::empty()
-            };
+            });
         }
         let n_layers = caps_abs.len();
         if merged_zero_cap {
@@ -2648,14 +2720,14 @@ impl RcGraphState {
             self.add_resistance(layer_nodes[n_layers - 1], params.interior_node, r_int);
         }
 
-        BuiltBoundary {
+        Ok(BuiltBoundary {
             inner_node: Some(layer_nodes[n_layers - 1]),
             outer_node: Some(layer_nodes[0]),
             surface_node,
             r_fin_m2_k_w,
             r_inner_half_m2_k_w: Some(r_inner_half),
             r_outer_half_m2_k_w: Some(r_outer_half),
-        }
+        })
     }
 
     /// Build RC nodes from pre-computed OCHRE layer data.
@@ -2707,11 +2779,12 @@ impl RcGraphState {
             let mut subdivided_r: Vec<f64> = Vec::new();
             let mut subdivided_c: Vec<f64> = Vec::new();
             let mut r_fin = 0.0;
+            let mut same_zone_nodes = 0usize;
             for (idx, fraction) in cut_same_zone_fin(&areal)? {
                 let r = res_list[idx] * fraction;
                 let c = cap_list[idx] * fraction;
                 r_fin += r;
-                let n = split_rc_layer_count(r, c * 1000.0);
+                let n = charge_same_zone_subnodes(r, c * 1000.0, &mut same_zone_nodes)?;
                 subdivided_r.extend(std::iter::repeat_n(r / n as f64, n));
                 subdivided_c.extend(std::iter::repeat_n(c / n as f64, n));
             }
@@ -5543,6 +5616,187 @@ mod tests {
                 err.contains(expected_reason),
                 "{label}: the assembly error must preserve the cut planner's reason, got: {err}"
             );
+        }
+    }
+
+    /// Excessive diurnal subdivision on a same-zone boundary must fail closed
+    /// with a boundary-identifying error on both the material-layer and
+    /// precomputed build paths instead of allocating an unbounded node chain.
+    #[test]
+    fn same_zone_excessive_subdivision_is_rejected_with_boundary_id() {
+        let valid_first = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+        // Symmetric single gypsum layer (40 m full -> 20 m kept half) resolves
+        // to 741 diurnal sub-layers (~4.4 MB matrix if unguarded, bounded so
+        // the regression stays fast and safe if the guard is removed, while
+        // still going far past any physical same-zone subdivision limit).
+        let excessive_material = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![make_layer(40.0, 0.16, 801.0, 837.4, 0.0)],
+            2.5,
+        );
+        // Equivalent precomputed layer: R = 40 / 0.16 = 250 m2*K/W,
+        // C = 801 * 837.4 * 40 / 1000 = 26_830.296 kJ/(m2*K) -> 741 sub-layers
+        // after the 0.5 same-zone cut.
+        let excessive_precomputed = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 250.0,
+                capacitance_kj_m2_k: 26_830.296,
+            }],
+            2.5,
+        );
+
+        let mut failures = Vec::new();
+        for (label, excessive) in [
+            ("material", excessive_material),
+            ("precomputed", excessive_precomputed),
+        ] {
+            let result = assemble_building_rc(
+                &[valid_first.clone(), excessive],
+                1,
+                &[100_000.0],
+                InteriorLwrMethod::ScriptF,
+            );
+            match result {
+                Ok((_, diag)) => failures.push(format!(
+                    "{label}: assembled {} RC nodes for boundary 1 instead of failing closed",
+                    diag.boundaries[1].n_rc_nodes
+                )),
+                Err(err) if !err.contains("boundary 1") => failures.push(format!(
+                    "{label}: assembly error did not identify boundary 1: {err}"
+                )),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "excessive same-zone subdivision must fail closed with boundary identity:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// A finite same-zone fin layer whose `r * c` overflows `f64` must fail
+    /// closed with boundary identity rather than collapse to the shared
+    /// subdivision rule's single lumped node.
+    #[test]
+    fn same_zone_overflowing_layer_is_rejected_with_boundary_id() {
+        let valid_first = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+        // A finite positive (r, c) pair whose product overflows f64 on both
+        // build paths: r = 5e199 m2*K/W, c = 5e199 J/(m2*K) after the cut.
+        let overflowing_material = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![make_layer(1e200, 1.0, 1.0, 1.0, 0.0)],
+            2.5,
+        );
+        let overflowing_precomputed = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1e200,
+                capacitance_kj_m2_k: 1e200,
+            }],
+            2.5,
+        );
+
+        let mut failures = Vec::new();
+        for (label, excessive) in [
+            ("material", overflowing_material),
+            ("precomputed", overflowing_precomputed),
+        ] {
+            match assemble_building_rc(
+                &[valid_first.clone(), excessive],
+                1,
+                &[100_000.0],
+                InteriorLwrMethod::ScriptF,
+            ) {
+                Ok((_, diag)) => failures.push(format!(
+                    "{label}: assembled {} RC nodes for boundary 1 instead of failing closed",
+                    diag.boundaries[1].n_rc_nodes
+                )),
+                Err(err) if !err.contains("boundary 1") => failures.push(format!(
+                    "{label}: assembly error did not identify boundary 1: {err}"
+                )),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "an overflowing same-zone fin layer must fail closed with boundary identity:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// A same-zone fin whose per-layer counts each sit below the boundary
+    /// ceiling but whose running total exceeds it must fail closed with
+    /// boundary identity before the over-cap chain reaches the network.
+    #[test]
+    fn same_zone_cumulative_over_cap_is_rejected_with_boundary_id() {
+        let valid_first = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+        // A symmetric three-layer stack whose interior layer resolves to 46
+        // sub-nodes and whose half-cut middle layer to 23: each below the
+        // 64-node ceiling, 69 in total.
+        let cumulative = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 1.0,
+                    capacitance_kj_m2_k: 6188.0,
+                };
+                3
+            ],
+            2.5,
+        );
+
+        match assemble_building_rc(
+            &[valid_first, cumulative],
+            1,
+            &[100_000.0],
+            InteriorLwrMethod::ScriptF,
+        ) {
+            Ok((_, diag)) => panic!(
+                "assembled {} RC nodes for boundary 1 instead of failing closed on the cumulative total",
+                diag.boundaries[1].n_rc_nodes
+            ),
+            Err(err) => assert!(
+                err.contains("boundary 1"),
+                "the assembly error must identify boundary 1, got: {err}"
+            ),
         }
     }
 

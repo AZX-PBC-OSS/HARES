@@ -3,30 +3,20 @@
 //!
 //! The default gypsum board finish at the HPXML-default 0.5 in keeps the
 //! shipped `Interior Wall` construction, so every committed fixture stays
-//! bit-identical. A non-default gypsum thickness or a bare stud wall
-//! synthesizes the symmetric material stack the RC assembly builds, using
-//! the shipped `Envelope Materials.csv` physical constants. A finish type
-//! HARES does not represent falls back to the shipped row with one warning.
+//! bit-identical. A non-default gypsum thickness or a bare stud wall is
+//! carried as a [`PartitionWallFinish`] that the boundary conversion derives
+//! from the loaded `Interior Wall,Standard` LUT rows, so an override of those
+//! rows reaches every partition shape rather than a hand-copied constant. A
+//! finish type HARES does not represent falls back to the shipped row with
+//! one warning.
 
 use hares_physics::units as conv;
 use hares_types::Warning;
 use hares_types::normalize_ascii;
 
 use super::HpxmlError;
-use super::building::{MaterialLayer, XmlNode, units_attr};
+use super::building::{XmlNode, units_attr};
 use super::elements::*;
-
-/// The physical constants of the shipped `Interior Wall` construction's
-/// layers, from the `Interior Wall,Standard` rows of
-/// `python/hares/defaults/envelope/Envelope Materials.csv`. A synthesized
-/// partition wall reproduces that construction at the declared thickness.
-const GYPSUM_CONDUCTIVITY_W_M_K: f64 = 0.16;
-const GYPSUM_DENSITY_KG_M3: f64 = 801.0;
-const GYPSUM_SPECIFIC_HEAT_J_KG_K: f64 = 837.4;
-const STUD_CAVITY_THICKNESS_M: f64 = 0.0889;
-const STUD_CAVITY_CONDUCTIVITY_W_M_K: f64 = 0.391803;
-const STUD_CAVITY_DENSITY_KG_M3: f64 = 83.034;
-const STUD_CAVITY_SPECIFIC_HEAT_J_KG_K: f64 = 1211.674;
 
 /// HPXML's partition interior-finish thickness is inches by default
 /// (`InteriorFinish/Thickness`; OCHRE `hpxml.py:757` reads the bare value
@@ -37,6 +27,21 @@ const DEFAULT_GYPSUM_THICKNESS_IN: f64 = 0.5;
 /// The tolerance that treats a declared gypsum thickness as the default.
 const GYPSUM_THICKNESS_TOLERANCE_IN: f64 = 1e-6;
 
+/// A partition interior finish HARES models as a non-default construction.
+///
+/// The construction's physical layers come from the loaded
+/// `Interior Wall,Standard` LUT rows at boundary conversion time, so an
+/// override of those rows drives every variant. The variant carries only the
+/// declaration the LUT rows cannot: the face thickness or its absence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PartitionWallFinish {
+    /// Gypsum board of the declared thickness on each face, around the
+    /// construction's core layer.
+    GypsumBoard { thickness_m: f64 },
+    /// The construction's core layer alone: no gypsum face.
+    BareStud,
+}
+
 /// The resolved partition wall: its area and the construction the
 /// auto-generated `interior_wall` boundary takes.
 pub(crate) struct PartitionWallMass {
@@ -44,11 +49,9 @@ pub(crate) struct PartitionWallMass {
     /// declared `AreaFraction` (1.0 when absent). A zero area omits the
     /// boundary.
     pub(crate) area_m2: f64,
-    /// The shipped LUT row the boundary takes, or `None` for a synthesized
-    /// material stack.
-    pub(crate) lut_boundary_name: Option<&'static str>,
-    /// The synthesized symmetric material layers (empty for the LUT row).
-    pub(crate) material_layers: Vec<MaterialLayer>,
+    /// The non-default finish the boundary carries, or `None` for the
+    /// shipped `Interior Wall` LUT row.
+    pub(crate) partition_finish: Option<PartitionWallFinish>,
     /// The fallback warning an unrepresented finish type raises.
     pub(crate) warning: Option<Warning>,
 }
@@ -57,7 +60,8 @@ pub(crate) struct PartitionWallMass {
 /// floor area.
 ///
 /// An absent declaration is the shipped construction over the whole
-/// conditioned floor area: `Interior Wall` with no material layers.
+/// conditioned floor area: the `Interior Wall` LUT row with no finish
+/// override.
 pub(crate) fn parse_partition_wall_mass(
     details: &XmlNode,
     conditioned_floor_area_m2: f64,
@@ -65,8 +69,7 @@ pub(crate) fn parse_partition_wall_mass(
     let Some(partition) = details.path(&[&ENCLOSURE, &EXTENSION, &PARTITION_WALL_MASS]) else {
         return Ok(PartitionWallMass {
             area_m2: conditioned_floor_area_m2,
-            lut_boundary_name: Some("Interior Wall"),
-            material_layers: Vec::new(),
+            partition_finish: None,
             warning: None,
         });
     };
@@ -82,33 +85,12 @@ pub(crate) fn parse_partition_wall_mass(
             .into(),
         ));
     }
-    let finish = parse_interior_finish(partition.child(&INTERIOR_FINISH))?;
-    let (lut_boundary_name, material_layers, warning) = match finish {
-        PartitionWallFinish::LutRow => (Some("Interior Wall"), Vec::new(), None),
-        PartitionWallFinish::MaterialStack { gypsum_thickness_m } => {
-            (None, material_stack(gypsum_thickness_m, area_m2), None)
-        }
-        PartitionWallFinish::Fallback { warning } => {
-            (Some("Interior Wall"), Vec::new(), Some(warning))
-        }
-    };
+    let (partition_finish, warning) = parse_interior_finish(partition.child(&INTERIOR_FINISH))?;
     Ok(PartitionWallMass {
         area_m2,
-        lut_boundary_name,
-        material_layers,
+        partition_finish,
         warning,
     })
-}
-
-/// The construction a declared finish selects.
-enum PartitionWallFinish {
-    /// The shipped `Interior Wall` LUT row: the default 0.5 in gypsum board.
-    LutRow,
-    /// A synthesized symmetric material stack: gypsum of the declared
-    /// thickness on each face, or `None` for a bare stud wall.
-    MaterialStack { gypsum_thickness_m: Option<f64> },
-    /// An unrepresented finish type: the shipped row plus a warning.
-    Fallback { warning: Warning },
 }
 
 fn parse_area_fraction(node: Option<&XmlNode>) -> Result<f64, HpxmlError> {
@@ -130,9 +112,14 @@ fn parse_area_fraction(node: Option<&XmlNode>) -> Result<f64, HpxmlError> {
     Ok(value)
 }
 
-fn parse_interior_finish(node: Option<&XmlNode>) -> Result<PartitionWallFinish, HpxmlError> {
+/// The finish a declared `<InteriorFinish>` selects, and the fallback warning
+/// an unrepresented type raises. `(None, None)` is the shipped row; the
+/// warning is present only on the fallback.
+fn parse_interior_finish(
+    node: Option<&XmlNode>,
+) -> Result<(Option<PartitionWallFinish>, Option<Warning>), HpxmlError> {
     let Some(node) = node else {
-        return Ok(PartitionWallFinish::LutRow);
+        return Ok((None, None));
     };
     let finish_type = node
         .child(&TYPE)
@@ -141,9 +128,7 @@ fn parse_interior_finish(node: Option<&XmlNode>) -> Result<PartitionWallFinish, 
         .unwrap_or_else(|| "gypsum board".to_string());
     let thickness_m = parse_finish_thickness_m(node.child(&THICKNESS))?;
     if thickness_m == Some(0.0) {
-        return Ok(PartitionWallFinish::MaterialStack {
-            gypsum_thickness_m: None,
-        });
+        return Ok((Some(PartitionWallFinish::BareStud), None));
     }
 
     match finish_type.as_str() {
@@ -151,26 +136,23 @@ fn parse_interior_finish(node: Option<&XmlNode>) -> Result<PartitionWallFinish, 
             let thickness_m = thickness_m.unwrap_or(DEFAULT_GYPSUM_THICKNESS_IN * METERS_PER_INCH);
             let thickness_in = thickness_m / METERS_PER_INCH;
             if (thickness_in - DEFAULT_GYPSUM_THICKNESS_IN).abs() <= GYPSUM_THICKNESS_TOLERANCE_IN {
-                Ok(PartitionWallFinish::LutRow)
+                Ok((None, None))
             } else {
-                Ok(PartitionWallFinish::MaterialStack {
-                    gypsum_thickness_m: Some(thickness_m),
-                })
+                Ok((Some(PartitionWallFinish::GypsumBoard { thickness_m }), None))
             }
         }
-        "none" => Ok(PartitionWallFinish::MaterialStack {
-            gypsum_thickness_m: None,
-        }),
-        other => Ok(PartitionWallFinish::Fallback {
-            warning: Warning::new(
+        "none" => Ok((Some(PartitionWallFinish::BareStud), None)),
+        other => Ok((
+            None,
+            Some(Warning::new(
                 "hpxml",
                 format!(
                     "PartitionWallMass declares InteriorFinish/Type '{other}', which HARES does \
                      not represent; falling back to the shipped 'Interior Wall' construction. \
                      The declared finish's thermal mass is not modelled."
                 ),
-            ),
-        }),
+            )),
+        )),
     }
 }
 
@@ -224,29 +206,6 @@ fn parse_finish_thickness_m(node: Option<&XmlNode>) -> Result<Option<f64>, Hpxml
         ));
     }
     Ok(Some(meters))
-}
-
-/// The symmetric material stack: gypsum board on both faces around the stud
-/// cavity, or the cavity alone for a bare stud wall.
-fn material_stack(gypsum_thickness_m: Option<f64>, area_m2: f64) -> Vec<MaterialLayer> {
-    let gypsum = |thickness_m: f64| MaterialLayer {
-        thickness_m,
-        conductivity_w_m_k: GYPSUM_CONDUCTIVITY_W_M_K,
-        density_kg_m3: GYPSUM_DENSITY_KG_M3,
-        specific_heat_j_kg_k: GYPSUM_SPECIFIC_HEAT_J_KG_K,
-        area_m2,
-    };
-    let stud_cavity = MaterialLayer {
-        thickness_m: STUD_CAVITY_THICKNESS_M,
-        conductivity_w_m_k: STUD_CAVITY_CONDUCTIVITY_W_M_K,
-        density_kg_m3: STUD_CAVITY_DENSITY_KG_M3,
-        specific_heat_j_kg_k: STUD_CAVITY_SPECIFIC_HEAT_J_KG_K,
-        area_m2,
-    };
-    match gypsum_thickness_m {
-        Some(thickness_m) => vec![gypsum(thickness_m), stud_cavity, gypsum(thickness_m)],
-        None => vec![stud_cavity],
-    }
 }
 
 #[cfg(test)]
@@ -354,29 +313,29 @@ mod tests {
                 Some(element("Thickness", "0.4999995")),
             ),
         ] {
-            assert!(matches!(
+            assert_eq!(
                 parse_interior_finish(Some(&node)).expect("finish parses"),
-                PartitionWallFinish::LutRow
-            ));
+                (None, None)
+            );
         }
-        assert!(matches!(
+        assert_eq!(
             parse_interior_finish(None).expect("absent finish"),
-            PartitionWallFinish::LutRow
-        ));
+            (None, None)
+        );
     }
 
     #[test]
-    fn non_default_gypsum_and_bare_stud_synthesize_stacks() {
+    fn non_default_gypsum_and_bare_stud_carry_the_finish() {
         let gypsum = parse_interior_finish(Some(&interior_finish(
             Some("gypsum board"),
             Some(element("Thickness", "0.25")),
         )))
         .expect("finish parses");
         match gypsum {
-            PartitionWallFinish::MaterialStack {
-                gypsum_thickness_m: Some(thickness_m),
-            } => assert!((thickness_m - 0.25 * 0.0254).abs() < 1e-12),
-            _ => panic!("a non-default gypsum thickness must synthesize a stack"),
+            (Some(PartitionWallFinish::GypsumBoard { thickness_m }), None) => {
+                assert!((thickness_m - 0.25 * 0.0254).abs() < 1e-12);
+            }
+            other => panic!("a non-default gypsum thickness must carry the finish: {other:?}"),
         }
 
         let bare = parse_interior_finish(Some(&interior_finish(
@@ -384,61 +343,32 @@ mod tests {
             Some(element("Thickness", "0.5")),
         )))
         .expect("finish parses");
-        assert!(matches!(
-            bare,
-            PartitionWallFinish::MaterialStack {
-                gypsum_thickness_m: None
-            }
-        ));
+        assert_eq!(bare, (Some(PartitionWallFinish::BareStud), None));
 
         let zero_gypsum = parse_interior_finish(Some(&interior_finish(
             Some("gypsum board"),
             Some(element("Thickness", "0")),
         )))
         .expect("finish parses");
-        assert!(matches!(
-            zero_gypsum,
-            PartitionWallFinish::MaterialStack {
-                gypsum_thickness_m: None
-            }
-        ));
+        assert_eq!(zero_gypsum, (Some(PartitionWallFinish::BareStud), None));
     }
 
     #[test]
     fn unrepresented_finish_falls_back_with_a_warning() {
         for finish in ["wood", "plaster", "gypsum composite board", "other"] {
-            let parsed = parse_interior_finish(Some(&interior_finish(Some(finish), None)))
-                .expect("finish parses");
-            match parsed {
-                PartitionWallFinish::Fallback { warning } => {
-                    assert_eq!(&*warning.source, "hpxml");
-                    assert!(
-                        warning.message.contains("PartitionWallMass")
-                            && warning.message.contains(finish),
-                        "the warning must name PartitionWallMass and '{finish}': {}",
-                        warning.message
-                    );
-                }
-                _ => panic!("an unrepresented finish '{finish}' must fall back"),
-            }
+            let (partition_finish, warning) =
+                parse_interior_finish(Some(&interior_finish(Some(finish), None)))
+                    .expect("finish parses");
+            assert_eq!(partition_finish, None);
+            let warning = warning.unwrap_or_else(|| {
+                panic!("an unrepresented finish '{finish}' must fall back with a warning")
+            });
+            assert_eq!(&*warning.source, "hpxml");
+            assert!(
+                warning.message.contains("PartitionWallMass") && warning.message.contains(finish),
+                "the warning must name PartitionWallMass and '{finish}': {}",
+                warning.message
+            );
         }
-    }
-
-    #[test]
-    fn material_stack_matches_the_shipped_interior_wall_constants() {
-        let stack = material_stack(Some(0.25 * METERS_PER_INCH), 12.0);
-        assert_eq!(stack.len(), 3);
-        assert!((stack[1].thickness_m - STUD_CAVITY_THICKNESS_M).abs() < 1e-12);
-        assert!((stack[1].conductivity_w_m_k - STUD_CAVITY_CONDUCTIVITY_W_M_K).abs() < 1e-12);
-        for face in [&stack[0], &stack[2]] {
-            assert!((face.thickness_m - 0.25 * METERS_PER_INCH).abs() < 1e-12);
-            assert!((face.conductivity_w_m_k - GYPSUM_CONDUCTIVITY_W_M_K).abs() < 1e-12);
-            assert!((face.density_kg_m3 - GYPSUM_DENSITY_KG_M3).abs() < 1e-12);
-            assert!((face.specific_heat_j_kg_k - GYPSUM_SPECIFIC_HEAT_J_KG_K).abs() < 1e-12);
-        }
-
-        let bare = material_stack(None, 12.0);
-        assert_eq!(bare.len(), 1);
-        assert!((bare[0].thickness_m - STUD_CAVITY_THICKNESS_M).abs() < 1e-12);
     }
 }

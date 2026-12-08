@@ -104,6 +104,9 @@ pub struct BoundaryLookupKey {
 pub struct PrecomputedLayer {
     pub resistance_m2_k_w: f64,
     pub capacitance_kj_m2_k: f64,
+    /// The row's material thickness [m] when the CSV declares one; `None`
+    /// for a fixture whose `Thickness (m)` column is absent.
+    pub thickness_m: Option<f64>,
 }
 
 /// Result of an envelope LUT lookup.
@@ -142,6 +145,8 @@ struct MaterialRow {
     resistance: f64,
     #[serde(rename = "Capacitance (kJ/m^2-K)")]
     capacitance: f64,
+    #[serde(rename = "Thickness (m)", default)]
+    thickness_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -666,8 +671,9 @@ impl EnvelopeLookup {
     }
 
     /// The row-selection convention's film resistance for a boundary
-    /// name: the interior-plus-exterior film sum the LUT's `Assembly R
-    /// Value` column is stated with (OCHRE's frozen films). The declared
+    /// name: the interior-plus-exterior film sum (OCHRE's frozen films)
+    /// added to the LUT's material-only `Assembly R Value` when comparing
+    /// it with a film-inclusive declared R. The declared
     /// assembly R speaks this same convention - HPXML's assembly R-value
     /// includes the standard films - so the opaque-R precedence's
     /// scaling (`k`, the numeric-fixes ledger's opaque-R precedence
@@ -780,6 +786,7 @@ impl EnvelopeLookup {
             .map(|m| PrecomputedLayer {
                 resistance_m2_k_w: m.resistance,
                 capacitance_kj_m2_k: m.capacitance,
+                thickness_m: m.thickness_m,
             })
             .collect();
 
