@@ -13,9 +13,12 @@
 //! `start_time`. If you mean noon Denver time, pass `12:00` -- not `19:00 UTC`.
 //!
 //! `SimClock` iterates over timestep indices `0..total_steps()`.
-//! After iterator exhaustion (`current_step == total_steps()`), `current_time()`
-//! returns `start_time + total_steps() * time_res` (one step past the last
-//! simulated timestep).
+//! `current_time()` maps a step index to its timestamp, inserting one day for
+//! every skipped Feb 29 at or before the step's linear position. At iterator
+//! exhaustion (`current_step == total_steps()`) it returns that mapped
+//! position, which the typical-year skip can place past the step after the
+//! last simulated read. Use `mapped_end_for_steps` for the half-open end of a
+//! run's actual reads.
 
 #[cfg(feature = "observe")]
 use std::cell::Cell;
@@ -121,8 +124,28 @@ impl SimClock {
     /// date reads its own calendar date.
     #[must_use]
     pub fn current_time(&self) -> DateTime<FixedOffset> {
+        self.time_at_step(self.current_step)
+    }
+
+    /// The half-open end of a run's reads for `steps` steps from step 0: one
+    /// time resolution past the last simulated step's mapped timestamp, or
+    /// `start_time` when `steps` is zero (a run with no reads). This is the
+    /// span a caller must check schedule coverage against, and it differs from
+    /// `current_time()` at `current_step == total_steps()` when the
+    /// typical-year skip maps that exhaustion position forward a day.
+    #[must_use]
+    pub(crate) fn mapped_end_for_steps(&self, steps: u64) -> DateTime<FixedOffset> {
+        match steps.checked_sub(1) {
+            None => self.start_time,
+            Some(last_step) => self.time_at_step(last_step) + self.time_res,
+        }
+    }
+
+    /// The mapped local time at an arbitrary step index, without mutating the
+    /// clock.
+    fn time_at_step(&self, step: u64) -> DateTime<FixedOffset> {
         let time_res_secs = self.time_res.num_seconds();
-        let step_secs = i64::try_from(self.current_step).unwrap_or(i64::MAX);
+        let step_secs = i64::try_from(step).unwrap_or(i64::MAX);
         let linear = self.start_time + Duration::seconds(time_res_secs.saturating_mul(step_secs));
         if !self.skip_feb29 {
             return linear;
@@ -324,5 +347,47 @@ mod tests {
         let start = DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").expect("parse");
         let clock = SimClock::new(start, Duration::hours(1), Duration::minutes(30));
         assert_eq!(clock.total_steps(), 0);
+    }
+
+    #[test]
+    fn mapped_end_for_steps_is_start_time_for_zero_steps() {
+        let start = DateTime::parse_from_rfc3339("2024-02-28T00:00:00-07:00").expect("parse");
+        let mut clock = SimClock::new(start, Duration::minutes(15), Duration::hours(48));
+        clock.skip_feb29 = true;
+        assert_eq!(clock.mapped_end_for_steps(0), start);
+    }
+
+    #[test]
+    fn mapped_end_for_steps_stops_before_a_skipped_feb29() {
+        let start = DateTime::parse_from_rfc3339("2024-02-28T00:00:00-07:00").expect("parse");
+        let mut clock = SimClock::new(start, Duration::minutes(15), Duration::hours(48));
+        clock.skip_feb29 = true;
+        // Feb 29 is skipped, so the 96 steps cover Feb 28 only and the reads
+        // end at Feb 29's midnight, one step past the last simulated step.
+        assert_eq!(clock.total_steps(), 96);
+        assert_eq!(
+            clock.mapped_end_for_steps(clock.total_steps()),
+            DateTime::parse_from_rfc3339("2024-02-29T00:00:00-07:00").expect("parse")
+        );
+        // Exhaustion's current_time() maps forward a day, past the actual reads.
+        let mut exhausted = clock.clone();
+        exhausted.current_step = exhausted.total_steps();
+        assert_eq!(
+            exhausted.current_time(),
+            DateTime::parse_from_rfc3339("2024-03-01T00:00:00-07:00").expect("parse")
+        );
+    }
+
+    #[test]
+    fn mapped_end_for_steps_spans_past_a_skipped_feb29() {
+        let start = DateTime::parse_from_rfc3339("2024-02-28T00:00:00-07:00").expect("parse");
+        let mut clock = SimClock::new(start, Duration::minutes(15), Duration::hours(72));
+        clock.skip_feb29 = true;
+        // The 192 steps skip Feb 29 and cover Feb 28 and Mar 1.
+        assert_eq!(clock.total_steps(), 192);
+        assert_eq!(
+            clock.mapped_end_for_steps(clock.total_steps()),
+            DateTime::parse_from_rfc3339("2024-03-02T00:00:00-07:00").expect("parse")
+        );
     }
 }

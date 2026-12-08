@@ -52,14 +52,24 @@ addresses a 2023 run by the five years of elapsed seconds from its first row,
 and when the run's year differs from the table's, a leap year in between
 drifts the wall-clock alignment by a day.
 
+Under a typical-year weather file with no Feb 29 records the clock skips that
+day (the weather path's 365-day rule), so no simulation step lands on Feb 29:
+an explicit table's Feb 29 rows are never read and the run's step count is the
+calendar steps less the skipped day's.
+
 ### Coverage warning
 
 An explicitly timestamped table (either explicit origin) must cover the run's
-half-open span. With warm-up disabled that span is `[start, start + duration)`.
-With warm-up enabled the checked end is the later of the production end and
-the end of the full warm-up replay: ordinarily `start + 24 h`, and later when
-the typical-year clock skips Feb 29 during that replay. Warm-up replays the
-first day rather than appending to the run. During dwelling initialization the
+half-open span. With warm-up disabled that span is the production clock's
+actual reads, one step past the last simulated step. When the raw calendar end
+falls within a skipped Feb 29, this end is earlier than `start + duration`
+because the run stops before that day. With an exact-step duration, a run
+spanning past the skipped day instead reaches its raw calendar end. With
+warm-up enabled the checked end is the later of the mapped production end and
+the end of the full
+warm-up replay: ordinarily `start + 24 h`, and later when the typical-year
+clock skips Feb 29 during that replay. Warm-up replays the first day rather
+than appending to the run. During dwelling initialization the
 assembled schedule is checked once (`ScheduleTimeSeries::coverage_warning`),
 and a table that cannot cover the span reports one warning with source
 `"schedule"` naming the table's covered range and the run's needed range. The

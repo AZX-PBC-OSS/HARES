@@ -56,33 +56,48 @@ impl WarmupRunner {
 
     /// Restore production to its pre-warm-up random and actor decision state:
     /// the number of replay days never changes the production random sequence.
+    /// Every actor, equipment stream, and the dwelling RNG is restored even
+    /// when one actor's `load_state` fails: a short-circuiting `?` would strand
+    /// later actors, the equipment, and the RNG holding warm-up's draws.
     pub(super) fn restore_production_state(
         dwelling: &mut Dwelling,
         state: ProductionStochasticState,
     ) -> Result<()> {
+        let mut failures: Vec<String> = Vec::new();
         for (actor, state) in dwelling.actors.iter_mut().zip(&state.actor_states) {
-            actor.load_state(state).map_err(|err| {
-                HaresError::Dwelling(format!(
+            if let Err(err) = actor.load_state(state) {
+                failures.push(format!(
                     "the post-warm-up restore of actor '{}' failed: {err}",
                     actor.name()
-                ))
-            })?;
+                ));
+            }
         }
         for eq in &mut dwelling.equipment {
             eq.reset_stochastic_state();
         }
+        // Production restarts at step 0, so interest filters must see the
+        // same empty history as a fresh run rather than warm-up's last days.
+        dwelling.prev_zone_temps.clear();
+        dwelling.prior_zone_temps.clear();
+        dwelling.prev_equipment_modes.clear();
+        dwelling.prev_price_signal = Default::default();
         let mut restored_rng = ChaCha8Rng::from_seed(state.rng_seed);
         restored_rng.set_stream(state.rng_stream);
         restored_rng.set_word_pos(state.rng_word_pos);
         dwelling.rng = restored_rng;
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(HaresError::Dwelling(failures.join("; ")))
+        }
     }
 
     /// The public entry's body: refuse a clock that cannot replay before
     /// changing anything, capture production's stochastic state, record the
     /// state-restored replay blocker (a warm-up replay is not a production
     /// step the checkpoint's audit may count), run the convergence loop, then
-    /// restore that state and rewind the production clock.
+    /// restore that state and rewind the production clock on both the success
+    /// and failure paths.
     pub(super) fn run_converged(
         dwelling: &mut Dwelling,
         warmup: &hares_input::WarmupConfig,
@@ -90,13 +105,38 @@ impl WarmupRunner {
         Self::ensure_clock_can_replay(dwelling)?;
         let production_state = Self::capture_production_state(dwelling)?;
         dwelling.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);
-        let days = Self::run_silent(dwelling, warmup)?;
-        Self::restore_production_state(dwelling, production_state)?;
+        let run_result = Self::run_silent(dwelling, warmup);
         // Warm-up replays the first day; its steps are not production steps.
         // The build installs a fresh production clock after `run_silent`, and
         // the public entry owes its caller the same full configured horizon.
+        // A non-latching warm-up error must not strand the caller's dwelling
+        // mid-replay, so restore and rewind on every path.
+        let restore_result = Self::restore_production_state(dwelling, production_state);
         dwelling.clock.current_step = 0;
-        Ok(days)
+        match (run_result, restore_result) {
+            (Ok(days), Ok(())) => Ok(days),
+            (Ok(_), Err(restore_err)) => Err(restore_err),
+            (Err(primary_err), Ok(())) => Err(primary_err),
+            (Err(primary_err), Err(restore_err)) => {
+                // The typed primary error is what the caller acts on; the
+                // secondary restore failure must not be swallowed, so it is
+                // logged and recorded as a warning beside it.
+                tracing::error!(
+                    primary_error = %primary_err,
+                    restore_error = %restore_err,
+                    "warm-up failed and the post-warm-up restore also failed; \
+                     returning the warm-up failure"
+                );
+                dwelling.warnings.push_from(
+                    "warmup",
+                    format!(
+                        "the post-warm-up restore failed after warm-up also failed: \
+                         warm-up error: {primary_err}; restore error: {restore_err}"
+                    ),
+                );
+                Err(primary_err)
+            }
+        }
     }
 
     /// The replay's step count, or the refusal a too-short clock earns

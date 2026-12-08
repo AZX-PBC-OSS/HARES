@@ -701,3 +701,84 @@ fn sub_day_run_without_warmup_emits_no_coverage_warning() {
         "a 2-hour schedule covers a 1-hour run without warm-up, got {warnings:?}"
     );
 }
+
+/// Over typical weather without Feb 29, a 48-hour run starting at
+/// 2024-02-28T00:00 skips Feb 29 and simulates only Feb 28's 24 hours.
+/// A 24-row explicit schedule covering every actual read must not emit a
+/// spurious coverage warning, whether warm-up is disabled or enabled.
+#[test]
+fn production_coverage_follows_mapped_reads_across_skipped_leap_day() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = home_without_hvac_control(dir.path());
+    let start = denver_offset()
+        .with_ymd_and_hms(2024, 2, 28, 0, 0, 0)
+        .single()
+        .expect("a valid start");
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(24)),
+    );
+
+    for (label, warmup) in [("disabled", "warmup = \"disabled\""), ("enabled", "")] {
+        let mut dwelling =
+            Dwelling::from_config(config(home.clone(), schedule.clone(), start, 48, warmup))
+                .expect("the dwelling builds");
+        if label == "enabled" {
+            assert!(
+                matches!(dwelling.health().warmup, WarmupOutcome::Ran { .. }),
+                "default warm-up must run, got {:?}",
+                dwelling.health().warmup
+            );
+        }
+        dwelling.simulate().expect("the run completes");
+        let batches = dwelling.flushed_batches();
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            rows, 96,
+            "skipping Feb 29 simulates only Feb 28's 96 quarter-hour steps ({label})"
+        );
+        let warnings = dwelling.take_warnings();
+        assert!(
+            coverage_warnings(&warnings).is_empty(),
+            "a 24-row schedule covering every mapped read must not warn uncovered \
+             with warm-up {label}, got {warnings:?}"
+        );
+    }
+}
+
+/// Starting just after midnight makes the replay's final step land on the
+/// skipped Feb 29. The mapped replay end must widen the assembly clock enough
+/// to hold all 96 replay steps rather than freezing at the raw horizon.
+#[test]
+fn warmup_replay_clock_holds_full_day_across_partial_skipped_leap_day() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let start = denver_offset()
+        .with_ymd_and_hms(2024, 2, 28, 0, 20, 0)
+        .single()
+        .expect("a valid start");
+    let schedule = write_schedule(
+        dir.path(),
+        &timestamped_csv(start, Duration::hours(1), Some(48)),
+    );
+    let mut run_config = config(
+        home_without_hvac_control(dir.path()),
+        schedule,
+        start,
+        1,
+        "",
+    );
+    run_config.settings.sim_config.duration = Duration::minutes(30);
+    let mut dwelling = Dwelling::from_config(run_config)
+        .expect("the build's warm-up must execute its complete replay");
+
+    assert!(
+        matches!(dwelling.health().warmup, WarmupOutcome::Ran { .. }),
+        "the partial skipped-day replay must run, got {:?}",
+        dwelling.health().warmup
+    );
+    dwelling.simulate().expect("the production run completes");
+    assert!(
+        coverage_warnings(&dwelling.take_warnings()).is_empty(),
+        "the 48-row schedule covers the replay and production reads"
+    );
+}

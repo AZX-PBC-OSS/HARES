@@ -275,7 +275,9 @@ The row the schedule columns read is `EnvironmentManager::compute_schedule_idx`
 (`crates/hares-core/src/environment.rs`), which dispatches on the table's
 timestamp origin (`ScheduleTimestampOrigin`). Every origin addresses the table
 cyclically: the address wraps modulo the table's span (rows times step). All
-columns extracted for the current row.
+columns extracted for the current row. The two explicit origins address the
+clock's mapped timestamps, so under a typical-year file that skips Feb 29 no
+step lands on Feb 29 and an explicit table's Feb 29 rows are unread.
 
 - **`SyntheticAnnual`** (index-only CSV or generated default): 365-day calendar
   addressing from the step's date and time, with February 29 sharing March 1's
