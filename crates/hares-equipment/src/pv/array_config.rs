@@ -103,8 +103,6 @@ pub struct PvArray {
     pub array_type: ArrayType,
     pub surface_id: Option<u32>,
     pub sam_lut_path: Option<String>,
-    /// Envelope boundary index this array is attached to (for roof shading).
-    pub attached_boundary_id: Option<u32>,
 }
 
 impl PvArray {
@@ -412,7 +410,6 @@ mod tests {
             array_type: ArrayType::OpenRack,
             surface_id: None,
             sam_lut_path: None,
-            attached_boundary_id: None,
         }
     }
 

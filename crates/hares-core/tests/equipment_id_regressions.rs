@@ -68,14 +68,24 @@ fn fixture_dir_with_unserved_zones() -> PathBuf {
 /// element, matching the reported scenario.
 fn inject_ev(hpxml: &str) -> String {
     let ev = concat!(
-        "<ElectricVehicles>",
-        "<ElectricVehicle>",
+        "<Vehicles>",
+        "<Vehicle>",
+        "<SystemIdentifier id=\"EVVehicle\"/>",
+        "<VehicleType>",
+        "<BatteryElectricVehicle>",
+        "<Battery><NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity></Battery>",
+        "<ConnectedCharger idref=\"EV\"/>",
+        "</BatteryElectricVehicle>",
+        "</VehicleType>",
+        "</Vehicle>",
+        "</Vehicles>",
+        "<ElectricVehicleChargers>",
+        "<ElectricVehicleCharger>",
         "<SystemIdentifier id=\"EV\"/>",
-        "<ChargingLevel>Level 2</ChargingLevel>",
-        "<MaxChargingPower>11.5</MaxChargingPower>",
-        "<BatteryCapacity><Value>75</Value><Units>kWh</Units></BatteryCapacity>",
-        "</ElectricVehicle>",
-        "</ElectricVehicles>"
+        "<ChargingLevel>2</ChargingLevel>",
+        "<ChargingPower>11500</ChargingPower>",
+        "</ElectricVehicleCharger>",
+        "</ElectricVehicleChargers>"
     );
     let marker = "</Systems>";
     assert!(hpxml.contains(marker), "fixture must contain </Systems>");

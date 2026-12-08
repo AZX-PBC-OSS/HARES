@@ -14,10 +14,10 @@ pub(super) const DEFAULT_FUEL_ECONOMY_J_PER_M: f64 = 0.325 * 3.6e6 / 1609.344;
 /// under the IEC 60038 nominal-voltage convention, rounded up to 43,650 W.
 ///
 /// This is a model envelope, not a standards maximum: IEC 61851-1 scopes AC
-/// charging up to 1,000 V and IEC 62196-2 rates Type 2 up to 480 V / 63 A,
-/// so a rating above this envelope is not an AC/DC classifier. The bound
-/// catches common W-versus-kW unit errors and out-of-envelope AC ratings
-/// before they reach the physics.
+/// charging up to 1,000 V and IEC 62196-2 rates Type 2 up to 480 V / 63 A
+/// (`sqrt(3) * 480 V * 63 A = 52,377 W`, 52.4 kW), so a rating above this
+/// envelope is not an AC/DC classifier. The bound catches common W-versus-kW
+/// unit errors and out-of-envelope AC ratings before they reach the physics.
 pub const EV_AC_MAX_CHARGING_POWER_W: f64 = 43_650.0;
 /// The placeholder constructor's Level 2 rate: the top of the OCHRE
 /// vehicle-number table, the deleted raw default rule's value for the

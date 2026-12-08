@@ -485,7 +485,13 @@ pub struct ArchetypePreset {
     pub charging_level: ChargingLevel,
     /// The EVSE's AC power limit \[W\] for this archetype, or `None` when the
     /// archetype leaves the vehicle's onboard charger to govern. The four L1
-    /// archetypes model a standard 120 V / 15 A branch circuit (1,800 W).
+    /// archetypes model a standard 120 V / 15 A branch circuit (1,800 W), the
+    /// nominal branch-circuit breaker rating kept for legacy preset
+    /// continuity. Under NFPA 70 (NEC) Article 625.41 an EVSE is a continuous
+    /// load limited to 80% of the branch-circuit rating, so a standard
+    /// 120 V / 15 A circuit's continuous draw is 1,440 W (12 A x 120 V, the
+    /// SAE J1772 AC Level 1 case); state that circuit explicitly with
+    /// `l1_current_a = 12.0, l1_voltage_v = 120.0`.
     pub evse_power_limit_w: Option<f64>,
     pub strategy: ChargingStrategy,
     pub plug_in_policy: PlugInPolicy,

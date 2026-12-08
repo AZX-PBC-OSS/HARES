@@ -1,5 +1,6 @@
 //! Distributed energy resource (PV, battery, EV, generator) resolution from HPXML.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use hares_equipment::ev::parse_charging_level;
@@ -187,16 +188,17 @@ pub(super) fn resolve_batteries(
                     "rated charge/discharge power (W) is required to size the inverter; no silent default permitted",
             })?;
         // The nominal capacity enters in kWh (the document's declared
-        // unit) and is converted once, with uom, where it is read.
-        let capacity_j = child_energy_j(battery, &NOMINAL_CAPACITY).ok_or_else(|| {
-            HpxmlError::MissingField {
-                path: "Battery/NominalCapacity",
-                system_kind: "Battery",
-                system_id: battery_id.clone(),
-                reason:
-                    "nominal energy capacity (kWh) is required to size the pack; no silent default permitted",
-            }
-        })?;
+        // unit) and is converted once, with uom, where it is read. An
+        // absent element is a missing field; a present but unusable one
+        // (malformed, unknown-unit, non-positive) is an invalid field.
+        let capacity_j = required_energy_j(
+            battery,
+            &NOMINAL_CAPACITY,
+            "Battery/NominalCapacity",
+            "Battery",
+            &battery_id,
+            "nominal energy capacity (kWh) is required to size the pack; no silent default permitted",
+        )?;
         let cfg = BatteryConfig {
             equipment_id: None,
             zone_id: None,
@@ -243,90 +245,278 @@ pub(super) fn resolve_batteries(
     Ok(())
 }
 
+/// The required energy of a child `<Value>`/`<Units>` element: absence is a
+/// [`HpxmlError::MissingField`], a present but unusable declaration an
+/// [`HpxmlError::InvalidField`] naming the received value.
+fn required_energy_j(
+    node: &XmlNode,
+    element: &'static HpxmlElement,
+    path: &'static str,
+    system_kind: &'static str,
+    system_id: &str,
+    missing_reason: &'static str,
+) -> std::result::Result<f64, HpxmlError> {
+    match child_energy_j(node, element) {
+        Ok(Some(joules)) => Ok(joules),
+        Ok(None) => Err(HpxmlError::MissingField {
+            path,
+            system_kind,
+            system_id: system_id.to_string(),
+            reason: missing_reason,
+        }),
+        Err(err) => Err(HpxmlError::InvalidField {
+            path,
+            system_kind,
+            system_id: system_id.to_string(),
+            value_received: err.value_received,
+            reason: err.reason.into(),
+        }),
+    }
+}
+
+/// The shared AC EVSE envelope's error reason, formatting
+/// [`EV_AC_MAX_CHARGING_POWER_W`] so the message cannot drift from the
+/// constant it enforces.
+fn ac_envelope_reason(prefix: &str) -> Cow<'static, str> {
+    Cow::Owned(format!(
+        "{prefix} the model-supported AC EVSE envelope of {EV_AC_MAX_CHARGING_POWER_W} W"
+    ))
+}
+
+/// An optional positive, finite child value, rejected at the boundary with
+/// a structured [`HpxmlError::InvalidField`] naming the field and value.
+fn optional_positive_f64(
+    node: &XmlNode,
+    element: &'static HpxmlElement,
+    path: &'static str,
+    system_id: &str,
+) -> std::result::Result<Option<f64>, HpxmlError> {
+    let Some(child) = node.child(element) else {
+        return Ok(None);
+    };
+    let received = child.text.trim();
+    let value = parse_trimmed_f64(received).filter(|value| value.is_finite() && *value > 0.0);
+    let Some(value) = value else {
+        return Err(HpxmlError::InvalidField {
+            path,
+            system_kind: "EV",
+            system_id: system_id.to_string(),
+            value_received: received.to_string(),
+            reason: "the value must be a finite number greater than 0".into(),
+        });
+    };
+    Ok(Some(value))
+}
+
 pub(super) fn resolve_ev(
     details: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
 ) -> std::result::Result<(), HpxmlError> {
-    let Some(evs) = details.path(&[&SYSTEMS, &ELECTRIC_VEHICLES]) else {
+    let Some(chargers) = details.path(&[&SYSTEMS, &ELECTRIC_VEHICLE_CHARGERS]) else {
         return Ok(());
     };
-    for ev in evs.children_named(&ELECTRIC_VEHICLE) {
-        let ev_id_opt = element_id(ev);
-        let ev_id = ev_id_opt.clone().unwrap_or_else(|| "unknown".to_string());
-        // The battery capacity enters in kWh (the document's declared
-        // unit) and is converted once, with uom, where it is read.
-        let capacity_j = child_energy_j(ev, &BATTERY_CAPACITY).ok_or_else(|| {
-            HpxmlError::MissingField {
-                path: "ElectricVehicle/BatteryCapacity",
-                system_kind: "EV",
-                system_id: ev_id.clone(),
-                reason:
-                    "battery energy capacity (kWh) is required to simulate charging sessions; no silent default permitted",
+
+    // Published HPXML links a charger to its vehicle through the vehicle's
+    // ConnectedCharger/@idref; index each linked vehicle's pack capacity by
+    // the charger it names (mirroring resolve_pv's AttachedToInverter/@idref).
+    let mut capacity_j_by_charger: HashMap<String, f64> = HashMap::new();
+    if let Some(vehicles) = details.path(&[&SYSTEMS, &VEHICLES]) {
+        for vehicle in vehicles.children_named(&VEHICLE) {
+            let Some(vehicle_type) = vehicle.child(&VEHICLE_TYPE) else {
+                continue;
+            };
+            for kind in [&BATTERY_ELECTRIC_VEHICLE, &PLUG_IN_HYBRID_ELECTRIC_VEHICLE] {
+                let Some(electric_vehicle) = vehicle_type.child(kind) else {
+                    continue;
+                };
+                let Some(charger_id) = electric_vehicle
+                    .child(&CONNECTED_CHARGER)
+                    .and_then(|node| node.attrs.get("idref"))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let vehicle_id = element_id(vehicle).unwrap_or_else(|| "unknown".to_string());
+                let (battery_path, capacity_path) = if kind.name
+                    == PLUG_IN_HYBRID_ELECTRIC_VEHICLE.name
+                {
+                    (
+                        "Vehicle/VehicleType/PlugInHybridElectricVehicle/Battery",
+                        "Vehicle/VehicleType/PlugInHybridElectricVehicle/Battery/NominalCapacity",
+                    )
+                } else {
+                    (
+                        "Vehicle/VehicleType/BatteryElectricVehicle/Battery",
+                        "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
+                    )
+                };
+                let Some(battery) = electric_vehicle.path(&[&BATTERY]) else {
+                    return Err(HpxmlError::MissingField {
+                        path: battery_path,
+                        system_kind: "EV",
+                        system_id: vehicle_id,
+                        reason: "a vehicle battery declaration is required to simulate \
+                                 charging sessions; no silent default permitted",
+                    });
+                };
+                let capacity_j = required_energy_j(
+                    battery,
+                    &NOMINAL_CAPACITY,
+                    capacity_path,
+                    "EV",
+                    &vehicle_id,
+                    "vehicle battery energy capacity (kWh) is required to simulate \
+                     charging sessions; no silent default permitted",
+                )?;
+                if capacity_j_by_charger
+                    .insert(charger_id.clone(), capacity_j)
+                    .is_some()
+                {
+                    return Err(HpxmlError::InvalidField {
+                        path: "Vehicle/VehicleType/ConnectedCharger",
+                        system_kind: "EV",
+                        system_id: vehicle_id,
+                        value_received: charger_id,
+                        reason: "multiple vehicles reference this charger; HARES models one \
+                                 vehicle per charger, so assign each simulated vehicle its own \
+                                 charger"
+                            .into(),
+                    });
+                }
             }
-        })?;
-        // MaxChargingPower enters in kW (the document's declared unit)
-        // and is converted once, with uom, where it is read. A present but
-        // malformed or non-finite value is an invalid field, not a missing
-        // one: reporting it as absent would misdirect the operator, and a
-        // non-finite value must never reach the equipment boundary.
-        let max_power_node = ev.child(&MAX_CHARGING_POWER).ok_or_else(|| {
-            HpxmlError::MissingField {
-                path: "ElectricVehicle/MaxChargingPower",
+        }
+    }
+
+    for charger in chargers.children_named(&ELECTRIC_VEHICLE_CHARGER) {
+        let charger_id_opt = element_id(charger);
+        let charger_id = charger_id_opt
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        // Published HPXML's explicit-absence marker: a charger declared not
+        // to be present is skipped rather than modelled.
+        if child_text(charger, &TYPE).is_some_and(|kind| kind.eq_ignore_ascii_case("not present")) {
+            continue;
+        }
+        // The pack capacity comes from the vehicle that names this charger;
+        // a charger no vehicle links to has no capacity to simulate with.
+        let capacity_j = charger_id_opt
+            .as_ref()
+            .and_then(|id| capacity_j_by_charger.get(id))
+            .copied()
+            .ok_or_else(|| HpxmlError::MissingField {
+                path: "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
                 system_kind: "EV",
-                system_id: ev_id.clone(),
-                reason:
-                    "maximum charging power (kW) is required to size the EVSE; no silent default permitted",
-            }
-        })?;
-        let received = max_power_node.text.trim();
-        let Some(max_charging_power_kw) = parse_trimmed_f64(received) else {
+                system_id: charger_id.clone(),
+                reason: "the charger's linked vehicle declares no battery energy \
+                         capacity (kWh); no silent default permitted",
+            })?;
+
+        // Published ChargingPower is already in watts: no unit conversion.
+        let power_node =
+            charger
+                .child(&CHARGING_POWER)
+                .ok_or_else(|| HpxmlError::MissingField {
+                    path: "ElectricVehicleCharger/ChargingPower",
+                    system_kind: "EV",
+                    system_id: charger_id.clone(),
+                    reason: "maximum charging power (W) is required to size the EVSE; \
+                         no silent default permitted",
+                })?;
+        let received = power_node.text.trim();
+        let Some(max_charging_power_w) = parse_trimmed_f64(received) else {
             return Err(HpxmlError::InvalidField {
-                path: "ElectricVehicle/MaxChargingPower",
+                path: "ElectricVehicleCharger/ChargingPower",
                 system_kind: "EV",
-                system_id: ev_id,
+                system_id: charger_id,
                 value_received: received.to_string(),
-                reason: "maximum charging power (kW) must be a finite number within the \
-                         model-supported AC EVSE envelope of 43650 W",
+                reason: ac_envelope_reason(
+                    "maximum charging power (W) must be a finite number within",
+                ),
             });
         };
-        let max_charging_power_w =
-            uom::si::f64::Power::new::<uom::si::power::kilowatt>(max_charging_power_kw)
-                .get::<uom::si::power::watt>();
         // The shared AC envelope is the single source of truth for the
         // accepted range; a rating above it is outside the modelled AC
-        // charging range (or a W/kW unit mixup) and would size an EVSE the
-        // vehicle can never draw. The error names the received watt value
-        // and the envelope so the operator can act on it directly.
+        // charging range and would size an EVSE the vehicle can never draw.
         if !(max_charging_power_w.is_finite()
             && max_charging_power_w > 0.0
             && max_charging_power_w <= EV_AC_MAX_CHARGING_POWER_W)
         {
             return Err(HpxmlError::InvalidField {
-                path: "ElectricVehicle/MaxChargingPower",
+                path: "ElectricVehicleCharger/ChargingPower",
                 system_kind: "EV",
-                system_id: ev_id,
+                system_id: charger_id,
                 value_received: format!("{max_charging_power_w} W"),
-                reason: "maximum charging power must be finite, > 0 and at most the \
-                         model-supported AC EVSE envelope of 43650 W",
+                reason: ac_envelope_reason(
+                    "maximum charging power must be finite, > 0 and at most",
+                ),
             });
         }
         // A present ChargingLevel is validated at the untrusted boundary
         // through the shared parser rather than forwarded for equipment
-        // initialization to reject later: an unrecognised spelling must
-        // fail here, naming the field and value.
-        let charging_level = child_text(ev, &CHARGING_LEVEL);
-        if let Some(level) = charging_level.as_deref()
-            && parse_charging_level(level).is_err()
-        {
-            return Err(HpxmlError::InvalidField {
-                path: "ElectricVehicle/ChargingLevel",
+        // initialization to reject later: an unrecognised spelling must fail
+        // here, and published HPXML's integer 3 is valid DC fast charging
+        // that HARES does not model, not an unknown spelling.
+        let charging_level = child_text(charger, &CHARGING_LEVEL);
+        if let Some(level) = charging_level.as_deref() {
+            if level.trim() == "3" {
+                return Err(HpxmlError::InvalidField {
+                    path: "ElectricVehicleCharger/ChargingLevel",
+                    system_kind: "EV",
+                    system_id: charger_id,
+                    value_received: level.to_string(),
+                    reason: "ChargingLevel 3 is valid HPXML DC fast charging, which \
+                             HARES does not model; model AC Level 1 or Level 2"
+                        .into(),
+                });
+            }
+            if parse_charging_level(level).is_err() {
+                return Err(HpxmlError::InvalidField {
+                    path: "ElectricVehicleCharger/ChargingLevel",
+                    system_kind: "EV",
+                    system_id: charger_id,
+                    value_received: level.to_string(),
+                    reason: "unknown charging level; expected L1, Level 1, 1, L2, Level 2 or 2 \
+                             (case/whitespace/underscore-insensitive)"
+                        .into(),
+                });
+            }
+        }
+        // The L1 circuit fields are read and validated at the boundary: a
+        // present but unusable value must not reach equipment init, and an
+        // Amperage with no voltage has no implicit 120 V default.
+        let l1_current_a = optional_positive_f64(
+            charger,
+            &AMPERAGE,
+            "ElectricVehicleCharger/Amperage",
+            &charger_id,
+        )?;
+        let l1_voltage_v = optional_positive_f64(
+            charger,
+            &AC_POWER_SOURCE_VOLTAGE,
+            "ElectricVehicleCharger/ACPowerSourceVoltage",
+            &charger_id,
+        )?;
+        if l1_current_a.is_some() && l1_voltage_v.is_none() {
+            return Err(HpxmlError::MissingField {
+                path: "ElectricVehicleCharger/ACPowerSourceVoltage",
                 system_kind: "EV",
-                system_id: ev_id,
-                value_received: level.to_string(),
-                reason: "unknown charging level; expected L1, Level 1, 1, L2, Level 2 or 2 \
-                         (case/whitespace/underscore-insensitive)",
+                system_id: charger_id,
+                reason: "Amperage requires the AC power source voltage to size the L1 \
+                         circuit; no implicit 120 V default",
             });
+        }
+        if let (Some(current_a), Some(voltage_v)) = (l1_current_a, l1_voltage_v) {
+            let circuit_w = current_a * voltage_v;
+            if !(circuit_w.is_finite() && circuit_w <= EV_AC_MAX_CHARGING_POWER_W) {
+                return Err(HpxmlError::InvalidField {
+                    path: "ElectricVehicleCharger/Amperage",
+                    system_kind: "EV",
+                    system_id: charger_id,
+                    value_received: format!("{current_a} A at {voltage_v} V"),
+                    reason: ac_envelope_reason("the AC circuit must be at most"),
+                });
+            }
         }
         let cfg = EvConfig {
             equipment_id: None,
@@ -334,8 +524,8 @@ pub(super) fn resolve_ev(
             charging_level,
             max_charging_power_w,
             charging_efficiency: None,
-            l1_current_a: None,
-            l1_voltage_v: None,
+            l1_current_a,
+            l1_voltage_v,
             soc_max: None,
             initial_soc: None,
             battery_temp_c: None,
@@ -369,7 +559,7 @@ pub(super) fn resolve_ev(
             der_1547: None,
         };
         let mut spec = build_typed_spec("EV".to_string(), FuelType::Electric, cfg, defaults)?;
-        spec.system_id = ev_id_opt;
+        spec.system_id = charger_id_opt;
         specs.push(spec);
     }
     Ok(())
@@ -471,7 +661,7 @@ mod tests {
     use hares_equipment::BatteryConfig;
 
     #[test]
-    fn battery_rated_power_output_watts_converts_to_kw() {
+    fn battery_rated_power_output_watts_reach_typed_config() {
         let xml = r#"
             <HPXML>
               <Building>
@@ -513,45 +703,14 @@ mod tests {
         );
     }
 
-    /// Resolve one HPXML ElectricVehicle with the given `MaxChargingPower`
-    /// (kW) and optional `ChargingLevel` spelling, returning its typed config.
+    /// Resolve one published HPXML `ElectricVehicleCharger` with the given
+    /// `ChargingPower` (W) and optional `ChargingLevel` spelling, linked to
+    /// an 80 kWh `BatteryElectricVehicle`.
     fn resolve_one_ev(
-        max_charging_power_kw: &str,
+        charging_power_w: &str,
         charging_level: Option<&str>,
     ) -> std::result::Result<Vec<EquipmentSpec>, HpxmlError> {
-        let level = charging_level
-            .map(|l| format!("<ChargingLevel>{l}</ChargingLevel>"))
-            .unwrap_or_default();
-        let xml = format!(
-            r#"
-            <HPXML>
-              <Building>
-                <BuildingDetails>
-                  <Systems>
-                    <ElectricVehicles>
-                      <ElectricVehicle>
-                        <SystemIdentifier id="ev1"/>
-                        <BatteryCapacity>
-                          <Units>kWh</Units>
-                          <Value>80</Value>
-                        </BatteryCapacity>
-                        {level}
-                        <MaxChargingPower>{max_charging_power_kw}</MaxChargingPower>
-                      </ElectricVehicle>
-                    </ElectricVehicles>
-                  </Systems>
-                </BuildingDetails>
-              </Building>
-            </HPXML>
-        "#
-        );
-        let root = parse_xml_document(&xml).expect("XML must parse");
-        let details = root
-            .path(&[&BUILDING, &BUILDING_DETAILS])
-            .expect("details must exist");
-        let mut specs = Vec::new();
-        resolve_ev(details, &DefaultsStore::empty(), &mut specs)?;
-        Ok(specs)
+        resolve_published_hpxml_charger(charging_level.unwrap_or("2"), charging_power_w, "80", "")
     }
 
     fn ev_typed_config(specs: &[EquipmentSpec]) -> EvConfig {
@@ -563,18 +722,33 @@ mod tests {
             .expect("must deserialize to EvConfig")
     }
 
-    /// A three-phase 22 kW AC EVSE (400 V / 32 A) and the envelope boundary
-    /// 43.65 kW are valid AC ratings and reach the typed config at their
-    /// exact watt values, unclamped by any level-specific band.
+    fn resolve_ev_systems(
+        systems_xml: &str,
+    ) -> std::result::Result<Vec<EquipmentSpec>, HpxmlError> {
+        let xml = format!(
+            "<HPXML><Building><BuildingDetails>{systems_xml}</BuildingDetails></Building></HPXML>"
+        );
+        let root = parse_xml_document(&xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        resolve_ev(details, &DefaultsStore::empty(), &mut specs)?;
+        Ok(specs)
+    }
+
+    /// A three-phase 22 kW AC EVSE and the envelope boundary 43.65 kW are
+    /// valid AC ratings and reach the typed config at their exact watt
+    /// values, unclamped by any level-specific band.
     #[test]
     fn ev_accepts_22kw_and_envelope_boundary_at_exact_watts() {
-        for (kw, expected_w) in [("22.0", 22_000.0), ("43.65", 43_650.0)] {
-            let specs = resolve_one_ev(kw, Some("Level 2"))
-                .unwrap_or_else(|e| panic!("{kw} kW is a valid AC rating, got {e}"));
+        for (watts, expected_w) in [("22000", 22_000.0), ("43650", 43_650.0)] {
+            let specs = resolve_one_ev(watts, Some("Level 2"))
+                .unwrap_or_else(|e| panic!("{watts} W is a valid AC rating, got {e}"));
             let cfg = ev_typed_config(&specs);
             assert!(
                 (cfg.max_charging_power_w - expected_w).abs() < 1e-9,
-                "{kw} kW must emit {expected_w} W, got {} W",
+                "{watts} W must emit {expected_w} W, got {} W",
                 cfg.max_charging_power_w
             );
         }
@@ -582,12 +756,12 @@ mod tests {
 
     /// A charging power above the shared AC envelope is rejected with a
     /// structured `InvalidField` naming the field, system, received watt
-    /// value and the envelope: DC fast charge power (or a kW/W unit mixup)
-    /// read as AC would otherwise size an EVSE the vehicle can never draw.
+    /// value and the envelope: DC fast charge power read as AC would
+    /// otherwise size an EVSE the vehicle can never draw.
     #[test]
     fn ev_max_charging_power_above_envelope_is_rejected() {
-        for kw in ["50.0", "11500"] {
-            let err = resolve_one_ev(kw, None)
+        for watts in ["50000", "11500000"] {
+            let err = resolve_one_ev(watts, None)
                 .expect_err("a charging power above the AC envelope is rejected");
             match err {
                 HpxmlError::InvalidField {
@@ -597,43 +771,35 @@ mod tests {
                     value_received,
                     reason,
                 } => {
-                    assert_eq!(path, "ElectricVehicle/MaxChargingPower");
+                    assert_eq!(path, "ElectricVehicleCharger/ChargingPower");
                     assert_eq!(system_kind, "EV");
-                    assert_eq!(system_id, "ev1");
-                    // The document's value is kW; the error reports W.
-                    let expected_w = kw.parse::<f64>().unwrap() * 1000.0;
-                    assert!(
-                        value_received == format!("{expected_w} W"),
-                        "{kw} kW must report {expected_w} W, got {value_received}"
-                    );
+                    assert_eq!(system_id, "EVCharger1");
+                    assert_eq!(value_received, format!("{watts} W"));
                     assert!(
                         reason.contains(&format!("{} W", EV_AC_MAX_CHARGING_POWER_W)),
                         "the reason must name the shared envelope, got: {reason}"
                     );
                 }
-                other => panic!("expected InvalidField for {kw} kW, got {other:?}"),
+                other => panic!("expected InvalidField for {watts} W, got {other:?}"),
             }
         }
     }
 
-    /// A non-positive, non-finite, or malformed `MaxChargingPower` is
-    /// rejected at the boundary: a present but invalid value is an
-    /// `InvalidField`, never a silent default or a `MissingField` that hides
-    /// the real problem. The `1e308` case is a finite kW value that overflows
-    /// to a non-finite watt value, exercising the range check's own
-    /// finiteness guard.
+    /// A non-positive or malformed `ChargingPower` is rejected at the
+    /// boundary: a present but invalid value is an `InvalidField`, never a
+    /// silent default or a `MissingField` that hides the real problem.
     #[test]
     fn ev_invalid_max_charging_power_is_rejected() {
         for (raw, expected_received) in [
             ("0", "0 W"),
-            ("-5", "-5000 W"),
+            ("-5", "-5 W"),
             ("NaN", "NaN"),
             ("inf", "inf"),
-            ("1e308", "inf W"),
+            ("1e309", "1e309"),
             ("not-a-number", "not-a-number"),
         ] {
             let err = resolve_one_ev(raw, None)
-                .expect_err("a non-positive, non-finite, or malformed power is rejected");
+                .expect_err("a non-positive or malformed power is rejected");
             match err {
                 HpxmlError::InvalidField {
                     path,
@@ -642,9 +808,9 @@ mod tests {
                     value_received,
                     reason,
                 } => {
-                    assert_eq!(path, "ElectricVehicle/MaxChargingPower");
+                    assert_eq!(path, "ElectricVehicleCharger/ChargingPower");
                     assert_eq!(system_kind, "EV");
-                    assert_eq!(system_id, "ev1");
+                    assert_eq!(system_id, "EVCharger1");
                     assert_eq!(
                         value_received, expected_received,
                         "the error must name the received value for {raw}"
@@ -666,7 +832,7 @@ mod tests {
     #[test]
     fn ev_charging_level_is_validated_at_the_boundary() {
         for spelling in ["L1", "Level 1", "1", "L2", "Level 2", "2"] {
-            let specs = resolve_one_ev("7.2", Some(spelling))
+            let specs = resolve_one_ev("7200", Some(spelling))
                 .unwrap_or_else(|e| panic!("{spelling} must be accepted, got {e}"));
             assert_eq!(
                 ev_typed_config(&specs).charging_level.as_deref(),
@@ -674,7 +840,7 @@ mod tests {
             );
         }
         for spelling in ["Level 3", "DC", "fast", ""] {
-            let err = resolve_one_ev("7.2", Some(spelling))
+            let err = resolve_one_ev("7200", Some(spelling))
                 .expect_err("an unknown charging level is rejected");
             match err {
                 HpxmlError::InvalidField {
@@ -683,12 +849,558 @@ mod tests {
                     value_received,
                     ..
                 } => {
-                    assert_eq!(path, "ElectricVehicle/ChargingLevel");
-                    assert_eq!(system_id, "ev1");
+                    assert_eq!(path, "ElectricVehicleCharger/ChargingLevel");
+                    assert_eq!(system_id, "EVCharger1");
                     assert_eq!(value_received, spelling);
                 }
                 other => panic!("expected InvalidField for {spelling}, got {other:?}"),
             }
+        }
+    }
+
+    /// A charger published HPXML declares `not present` is known absent and
+    /// resolves no EV, rather than failing on its missing declaration.
+    #[test]
+    fn ev_charger_declared_not_present_resolves_no_ev() {
+        let specs = resolve_published_hpxml_charger("2", "7200", "80", "<Type>not present</Type>")
+            .expect("a not-present charger parses");
+        assert!(
+            specs.iter().all(|spec| spec.name != "EV"),
+            "a charger declared not present must resolve no EV, got {specs:?}"
+        );
+    }
+
+    /// A plug-in hybrid electric vehicle carries the same
+    /// `Battery/NominalCapacity` and `ConnectedCharger` contract as a
+    /// battery electric vehicle and resolves its charger identically.
+    #[test]
+    fn ev_plug_in_hybrid_vehicle_resolves_its_charger() {
+        let specs =
+            resolve_published_hpxml_vehicle("PlugInHybridElectricVehicle", "2", "7200", "40", "")
+                .expect("a plug-in hybrid vehicle's charger must resolve");
+        let cfg = ev_typed_config(&specs);
+        assert!((cfg.capacity_j - 40.0 * 3.6e6).abs() < 1e-3);
+        assert!((cfg.max_charging_power_w - 7200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ev_plug_in_hybrid_capacity_error_names_its_actual_path() {
+        let err = resolve_published_hpxml_vehicle(
+            "PlugInHybridElectricVehicle",
+            "2",
+            "7200",
+            "not-a-number",
+            "",
+        )
+        .expect_err("a malformed plug-in hybrid capacity is rejected");
+        match err {
+            HpxmlError::InvalidField { path, .. } => assert_eq!(
+                path,
+                "Vehicle/VehicleType/PlugInHybridElectricVehicle/Battery/NominalCapacity"
+            ),
+            other => panic!("expected InvalidField for the PHEV capacity, got {other:?}"),
+        }
+    }
+
+    /// Each charger takes its capacity from the vehicle whose
+    /// `ConnectedCharger` names it, not from document order or another
+    /// vehicle that happens to declare a pack.
+    #[test]
+    fn ev_capacities_follow_connected_charger_references() {
+        let specs = resolve_ev_systems(
+            r#"<Systems>
+          <Vehicles>
+            <Vehicle><SystemIdentifier id="VehicleForSecond"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>40</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="SecondCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+            <Vehicle><SystemIdentifier id="VehicleForFirst"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>80</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="FirstCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+          </Vehicles>
+          <ElectricVehicleChargers>
+            <ElectricVehicleCharger><SystemIdentifier id="FirstCharger"/>
+              <ChargingLevel>2</ChargingLevel><ChargingPower>3600</ChargingPower>
+            </ElectricVehicleCharger>
+            <ElectricVehicleCharger><SystemIdentifier id="SecondCharger"/>
+              <ChargingLevel>2</ChargingLevel><ChargingPower>7200</ChargingPower>
+            </ElectricVehicleCharger>
+          </ElectricVehicleChargers>
+        </Systems>"#,
+        )
+        .expect("both linked chargers resolve");
+
+        assert_eq!(specs.len(), 2);
+        for spec in &specs {
+            let cfg = ev_typed_config(std::slice::from_ref(spec));
+            let expected_kwh = match spec.system_id.as_deref() {
+                Some("FirstCharger") => 80.0,
+                Some("SecondCharger") => 40.0,
+                other => panic!("unexpected charger {other:?}"),
+            };
+            assert!(
+                (cfg.capacity_j - expected_kwh * 3.6e6).abs() < 1e-3,
+                "{} received another vehicle's capacity",
+                spec.system_id.as_deref().unwrap_or("unknown")
+            );
+        }
+    }
+
+    /// A shared charger cannot size one simulated EV from whichever linked
+    /// vehicle happened to appear first. The unsupported multiplicity fails
+    /// at the document boundary instead of silently dropping the other pack.
+    #[test]
+    fn ev_rejects_multiple_vehicles_linked_to_one_charger() {
+        let err = resolve_ev_systems(
+            r#"<Systems>
+          <Vehicles>
+            <Vehicle><SystemIdentifier id="FirstVehicle"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>40</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="SharedCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+            <Vehicle><SystemIdentifier id="SecondVehicle"/>
+              <VehicleType><BatteryElectricVehicle>
+                <Battery><NominalCapacity><Units>kWh</Units><Value>80</Value></NominalCapacity></Battery>
+                <ConnectedCharger idref="SharedCharger"/>
+              </BatteryElectricVehicle></VehicleType>
+            </Vehicle>
+          </Vehicles>
+          <ElectricVehicleChargers>
+            <ElectricVehicleCharger><SystemIdentifier id="SharedCharger"/>
+              <ChargingLevel>2</ChargingLevel><ChargingPower>7200</ChargingPower>
+            </ElectricVehicleCharger>
+          </ElectricVehicleChargers>
+        </Systems>"#,
+        )
+        .expect_err("two vehicles sharing one charger are ambiguous to the one-vehicle model");
+
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_id,
+                value_received,
+                reason,
+                ..
+            } => {
+                assert_eq!(path, "Vehicle/VehicleType/ConnectedCharger");
+                assert_eq!(system_id, "SecondVehicle");
+                assert_eq!(value_received, "SharedCharger");
+                assert!(
+                    reason.contains("one vehicle per charger"),
+                    "the error names the unsupported multiplicity, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for the shared charger, got {other:?}"),
+        }
+    }
+
+    /// A present but unusable vehicle battery capacity is an `InvalidField`
+    /// naming the received value, not a `MissingField` that hides it.
+    #[test]
+    fn ev_present_but_unusable_capacity_is_an_invalid_field() {
+        for capacity in ["not-a-number", "0", "-5"] {
+            let err = resolve_published_hpxml_charger("2", "7200", capacity, "")
+                .expect_err("a present but unusable capacity is rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(
+                        path,
+                        "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity"
+                    );
+                    assert_eq!(value_received, capacity);
+                }
+                other => panic!("expected InvalidField for capacity {capacity}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A charger no vehicle links to has no pack capacity to simulate with,
+    /// and fails loudly naming the missing capacity.
+    #[test]
+    fn ev_charger_without_linked_vehicle_is_a_missing_field() {
+        let xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building><BuildingDetails>
+            <BuildingSummary>
+              <Site><SiteType>suburban</SiteType><Latitude>40.0</Latitude><Longitude>-105.0</Longitude></Site>
+              <BuildingConstruction>
+                <ConditionedFloorArea>1500</ConditionedFloorArea>
+                <ConditionedBuildingVolume units="ft3">12000</ConditionedBuildingVolume>
+                <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                <NumberofBedrooms>3</NumberofBedrooms>
+              </BuildingConstruction>
+            </BuildingSummary>
+            <Enclosure><Walls/></Enclosure>
+            <Systems><ElectricVehicleChargers><ElectricVehicleCharger>
+              <SystemIdentifier id="EVCharger1"/>
+              <ChargingLevel>2</ChargingLevel>
+              <ChargingPower>7200</ChargingPower>
+            </ElectricVehicleCharger></ElectricVehicleChargers></Systems>
+          </BuildingDetails></Building>
+        </HPXML>"#;
+        let err = resolve_published_hpxml_xml(xml)
+            .expect_err("a charger with no linked vehicle is rejected");
+        assert!(
+            matches!(err, HpxmlError::MissingField { .. }),
+            "expected MissingField, got {err:?}"
+        );
+    }
+
+    /// A present but malformed or non-positive `Amperage` or
+    /// `ACPowerSourceVoltage` is an `InvalidField` at the boundary, and an
+    /// `Amperage` with no `ACPowerSourceVoltage` is a `MissingField`: the L1
+    /// circuit has no implicit voltage default.
+    #[test]
+    fn ev_l1_circuit_fields_are_validated_at_the_boundary() {
+        for (extra, expected_path, expected_value) in [
+            (
+                "<Amperage>not-a-number</Amperage><ACPowerSourceVoltage>120</ACPowerSourceVoltage>",
+                "ElectricVehicleCharger/Amperage",
+                "not-a-number",
+            ),
+            (
+                "<Amperage>0</Amperage><ACPowerSourceVoltage>120</ACPowerSourceVoltage>",
+                "ElectricVehicleCharger/Amperage",
+                "0",
+            ),
+            (
+                "<Amperage>12</Amperage><ACPowerSourceVoltage>-120</ACPowerSourceVoltage>",
+                "ElectricVehicleCharger/ACPowerSourceVoltage",
+                "-120",
+            ),
+        ] {
+            let err = resolve_published_hpxml_charger("1", "1440", "80", extra)
+                .expect_err("a present but unusable L1 field is rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, expected_path);
+                    assert_eq!(value_received, expected_value);
+                }
+                other => panic!("expected InvalidField for {extra}, got {other:?}"),
+            }
+        }
+
+        let unpaired =
+            resolve_published_hpxml_charger("1", "1440", "80", "<Amperage>12</Amperage>")
+                .expect_err("Amperage without a voltage is rejected");
+        assert!(
+            matches!(
+                unpaired,
+                HpxmlError::MissingField {
+                    path: "ElectricVehicleCharger/ACPowerSourceVoltage",
+                    ..
+                }
+            ),
+            "expected MissingField for the missing voltage, got {unpaired:?}"
+        );
+    }
+
+    /// An L1 circuit whose `Amperage * ACPowerSourceVoltage` exceeds the
+    /// shared AC envelope is rejected, naming the field and the envelope.
+    #[test]
+    fn ev_l1_circuit_above_envelope_is_rejected() {
+        let err = resolve_published_hpxml_charger(
+            "2",
+            "7200",
+            "80",
+            "<Amperage>100</Amperage><ACPowerSourceVoltage>480</ACPowerSourceVoltage>",
+        )
+        .expect_err("an L1 circuit above the AC envelope is rejected");
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                value_received,
+                reason,
+                ..
+            } => {
+                assert_eq!(path, "ElectricVehicleCharger/Amperage");
+                assert_eq!(value_received, "100 A at 480 V");
+                assert!(
+                    reason.contains(&format!("{} W", EV_AC_MAX_CHARGING_POWER_W)),
+                    "the reason must name the shared envelope, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for the L1 circuit, got {other:?}"),
+        }
+    }
+
+    /// A stationary battery whose `NominalCapacity` is present but unusable
+    /// is an `InvalidField`, not a `MissingField`: the shared energy reader
+    /// distinguishes the two at its owning helper.
+    #[test]
+    fn battery_present_but_unusable_capacity_is_an_invalid_field() {
+        for capacity in ["not-a-number", "0", "-5"] {
+            let xml = format!(
+                r#"<HPXML><Building><BuildingDetails><Systems><Batteries>
+                  <Battery><SystemIdentifier id="bat1"/>
+                    <RatedPowerOutput>5000</RatedPowerOutput>
+                    <NominalCapacity><Units>kWh</Units><Value>{capacity}</Value></NominalCapacity>
+                  </Battery></Batteries></Systems></BuildingDetails></Building></HPXML>"#
+            );
+            let root = parse_xml_document(&xml).expect("XML must parse");
+            let details = root
+                .path(&[&BUILDING, &BUILDING_DETAILS])
+                .expect("details must exist");
+            let mut specs = Vec::new();
+            let err = resolve_batteries(details, &DefaultsStore::empty(), &mut specs)
+                .expect_err("a present but unusable capacity is rejected");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "Battery/NominalCapacity");
+                    assert_eq!(value_received, capacity);
+                }
+                other => panic!("expected InvalidField for capacity {capacity}, got {other:?}"),
+            }
+        }
+    }
+
+    /// Resolve the published HPXML pipeline for one charger linked to a
+    /// `BatteryElectricVehicle` whose `Battery/NominalCapacity` is
+    /// `capacity_kwh`, with `extra_charger_elements` spliced before
+    /// `ChargingPower`.
+    fn resolve_published_hpxml_charger(
+        charging_level: &str,
+        charging_power_w: &str,
+        capacity_kwh: &str,
+        extra_charger_elements: &str,
+    ) -> std::result::Result<Vec<EquipmentSpec>, HpxmlError> {
+        resolve_published_hpxml_vehicle(
+            "BatteryElectricVehicle",
+            charging_level,
+            charging_power_w,
+            capacity_kwh,
+            extra_charger_elements,
+        )
+    }
+
+    /// As [`resolve_published_hpxml_charger`], for an arbitrary published
+    /// vehicle type (`BatteryElectricVehicle` or
+    /// `PlugInHybridElectricVehicle`).
+    fn resolve_published_hpxml_vehicle(
+        vehicle_kind: &str,
+        charging_level: &str,
+        charging_power_w: &str,
+        capacity_kwh: &str,
+        extra_charger_elements: &str,
+    ) -> std::result::Result<Vec<EquipmentSpec>, HpxmlError> {
+        let xml = format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <Site>
+                      <SiteType>suburban</SiteType>
+                      <Latitude>40.0</Latitude>
+                      <Longitude>-105.0</Longitude>
+                    </Site>
+                    <BuildingConstruction>
+                      <ConditionedFloorArea>1500</ConditionedFloorArea>
+                      <ConditionedBuildingVolume units="ft3">12000</ConditionedBuildingVolume>
+                      <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <Enclosure><Walls/></Enclosure>
+                  <Systems>
+                    <Vehicles>
+                      <Vehicle>
+                        <SystemIdentifier id="Vehicle1"/>
+                        <VehicleType>
+                          <{vehicle_kind}>
+                            <Battery>
+                              <NominalCapacity>
+                                <Units>kWh</Units>
+                                <Value>{capacity_kwh}</Value>
+                              </NominalCapacity>
+                            </Battery>
+                            <ConnectedCharger idref="EVCharger1"/>
+                          </{vehicle_kind}>
+                        </VehicleType>
+                      </Vehicle>
+                    </Vehicles>
+                    <ElectricVehicleChargers>
+                      <ElectricVehicleCharger>
+                        <SystemIdentifier id="EVCharger1"/>
+                        <ChargingLevel>{charging_level}</ChargingLevel>
+                        {extra_charger_elements}
+                        <ChargingPower>{charging_power_w}</ChargingPower>
+                      </ElectricVehicleCharger>
+                    </ElectricVehicleChargers>
+                  </Systems>
+                </BuildingDetails>
+              </Building>
+            </HPXML>"#
+        );
+        resolve_published_hpxml_xml(&xml)
+    }
+
+    /// Parse `xml` and resolve its equipment through the public HPXML
+    /// pipeline.
+    fn resolve_published_hpxml_xml(
+        xml: &str,
+    ) -> std::result::Result<Vec<EquipmentSpec>, HpxmlError> {
+        let building = crate::hpxml::parse_hpxml_str(xml).expect("HPXML must parse");
+        crate::hpxml::equipment::resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+    }
+
+    /// A published HPXML `ElectricVehicleCharger` resolves `ChargingPower`
+    /// directly in watts, obtains pack capacity from the linked vehicle's
+    /// `Battery/NominalCapacity`, and populates L1 circuit fields from
+    /// `Amperage` and `ACPowerSourceVoltage`.
+    #[test]
+    fn published_hpxml_ev_charger_resolves_watts_capacity_and_l1_circuit() {
+        let specs = resolve_published_hpxml_charger(
+            "1",
+            "1440.0",
+            "66.88",
+            "<ACPowerSourceVoltage>120.0</ACPowerSourceVoltage><Amperage>12.0</Amperage>",
+        )
+        .expect("conformant HPXML EV charger must resolve");
+        let ev_specs: Vec<&EquipmentSpec> = specs.iter().filter(|s| s.name == "EV").collect();
+        assert_eq!(
+            ev_specs.len(),
+            1,
+            "expected one resolved EV spec from published HPXML ElectricVehicleCharger, got {ev_specs:?}"
+        );
+        let cfg: EvConfig = ev_specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed_config must be present")
+            .typed()
+            .expect("must deserialize to EvConfig");
+        assert!(
+            (cfg.max_charging_power_w - 1440.0).abs() < 1e-9,
+            "ChargingPower is already in watts; expected 1440.0 W, got {} W",
+            cfg.max_charging_power_w
+        );
+        let expected_capacity_j = 66.88 * 3.6e6;
+        assert!(
+            (cfg.capacity_j - expected_capacity_j).abs() < 1e-3,
+            "expected pack capacity {expected_capacity_j} J from Vehicles/.../NominalCapacity, got {} J",
+            cfg.capacity_j
+        );
+        assert_eq!(
+            cfg.charging_level
+                .as_deref()
+                .map(parse_charging_level)
+                .transpose()
+                .expect("resolved charging_level must parse"),
+            Some(hares_types::ChargingLevel::L1),
+            "ChargingLevel=1 must resolve to L1"
+        );
+        assert_eq!(cfg.l1_current_a, Some(12.0));
+        assert_eq!(cfg.l1_voltage_v, Some(120.0));
+    }
+
+    /// The committed ResStock declarations resolve through the real document
+    /// parser with their published watt ratings and linked pack capacities.
+    #[test]
+    fn committed_resstock_ev_chargers_resolve_with_linked_capacities() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (building_id, power_w, capacity_kwh, expected_level) in [
+            ("bldg0176775", 5690.0, 79.29, hares_types::ChargingLevel::L2),
+            ("bldg0442669", 1600.0, 66.88, hares_types::ChargingLevel::L1),
+        ] {
+            let path = root.join(format!(
+                "tests/fixtures/resstock/2025.1/{building_id}/home.xml"
+            ));
+            let xml = std::fs::read_to_string(&path).expect("ResStock HPXML reads");
+            let building = crate::hpxml::parse_hpxml_str(&xml).expect("ResStock HPXML parses");
+            let mut specs = Vec::new();
+            resolve_ev(&building.details_xml, &DefaultsStore::empty(), &mut specs)
+                .expect("the committed EV charger resolves");
+
+            assert_eq!(specs.len(), 1, "{building_id} declares one charger");
+            assert_eq!(specs[0].system_id.as_deref(), Some("EVCharger1"));
+            let cfg = ev_typed_config(&specs);
+            assert_eq!(cfg.max_charging_power_w, power_w, "{building_id}");
+            assert!(
+                (cfg.capacity_j - capacity_kwh * 3.6e6).abs() < 1e-3,
+                "{building_id} links its vehicle's nominal capacity"
+            );
+            assert_eq!(
+                cfg.charging_level
+                    .as_deref()
+                    .map(parse_charging_level)
+                    .transpose()
+                    .expect("the committed charging level parses"),
+                Some(expected_level),
+                "{building_id}"
+            );
+        }
+    }
+
+    /// Published HPXML validation runs on `ElectricVehicleCharger`: a
+    /// `ChargingPower` above `EV_AC_MAX_CHARGING_POWER_W` fails with
+    /// `InvalidField` naming the envelope, and valid HPXML `ChargingLevel=3`
+    /// fails with `InvalidField` identifying unmodeled DC charging rather
+    /// than reporting an unknown spelling.
+    #[test]
+    fn published_hpxml_ev_charger_rejects_over_envelope_power_and_dc_level_3() {
+        let over_err = resolve_published_hpxml_charger("2", "50000.0", "80.0", "")
+            .expect_err("50,000 W ChargingPower above the AC envelope must be rejected");
+        match over_err {
+            HpxmlError::InvalidField {
+                system_kind,
+                reason,
+                ..
+            } => {
+                assert_eq!(system_kind, "EV");
+                assert!(
+                    reason.contains(&format!("{} W", EV_AC_MAX_CHARGING_POWER_W)),
+                    "over-envelope reason must name the shared AC envelope, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for 50,000 W ChargingPower, got {other:?}"),
+        }
+
+        let dc_err = resolve_published_hpxml_charger("3", "7200.0", "80.0", "")
+            .expect_err("valid HPXML ChargingLevel=3 must be rejected as unmodeled DC");
+        match dc_err {
+            HpxmlError::InvalidField {
+                system_kind,
+                value_received,
+                reason,
+                ..
+            } => {
+                assert_eq!(system_kind, "EV");
+                assert_eq!(value_received, "3");
+                let lower = reason.to_ascii_lowercase();
+                assert!(
+                    lower.contains("dc"),
+                    "ChargingLevel=3 reason must explain unmodeled DC charging, got: {reason}"
+                );
+                assert!(
+                    !lower.contains("unknown"),
+                    "ChargingLevel=3 is valid HPXML and must not be reported as unknown, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField for ChargingLevel=3, got {other:?}"),
         }
     }
 }

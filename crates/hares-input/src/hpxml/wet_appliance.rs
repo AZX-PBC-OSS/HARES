@@ -69,7 +69,8 @@ impl EriVersion {
                 value_received: raw.to_string(),
                 reason: "the version is not one the reference knows: 2014, 2014A, 2014AE, \
                          2014AEG, 2019, 2019A, 2019AB, 2019ABC, 2019ABCD, 2022, 2022C, \
-                         2022CE, latest",
+                         2022CE, latest"
+                    .into(),
             })?;
         let latest = ERI_VERSION_RANKS.len() - 1;
         let rank_2019a = ERI_VERSION_RANKS

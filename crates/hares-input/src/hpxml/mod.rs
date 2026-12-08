@@ -158,7 +158,9 @@ pub enum HpxmlError {
         /// String representation of the invalid value received.
         value_received: String,
         /// Human-readable explanation of the valid range or constraint.
-        reason: &'static str,
+        /// Borrowed for static messages, owned when a reason formats a
+        /// shared constant (the AC EVSE envelope).
+        reason: std::borrow::Cow<'static, str>,
     },
     /// A unit attribute on an HPXML numeric element is not recognised.
     #[error("unrecognised unit `{unit}` for value {value} in {context}")]

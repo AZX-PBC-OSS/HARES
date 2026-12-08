@@ -1649,8 +1649,11 @@ impl EnvironmentManager {
     ///
     /// The surface ID is the roof boundary's registered envelope surface
     /// (the ID assembly registers, equal to its boundary index); an ID
-    /// beyond the envelope prefix is not a roof and is ignored.
-    fn derive_pv_roof_coverage(
+    /// beyond the envelope prefix is not a roof and is ignored. This is the
+    /// single derivation both assembly (`register_pv_roof_shading`) and
+    /// runtime reconciliation (`reconcile_pv_roof_coverage`) read, so the
+    /// initial shading and every post-roster-change shading agree.
+    pub(crate) fn derive_pv_roof_coverage(
         &self,
         attachments: &[(u32, f64)],
     ) -> std::collections::HashMap<u32, f64> {
@@ -1729,10 +1732,10 @@ impl EnvironmentManager {
     ///
     /// When nonzero, `update()` reduces incident solar irradiance on the
     /// corresponding envelope surface by `(1 - coverage)` to model shading.
-    /// The caller guarantees the fraction: assembly sums the attached
-    /// arrays' collector areas over the roof's area and a sum above 1 is
-    /// its error, so no clamp stands between an over-subscribed roof and
-    /// the report of it.
+    /// The caller guarantees the fraction: assembly derives it from the
+    /// environment's shared roof-coverage derivation and a sum above 1 is
+    /// its error, and runtime reconciliation derives the same map, so no
+    /// clamp stands between an over-subscribed roof and the report of it.
     pub fn set_pv_roof_coverage(&mut self, surface_id: u32, fraction: f64) {
         self.pv_roof_coverage.insert(surface_id, fraction);
     }
@@ -5187,7 +5190,8 @@ mod tests {
         // Two panels on one envelope surface sum their collector area; an id
         // beyond the envelope prefix is not a surface and contributes nothing.
         env.reconcile_pv_roof_coverage(&[(roof_id, 4000.0), (roof_id, 1500.0), (999_999, 1000.0)]);
-        let expected = (4000.0 + 1500.0) * crate::COLLECTOR_AREA_PER_W / roof_area;
+        let expected = 4000.0 * crate::COLLECTOR_AREA_PER_W / roof_area
+            + 1500.0 * crate::COLLECTOR_AREA_PER_W / roof_area;
         assert_eq!(env.pv_roof_coverage(roof_id), Some(expected));
         assert_eq!(env.pv_roof_coverage(999_999), None);
 

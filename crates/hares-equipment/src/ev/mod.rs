@@ -72,7 +72,6 @@ pub struct Ev {
     /// config, and `load_state` recomputes `battery_capacity_j` from it and
     /// the restored SOH.
     battery_capacity_j_rated: f64,
-    max_charging_power_w: f64,
     charging_level: ChargingLevel,
     rated_power_w: f64,
     charging_efficiency: f64,
@@ -325,7 +324,6 @@ impl Ev {
             core_output: CoreOutput::default(),
             battery_capacity_j: DEFAULT_CAPACITY_J,
             battery_capacity_j_rated: DEFAULT_CAPACITY_J,
-            max_charging_power_w: DEFAULT_MAX_CHARGING_POWER_W,
             charging_level,
             rated_power_w,
             charging_efficiency: DEFAULT_EFFICIENCY,
@@ -450,7 +448,6 @@ impl Ev {
         // rating reaches the physics unchanged. The runtime ceiling is
         // derived per connection and level by `home_evse_rating_w` and
         // `effective_charge_ceiling_w`.
-        self.max_charging_power_w = c.max_charging_power_w;
         self.rated_power_w = c.max_charging_power_w;
 
         self.min_charge_temp_c = c.min_charge_temp_c.unwrap_or(DEFAULT_MIN_CHARGE_TEMP_C);
@@ -1963,7 +1960,7 @@ impl Equipment for Ev {
             ),
             hares_types::ResolvedParameter::new(
                 "max_charging_power_w",
-                self.max_charging_power_w,
+                self.rated_power_w,
                 hares_types::Unit::Watt,
             ),
         ]

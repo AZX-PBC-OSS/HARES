@@ -814,8 +814,7 @@ fn register_pv_roof_shading(
     geometry: &[crate::environment::SurfaceGeometry],
     env: &mut EnvironmentManager,
 ) -> Result<()> {
-    let mut coverage_by_roof: std::collections::HashMap<u32, f64> =
-        std::collections::HashMap::new();
+    let mut attachments: Vec<(u32, f64)> = Vec::new();
     let mut pv_names_by_roof: std::collections::HashMap<u32, Vec<String>> =
         std::collections::HashMap::new();
 
@@ -828,20 +827,10 @@ fn register_pv_roof_shading(
         let config = conversions::equipment_config_from_spec(spec)?
             .require_typed::<hares_equipment::PvConfig>("PV")?;
         // The attached (roof boundary index, collector capacity) pairs this
-        // spec contributes: the multi-array path carries both per array,
-        // the single-array path at the top level.
-        let attached: Vec<(u32, f64)> = match &config.arrays {
-            Some(arrays) => arrays
-                .iter()
-                .filter_map(|a| a.attached_boundary_id.map(|bid| (bid, a.capacity_w)))
-                .collect(),
-            None => config
-                .attached_boundary_id
-                .map(|bid| (bid, config.capacity_w))
-                .into_iter()
-                .collect(),
-        };
-        for (bid, capacity_w) in attached {
+        // spec contributes: the multi-array path carries both per array, the
+        // single-array path at the top level. `PvConfig::roof_attachments`
+        // is the one extraction assembly and runtime reconciliation share.
+        for (bid, capacity_w) in config.roof_attachments() {
             let Some(boundary) = building.boundaries.get(bid as usize) else {
                 return Err(HaresError::Dwelling(format!(
                     "PV '{pv_name}' attaches to boundary {bid} which does not exist; the \
@@ -863,14 +852,18 @@ fn register_pv_roof_shading(
                     boundary.id, roof_area
                 )));
             }
-            let collector_area = capacity_w * COLLECTOR_AREA_PER_W;
-            *coverage_by_roof.entry(bid).or_default() += collector_area / roof_area;
+            attachments.push((bid, capacity_w));
             pv_names_by_roof
                 .entry(bid)
                 .or_default()
                 .push(pv_name.clone());
         }
     }
+
+    // The shared derivation computes the coverage map exactly as runtime
+    // reconciliation will, so the initial shading cannot diverge from the
+    // shading a later roster change restores.
+    let coverage_by_roof = env.derive_pv_roof_coverage(&attachments);
 
     // A roof whose summed coverage exceeds 1 is an assembly error naming
     // the roof, its area and the PVs on it: the array cannot shade more

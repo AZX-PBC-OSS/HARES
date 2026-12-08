@@ -540,9 +540,9 @@ fn configured_max_charging_power_is_honored_verbatim() {
         ev.init(&config, &env).unwrap();
 
         assert!(
-            (ev.max_charging_power_w - max_w).abs() < 1e-9,
+            (ev.rated_power_w - max_w).abs() < 1e-9,
             "{level} {max_w} W must not be rewritten, got {} W",
-            ev.max_charging_power_w
+            ev.rated_power_w
         );
         assert!(
             (resolved_parameter(&ev, "max_charging_power_w") - max_w).abs() < 1e-9,
@@ -585,9 +585,9 @@ fn catalog_leaf_30kwh_l2_rating_is_honored() {
     ev.init(&config, &env).unwrap();
 
     assert!(
-        (ev.max_charging_power_w - 3_300.0).abs() < 1e-9,
+        (ev.rated_power_w - 3_300.0).abs() < 1e-9,
         "the Leaf's 3.3 kW L2 rating must not be rewritten, got {} W",
-        ev.max_charging_power_w
+        ev.rated_power_w
     );
     assert!((resolved_parameter(&ev, "max_charging_power_w") - 3_300.0).abs() < 1e-9);
 

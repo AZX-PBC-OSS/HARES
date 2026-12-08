@@ -578,7 +578,7 @@ fn invalid_field(
         system_kind: kind.label(),
         system_id: element_id(system).unwrap_or_else(|| "unknown".to_string()),
         value_received: value_received.to_string(),
-        reason,
+        reason: reason.into(),
     }
 }
 

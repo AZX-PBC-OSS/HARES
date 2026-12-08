@@ -1,7 +1,7 @@
-//! A 22 kW HPXML `ElectricVehicle` reaches the dwelling's real charging
-//! path end to end.
+//! A 22 kW HPXML `ElectricVehicleCharger` reaches the dwelling's real
+//! charging path end to end.
 //!
-//! The HPXML resolver validates `MaxChargingPower` against the shared
+//! The HPXML resolver validates `ChargingPower` against the shared
 //! `hares_equipment` AC envelope and emits the rating verbatim; these tests
 //! prove that rating survives the real composition (`Dwelling::from_config`
 //! -> equipment `init` -> the auto-registered driver's first charging step)
@@ -29,21 +29,34 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The base sample patched with a 22 kW L2 `ElectricVehicle`. The EV is
-/// injected before `</Systems>` so the fixture's own building definition
-/// stays the source of geometry, envelope, weather and schedules.
+/// The base sample patched with a 22 kW L2 `ElectricVehicleCharger`. The
+/// EV is injected before `</Systems>` so the fixture's own building
+/// definition stays the source of geometry, envelope, weather and
+/// schedules.
 const EV_BLOCK: &str = r#"
-        <ElectricVehicles>
-          <ElectricVehicle>
-            <SystemIdentifier id='ElectricVehicle1'/>
-            <BatteryCapacity>
-              <Units>kWh</Units>
-              <Value>60.0</Value>
-            </BatteryCapacity>
-            <ChargingLevel>Level 2</ChargingLevel>
-            <MaxChargingPower>22.0</MaxChargingPower>
-          </ElectricVehicle>
-        </ElectricVehicles>
+        <Vehicles>
+          <Vehicle>
+            <SystemIdentifier id='Vehicle1'/>
+            <VehicleType>
+              <BatteryElectricVehicle>
+                <Battery>
+                  <NominalCapacity>
+                    <Units>kWh</Units>
+                    <Value>60.0</Value>
+                  </NominalCapacity>
+                </Battery>
+                <ConnectedCharger idref='EVCharger1'/>
+              </BatteryElectricVehicle>
+            </VehicleType>
+          </Vehicle>
+        </Vehicles>
+        <ElectricVehicleChargers>
+          <ElectricVehicleCharger>
+            <SystemIdentifier id='EVCharger1'/>
+            <ChargingLevel>2</ChargingLevel>
+            <ChargingPower>22000.0</ChargingPower>
+          </ElectricVehicleCharger>
+        </ElectricVehicleChargers>
 "#;
 
 fn config(hpxml: &Path, overrides: Option<Value>) -> DwellingConfig {
@@ -110,7 +123,7 @@ fn ev(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
         .iter()
         .find(|eq| eq.descriptor().name == "EV")
         .map(Box::as_ref)
-        .expect("the HPXML ElectricVehicle must assemble into an EV equipment")
+        .expect("the HPXML ElectricVehicleCharger must assemble into an EV equipment")
 }
 
 fn ev_resolved_parameter(dwelling: &Dwelling, name: &str) -> f64 {
@@ -148,7 +161,7 @@ fn first_charging_step_w(dwelling: &mut Dwelling, steps: usize) -> f64 {
     panic!("the EV never charged over {steps} steps; net draw trace: {trace:?}");
 }
 
-/// An HPXML 22 kW `ElectricVehicle` builds through `Dwelling::from_config`,
+/// An HPXML 22 kW `ElectricVehicleCharger` builds through `Dwelling::from_config`,
 /// reports its rating unclamped in `resolved_parameters()`, and charges at
 /// exactly 22,000 W on its first charging step.
 #[test]

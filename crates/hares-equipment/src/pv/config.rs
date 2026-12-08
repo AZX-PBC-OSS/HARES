@@ -157,6 +157,31 @@ impl PvConfig {
         }
     }
 
+    /// The `(roof boundary id, collector capacity watts)` pairs this config
+    /// attaches: the multi-array path carries one pair per attached array,
+    /// the single-array path at the top level. This is the single extraction
+    /// both assembly (`register_pv_roof_shading`) and runtime reconciliation
+    /// (`PV::pv_roof_attachments`) read, so the initial shading and every
+    /// post-roster-change shading cannot diverge.
+    #[must_use]
+    pub fn roof_attachments(&self) -> Vec<(u32, f64)> {
+        match &self.arrays {
+            Some(arrays) => arrays
+                .iter()
+                .filter_map(|array| {
+                    array
+                        .attached_boundary_id
+                        .map(|boundary_id| (boundary_id, array.capacity_w))
+                })
+                .collect(),
+            None => self
+                .attached_boundary_id
+                .map(|boundary_id| (boundary_id, self.capacity_w))
+                .into_iter()
+                .collect(),
+        }
+    }
+
     /// Validate fields for physical plausibility.
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;

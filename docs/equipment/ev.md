@@ -18,14 +18,16 @@ honors the configured value instead of rewriting it into a level band.
 `EvConfig::validate` enforces it during equipment initialization, so a
 Python-built EV holding an out-of-envelope rating is refused when it joins a
 dwelling (its config object alone is not validated), and the HPXML resolver
-enforces it on `ElectricVehicle/MaxChargingPower` at the document boundary.
+enforces it on the published `ElectricVehicleCharger/ChargingPower` (watts) at
+the document boundary.
 The ceiling is the model-supported AC EVSE envelope for nominal 400 V
 line-to-line at 63 A three-phase (`sqrt(3) × 400 V × 63 A = 43,647.68 W` under
 the IEC 60038 nominal-voltage convention, rounded up to 43,650 W), sized to
 catch W-versus-kW unit errors and out-of-envelope ratings. It is a model
 envelope, not a standards maximum: IEC 61851-1 scopes AC charging up to
-1,000 V and IEC 62196-2 rates the Type 2 connector up to 480 V / 63 A, so the
-bound is neither a universal IEC maximum nor an AC/DC classifier. The Level 1
+1,000 V and IEC 62196-2 rates the Type 2 connector up to 480 V / 63 A
+(`sqrt(3) × 480 V × 63 A = 52,377 W`, 52.4 kW), so the bound is neither a
+universal IEC maximum nor an AC/DC classifier. The Level 1
 / Level 2 terminology itself follows SAE J1772 (AC Level 1: 120 V branch
 circuits; AC Level 2: 240 V single-phase EVSE).
 
@@ -46,16 +48,24 @@ that never state a power): a Python-built EV and an HPXML plug-load
 EV split: 7.2 kW for the smaller tier, 11.5 kW for the larger. The Python
 builder keys on pack capacity (below 56.875 kWh is the smaller tier) and the
 plug-load entry on its annual energy (below 1,500 kWh/yr).
-An explicit HPXML `<ElectricVehicle>` system instead requires `MaxChargingPower`
-(no silent default), and a vehicle built from the catalog takes its datasheet
-rating.
+An explicit HPXML `ElectricVehicleCharger` system instead requires
+`ChargingPower` in watts (no silent default), and links its pack capacity
+through the vehicle's `ConnectedCharger/@idref` to
+`Vehicles/Vehicle/VehicleType/{BatteryElectricVehicle | PlugInHybridElectricVehicle}/Battery/NominalCapacity`;
+a vehicle built from the catalog takes its datasheet rating.
 
 **Archetype preset EVSE limits**: the four L1 driver presets
 (`DailyCommuterL1`, `WfhL1Minimal`, `WorkplaceCharger`, `RetireeL1`) carry
 `evse_power_limit_w` = 1,800 W; when the preset supplies the rating (with no
 explicit power override), that rating is `min(vehicle rating, 1,800 W)`
 (`ArchetypePreset::effective_charging_power_w`). The eight L2 presets carry no
-limit.
+limit. The 1,800 W is the nominal 120 V / 15 A branch-circuit breaker rating,
+kept for legacy preset continuity; under NFPA 70 (NEC) Article 625.41 an EVSE
+is a continuous load limited to 80% of the branch-circuit rating, so a
+standard 120 V / 15 A circuit's continuous draw is 1,440 W (`12 A × 120 V`,
+the SAE J1772 AC Level 1 case). A user modelling a continuous-rated L1
+circuit states it explicitly with `l1_current_a = 12.0, l1_voltage_v = 120.0`
+(or `16.0 A` / 1,920 W on a 120 V / 20 A circuit).
 
 **Explicit L1 circuit limits**: `l1_current_a` requires `l1_voltage_v`; there
 is no implicit 120 V default, because a current without a voltage has no
