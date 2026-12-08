@@ -18,7 +18,10 @@ pub mod shading;
 pub mod soiling;
 
 pub use array_config::{ArrayType, ModuleType, PvArray, PvArraySpec, surface_id_for_orientation};
-pub use config::{PvConfig, PvOrientation};
+pub use config::{
+    PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH, PV_DC_AC_RATIO_WARN_LOW,
+    PvConfig, PvOrientation,
+};
 use lut::{InterpolationMethod, PvLut};
 pub use shading::{PvShadingConfig, ResolvedShading, ShadingFactors, tilted_sky_view_ratio};
 
@@ -902,16 +905,24 @@ impl PV {
             dc_ac_ratio = format_args!("{dc_ac_ratio:.2}"),
             "PV DC/AC ratio",
         );
-        if dc_ac_ratio < 1.0 {
-            tracing::warn!(
-                dc_ac_ratio = format_args!("{dc_ac_ratio:.2}"),
-                "PV inverter oversized relative to DC capacity; DC/AC ratio < 1.0",
-            );
-        } else if dc_ac_ratio > 1.5 {
-            tracing::warn!(
-                dc_ac_ratio = format_args!("{dc_ac_ratio:.2}"),
-                "PV DC/AC ratio > 1.5; aggressive clipping may occur during high-irradiance conditions",
-            );
+        // One structured init warning when the ratio sits inside the accepted
+        // window but outside the typical band; callers receive it through the
+        // drain_warnings channel (Dwelling::take_warnings /
+        // ResolvedModel::warnings). Ratios outside the accepted window are
+        // rejected by PvConfig::validate before init runs.
+        if dc_ac_ratio < PV_DC_AC_RATIO_WARN_LOW || dc_ac_ratio > PV_DC_AC_RATIO_WARN_HIGH {
+            let concern = if dc_ac_ratio < PV_DC_AC_RATIO_WARN_LOW {
+                "the inverter is oversized relative to DC capacity"
+            } else {
+                "aggressive clipping may occur during high-irradiance conditions"
+            };
+            self.warnings.push(Warning::new(
+                self.descriptor.name.as_str(),
+                format!(
+                    "PV DC/AC ratio {dc_ac_ratio:.2} is outside the typical band \
+                     [{PV_DC_AC_RATIO_WARN_LOW}, {PV_DC_AC_RATIO_WARN_HIGH}]: {concern}."
+                ),
+            ));
         }
 
         // Observer capture: record array breakdown and inverter sizing.
@@ -4054,6 +4065,182 @@ mod tests {
         );
     }
 
+    // --- DC/AC ratio init warnings ---
+
+    /// Builds and initializes a single- (or multi-) array PV with the given
+    /// DC capacity and inverter sizing, returning the drained init-warning
+    /// messages.
+    fn pv_init_warnings(
+        dc_w: f64,
+        inverter_capacity_w: Option<f64>,
+        arrays: Option<Vec<PvArraySpec>>,
+    ) -> Vec<String> {
+        let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let mut typed = base_pv_typed_config();
+        typed.capacity_w = dc_w;
+        typed.inverter_capacity_w = inverter_capacity_w;
+        typed.arrays = arrays;
+        let cfg = EquipmentConfig::from_typed("PV".to_string(), "PV".to_string(), typed).unwrap();
+        let env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            }],
+            20.0,
+        );
+        let mut pv = PV::new(cfg.clone());
+        pv.init(&cfg, &env).unwrap();
+        let mut drained = Vec::new();
+        pv.drain_warnings(&mut drained);
+        drained.into_iter().map(|w| w.message).collect()
+    }
+
+    fn microinverter_array(capacity_w: f64) -> PvArraySpec {
+        PvArraySpec {
+            capacity_w,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            module_type: None,
+            noct_c: Some(DEFAULT_NOCT_C),
+            array_type: None,
+            sam_lut_path: None,
+            attached_boundary_id: None,
+            shading: None,
+        }
+    }
+
+    #[test]
+    fn init_warns_once_for_ratios_below_the_typical_dc_ac_band() {
+        for (dc_w, ac_w, ratio) in [
+            (250.0, 1000.0, "0.25"),
+            (400.0, 800.0, "0.50"),
+            (400.0, 600.0, "0.67"),
+            (600.0, 800.0, "0.75"),
+        ] {
+            let warnings = pv_init_warnings(dc_w, Some(ac_w), None);
+            assert_eq!(
+                warnings.len(),
+                1,
+                "{dc_w} W DC / {ac_w} W AC must warn exactly once: {warnings:?}"
+            );
+            assert!(
+                warnings[0].contains(ratio),
+                "the warning must name the ratio: {}",
+                warnings[0]
+            );
+            assert!(
+                warnings[0].contains("oversized"),
+                "a ratio below the band must name the oversized-inverter concern: {}",
+                warnings[0]
+            );
+        }
+    }
+
+    #[test]
+    fn init_warns_once_at_the_din_vde_plugin_ceiling_ratio() {
+        // DIN VDE V 0126-95:2025-12 plug-in solar: 2,000 Wp / 800 VA.
+        let warnings = pv_init_warnings(2000.0, Some(800.0), None);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the 2.50 ceiling must warn exactly once: {warnings:?}"
+        );
+        assert!(warnings[0].contains("2.50"), "warning: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("clipping"),
+            "a ratio above the band must name the clipping concern: {}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn init_warns_once_for_multi_array_total_dc_outside_the_typical_band() {
+        // Total DC = 600 W over two arrays against an 800 W inverter: 0.75.
+        let warnings = pv_init_warnings(
+            600.0,
+            Some(800.0),
+            Some(vec![microinverter_array(400.0), microinverter_array(200.0)]),
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the multi-array total ratio must warn exactly once: {warnings:?}"
+        );
+        assert!(warnings[0].contains("0.75"), "warning: {}", warnings[0]);
+    }
+
+    #[test]
+    fn init_emits_no_dc_ac_warning_within_the_typical_band() {
+        for (dc_w, ac_w) in [
+            (4000.0, 5000.0),
+            (5000.0, 5000.0),
+            (7500.0, 5000.0),
+            (10000.0, 5000.0),
+        ] {
+            let warnings = pv_init_warnings(dc_w, Some(ac_w), None);
+            assert!(
+                warnings.is_empty(),
+                "ratio {} sits in the typical band and must not warn: {warnings:?}",
+                dc_w / ac_w
+            );
+        }
+        // The summed arrays are exactly at the lower typical-band edge.
+        // The tolerated top-level mismatch sits just below it, so using that
+        // field instead of the array sum would emit a spurious warning.
+        let warnings = pv_init_warnings(
+            599.9995,
+            Some(750.0),
+            Some(vec![microinverter_array(400.0), microinverter_array(200.0)]),
+        );
+        assert!(
+            warnings.is_empty(),
+            "the multi-array 600 W / 750 W ratio must not warn: {warnings:?}"
+        );
+
+        // Omitted inverter_capacity_w defaults to the DC capacity (ratio 1.0).
+        let warnings = pv_init_warnings(5000.0, None, None);
+        assert!(
+            warnings.is_empty(),
+            "the 1:1 inverter default must not warn: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn window_edge_ratios_step_within_the_inverter_ceiling() {
+        // The window's edges are newly buildable, so their runtime half needs
+        // covering too: the 5 kW base array at full sun gives DC ~4.27 kW, so
+        // a 2 kW inverter is ratio 2.50 (clipping binds) and a 20 kW inverter
+        // is ratio 0.25 (nothing clips). Equipment telemetry is SI watts;
+        // `report.rs` converts to the channel's declared unit at write time.
+        for inv_cap_w in [2000.0, 20_000.0] {
+            let (mut pv, env) = make_inverter_pv(inv_cap_w);
+            let mut ports = PortSlots::default();
+            pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            let dc_w = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+            let ac_w = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+            let clipped_w = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+            assert!(
+                ac_w.is_finite() && ac_w >= 0.0 && ac_w <= inv_cap_w + 1e-6,
+                "a {inv_cap_w} W inverter must cap AC at its ceiling, got {ac_w} W"
+            );
+            assert!(
+                dc_w.is_finite() && clipped_w.is_finite() && clipped_w >= 0.0,
+                "a {inv_cap_w} W inverter: dc {dc_w} W, clipping {clipped_w} W"
+            );
+            // The clipped case accounts for the whole difference; the
+            // oversized case clips nothing and passes DC through.
+            let expected_ac = dc_w.min(inv_cap_w);
+            assert!(
+                (ac_w - expected_ac).abs() < 1e-6
+                    && (clipped_w - (dc_w - expected_ac)).abs() < 1e-6,
+                "a {inv_cap_w} W inverter: dc {dc_w} W, ac {ac_w} W, clipping {clipped_w} W"
+            );
+        }
+    }
+
     // --- Inverter model tests ---
 
     fn make_inverter_pv(inv_cap_w: f64) -> (PV, EnvironmentState) {
@@ -4351,7 +4538,7 @@ mod tests {
         cfg.system_losses_fraction = Some(0.0);
         // Large enough that neither active clipping nor the kVA limit binds
         // (S needed at pf 0.9 is ~5.6 kVA), small enough that the DC-to-AC
-        // ratio (5.0 / 6.0 ≈ 0.83) stays inside the validated [0.8, 2.0].
+        // ratio (5.0 / 6.0 ≈ 0.83) stays inside the accepted window.
         cfg.inverter_capacity_w = Some(6000.0);
         cfg.power_factor = Some(0.9);
         let cfg =

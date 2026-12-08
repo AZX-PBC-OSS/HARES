@@ -73,6 +73,16 @@ T_cell = T_amb + (E_POA / 800) * (NOCT - 20) * (9.5 / (5.7 + 3.8 * wind_speed))
 
 ## DC Power Calculation
 
+**Sizing window**: `PvConfig::validate` accepts DC-to-AC ratios in
+`[PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_MAX]` = `[0.25, 2.5]`, spanning
+AC-oversized microinverter starter arrays (e.g. 400 W DC / 800 W AC) through
+DIN VDE V 0126-95:2025-12 plug-in solar systems (2,000 Wp / 800 VA = 2.50);
+ratios outside fail closed. Ratios inside the window but outside the typical
+band `[PV_DC_AC_RATIO_WARN_LOW, PV_DC_AC_RATIO_WARN_HIGH]` = `[0.8, 2.0]`
+produce one structured init warning (drained through
+`Dwelling::take_warnings`); the typical band itself is silent. Multi-array
+systems are judged on the summed array capacity.
+
 **PVWatts model** (no LUT), in W:
 ```
 dc_w = capacity_w * (irradiance / 1000) * max(0, 1 + gamma * (T_cell - 25))

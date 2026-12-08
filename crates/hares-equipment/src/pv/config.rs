@@ -6,6 +6,24 @@ use crate::config::EquipmentTypedConfig;
 use crate::pv::array_config::PvArraySpec;
 use crate::pv::shading::PvShadingConfig;
 
+/// Hard lower bound on the PV DC-to-AC ratio. Covers AC-oversized
+/// microinverter starter arrays (e.g. 400 W DC / 800 W AC = 0.50).
+pub const PV_DC_AC_RATIO_MIN: f64 = 0.25;
+
+/// Hard upper bound on the PV DC-to-AC ratio. Covers DIN VDE V
+/// 0126-95:2025-12 plug-in solar systems (2,000 Wp / 800 VA = 2.50).
+pub const PV_DC_AC_RATIO_MAX: f64 = 2.5;
+
+/// Typical-band lower edge: ratios below it are valid but warn at init
+/// (the inverter is oversized relative to DC capacity).
+pub const PV_DC_AC_RATIO_WARN_LOW: f64 = 0.8;
+
+/// Typical-band upper edge: ratios above it are valid but warn at init
+/// (clipping may occur during high-irradiance conditions). Typical
+/// residential ratios sit in 1.0 to 1.5 (NREL SAM documentation;
+/// EnergyPlus PVWatts v8 default = 1.1, PVWatts.cc:88).
+pub const PV_DC_AC_RATIO_WARN_HIGH: f64 = 2.0;
+
 /// Typed configuration for a photovoltaic system.
 ///
 /// Supports both single-array (via the top-level `capacity_w`, `tilt_deg`,
@@ -270,13 +288,15 @@ impl PvConfig {
             ));
         }
         if let Some(inv_cap) = self.inverter_capacity_w {
-            // Typical residential DC-to-AC ratios: 1.0–1.5 (NREL SAM documentation;
-            // EnergyPlus PVWatts v8 default = 1.1, PVWatts.cc:88). [0.8, 2.0] is a
-            // generous acceptance window that rejects clearly pathological configs.
+            // Fail closed outside the published window, which spans
+            // AC-oversized microinverter starter arrays through DIN VDE V
+            // 0126-95:2025-12 plug-in solar systems. Ratios inside the window
+            // but outside the typical band warn at init instead of rejecting.
             let dc_ac_ratio = total_capacity_w / inv_cap;
-            if !(0.8..=2.0).contains(&dc_ac_ratio) {
+            if !(PV_DC_AC_RATIO_MIN..=PV_DC_AC_RATIO_MAX).contains(&dc_ac_ratio) {
                 return Err(HaresError::Equipment(format!(
-                    "PV DC-to-AC ratio {dc_ac_ratio:.2} is outside reasonable range [0.8, 2.0]"
+                    "PV DC-to-AC ratio {dc_ac_ratio:.2} is outside accepted range \
+                     [{PV_DC_AC_RATIO_MIN}, {PV_DC_AC_RATIO_MAX}]"
                 )));
             }
         }
@@ -647,7 +667,7 @@ mod tests {
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 10.0;
         cfg.inverter_capacity_w = Some(0.4);
-        // ratio = 25.0, well above the 2.0 upper bound
+        // ratio = 25.0, well above the 2.5 upper bound
         assert!(cfg.validate().is_err());
     }
 
@@ -656,7 +676,7 @@ mod tests {
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 1.0;
         cfg.inverter_capacity_w = Some(100.0);
-        // ratio = 0.01, well below the 0.8 lower bound
+        // ratio = 0.01, well below the 0.25 lower bound
         assert!(cfg.validate().is_err());
     }
 
@@ -665,8 +685,72 @@ mod tests {
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 5.0;
         cfg.inverter_capacity_w = Some(4.0);
-        // ratio = 1.25, within [0.8, 2.0]
+        // ratio = 1.25, within the accepted window and the typical band
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn balcony_microinverter_dc_ac_ratios_validate() {
+        for (dc_w, ac_w) in [(400.0, 600.0), (400.0, 800.0), (600.0, 800.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.tilt_deg = Some(90.0);
+            cfg.azimuth_deg = Some(180.0);
+            cfg.inverter_capacity_w = Some(ac_w);
+            if let Err(err) = cfg.validate() {
+                panic!("{dc_w} W DC / {ac_w} W AC rejected: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn pv_config_validate_accepts_ratio_window_boundaries() {
+        for (dc_w, ac_w) in [(0.25, 1.0), (2.5, 1.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.inverter_capacity_w = Some(ac_w);
+            assert!(cfg.validate().is_ok(), "ratio {dc_w} must be accepted");
+        }
+    }
+
+    #[test]
+    fn pv_config_validate_rejects_ratios_just_outside_the_window() {
+        for (dc_w, ac_w) in [(0.24, 1.0), (2.51, 1.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.inverter_capacity_w = Some(ac_w);
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("DC-to-AC ratio"),
+                "ratio {dc_w} must be rejected naming the DC-to-AC window: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_array_dc_ac_ratio_window_boundaries_use_total_capacity() {
+        // Total DC = 2.0, inverter = 8.0 gives ratio 0.25; total DC = 2.0,
+        // inverter = 0.8 gives ratio 2.5. Both sit on the window boundaries
+        // and must be judged on the summed array capacity.
+        for (ac_w, top_level_w, expected) in [
+            (8.0, 1.9995, true),
+            (0.8, 2.0005, true),
+            (8.1, 2.0, false),
+            (0.79, 2.0, false),
+        ] {
+            let mut cfg = minimal_pv_config();
+            // The accepted capacity mismatch would put the top-level ratio
+            // outside the window at both accepted boundaries. Only the
+            // summed array capacity lands exactly on 0.25 and 2.5.
+            cfg.capacity_w = top_level_w;
+            cfg.inverter_capacity_w = Some(ac_w);
+            cfg.arrays = Some(vec![array(1.0, None, None), array(1.0, None, None)]);
+            assert_eq!(
+                cfg.validate().is_ok(),
+                expected,
+                "total 2.0 DC / {ac_w} AC boundary outcome"
+            );
+        }
     }
 
     // --- Multi-array config tests ---
@@ -704,7 +788,8 @@ mod tests {
         cfg.capacity_w = 6.0;
         cfg.inverter_capacity_w = Some(4.0);
         cfg.arrays = Some(vec![array(3.0, None, None), array(3.0, None, None)]);
-        // Total DC = 6.0 kW, inverter = 4.0 kW → ratio = 1.5, within [0.8, 2.0]
+        // Total DC = 6.0 kW, inverter = 4.0 kW → ratio = 1.5, inside the
+        // accepted window and the typical band
         assert!(cfg.validate().is_ok());
     }
 

@@ -13,6 +13,14 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: a PV system's DC-to-AC ratio (its total array capacity over
+  `inverter_capacity_w`) is accepted in `[0.25, 2.5]` instead of `[0.8, 2.0]`,
+  covering AC-oversized microinverter starter arrays and DIN VDE V
+  0126-95:2025-12 plug-in solar systems; a ratio outside that window still
+  fails the build, and a ratio inside it but outside the typical band
+  `[0.8, 2.0]` now reports one warning through `Dwelling.take_warnings()`
+  instead of a log line only.
+
 - Changed: an explicitly timestamped schedule CSV (a `timestamp` or `time`
   column, either explicit origin) addresses its rows by the elapsed seconds from
   its own first timestamp instead of counting from Jan 1, so a mid-year
