@@ -476,12 +476,18 @@ ASSEMBLY_N_NODES: dict[str, int] = {
     "attic_roof": 6,
     # Solid-core door: single lumped node.
     "door": 1,
-    # Partition wall (same-zone halving): 2 capacitive nodes.
-    "interior_wall": 2,
-    # Furniture mass: single lumped node.
-    "indoor_furniture": 1,
     # Window: pure resistance, no capacitive nodes.
     "window": 0,
+    # Interior wall: after the EnergyPlus adiabatic zero-flux cut keeps the
+    # interior half of the symmetric stack, the ISO 13786 diurnal rule
+    # n = max(1, ceil(3 sqrt(omega r c / 2))), omega = 2*pi/86400, gives one
+    # node for the 44.45 mm half stud/cavity layer and one for the 12.7 mm
+    # gypsum board -> 2.
+    "interior_wall": 2,
+    # Indoor furniture: the cut keeps the interior 76.2 mm half of the
+    # symmetric 152.4 mm wood slab, whose diurnal Fourier number yields
+    # ceil(3.59) = 4 nodes.
+    "indoor_furniture": 4,
 }
 
 # ---------------------------------------------------------------------------
@@ -948,10 +954,11 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
         ASSEMBLY_LAYERS["interior_wall"]
     )
     r_fi, r_fe = _film(90.0, "LIV", "LIV")
-    # Same-zone boundary: halved resistor rule (RC topology puts both outer
-    # nodes at the same zone node, giving an equivalent resistor half the
-    # layer R; see EnergyPlus SameZoneOption documentation).
-    # R_film_int is convection-only; longwave radiation is handled by the
+    # Same-zone boundary: the EnergyPlus adiabatic zero-flux cut keeps the
+    # interior layers from the plane where the interior capacitance equals
+    # the surface's exact inside-face effective capacitance. For the
+    # symmetric partition stack that is half the layer R, plus the
+    # convection-only interior film. Longwave radiation is handled by the
     # explicit interior LWR exchange module (star-mesh conductances).
     r_total_iw = r_interior_wall_layer / 2.0 + r_fi
     ua_iw = interior_wall_area / r_total_iw
@@ -982,9 +989,10 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
         ASSEMBLY_LAYERS["indoor_furniture"]
     )
     r_fi, r_fe = _film(90.0, "LIV", "LIV")
-    # Same-zone boundary: halved resistor + convection-only interior film.
-    # Longwave radiation is handled by the explicit interior LWR exchange
-    # module (star-mesh conductances), not by R_film_int.
+    # Same-zone boundary: the adiabatic zero-flux cut keeps the interior
+    # half of the single lumped furniture layer, plus the convection-only
+    # interior film. Longwave radiation is handled by the explicit interior
+    # LWR exchange module (star-mesh conductances), not by R_film_int.
     r_total_f = r_furniture_layer / 2.0 + r_fi
     ua_f = furniture_area / r_total_f
     cap_kj = cap_kj_m2 * furniture_area
@@ -1073,10 +1081,17 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
                     "Exterior film = 0.0 (ground is a fixed-temperature node).  "
                     "Matches HARES conversions.rs F-factor slab path."
                 ),
-                "same_zone_halving": (
-                    "EnergyPlus documentation of interior-partition RC "
-                    "equivalent network (both ends at same air node): "
-                    "r_total = r_layer / 2 + r_film_int."
+                "same_zone_zero_flux_cut": (
+                    "EnergyPlus Adiabatic surfaces (Outside Boundary Condition "
+                    "= Adiabatic) and InternalMass solve the same zero-flux "
+                    "conduction; the same-zone cut keeps the interior layers "
+                    "from the plane where the interior capacitance equals "
+                    "the surface's exact inside-face effective capacitance "
+                    "sum_i C_i (R_before_i + R_i/2) / R_tot, then resolves "
+                    "each kept layer by the ISO 13786 diurnal rule "
+                    "n = ceil(3 sqrt(omega R C / 2)).  Matches "
+                    "hares_envelope::boundary_rc::cut_same_zone_fin and "
+                    "split_rc_layer_count."
                 ),
                 "attic_volume_geometry": (
                     "BEopt Residential Construction Reference §3.3 "

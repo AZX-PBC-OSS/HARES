@@ -3,10 +3,12 @@
 //! whole-step capacity around it.
 //!
 //! `base.xml` (the gas furnace and the central AC sharing the conditioned
-//! zone, heating setpoint 20 C, cooling setpoint 25.56 C, Denver TMY3) runs
-//! in January (the furnace's class) and July (the AC's class) at 60 s (the
-//! cycling path: the thermostat FSM's band-relative runtime fraction), 900 s
-//! and 3600 s (the ideal path: the solver's capacity). Before the fix a
+//! zone, heating setpoint 20 C, cooling setpoint 25.56 C lowered to 24.0 C by
+//! override so the hot window's peak reliably crosses the AC's band top,
+//! its TMY3 weather) runs in January (the furnace's class) and July (the AC's
+//! class) at 60 s (the cycling path: the thermostat FSM's band-relative
+//! runtime fraction), 900 s and 3600 s (the ideal path: the solver's
+//! capacity). Before the fix a
 //! cycling unit ran whole steps at full capacity or off; the pin has two
 //! parts: the units modulate (the runtime fraction strictly between 0 and 1
 //! on most delivering steps, observe-gated) and the zone holds the comfort
@@ -28,8 +30,8 @@ fn base_xml_config(month: u32, time_res_s: i64) -> DwellingConfig {
         1 => ((1, 1), 7),
         // The July window starts on the 28th: the month's hot stretch, the
         // week whose zone peak crosses the AC's band top so the cooling
-        // path is active on both resolutions (the corrected ceiling film's
-        // mass coupling keeps the month's earlier weeks under the band).
+        // path is active on both resolutions. The cooling setpoint override
+        // gives the peak a robust margin over the band.
         7 => ((7, 28), 6),
         _ => panic!("test months are January and July"),
     };
@@ -70,7 +72,9 @@ fn base_xml_config(month: u32, time_res_s: i64) -> DwellingConfig {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::default(),
             },
-            None,
+            Some(serde_json::json!({
+                "Air Conditioner": {"setpoint": {"cooling_setpoint_c": 24.0}},
+            })),
             1,
             None,
         ),
@@ -98,18 +102,18 @@ fn conditioned_zone_range(dwelling: &mut Dwelling) -> (f64, f64) {
 
 /// The zone stays inside the comfort envelope the two units hold: the
 /// heating setpoint 20 C (the furnace's band floor 19.2 C) and the cooling
-/// setpoint 25.56 C (the AC's band top 26.36 C). Tolerances, stated per
-/// resolution: 0.6 C at 60 s and 900 s (the band-relative fraction's
-/// within-step transient, the ideal dispatch's persistence error at 900 s);
-/// 1.7 C at 3600 s, where the ideal dispatch's non-HVAC estimate rides the
-/// hour's solar ramp and the July peak runs the AC at its capacity limit
-/// (the same plateau the whole-step cycling produced). Between the bands the
-/// zone free-floats on its gains with both units correctly off.
+/// setpoint 24.0 C set by override (the AC's band top 24.8 C). Tolerances,
+/// stated per resolution: 0.6 C at 60 s and 900 s (the band-relative
+/// fraction's within-step transient, the ideal dispatch's persistence error
+/// at 900 s); 1.7 C at 3600 s, where the ideal dispatch's non-HVAC estimate
+/// rides the hour's solar ramp and the July peak runs the AC at its capacity
+/// limit (the same plateau the whole-step cycling produced). Between the
+/// bands the zone free-floats on its gains with both units correctly off.
 #[test]
 fn base_xml_zone_holds_the_comfort_envelope_at_every_resolution() {
     const TOLERANCE_BY_RES_S: [(i64, f64); 3] = [(60, 0.6), (900, 0.6), (3600, 1.7)];
     const LOW_C: f64 = 19.2;
-    const HIGH_C: f64 = 26.36;
+    const HIGH_C: f64 = 24.8;
     for (month, season) in [(1, "heating"), (7, "cooling")] {
         for (time_res_s, tolerance_c) in TOLERANCE_BY_RES_S {
             let mut dwelling = Dwelling::from_config(base_xml_config(month, time_res_s))

@@ -228,6 +228,7 @@ incremental state on: run the build through `make` (which pins
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
 | `make fmt` | `cargo fmt` across the workspace, `tools/panic_hook_gate` and `fuzz` |
 | `make check-version` | `python3 scripts/check_version_sync.py` |
+| `make check-numeric-changes` | `python3 scripts/check_numeric_changes.py` (the numeric-change ledger and the golden manifests agree in both directions: every ledger name has a manifest, and every manifest there is recognized and named by the ledger) |
 | `make check-workspace-lints` | `python3 scripts/check_workspace_lints.py` (every member inherits the root `unsafe_code` policy) |
 | `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features`, `tools/panic_hook_gate` and `fuzz`) |
 | `make bench` | `cargo bench --workspace --locked` |

@@ -5,10 +5,12 @@
 //! entry). SI units throughout the parameter values.
 
 use chrono::NaiveDateTime;
-use hares_envelope::boundary_rc::{BoundaryDiagnostic, BoundaryInput, ExteriorTarget, RCPath};
+use hares_envelope::boundary_rc::{
+    BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin, plan_material_layers,
+};
 use hares_input::hpxml::BoundaryType;
 use hares_input::{SetpointSource, SiteLocation};
-use hares_types::{EndUse, EquipmentId, ResolvedParameter, Warning};
+use hares_types::{EndUse, EquipmentId, HaresError, ResolvedParameter, Warning};
 
 /// The envelope half of the read-back, computed where the RC network is
 /// assembled (`build_default_solvers`) and carried to the dwelling's
@@ -115,29 +117,33 @@ impl RValueSource {
     }
 }
 
-/// One assembled boundary: the effective resistance the RC network
-/// conducts through (films included), the films that make up part of it,
-/// the network's capacitance, and the layers' own resistances and
-/// capacitances (per area), outside to inside. Layers are empty for
-/// slab (F-factor) boundaries: the F-factor perimeter conductance is not
-/// a layer stack.
+/// One assembled boundary: the physical layer-series resistance plus films,
+/// the films that make up part of it, the network's full-stack capacitance,
+/// and the kept layers' own resistances and capacitances (per area), outside
+/// to inside. A same-zone fin's series runs from its zero-flux plane to its
+/// inside face; its node-centred wiring omits the cut surface's opening stub.
+/// Layers are empty for slab (F-factor) boundaries: the F-factor perimeter
+/// conductance is not a layer stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBoundary {
     pub id: String,
     pub kind: BoundaryType,
     pub area_m2: f64,
-    /// Assembly R, films included: what the network conducts through.
-    /// For a same-zone fin the network's fin chain (see `same_zone`).
+    /// Assembly R, films included: the physical kept-layer series. For a
+    /// same-zone fin this runs from the zero-flux plane to the inside face.
     pub r_effective_m2k_w: f64,
     /// Interior plus exterior film resistance (the exterior film zero
     /// where the assembly applies none).
     pub films_m2k_w: f64,
-    /// The boundary's assembled thermal capacitance.
+    /// The boundary's full-stack thermal capacitance, including layers
+    /// outside a same-zone adiabatic cut (matching
+    /// [`BoundaryDiagnostic::capacitance_j_k`]), not only the sum of the
+    /// kept `layers`.
     pub c_j_k: f64,
     /// Whether the boundary faces no outside: the parser's same-zone
     /// surfaces (the interior partition wall, the furniture mass), whose
-    /// construction the network keeps as a dead-end fin (the interior
-    /// half of the stack). The effective R's convention follows it.
+    /// construction the network keeps as a dead-end fin from the adiabatic
+    /// zero-flux plane to the inside face. The effective R follows that cut.
     pub same_zone: bool,
     /// The winning source of the boundary's resistance (the opaque-R
     /// precedence): the declared assembly R-value, the LUT row's own
@@ -215,7 +221,7 @@ pub(crate) fn resolved_envelope(
         hares_envelope::thermal_solver::WindowSolarProperties,
     >,
     window_ids_sorted: &[u32],
-) -> ResolvedEnvelope {
+) -> Result<ResolvedEnvelope, HaresError> {
     let mut boundaries = Vec::with_capacity(diagnostics.len());
     for diagnostic in diagnostics {
         let idx = diagnostic.boundary_idx;
@@ -237,31 +243,14 @@ pub(crate) fn resolved_envelope(
             same_zone,
             &bd.boundary_type,
             bd.assembly_r_value_m2_k_w.is_some(),
-        );
-        // The read-back's effective resistance, films included, per the
-        // boundary kind:
-        //
-        // - An outside-facing boundary: the full chain, the layers'
-        //   series plus both films. The diagnostic's total is that same
-        //   series, and the network's discrete chain sums to it.
-        // - A same-zone fin (no outside): the network's actual discrete
-        //   chain, which drops one half-resistor from the kept layers'
-        //   series: the cut layer's exterior-facing half. Both build
-        //   paths drop the same half: the precomputed path's pad-and-
-        //   average makes the cut stub the first resistor and removes it;
-        //   the material path never wires the cut layer's exterior-facing
-        //   half. The one interior film rides the zone-facing edge. This
-        //   is the number the physics conducts through.
-        // - The diagnostic's same-zone total is a different record with
-        //   a different convention (the full stack halved plus the one
-        //   film, the per-component heat-gain tracking's UA): in general
-        //   it equals neither the kept layers' series nor the network's
-        //   chain, and the read-back does not report it.
-        let r_effective_m2k_w = if same_zone {
-            films + same_zone_fin_chain(diagnostic.path, &layers)
-        } else {
-            diagnostic.r_total_m2_k_w
-        };
+        )?;
+        // The effective resistance the network conducts through, films
+        // included, is the diagnostic's total for every boundary: an
+        // outside-facing boundary's full layer series plus both films, a
+        // same-zone fin's kept-layer series from the zero-flux plane to the
+        // inside face plus the one interior film. The read-back's layers are
+        // the same kept layers, so `sum(layers) + films` equals it exactly.
+        let r_effective_m2k_w = diagnostic.r_total_m2_k_w;
         boundaries.push(ResolvedBoundary {
             id: bd.id.clone(),
             kind: bd.boundary_type.clone(),
@@ -292,10 +281,10 @@ pub(crate) fn resolved_envelope(
             shgc: properties.shgc,
         });
     }
-    ResolvedEnvelope {
+    Ok(ResolvedEnvelope {
         boundaries,
         windows: resolved_windows,
-    }
+    })
 }
 
 /// The layers the network builds for one boundary, outside to inside, and
@@ -312,9 +301,9 @@ fn resolved_layers(
     same_zone: bool,
     kind: &BoundaryType,
     has_declared_r: bool,
-) -> (Vec<ResolvedLayer>, RValueSource) {
+) -> Result<(Vec<ResolvedLayer>, RValueSource), HaresError> {
     if *kind == BoundaryType::Slab {
-        return (Vec::new(), RValueSource::SlabFfactor);
+        return Ok((Vec::new(), RValueSource::SlabFfactor));
     }
     if !input.precomputed_rc.is_empty() {
         let layers = input
@@ -325,27 +314,21 @@ fn resolved_layers(
                 c_j_m2k: l.capacitance_kj_m2_k * 1000.0,
             })
             .collect::<Vec<_>>();
-        // A same-zone boundary's network keeps the interior half of the
-        // stack; the read-back reports the layers it keeps.
-        let kept = if same_zone {
-            let keep = layers.len().div_ceil(2);
-            layers[layers.len() - keep..].to_vec()
-        } else {
-            layers
-        };
+        let kept = same_zone_kept_layers(layers, same_zone)?;
         let source = if has_declared_r {
             RValueSource::DeclaredAssemblyR
         } else {
             RValueSource::LutRowR
         };
-        return (kept, source);
+        return Ok((kept, source));
     }
-    let valid: Vec<_> = input
-        .material_layers
-        .iter()
-        .filter(|l| l.conductivity_w_m_k > 0.0 && l.thickness_m > 0.0)
-        .collect();
-    if valid.is_empty() {
+    let Some(plan) = plan_material_layers(
+        &input.material_layers,
+        input.area_m2,
+        input.framing_factor,
+        same_zone,
+    )?
+    else {
         // The fallback-R path: the one lumped resistance the network
         // builds, reported as the single layer it is. The declared
         // assembly R is the lump's source when one is declared.
@@ -354,56 +337,46 @@ fn resolved_layers(
         } else {
             RValueSource::FallbackR
         };
-        return (
+        return Ok((
             vec![ResolvedLayer {
                 r_m2k_w: input.fallback_r_m2_k_w,
                 c_j_m2k: 0.0,
             }],
             source,
-        );
-    }
-    let layers = valid
+        ));
+    };
+    let layers = plan
+        .layers
         .iter()
-        .map(|l| {
-            let k = hares_envelope::boundary_rc::parallel_path_conductivity(
-                l.conductivity_w_m_k,
-                input.framing_factor,
-            );
-            ResolvedLayer {
-                r_m2k_w: l.thickness_m / k,
-                c_j_m2k: l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m,
-            }
+        .map(|l| ResolvedLayer {
+            r_m2k_w: l.thickness_m / l.conductivity_w_m_k,
+            c_j_m2k: l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m,
         })
-        .collect::<Vec<_>>();
-    if same_zone {
-        let keep = layers.len().div_ceil(2);
-        (
-            layers[layers.len() - keep..].to_vec(),
-            RValueSource::MaterialLayers,
-        )
-    } else {
-        (layers, RValueSource::MaterialLayers)
-    }
+        .collect();
+    Ok((layers, RValueSource::MaterialLayers))
 }
 
-/// The same-zone fin's network chain (per area, films excluded): the kept
-/// layers' series minus the cut layer's outer half-resistor, the one
-/// resistor the network's discrete build never wires. Both build paths
-/// drop the same half: the precomputed path's pad-and-average makes the
-/// cut stub the first resistor and removes it (the zone-facing half stays
-/// at the zone edge); the material path skips the cut layer's
-/// exterior-facing half when it wires. The fallback path builds no
-/// same-zone boundary (its diagnostic arm is outside-facing only), so its
-/// arm is unreachable for a reported fin and carries nothing to drop.
-fn same_zone_fin_chain(path: RCPath, layers: &[ResolvedLayer]) -> f64 {
-    let kept = layers.iter().map(|l| l.r_m2k_w).sum::<f64>();
-    let dropped = match path {
-        RCPath::Precomputed | RCPath::MaterialLayer => {
-            layers.first().map(|l| l.r_m2k_w / 2.0).unwrap_or(0.0)
-        }
-        RCPath::FallbackR => 0.0,
-    };
-    kept - dropped
+/// The layers a same-zone boundary's network keeps: the EnergyPlus
+/// adiabatic zero-flux cut ([`cut_same_zone_fin`]) applied to the stack,
+/// each kept layer's resistance and capacitance scaled by its kept
+/// fraction. A two-faced boundary keeps every layer. This is the same cut
+/// the RC assembly builds from, so the read-back's layer series plus films
+/// equals the diagnostic's effective resistance.
+fn same_zone_kept_layers(
+    layers: Vec<ResolvedLayer>,
+    same_zone: bool,
+) -> Result<Vec<ResolvedLayer>, HaresError> {
+    if !same_zone {
+        return Ok(layers);
+    }
+    let areal: Vec<(f64, f64)> = layers.iter().map(|l| (l.r_m2k_w, l.c_j_m2k)).collect();
+    Ok(cut_same_zone_fin(&areal)?
+        .into_iter()
+        .map(|(idx, fraction)| ResolvedLayer {
+            r_m2k_w: layers[idx].r_m2k_w * fraction,
+            c_j_m2k: layers[idx].c_j_m2k * fraction,
+        })
+        .collect())
 }
 
 /// The infiltration inputs as the assembly resolved them, from the parsed
@@ -426,40 +399,85 @@ pub(crate) fn resolved_infiltration(
 
 #[cfg(test)]
 mod tests {
-    use super::{ResolvedLayer, same_zone_fin_chain};
-    use hares_envelope::boundary_rc::RCPath;
+    use super::{ResolvedLayer, resolved_layers, same_zone_kept_layers};
+    use hares_envelope::{BoundaryInput, ExteriorTarget, LayerInput};
 
-    fn layers(rs: &[f64]) -> Vec<ResolvedLayer> {
-        rs.iter()
-            .map(|&r| ResolvedLayer {
-                r_m2k_w: r,
-                c_j_m2k: 0.0,
-            })
-            .collect()
+    fn layer(r_m2k_w: f64, c_j_m2k: f64) -> ResolvedLayer {
+        ResolvedLayer { r_m2k_w, c_j_m2k }
     }
 
-    /// Both paths' rule, the precomputed path's stated: the cut layer's
-    /// outer half-resistor is the pad-average's first resistor and is
-    /// removed, so the chain is the kept series minus half the first
-    /// kept layer. Dyadic values, so the subtracted form and the direct
-    /// sum agree on bits: the other dropped half (half the last layer,
-    /// 0.125) moves the chain off these bits.
+    /// A two-faced boundary keeps every layer untouched.
     #[test]
-    fn fin_chain_precomputed_drops_the_cut_layer_outer_half() {
-        let kept = layers(&[0.5, 0.25]);
-        let chain = same_zone_fin_chain(RCPath::Precomputed, &kept);
-        let expected: f64 = 0.5 / 2.0 + 0.25;
-        assert_eq!(chain.to_bits(), expected.to_bits());
+    fn two_faced_boundary_keeps_every_layer() {
+        let layers = vec![layer(0.5, 10.0), layer(0.25, 20.0)];
+        let kept = same_zone_kept_layers(layers.clone(), false).expect("the cut succeeds");
+        assert_eq!(kept, layers);
     }
 
-    /// The material path's rule, the same half-resistor the precomputed
-    /// path drops: the cut layer's outer half is never wired, so the
-    /// chain is the kept series minus half the first layer.
+    /// A symmetric same-zone stack takes the exact half cut: the middle
+    /// layer keeps its interior half, the interior layer whole.
     #[test]
-    fn fin_chain_material_drops_the_cut_layer_outer_half() {
-        let kept = layers(&[0.5, 0.25, 0.25]);
-        let chain = same_zone_fin_chain(RCPath::MaterialLayer, &kept);
-        let expected: f64 = 0.5 / 2.0 + 0.25 + 0.25;
-        assert_eq!(chain.to_bits(), expected.to_bits());
+    fn symmetric_same_zone_stack_keeps_the_interior_half() {
+        let layers = vec![layer(0.1, 8.0), layer(0.2, 12.0), layer(0.1, 8.0)];
+        let kept = same_zone_kept_layers(layers, true).expect("the cut succeeds");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].r_m2k_w.to_bits(), (0.2_f64 * 0.5).to_bits());
+        assert_eq!(kept[0].c_j_m2k.to_bits(), (12.0_f64 * 0.5).to_bits());
+        assert_eq!(kept[1].r_m2k_w.to_bits(), 0.1_f64.to_bits());
+        assert_eq!(kept[1].c_j_m2k.to_bits(), 8.0_f64.to_bits());
+    }
+
+    /// An asymmetric same-zone stack cuts where the interior capacitance
+    /// equals the surface's exact inside-face effective capacitance, and
+    /// the kept series plus films is the diagnostic's effective resistance.
+    #[test]
+    fn asymmetric_same_zone_stack_cuts_at_the_zero_flux_plane() {
+        let layers = vec![layer(0.5, 15.0), layer(1.5, 8.0)];
+        let kept = same_zone_kept_layers(layers, true).expect("the cut succeeds");
+        // C_eff = (15 * 0.25 + 8 * (0.5 + 0.75)) / 2 = (3.75 + 10) / 2 = 6.875,
+        // so the cut plane sits 6.875 J/(m2*K) inside from the interior
+        // face, within the interior layer (8): the cut layer is the
+        // interior layer with fraction 6.875 / 8.
+        assert_eq!(kept.len(), 1);
+        let fraction = 6.875_f64 / 8.0;
+        assert_eq!(kept[0].r_m2k_w.to_bits(), (1.5 * fraction).to_bits());
+        assert_eq!(kept[0].c_j_m2k.to_bits(), (8.0 * fraction).to_bits());
+    }
+
+    #[test]
+    fn material_read_back_uses_the_area_weighted_cut() {
+        let material = |thickness_m, density, specific_heat, area_m2| LayerInput {
+            thickness_m,
+            conductivity_w_m_k: 1.0,
+            density_kg_m3: density,
+            specific_heat_j_kg_k: specific_heat,
+            area_m2,
+        };
+        let input = BoundaryInput {
+            area_m2: 20.0,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Zone(0),
+            material_layers: vec![
+                material(0.4, 100.0, 250.0, 10.0),
+                material(1.0, 100.0, 50.0, 20.0),
+            ],
+            precomputed_rc: Vec::new(),
+            fallback_r_m2_k_w: 2.5,
+            r_film_interior_m2_k_w: 0.12,
+            r_film_exterior_m2_k_w: 0.03,
+            framing_factor: None,
+            interior_emissivity: 0.9,
+            foundation_depth_m: 0.0,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        };
+
+        let (kept, _) =
+            resolved_layers(&input, true, &hares_input::hpxml::BoundaryType::Wall, false)
+                .expect("the area-weighted cut succeeds");
+
+        assert_eq!(kept.len(), 1);
+        assert!((kept[0].r_m2k_w - 17.0 / 18.0).abs() < 1e-12);
+        assert!((kept[0].c_j_m2k - 5_000.0 * 17.0 / 18.0).abs() < 1e-9);
     }
 }

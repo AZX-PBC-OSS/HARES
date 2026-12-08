@@ -8,7 +8,7 @@
 
 .PHONY: check install dev lint test test-rust test-py fmt check-version bench \
         check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
-        check-workspace-lints deny fuzz-quick fuzz
+        check-workspace-lints check-numeric-changes deny fuzz-quick fuzz
 
 # The fuzz targets, in one list so the local and CI loops cannot drift.
 FUZZ_TARGETS := parse_hpxml parse_weather parse_schedule_csv parse_urdb parse_config_toml checkpoint_decode
@@ -79,7 +79,7 @@ dev:
 
 # The local lint gate: version sync, the workspace lint policy, the domain
 # guards, formatting, clippy, warning-free rustdoc, and pyright.
-lint: check-version check-workspace-lints check-no-magic-config check-si-guard check-ocv check-ashrae-reference
+lint: check-version check-workspace-lints check-numeric-changes check-no-magic-config check-si-guard check-ocv check-ashrae-reference
 	cargo fmt --check --all
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
 	cargo fmt --check --manifest-path fuzz/Cargo.toml
@@ -107,6 +107,12 @@ fmt:
 
 check-version:
 	python3 scripts/check_version_sync.py
+
+# The numeric-change ledger and the golden manifests must agree in both
+# directions: every ledger name has a manifest, and every manifest in
+# tests/fixtures/golden/ is recognized and named by the ledger.
+check-numeric-changes:
+	python3 scripts/check_numeric_changes.py
 
 # Every workspace member must inherit the root's `unsafe_code = "deny"` policy:
 # a member that drops `[lints] workspace = true` silently opts out and could add

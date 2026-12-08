@@ -261,10 +261,10 @@ graph LR
 ```
 
 Algorithm steps:
-1. **Same-zone handling**: if interior wall, cut node count in half (both sides see same effect)
+1. **Same-zone handling**: cut the stack at the EnergyPlus adiabatic zero-flux plane (keep the interior layers from the plane where the interior capacitance equals the surface's exact inside-face effective capacitance), then resolve each kept layer by the ISO 13786 diurnal rule
 2. **Resistance splitting**: pad R list with zeros, average adjacent pairs -> N+1 resistors
 3. **Zero-capacitance removal**: nodes with C=0 have their resistance merged into the next node
-4. **Remove last resistor for same-zone**: if interior wall, pop the trailing resistor (no exterior connection)
+4. **Remove the cut-surface stub for same-zone**: for a same-zone boundary, drop the leading resistor (the adiabatic cut plane's half; no exterior connection)
 5. **Scale to absolute**: `C_abs = C_specific * 1000 * area` (kJ->J), `R_abs = R_specific / area`
 6. **Add film resistances** to first and last resistors
 7. **Wire as series chain**: interior_zone -> R[0] -> C[0] -> R[1] -> ... -> R[n] -> exterior
@@ -282,8 +282,8 @@ For each material layer:
 ### Same-Zone (Interior Wall) Handling
 
 Interior walls (same zone on both sides) represent internal thermal mass:
-- Truncate to inner half of layers only
-- Odd layer count: halve the middle layer's capacitance
+- Cut the stack at the EnergyPlus `Adiabatic` zero-flux plane, keeping the interior layers from the plane where the interior capacitance equals the surface's exact inside-face effective capacitance
+- Resolve each kept layer into the ISO 13786 diurnal sub-layer count (the shared subdivision rule the material path uses)
 - No exterior resistance connection (creates a dead-end thermal mass "fin")
 - Heat conducts in from the zone, stores in mass, conducts back out
 

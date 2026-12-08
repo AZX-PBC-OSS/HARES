@@ -257,16 +257,13 @@ fn resolved_model_reports_autosized_capacity() {
 }
 
 /// Every non-slab opaque boundary's effective resistance equals the
-/// network's discrete chain to 1e-12 relative, recomputed from the
-/// read-back's own disclosure. An outside-facing boundary's chain is the
-/// layers' full series plus the films. A same-zone fin's chain is the
-/// kept layers' series minus the cut layer's outer half-resistor, the
-/// half-resistor the network never wires: both build paths drop it (the
-/// precomputed path removes the pad-average's first resistor, the cut
-/// stub), and the one interior film rides the zone-facing edge. The
-/// diagnostic's same-zone total (the full stack halved plus the film) is
-/// a different record and equals neither. Slabs (the F-factor perimeter
-/// method) report no layers.
+/// read-back's own layer series plus films to 1e-12 relative. An
+/// outside-facing boundary's series is every layer's resistance; a
+/// same-zone fin's is the EnergyPlus adiabatic zero-flux cut's kept-layer
+/// series (the cut layer scaled by its kept fraction), which the read-back
+/// reports. The diagnostic's total is that same series plus the films, so
+/// `sum(layers) + films == r_effective` uniformly. Slabs (the F-factor
+/// perimeter method) report no layers.
 #[test]
 fn resolved_layers_sum_to_the_boundary_resistance() {
     let dwelling =
@@ -293,22 +290,12 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
             continue;
         }
         let layers: f64 = boundary.layers.iter().map(|l| l.r_m2k_w).sum();
-        let expected = if boundary.same_zone {
-            let dropped = boundary
-                .layers
-                .first()
-                .map(|l| l.r_m2k_w / 2.0)
-                .unwrap_or(0.0);
-            layers + boundary.films_m2k_w - dropped
-        } else {
-            layers + boundary.films_m2k_w
-        };
+        let expected = layers + boundary.films_m2k_w;
         let relative = ((expected - boundary.r_effective_m2k_w) / boundary.r_effective_m2k_w).abs();
         assert!(
             relative <= 1e-12,
-            "boundary '{}': the network's chain (layers, minus the fin's dropped \
-             half-resistor, plus films) must equal the effective resistance {} \
-             to 1e-12 relative, got {relative}",
+            "boundary '{}': the read-back's layer series plus films must equal \
+             the effective resistance {} to 1e-12 relative, got {relative}",
             boundary.id,
             boundary.r_effective_m2k_w
         );
@@ -320,16 +307,15 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
     );
 }
 
-/// The same-zone fins' effective resistance pinned to the network's
-/// actual chain sums, the values the assembled legs conduct through: the
-/// furniture mass's one kept LUT layer contributes its inner half at the
-/// zone-facing edge, the partition wall's two kept layers drop the cut
-/// layer's outer half (the precomputed path removes the pad-average's
-/// first resistor, the cut stub). The read-back these pins replaced
-/// reported the kept layers' full series plus the film (1.645 for the
-/// furniture), two thirds above the network's chain.
+/// The same-zone fins' effective resistance pinned to the physical fin
+/// series plus the interior film: the EnergyPlus adiabatic zero-flux cut's
+/// kept-layer series, from the cut plane to the inside face. The furniture
+/// mass's single LUT layer keeps its interior half, the partition wall's
+/// symmetric stack keeps the middle layer's half plus the interior layer,
+/// and the one interior film rides the zone-facing edge. These are the
+/// values the read-back reports and the RC assembly's diagnostic total.
 #[test]
-fn same_zone_fin_r_pins_the_network_chain() {
+fn same_zone_fin_r_pins_the_physical_series() {
     let dwelling =
         Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
     let model = dwelling.resolved_model();
@@ -346,13 +332,13 @@ fn same_zone_fin_r_pins_the_network_chain() {
     assert!(
         (furniture.r_effective_m2k_w - 0.985_097_529_258_777_6).abs()
             < 1e-12 * furniture.r_effective_m2k_w,
-        "the furniture mass's effective R is the network's chain, got {}",
+        "the furniture mass's effective R is the physical fin series, got {}",
         furniture.r_effective_m2k_w
     );
     let wall = fin("interior_wall");
     assert!(
         (wall.r_effective_m2k_w - 0.517_777_529_258_777_6).abs() < 1e-12 * wall.r_effective_m2k_w,
-        "the interior partition wall's effective R is the network's chain, got {}",
+        "the interior partition wall's effective R is the physical fin series, got {}",
         wall.r_effective_m2k_w
     );
 }
@@ -842,4 +828,1099 @@ fn furnace_without_heating_capacity_hpxml() -> &'static str {
     </BuildingDetails>
   </Building>
 </HPXML>"#
+}
+
+// ===========================================================================
+// Multifamily party-surface capacitance through the real assembly
+// ===========================================================================
+
+/// One boundary's capacitances through the real conversion and RC assembly:
+/// the full LUT stack per area, and the capacitance the same-zone cut
+/// actually leaves wired into the network, both in kJ/(m2*K).
+struct BoundaryCapacitance {
+    id: String,
+    area_m2: f64,
+    full_kj_m2k: f64,
+    wired_kj_m2k: f64,
+}
+
+impl BoundaryCapacitance {
+    fn wired_kj_k(&self) -> f64 {
+        self.wired_kj_m2k * self.area_m2
+    }
+}
+
+/// Assemble `xml`'s RC network with a given `DefaultsStore` the way the
+/// dwelling does: the real `building_to_boundary_inputs` conversion and
+/// `assemble_building_rc`.
+/// The full-stack capacitance is the diagnostic's record (every LUT layer);
+/// the wired capacitance is the sum of the boundary's own node
+/// capacitances, the mass the same-zone cut leaves in the network.
+fn assembled_boundary_capacitances_with_defaults(
+    xml: &str,
+    defaults: &hares_input::DefaultsStore,
+) -> Vec<BoundaryCapacitance> {
+    use hares_core::dwelling::{building_to_boundary_inputs, building_to_zone_inputs};
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    let n_zones = building.zones.len();
+    let zone_inputs = building_to_zone_inputs(&building, n_zones);
+    let boundary_inputs =
+        building_to_boundary_inputs(&building, n_zones, defaults, 2.0, 10.0, 10.0)
+            .expect("the boundary inputs resolve");
+    let zone_caps = derive_zone_capacitances(
+        &zone_inputs,
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .expect("the zone capacitances derive");
+    let (rc, diagnostics) = assemble_building_rc(
+        &boundary_inputs,
+        n_zones,
+        &zone_caps,
+        InteriorLwrMethod::StarMesh,
+    )
+    .expect("the RC network assembles");
+
+    let full_by_idx: std::collections::HashMap<usize, f64> = diagnostics
+        .boundaries
+        .iter()
+        .map(|d| (d.boundary_idx, d.capacitance_j_k))
+        .collect();
+
+    building
+        .boundaries
+        .iter()
+        .enumerate()
+        .map(|(idx, bd)| {
+            let full_j_k = full_by_idx.get(&idx).copied().unwrap_or(0.0);
+            let wired_j_k = rc
+                .layer_info
+                .get(&idx)
+                .map(|info| {
+                    let lo = info.inner_node.0.min(info.outer_node.0);
+                    let hi = info.inner_node.0.max(info.outer_node.0);
+                    rc.node_capacitances
+                        .iter()
+                        .filter(|(node, _)| node.0 >= lo && node.0 <= hi)
+                        .map(|(_, cap)| cap)
+                        .sum::<f64>()
+                })
+                .unwrap_or(0.0);
+            BoundaryCapacitance {
+                id: bd.id.clone(),
+                area_m2: bd.area_m2,
+                full_kj_m2k: full_j_k / bd.area_m2 / 1000.0,
+                wired_kj_m2k: wired_j_k / bd.area_m2 / 1000.0,
+            }
+        })
+        .collect()
+}
+
+fn assembled_boundary_capacitances(xml: &str) -> Vec<BoundaryCapacitance> {
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    assembled_boundary_capacitances_with_defaults(xml, &defaults)
+}
+
+fn capacitance_of<'a>(caps: &'a [BoundaryCapacitance], id: &str) -> &'a BoundaryCapacitance {
+    caps.iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("'{id}' is in the assembled network"))
+}
+
+/// The multifamily fixture's party surfaces take the adjacent construction:
+/// the full stack is the Adjacent row's, and the wired network keeps the
+/// EnergyPlus adiabatic zero-flux cut's kept layers.
+#[test]
+fn multifamily_party_surface_assembly_capacitance() {
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the fixture reads");
+    let caps = assembled_boundary_capacitances(&xml);
+
+    let wall = capacitance_of(&caps, "Wall2");
+    assert!(
+        (wall.full_kj_m2k - 39.156_757_993).abs() < 1e-6,
+        "Wall2's full stack must be the Adjacent Wall/WoodStud row, got {}",
+        wall.full_kj_m2k
+    );
+    let floor = capacitance_of(&caps, "Floor1");
+    assert!(
+        (floor.full_kj_m2k - 5.686_386_471).abs() < 1e-6,
+        "Floor1's full stack must be the Adjacent Floor row, got {}",
+        floor.full_kj_m2k
+    );
+    let ceiling = capacitance_of(&caps, "Floor2");
+    assert!(
+        (ceiling.full_kj_m2k - 3.706_094_118).abs() < 1e-6,
+        "Floor2's full stack must be the Adjacent Ceiling row, got {}",
+        ceiling.full_kj_m2k
+    );
+
+    let wired = |id: &str| capacitance_of(&caps, id).wired_kj_m2k;
+    assert!(
+        (wired("Wall2") - 20.847).abs() < 1e-3,
+        "Wall2's wired mass must be the cut's kept layers, got {}",
+        wired("Wall2")
+    );
+    assert!(
+        (wired("Floor1") - 3.219).abs() < 1e-3,
+        "Floor1's wired mass must be the cut's kept layers, got {}",
+        wired("Floor1")
+    );
+    assert!(
+        (wired("Floor2") - 2.399).abs() < 1e-3,
+        "Floor2's wired mass must be the cut's kept layers, got {}",
+        wired("Floor2")
+    );
+
+    let wired_total: f64 = ["Wall2", "Floor1", "Floor2"]
+        .iter()
+        .map(|id| capacitance_of(&caps, id).wired_kj_k())
+        .sum();
+    assert!(
+        (wired_total - 1038.94).abs() < 0.01,
+        "the party surfaces' wired RC capacitance must be 1038.94 kJ/K, got {wired_total}"
+    );
+
+    // The real Dwelling's read-back reports the same full stacks the raw
+    // assembly does, so the party constructions reach the built dwelling.
+    let dwelling = Dwelling::from_config(config(&fixture("base-bldgtype-multifamily.xml")))
+        .expect("the multifamily dwelling builds");
+    let model = dwelling.resolved_model();
+    let full_kj_m2k = |id: &str| {
+        let boundary = model
+            .boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the read-back"));
+        boundary.c_j_k / boundary.area_m2 / 1000.0
+    };
+    assert!((full_kj_m2k("Wall2") - 39.156_757_993).abs() < 1e-6);
+    assert!((full_kj_m2k("Floor1") - 5.686_386_471).abs() < 1e-6);
+    assert!((full_kj_m2k("Floor2") - 3.706_094_118).abs() < 1e-6);
+}
+
+/// The CMU multifamily fixture's party walls take the adjacent construction
+/// through the real assembly: the wired mass is the EnergyPlus adiabatic
+/// zero-flux cut's kept layers, the party floor keeps its cut layers, the
+/// party door attached to Wall3 is skipped (EnergyPlus prohibits subsurfaces
+/// on adiabatic surfaces), so Door1 is absent from the assembled network and
+/// Wall3 keeps its full gross area.
+#[test]
+fn resstock_cmu_party_surface_assembly_capacitance() {
+    let path = project_root().join("tests/fixtures/resstock/2025.1/bldg0162486/home.xml");
+    let xml = std::fs::read_to_string(path).expect("the fixture reads");
+    let caps = assembled_boundary_capacitances(&xml);
+
+    for id in ["Wall2", "Wall3", "Wall4"] {
+        let wall = capacitance_of(&caps, id);
+        assert!(
+            (wall.full_kj_m2k - 243.764_588_2).abs() < 1e-4,
+            "{id}'s full CMU stack must be the Adjacent Wall/ConcreteMasonryUnit row, got {}",
+            wall.full_kj_m2k
+        );
+        assert!(
+            (wall.wired_kj_m2k - 182.213).abs() < 1e-3,
+            "{id}'s wired CMU mass must be the cut's kept layers, got {}",
+            wall.wired_kj_m2k
+        );
+    }
+
+    let wall3 = capacitance_of(&caps, "Wall3");
+    assert!(
+        (wall3.area_m2 - hares_physics::units::area_ft2_to_m2(201.2)).abs() < 1e-6,
+        "Wall3 must keep its full gross area (201.2 ft2) with the party door \
+         skipped, got {} m2",
+        wall3.area_m2
+    );
+    assert!(
+        !caps.iter().any(|c| c.id == "Door1"),
+        "the party door attached to Wall3 must be absent from the assembled network"
+    );
+
+    let floor = capacitance_of(&caps, "Floor1");
+    assert!(
+        (floor.full_kj_m2k - 5.686_386_471).abs() < 1e-6,
+        "Floor1's full stack must be the Adjacent Floor row, got {}",
+        floor.full_kj_m2k
+    );
+    assert!(
+        (floor.wired_kj_m2k - 3.219).abs() < 1e-3,
+        "Floor1's wired mass must be the cut's kept layers, got {}",
+        floor.wired_kj_m2k
+    );
+}
+
+// ===========================================================================
+// PartitionWallMass through the real assembly
+// ===========================================================================
+
+/// The multifamily fixture with a `<PartitionWallMass>` declaration injected
+/// into its `<Enclosure>` extension.
+fn multifamily_with_partition_wall_mass(declaration: &str) -> String {
+    std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads")
+        .replacen(
+            "<Enclosure>",
+            &format!("<Enclosure><extension>{declaration}</extension>"),
+            1,
+        )
+}
+
+/// A tracing subscriber counting WARN events whose `boundary_id` field names
+/// the requested boundary, so a test can observe the boundary's fallback log
+/// without depending on the message wording.
+struct BoundaryWarnCounter {
+    boundary_id: &'static str,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct BoundaryIdField(String);
+
+impl tracing::field::Visit for BoundaryIdField {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "boundary_id" {
+            self.0 = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "boundary_id" {
+            self.0 = value.to_string();
+        }
+    }
+}
+
+impl tracing::Subscriber for BoundaryWarnCounter {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut field = BoundaryIdField::default();
+        event.record(&mut field);
+        if field.0 == self.boundary_id {
+            self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// A zero-sized subscriber that keeps every WARN callsite enabled for the
+/// whole test binary. `boundary_warn_log_count` installs its per-test counter
+/// with `set_default`, but a sibling test thread that registers the shared
+/// `tracing::warn!` callsite first would otherwise cache `Interest::never()`
+/// from the absent global subscriber and silence the counter.
+struct GlobalWarnInterest;
+
+impl tracing::Subscriber for GlobalWarnInterest {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// Install `GlobalWarnInterest` once, then rebuild the callsite interest cache
+/// so a WARN callsite registered before the global subscriber existed is
+/// re-enabled rather than staying cached as disabled.
+fn ensure_global_warn_interest() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        tracing::subscriber::set_global_default(GlobalWarnInterest)
+            .expect("resolved_model installs its global WARN subscriber once");
+        tracing::callsite::rebuild_interest_cache();
+    });
+}
+
+/// Resolve `building`'s boundary inputs through the real conversion path.
+fn resolve_boundary_inputs(
+    building: &hares_input::hpxml::Building,
+) -> Vec<hares_envelope::BoundaryInput> {
+    use hares_core::dwelling::building_to_boundary_inputs;
+
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    building_to_boundary_inputs(building, building.zones.len(), &defaults, 2.0, 10.0, 10.0)
+        .expect("the boundary inputs resolve")
+}
+
+/// Run `operation` while counting WARN events that name `boundary_id`.
+fn boundary_warn_log_count_during<T>(
+    boundary_id: &'static str,
+    operation: impl FnOnce() -> T,
+) -> (usize, T) {
+    use std::sync::Arc;
+
+    ensure_global_warn_interest();
+    let subscriber = Arc::new(BoundaryWarnCounter {
+        boundary_id,
+        count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let output = {
+        let _guard = tracing::subscriber::set_default(subscriber.clone());
+        operation()
+    };
+    let count = subscriber.count.load(std::sync::atomic::Ordering::SeqCst);
+    (count, output)
+}
+
+/// Count the WARN events naming `boundary_id` while `building`'s boundary
+/// inputs are resolved through the real conversion path.
+fn boundary_warn_log_count_for_building(
+    building: &hares_input::hpxml::Building,
+    boundary_id: &'static str,
+) -> usize {
+    boundary_warn_log_count_during(boundary_id, || resolve_boundary_inputs(building)).0
+}
+
+/// Count the WARN events naming `boundary_id` while `xml`'s boundary inputs
+/// are resolved through the real conversion path.
+fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    boundary_warn_log_count_for_building(&building, boundary_id)
+}
+
+/// An exterior opaque wall with no declared R, no nominal R layers, no
+/// material layers, and a LUT name that matches no row: the genuine
+/// 2.5 m2*K/W default-R fallback.
+fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
+    use hares_input::hpxml::{Boundary, BoundaryType, ZoneType};
+
+    Boundary {
+        id: "genuine-missing-r".to_string(),
+        boundary_type: BoundaryType::Wall,
+        area_m2: 20.0,
+        azimuth_deg: Some(180.0),
+        assembly_r_value_m2_k_w: None,
+        r_value_layers_m2_k_w: Vec::new(),
+        interior_zone: Some(ZoneType::Conditioned),
+        exterior_zone: Some(ZoneType::Outdoor),
+        material_layers: Vec::new(),
+        construction_type: None,
+        finish_type: None,
+        insulation_details: None,
+        has_radiant_barrier: false,
+        solar_absorptance: None,
+        emittance: None,
+        tilt_deg: Some(90.0),
+        lut_boundary_name: Some("__test_no_match__".to_string()),
+        partition_finish: None,
+        floor_or_ceiling: None,
+        framing_factor: None,
+        perimeter_m: None,
+        perimeter_insulation_r_m2_k_w: None,
+        foundation_depth_m: None,
+    }
+}
+
+#[cfg(feature = "observe")]
+fn default_r_fallback_count_for_building(building: &hares_input::hpxml::Building) -> usize {
+    use hares_core::dwelling::building_to_zone_inputs;
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+
+    let n_zones = building.zones.len();
+    let zone_inputs = building_to_zone_inputs(building, n_zones);
+    let boundary_inputs = resolve_boundary_inputs(building);
+    let zone_caps = derive_zone_capacitances(
+        &zone_inputs,
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .expect("the zone capacitances derive");
+    let (_rc, diagnostics) = assemble_building_rc(
+        &boundary_inputs,
+        n_zones,
+        &zone_caps,
+        InteriorLwrMethod::StarMesh,
+    )
+    .expect("the RC network assembles");
+    diagnostics.default_r_fallback_count
+}
+
+#[cfg(feature = "observe")]
+fn default_r_fallback_count(xml: &str) -> usize {
+    let building = hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+    default_r_fallback_count_for_building(&building)
+}
+
+/// A declared-default PartitionWallMass parses to the same building an
+/// absent one does, and the interior wall takes the shipped `Interior Wall`
+/// row in the assembled network.
+#[test]
+fn partition_wall_mass_declared_default_keeps_the_building_bit_identical() {
+    let absent_xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let declared_xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    );
+
+    // The resolved geometry and warnings are the same values: the default
+    // declaration changes no boundary and adds no warning. (`details_xml` is
+    // the raw input tree, which carries the declaration itself.)
+    let absent = hares_input::hpxml::building::parse_building(&absent_xml)
+        .expect("the unedited fixture parses");
+    let declared = hares_input::hpxml::building::parse_building(&declared_xml)
+        .expect("the declared-default fixture parses");
+    assert_eq!(
+        absent.boundaries, declared.boundaries,
+        "a declared-default PartitionWallMass must leave every boundary unchanged"
+    );
+    assert_eq!(
+        absent.parse_warnings, declared.parse_warnings,
+        "a declared-default PartitionWallMass must add no warning"
+    );
+
+    let caps = assembled_boundary_capacitances(&declared_xml);
+    let wall = capacitance_of(&caps, "interior_wall");
+    assert!(
+        (wall.full_kj_m2k - 25.981_479_309_632_4).abs() < 1e-6,
+        "the default interior wall must take the shipped Interior Wall row, got {}",
+        wall.full_kj_m2k
+    );
+    assert!(
+        (wall.wired_kj_m2k - 12.990_739_654_816_2).abs() < 1e-6,
+        "the same-zone cut must keep the interior half, got {}",
+        wall.wired_kj_m2k
+    );
+}
+
+/// A non-default gypsum thickness derives the symmetric stack from the loaded
+/// LUT rows, and the real dwelling's wired partition mass carries it end to end.
+#[test]
+fn partition_wall_mass_non_default_thickness_scales_the_wired_partition_mass() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+         <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+    );
+    let caps = assembled_boundary_capacitances(&xml);
+    let wall = capacitance_of(&caps, "interior_wall");
+
+    // 1.0 in gypsum on each face around the shipped stud cavity:
+    // 2 * 801 * 837.4 * 0.0254 / 1000 + 83.034 * 1211.674 * 0.0889 / 1000.
+    let expected_full_kj_m2k = 43.018_717_269_632_404;
+    assert!(
+        (wall.full_kj_m2k - expected_full_kj_m2k).abs() < 1e-6,
+        "the derived stack's full mass must be {expected_full_kj_m2k} kJ/m2K, got {}",
+        wall.full_kj_m2k
+    );
+    assert!(
+        (wall.wired_kj_m2k - expected_full_kj_m2k / 2.0).abs() < 1e-6,
+        "the symmetric stack's same-zone cut must keep half, got {}",
+        wall.wired_kj_m2k
+    );
+
+    // The built dwelling's read-back reports the same full stack, so the
+    // non-default partition wall is wired into the real assembly.
+    let (_dir, path) = write_hpxml(&xml);
+    let dwelling =
+        Dwelling::from_config(config(&path)).expect("the edited multifamily dwelling builds");
+    let model = dwelling.resolved_model();
+    let boundary = model
+        .boundaries
+        .iter()
+        .find(|b| b.id == "interior_wall")
+        .expect("interior_wall is in the read-back");
+    assert!(
+        (boundary.c_j_k / boundary.area_m2 / 1000.0 - expected_full_kj_m2k).abs() < 1e-6,
+        "the dwelling's read-back must carry the derived stack, got {}",
+        boundary.c_j_k / boundary.area_m2 / 1000.0
+    );
+
+    // The derived stack satisfies the same identity as the default LUT path:
+    // the read-back's kept layers plus films match the effective
+    // resistance to 1e-12 relative.
+    let layers: f64 = boundary.layers.iter().map(|l| l.r_m2k_w).sum();
+    let expected_r = layers + boundary.films_m2k_w;
+    let relative = ((expected_r - boundary.r_effective_m2k_w) / boundary.r_effective_m2k_w).abs();
+    assert!(
+        relative <= 1e-12,
+        "the derived stack's layers plus films must equal the effective \
+         resistance {} to 1e-12 relative, got {relative}",
+        boundary.r_effective_m2k_w
+    );
+}
+
+/// Neither the shipped LUT-row partition wall nor a non-default derived stack
+/// takes the 2.5 m2*K/W default-R fallback: both resolve their own
+/// resistance, so neither emits the missing-R fallback warning.
+#[test]
+fn partition_wall_mass_stacks_do_not_emit_the_missing_r_fallback_log() {
+    let default = boundary_warn_log_count(
+        &multifamily_with_partition_wall_mass(
+            "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
+        ),
+        "interior_wall",
+    );
+    let non_default = boundary_warn_log_count(
+        &multifamily_with_partition_wall_mass(
+            "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+             <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+        ),
+        "interior_wall",
+    );
+    assert_eq!(
+        default, 0,
+        "the shipped interior wall resolves the Interior Wall LUT row and must not fall back"
+    );
+    assert_eq!(
+        non_default, 0,
+        "the non-default stack must not emit the missing-R fallback"
+    );
+}
+
+/// An unrepresented finish's fallback warning reaches the built dwelling's
+/// warning log, not just the parsed building's.
+#[test]
+fn partition_wall_mass_unrepresented_finish_warning_reaches_the_dwelling() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>plaster</Type></InteriorFinish>\
+         </PartitionWallMass>",
+    );
+    let (_dir, path) = write_hpxml(&xml);
+    let mut dwelling =
+        Dwelling::from_config(config(&path)).expect("the edited multifamily dwelling builds");
+    let warnings = dwelling.take_warnings();
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.source.as_ref() == "hpxml"
+                && warning.message.contains("PartitionWallMass")
+                && warning.message.contains("plaster")
+        }),
+        "the unrepresented-finish warning must reach the dwelling log, got {warnings:?}"
+    );
+}
+
+/// Under observe, the non-default partition wall's derived stack is not a
+/// default-R fallback, and the count is non-vacuous: a genuine missing-R
+/// boundary raises it.
+#[cfg(feature = "observe")]
+#[test]
+fn partition_wall_mass_non_default_finish_does_not_increment_the_default_r_fallback_count() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+         <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+    );
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    assert_eq!(
+        default_r_fallback_count_for_building(&building),
+        0,
+        "the non-default partition wall's derived stack must not count as a default-R fallback"
+    );
+    building.boundaries.push(genuine_missing_r_boundary());
+    assert_eq!(
+        default_r_fallback_count_for_building(&building),
+        1,
+        "adding a genuine missing-R boundary must increment default_r_fallback_count"
+    );
+}
+
+/// A boundary with no declared R, no nominal R layers, no usable material
+/// layers, and a LUT miss genuinely takes the 2.5 m2*K/W default and must
+/// emit the missing-R fallback warning exactly once.
+#[test]
+fn genuine_missing_r_fallback_emits_the_missing_r_warning_log() {
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    building.boundaries.push(genuine_missing_r_boundary());
+    assert_eq!(
+        boundary_warn_log_count_for_building(&building, "genuine-missing-r"),
+        1,
+        "a genuine missing-R fallback must emit the missing-R warning once"
+    );
+}
+
+/// A same-zone stack with no usable layer is rejected by assembly rather than
+/// taking the non-same-zone lumped fallback, so conversion must not warn or
+/// mark its input as a default-R fallback.
+#[test]
+fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
+    use hares_core::dwelling::building_to_zone_inputs;
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+    use hares_input::hpxml::{MaterialLayer, ZoneType};
+
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    let mut boundary = genuine_missing_r_boundary();
+    boundary.id = "invalid-party-wall".to_string();
+    boundary.exterior_zone = Some(ZoneType::Conditioned);
+    boundary.material_layers.push(MaterialLayer {
+        thickness_m: 0.02,
+        conductivity_w_m_k: 0.0,
+        density_kg_m3: 545.0,
+        specific_heat_j_kg_k: 1215.0,
+        area_m2: 20.0,
+    });
+    let boundary_idx = building.boundaries.len();
+    building.boundaries.push(boundary);
+
+    let (warning_count, (_inputs, assembly_error)) =
+        boundary_warn_log_count_during("invalid-party-wall", || {
+            let inputs = resolve_boundary_inputs(&building);
+            let zone_inputs = building_to_zone_inputs(&building, building.zones.len());
+            let zone_caps = derive_zone_capacitances(
+                &zone_inputs,
+                hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+            )
+            .expect("the zone capacitances derive");
+            let assembly_error = match assemble_building_rc(
+                &inputs,
+                building.zones.len(),
+                &zone_caps,
+                InteriorLwrMethod::StarMesh,
+            ) {
+                Ok(_) => panic!("the unusable same-zone stack must be rejected"),
+                Err(error) => error,
+            };
+            (inputs, assembly_error)
+        });
+
+    assert!(
+        assembly_error.contains(&format!("boundary {boundary_idx}"))
+            && assembly_error.contains("material-layer definitions"),
+        "assembly must reject the invalid stack with its boundary identity: {assembly_error}"
+    );
+    #[cfg(feature = "observe")]
+    assert!(
+        !_inputs[boundary_idx].used_default_r,
+        "a rejected same-zone stack never takes the lumped default-R fallback"
+    );
+    assert_eq!(
+        warning_count, 0,
+        "a rejected same-zone stack must not emit the default-R warning"
+    );
+}
+
+/// A zero-area foundation wall is a supported parser placeholder that RC
+/// assembly skips, so it neither takes nor reports the lumped default-R fallback.
+#[test]
+fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
+    use hares_input::hpxml::{BoundaryType, ZoneType};
+
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let mut building =
+        hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    let mut boundary = genuine_missing_r_boundary();
+    boundary.id = "zero-area-foundation".to_string();
+    boundary.boundary_type = BoundaryType::FoundationWall;
+    boundary.exterior_zone = Some(ZoneType::Ground);
+    boundary.area_m2 = 0.0;
+    let _boundary_idx = building.boundaries.len();
+    building.boundaries.push(boundary);
+
+    let (warning_count, _inputs) = boundary_warn_log_count_during("zero-area-foundation", || {
+        resolve_boundary_inputs(&building)
+    });
+    assert_eq!(
+        warning_count, 0,
+        "a boundary the assembly skips must not emit the default-R warning"
+    );
+    #[cfg(feature = "observe")]
+    {
+        assert!(
+            !_inputs[_boundary_idx].used_default_r,
+            "a zero-area boundary never takes the lumped default-R fallback"
+        );
+        assert_eq!(
+            default_r_fallback_count_for_building(&building),
+            0,
+            "a skipped boundary must not increment default_r_fallback_count"
+        );
+    }
+}
+
+/// Conversion-time validation failures return before any default is wired,
+/// so none of the fail-closed guards may emit the fallback warning.
+#[test]
+fn failed_boundary_resolution_does_not_emit_default_r_warning() {
+    use hares_core::dwelling::building_to_boundary_inputs;
+    use hares_input::hpxml::{Boundary, ZoneType};
+
+    let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+    let base = hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+
+    let mut missing_u = base.clone();
+    missing_u.windows[0].u_factor_w_m2_k = None;
+
+    let mut party_lut_miss = base.clone();
+    party_lut_miss.boundaries.push(Boundary {
+        id: "party-lut-miss".to_string(),
+        exterior_zone: Some(ZoneType::Conditioned),
+        ..genuine_missing_r_boundary()
+    });
+
+    let mut steel_frame = base.clone();
+    steel_frame.boundaries.push(Boundary {
+        id: "steel-frame-miss".to_string(),
+        construction_type: Some("SteelFrame".to_string()),
+        ..genuine_missing_r_boundary()
+    });
+
+    let mut declared_below_films = base;
+    declared_below_films.boundaries.push(Boundary {
+        id: "declared-below-films".to_string(),
+        assembly_r_value_m2_k_w: Some(0.0),
+        lut_boundary_name: Some("Interior Wall".to_string()),
+        ..genuine_missing_r_boundary()
+    });
+
+    for (boundary_id, building) in [
+        ("Window1", missing_u),
+        ("party-lut-miss", party_lut_miss),
+        ("steel-frame-miss", steel_frame),
+        ("declared-below-films", declared_below_films),
+    ] {
+        let (warning_count, result) = boundary_warn_log_count_during(boundary_id, || {
+            building_to_boundary_inputs(&building, building.zones.len(), &defaults, 2.0, 10.0, 10.0)
+        });
+        assert!(
+            result.is_err(),
+            "{boundary_id}: the invalid boundary must fail closed"
+        );
+        assert_eq!(
+            warning_count, 0,
+            "{boundary_id}: a rejected boundary must not emit the default-R warning"
+        );
+    }
+}
+
+/// LUT-backed boundaries (interior wall, furniture mass) and fenestration
+/// boundaries with U-factors never use the 2.5 m2*K/W default-R fallback and
+/// must not emit the missing-R fallback warning.
+#[test]
+fn lut_and_fenestration_boundaries_do_not_emit_missing_r_fallback_log() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
+    );
+    for boundary_id in ["interior_wall", "furniture_mass", "Window1"] {
+        assert_eq!(
+            boundary_warn_log_count(&xml, boundary_id),
+            0,
+            "{boundary_id} resolves its own thermal resistance and must not emit \
+             the default-R fallback warning"
+        );
+    }
+}
+
+/// Under observe, a dwelling whose boundaries are all backed by declared R,
+/// LUT rows, or window U-factors must report zero default-R fallbacks.
+#[cfg(feature = "observe")]
+#[test]
+fn lut_and_fenestration_boundaries_do_not_increment_default_r_fallback_count() {
+    let xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction></PartitionWallMass>",
+    );
+    assert_eq!(
+        default_r_fallback_count(&xml),
+        0,
+        "LUT-backed and fenestration boundaries must not increment default_r_fallback_count"
+    );
+}
+
+/// Untrusted HPXML inputs that would drive excessive same-zone diurnal
+/// subdivision must fail closed during parsing, boundary conversion, or RC
+/// assembly instead of allocating an unbounded node chain: covers
+/// `PartitionWallMass/InteriorFinish/Thickness`, an explicit party-wall
+/// material `<Layer>`, and a party wall's scaled `<AssemblyEffectiveRValue>`.
+#[test]
+fn excessive_same_zone_subdivision_from_hpxml_fails_closed() {
+    use hares_core::dwelling::{building_to_boundary_inputs, building_to_zone_inputs};
+    use hares_envelope::boundary_rc::{
+        InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
+    };
+
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    let base_xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture reads");
+
+    // Each input is sized to produce ~740-990 sub-layers (~4-8 MB) if
+    // unguarded: well above any physical same-zone subdivision cap while
+    // staying bounded and fast in the standing test suite.
+    let partition_xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+         <Thickness>1000</Thickness></InteriorFinish></PartitionWallMass>",
+    );
+    let explicit_party_layer_xml = base_xml.replacen(
+        "<AssemblyEffectiveRValue>4.0</AssemblyEffectiveRValue>",
+        "<Layer><Thickness units=\"m\">40.0</Thickness>\
+         <Conductivity units=\"W/m-K\">0.16</Conductivity>\
+         <Density units=\"kg/m3\">801.0</Density>\
+         <SpecificHeat units=\"J/kg-K\">837.4</SpecificHeat></Layer>",
+        1,
+    );
+    assert_ne!(
+        explicit_party_layer_xml, base_xml,
+        "Wall2's AssemblyEffectiveRValue must be replaced in the fixture"
+    );
+    let scaled_party_r_xml = base_xml.replacen(
+        "<AssemblyEffectiveRValue>4.0</AssemblyEffectiveRValue>",
+        "<AssemblyEffectiveRValue>1000000.0</AssemblyEffectiveRValue>",
+        1,
+    );
+
+    let cases = [
+        (
+            "partition_wall_mass_thickness",
+            "interior_wall",
+            partition_xml,
+        ),
+        (
+            "explicit_party_wall_layer",
+            "Wall2",
+            explicit_party_layer_xml,
+        ),
+        ("scaled_party_wall_assembly_r", "Wall2", scaled_party_r_xml),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, boundary_id, xml) in cases {
+        let Ok(building) = hares_input::hpxml::building::parse_building(&xml) else {
+            continue;
+        };
+        let n_zones = building.zones.len();
+        let Ok(boundary_inputs) =
+            building_to_boundary_inputs(&building, n_zones, &defaults, 2.0, 10.0, 10.0)
+        else {
+            continue;
+        };
+        let zone_inputs = building_to_zone_inputs(&building, n_zones);
+        let zone_caps = derive_zone_capacitances(
+            &zone_inputs,
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .expect("the zone capacitances derive");
+        let bd_idx = building
+            .boundaries
+            .iter()
+            .position(|b| b.id == boundary_id)
+            .expect("the target boundary exists");
+        match assemble_building_rc(
+            &boundary_inputs,
+            n_zones,
+            &zone_caps,
+            InteriorLwrMethod::StarMesh,
+        ) {
+            Ok((_rc, diagnostics)) => {
+                let n_nodes = diagnostics
+                    .boundaries
+                    .iter()
+                    .find(|d| d.boundary_idx == bd_idx)
+                    .map(|d| d.n_rc_nodes)
+                    .unwrap_or(0);
+                failures.push(format!(
+                    "{label}: assembled {n_nodes} RC nodes for '{boundary_id}' (boundary {bd_idx}) \
+                     instead of failing closed"
+                ));
+            }
+            Err(err) if !err.contains(&format!("boundary {bd_idx}")) => {
+                failures.push(format!(
+                    "{label}: assembly error did not identify boundary {bd_idx}: {err}"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "excessive same-zone HPXML inputs must fail closed:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Overriding the `Interior Wall,Standard` material rows through the
+/// production `DefaultsStore` loader must drive default, non-default gypsum,
+/// and bare-stud `PartitionWallMass` constructions alike, rather than leaving
+/// non-default declarations on a hand-copied set of constants.
+#[test]
+fn partition_wall_mass_derives_materials_from_defaults_store() {
+    use std::collections::BTreeMap;
+
+    let defaults_dir = project_root().join("python/hares/defaults");
+    let materials_path = defaults_dir.join("envelope/Envelope Materials.csv");
+    let original_csv =
+        std::fs::read_to_string(&materials_path).expect("Envelope Materials.csv reads");
+
+    // Double resistance and capacitance on all three `Interior Wall,Standard`
+    // rows. Also double each gypsum row's thickness and the core row's density,
+    // preserving C = rho * cp * thickness / 1000. The partition lookup has one
+    // Standard variant and no declared R, so these edits do not change row selection.
+    let mut replaced_rows = 0usize;
+    let overridden_csv: String = original_csv
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.starts_with("Interior Wall,Standard,") {
+                replaced_rows += 1;
+                let mut cols: Vec<String> = trimmed.split(',').map(str::to_string).collect();
+                let resistance: f64 = cols[10].parse().expect("resistance column parses");
+                let cap_kj: f64 = cols[11].parse().expect("capacitance column parses");
+                cols[10] = format!("{}", resistance * 2.0);
+                cols[11] = format!("{}", cap_kj * 2.0);
+                if cols[5].contains("GYPSUM BOARD") {
+                    let thickness: f64 = cols[6].parse().expect("thickness column parses");
+                    cols[6] = format!("{}", thickness * 2.0);
+                } else {
+                    let density: f64 = cols[8].parse().expect("density column parses");
+                    cols[8] = format!("{}", density * 2.0);
+                }
+                cols.join(",")
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_eq!(
+        replaced_rows, 3,
+        "expected three Interior Wall,Standard rows in Envelope Materials.csv"
+    );
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert(
+        "envelope/Envelope Materials.csv".to_string(),
+        InputSource::Text(overridden_csv.into()),
+    );
+    let overridden_defaults =
+        hares_input::DefaultsStore::load_with_overrides(&defaults_dir, &overrides)
+            .expect("the overridden defaults tree loads");
+    let partition_layers = |xml: &str| {
+        let building =
+            hares_input::hpxml::building::parse_building(xml).expect("the fixture parses");
+        let boundary_idx = building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "interior_wall")
+            .expect("the partition boundary exists");
+        hares_core::dwelling::building_to_boundary_inputs(
+            &building,
+            building.zones.len(),
+            &overridden_defaults,
+            2.0,
+            10.0,
+            10.0,
+        )
+        .expect("the boundary inputs resolve")[boundary_idx]
+            .precomputed_rc
+            .clone()
+    };
+    let assert_resistances = |layers: &[hares_envelope::PrecomputedRCLayer], expected: &[f64]| {
+        assert_eq!(layers.len(), expected.len());
+        for (layer, expected) in layers.iter().zip(expected) {
+            assert_eq!(
+                layer.resistance_m2_k_w.to_bits(),
+                expected.to_bits(),
+                "the loaded row's resistance must reach the partition construction"
+            );
+        }
+    };
+
+    // 1. Default (0.5 in gypsum): baseline check confirming the override reaches
+    //    the assembled `interior_wall`.
+    let default_xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    );
+    let default_caps =
+        assembled_boundary_capacitances_with_defaults(&default_xml, &overridden_defaults);
+    let default_wall = capacitance_of(&default_caps, "interior_wall");
+    let expected_default_full_kj_m2k = 2.0 * (2.0 * 8.518_618_98 + 8.944_241_35);
+    assert!(
+        (default_wall.full_kj_m2k - expected_default_full_kj_m2k).abs() < 1e-4,
+        "default partition wall must pick up overridden Interior Wall CSV rows: \
+         expected {expected_default_full_kj_m2k}, got {}",
+        default_wall.full_kj_m2k
+    );
+    assert_resistances(
+        &partition_layers(&default_xml),
+        &[2.0 * 0.07923, 2.0 * 0.2269, 2.0 * 0.07923],
+    );
+
+    let mut failures = Vec::new();
+
+    // 2. Non-default gypsum (1.0 in): the declaration now equals the overridden
+    //    gypsum row's thickness, so both faces must use that row unscaled. This
+    //    proves the scale denominator comes from DefaultsStore too.
+    let thick_xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>\
+         <Thickness>1.0</Thickness></InteriorFinish></PartitionWallMass>",
+    );
+    let thick_caps =
+        assembled_boundary_capacitances_with_defaults(&thick_xml, &overridden_defaults);
+    let thick_wall = capacitance_of(&thick_caps, "interior_wall");
+    let expected_thick_full_kj_m2k = expected_default_full_kj_m2k;
+    if (thick_wall.full_kj_m2k - expected_thick_full_kj_m2k).abs() >= 1e-4 {
+        failures.push(format!(
+            "1.0 in gypsum: expected {expected_thick_full_kj_m2k} kJ/(m2*K), got {}",
+            thick_wall.full_kj_m2k
+        ));
+    }
+    assert_resistances(
+        &partition_layers(&thick_xml),
+        &[2.0 * 0.07923, 2.0 * 0.2269, 2.0 * 0.07923],
+    );
+
+    // 3. Bare stud (`Type = none`): stud cavity alone, derived from the loaded
+    //    DefaultsStore.
+    let bare_xml = multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><InteriorFinish><Type>none</Type></InteriorFinish>\
+         </PartitionWallMass>",
+    );
+    let bare_caps = assembled_boundary_capacitances_with_defaults(&bare_xml, &overridden_defaults);
+    let bare_wall = capacitance_of(&bare_caps, "interior_wall");
+    let expected_bare_full_kj_m2k = 2.0 * 8.944_241_35;
+    if (bare_wall.full_kj_m2k - expected_bare_full_kj_m2k).abs() >= 1e-4 {
+        failures.push(format!(
+            "bare stud: expected {expected_bare_full_kj_m2k} kJ/(m2*K), got {}",
+            bare_wall.full_kj_m2k
+        ));
+    }
+    assert_resistances(&partition_layers(&bare_xml), &[2.0 * 0.2269]);
+
+    assert!(
+        failures.is_empty(),
+        "non-default partition wall constructions must derive material properties from \
+         DefaultsStore:\n{}",
+        failures.join("\n")
+    );
 }

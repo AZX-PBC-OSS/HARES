@@ -737,6 +737,51 @@ Maturin builds against the Python in the active virtualenv. Verify with
 Every number a commit moves is recorded here: what moved, why, and the
 golden fixtures re-captured.
 
+- 2026-12-08: a same-zone (party or interior) boundary is one adiabatic
+  zero-flux fin: the stack is cut at the EnergyPlus `Adiabatic` plane
+  (`T_so = T_si`) where the kept capacitance equals the exact inside-face
+  effective capacitance `sum_i C_i (R_before_i + R_i/2) / R_tot`, and
+  each kept layer resolves by the ISO 13786 diurnal rule (three
+  sub-layers per penetration depth). The former treatment kept
+  `ceil(n/2)` layers and halved the cut layer's capacitance, and the
+  envelope read-back carried a separate same-zone chain; the two are now
+  one shared cut and rule, and `r_effective_m2k_w` is the physical
+  kept-fin series resistance plus the interior film uniformly. A `<Door>`
+  or `<Window>` attached to a same-zone adiabatic party wall is skipped
+  before area subtraction (EnergyPlus `SurfaceGeometry.cc:5246`, `:5661`;
+  OpenStudio-HPXML v1.12.0 `delete_adiabatic_subsurfaces()`; OCHRE
+  `hpxml.py:109-133`), so the parent wall keeps its gross area. Every
+  fixture carries a same-zone boundary, so all twelve goldens re-captured
+  (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_hourly`,
+  `full_year_900s_dst`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`,
+  `weather_wrap_900s`), each captured twice byte-identical. The
+  `Indoor Furniture` mass couples with its full adiabatic capacitance
+  now (the `internal_mass_kwh` envelope load rises, for example 640.5 to
+  776.1 kWh on `full_year_hourly`), the zone temperatures and the HVAC
+  duty move with it, and the multifamily fixtures' party surfaces take
+  the same zero-flux cut on top of the party-wall subsurface skip. The
+  OCHRE 24 h parity records
+  hold re-verified (the HVAC heating draw measures 32.7454 kWh against
+  the recorded 32.4336 kWh, within the 2 percent record bound, so the
+  records are unchanged). The 48 h OCHRE thermal trace's zone-temperature
+  records moved past their 2 percent bound with the cut and are
+  re-recorded in `tests/python/test_thermal_trace.py` (the worst 6 h
+  divergence 1.7965 to 1.8920 C, the 48 h mean 0.3678 to 0.3815 C, the
+  overnight worst 0.9723 to 0.7844 C, the overnight mean 0.3202 to
+  0.3481 C). See `docs/PHYSICS_DECISIONS.md` ("A same-zone
+  boundary is one adiabatic zero-flux fin") and D-033.
+
+- 2026-12-07: multifamily party surfaces and party-wall doors resolve to
+  their `Adjacent*` / `Door` constructions instead of the same-zone
+  `Indoor Furniture` mass. The affected homes take the actual
+  construction's interior-half thermal mass, including the CMU party-wall
+  mass increase. Re-captured: `fleet_mixed_offset` and
+  `resstock_2025_fleet`; the other ten goldens are bitwise identical in
+  the default and DST comparisons.
+
 - 2026-10-17: the heat pump's defrost penalty is applied by one model
   selected by the defrost config: with the discrete frost cycle (the
   default) `evaluate_defrost` feeds only the frost accumulator and the

@@ -602,6 +602,7 @@ mod tests {
                     &bd.boundary_type,
                     bd.interior_zone.as_ref(),
                     bd.exterior_zone.as_ref(),
+                    bd.floor_or_ceiling,
                 )
             });
             let r_value = bd.assembly_r_value_m2_k_w.or_else(|| {
@@ -749,6 +750,7 @@ mod tests {
                         &bd.boundary_type,
                         bd.interior_zone.as_ref(),
                         bd.exterior_zone.as_ref(),
+                        bd.floor_or_ceiling,
                     )
                     .map(|s| s.to_string())
                 })

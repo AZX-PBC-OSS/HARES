@@ -2332,8 +2332,8 @@ The alternatives, measured and rejected:
 - Whole-boundary reduction (one ladder per boundary, not per layer):
   the same reach wall - a boundary's composite response is at least as
   high-order as its deepest layer's - and it loses the per-layer
-  composition the same-zone halving and the surface-node wiring read
-  back.
+  composition the same-zone zero-flux cut and the surface-node wiring
+  read back.
 - Krylov or balanced truncation of the assembled state matrix: exact in
   the reduced coordinates, but the projected state is no longer a vector
   of node temperatures; the solver, the diagnostics and the observe path
@@ -2384,6 +2384,97 @@ and nine nodes measure 14, 7.2, 3.0 and 0.36 percent), carrying 55
 states for the default building. The row's budget is five nodes; the
 counter is its record, so the accuracy cost is counted rather than
 hidden.
+
+## A same-zone boundary is one adiabatic zero-flux fin subdivided at the ISO diurnal scale
+
+A same-zone (party or interior) boundary has no exterior face: both sides
+sit in the same zone, and EnergyPlus models such a surface as `Adiabatic`,
+`T_so(t) = T_si(t)` (`HeatBalanceSurfaceManager.cc`). The boundary is
+therefore a dead-end thermal-mass fin the zone couples to through its
+inside face, not a two-faced layer. The treatment has three parts, all in
+`crates/hares-envelope/src/boundary_rc.rs` and shared by the material
+path, the precomputed LUT path, and `crates/hares-core/src/resolved.rs`
+(the envelope read-back).
+
+The cut. `cut_same_zone_fin` plans the EnergyPlus zero-flux plane. Under
+a uniform ramp the adiabatic surface's exact inside-face effective
+capacitance is `C_eff = sum_i C_i (R_before_i + R_i/2) / R_tot`,
+`R_before_i` the resistance exterior to layer `i`. The planner keeps the
+layers from the interior face out to the plane `x*` where the kept
+capacitance equals `C_eff`, scaling both `R` and `C` of the cut layer by
+its kept fraction (the proportional `splitR`). Cutting there reproduces
+the adiabatic surface's DC effective capacitance exactly while leaving
+the interior resistance intact. A stack symmetric to the bit takes the
+exact half cut (even `n` keeps the interior `n/2` layers whole, odd `n`
+keeps the middle layer's interior half); an asymmetric stack scans from
+the interior face and cuts at the interior-most plane on a
+zero-capacitance plateau, so no `0/0` enters the fraction, and a cut
+within `1e-12` of an interface omits the zero-thickness sliver. A stack
+with no capacitance returns an empty plan (no fin to keep); a non-finite
+or negative layer, or a stack with zero resistance but positive
+capacitance, is a typed `HaresError` (the plane is underdetermined). The
+cut runs before subdivision on both build paths.
+
+The subdivision. `split_rc_layer_count` resolves each kept layer into
+`n = max(1, ceil(3 * sqrt(omega * r * c / 2)))` equal sub-layers, the
+same ISO 13786 diurnal criterion `split_layer_count` already used for
+every two-faced material layer (three sub-layers per diurnal penetration
+depth). The precomputed path converts the LUT's kJ to J before the call
+and scales the cut layer's `(r, c)` by its kept fraction; the material
+path scales the cut layer's thickness by its kept fraction before
+`split_layer_count`. Both paths call the same planner and the same rule,
+so a material layer and its precomputed row resolve identically.
+
+The result. `BoundaryDiagnostic.r_total_m2_k_w` reports the physical
+kept-fin series resistance plus the interior film, so
+`crates/hares-core/src/resolved.rs` reads
+`r_effective_m2k_w = diagnostic.r_total_m2_k_w` uniformly for
+exterior-facing and same-zone boundaries (the `div_ceil(2)` slice and the
+separate `same_zone_fin_chain` formula are deleted). The node-centered
+chain omits the cut surface's opening half-resistor, so the read-back
+reports the fin's exact series while the network dynamics are the
+finite-volume discretisation from the plane.
+
+Accuracy. The DC cut is exact by construction
+(`same_zone_cut_keeps_the_exact_adiabatic_effective_capacitance`). Under
+the 24-hour harmonic the assembled network holds the exact full-stack
+`Adiabatic` response across all ten `Adjacent*` constructions plus
+`Indoor Furniture` and `Interior Wall`
+(`same_zone_diurnal_response_matches_the_full_adiabatic_stack`): the
+`kappa_24h` amplitude is within 0.8 percent with film and 1.52 percent
+bare, and the phase within 1.0 degree with film and 1.5 degrees bare.
+`Indoor Furniture` resolves at 4 nodes and `Interior Wall` at 2, the ISO
+rule's counts. The subdivision also matches the already-cut continuous
+fin directly (`same_zone_diurnal_subdivision_matches_the_continuous_cut_fin`).
+
+Party-wall subsurfaces. A `<Door>` or `<Window>` attached to a same-zone
+adiabatic party wall is omitted from the parsed boundaries and attachments
+(`crates/hares-input/src/hpxml/building.rs`), following EnergyPlus's
+prohibition (`SurfaceGeometry.cc:5246`, `:5661`), OpenStudio-HPXML
+v1.12.0's `delete_adiabatic_subsurfaces()` (`measure.rb:395`,
+`hpxml.rb:1995-2008`) and OCHRE's post-wall skip
+(`ochre/utils/hpxml.py:109-133`). The parent wall keeps its gross area;
+door area subtraction reads one source of truth (the kept door
+attachments). A standalone explicit same-zone door without
+`AttachedToWall` still resolves to the `Door` construction. See
+DIVERGENCES D-033.
+
+Alternatives rejected. Keeping the former `ceil(n/2)` layer-count slice
+(or the separate `same_zone_fin_chain` formula) is the bug this replaces:
+it splits no resistance on an odd layer and subdivides no precomputed
+layer, measuring up to -71.2 percent effective capacitance on `Adjacent
+Floor`, -30.1 percent on `Adjacent Ceiling`, +51.6 percent DC / +39.4
+percent diurnal on `Adjacent Attic Wall`, -21.9 percent on `Adjacent
+Wall / CMU`, and -47.6 percent with film / -51.1 percent bare on `Indoor
+Furniture`. Halving by layer count instead of locating the zero-flux
+plane misplaces the plane whenever the stack is asymmetric; the weighted
+`C_eff` scan is the exact rule. Subdividing before cutting would split a
+layer the cut then partially discards.
+
+Reference: EnergyPlus `Adiabatic` (`HeatBalanceSurfaceManager.cc`), ISO
+13786:2007 §6.2 (the diurnal penetration depth and the transfer-matrix
+characteristics the tests measure), and the reference tools'
+adiabatic-subsurface removal above.
 
 ## The ideal controller targets the band's bounds inclusively, with the
 ## sign filter carrying the band's freedom

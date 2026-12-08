@@ -264,6 +264,47 @@ fn resolved_r_is_continuous_in_the_scale() {
     }
 }
 
+/// Asymmetric party-stack cuts stay proportional under the resistance scale:
+/// the cut fraction is geometric, so scaling every layer's resistance must not
+/// move the zero-flux plane or introduce a discontinuity in the resolved fin.
+#[test]
+fn asymmetric_same_zone_resolved_r_is_continuous_in_the_scale() {
+    let multifamily_config = |scale| {
+        let mut config = base_xml_config(24 * 3600, Some((scale, 1.0)));
+        config.hpxml = InputSource::Path(
+            project_root().join("tests/fixtures/hpxml/ochre_samples/base-bldgtype-multifamily.xml"),
+        );
+        resolved_for(config)
+    };
+    let base = multifamily_config(1.0);
+    let party_ids = ["Wall2", "Floor1", "Floor2"];
+    for i in 0..200 {
+        let scale = 0.5 + 1.5 * i as f64 / 199.0;
+        let scaled = multifamily_config(scale);
+        for id in party_ids {
+            let unscaled = base
+                .boundaries
+                .iter()
+                .find(|boundary| boundary.id == id)
+                .expect("the unscaled party boundary");
+            let scaled = scaled
+                .boundaries
+                .iter()
+                .find(|boundary| boundary.id == id)
+                .expect("the scaled party boundary");
+            assert!(scaled.same_zone, "{id} is a same-zone boundary");
+            let unscaled_fin = unscaled.r_effective_m2k_w - unscaled.films_m2k_w;
+            let scaled_fin = scaled.r_effective_m2k_w - scaled.films_m2k_w;
+            let absolute = (scaled_fin - unscaled_fin * scale).abs();
+            assert!(
+                absolute < 1e-15,
+                "{id} at scale {scale}: the kept fin is not proportional: \
+                 absolute error {absolute:.3e}"
+            );
+        }
+    }
+}
+
 /// An out-of-bounds scale fails naming the field, its value and the bounds,
 /// through the assembly the build runs.
 #[test]

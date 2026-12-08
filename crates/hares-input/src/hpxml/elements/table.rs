@@ -409,6 +409,22 @@ pub static BACKUP_TYPE: HpxmlElement = HpxmlElement {
     description: "the <BackupType> element the parser reads under its parent",
 };
 
+/// the `<BelowApartment>` element the parser reads under its parent
+pub static BELOW_APARTMENT: HpxmlElement = HpxmlElement {
+    name: "BelowApartment",
+    context: "BuildingDetails/Enclosure/Attics/Attic/AtticType/BelowApartment",
+    unit: None,
+    description: "the <BelowApartment> element the parser reads under its parent",
+};
+
+/// the `<CathedralCeiling>` element the parser reads under its parent
+pub static CATHEDRAL_CEILING: HpxmlElement = HpxmlElement {
+    name: "CathedralCeiling",
+    context: "BuildingDetails/Enclosure/Attics/Attic/AtticType/CathedralCeiling",
+    unit: None,
+    description: "the <CathedralCeiling> element the parser reads under its parent",
+};
+
 /// the `<Crawlspace>` element the parser reads under its parent
 pub static CRAWLSPACE: HpxmlElement = HpxmlElement {
     name: "Crawlspace",
@@ -1758,6 +1774,14 @@ pub static INTERIOR_ADJACENT_TO: HpxmlElement = HpxmlElement {
     description: "the zone the element's interior faces",
 };
 
+/// the `<InteriorFinish>` element the parser reads under its parent
+pub static INTERIOR_FINISH: HpxmlElement = HpxmlElement {
+    name: "InteriorFinish",
+    context: "BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish",
+    unit: None,
+    description: "a partition wall's interior finish (its kind and thickness)",
+};
+
 /// the `<InteriorShading>` element the parser reads under its parent
 pub static INTERIOR_SHADING: HpxmlElement = HpxmlElement {
     name: "InteriorShading",
@@ -2076,6 +2100,14 @@ pub static NUMBEROF_RESIDENTS: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/BuildingSummary/BuildingOccupancy/NumberofResidents",
     unit: None,
     description: "the <NumberofResidents> element the parser reads under its parent",
+};
+
+/// the `<PartitionWallMass>` element the parser reads under its parent
+pub static PARTITION_WALL_MASS: HpxmlElement = HpxmlElement {
+    name: "PartitionWallMass",
+    context: "BuildingDetails/Enclosure/extension/PartitionWallMass",
+    unit: None,
+    description: "the partition walls' thermal-mass declaration (area fraction and interior finish)",
 };
 
 /// the `<PerformanceAdjustment>` element the parser reads under its parent
@@ -2729,7 +2761,7 @@ pub static TEXT: HpxmlElement = HpxmlElement {
 /// an insulation or finish layer's thickness
 pub static THICKNESS: HpxmlElement = HpxmlElement {
     name: "Thickness",
-    context: "BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Thickness | BuildingDetails/Enclosure/Roofs/Roof/InteriorFinish/Thickness; and 3 more parent paths in the fixture corpus",
+    context: "BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Thickness | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Thickness | BuildingDetails/Enclosure/Roofs/Roof/InteriorFinish/Thickness | BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish/Thickness; and 3 more parent paths in the fixture corpus",
     unit: None,
     description: "an insulation or finish layer's thickness",
 };
@@ -2793,7 +2825,7 @@ pub static TRACKING: HpxmlElement = HpxmlElement {
 /// a discriminator element (attic type, foundation type, finish type)
 pub static TYPE: HpxmlElement = HpxmlElement {
     name: "Type",
-    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
+    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type | BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
     unit: None,
     description: "a discriminator element (attic type, foundation type, finish type)",
 };
@@ -3216,6 +3248,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BEGIN_DAY_OF_MONTH,
     &BEGIN_HOUR_OF_DAY,
     &BEGIN_MONTH,
+    &BELOW_APARTMENT,
     &BRANCH_PIPING_LOOP_LENGTH,
     &BUILDING,
     &BUILDING_AIR_LEAKAGE,
@@ -3224,6 +3257,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BUILDING_OCCUPANCY,
     &BUILDING_SUMMARY,
     &CAPACITY,
+    &CATHEDRAL_CEILING,
     &CEILING_FAN,
     &CHARGE_DEFECT_RATIO,
     &CHARGING_LEVEL,
@@ -3378,6 +3412,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &INTEGRATED_ENERGY_FACTOR,
     &INTEGRATED_MODIFIED_ENERGY_FACTOR,
     &INTERIOR_ADJACENT_TO,
+    &INTERIOR_FINISH,
     &INTERIOR_SHADING,
     &INVERTER,
     &INVERTER_EFFICIENCY,
@@ -3418,6 +3453,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &NUMBEROF_CONDITIONED_FLOORS,
     &NUMBEROF_CONDITIONED_FLOORS_ABOVE_GRADE,
     &NUMBEROF_RESIDENTS,
+    &PARTITION_WALL_MASS,
     &PERFORMANCE_ADJUSTMENT,
     &PERIMETER,
     &PERIMETER_INSULATION,
@@ -3634,10 +3670,12 @@ pub static FOUNDATION_TYPE_CHOICES: &[&HpxmlElement] = &[
 /// FoundationType).
 pub static SPACE_LOCATION_CHOICES: &[&HpxmlElement] = &[&ATTIC, &BASEMENT, &CRAWLSPACE];
 
-/// The AtticType choice children the parser's reads name: the attic
-/// cavity kind the zone builder skips (a flat roof means no attic
-/// cavity) and the space-location match's attic kind.
-pub static ATTIC_TYPE_CHOICES: &[&HpxmlElement] = &[&ATTIC, &FLAT_ROOF];
+/// The AtticType choice children the parser's reads name: the one attic
+/// cavity kind the zone builder models and the cavity kinds it skips (a
+/// flat roof, a below-apartment attic and a cathedral ceiling name no
+/// attic cavity zone).
+pub static ATTIC_TYPE_CHOICES: &[&HpxmlElement] =
+    &[&ATTIC, &BELOW_APARTMENT, &CATHEDRAL_CEILING, &FLAT_ROOF];
 
 /// Every declared element's name, for the coverage test's membership
 /// check.

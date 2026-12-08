@@ -71,19 +71,16 @@ def test_resolved_model_boundaries_layers_sum_to_the_effective_resistance():
         if boundary["kind"] in ("slab", "window", "skylight"):
             continue
         layers = sum(layer["r_m2k_w"] for layer in boundary["layers"])
-        # A same-zone fin's network chain drops one half-resistor: the
-        # cut layer's outer half, which neither build path wires (the
-        # precomputed path removes the pad-average's first resistor, the
-        # cut stub).
-        dropped = (
-            boundary["layers"][0]["r_m2k_w"] / 2 if boundary["same_zone"] else 0.0
-        )
-        expected = layers + boundary["films_m2k_w"] - dropped
+        # The read-back reports the effective resistance uniformly as the
+        # layer series plus the films: an outside-facing boundary's full
+        # layer stack, a same-zone fin's EnergyPlus adiabatic zero-flux
+        # cut's kept-layer series (the cut layer scaled by its kept
+        # fraction), with no dropped half-resistor.
+        expected = layers + boundary["films_m2k_w"]
         relative = abs(expected - boundary["r_effective_m2k_w"]) / boundary["r_effective_m2k_w"]
         assert relative <= 1e-12, (
-            f"boundary {boundary['id']!r}: the network's chain (layers, minus the "
-            f"fin's dropped half-resistor, plus films) must equal the effective "
-            f"resistance to 1e-12 relative, got {relative}"
+            f"boundary {boundary['id']!r}: the read-back's layer series plus films "
+            f"must equal the effective resistance to 1e-12 relative, got {relative}"
         )
         checked += 1
     assert checked > 0, "the base dwelling's opaque boundaries must be checked"

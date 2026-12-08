@@ -1554,7 +1554,13 @@ the references' differing scopes.
   conditioned space's. OCHRE keeps no such split: every multifamily
   label in the family is an adiabatic same-zone boundary
   (`ochre/utils/hpxml.py:78`), rewritten to match its non-Adjacent
-  neighbor (`hpxml.py:96-97`).
+  neighbor (`hpxml.py:96-97`). All three references reject a subsurface
+  on an adiabatic surface: EnergyPlus prohibits a door or window on an
+  adiabatic face (`SurfaceGeometry.cc:5246`, `:5661`), OpenStudio-HPXML
+  v1.12.0 deletes the attached subsurfaces before area subtraction
+  (`measure.rb:395`, `hpxml.rb:1995-2008`,
+  `delete_adiabatic_subsurfaces()`), and OCHRE skips them in its
+  post-wall pass (`ochre/utils/hpxml.py:109-133`).
 - **HARES behavior:** HARES follows OCHRE. `parse_zone_label` sends every
   label containing "other" to `ZoneType::Adjacent` (the OCHRE adiabatic
   reading), and `rewrite_adjacent_zone_pair` merges the Adjacent side of
@@ -1562,7 +1568,31 @@ the references' differing scopes.
   space" acts as same-zone thermal mass and a surface to "other housing
   unit" is treated conditioned only when its neighbor on the boundary is
   (the rewrite landing it there, as the multifamily fixture's party
-  walls do). The skylight's conditioned-seating rule consequently reads
+  walls do). The party surface's construction is stamped before the
+  rewrite: an adiabatic opaque surface resolves to its `Adjacent*` row
+  (`Adjacent Wall`, `Adjacent Attic Wall`, `Adjacent Garage Wall`,
+  `Adjacent Floor`, `Adjacent Ceiling`, `Adjacent Foundation Wall`,
+  `Adjacent Rim Joist`), never to the same-zone `Indoor Furniture` mass
+  the flattened pair would otherwise select. A `<Door>` or `<Window>`
+  whose `AttachedToWall` names a same-zone adiabatic party wall is
+  skipped, so it never enters the parsed boundaries or records an
+  attachment (`crates/hares-input/src/hpxml/building.rs`); per the
+  references' prohibition, the parent wall keeps its gross area and no
+  party subsurface enters the envelope; a standalone explicit same-zone
+  `<Door>` without `AttachedToWall` still resolves to the `Door`
+  construction. The same-zone boundary the family flattens is one
+  adiabatic fin: HARES cuts the stack at the EnergyPlus `Adiabatic`
+  zero-flux plane and resolves each kept layer by the ISO 13786 diurnal
+  rule (`docs/PHYSICS_DECISIONS.md`, "A same-zone boundary is one
+  adiabatic zero-flux fin"), where the former treatment kept
+  `ceil(n/2)` layers and halved the cut layer's capacitance. Name
+  resolution and construction lookup are separate steps:
+  the shipped defaults carry no `Adjacent Garage Wall` rows in
+  `Envelope Boundary Types.csv` or `Envelope Materials.csv`, so a
+  garage party wall against the shipped defaults fails closed, naming
+  the boundary and `Adjacent Garage Wall`, and resolves only when an
+  overlay supplies the backing construction and material rows. The
+  skylight's conditioned-seating rule consequently reads
   the REWRITTEN adjacency: its comment lists only the labels the OS-HPXML
   list holds that survive the rewrite as conditioned, and no Adjacent
   survives to it (the parse_boundaries invariant).
@@ -1580,12 +1610,42 @@ the references' differing scopes.
 - **Measured impact:** committed inputs carry the family
   (`base-bldgtype-multifamily.xml`'s party walls name "other housing
   unit"; resstock homes name it and "other heated space", the fleet's
-  bldg0000004/6/7 among them), and the committed goldens carry the
-  resulting physics unchanged.
+  bldg0000004/6/7 among them). The zero-flux cut and diurnal subdivision
+  move every fixture that carries a same-zone boundary, so all twelve
+  goldens re-captured (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_hourly`,
+  `full_year_900s_dst`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`,
+  `weather_wrap_900s`); the multifamily fixtures additionally carry the
+  party-wall subsurface skip. The measured deltas are in
+  `docs/python.md`'s numeric-change ledger.
 - **Pinning tests:** `crates/hares-input/src/hpxml/building.rs`'s rewrite
   tests (the "other housing unit" adjacency pair collapsing to its
   neighbor, the both-sides case to conditioned) pin the OCHRE rewrite
-  the treatment stands on.
+  the treatment stands on. The `Adjacent*` resolution is pinned
+  by `crates/hares-input/tests/hpxml_parity.rs`
+  (`multifamily_party_surfaces_use_the_adjacent_construction`,
+  `multifamily_party_surface_mass_matches_the_adjacent_rows`) and by
+  `crates/hares-core/tests/resolved_model.rs` (the assembled capacitance
+  the party constructions produce). The party-wall subsurface skip is
+  pinned by `hpxml_parity.rs`'s
+  `committed_resstock_party_wall_doors_are_skipped`,
+  `party_wall_keeps_its_gross_area_after_party_door_subtraction`,
+  `garage_party_wall_door_is_skipped_and_the_wall_keeps_its_gross_area`,
+  `party_wall_subsurfaces_are_skipped_for_all_adjacent_locations`,
+  `skipping_party_subsurfaces_emits_structured_debug_events` and
+  `explicitly_same_zone_door_resolves_to_the_door_construction`. The
+  zero-flux cut and diurnal subdivision are pinned by
+  `crates/hares-envelope/src/boundary_rc.rs`'s
+  `same_zone_cut_keeps_the_exact_adiabatic_effective_capacitance`,
+  `same_zone_diurnal_subdivision_matches_the_continuous_cut_fin` and
+  `same_zone_diurnal_response_matches_the_full_adiabatic_stack`. The
+  fail-closed garage boundary is pinned by
+  `crates/hares-core/src/dwelling/conversions.rs`'s
+  `garage_party_wall_fails_closed_without_backing_rows` and
+  `garage_party_wall_resolves_with_backing_rows`.
+
 ## D-034: Schedule addressing is cyclic past the table's span
 
 - **Quantity:** the environment's schedule table read past the table's own

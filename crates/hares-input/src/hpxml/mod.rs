@@ -13,6 +13,7 @@ pub mod elements;
 pub mod equipment;
 mod hvac_values;
 pub mod infiltration_geometry;
+mod partition_wall_mass;
 mod resolve_der;
 pub mod resolve_hvac;
 mod resolve_loads;
@@ -44,6 +45,7 @@ pub use equipment::{
     EquipmentSpec, OverrideLayers, WILDCARD_OVERRIDE_KEYS, build_typed_spec, nested_insert,
     nested_update, override_layers, resolve_equipment, wildcard_override,
 };
+pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;
 pub use resolve_water_heater::{extract_bedroom_count, rebuild_wh_typed_config};
 pub use validation::{ValidationReport, ValidationWarning};

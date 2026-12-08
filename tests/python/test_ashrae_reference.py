@@ -25,12 +25,24 @@ pytestmark = pytest.mark.ochre
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(_SCRIPTS_DIR))
 from gen_ashrae_reference import (  # noqa: E402
+    ASSEMBLY_LAYERS,
+    ASSEMBLY_N_NODES,
     MIN_DELTA_T_TARP_NATURAL_K,
     FilmInputs,
     ashrae_simple_interior_h_conv,
     film_resistances,
     tarp_h_natural,
 )
+
+
+def test_assembly_n_nodes_states_expected_same_zone_counts() -> None:
+    """Every opaque assembly, including same-zone assemblies, states its
+    expected node count directly in ASSEMBLY_N_NODES."""
+    missing = sorted(set(ASSEMBLY_LAYERS) - set(ASSEMBLY_N_NODES))
+    assert not missing, f"ASSEMBLY_N_NODES is missing assemblies: {missing}"
+    assert ASSEMBLY_N_NODES["interior_wall"] == 2
+    assert ASSEMBLY_N_NODES["indoor_furniture"] == 4
+
 
 # ---------------------------------------------------------------------------
 # Orientation boundary angles derived from:
@@ -157,16 +169,16 @@ def test_h_conv_matches_rust_implementation_all_cases() -> None:
 
 
 # ---------------------------------------------------------------------------
-# TARP at ΔT = 12.9 K accidental convergence with ASHRAE Simple (T-0346)
+# TARP at ΔT = 12.9 K accidental convergence with ASHRAE Simple
 # ---------------------------------------------------------------------------
 #
 # The previous MIN_DELTA_T floor of 12.9 K (an OCHRE convention) made TARP
 # produce h_conv values that were coincidentally close to ASHRAE Simple for
-# *vertical* surfaces.  This match was accidental — a property of the TARP
-# cube-root formula at one specific ΔT — and does not generalise to other
+# *vertical* surfaces.  This match was accidental (a property of the TARP
+# cube-root formula at one specific ΔT) and does not generalise to other
 # surface orientations.  These tests document where the convergence exists
 # and where it does not, demonstrating why the interior film calculation
-# was changed to use ASHRAE Simple directly (T-0345) rather than relying on
+# was changed to use ASHRAE Simple directly rather than relying on
 # a TARP clamp to approximate it.
 
 _TARP_12_9K: float = 12.9
@@ -195,7 +207,7 @@ def test_tarp_at_12_9k_does_not_match_ashrae_simple_roof_class() -> None:
     # Expected: TARP ≈ 3.567, ASHRAE Simple = 4.040 → ~11.7% divergence
     assert pct_diff > 1.0, (
         f"roof-class horizontal TARP at ΔT={_TARP_12_9K}K: h={h_tarp:.4f} vs "
-        f"ASHRAE Simple h={h_ashrae:.4f} ({pct_diff:.2f}% diff) — "
+        f"ASHRAE Simple h={h_ashrae:.4f} ({pct_diff:.2f}% diff); "
         f"this documents that the 12.9 K clamp does NOT converge for "
         f"horizontal surfaces"
     )
@@ -211,14 +223,14 @@ def test_tarp_at_12_9k_does_not_match_ashrae_simple_floor_class() -> None:
     # Expected: TARP ≈ 1.783, ASHRAE Simple = 0.948 → ~88% divergence
     assert pct_diff > 1.0, (
         f"floor-class horizontal TARP at ΔT={_TARP_12_9K}K: h={h_tarp:.4f} vs "
-        f"ASHRAE Simple h={h_ashrae:.4f} ({pct_diff:.2f}% diff) — "
+        f"ASHRAE Simple h={h_ashrae:.4f} ({pct_diff:.2f}% diff); "
         f"this documents that the 12.9 K clamp does NOT converge for "
         f"horizontal surfaces"
     )
 
 
 # ---------------------------------------------------------------------------
-# MIN_DELTA_T_TARP_NATURAL_K floor behaviour (T-0346)
+# MIN_DELTA_T_TARP_NATURAL_K floor behaviour
 # ---------------------------------------------------------------------------
 
 
@@ -263,7 +275,7 @@ def test_min_delta_t_tarp_floor_is_applied() -> None:
     # so film_resistances must return the same r_ext in both cases.
     assert r_ext_zero == pytest.approx(r_ext_half, abs=1e-6), (
         f"r_ext for raw_ΔT=0.0K ({r_ext_zero:.6f}) must equal "
-        f"r_ext for raw_ΔT=0.05K ({r_ext_half:.6f}) — "
+        f"r_ext for raw_ΔT=0.05K ({r_ext_half:.6f}); "
         f"both must be floored to ΔT={MIN_DELTA_T_TARP_NATURAL_K}K. "
         f"If the max(raw_dt, MIN_DELTA_T) clamp is missing, these values diverge."
     )

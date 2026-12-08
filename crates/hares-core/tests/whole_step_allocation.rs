@@ -53,11 +53,12 @@
 //!   cooling equipment's SHR write runs in the window's steady state
 //!   (twenty cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
-//!   water heater, three warm-in days then the fourth day asserted)
-//!   pins zero: the gas water heater's steady state (the burner and
-//!   pilot fire every window step, zero each) and the minisplit's
-//!   cooling steps, whose resolved per-stage curves keep the curve-index
-//!   clamp from firing (so no clamp-source record is written).
+//!   water heater, a 360-step warm-in then the asserted window) pins
+//!   the gas water heater's steady state (the burner and pilot fire
+//!   every window step, zero each) and the minisplit's first cooling
+//!   step's SHR registration plus snapshot key copy (52 allocations,
+//!   with zero curve-index clamps because the resolved per-stage curves
+//!   keep the clamp from firing).
 //!
 //! The census (the profiling instrument at this commit, three runs per
 //! fixture, identical per run): consumer_shape_900s carries 315
@@ -273,13 +274,14 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 }
 
 /// The June gas-water-heater window: after the warm-in (360 steps), the
-/// window's 96 steps allocate exactly zero. The gas water heater fires
-/// every window step (the pilot's standby draw, the morning burner) and
-/// allocates exactly zero each: the heat-injection scratch is the
-/// equipment's persistent buffer. The minisplit's cooling steps (the SHR
-/// write's steady state, twenty-four of them) allocate exactly zero each,
-/// and its resolved per-stage curves keep the curve-index clamp from
-/// firing, so no clamp-source record is written.
+/// window's 96 steps allocate exactly 52: the first cooling step's SHR
+/// registration and the snapshot's copy of the new key (the resolved
+/// per-stage curves keep the curve-index clamp at zero, so no clamp-source
+/// record is written). The gas water heater fires every window step (the
+/// pilot's standby draw, the morning burner) and allocates exactly zero
+/// each: the heat-injection scratch is the equipment's persistent buffer.
+/// The remaining minisplit cooling steps (the SHR write's steady state)
+/// allocate exactly zero each.
 #[test]
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
@@ -296,11 +298,11 @@ fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     );
     assert_eq!(
         after - before,
-        0,
+        52,
         "the June gas-water-heater window allocated {} times over the 96 \
-         steps after the three-day warm-in: the minisplit's resolved \
-         per-stage curves must keep the cooling run's curve-index clamp \
-         from firing; anything else moves this bound and must be named",
+         steps after the 360-step warm-in: the named event is the first \
+         cooling step's SHR registration and snapshot key copy (with zero \
+         curve-index clamps); anything else moves this bound and must be named",
         after - before,
     );
 }

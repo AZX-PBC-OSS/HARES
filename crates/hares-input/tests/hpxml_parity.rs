@@ -1,4 +1,5 @@
-//! OCHRE parity tests for HPXML config extraction.
+//! OCHRE parity and regression tests for HPXML extraction, party surfaces,
+//! partition mass, and zone lifecycle.
 //!
 //! Testable coverage against the current HARES implementation:
 //! - number_of_speeds derivation from CompressorType (variable/single stage)
@@ -22,6 +23,7 @@ use hares_equipment::{
     GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
 use hares_input::defaults::DefaultsStore;
+use hares_input::hpxml::PartitionWallFinish;
 use hares_input::hpxml::building::{ZoneType, parse_building};
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_input::hpxml::resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config};
@@ -106,6 +108,25 @@ fn parity_fixture_xml(fixture_name: &str) -> String {
         .join(fixture_name)
         .join("building.xml");
     std::fs::read_to_string(path).expect("fixture building.xml should be readable")
+}
+
+fn collect_xml_fixtures(dir: &std::path::Path, fixtures: &mut Vec<std::path::PathBuf>) {
+    let mut entries = std::fs::read_dir(dir)
+        .expect("fixture directory should be readable")
+        .map(|entry| {
+            entry
+                .expect("fixture directory entry should be readable")
+                .path()
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_xml_fixtures(&path, fixtures);
+        } else if path.extension().is_some_and(|extension| extension == "xml") {
+            fixtures.push(path);
+        }
+    }
 }
 
 fn make_env(zone_temp_c: f64, outdoor_temp_c: f64) -> EnvironmentState {
@@ -2536,4 +2557,1080 @@ fn multifamily_fixture_produces_single_conditioned_zone() {
         zone.floor_area_m2.is_some(),
         "conditioned zone should have floor area"
     );
+}
+
+/// Dropping a genuinely declared Attic/Garage/Foundation zone with no floor area,
+/// no ducts, and no touching surfaces must leave a diagnostic naming it (whereas
+/// non-cavity `<BelowApartment/>` / `<AboveApartment/>` declarations produce no zone
+/// and no warning).
+#[test]
+fn dropped_empty_declared_zone_is_reported() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<BelowApartment/>",
+        "<Attic><Vented>true</Vented></Attic>",
+        1,
+    );
+    let building = parse_building(&xml).expect("fixture with empty Attic parses");
+    assert_eq!(
+        building.zones.len(),
+        1,
+        "only the conditioned zone survives after pruning the empty Attic"
+    );
+
+    let report = building
+        .parse_warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        report.contains("Attic1"),
+        "a declared Attic (<Attic><Vented>true</Vented></Attic>) with no floor area, no ducts \
+         and no touching surfaces was pruned by zones.retain with no diagnostic. warnings: {report:?}"
+    );
+}
+
+/// The committed multifamily fixture's non-cavity declarations (a
+/// below-apartment attic, an above-apartment foundation) must produce no
+/// phantom zones and no dropped-zone warnings: they name no thermal zone by
+/// design.
+#[test]
+fn multifamily_non_cavity_declarations_produce_no_phantom_zones_or_warnings() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture should parse");
+    assert!(
+        !building
+            .zones
+            .iter()
+            .any(|z| matches!(z.zone_type, ZoneType::Attic | ZoneType::Foundation)),
+        "the below-apartment attic and above-apartment foundation name no zones"
+    );
+    assert!(
+        building
+            .parse_warnings
+            .iter()
+            .all(|w| !w.message.contains("empty declared zone")
+                && !w.message.contains("no Foundation thermal zone")),
+        "the non-cavity declarations must not warn: {:?}",
+        building.parse_warnings
+    );
+}
+
+/// The real fixture corpus carries several non-cavity declaration shapes.
+/// None is a genuinely empty thermal-zone declaration, so the production
+/// parse must not report a dropped zone for any of them.
+#[test]
+fn committed_fixtures_do_not_report_dropped_empty_zones() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures");
+    let mut fixtures = Vec::new();
+    collect_xml_fixtures(&root, &mut fixtures);
+    collect_xml_fixtures(
+        &root
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/examples"),
+        &mut fixtures,
+    );
+    assert!(!fixtures.is_empty(), "the fixture corpus must not be empty");
+
+    let mut reported = Vec::new();
+    for fixture in fixtures {
+        let xml = std::fs::read_to_string(&fixture).expect("fixture should be readable");
+        let Ok(building) = hares_input::hpxml::parse_hpxml_str(&xml) else {
+            continue;
+        };
+        reported.extend(
+            building
+                .parse_warnings
+                .iter()
+                .filter(|warning| {
+                    warning.message.contains("empty declared zone")
+                        || warning.message.contains("no Foundation thermal zone")
+                })
+                .map(|warning| format!("{}: {}", fixture.display(), warning.message)),
+        );
+    }
+    assert!(
+        reported.is_empty(),
+        "committed fixtures must not gain dropped-zone warnings:\n{}",
+        reported.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Multifamily party surfaces and party-wall doors
+// ---------------------------------------------------------------------------
+
+/// Load a committed ResStock building fixture by building id.
+fn resstock_fixture_xml(bldg_id: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("resstock")
+        .join("2025.1")
+        .join(bldg_id)
+        .join("home.xml");
+    std::fs::read_to_string(path).expect("fixture should be readable")
+}
+
+/// The LUT name a boundary resolves to: its explicit stamp when the parser
+/// classified it, else the 4-argument resolver against the defaults' LUT.
+fn resolved_boundary_name(
+    building: &hares_input::Building,
+    defaults: &DefaultsStore,
+    id: &str,
+) -> Option<String> {
+    let lut = defaults
+        .envelope_lut()
+        .expect("the defaults tree carries the envelope LUT");
+    let bd = building
+        .boundaries
+        .iter()
+        .find(|b| b.id == id)
+        .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+    bd.lut_boundary_name.clone().or_else(|| {
+        lut.resolve_name(
+            &bd.boundary_type,
+            bd.interior_zone.as_ref(),
+            bd.exterior_zone.as_ref(),
+            bd.floor_or_ceiling,
+        )
+        .map(str::to_string)
+    })
+}
+
+/// Party surfaces must resolve to their adjacent (adiabatic) construction,
+/// not to the same-zone furniture row.
+#[test]
+fn multifamily_party_surfaces_use_the_adjacent_construction() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture parses");
+    let defaults = repo_defaults();
+
+    for (id, expected) in [
+        ("Wall2", "Adjacent Wall"),
+        ("Floor1", "Adjacent Floor"),
+        ("Floor2", "Adjacent Ceiling"),
+    ] {
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, id).as_deref(),
+            Some(expected),
+            "{id} must resolve to {expected}; it currently takes the same-zone furniture row"
+        );
+    }
+}
+
+/// The resolved mass must be the adjacent row's stack, not the furniture row.
+#[test]
+fn multifamily_party_surface_mass_matches_the_adjacent_rows() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let building = parse_building(&xml).expect("multifamily fixture parses");
+    let defaults = repo_defaults();
+    let lut = defaults
+        .envelope_lut()
+        .expect("the defaults tree carries the envelope LUT");
+
+    let capacitance = |id: &str| -> f64 {
+        let bd = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+        let name = resolved_boundary_name(&building, &defaults, id)
+            .unwrap_or_else(|| panic!("'{id}' resolves a LUT name"));
+        let row = lut
+            .lookup(
+                &name,
+                bd.construction_type.as_deref(),
+                bd.finish_type.as_deref(),
+                bd.insulation_details.as_deref(),
+                bd.assembly_r_value_m2_k_w,
+            )
+            .unwrap_or_else(|| panic!("'{id}' matches a LUT row"));
+        row.layers
+            .iter()
+            .map(|l| l.capacitance_kj_m2_k)
+            .sum::<f64>()
+    };
+
+    let wall = capacitance("Wall2");
+    assert!(
+        (wall - 39.156_757_993).abs() < 1e-6,
+        "party wall mass must be the Adjacent Wall/WoodStud stack (39.156758 kJ/m2K), got {wall}"
+    );
+    let floor = capacitance("Floor1");
+    assert!(
+        (floor - 5.686_386_471).abs() < 1e-6,
+        "party floor mass must be the Adjacent Floor stack (5.686386 kJ/m2K), got {floor}"
+    );
+    let ceiling = capacitance("Floor2");
+    assert!(
+        (ceiling - 3.706_094_118).abs() < 1e-6,
+        "party ceiling mass must be the Adjacent Ceiling stack (3.706094 kJ/m2K), got {ceiling}"
+    );
+}
+
+/// A same-label modelled-zone surface (both sides naming the same attic or
+/// crawlspace) is an adiabatic party surface and takes the adjacent row.
+#[test]
+fn same_label_multifamily_surfaces_resolve_to_adjacent_constructions() {
+    let xml = resstock_fixture_xml("bldg0000013");
+    let building = parse_building(&xml).expect("bldg0000013 parses");
+    let defaults = repo_defaults();
+
+    for (id, expected) in [
+        ("Wall5", "Adjacent Attic Wall"),
+        ("Wall6", "Adjacent Attic Wall"),
+        ("FoundationWall2", "Adjacent Foundation Wall"),
+        ("FoundationWall4", "Adjacent Foundation Wall"),
+        ("RimJoist2", "Adjacent Rim Joist"),
+        ("RimJoist4", "Adjacent Rim Joist"),
+    ] {
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, id).as_deref(),
+            Some(expected),
+            "same-label surface {id} must resolve to {expected}"
+        );
+    }
+}
+
+/// Same-label conditioned and garage walls, and a same-label attic roof,
+/// take their party constructions just as the Adjacent pseudo-zone forms do.
+#[test]
+fn same_label_conditioned_garage_and_roof_surfaces_resolve_to_adjacent_constructions() {
+    let multifamily = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let conditioned_wall = multifamily.replacen(
+        "<SystemIdentifier id='Wall2'/>\n            \
+         <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>",
+        "<SystemIdentifier id='Wall2'/>\n            \
+         <ExteriorAdjacentTo>living space</ExteriorAdjacentTo>",
+        1,
+    );
+    assert_ne!(conditioned_wall, multifamily);
+
+    let garage = ochre_fixture_xml("base-enclosure-garage.xml");
+    let garage_wall = garage.replacen(
+        "<SystemIdentifier id='Wall1'/>\n            \
+         <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>",
+        "<SystemIdentifier id='Wall1'/>\n            \
+         <ExteriorAdjacentTo>garage</ExteriorAdjacentTo>",
+        1,
+    );
+    assert_ne!(garage_wall, garage);
+    let attic_roof = garage.replacen(
+        "<SystemIdentifier id='Roof1'/>\n            \
+         <InteriorAdjacentTo>attic - unvented</InteriorAdjacentTo>",
+        "<SystemIdentifier id='Roof1'/>\n            \
+         <InteriorAdjacentTo>attic - unvented</InteriorAdjacentTo>\n            \
+         <ExteriorAdjacentTo>attic - unvented</ExteriorAdjacentTo>",
+        1,
+    );
+    assert_ne!(attic_roof, garage);
+
+    let defaults = repo_defaults();
+    for (xml, id, expected) in [
+        (&conditioned_wall, "Wall2", "Adjacent Wall"),
+        (&garage_wall, "Wall1", "Adjacent Garage Wall"),
+        (&attic_roof, "Roof1", "Adjacent Ceiling"),
+    ] {
+        let building = parse_building(xml).expect("the same-label surface parses");
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, id).as_deref(),
+            Some(expected),
+            "{id} must resolve to {expected}"
+        );
+    }
+}
+
+/// Every committed ResStock fixture's party-wall doors are skipped: a door
+/// whose AttachedToWall parent is an adiabatic party wall never enters the
+/// parsed boundaries, while every attached door on a non-party wall stays.
+#[test]
+fn committed_resstock_party_wall_doors_are_skipped() {
+    let resstock_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("fixtures")
+        .join("resstock");
+    let mut fixtures = Vec::new();
+    collect_xml_fixtures(&resstock_root, &mut fixtures);
+    let mut skipped = Vec::new();
+    for path in fixtures {
+        let xml = std::fs::read_to_string(&path).expect("the fixture reads");
+        let building = parse_building(&xml).expect("the fixture parses");
+        let party_walls: std::collections::HashSet<String> = building
+            .boundaries
+            .iter()
+            .filter(|bd| {
+                bd.boundary_type == hares_input::hpxml::building::BoundaryType::Wall
+                    && bd.interior_zone.is_some()
+                    && bd.interior_zone == bd.exterior_zone
+            })
+            .map(|bd| bd.id.clone())
+            .collect();
+        for (door_id, wall_id) in attached_doors(&xml) {
+            let present = building.boundaries.iter().any(|bd| bd.id == door_id);
+            if party_walls.contains(&wall_id) {
+                assert!(
+                    !present,
+                    "{path:?}: door {door_id} is attached to the adiabatic \
+                     party wall {wall_id} and must be skipped"
+                );
+                skipped.push((path.clone(), door_id));
+            } else {
+                assert!(
+                    present,
+                    "{path:?}: door {door_id} is attached to the non-party \
+                     wall {wall_id} and must stay in the model"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        skipped.len(),
+        9,
+        "the committed corpus must still carry the nine party-wall doors this \
+         regression protects; the corpus changed and the count needs a look: \
+         {skipped:?}"
+    );
+}
+
+/// A party wall a party door is skipped from keeps its gross area: no door
+/// area is subtracted from a wall the door is dropped from.
+#[test]
+fn party_wall_keeps_its_gross_area_after_party_door_subtraction() {
+    for (bldg_id, area_ft2) in [
+        ("bldg0000004", 174.3),
+        ("bldg0019694", 201.2),
+        ("bldg0162486", 201.2),
+    ] {
+        let xml = resstock_fixture_xml(bldg_id);
+        let building = parse_building(&xml).expect("fixture parses");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|bd| bd.id == "Wall3")
+            .unwrap_or_else(|| panic!("{bldg_id} declares Wall3"));
+        let expected = hares_physics::units::area_ft2_to_m2(area_ft2);
+        assert!(
+            (wall.area_m2 - expected).abs() < 1e-6,
+            "{bldg_id} Wall3 must keep its full gross area ({area_ft2} ft2), got {} m2",
+            wall.area_m2
+        );
+    }
+}
+
+/// A door attached to an adiabatic garage party wall is skipped, and the
+/// wall keeps its gross area while still resolving to Adjacent Garage Wall
+/// (failing closed when no backing overlay rows exist).
+#[test]
+fn garage_party_wall_door_is_skipped_and_the_wall_keeps_its_gross_area() {
+    let base = ochre_fixture_xml("base-enclosure-garage.xml");
+    let anchor = "<SystemIdentifier id='Wall1'/>\n            \
+                  <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            \
+                  <InteriorAdjacentTo>garage</InteriorAdjacentTo>";
+    assert_eq!(
+        base.matches(anchor).count(),
+        1,
+        "the garage party-wall anchor must match exactly one wall"
+    );
+    let edited = base.replacen(
+        anchor,
+        "<SystemIdentifier id='Wall1'/>\n            \
+         <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>\n            \
+         <InteriorAdjacentTo>garage</InteriorAdjacentTo>",
+        1,
+    );
+    let building = parse_building(&edited).expect("the edited garage fixture parses");
+    let defaults = repo_defaults();
+
+    assert_eq!(
+        resolved_boundary_name(&building, &defaults, "Wall1").as_deref(),
+        Some("Adjacent Garage Wall"),
+        "the garage party wall must resolve to Adjacent Garage Wall"
+    );
+    assert!(
+        !building.boundaries.iter().any(|bd| bd.id == "Door2"),
+        "the door attached to the garage party wall must be skipped"
+    );
+    let wall = building
+        .boundaries
+        .iter()
+        .find(|bd| bd.id == "Wall1")
+        .expect("Wall1 stays in the model");
+    let expected = hares_physics::units::area_ft2_to_m2(560.0);
+    assert!(
+        (wall.area_m2 - expected).abs() < 1e-6,
+        "the garage party wall must keep its full gross area (560 ft2), got {} m2",
+        wall.area_m2
+    );
+}
+
+/// The (id, AttachedToWall idref) pairs of a fixture's raw door elements.
+fn attached_doors(xml: &str) -> Vec<(String, String)> {
+    xml.split("<Door>")
+        .skip(1)
+        .filter_map(|block| {
+            let block = &block[..block.find("</Door>")?];
+            let id = between(block, "<SystemIdentifier id='", "'/>")?;
+            let wall = between(block, "<AttachedToWall idref='", "'/>")?;
+            Some((id.to_string(), wall.to_string()))
+        })
+        .collect()
+}
+
+/// The text between the first `open` and the `close` that follows it.
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = start + text[start..].find(close)?;
+    Some(&text[start..end])
+}
+
+/// An ordinary attached door remains in the model and reduces its parent's
+/// area exactly once, alongside the parent's windows.
+#[test]
+fn exterior_attached_door_still_subtracts_its_area_once() {
+    let building = parse_building(&ochre_fixture_xml("base.xml")).expect("the fixture parses");
+    assert!(
+        building.boundaries.iter().any(|bd| bd.id == "Door1"
+            && bd.boundary_type == hares_input::hpxml::building::BoundaryType::Door),
+        "the exterior door stays in the model"
+    );
+    let wall = building
+        .boundaries
+        .iter()
+        .find(|bd| bd.id == "Wall1")
+        .expect("Wall1 stays in the model");
+    let expected = hares_physics::units::area_ft2_to_m2(1200.0 - 360.0 - 40.0);
+    assert!(
+        (wall.area_m2 - expected).abs() < 1e-6,
+        "Wall1 must lose 360 ft2 of windows and 40 ft2 of door exactly once, got {} m2",
+        wall.area_m2
+    );
+}
+
+/// A door whose AttachedToWall idref matches no parsed boundary fails the
+/// parse with a typed error naming the door: the fail-closed parent
+/// resolution survives the party-door skip.
+#[test]
+fn dangling_door_attached_wall_fails_the_parse() {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let anchor = "<SystemIdentifier id='Door1'/>\n            \
+                  <AttachedToWall idref='Wall1'/>";
+    assert_eq!(
+        base.matches(anchor).count(),
+        1,
+        "the door anchor must match exactly the attached door"
+    );
+    let edited = base.replacen(
+        anchor,
+        "<SystemIdentifier id='Door1'/>\n            \
+         <AttachedToWall idref='WallN'/>",
+        1,
+    );
+    let err =
+        parse_building(&edited).expect_err("a door's dangling AttachedToWall must fail the parse");
+    assert!(
+        matches!(err, hares_input::hpxml::HpxmlError::MissingField { .. }),
+        "a door's dangling parent must be a typed MissingField error: {err}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("Door1"), "the error must name the door: {msg}");
+}
+
+/// Move the multifamily fixture's first door and window to Wall2, whose
+/// exterior adjacency is the supplied HPXML party-location label.
+fn multifamily_with_party_subsurfaces(adjacent_to: &str) -> String {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let wall_anchor = "<SystemIdentifier id='Wall2'/>\n            \
+                       <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>";
+    let door_anchor = "<SystemIdentifier id='Door1'/>\n            \
+                       <AttachedToWall idref='Wall1'/>";
+    let window_anchor = "<FractionOperable>0.67</FractionOperable>\n            \
+                         <AttachedToWall idref='Wall1'/>";
+    assert_eq!(base.matches(wall_anchor).count(), 1);
+    assert_eq!(base.matches(door_anchor).count(), 1);
+    assert_eq!(base.matches(window_anchor).count(), 3);
+    base.replacen(
+        wall_anchor,
+        &format!(
+            "<SystemIdentifier id='Wall2'/>\n            \
+             <ExteriorAdjacentTo>{adjacent_to}</ExteriorAdjacentTo>"
+        ),
+        1,
+    )
+    .replacen(
+        door_anchor,
+        "<SystemIdentifier id='Door1'/>\n            \
+         <AttachedToWall idref='Wall2'/>",
+        1,
+    )
+    .replacen(
+        window_anchor,
+        "<FractionOperable>0.67</FractionOperable>\n            \
+         <AttachedToWall idref='Wall2'/>",
+        1,
+    )
+}
+
+/// Doors and windows attached to an adiabatic party wall are skipped for
+/// every HPXML adjacent-location label. Neither enters the parsed model or
+/// reduces the parent's gross area, while exterior-wall windows stay.
+#[test]
+fn party_wall_subsurfaces_are_skipped_for_all_adjacent_locations() {
+    for adjacent_to in [
+        "other housing unit",
+        "other heated space",
+        "other multifamily buffer space",
+    ] {
+        let edited = multifamily_with_party_subsurfaces(adjacent_to);
+        let building = parse_building(&edited)
+            .unwrap_or_else(|err| panic!("{adjacent_to} fixture parses: {err}"));
+
+        for id in ["Door1", "Window1"] {
+            assert!(
+                !building.boundaries.iter().any(|bd| bd.id == id),
+                "{id} on the {adjacent_to} party wall must enter no boundary"
+            );
+        }
+        assert!(
+            !building.windows.iter().any(|w| w.id == "Window1"),
+            "the window on the {adjacent_to} party wall must be skipped"
+        );
+        for id in ["Window2", "Window3"] {
+            assert!(
+                building.windows.iter().any(|w| w.id == id)
+                    && building.boundaries.iter().any(|bd| bd.id == id),
+                "{id} on the exterior wall must stay in the model"
+            );
+        }
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|bd| bd.id == "Wall2")
+            .expect("the party wall stays in the model");
+        let expected = hares_physics::units::area_ft2_to_m2(293.9);
+        assert!(
+            (wall.area_m2 - expected).abs() < 1e-6,
+            "the {adjacent_to} party wall must keep its gross area, got {} m2",
+            wall.area_m2
+        );
+    }
+}
+
+/// A no-op subscriber installed once per process so every DEBUG callsite
+/// registers an enabled interest: a callsite first evaluated with no
+/// subscriber anywhere caches a disabled interest, which would silence the
+/// thread-local recorder below even after `with_default` installs it.
+struct DebugCallsiteInterest;
+
+impl tracing::Subscriber for DebugCallsiteInterest {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// One captured event's fields.
+struct FieldCapture(Vec<(String, String)>);
+
+/// The fields of one DEBUG event.
+type EventFields = Vec<(String, String)>;
+
+/// Captures the key-value fields of every DEBUG event the parse emits, so
+/// a test can observe the structured skip event by its fields rather than
+/// its message wording.
+#[derive(Clone, Default)]
+struct DebugEventFields {
+    events: std::sync::Arc<std::sync::Mutex<Vec<EventFields>>>,
+}
+
+impl tracing::field::Visit for FieldCapture {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .push((field.name().to_string(), format!("{value:?}")));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.push((field.name().to_string(), value.to_string()));
+    }
+}
+
+impl tracing::Subscriber for DebugEventFields {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::DEBUG
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::DEBUG {
+            return;
+        }
+        let mut visitor = FieldCapture(Vec::new());
+        event.record(&mut visitor);
+        self.events
+            .lock()
+            .expect("the recorder lock")
+            .push(visitor.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+        id.clone()
+    }
+}
+
+/// Parse through the real entry point while capturing structured DEBUG fields.
+fn parse_capturing_debug_events(xml: &str) -> (hares_input::Building, Vec<EventFields>) {
+    static CALLSITE_INTEREST: std::sync::Once = std::sync::Once::new();
+    CALLSITE_INTEREST.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(DebugCallsiteInterest);
+    });
+    let recorder = DebugEventFields::default();
+    let building = tracing::subscriber::with_default(recorder.clone(), || {
+        parse_building(xml).expect("the fixture parses")
+    });
+    let events = recorder.events.lock().expect("the recorder lock").clone();
+    (building, events)
+}
+
+fn has_skip_event(events: &[EventFields], subsurface: &str, parent_wall: &str, kind: &str) -> bool {
+    let has_field = |event: &EventFields, name: &str, value: &str| {
+        event.iter().any(|(field, v)| field == name && v == value)
+    };
+    events.iter().any(|event| {
+        has_field(event, "subsurface", subsurface)
+            && has_field(event, "parent_wall", parent_wall)
+            && has_field(event, "kind", kind)
+    })
+}
+
+/// Skipping either kind of party subsurface emits a structured DEBUG event
+/// carrying its id, parent wall id, and kind as key-value fields.
+#[test]
+fn skipping_party_subsurfaces_emits_structured_debug_events() {
+    let xml = resstock_fixture_xml("bldg0000004");
+    let (building, events) = parse_capturing_debug_events(&xml);
+    assert!(!building.boundaries.iter().any(|bd| bd.id == "Door1"));
+    assert!(
+        has_skip_event(&events, "Door1", "Wall3", "door"),
+        "the door skip event must carry its structured fields: {events:?}"
+    );
+
+    let xml = multifamily_with_party_subsurfaces("other heated space");
+    let (building, events) = parse_capturing_debug_events(&xml);
+    assert!(!building.windows.iter().any(|w| w.id == "Window1"));
+    assert!(
+        has_skip_event(&events, "Window1", "Wall2", "window"),
+        "the window skip event must carry its structured fields: {events:?}"
+    );
+}
+
+/// A door that states its own same-zone adjacency needs no attached-wall
+/// inheritance to select the party door construction: `Door` in the
+/// conditioned space, `Garage Door` in a garage.
+#[test]
+fn explicitly_same_zone_door_resolves_to_the_door_construction() {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let anchor = "<SystemIdentifier id='Door1'/>\n            \
+                  <AttachedToWall idref='Wall1'/>\n            \
+                  <Area>20.0</Area>";
+    assert_eq!(base.matches(anchor).count(), 1);
+    let defaults = repo_defaults();
+
+    for (zone_label, expected) in [("living space", "Door"), ("garage", "Garage Door")] {
+        let edited = base.replacen(
+            anchor,
+            &format!(
+                "<SystemIdentifier id='Door1'/>\n            \
+                 <InteriorAdjacentTo>{zone_label}</InteriorAdjacentTo>\n            \
+                 <ExteriorAdjacentTo>{zone_label}</ExteriorAdjacentTo>\n            \
+                 <Area>20.0</Area>"
+            ),
+            1,
+        );
+        let building = parse_building(&edited).expect("the same-zone door parses");
+
+        assert_eq!(
+            resolved_boundary_name(&building, &defaults, "Door1").as_deref(),
+            Some(expected),
+            "a door naming {zone_label} on both sides must resolve to {expected}"
+        );
+    }
+}
+
+/// An adiabatic party floor must declare its orientation: the floor and
+/// ceiling constructions face opposite ways.
+#[test]
+fn adiabatic_floor_without_floor_or_ceiling_is_rejected() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<FloorOrCeiling>floor</FloorOrCeiling>",
+        "",
+        1,
+    );
+    let err =
+        parse_building(&xml).expect_err("an adiabatic floor without FloorOrCeiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Floor/FloorOrCeiling") && msg.contains("Floor1"),
+        "the error must name Floor/FloorOrCeiling and the boundary id, got: {msg}"
+    );
+}
+
+/// The orientation requirement also applies when same-label modelled zones,
+/// rather than an Adjacent pseudo-zone, make the floor adiabatic.
+#[test]
+fn same_label_floor_without_floor_or_ceiling_is_rejected() {
+    let base = ochre_fixture_xml("base-bldgtype-multifamily.xml");
+    let anchor = "<SystemIdentifier id='Floor1'/>\n            \
+                  <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>";
+    assert_eq!(base.matches(anchor).count(), 1);
+    let edited = base
+        .replacen(
+            anchor,
+            "<SystemIdentifier id='Floor1'/>\n            \
+             <ExteriorAdjacentTo>living space</ExteriorAdjacentTo>",
+            1,
+        )
+        .replacen("<FloorOrCeiling>floor</FloorOrCeiling>", "", 1);
+    let err = parse_building(&edited)
+        .expect_err("a same-label adiabatic floor without FloorOrCeiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Floor/FloorOrCeiling") && msg.contains("Floor1"),
+        "the error must name Floor/FloorOrCeiling and the boundary id, got: {msg}"
+    );
+}
+
+/// An unrecognized `<FloorOrCeiling>` value is a parse error, not a silent
+/// default to no orientation.
+#[test]
+fn unrecognized_floor_or_ceiling_is_rejected() {
+    let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<FloorOrCeiling>floor</FloorOrCeiling>",
+        "<FloorOrCeiling>sideways</FloorOrCeiling>",
+        1,
+    );
+    let err = parse_building(&xml).expect_err("an unrecognized FloorOrCeiling must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("sideways"),
+        "the error must name the unrecognized value, got: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PartitionWallMass: partition area scaling and finish construction
+// ---------------------------------------------------------------------------
+
+/// The multifamily fixture with a `<PartitionWallMass>` declaration injected
+/// into its `<Enclosure>` extension.
+fn multifamily_with_partition_wall_mass(declaration: &str) -> String {
+    ochre_fixture_xml("base-bldgtype-multifamily.xml").replacen(
+        "<Enclosure>",
+        &format!("<Enclosure><extension>{declaration}</extension>"),
+        1,
+    )
+}
+
+fn conditioned_floor_area_m2(building: &hares_input::Building) -> f64 {
+    building
+        .zones
+        .iter()
+        .find(|z| z.zone_type == ZoneType::Conditioned)
+        .and_then(|z| z.floor_area_m2)
+        .expect("the conditioned zone carries a floor area")
+}
+
+fn interior_wall(building: &hares_input::Building) -> &hares_input::hpxml::building::Boundary {
+    building
+        .boundaries
+        .iter()
+        .find(|b| b.id == "interior_wall")
+        .expect("the auto-generated interior wall is present")
+}
+
+fn partition_wall_warning(building: &hares_input::Building) -> Option<&str> {
+    building
+        .parse_warnings
+        .iter()
+        .find(|w| w.message.contains("PartitionWallMass"))
+        .map(|w| w.message.as_str())
+}
+
+/// An absent or declared-default PartitionWallMass keeps the shipped
+/// `Interior Wall` construction bit for bit: the LUT row, no synthesized
+/// layers, and no warning.
+#[test]
+fn partition_wall_mass_default_keeps_the_shipped_interior_wall() {
+    let absent = parse_building(&ochre_fixture_xml("base-bldgtype-multifamily.xml"))
+        .expect("the multifamily fixture parses");
+    let declared = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>1.0</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    ))
+    .expect("the declared default parses");
+
+    for building in [&absent, &declared] {
+        let wall = interior_wall(building);
+        assert_eq!(wall.lut_boundary_name.as_deref(), Some("Interior Wall"));
+        assert!(
+            wall.material_layers.is_empty(),
+            "the default finish must keep the shipped row's layers"
+        );
+        assert!(
+            (wall.area_m2 - conditioned_floor_area_m2(building)).abs() < 1e-9,
+            "the default partition area is the conditioned floor area"
+        );
+        assert!(
+            partition_wall_warning(building).is_none(),
+            "the default declaration warns nothing"
+        );
+    }
+}
+
+/// A zero AreaFraction omits the auto-generated interior wall cleanly, with
+/// no warning.
+#[test]
+fn partition_wall_mass_zero_area_fraction_omits_the_interior_wall() {
+    for declaration in [
+        "<PartitionWallMass><AreaFraction>0.0</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>0.0</AreaFraction>\
+         <InteriorFinish><Type>plaster</Type></InteriorFinish></PartitionWallMass>",
+    ] {
+        let building = parse_building(&multifamily_with_partition_wall_mass(declaration))
+            .expect("the zero-area declaration parses");
+
+        assert!(
+            building.boundaries.iter().all(|b| b.id != "interior_wall"),
+            "a zero AreaFraction must omit the interior wall"
+        );
+        assert!(
+            partition_wall_warning(&building).is_none(),
+            "an omitted partition must not warn, including for an unrepresented finish"
+        );
+    }
+}
+
+/// A declared AreaFraction scales the partition area, and the default
+/// finish still takes the shipped row.
+#[test]
+fn partition_wall_mass_area_fraction_scales_the_partition_area() {
+    let building = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>0.5</AreaFraction></PartitionWallMass>",
+    ))
+    .expect("the scaled declaration parses");
+    let area = conditioned_floor_area_m2(&building);
+    let wall = interior_wall(&building);
+
+    assert!(
+        (wall.area_m2 - 0.5 * area).abs() < 1e-9,
+        "a 0.5 AreaFraction must halve the partition area, got {} m2 for {area} m2",
+        wall.area_m2
+    );
+    assert_eq!(wall.lut_boundary_name.as_deref(), Some("Interior Wall"));
+    assert!(wall.material_layers.is_empty());
+}
+
+/// A scaled AreaFraction and a non-default finish combine: the partition
+/// area scales and the declared finish is carried for derivation from the row.
+#[test]
+fn partition_wall_mass_scaled_area_and_non_default_finish_combine() {
+    let building = parse_building(&multifamily_with_partition_wall_mass(
+        "<PartitionWallMass><AreaFraction>0.5</AreaFraction>\
+         <InteriorFinish><Type>gypsum board</Type><Thickness>0.25</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+    ))
+    .expect("the combined declaration parses");
+    let area = conditioned_floor_area_m2(&building);
+    let wall = interior_wall(&building);
+
+    assert!(
+        (wall.area_m2 - 0.5 * area).abs() < 1e-9,
+        "the AreaFraction must scale the partition area, got {} m2 for {area} m2",
+        wall.area_m2
+    );
+    assert_eq!(wall.lut_boundary_name.as_deref(), Some("Interior Wall"));
+    assert!(wall.material_layers.is_empty());
+    assert_eq!(
+        wall.partition_finish,
+        Some(PartitionWallFinish::GypsumBoard {
+            thickness_m: 0.25 * 0.0254
+        }),
+        "the declared 0.25 in gypsum face must reach the boundary as its finish"
+    );
+    assert!(partition_wall_warning(&building).is_none());
+}
+
+/// A non-default gypsum thickness, in any accepted unit, carries the
+/// declared face thickness on the boundary for the conversion to derive
+/// from the loaded `Interior Wall,Standard` rows, with no synthesized
+/// material layers and no warning.
+#[test]
+fn partition_wall_mass_non_default_gypsum_carries_the_declared_thickness() {
+    // 0.25 in, expressed in each accepted unit.
+    let declarations = [
+        ("0.25", ""),
+        ("0.25", "in"),
+        ("0.25", "inch"),
+        ("0.25", "inches"),
+        ("6.35", "mm"),
+        ("0.635", "cm"),
+        ("0.00635", "m"),
+        ("0.020833333333333332", "ft"),
+    ];
+    for (text, units) in declarations {
+        let thickness = if units.is_empty() {
+            format!("<Thickness>{text}</Thickness>")
+        } else {
+            format!("<Thickness units=\"{units}\">{text}</Thickness>")
+        };
+        let building = parse_building(&multifamily_with_partition_wall_mass(&format!(
+            "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type>{thickness}\
+             </InteriorFinish></PartitionWallMass>"
+        )))
+        .unwrap_or_else(|err| panic!("the '{text} {units}' declaration parses: {err}"));
+        let wall = interior_wall(&building);
+        assert_eq!(
+            wall.lut_boundary_name.as_deref(),
+            Some("Interior Wall"),
+            "{text} {units}"
+        );
+        assert!(wall.material_layers.is_empty(), "{text} {units}");
+        match wall.partition_finish {
+            Some(PartitionWallFinish::GypsumBoard { thickness_m }) => assert!(
+                (thickness_m - 0.25 * 0.0254).abs() < 1e-9,
+                "{text} {units}: gypsum face thickness {thickness_m}"
+            ),
+            other => panic!("{text} {units}: expected a gypsum finish, got {other:?}"),
+        }
+        assert!(
+            partition_wall_warning(&building).is_none(),
+            "{text} {units}: a represented finish warns nothing"
+        );
+    }
+}
+
+/// A bare stud wall (no finish, or a zero-thickness finish of any type) is
+/// the core layer alone: the boundary carries the bare-stud finish and no
+/// synthesized layers, with no warning.
+#[test]
+fn partition_wall_mass_bare_stud_carries_the_finish() {
+    for declaration in [
+        "<PartitionWallMass><InteriorFinish><Type>none</Type></InteriorFinish></PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Type>gypsum board</Type><Thickness>0</Thickness>\
+         </InteriorFinish></PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Type>wood</Type><Thickness>0</Thickness>\
+         </InteriorFinish></PartitionWallMass>",
+    ] {
+        let building = parse_building(&multifamily_with_partition_wall_mass(declaration))
+            .unwrap_or_else(|err| panic!("the bare stud declaration parses: {err}"));
+        let wall = interior_wall(&building);
+        assert_eq!(
+            wall.lut_boundary_name.as_deref(),
+            Some("Interior Wall"),
+            "{declaration}"
+        );
+        assert!(wall.material_layers.is_empty(), "{declaration}");
+        assert_eq!(
+            wall.partition_finish,
+            Some(PartitionWallFinish::BareStud),
+            "{declaration}"
+        );
+        assert!(partition_wall_warning(&building).is_none(), "{declaration}");
+    }
+}
+
+/// A finish type HARES does not represent falls back to the shipped
+/// `Interior Wall` row and raises one warning naming the declaration and the
+/// finish.
+#[test]
+fn partition_wall_mass_unrepresented_finish_falls_back_and_warns() {
+    for finish in ["wood", "plaster", "gypsum composite board", "other"] {
+        let declaration = format!(
+            "<PartitionWallMass><InteriorFinish><Type>{finish}</Type></InteriorFinish>\
+             </PartitionWallMass>"
+        );
+        let building = parse_building(&multifamily_with_partition_wall_mass(&declaration))
+            .unwrap_or_else(|err| panic!("the '{finish}' finish parses: {err}"));
+        let wall = interior_wall(&building);
+        assert_eq!(
+            wall.lut_boundary_name.as_deref(),
+            Some("Interior Wall"),
+            "{finish}"
+        );
+        assert!(wall.material_layers.is_empty(), "{finish}");
+
+        let warning = partition_wall_warning(&building)
+            .unwrap_or_else(|| panic!("an unrepresented finish '{finish}' must warn"));
+        assert!(
+            warning.contains("PartitionWallMass") && warning.contains(finish),
+            "the warning must name PartitionWallMass and '{finish}': {warning}"
+        );
+        assert_eq!(
+            building
+                .parse_warnings
+                .iter()
+                .filter(|w| w.message.contains("PartitionWallMass"))
+                .count(),
+            1,
+            "{finish}: exactly one fallback warning"
+        );
+    }
+}
+
+/// Malformed, non-finite, negative, or unknown-unit PartitionWallMass inputs
+/// fail the parse instead of falling back to a default.
+#[test]
+fn partition_wall_mass_malformed_inputs_are_rejected() {
+    for declaration in [
+        "<PartitionWallMass><AreaFraction>half</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>-0.5</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>inf</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><AreaFraction>1e308</AreaFraction></PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness>thick</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness>-0.5</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness>nan</Thickness></InteriorFinish>\
+         </PartitionWallMass>",
+        "<PartitionWallMass><InteriorFinish><Thickness units=\"furlongs\">0.5</Thickness>\
+         </InteriorFinish></PartitionWallMass>",
+    ] {
+        let err = parse_building(&multifamily_with_partition_wall_mass(declaration))
+            .expect_err("a malformed PartitionWallMass must fail the parse");
+        assert!(
+            matches!(err, hares_input::hpxml::HpxmlError::Parse(_)),
+            "{declaration}: expected a parse error, got {err}"
+        );
+    }
 }
