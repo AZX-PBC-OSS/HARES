@@ -2436,9 +2436,9 @@ impl PyDwelling {
     /// see all viable placements.
     ///
     /// Args:
-    ///     target_kw: Desired PV capacity in kW.
-    ///     min_kw: Minimum acceptable capacity (default 2.0).
-    ///     max_kw: Maximum capacity limit (default 14.0).
+    ///     target_w: Desired PV capacity in W.
+    ///     min_w: Minimum acceptable capacity (default 0.0).
+    ///     max_w: Maximum capacity limit (default 14000.0).
     ///     diffuse_fraction: Optional annual-average DHI/GHI ratio (Kd) for
     ///         weather-aware scoring. If ``None``, uses the NREL PVWatts
     ///         empirical model. Compute with ``hares.compute_annual_diffuse_fraction()``.
@@ -2448,11 +2448,11 @@ impl PyDwelling {
     ///         falls back to the compile-time default (2.1 m²).
     ///     system_losses: Optional system losses fraction override (0–1).
     ///         When ``None``, falls back to the compile-time default (0.14).
-    ///     inverter_kw_ac: Optional inverter AC power rating (kW). When
+    ///     inverter_ac_w: Optional inverter AC power rating (W). When
     ///         ``Some``, must be paired with ``max_dc_ac_ratio`` to apply
     ///         an inverter-side DC capacity clamp (max DC = AC × ratio).
     ///     max_dc_ac_ratio: Optional maximum DC/AC oversizing ratio. When
-    ///         ``Some``, must be paired with ``inverter_kw_ac`` to apply
+    ///         ``Some``, must be paired with ``inverter_ac_w`` to apply
     ///         the inverter DC-capacity clamp. Typical residential values
     ///         are 1.1–1.3 (NREL SAM default = 1.2).
     ///     main_panel_ampacity: Optional main electrical panel ampacity (amps).
@@ -2468,7 +2468,7 @@ impl PyDwelling {
     ///         ``Some``, the provided shape is used directly and inference
     ///         is skipped. When ``None`` (default), roof shape is inferred
     ///         from building metadata.
-    #[pyo3(signature = (*, target_w, min_w=2000.0, max_w=14000.0,
+    #[pyo3(signature = (*, target_w, min_w=0.0, max_w=14000.0,
         diffuse_fraction=None, panel_watts=None, panel_area_m2=None,
         system_losses=None, inverter_ac_w=None, max_dc_ac_ratio=None,
         main_panel_ampacity=None, main_breaker_ampacity=None, roof_shape=None))]

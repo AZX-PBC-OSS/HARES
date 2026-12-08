@@ -901,7 +901,28 @@ pub fn size_pv_system(
         return Err(PvSizingError::InvalidSystemLosses { system_losses });
     }
 
-    if usable.max_capacity_w < min_w {
+    // Validate the sizing bounds before `f64::clamp`, which panics when
+    // `min_w > max_w` or when any bound is NaN. These values are caller
+    // input, so a violation is a typed error in every build profile.
+    if !target_w.is_finite()
+        || target_w <= 0.0
+        || !min_w.is_finite()
+        || min_w < 0.0
+        || !max_w.is_finite()
+        || max_w <= 0.0
+        || min_w > max_w
+    {
+        return Err(PvSizingError::InvalidSizingBounds {
+            target_w,
+            min_w,
+            max_w,
+        });
+    }
+
+    // A roof that fits zero panels must fail even when `min_w == 0.0`;
+    // otherwise it silently returns a 0-panel / 0 W result that looks like
+    // a successful sizing.
+    if usable.max_panels == 0 || usable.max_capacity_w < min_w {
         return Err(PvSizingError::InsufficientRoof {
             available_w: usable.max_capacity_w,
             min_w,
@@ -925,7 +946,7 @@ pub fn size_pv_system(
     // max_backfeed_amps = main_panel_ampacity × 1.2 − main_breaker_amps.
     // The main breaker defaults to the panel ampacity when not provided
     // (overcurrent protection sized to the busbar rating in typical
-    // residential installations). The AC-side limit is converted to DC kW
+    // residential installations). The AC-side limit is converted to DC W
     // via the DC:AC ratio and system loss factor to produce an equivalent
     // DC-side capacity cap.
     let (
@@ -944,14 +965,14 @@ pub fn size_pv_system(
 
         // DC:AC ratio for the AC→DC conversion. Uses the caller-provided
         // max_dc_ac_ratio (inverter nameplate) if available, falling back to
-        // 1.0 — no oversizing — which is conservative: it assumes each DC kW
-        // produces 1.0 AC kW and thus the electrical limit is most restrictive.
+        // 1.0 (no oversizing), which is conservative: it assumes each DC W
+        // produces 1.0 AC W and thus the electrical limit is most restrictive.
         let dc_ac_ratio = max_dc_ac_ratio.unwrap_or(1.0);
-        // Effective DC capacity after losses: DC kW × (1 − losses) = AC kW
+        // Effective DC capacity after losses: DC W × (1 − losses) = AC W
         // divided by DC:AC ratio accounts for inverter oversizing.
         let est_ac_w = clamped_w * (1.0 - system_losses) / dc_ac_ratio;
         let ac_limited_w = est_ac_w.min(max_ac_w);
-        // Convert limited AC kW back to equivalent DC kW for panelisation.
+        // Convert limited AC W back to equivalent DC W for panelisation.
         let dc_limited_w = ac_limited_w * dc_ac_ratio / (1.0 - system_losses);
         let is_binding = dc_limited_w < clamped_w - 1.0;
 
@@ -1018,7 +1039,7 @@ pub fn size_pv_system(
             pv_panel_watts = panel_watts,
             pv_panel_area_m2 = panel_area_m2,
             pv_system_losses_fraction = system_losses,
-            pv_inverter_kw_ac = inverter_ac_w,
+            pv_inverter_ac_w = inverter_ac_w,
             pv_max_dc_ac_ratio = max_dc_ac_ratio,
             pv_effective_dc_ac_ratio = effective_dc_ac_ratio,
             pv_main_panel_ampacity = main_panel_ampacity,
@@ -1302,8 +1323,17 @@ pub enum PvSizingError {
     NoRoofPlanes,
     #[error("all roof planes are north-facing or missing azimuth data")]
     AllNorthFacing,
-    #[error("roof capacity {available_w:.1} kW below minimum {min_w} kW")]
+    #[error("roof capacity {available_w:.1} W below minimum {min_w:.1} W")]
     InsufficientRoof { available_w: f64, min_w: f64 },
+    #[error(
+        "invalid PV sizing bounds: target_w={target_w} min_w={min_w} max_w={max_w} \
+         (require finite target_w > 0, finite min_w >= 0, finite max_w > 0, min_w <= max_w)"
+    )]
+    InvalidSizingBounds {
+        target_w: f64,
+        min_w: f64,
+        max_w: f64,
+    },
     #[error("main panel ampacity must be positive, got {ampacity} A")]
     InvalidMainPanelAmpacity { ampacity: u32 },
     #[error("panel_watts must be positive, got {watts}")]
@@ -1316,7 +1346,7 @@ pub enum PvSizingError {
     InvalidSystemLosses { system_losses: f64 },
     #[error("computed diffuse fraction Kd={kd:.4} out of range [0, 1]")]
     InvalidDiffuseFraction { kd: f64 },
-    #[error("computed capacity kW must be finite and non-negative, got {capacity_w}")]
+    #[error("computed capacity must be finite and non-negative, got {capacity_w} W")]
     InvalidCapacity { capacity_w: f64 },
 }
 
@@ -1877,6 +1907,97 @@ mod tests {
         };
         let result = size_pv_system(&usable, 6000.0, 2000.0, 14000.0, system_tuning());
         assert!(result.is_err());
+    }
+
+    /// A roof that fits `max_panels` panels at `panel_watts` each.
+    fn usable_roof(max_panels: u32, panel_watts: f64) -> UsableRoofArea {
+        UsableRoofArea {
+            best_plane_idx: 0,
+            usable_m2: (max_panels as f64) * 2.1,
+            max_panels,
+            max_capacity_w: (max_panels as f64) * panel_watts,
+            roof_shape: RoofShape::Gable,
+            azimuth_deg: 180.0,
+            tilt_deg: 26.0,
+        }
+    }
+
+    #[test]
+    fn size_pv_sub_2000w_targets_with_zero_floor() {
+        // Balcony / microinverter systems: a small 800 W roof sizing
+        // 400/600/800 W targets with 200 W panels and min_w = 0.0 sizes to
+        // exactly 2/3/4 panels.
+        let usable = usable_roof(4, 200.0);
+        assert!(usable.max_capacity_w < 2000.0);
+        for (target_w, expected_panels) in [(400.0, 2u32), (600.0, 3), (800.0, 4)] {
+            let result = size_pv_system(
+                &usable,
+                target_w,
+                0.0,
+                14000.0,
+                PvSystemTuning {
+                    panel_watts: Some(200),
+                    panel_area_m2: Some(1.6),
+                    ..system_tuning()
+                },
+            )
+            .expect("sub-2000 W target must size");
+            assert_eq!(result.num_panels, expected_panels);
+            assert!((result.capacity_w - target_w).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn size_pv_zero_panel_roof_with_zero_floor_errors() {
+        // min_w = 0.0 must not let a roof that fits zero panels silently
+        // succeed with 0 panels / 0 W.
+        let usable = usable_roof(0, 200.0);
+        let result = size_pv_system(&usable, 400.0, 0.0, 14000.0, system_tuning());
+        match result {
+            Err(PvSizingError::InsufficientRoof { available_w, min_w }) => {
+                assert_eq!(available_w, 0.0);
+                assert_eq!(min_w, 0.0);
+            }
+            other => panic!("expected InsufficientRoof, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn size_pv_invalid_bounds_return_typed_error() {
+        let usable = usable_roof(10, 200.0);
+        let cases = [
+            ("reversed bounds", 400.0, 1000.0, 500.0),
+            ("nan min", 400.0, f64::NAN, 14000.0),
+            ("infinite max", 400.0, 0.0, f64::INFINITY),
+            ("negative min", 400.0, -1.0, 14000.0),
+            ("zero target", 0.0, 0.0, 14000.0),
+            ("negative target", -400.0, 0.0, 14000.0),
+            ("nan target", f64::NAN, 0.0, 14000.0),
+            ("zero max", 400.0, 0.0, 0.0),
+            ("negative max", 400.0, 0.0, -14000.0),
+        ];
+        for (label, target_w, min_w, max_w) in cases {
+            let result = size_pv_system(&usable, target_w, min_w, max_w, system_tuning());
+            assert!(
+                matches!(result, Err(PvSizingError::InvalidSizingBounds { .. })),
+                "{label}: expected InvalidSizingBounds, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pv_sizing_error_messages_report_watts() {
+        let insufficient = PvSizingError::InsufficientRoof {
+            available_w: 420.0,
+            min_w: 2000.0,
+        };
+        assert!(insufficient.to_string().contains("420.0 W"));
+        assert!(insufficient.to_string().contains("2000.0 W"));
+        assert!(!insufficient.to_string().contains("kW"));
+
+        let invalid = PvSizingError::InvalidCapacity { capacity_w: 100.0 };
+        assert!(invalid.to_string().contains("100 W"));
+        assert!(!invalid.to_string().contains("kW"));
     }
 
     #[test]

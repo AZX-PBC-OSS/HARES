@@ -161,7 +161,7 @@ impl PyPvCandidate {
         self.inner.max_panels
     }
 
-    /// Maximum DC capacity in kW.
+    /// Maximum DC capacity in W.
     #[getter]
     fn max_capacity_w(&self) -> f64 {
         self.inner.max_capacity_w
@@ -191,7 +191,7 @@ impl PyPvCandidate {
 
     fn __repr__(&self) -> String {
         format!(
-            "PvCandidate(plane_idx={}, azimuth={:.0}°, tilt={:.1}°, max={:.1} kW, panels={})",
+            "PvCandidate(plane_idx={}, azimuth={:.0}°, tilt={:.1}°, max={:.1} W, panels={})",
             self.inner.plane_idx,
             self.inner.azimuth_deg,
             self.inner.tilt_deg,
@@ -274,7 +274,7 @@ impl PyPvSizingResult {
 
     fn __repr__(&self) -> String {
         let mut s = format!(
-            "PvSizingResult(capacity={:.2} kW, panels={}, azimuth={:.0}°, tilt={:.1}°, max_roof={:.1} kW",
+            "PvSizingResult(capacity={:.2} W, panels={}, azimuth={:.0}°, tilt={:.1}°, max_roof={:.1} W",
             self.inner.capacity_w,
             self.inner.num_panels,
             self.inner.array_azimuth_deg,
@@ -283,12 +283,12 @@ impl PyPvSizingResult {
         );
         if self.inner.electrical_constraint_binding {
             s.push_str(&format!(
-                ", elec_constraint=bind, max_ac={:.1} kW",
+                ", elec_constraint=bind, max_ac={:.1} W",
                 self.inner.max_ac_w.unwrap_or(0.0),
             ));
         } else if self.inner.max_ac_w.is_some() {
             s.push_str(&format!(
-                ", elec_constraint=ok, max_ac={:.1} kW",
+                ", elec_constraint=ok, max_ac={:.1} W",
                 self.inner.max_ac_w.unwrap_or(0.0),
             ));
         }
@@ -324,7 +324,7 @@ impl PyUsableRoofArea {
         self.inner.max_panels
     }
 
-    /// Maximum DC capacity in kW.
+    /// Maximum DC capacity in W.
     #[getter]
     fn max_capacity_w(&self) -> f64 {
         self.inner.max_capacity_w
@@ -350,7 +350,7 @@ impl PyUsableRoofArea {
 
     fn __repr__(&self) -> String {
         format!(
-            "UsableRoofArea(usable_m2={:.1}, max={:.1} kW, panels={}, azimuth={:.0}°, tilt={:.1}°)",
+            "UsableRoofArea(usable_m2={:.1}, max={:.1} W, panels={}, azimuth={:.0}°, tilt={:.1}°)",
             self.inner.usable_m2,
             self.inner.max_capacity_w,
             self.inner.max_panels,
@@ -582,7 +582,7 @@ pub fn enumerate_pv_candidates(
 /// Args:
 ///     usable: ``UsableRoofArea`` from ``compute_usable_area()``.
 ///     target_w: Desired PV capacity in W (SI).
-///     min_w: Minimum acceptable capacity (default 2000.0).
+///     min_w: Minimum acceptable capacity (default 0.0).
 ///     max_w: Maximum capacity limit (default 14000.0).
 ///     system_losses: Optional system losses fraction (0–1, default 0.14).
 ///     panel_watts: Optional panel wattage override (default 440 W).
@@ -605,7 +605,7 @@ pub fn enumerate_pv_candidates(
 ///     ``PvSizingResult`` on success, or ``ValueError`` if roof capacity
 ///     is below the minimum.
 #[pyfunction]
-#[pyo3(signature = (usable, *, target_w, min_w=2000.0, max_w=14000.0,
+#[pyo3(signature = (usable, *, target_w, min_w=0.0, max_w=14000.0,
     system_losses=None, panel_watts=None, panel_area_m2=None,
     inverter_ac_w=None, max_dc_ac_ratio=None, main_panel_ampacity=None,
     main_breaker_ampacity=None))]
@@ -652,7 +652,7 @@ pub fn size_pv_system(
 /// main panel rating that can support it.
 ///
 /// Args:
-///     target_ac_w: Desired AC-side PV output in kW.
+///     target_ac_w: Desired AC-side PV output in W.
 ///     main_breaker_amps: Optional main breaker ampacity. When ``None``
 ///         (default), the main breaker is assumed to match the panel
 ///         ampacity (the standard residential configuration). Override
