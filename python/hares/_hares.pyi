@@ -1378,6 +1378,10 @@ class PV:
     def sam_lut_path(self) -> str | None: ...
     @property
     def soiling(self) -> PvSoilingConfig | None: ...
+    @property
+    def inverter_capacity_w(self) -> float | None: ...
+    @property
+    def shading(self) -> dict[str, Any] | None: ...
     def __init__(
         self,
         name: str,
@@ -1387,6 +1391,8 @@ class PV:
         azimuth: float,
         sam_lut_path: str | None = ...,
         soiling: PvSoilingConfig | None = ...,
+        inverter_capacity_w: float | None = None,
+        shading: dict[str, Any] | None = None,
         der_1547: dict[str, Any] | None = ...,
     ) -> None: ...
     def __repr__(self) -> str: ...

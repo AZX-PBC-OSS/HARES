@@ -644,6 +644,13 @@ pub struct PyPv {
     pub sam_lut_path: Option<String>,
     #[pyo3(get)]
     pub soiling: Option<PyPvSoilingConfig>,
+    /// The inverter's AC rating [W]; `None` leaves the inverter at the
+    /// array's DC capacity (1:1 DC/AC ratio).
+    #[pyo3(get)]
+    pub inverter_capacity_w: Option<f64>,
+    /// The typed shading configuration, validated at construction so an
+    /// unknown key or out-of-range value fails at `PV(...)`.
+    pub shading: Option<hares_equipment::pv::PvShadingConfig>,
     /// The inverter's IEEE 1547-2018 response surface (`der_1547`): a
     /// dict with `category` ("I", "II" or "III") and optional
     /// `overrides`, deserialized into the typed settings at the
@@ -654,7 +661,7 @@ pub struct PyPv {
 #[pymethods]
 impl PyPv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, der_1547=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, shading=None, der_1547=None, **unexpected))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -663,10 +670,28 @@ impl PyPv {
         azimuth: f64,
         sam_lut_path: Option<String>,
         soiling: Option<PyPvSoilingConfig>,
+        inverter_capacity_w: Option<f64>,
+        shading: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("PV", "PvConfig", unexpected)?;
+        // The shading dict crosses the Python→JSON boundary and is
+        // validated immediately: an unknown key (rejected by serde's
+        // `deny_unknown_fields`) or an out-of-range parameter fails here,
+        // not later at `add_pv`.
+        let shading = match shading {
+            Some(obj) => {
+                let value = crate::utils::python_to_json_value(obj)?;
+                let config = serde_json::from_value::<hares_equipment::pv::PvShadingConfig>(value)
+                    .map_err(crate::py_dwelling::to_py_err_display)?;
+                config
+                    .validate()
+                    .map_err(crate::py_dwelling::to_py_err_display)?;
+                Some(config)
+            }
+            None => None,
+        };
         let der_1547 = match der_1547 {
             Some(obj) => {
                 let value = crate::utils::python_to_json_value(obj)?;
@@ -684,8 +709,25 @@ impl PyPv {
             azimuth,
             sam_lut_path,
             soiling,
+            inverter_capacity_w,
+            shading,
             der_1547,
         })
+    }
+
+    /// The resolved shading configuration as the dict it was built from,
+    /// or `None` when unshaded.
+    #[getter]
+    fn shading(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.shading
+            .as_ref()
+            .map(|config| {
+                let value = serde_json::to_value(config).map_err(|err| {
+                    PyValueError::new_err(format!("PV shading could not be serialized: {err}"))
+                })?;
+                crate::py_tariff::json_value_to_py(py, &value)
+            })
+            .transpose()
     }
 
     fn __repr__(&self) -> String {

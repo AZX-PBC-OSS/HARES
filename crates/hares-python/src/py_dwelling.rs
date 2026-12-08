@@ -575,12 +575,12 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         array_type: None,
         system_losses_fraction: None,
         inverter_efficiency: None,
-        inverter_capacity_w: None,
+        inverter_capacity_w: pv.inverter_capacity_w,
         power_factor: None,
         surface_resolution_deg: None,
         sam_lut_path: pv.sam_lut_path.clone(),
         soiling,
-        shading: None,
+        shading: pv.shading.clone(),
         arrays: None,
         der_1547: pv.der_1547.clone(),
     };
@@ -3633,7 +3633,7 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone, Timelike};
     use hares_equipment::pv::surface_id_for_orientation;
-    use hares_equipment::{EquipmentRegistry, PvConfig};
+    use hares_equipment::{EquipmentRegistry, PvConfig, PvShadingConfig};
     use hares_types::{
         EnvironmentState, GridState, PortSlots, SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
     };
@@ -4068,11 +4068,40 @@ mod tests {
             azimuth: 180.0,
             sam_lut_path: Some("/tmp/example.parquet".to_string()),
             soiling: None,
+            inverter_capacity_w: None,
+            shading: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let typed: PvConfig = config.typed().expect("typed PvConfig");
         assert_eq!(typed.sam_lut_path.as_deref(), Some("/tmp/example.parquet"));
+    }
+
+    #[test]
+    fn pypv_shading_and_inverter_capacity_round_trip_into_typed_config() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shading = PvShadingConfig::Horizon {
+            points: vec![(180.0, 30.0)],
+            sky_view_factor: None,
+            ground_view_factor: None,
+        };
+        let pv = PyPv {
+            name: "PV Shaded".to_string(),
+            capacity_w: 400.0,
+            tilt: 90.0,
+            azimuth: 180.0,
+            sam_lut_path: None,
+            soiling: None,
+            inverter_capacity_w: Some(800.0),
+            shading: Some(shading.clone()),
+            der_1547: None,
+        };
+        let config = pv_config_from_py(&pv).expect("PV config");
+        let typed: PvConfig = config.typed().expect("typed PvConfig");
+        assert_eq!(typed.inverter_capacity_w, Some(800.0));
+        assert_eq!(typed.shading.as_ref(), Some(&shading));
     }
 
     #[test]
@@ -4087,6 +4116,8 @@ mod tests {
             azimuth: 180.0,
             sam_lut_path: None,
             soiling: None,
+            inverter_capacity_w: None,
+            shading: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
@@ -4116,6 +4147,8 @@ mod tests {
                 azimuth: 180.0,
                 sam_lut_path: Some(bad_lut_path.display().to_string()),
                 soiling: None,
+                inverter_capacity_w: None,
+                shading: None,
                 der_1547: None,
             };
             let config = pv_config_from_py(&pv).expect("PV config");

@@ -555,6 +555,67 @@ class TestStandaloneSizePvSystem:
         )
         assert with_inv.capacity_w <= no_inv.capacity_w
 
+    def test_inverter_limit_below_minimum_raises(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(ValueError, match="below minimum"):
+            hares.size_pv_system(
+                usable,
+                target_w=8000.0,
+                min_w=7000.0,
+                inverter_ac_w=4000.0,
+                max_dc_ac_ratio=1.2,
+            )
+
+    def test_main_panel_limit_below_minimum_raises(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(ValueError, match="below minimum"):
+            hares.size_pv_system(
+                usable,
+                target_w=8000.0,
+                min_w=7000.0,
+                main_panel_ampacity=100,
+            )
+
+    def test_panel_rounding_can_meet_minimum_after_an_electrical_limit(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        result = hares.size_pv_system(
+            usable,
+            target_w=8000.0,
+            min_w=5600.0,
+            main_panel_ampacity=100,
+        )
+
+        # The continuous limit is about 5581 W, but sizing rounds up to whole
+        # panels. Thirteen 440 W panels satisfy the 5600 W minimum.
+        assert result.num_panels == 13
+        assert result.capacity_w == pytest.approx(5720.0)
+
+    def test_zero_inverter_capacity_does_not_return_zero_panel_success(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(ValueError, match="finite and positive"):
+            hares.size_pv_system(
+                usable,
+                target_w=400.0,
+                inverter_ac_w=0.0,
+                max_dc_ac_ratio=1.2,
+            )
+
     def test_nec_100a_panel_clamps_to_backfeed_limit(self):
         """100 A main panel → ~4.8 kW AC backfeed limit → system clamped."""
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)

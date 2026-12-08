@@ -1020,13 +1020,28 @@ pub fn size_pv_system(
         (false, None, None, true)
     };
 
+    if !clamped_w.is_finite() {
+        return Err(PvSizingError::InvalidCapacity {
+            capacity_w: clamped_w,
+        });
+    }
+
     let num_panels = ((clamped_w / panel_watts as f64).ceil() as u32).min(usable.max_panels);
     let capacity_w = (num_panels as f64) * (panel_watts as f64);
     let collector_area_m2 = (num_panels as f64) * panel_area_m2;
 
-    // Invariant: computed capacity must be finite and non-negative.
-    if !capacity_w.is_finite() || capacity_w < 0.0 {
+    // A positive sizing target must not silently produce a zero-panel
+    // success when downstream constraints leave no feasible capacity.
+    if !capacity_w.is_finite() || capacity_w <= 0.0 {
         return Err(PvSizingError::InvalidCapacity { capacity_w });
+    }
+    // Judge the minimum against the panelized result: rounding up to a whole
+    // panel can satisfy it even when the continuous constrained value cannot.
+    if capacity_w < min_w {
+        return Err(PvSizingError::InsufficientConstrainedCapacity {
+            available_w: capacity_w,
+            min_w,
+        });
     }
 
     #[cfg(feature = "observe")]
@@ -1326,6 +1341,11 @@ pub enum PvSizingError {
     #[error("roof capacity {available_w:.1} W below minimum {min_w:.1} W")]
     InsufficientRoof { available_w: f64, min_w: f64 },
     #[error(
+        "available PV capacity {available_w:.1} W after inverter and electrical constraints \
+         is below minimum {min_w:.1} W"
+    )]
+    InsufficientConstrainedCapacity { available_w: f64, min_w: f64 },
+    #[error(
         "invalid PV sizing bounds: target_w={target_w} min_w={min_w} max_w={max_w} \
          (require finite target_w > 0, finite min_w >= 0, finite max_w > 0, min_w <= max_w)"
     )]
@@ -1346,7 +1366,7 @@ pub enum PvSizingError {
     InvalidSystemLosses { system_losses: f64 },
     #[error("computed diffuse fraction Kd={kd:.4} out of range [0, 1]")]
     InvalidDiffuseFraction { kd: f64 },
-    #[error("computed capacity must be finite and non-negative, got {capacity_w} W")]
+    #[error("computed capacity must be finite and positive, got {capacity_w} W")]
     InvalidCapacity { capacity_w: f64 },
 }
 

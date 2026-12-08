@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import hares
 import hares._hares as _hares
 
@@ -118,6 +120,165 @@ class TestBatteryInterface:
     def test_repr_is_non_empty_string(self) -> None:
         b = hares.Battery(name="b", capacity_j=18000000)
         assert isinstance(repr(b), str) and repr(b)
+
+
+# ---------------------------------------------------------------------------
+# Spot-check: PV interface
+# ---------------------------------------------------------------------------
+
+
+class TestPvInterface:
+    def test_inverter_capacity_and_shading_default_to_none(self) -> None:
+        pv = hares.PV(name="pv", capacity_w=4000, tilt=30.0, azimuth=180.0)
+        assert pv.inverter_capacity_w is None
+        assert pv.shading is None
+
+    def test_inverter_capacity_round_trips(self) -> None:
+        pv = hares.PV(
+            name="pv",
+            capacity_w=400.0,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_w=800.0,
+        )
+        assert pv.inverter_capacity_w == 800.0
+
+    @pytest.mark.parametrize(
+        ("shading", "expected"),
+        [
+            ({"model": "none"}, {"model": "none"}),
+            (
+                {"model": "fixed", "annual_fraction": 0.15},
+                {"model": "fixed", "annual_fraction": 0.15},
+            ),
+            (
+                {"model": "monthly", "fractions": [0.1] * 12},
+                {"model": "monthly", "fractions": [0.1] * 12},
+            ),
+            (
+                {
+                    "model": "obstruction",
+                    "azimuth_deg": 90.0,
+                    "elevation_deg": 20.0,
+                    "width_deg": 60.0,
+                },
+                {
+                    "model": "obstruction",
+                    "azimuth_deg": 90.0,
+                    "elevation_deg": 20.0,
+                    "width_deg": 60.0,
+                },
+            ),
+            (
+                {"model": "horizon", "points": [[180.0, 30.0]]},
+                {"model": "horizon", "points": [[180.0, 30.0]]},
+            ),
+        ],
+        ids=["none", "fixed", "monthly", "obstruction", "horizon"],
+    )
+    def test_shading_variants_round_trip(
+        self, shading: dict[str, object], expected: dict[str, object]
+    ) -> None:
+        pv = hares.PV(
+            name="pv",
+            capacity_w=4000,
+            tilt=30.0,
+            azimuth=180.0,
+            shading=shading,
+        )
+        assert pv.shading == expected
+
+    def test_geometric_view_factor_overrides_round_trip(self) -> None:
+        pv = hares.PV(
+            name="pv",
+            capacity_w=4000,
+            tilt=90.0,
+            azimuth=180.0,
+            shading={
+                "model": "horizon",
+                "points": [[180.0, 30.0]],
+                "sky_view_factor": 0.5,
+                "ground_view_factor": 0.25,
+            },
+        )
+        assert pv.shading == {
+            "model": "horizon",
+            "points": [[180.0, 30.0]],
+            "sky_view_factor": 0.5,
+            "ground_view_factor": 0.25,
+        }
+
+    def test_new_fields_are_read_only_and_shading_getter_returns_a_copy(self) -> None:
+        pv = hares.PV(
+            name="pv",
+            capacity_w=400.0,
+            tilt=90.0,
+            azimuth=180.0,
+            inverter_capacity_w=800.0,
+            shading={"model": "horizon", "points": [[180.0, 30.0]]},
+        )
+
+        with pytest.raises(AttributeError):
+            pv.inverter_capacity_w = 1600.0  # pyright: ignore[reportAttributeAccessIssue]  # verify read-only runtime contract
+        with pytest.raises(AttributeError):
+            pv.shading = {"model": "none"}  # pyright: ignore[reportAttributeAccessIssue]  # verify read-only runtime contract
+
+        shading = pv.shading
+        assert shading is not None
+        points = shading["points"]
+        assert isinstance(points, list)
+        point = points[0]
+        assert isinstance(point, list)
+        point[1] = 45.0
+        assert pv.shading == {"model": "horizon", "points": [[180.0, 30.0]]}
+
+    @pytest.mark.parametrize(
+        "shading",
+        [
+            {"model": "none", "extra": 1},
+            {"model": "dormer"},
+            {"model": "fixed", "annual_fraction": 1.5},
+            {"model": "fixed", "annual_fraction": float("nan")},
+            {"model": "monthly", "fractions": [0.0] * 11},
+            {
+                "model": "obstruction",
+                "azimuth_deg": 400.0,
+                "elevation_deg": 20.0,
+                "width_deg": 60.0,
+            },
+            {
+                "model": "obstruction",
+                "azimuth_deg": 90.0,
+                "elevation_deg": 20.0,
+                "width_deg": 60.0,
+                "sky_view_factor": 1.5,
+            },
+            {"model": "horizon", "points": []},
+            {"model": "horizon", "points": [[90.0, 10.0], [45.0, 20.0]]},
+        ],
+        ids=[
+            "unknown-key",
+            "unknown-model",
+            "fraction-out-of-range",
+            "fraction-non-finite",
+            "monthly-length",
+            "azimuth-out-of-range",
+            "view-factor-out-of-range",
+            "empty-points",
+            "unsorted-points",
+        ],
+    )
+    def test_invalid_shading_raises_value_error_at_construction(
+        self, shading: dict[str, object]
+    ) -> None:
+        with pytest.raises(ValueError):
+            hares.PV(
+                name="pv",
+                capacity_w=4000,
+                tilt=30.0,
+                azimuth=180.0,
+                shading=shading,
+            )
 
 
 # ---------------------------------------------------------------------------

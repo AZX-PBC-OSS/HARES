@@ -1192,3 +1192,102 @@ class TestPvSoilingConfig:
                 break
         else:
             pytest.fail("SoiledPV not found in equipment list")
+
+
+class TestPvShadingComposition:
+    """Typed PV shading, DC:AC warning, and sub-2 kW sizing through a Dwelling."""
+
+    @staticmethod
+    def _irradiance(dw, name):
+        for eq in dw.equipment():
+            if eq.name == name:
+                return eq.telemetry()["irradiance_w_m2"]
+        raise AssertionError(f"{name} not found in {dw.equipment_names()}")
+
+    @staticmethod
+    def _panel(name, tilt, azimuth, shading=None):
+        from hares import PV
+
+        return PV(
+            name,
+            capacity_w=400.0,
+            tilt=tilt,
+            azimuth=azimuth,
+            inverter_capacity_w=800.0,
+            shading=shading,
+        )
+
+    def test_sized_shaded_pv_blocks_the_beam_and_keeps_diffuse_production(self):
+        import numpy as np
+
+        # 06:00 local on a July day in Denver: the sun sits below a 30 degree
+        # horizon while the injected beam is nonzero.
+        dw = make_dwelling(
+            duration_s=3600,
+            time_res_s=3600,
+            start_time="2019-07-15T06:00:00",
+        )
+
+        # Sub-2,000 W sizing with the default min_w=0.0.
+        sized = dw.estimate_pv_capacity(
+            target_w=400.0, panel_watts=200, panel_area_m2=1.6
+        )
+        assert sized.capacity_w == pytest.approx(400.0)
+        assert sized.num_panels == 2
+
+        envelope = set(dw.surface_ids())
+        tilt = sized.array_tilt_deg
+        azimuth = sized.array_azimuth_deg
+        horizon = {"model": "horizon", "points": [[180.0, 30.0]]}
+        dw.add_pv(self._panel("PV Unshaded", tilt, azimuth))
+        dw.add_pv(self._panel("PV Horizon", tilt, azimuth, shading=horizon))
+        dw.add_pv(
+            self._panel(
+                "PV Horizon Full View",
+                tilt,
+                azimuth,
+                shading={
+                    **horizon,
+                    "sky_view_factor": 1.0,
+                    "ground_view_factor": 1.0,
+                },
+            )
+        )
+
+        ratio_warnings = [w for w in dw.take_warnings() if "DC/AC ratio" in w]
+        assert len(ratio_warnings) == 3, ratio_warnings
+        assert all("0.50" in warning for warning in ratio_warnings), ratio_warnings
+
+        pv_surfaces = set(dw.surface_ids()) - envelope
+        assert pv_surfaces, "the added panels must register an irradiance surface"
+        data = {}
+        for sid in dw.surface_ids():
+            if sid in pv_surfaces:
+                data[int(sid)] = {
+                    "direct": np.full(1, 500.0),
+                    "diffuse": np.full(1, 120.0),
+                    "reflected": np.full(1, 40.0),
+                    "aoi": np.zeros(1),
+                }
+            else:
+                data[int(sid)] = {
+                    "direct": np.zeros(1),
+                    "diffuse": np.zeros(1),
+                    "reflected": np.zeros(1),
+                    "aoi": np.zeros(1),
+                }
+        dw.set_solar_override(data)
+        dw.step()
+
+        unshaded = self._irradiance(dw, "PV Unshaded")
+        horizon_default = self._irradiance(dw, "PV Horizon")
+        horizon_full_view = self._irradiance(dw, "PV Horizon Full View")
+
+        # The unshaded array sees the whole 500 + 120 + 40 W/m2.
+        assert unshaded == pytest.approx(660.0)
+        # Explicit unit view factors isolate beam blocking: only the beam is
+        # lost, leaving the full diffuse plus ground-reflected irradiance.
+        assert horizon_full_view == pytest.approx(160.0)
+        # The derived Dozier-Frew sky view additionally attenuates the diffuse
+        # component, while every shaded array still produces above zero.
+        assert 0.0 < horizon_default < horizon_full_view < unshaded
