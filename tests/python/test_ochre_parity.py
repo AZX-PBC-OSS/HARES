@@ -372,7 +372,7 @@ def test_parity(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 28.070 kWh against OCHRE's 30.997 kWh (-9.4%). The
+# - HVAC Heating: HARES 32.434 kWh against OCHRE's 30.997 kWh (+4.6%). The
 #   defrost penalty is applied by one model (the discrete cycle resolves
 #   the continuous average into events, and the defrost draw replaces the
 #   heating draw during the events instead of stacking under it), and the

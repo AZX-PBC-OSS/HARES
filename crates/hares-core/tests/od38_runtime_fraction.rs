@@ -5,7 +5,7 @@
 //! `base.xml` (the gas furnace and the central AC sharing the conditioned
 //! zone, heating setpoint 20 C, cooling setpoint 25.56 C lowered to 24.0 C by
 //! override so the hot window's peak reliably crosses the AC's band top,
-//! Denver TMY3) runs in January (the furnace's class) and July (the AC's
+//! its TMY3 weather) runs in January (the furnace's class) and July (the AC's
 //! class) at 60 s (the cycling path: the thermostat FSM's band-relative
 //! runtime fraction), 900 s and 3600 s (the ideal path: the solver's
 //! capacity). Before the fix a

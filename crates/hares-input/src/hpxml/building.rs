@@ -1603,7 +1603,7 @@ fn parse_boundaries(
     }
 
     // A door attached to an adiabatic party wall (both its sides naming the
-    // same modelled zone) is skipped: EnergyPlus prohibits subsurfaces on
+    // same zone) is skipped: EnergyPlus prohibits subsurfaces on
     // adiabatic surfaces (SurfaceGeometry.cc:5246, 5661), and OS-HPXML v1.12.0
     // (hpxml.rb delete_adiabatic_subsurfaces, :1995-2008) and OCHRE
     // (hpxml.py:109-133) drop such subsurfaces before parent area

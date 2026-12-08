@@ -932,7 +932,8 @@ pub struct BoundaryDiagnostic {
     pub ua_w_per_k: f64,
     /// Total thermal resistance including film [m²·K/W].
     pub r_total_m2_k_w: f64,
-    /// Total thermal capacitance of all layer nodes [J/K].
+    /// Full-stack thermal capacitance [J/K]. For a same-zone fin this
+    /// includes the layers outside the zero-flux cut as well as the wired fin.
     pub capacitance_j_k: f64,
     /// Number of RC nodes created for this boundary.
     pub n_rc_nodes: usize,
@@ -1523,6 +1524,13 @@ pub fn assemble_building_rc(
             .filter(|l| l.conductivity_w_m_k > 0.0 && l.thickness_m > 0.0)
             .collect();
 
+        if same_zone && !bd.material_layers.is_empty() && valid_layers.is_empty() {
+            return Err(format!(
+                "boundary {bd_idx}: same-zone material-layer definitions contain no usable \
+                 layer; no layer has positive conductivity and thickness"
+            ));
+        }
+
         if !valid_layers.is_empty() {
             let nodes_before = graph.next_layer_id;
             let built = graph
@@ -2076,14 +2084,19 @@ pub fn assemble_building_rc(
         }
     }
 
-    // Only check when boundaries carry explicit material-layer definitions.
-    // Fallback-R-only networks (no material layers, empty precomputed_rc)
-    // legitimately produce zero boundary capacitance nodes (the single
-    // resistance path is intentional. Zero density or specific_heat layers
-    // are reachable user input, so the violation is a typed error in every
-    // build profile.
-    let has_material_layers = boundaries.iter().any(|b| !b.material_layers.is_empty());
-    if has_material_layers {
+    // Fallback-R-only networks and same-zone fins cut from valid material
+    // layers legitimately produce zero boundary capacitance nodes. A
+    // two-faced material definition must not disappear into that same empty
+    // state. Zero density or specific_heat layers are reachable user input,
+    // so the violation is a typed error in every build profile.
+    let has_two_faced_material_layers = boundaries.iter().any(|b| {
+        !b.material_layers.is_empty()
+            && !matches!(
+                b.exterior,
+                ExteriorTarget::Zone(idx) if idx == b.interior_zone_idx
+            )
+    });
+    if has_two_faced_material_layers {
         let has_cap_node = boundary_diagnostics.iter().any(|d| d.n_rc_nodes > 0);
         if !has_cap_node {
             return Err(
@@ -4729,19 +4742,10 @@ mod tests {
             2.5,
         );
 
-        let capacitive_exterior = make_precomputed_boundary(
-            20.0,
-            0,
-            ExteriorTarget::Outdoor,
-            vec![PrecomputedRCLayer {
-                resistance_m2_k_w: 1.0,
-                capacitance_kj_m2_k: 1.0,
-            }],
-            2.5,
-        );
+        let fallback_exterior = make_boundary(20.0, 0, ExteriorTarget::Outdoor, Vec::new(), 2.5);
         for boundary in [material, precomputed] {
             let (_, diagnostics) = assemble_building_rc(
-                &[boundary, capacitive_exterior.clone()],
+                &[boundary, fallback_exterior.clone()],
                 1,
                 &caps,
                 InteriorLwrMethod::ScriptF,
@@ -5373,10 +5377,18 @@ mod tests {
             }],
             2.5,
         );
+        let no_usable_material = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Zone(0),
+            vec![make_layer(0.1, 0.0, 50.0, 900.0, 0.0)],
+            2.5,
+        );
 
         for (boundary, expected) in [
             (material, "finite and non-negative"),
             (precomputed, "underdetermined"),
+            (no_usable_material.clone(), "material-layer definitions"),
         ] {
             let Err(err) =
                 assemble_building_rc(&[boundary], 1, &[100_000.0], InteriorLwrMethod::ScriptF)
@@ -5388,6 +5400,27 @@ mod tests {
                 "the assembly preserves the cut planner's error: {err}"
             );
         }
+
+        let capacitive_exterior = make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 1.0,
+            }],
+            2.5,
+        );
+        let result = assemble_building_rc(
+            &[no_usable_material, capacitive_exterior],
+            1,
+            &[100_000.0],
+            InteriorLwrMethod::ScriptF,
+        );
+        assert!(
+            result.is_err(),
+            "another boundary's capacitor must not excuse a same-zone stack with no usable layer"
+        );
     }
 
     #[test]
@@ -5693,7 +5726,7 @@ mod tests {
         let area = 100.0;
         // The ASHRAE Simple vertical-surface interior film resistance
         // (1 / 3.076 W/(m2*K)), the same-zone boundary's production film.
-        let r_film = 0.325;
+        let r_film = 1.0 / 3.076;
         for (name, layers) in same_zone_constructions() {
             let precomputed: Vec<PrecomputedRCLayer> = layers
                 .iter()
