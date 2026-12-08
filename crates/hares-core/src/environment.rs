@@ -1122,6 +1122,11 @@ pub struct EnvironmentManager {
     /// computed each step, and only theirs.
     ambient_locations: Vec<AmbientLocation>,
     surfaces: Vec<SurfaceGeometry>,
+    /// The number of envelope surfaces `surfaces` holds first, fixed at
+    /// construction. PV orientation surfaces registered later append after
+    /// this prefix, so the reconciliation that drops a removed panel's
+    /// surface only ever touches the suffix and never an envelope surface.
+    envelope_surface_count: usize,
     /// The declared grid service state: the baseline voltage and both the
     /// instantaneous and nominal frequency the environment publishes when
     /// no runtime override is active. A runtime override replaces the
@@ -1403,6 +1408,7 @@ impl EnvironmentManager {
             .conditioned_zone_index()?
             .map(|idx| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
         let surfaces = build_surface_geometry(building)?;
+        let envelope_surface_count = surfaces.len();
         // The blueprint's per-surface irradiance table: built on the
         // blueprint's first build from its surfaces and its forcing table
         // (the same functions of the same inputs the per-step computation
@@ -1492,6 +1498,7 @@ impl EnvironmentManager {
             conditioned_zone,
             ambient_locations: Vec::new(),
             surfaces,
+            envelope_surface_count,
             unavailable_flags,
             base_grid,
             grid_override: None,
@@ -1593,6 +1600,85 @@ impl EnvironmentManager {
             Some(data) => check_override_carries(data, surface_id),
             None => Ok(()),
         }
+    }
+
+    /// Drop the PV orientation surfaces no live panel reads. The envelope
+    /// surfaces, the prefix fixed at construction, are never removed; only
+    /// the PV surfaces appended by [`Self::register_pv_surface`] are
+    /// candidates, so a removed or reoriented panel leaves no stale surface
+    /// behind while an orientation another live panel still reads stays.
+    /// Called after a roster change commits, so a rejected change leaves the
+    /// registered surfaces as they were.
+    pub fn retain_pv_surfaces(&mut self, required: &[u32]) {
+        let envelope_count = self.envelope_surface_count;
+        let stale: Vec<u32> = self.surfaces[envelope_count..]
+            .iter()
+            .map(|surface| surface.surface_id)
+            .filter(|id| !required.contains(id))
+            .collect();
+        if !stale.is_empty() {
+            self.surfaces
+                .retain(|surface| !stale.contains(&surface.surface_id));
+        }
+        self.pv_surface_ids.retain(|id| required.contains(id));
+    }
+
+    /// Derive the roof shading coverage the PV attachments imply: each
+    /// `(roof surface ID, capacity watts)` pair contributes its collector
+    /// area over the roof's area, summed per roof.
+    ///
+    /// The surface ID is the roof boundary's registered envelope surface
+    /// (the ID assembly registers, equal to its boundary index); an ID
+    /// beyond the envelope prefix is not a roof and is ignored.
+    fn derive_pv_roof_coverage(
+        &self,
+        attachments: &[(u32, f64)],
+    ) -> std::collections::HashMap<u32, f64> {
+        let mut coverage = std::collections::HashMap::new();
+        for &(surface_id, capacity_w) in attachments {
+            let idx = surface_id as usize;
+            if idx >= self.envelope_surface_count {
+                continue;
+            }
+            let Some(roof_area) = self.surfaces.get(idx).map(|geom| geom.area_m2) else {
+                continue;
+            };
+            if !(roof_area.is_finite() && roof_area > 0.0) {
+                continue;
+            }
+            *coverage.entry(surface_id).or_default() +=
+                capacity_w * crate::COLLECTOR_AREA_PER_W / roof_area;
+        }
+        coverage
+    }
+
+    /// Reject a prospective roster whose panels put more collector area on
+    /// a roof than the roof has. Runs during roster planning, before commit,
+    /// so the error leaves both the equipment and its current shading intact.
+    pub(crate) fn validate_pv_roof_coverage(
+        &self,
+        attachments: &[(u32, f64)],
+    ) -> Result<(), HaresError> {
+        for (surface_id, coverage) in self.derive_pv_roof_coverage(attachments) {
+            if coverage > 1.0 {
+                return Err(HaresError::Dwelling(format!(
+                    "PV roof surface {surface_id} carries collector area above its area: \
+                     the summed coverage is {coverage}; the arrays cannot shade more \
+                     surface than the roof has"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the roof shading coverage with the one the live PV
+    /// attachments imply. A roof whose last attached panel leaves drops out,
+    /// and a resized panel's old coverage leaves with it, so the environment
+    /// never shades a roof for equipment the roster no longer carries.
+    /// Called after roster planning accepts the coverage and the change
+    /// commits, so a rejected change leaves the coverage as it was.
+    pub fn reconcile_pv_roof_coverage(&mut self, attachments: &[(u32, f64)]) {
+        self.pv_roof_coverage = self.derive_pv_roof_coverage(attachments);
     }
 
     /// Record the fraction of a roof surface covered by PV panels.
@@ -5004,6 +5090,71 @@ mod tests {
         assert_eq!(env.surface_count(), initial_count + 1);
         env.register_pv_surface(pv_surface(999_999)).unwrap();
         assert_eq!(env.surface_count(), initial_count + 1);
+    }
+
+    #[test]
+    fn retain_pv_surfaces_drops_only_unreferenced_pv_surfaces() {
+        let mut env = manager();
+        let envelope_ids: Vec<u32> = env
+            .surface_geometry()
+            .iter()
+            .map(|s| s.surface_id)
+            .collect();
+        env.register_pv_surface(pv_surface(999_999)).unwrap();
+        env.register_pv_surface(pv_surface(888_888)).unwrap();
+        assert_eq!(env.surface_count(), envelope_ids.len() + 2);
+
+        // Only the still-referenced orientation survives; the envelope
+        // surfaces are untouched.
+        env.retain_pv_surfaces(&[888_888]);
+        let ids: Vec<u32> = env
+            .surface_geometry()
+            .iter()
+            .map(|s| s.surface_id)
+            .collect();
+        assert_eq!(ids.len(), envelope_ids.len() + 1);
+        assert!(ids.starts_with(&envelope_ids));
+        assert!(ids.contains(&888_888));
+        assert!(!ids.contains(&999_999));
+    }
+
+    #[test]
+    fn retain_pv_surfaces_keeps_an_envelope_surface_a_panel_reused() {
+        let mut env = manager();
+        let envelope_count = env.surface_count();
+        // A flat panel's quantised orientation id can coincide with an
+        // envelope boundary id; the registration dedups the geometry.
+        let envelope_id = env.surface_geometry()[0].surface_id;
+        env.register_pv_surface(pv_surface(envelope_id)).unwrap();
+        assert_eq!(env.surface_count(), envelope_count);
+
+        // Dropping every orientation must not remove the envelope surface.
+        env.retain_pv_surfaces(&[]);
+        assert_eq!(env.surface_count(), envelope_count);
+        assert_eq!(env.surface_geometry()[0].surface_id, envelope_id);
+    }
+
+    #[test]
+    fn reconcile_pv_roof_coverage_sums_per_surface_and_ignores_non_envelope_ids() {
+        let mut env = manager();
+        let roof_id = env.surface_geometry()[0].surface_id;
+        let roof_area = env.surface_geometry()[0].area_m2;
+
+        // Two panels on one envelope surface sum their collector area; an id
+        // beyond the envelope prefix is not a surface and contributes nothing.
+        env.reconcile_pv_roof_coverage(&[(roof_id, 4000.0), (roof_id, 1500.0), (999_999, 1000.0)]);
+        let expected = (4000.0 + 1500.0) * crate::COLLECTOR_AREA_PER_W / roof_area;
+        assert_eq!(env.pv_roof_coverage(roof_id), Some(expected));
+        assert_eq!(env.pv_roof_coverage(999_999), None);
+
+        // A resized panel replaces the old coverage, not adds to it.
+        env.reconcile_pv_roof_coverage(&[(roof_id, 1000.0)]);
+        let resized = 1000.0 * crate::COLLECTOR_AREA_PER_W / roof_area;
+        assert_eq!(env.pv_roof_coverage(roof_id), Some(resized));
+
+        // No attachments leaves no roof shaded.
+        env.reconcile_pv_roof_coverage(&[]);
+        assert_eq!(env.pv_roof_coverage(roof_id), None);
     }
 
     fn dark(surface_id: u32) -> SurfaceIrradiance {

@@ -604,11 +604,13 @@ fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
     let cfg = EvConfig {
         equipment_id: None,
         capacity_j,
-        charging_level: None,
+        charging_level: ev
+            .charging_level
+            .map(|lvl| hares_types::ChargingLevel::from(lvl).to_string()),
         max_charging_power_w,
         charging_efficiency: None,
-        l1_current_a: None,
-        l1_voltage_v: None,
+        l1_current_a: ev.l1_current_a,
+        l1_voltage_v: ev.l1_voltage_v,
         soc_max: None,
         initial_soc: ev.initial_soc,
         battery_temp_c: ev.battery_temp_c,
@@ -1757,88 +1759,17 @@ impl PyDwelling {
     }
 
     pub fn add_battery(&mut self, battery: &PyBattery) -> PyResult<()> {
-        let config = battery_config_from_py(battery)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-
-        let mut eq = self
-            .equipment_registry
-            .create("Battery", config.clone())
-            .map_err(to_py_err)?;
-
         let mut dwelling = self.acquire()?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
-
-        // Set LUTs after init -- init may reset internal state
-        if let Some(ref lut) = battery.charging_curve_lut {
-            eq.set_charging_curve_lut(Some(lut.clone()))
-                .map_err(to_py_err)?;
-        }
-        if let Some(ref table) = battery.ocv_table {
-            eq.set_ocv_table(table.clone()).map_err(to_py_err)?;
-        }
-        if let Some(ref table) = battery.u_neg_table {
-            eq.set_u_neg_table(table.clone()).map_err(to_py_err)?;
-        }
-
+        let eq = self.prepare_battery(battery, &dwelling)?;
         dwelling.add_equipment(eq).map_err(to_py_err)?;
         Ok(())
     }
 
     pub fn add_pv(&mut self, pv: &PyPv) -> PyResult<()> {
-        let config = pv_config_from_py(pv)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-
-        let mut eq = self
-            .equipment_registry
-            .create("PV", config.clone())
-            .map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        let orientations = config
-            .require_typed::<hares_equipment::PvConfig>("PV")
-            .and_then(|typed| typed.array_orientations(&pv.name))
-            .map_err(to_py_err)?;
-
-        // PV init() validates that a SurfaceIrradiance entry exists for each
-        // array. The environment computes real irradiance during simulation;
-        // inject a placeholder so init() succeeds.
-        let mut init_env = dwelling.latest_env().clone();
-        for orientation in &orientations {
-            dwelling
-                .environment
-                .check_pv_surface(orientation.surface_id)
-                .map_err(to_py_err)?;
-            if !init_env
-                .weather
-                .solar_irradiance
-                .iter()
-                .any(|s| s.surface_id == orientation.surface_id)
-            {
-                init_env.weather.solar_irradiance.push(SurfaceIrradiance {
-                    surface_id: orientation.surface_id,
-                    direct_w_m2: 0.0,
-                    diffuse_w_m2: 0.0,
-                    reflected_w_m2: 0.0,
-                    angle_of_incidence_rad: 0.0,
-                });
-            }
-        }
-        eq.init(&config, &init_env).map_err(to_py_err)?;
-
+        let (eq, orientations) = self.prepare_pv(pv, &dwelling)?;
         dwelling.add_equipment(eq).map_err(to_py_err)?;
-        // Only an accepted panel registers its orientations, so that Perez
-        // irradiance is computed for them during simulation.
-        for orientation in orientations {
-            dwelling
-                .environment
-                .register_pv_surface(SurfaceGeometry {
-                    surface_id: orientation.surface_id,
-                    azimuth_deg: orientation.azimuth_deg,
-                    tilt_deg: orientation.tilt_deg,
-                    area_m2: 1.0,
-                    omni_directional: false,
-                })
-                .map_err(to_py_err)?;
-        }
+        register_pv_orientations(&mut dwelling, orientations)?;
         Ok(())
     }
 
@@ -1846,24 +1777,8 @@ impl PyDwelling {
     /// joins with the EV; drivers and battery managers already attached to
     /// other equipment keep their state.
     pub fn add_ev(&mut self, ev: &PyEv) -> PyResult<()> {
-        let config = ev_config_from_py(ev)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-
-        let mut eq = self
-            .equipment_registry
-            .create("EV", config.clone())
-            .map_err(to_py_err)?;
-
         let mut dwelling = self.acquire()?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
-
-        // Set LUT after init -- init_from_config resets charging_curve_lut to None
-        if let Some(ref lut) = ev.charging_curve_lut {
-            eq.set_charging_curve_lut(Some(lut.clone()))
-                .map_err(to_py_err)?;
-        }
-
-        // Joins with the driver actor its seed builds.
+        let eq = self.prepare_ev(ev, &dwelling)?;
         dwelling.add_equipment(eq).map_err(to_py_err)?;
         Ok(())
     }
@@ -1875,17 +1790,14 @@ impl PyDwelling {
         seed: u64,
     ) -> PyResult<()> {
         use hares_core::actors::ev_driver::EvDriverActor;
-        use hares_equipment::ev::catalog::{EvArchetypeId, L1_CAP_W, VehicleId};
+        use hares_equipment::ev::catalog::{EvArchetypeId, VehicleId};
 
         let rust_vid: VehicleId = vehicle_id.into();
         let rust_aid: EvArchetypeId = archetype_id.into();
         let spec = rust_vid.spec();
         let preset = rust_aid.preset();
 
-        let max_power_w = match preset.charging_level {
-            hares_types::ChargingLevel::L1 => spec.charger_power_w().min(L1_CAP_W),
-            hares_types::ChargingLevel::L2 => spec.charger_power_w(),
-        };
+        let max_power_w = preset.effective_charging_power_w(spec);
 
         let config = EquipmentConfig::from_typed(
             spec.label.to_string(),
@@ -1893,10 +1805,7 @@ impl PyDwelling {
             EvConfig {
                 equipment_id: None,
                 capacity_j: spec.capacity_j(),
-                charging_level: Some(match preset.charging_level {
-                    hares_types::ChargingLevel::L1 => "L1".to_string(),
-                    hares_types::ChargingLevel::L2 => "L2".to_string(),
-                }),
+                charging_level: Some(preset.charging_level.to_string()),
                 max_charging_power_w: max_power_w,
                 charging_efficiency: None,
                 l1_current_a: None,
@@ -1975,14 +1884,8 @@ impl PyDwelling {
     }
 
     pub fn add_protocol_bridge(&mut self, bridge: &PyProtocolBridge) -> PyResult<()> {
-        let config = protocol_bridge_config_from_py(bridge)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-        let mut eq = self
-            .equipment_registry
-            .create("Protocol Bridge", config.clone())
-            .map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        let eq = self.prepare_protocol_bridge(bridge, &dwelling)?;
         dwelling.add_equipment(eq).map_err(to_py_err)?;
         Ok(())
     }
@@ -2005,7 +1908,7 @@ impl PyDwelling {
             .map_err(to_py_err)
     }
 
-    /// Replace equipment by name with a new equipment config object (Battery, PV, or EV).
+    /// Replace equipment by name with a new equipment config object (Battery, PV, EV, or ProtocolBridge).
     ///
     /// Actors bound to the replaced name stay and drive the replacement
     /// when it keeps that name and accepts their signals; they are removed
@@ -2022,11 +1925,12 @@ impl PyDwelling {
         name: String,
         equipment: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let new_eq = self.py_any_to_equipment(equipment)?;
         let mut dwelling = self.acquire()?;
+        let prepared = self.prepare_equipment(equipment, &dwelling)?;
         dwelling
-            .replace_equipment(&name, new_eq)
+            .replace_equipment(&name, prepared.equipment)
             .map_err(to_py_err)?;
+        register_pv_orientations(&mut dwelling, prepared.pv_orientations)?;
         Ok(())
     }
 
@@ -3018,57 +2922,201 @@ impl PyDwelling {
             .map(hares_types::ThermostatBandClass::range_c))
     }
 
-    /// Convert a Python equipment config object (Battery, PV, or EV) to a boxed Equipment.
-    fn py_any_to_equipment(
+    /// Build, initialize, and apply the configured LUTs of a battery. The
+    /// caller holds the dwelling guard, so the construction and the roster
+    /// change it precedes are one atomic step.
+    ///
+    /// `init` runs before any LUT is set because it resets the model's
+    /// internal state, and the LUT write must land after that reset.
+    fn prepare_battery(
+        &self,
+        battery: &PyBattery,
+        dwelling: &Dwelling,
+    ) -> PyResult<Box<dyn hares_equipment::Equipment>> {
+        let config = battery_config_from_py(battery)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let mut eq = self
+            .equipment_registry
+            .create("Battery", config.clone())
+            .map_err(to_py_err)?;
+        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        if let Some(ref lut) = battery.charging_curve_lut {
+            eq.set_charging_curve_lut(Some(lut.clone()))
+                .map_err(to_py_err)?;
+        }
+        if let Some(ref table) = battery.ocv_table {
+            eq.set_ocv_table(table.clone()).map_err(to_py_err)?;
+        }
+        if let Some(ref table) = battery.u_neg_table {
+            eq.set_u_neg_table(table.clone()).map_err(to_py_err)?;
+        }
+        Ok(eq)
+    }
+
+    /// Build and initialize a PV panel, returning it with the orientations
+    /// whose irradiance surfaces register once the panel is accepted. The
+    /// caller holds the dwelling guard, so the preflight, init, roster
+    /// change, and surface registration are one atomic step.
+    ///
+    /// PV init requires an irradiance entry per array. The environment
+    /// computes real irradiance during simulation, so a zero placeholder
+    /// stands in here; the surface preflight runs first so a panel the
+    /// dwelling would refuse never reaches init or the roster.
+    fn prepare_pv(
+        &self,
+        pv: &PyPv,
+        dwelling: &Dwelling,
+    ) -> PyResult<(
+        Box<dyn hares_equipment::Equipment>,
+        Vec<hares_equipment::PvOrientation>,
+    )> {
+        let config = pv_config_from_py(pv)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let mut eq = self
+            .equipment_registry
+            .create("PV", config.clone())
+            .map_err(to_py_err)?;
+        let orientations = config
+            .require_typed::<PvConfig>("PV")
+            .and_then(|typed| typed.array_orientations(&pv.name))
+            .map_err(to_py_err)?;
+
+        let mut init_env = dwelling.latest_env().clone();
+        for orientation in &orientations {
+            dwelling
+                .environment
+                .check_pv_surface(orientation.surface_id)
+                .map_err(to_py_err)?;
+            if !init_env
+                .weather
+                .solar_irradiance
+                .iter()
+                .any(|s| s.surface_id == orientation.surface_id)
+            {
+                init_env.weather.solar_irradiance.push(SurfaceIrradiance {
+                    surface_id: orientation.surface_id,
+                    direct_w_m2: 0.0,
+                    diffuse_w_m2: 0.0,
+                    reflected_w_m2: 0.0,
+                    angle_of_incidence_rad: 0.0,
+                });
+            }
+        }
+        eq.init(&config, &init_env).map_err(to_py_err)?;
+        Ok((eq, orientations))
+    }
+
+    /// Build, initialize, and apply the configured charging curve of an EV.
+    /// The caller holds the dwelling guard, so the construction and the
+    /// roster change it precedes are one atomic step.
+    fn prepare_ev(
+        &self,
+        ev: &PyEv,
+        dwelling: &Dwelling,
+    ) -> PyResult<Box<dyn hares_equipment::Equipment>> {
+        let config = ev_config_from_py(ev)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let mut eq = self
+            .equipment_registry
+            .create("EV", config.clone())
+            .map_err(to_py_err)?;
+        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        if let Some(ref lut) = ev.charging_curve_lut {
+            eq.set_charging_curve_lut(Some(lut.clone()))
+                .map_err(to_py_err)?;
+        }
+        Ok(eq)
+    }
+
+    /// Build and initialize a protocol bridge with its configured handlers.
+    /// The caller holds the dwelling guard, so the construction and the
+    /// roster change it precedes are one atomic step.
+    fn prepare_protocol_bridge(
+        &self,
+        bridge: &PyProtocolBridge,
+        dwelling: &Dwelling,
+    ) -> PyResult<Box<dyn hares_equipment::Equipment>> {
+        let config = protocol_bridge_config_from_py(bridge)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let mut eq = self
+            .equipment_registry
+            .create("Protocol Bridge", config.clone())
+            .map_err(to_py_err)?;
+        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        Ok(eq)
+    }
+
+    /// Prepare a Python equipment config object (Battery, PV, EV, or
+    /// ProtocolBridge) as initialized equipment ready to join or replace a
+    /// roster entry. Every accepted type runs the same construction and
+    /// `init` the matching `add_*` path uses, so a replacement carries its
+    /// supplied configuration rather than constructor defaults. The caller
+    /// holds the dwelling guard across this call and the roster change.
+    fn prepare_equipment(
         &self,
         obj: &Bound<'_, PyAny>,
-    ) -> PyResult<Box<dyn hares_equipment::Equipment>> {
+        dwelling: &Dwelling,
+    ) -> PyResult<PreparedEquipment> {
         if let Ok(battery) = obj.extract::<PyRef<'_, PyBattery>>() {
-            let config = battery_config_from_py(&battery)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-            let mut eq = self
-                .equipment_registry
-                .create("Battery", config)
-                .map_err(to_py_err)?;
-            if let Some(ref lut) = battery.charging_curve_lut {
-                eq.set_charging_curve_lut(Some(lut.clone()))
-                    .map_err(to_py_err)?;
-            }
-            return Ok(eq);
+            return Ok(PreparedEquipment {
+                equipment: self.prepare_battery(&battery, dwelling)?,
+                pv_orientations: Vec::new(),
+            });
         }
         if let Ok(pv) = obj.extract::<PyRef<'_, PyPv>>() {
-            let config = pv_config_from_py(&pv)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-            return self
-                .equipment_registry
-                .create("PV", config)
-                .map_err(to_py_err);
+            let (equipment, pv_orientations) = self.prepare_pv(&pv, dwelling)?;
+            return Ok(PreparedEquipment {
+                equipment,
+                pv_orientations,
+            });
         }
         if let Ok(ev) = obj.extract::<PyRef<'_, PyEv>>() {
-            let config = ev_config_from_py(&ev)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-            let mut eq = self
-                .equipment_registry
-                .create("EV", config)
-                .map_err(to_py_err)?;
-            if let Some(ref lut) = ev.charging_curve_lut {
-                eq.set_charging_curve_lut(Some(lut.clone()))
-                    .map_err(to_py_err)?;
-            }
-            return Ok(eq);
+            return Ok(PreparedEquipment {
+                equipment: self.prepare_ev(&ev, dwelling)?,
+                pv_orientations: Vec::new(),
+            });
         }
         if let Ok(bridge) = obj.extract::<PyRef<'_, PyProtocolBridge>>() {
-            let config = protocol_bridge_config_from_py(&bridge)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-            return self
-                .equipment_registry
-                .create("Protocol Bridge", config)
-                .map_err(to_py_err);
+            return Ok(PreparedEquipment {
+                equipment: self.prepare_protocol_bridge(&bridge, dwelling)?,
+                pv_orientations: Vec::new(),
+            });
         }
         Err(PyValueError::new_err(
             "equipment must be a Battery, PV, EV, or ProtocolBridge instance",
         ))
     }
+}
+
+/// Register a PV panel's orientations so Perez irradiance is computed for
+/// them during simulation. Called only once the dwelling accepts the panel,
+/// so a refused panel leaves the registered surfaces unchanged.
+fn register_pv_orientations(
+    dwelling: &mut Dwelling,
+    orientations: Vec<hares_equipment::PvOrientation>,
+) -> PyResult<()> {
+    for orientation in orientations {
+        dwelling
+            .environment
+            .register_pv_surface(SurfaceGeometry {
+                surface_id: orientation.surface_id,
+                azimuth_deg: orientation.azimuth_deg,
+                tilt_deg: orientation.tilt_deg,
+                area_m2: 1.0,
+                omni_directional: false,
+            })
+            .map_err(to_py_err)?;
+    }
+    Ok(())
+}
+
+/// Equipment built from a Python config, initialized and carrying its
+/// configured LUTs, ready to join or replace a roster entry. A PV also
+/// carries the orientations whose irradiance surfaces register only once
+/// the panel is accepted, so a refused panel changes nothing.
+struct PreparedEquipment {
+    equipment: Box<dyn hares_equipment::Equipment>,
+    pv_orientations: Vec<hares_equipment::PvOrientation>,
 }
 
 #[pyclass(name = "TimestepsIter")]

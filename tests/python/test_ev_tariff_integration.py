@@ -335,6 +335,40 @@ class TestChargingLoadProfile:
             f"L1 median power {median_power:.2f} kW too low -- L1 should draw ~1.4 kW"
         )
 
+    @pytest.mark.parametrize(
+        ("max_charging_power_w", "expected_kw"),
+        [(None, 1.8), (3680.0, 3.68)],
+        ids=["default-1800w", "override-3680w"],
+    )
+    def test_l1_archetype_add_ev_charges_at_exact_evse_limit(
+        self, max_charging_power_w, expected_kw
+    ):
+        """An L1 archetype EV attached through add_ev charges at exactly the
+        archetype's EVSE ceiling (its 1,800 W default, or an explicit
+        override) and never above it."""
+        from hares import EV, EvArchetypeId, VehicleId
+
+        dw = make_dwelling(
+            duration_s=3 * 86400, time_res_s=900, seed=42, verbosity=1
+        )
+        dw.initialize()
+        dw.add_ev(
+            EV.from_vehicle_with_archetype(
+                VehicleId.tesla_model_y_lr(),
+                EvArchetypeId.daily_commuter_l1(),
+                max_charging_power_w=max_charging_power_w,
+            )
+        )
+        df = dw.simulate().reports[0].table()
+        col = _ev_power_col(df, "Tesla Model Y LR AWD")
+        charging = df.filter(pl.col(col) > 0.1)
+
+        assert charging.height > 0, "the L1 commuter must charge within three days"
+        max_power = _scalar(charging[col].max(), "max L1 EV power")
+        assert max_power == pytest.approx(expected_kw, rel=1e-9), (
+            f"L1 EV power {max_power:.4f} kW must equal the {expected_kw} kW ceiling"
+        )
+
 
 class TestHpxmlDeclaredEv:
     """An EV declared in the HPXML document itself (no charging_strategy

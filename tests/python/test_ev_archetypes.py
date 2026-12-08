@@ -3,7 +3,7 @@
 import pytest
 from conftest import make_dwelling
 
-from hares import EV, EvArchetypeId, VehicleId
+from hares import EV, ChargingLevel, EvArchetypeId, VehicleId
 
 ARCHETYPE_IDS = EvArchetypeId.archetype_catalog()
 
@@ -35,18 +35,29 @@ class TestFromVehicleWithArchetype:
         assert ev.capacity_j is not None and ev.capacity_j > 0
         assert ev.max_charging_power_w is not None and ev.max_charging_power_w > 0
 
-    def test_l1_archetype_caps_charging_power(self):
+    def test_l1_archetype_preserves_level_and_caps_power(self):
         ev = EV.from_vehicle_with_archetype(
             VehicleId.tesla_model_y_lr(),
             EvArchetypeId.daily_commuter_l1(),
         )
-        assert ev.max_charging_power_w is not None and ev.max_charging_power_w <= 1800
+        assert ev.charging_level == ChargingLevel.L1
+        assert ev.max_charging_power_w == 1800
 
-    def test_l2_archetype_preserves_vehicle_power(self):
+    def test_l1_archetype_explicit_power_override_preserves_level(self):
+        ev = EV.from_vehicle_with_archetype(
+            VehicleId.tesla_model_y_lr(),
+            EvArchetypeId.daily_commuter_l1(),
+            max_charging_power_w=3680.0,
+        )
+        assert ev.charging_level == ChargingLevel.L1
+        assert ev.max_charging_power_w == 3680.0
+
+    def test_l2_archetype_preserves_level_and_vehicle_power(self):
         ev = EV.from_vehicle_with_archetype(
             VehicleId.tesla_model_y_lr(),
             EvArchetypeId.daily_commuter_l2(),
         )
+        assert ev.charging_level == ChargingLevel.L2
         assert ev.max_charging_power_w == 11500
 
 
@@ -61,6 +72,19 @@ class TestAddEvWithDriver:
         )
         names = dw.equipment_names()
         assert any("Tesla Model Y" in n for n in names)
+
+    def test_l1_archetype_sets_runtime_charging_level(self):
+        dw = make_dwelling(duration_s=60, time_res_s=60)
+        dw.initialize()
+        dw.add_ev_with_driver(
+            VehicleId.tesla_model_y_lr(),
+            EvArchetypeId.daily_commuter_l1(),
+            seed=42,
+        )
+
+        dw.step()
+        ev = next(eq for eq in dw.equipment() if eq.name == "Tesla Model Y LR AWD")
+        assert ev.telemetry()["charging_level"] == 1.0
 
     def test_steps_without_error(self):
         dw = make_dwelling(duration_s=600, time_res_s=60)

@@ -1023,6 +1023,24 @@ impl Equipment for PV {
         &self.ports
     }
 
+    fn pv_surface_ids(&self) -> Vec<u32> {
+        self.arrays
+            .iter()
+            .filter_map(|array| array.surface_id)
+            .collect()
+    }
+
+    fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+        self.arrays
+            .iter()
+            .filter_map(|array| {
+                array
+                    .attached_boundary_id
+                    .map(|boundary_id| (boundary_id, array.capacity_w))
+            })
+            .collect()
+    }
+
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         // Surface any deferred parse error from PV::new before doing full init.
         if let Some(e) = self.init_error.take() {

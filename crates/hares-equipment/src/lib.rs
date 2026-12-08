@@ -606,6 +606,25 @@ pub trait Equipment: Send + Sync {
     /// clear the flag.
     fn unmark_initialized(&mut self) {}
 
+    /// The PV orientation surface IDs this equipment reads irradiance
+    /// from, empty for every non-PV equipment. `Dwelling` reconciles the
+    /// environment's registered PV surfaces against this after a roster
+    /// change, so a removed or reoriented panel leaves no stale surface
+    /// behind while an orientation another live panel still reads stays.
+    fn pv_surface_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// The roof-attached collector capacity of this equipment as
+    /// `(roof surface ID, capacity watts)` pairs, empty for every
+    /// non-PV equipment and for a panel attached to no roof. `Dwelling`
+    /// derives each roof's PV shading coverage from the live roster's
+    /// pairs after a roster change, so a removed, replaced, or resized
+    /// panel stops shading its old roof.
+    fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+        Vec::new()
+    }
+
     // -----------------------------------------------------------------
     // LUT injection (overridden by Battery and EV)
     // -----------------------------------------------------------------

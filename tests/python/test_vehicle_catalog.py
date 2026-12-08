@@ -2,7 +2,7 @@
 
 import pytest
 
-from hares import EV, VehicleId
+from hares import EV, ChargingLevel, VehicleId
 
 VEHICLE_IDS = EV.vehicle_catalog()
 
@@ -63,6 +63,11 @@ class TestEvCatalogFactories:
         for factory in shorthands:
             ev = factory()
             assert ev.capacity_j is not None and ev.capacity_j > 0
+            assert ev.charging_level == ChargingLevel.L2
+
+    def test_from_vehicle_exposes_l2_charging_level(self):
+        ev = EV.from_vehicle(VehicleId.tesla_model_y_lr())
+        assert ev.charging_level == ChargingLevel.L2
 
     def test_custom_ev_still_works(self):
         ev = EV("Custom", capacity_j=720000000)

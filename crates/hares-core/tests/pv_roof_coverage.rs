@@ -5,6 +5,7 @@
 //! roof's area, and every failure names its inputs.
 
 use hares_core::{COLLECTOR_AREA_PER_W, Dwelling, DwellingConfig, DwellingSettings};
+use hares_equipment::{EquipmentConfig, EquipmentRegistry, PvConfig};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use serde_json::json;
 use std::path::PathBuf;
@@ -52,6 +53,34 @@ fn base_pv_xml() -> String {
     let root = repo_root();
     std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
         .expect("base-pv.xml reads")
+}
+
+fn roof_attached_pv(capacity_w: f64, roof_id: u32) -> EquipmentConfig {
+    EquipmentConfig::from_typed(
+        "PV #1".to_string(),
+        "PV".to_string(),
+        PvConfig {
+            equipment_id: None,
+            zone_id: None,
+            capacity_w,
+            tilt_deg: Some(20.0),
+            azimuth_deg: Some(180.0),
+            attached_boundary_id: Some(roof_id),
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            system_losses_fraction: None,
+            inverter_efficiency: None,
+            inverter_capacity_w: None,
+            power_factor: None,
+            surface_resolution_deg: None,
+            sam_lut_path: None,
+            soiling: None,
+            arrays: None,
+            der_1547: None,
+        },
+    )
+    .expect("the typed PV config builds")
 }
 
 /// The base-pv sample's roof in the environment's registered geometry: the
@@ -111,6 +140,126 @@ fn hpxml_pv_registers_roof_coverage() {
         roof.surface_id,
         roof.area_m2
     );
+}
+
+#[test]
+fn removing_pv_releases_its_roof_coverage() {
+    let mut dwelling = Dwelling::from_config(base_pv_config("remove", &base_pv_xml()))
+        .expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let remaining = 1500.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id) > Some(remaining),
+        "both assembled arrays initially cover the roof"
+    );
+
+    dwelling
+        .remove_equipment("PV #1")
+        .expect("the first assembled panel is removed");
+
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(remaining),
+        "only the surviving array's collector area still shades the roof"
+    );
+}
+
+/// Clearing the roster leaves no panel to shade the roof: the coverage
+/// entry drops out rather than surviving the equipment that produced it.
+#[test]
+fn clearing_pv_releases_its_roof_coverage() {
+    let mut dwelling = Dwelling::from_config(base_pv_config("clear", &base_pv_xml()))
+        .expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    assert!(
+        dwelling
+            .environment
+            .pv_roof_coverage(roof.surface_id)
+            .is_some(),
+        "the assembled arrays cover the roof"
+    );
+
+    dwelling.clear_equipment().expect("the roster clears");
+
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        None,
+        "no panel remains, so the roof carries no shading"
+    );
+}
+
+/// A replacement is the live panel: its own capacity and attachment, not
+/// the evicted array's, decide the roof's shading. The 4,000 W array is
+/// swapped for a 1,000 W one on the same roof, so the coverage falls to
+/// the replacement plus the surviving 1,500 W array.
+#[test]
+fn replacing_pv_uses_the_replacement_capacity() {
+    let mut dwelling = Dwelling::from_config(base_pv_config("replace", &base_pv_xml()))
+        .expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let config = roof_attached_pv(1000.0, roof.surface_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the replacement is accepted");
+
+    let expected = (1000.0 + 1500.0) * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(expected),
+        "the replacement's 1,000 W and the surviving 1,500 W array shade the roof"
+    );
+}
+
+/// A replacement cannot put more collector area on a roof than the roof
+/// has. The same over-subscription that assembly rejects must fail before
+/// the roster or its existing shading changes.
+#[test]
+fn replacing_pv_rejects_roof_coverage_above_one() {
+    let mut dwelling = Dwelling::from_config(base_pv_config("replace-over", &base_pv_xml()))
+        .expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let original = dwelling.environment.pv_roof_coverage(roof.surface_id);
+    let config = roof_attached_pv(30_000.0, roof.surface_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    let err = dwelling
+        .replace_equipment("PV #1", replacement)
+        .map(|_| ())
+        .expect_err("an over-subscribed roof rejects the replacement");
+
+    assert!(
+        err.to_string().contains("above its area"),
+        "the error names the physical limit, got: {err}"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        original,
+        "the rejected replacement leaves the existing shading unchanged"
+    );
+    let nameplate_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| {
+            eq.resolved_parameters()
+                .into_iter()
+                .find(|parameter| parameter.name == "nameplate_w")
+        })
+        .expect("the original PV remains in the roster")
+        .value;
+    assert_eq!(nameplate_w, 4000.0);
 }
 
 /// The same run raises no attachment warning: both arrays attach, so the
