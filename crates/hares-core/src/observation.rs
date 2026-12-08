@@ -122,9 +122,14 @@ pub(crate) enum ObservationKind {
     },
     TimeSin,
     TimeCos,
-    /// The environment's published schedule row for the step: the row of
-    /// the step's calendar date and time. NaN when the state carries no
-    /// schedule row.
+    /// The environment's published schedule row for the step, converted to
+    /// `f64`: a zero-based row index on the simulation step grid, selected
+    /// by the table's timestamp origin (calendar addressing for a
+    /// synthetic annual table, elapsed seconds divided by the sim step
+    /// from the first timestamp for an explicitly timestamped one). Every
+    /// origin wraps cyclically, and an upsampled table's published row
+    /// divides by `schedule_upsample_factor` once more to reach its held
+    /// source row. NaN when the state carries no schedule row.
     ScheduleRow,
     /// The occupant count the occupancy gains read this step: the
     /// schedule's occupancy column value times the resident scale. 0.0

@@ -8,9 +8,105 @@ Equipment parameters that vary over time (power draws, setpoints, deadbands, eve
 
 ## The schedule CSV format
 
-A schedule CSV's first row is its header. One column may be the time column; the accepted time-column names are `timestamp` and `time` (case-insensitive). With a time column, each row's timestamp parses as RFC 3339 (the file's own offsets honoured) and the step size infers from the timestamps. With no time column, the file is index-based: the row count must evenly divide a standard year (8760 hourly rows, 525600 minutes, or the inclusive-end `n % 8760 == 1` form OCHRE's `set_annual_index` allows), and the timestamps synthesize from row order.
+A schedule CSV's first row is its header. One column may be the time column; the accepted time-column names are `timestamp` and `time` (case-insensitive). With a time column, each row carries either an explicit UTC offset (RFC 3339 or a numeric-offset form) or a supported naive local timestamp, and the step size infers from the timestamps. With no time column, the file is index-based: the row count must evenly divide a standard year (8760 hourly rows, 525600 minutes, or the inclusive-end `n % 8760 == 1` form OCHRE's `set_annual_index` allows), and the timestamps synthesize from row order.
 
-A header that names a time column under any other spelling (an `Hour` column, a `date_time` epoch column, a `Time Stamp` spelling) is a contract error naming the accepted names, not a data column: its numeric values would divide the year and the file would silently accept with inferred timestamps. Every other column is data, normalized the way the required-column match runs.
+A header that normalizes into the parser's time-like vocabulary without being an accepted `timestamp` or `time` spelling (an `Hour` column, a `date_time` epoch column, a `Time Stamp` spelling) is a contract error naming the accepted names, not a data column: its numeric values would divide the year and the file would silently accept with inferred timestamps. Every other column is data, normalized the way the required-column match runs.
+
+### Timestamp addressing
+
+How a simulation time addresses a row depends on where the table's timestamps
+came from (`ScheduleTimestampOrigin`, `crates/hares-input/src/schedule.rs`).
+Every origin addresses the table cyclically: an address past the table's span
+(rows times step) wraps modulo the span to the cycle's opening rows, the same
+modular indexing the weather path uses (see D-034 in
+[alignment/DIVERGENCES.md](alignment/DIVERGENCES.md)).
+
+- **Synthetic annual** (`SyntheticAnnual`): an index-only CSV (no time column)
+  or the generated default schedule. Both use 365-day calendar addressing.
+  An index-only CSV synthesizes row 0 as Jan 1, 2007 and infers its step from
+  the row count. A generated schedule starts at Jan 1 of the run's start year
+  and uses the configured simulation interval. In either case February 29
+  shares March 1's address. In a `dst`-feature build of the engine, a
+  configured `civil_timezone` makes the run read the cycle through that
+  zone's civil clock, so the schedule follows local daylight-saving shifts;
+  a build without the feature fails at construction naming it.
+- **Explicit offset-aware** (`ExplicitOffsetAware`): every timestamped row
+  carries a UTC offset (RFC 3339 or a numeric offset). A row is addressed by
+  the exact UTC instant elapsed from the table's first timestamp, so the
+  offsets the rows carry are honored as written and a run never applies
+  daylight saving to the file a second time.
+- **Explicit local naive** (`ExplicitLocalNaive`): every timestamped row is
+  naive (no offset, e.g. `2023-06-01 05:00:00`). The rows anchor to the weather
+  metadata's offset for storage (a naive timestamp with no weather metadata to
+  anchor to is a parse error), but addressing subtracts local standard-time
+  wall-clock parts: a ResStock `0.0` placeholder offset cannot shift the
+  alignment and no DST rules are inferred, even with a `civil_timezone`
+  configured. The run's standard-time wall clock addresses the table, not the
+  civil clock that zone would read.
+
+A file that mixes offset-aware and naive rows is a parse error: the two
+conventions are addressed differently, so every row must carry the same one.
+
+Addressing is elapsed seconds, not calendar matching. A 2018-timestamped table
+addresses a 2023 run by the five years of elapsed seconds from its first row,
+and when the run's year differs from the table's, a leap year in between
+drifts the wall-clock alignment by a day.
+
+Under a typical-year weather file with no Feb 29 records the clock skips that
+day (the weather path's 365-day rule), so no simulation step lands on Feb 29:
+an explicit table's Feb 29 rows are never read and the run's step count is the
+calendar steps less the skipped day's.
+
+### Coverage warning
+
+An explicitly timestamped table (either explicit origin) must cover the run's
+half-open span. With warm-up disabled that span is the production clock's
+actual reads, one step past the last simulated step. When the raw calendar end
+falls within a skipped Feb 29, this end is earlier than `start + duration`
+because the run stops before that day. With an exact-step duration, a run
+spanning past the skipped day instead reaches its raw calendar end. With
+warm-up enabled the checked end is the later of the mapped production end and
+the end of the full
+warm-up replay: ordinarily `start + 24 h`, and later when the typical-year
+clock skips Feb 29 during that replay. Warm-up replays the first day rather
+than appending to the run. During dwelling initialization the
+assembled schedule is checked once (`ScheduleTimeSeries::coverage_warning`),
+and a table that cannot cover the span reports one warning with source
+`"schedule"` naming the table's covered range and the run's needed range. The
+warning also carries:
+
+- a leap-year note when the run's year differs from the table's first
+  timestamp's year (the day of drift described above), and
+- an offset-mismatch hint for an offset-aware table whose first wall clock
+  matches the run start but whose UTC offset differs from the run's anchor: the
+  elapsed-instant alignment is shifted by the offset difference even though the
+  wall clocks agree.
+
+A synthetic annual table never warns: its 365-day cycle covers a run of any
+span by construction.
+
+### Event appliance columns
+
+Five columns drive event appliances (`ScheduleCategory::EventWindow` in
+`crates/hares-input/src/schedule_resolve.rs`): `clothes_washer`,
+`clothes_dryer`, `dishwasher`, `cooking_range` and `microwave`. Their values
+are fractions in the range 0 to 1 of the appliance's peak power, not watts and
+not probabilities: 1.0 is the appliance running at its resolved maximum
+(`max_electric_power_w`, or its annual energy's mean power divided by the
+column's mean fraction; a gas appliance's annual energy is its electric and
+gas energy together) and 0.0 is off. At injection the fraction series scales
+to a watt series over that peak, from which the event replay cuts the events:
+each contiguous run of nonzero rows is one event whose power is the rows'
+mean, whose start step is the run's first row and whose end step is one past
+its last. The same column is also the appliance's event window, open on any
+nonzero value. Between events the appliance draws nothing.
+
+On an OS-HPXML-derived schedule (the `occupants` column family) there is no
+`microwave` appliance: OS-HPXML v1.12.0 models no microwave and its residual
+plug loads already carry the microwave energy, so a `microwave` column there
+is reported unread rather than modeled a second time. On a BEopt/OCHRE-format
+schedule (the `Occupancy (Persons)` family) the column creates the Microwave
+appliance.
 
 ## Variants
 

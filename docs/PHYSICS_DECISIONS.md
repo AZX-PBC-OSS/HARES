@@ -527,9 +527,11 @@ defaults to No, `idd/Energy+.idd.in:1480-1484`).
   `[start, start + duration)`: the clock steps from the last step of
   Feb 28 to Mar 1 00:00, no output row is labelled Feb 29, and every
   later date reads its own calendar date's records. Weather and
-  schedules share the one rule (the schedule's own 365-day row
-  mapping). A typical file that has Feb 29 records is read by a
-  leap-year run, and then no day is skipped. A `start_time` on a
+  synthetic annual schedules share the one rule (the schedule's own
+  365-day row mapping); explicitly timestamped schedules instead use
+  elapsed seconds from their first timestamp. A typical file that has
+  Feb 29 records is read by a leap-year run, and then no day is skipped.
+  A `start_time` on a
   skipped Feb 29 is a construction error naming the date.
 - **Day types.** The day type every simulated date's readers see (the
   schedule's weekday and weekend profiles, the HPXML weekday/weekend

@@ -12,7 +12,8 @@ use hares_equipment::{event_load::WetAppliance, scheduled_load::ScheduledLoad};
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::parse_building;
 use hares_input::{
-    EquipmentSpec, ScheduleTimeSeries, inject_schedule_into_specs, resolve_equipment,
+    EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin, inject_schedule_into_specs,
+    resolve_equipment,
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
@@ -50,6 +51,7 @@ fn make_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
         column_index,
         source_step_secs: 60,
         column_aggregations: vec![hares_input::ColumnAggregation::Mean; columns.len()],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     }
 }
 

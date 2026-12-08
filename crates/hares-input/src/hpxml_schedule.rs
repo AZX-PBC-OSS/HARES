@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Timelike};
 use hares_types::HaresError;
 
-use crate::schedule::{ColumnAggregation, ScheduleTimeSeries};
+use crate::schedule::{ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin};
 use crate::schedule_resolve::{DefaultProfiles, DefaultScheduleProfile};
 
 /// Mapping from generated schedule column names to the OCHRE profile names used
@@ -157,6 +157,7 @@ pub fn generate_default_schedule(
         column_index,
         source_step_secs: interval.num_seconds() as u32,
         column_aggregations,
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     })
 }
 
@@ -230,6 +231,10 @@ mod tests {
                 .expect("time")
         );
         assert_eq!(schedule.source_step_secs, 900);
+        assert_eq!(
+            schedule.timestamp_origin,
+            ScheduleTimestampOrigin::SyntheticAnnual
+        );
     }
 
     /// The generated calendar is a 365-day one: a leap start year's

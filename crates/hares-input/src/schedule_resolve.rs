@@ -2398,7 +2398,7 @@ fn inject_event_schedule(
             Value::from(col_idx as u64),
         );
 
-        // Compute kW time series from fractions × max_w for deterministic event extraction.
+        // Compute the W time series from fractions × max_w for deterministic event extraction.
         let mean_fraction: f64 = fraction_series
             .iter()
             .flat_map(|f| std::iter::repeat_n(*f, factor))
@@ -2755,7 +2755,7 @@ mod tests {
 
     use super::{determine_max_w, inject_schedule_into_specs};
     use crate::defaults::DefaultsStore;
-    use crate::{EquipmentSpec, ScheduleTimeSeries};
+    use crate::{EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin};
     use chrono::{DateTime, Duration};
     use hares_equipment::{
         ConfigPayload, ElectricResistanceWaterHeaterConfig, EquipmentConfig, GasWaterHeaterConfig,
@@ -2839,6 +2839,7 @@ mod tests {
             column_index: HashMap::new(),
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2858,6 +2859,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2894,6 +2896,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
                 crate::ColumnAggregation::Mean,
             ],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2913,6 +2916,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -2948,6 +2952,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
                 crate::ColumnAggregation::Mean,
             ],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5277,6 +5282,7 @@ mod tests {
             column_index: HashMap::new(),
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
 
         let mut specs = vec![make_occupancy_spec(
@@ -5333,6 +5339,7 @@ mod tests {
             column_index: HashMap::new(),
             source_step_secs: 3600,
             column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
 
         let mut month_mult = [1.0; 12];
@@ -5527,6 +5534,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::schedule::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5551,6 +5559,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 2],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5582,6 +5591,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 3],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -5655,19 +5665,20 @@ mod tests {
             specs[0].parameters.contains_key("event_power_w_series"),
             "non-zero annual energy should produce event_power_w_series"
         );
-        let kw_series = specs[0]
+        let w_series: Vec<f64> = specs[0]
             .parameters
             .get("event_power_w_series")
             .and_then(Value::as_array)
-            .expect("event_power_w_series must be an array");
-        assert_eq!(kw_series.len(), 4);
-        let peak_kw: f64 = kw_series
+            .expect("event_power_w_series must be an array")
             .iter()
-            .filter_map(Value::as_f64)
-            .fold(0.0_f64, f64::max);
-        assert!(
-            peak_kw > 0.0,
-            "microwave schedule should have non-zero power; annual kWh=100"
+            .map(|value| value.as_f64().expect("event power is numeric"))
+            .collect();
+        let mean_fraction = (0.0 + 1.0 + 0.5 + 0.0) / 4.0;
+        let max_w = (100.0 * 3.6e6 / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction;
+        assert_eq!(
+            w_series,
+            vec![0.0, max_w, 0.5 * max_w, 0.0],
+            "each event fraction scales the peak derived from annual energy and the column mean"
         );
 
         let sensible = specs[0]
@@ -5937,6 +5948,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean; 3],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
 
         let mut params = Map::new();
@@ -6022,6 +6034,7 @@ mod tests {
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -6151,6 +6164,7 @@ mod tests {
                 crate::ColumnAggregation::Mean,
                 crate::ColumnAggregation::Mean,
             ],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         let basement_original = schedule.columns[1].clone();
         // Powered specs: the subject here is column preservation, not the

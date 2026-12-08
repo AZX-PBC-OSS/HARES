@@ -12,6 +12,13 @@
 //!    run again; the two episodes are bit-identical. Every stochastic stream
 //!    the episode draws from is carried in the checkpoint, the EV driver's
 //!    driving sources included.
+//!
+//! Beside the stochastic lifecycle, the replay consumes no production input:
+//! a tariff attached before a caller-driven warm-up still prices and bills
+//! production from its pre-warm-up position, and an explicit price applied
+//! before the warm-up is still pending for the first production step. The
+//! public entry also refuses a warm-up once production has stepped: a replay
+//! cannot reconstruct a committed step's thermal and run state.
 
 use hares_core::{Dwelling, DwellingCheckpoint, WarmupOutcome};
 use hares_equipment::ev::catalog::EvArchetypeId;
@@ -148,6 +155,198 @@ fn production_telemetry_is_invariant_to_the_warmup_day_count() {
         "production telemetry must be bit-identical whatever the warm-up \
          day count was: a difference is stochastic state the warm-up \
          carried into production"
+    );
+}
+
+/// The public warm-up entry follows the same stochastic lifecycle as the
+/// build's warm-up: after different caller-driven day counts, production
+/// starts at step 0 with identical random and actor decision state.
+#[test]
+fn caller_driven_warmup_preserves_production_stochastic_state() {
+    let run = |days: u32| {
+        let toml = neutrality_toml(days, days).replace(
+            &format!("warmup = {{ min_days = {days}, max_days = {days} }}"),
+            "warmup = \"disabled\"",
+        );
+        let tmp = write_toml(&toml);
+        let mut dwelling = Dwelling::from_toml_config(tmp.path()).expect("the dwelling builds");
+        let returned_days = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: days,
+                max_days: days,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect("the caller-driven warm-up runs");
+        assert_eq!(
+            returned_days, days,
+            "the forced warm-up day count must be exact for this comparison"
+        );
+        let steps = (86_400 / 900) * 2;
+        (0..steps)
+            .map(|_| step_bits(&mut dwelling))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        run(2),
+        run(4),
+        "caller-driven warm-up must leave production independent of its day count"
+    );
+}
+
+/// A tariff attached before caller-driven warm-up must still start production
+/// at its pre-warm-up price with no replay energy billed. Warm-up replays the first
+/// day for thermal convergence; its accounting steps are not production usage.
+#[test]
+fn caller_driven_warmup_preserves_tariff_position_and_billing() {
+    let toml = neutrality_toml(2, 2)
+        .replace(
+            "warmup = { min_days = 2, max_days = 2 }",
+            "warmup = \"disabled\"",
+        )
+        .replace("event_probability = 0.5", "event_probability = 1.0");
+    let tmp = write_toml(&toml);
+    let mut dwelling = Dwelling::from_toml_config(tmp.path()).expect("the dwelling builds");
+    let tariff = hares_tariff::ElectricTariff {
+        rtp_schedule: Some(
+            (0..8760)
+                .map(|hour| 0.10 + f64::from(hour) * 0.001)
+                .collect(),
+        ),
+        // A daily period makes any failure to discard replay billing visible
+        // as closed summaries immediately after the two-day warm-up.
+        billing_cycle: hares_types::BillingCycle::Custom(1),
+        ..hares_tariff::ElectricTariff::default()
+    };
+    dwelling
+        .set_tariff(tariff, chrono_tz::Tz::UTC)
+        .expect("the tariff attaches before warm-up");
+    let price_before = dwelling
+        .tariff_evaluator()
+        .expect("the tariff is attached")
+        .current_price();
+
+    dwelling
+        .run_warmup_converged(&hares_input::WarmupConfig {
+            min_days: 2,
+            max_days: 2,
+            ..hares_input::WarmupConfig::default()
+        })
+        .expect("the caller-driven warm-up runs");
+
+    let evaluator = dwelling
+        .tariff_evaluator()
+        .expect("the tariff remains attached");
+    assert_eq!(
+        evaluator.step_index(),
+        0,
+        "warm-up must not consume tariff rows"
+    );
+    assert_eq!(
+        evaluator.current_price().to_bits(),
+        price_before.to_bits(),
+        "warm-up must preserve the price at the production start"
+    );
+    assert!(!evaluator.is_finished());
+    assert_eq!(
+        evaluator.billing_state().cumulative_import_j().to_bits(),
+        0.0_f64.to_bits(),
+        "warm-up replay energy must not accrue to the production bill"
+    );
+    assert!(dwelling.billing_summaries().is_empty());
+
+    dwelling.step().expect("the first production step runs");
+    assert_eq!(
+        dwelling
+            .latest_env()
+            .price_signal
+            .electricity_price
+            .map(f64::to_bits),
+        Some(price_before.to_bits()),
+        "the first production step must read the pre-warm-up price"
+    );
+}
+
+/// An explicit price applied before warm-up is still pending for the first
+/// production step afterward. The replay must not consume the one-step
+/// precedence over an attached tariff.
+#[test]
+fn caller_driven_warmup_preserves_a_pending_explicit_price() {
+    let toml = neutrality_toml(1, 1).replace(
+        "warmup = { min_days = 1, max_days = 1 }",
+        "warmup = \"disabled\"",
+    );
+    let tmp = write_toml(&toml);
+    let mut dwelling = Dwelling::from_toml_config(tmp.path()).expect("the dwelling builds");
+    dwelling
+        .set_tariff(hares_tariff::ElectricTariff::default(), chrono_tz::Tz::UTC)
+        .expect("the tariff attaches");
+    dwelling.set_price_signal(hares_types::PriceSignal {
+        electricity_price: Some(0.42),
+        ..hares_types::PriceSignal::default()
+    });
+
+    dwelling
+        .run_warmup_converged(&hares_input::WarmupConfig {
+            min_days: 1,
+            max_days: 1,
+            ..hares_input::WarmupConfig::default()
+        })
+        .expect("the caller-driven warm-up runs");
+    dwelling.step().expect("the first production step runs");
+
+    assert_eq!(
+        dwelling
+            .latest_env()
+            .price_signal
+            .electricity_price
+            .map(f64::to_bits),
+        Some(0.42_f64.to_bits()),
+        "the explicit price must win for one production step, not one replay step"
+    );
+}
+
+/// Warm-up is a pre-production replay. Once a production step has committed,
+/// rewinding only the clock and stochastic channels cannot reconstruct that
+/// step's thermal and run state, so the public entry must refuse before it
+/// changes anything and leave the next production step intact.
+#[test]
+fn caller_driven_warmup_rejects_a_run_that_has_already_stepped() {
+    let toml = neutrality_toml(2, 2).replace(
+        "warmup = { min_days = 2, max_days = 2 }",
+        "warmup = \"disabled\"",
+    );
+    let control_tmp = write_toml(&toml);
+    let mut control =
+        Dwelling::from_toml_config(control_tmp.path()).expect("the control dwelling builds");
+    let dwelling_tmp = write_toml(&toml);
+    let mut dwelling =
+        Dwelling::from_toml_config(dwelling_tmp.path()).expect("the dwelling builds");
+
+    assert_eq!(step_bits(&mut control), step_bits(&mut dwelling));
+    let expected_second = step_bits(&mut control);
+    let before_warmup = dwelling.telemetry().expect("telemetry before warm-up");
+
+    let err = dwelling
+        .run_warmup_converged(&hares_input::WarmupConfig {
+            min_days: 2,
+            max_days: 2,
+            ..hares_input::WarmupConfig::default()
+        })
+        .expect_err("warm-up after a committed production step must be refused");
+    assert!(
+        err.to_string().contains("before production"),
+        "the refusal names the lifecycle violation: {err}"
+    );
+    assert_eq!(
+        dwelling.telemetry().expect("telemetry after warm-up"),
+        before_warmup,
+        "the refused warm-up leaves the committed state untouched"
+    );
+    assert_eq!(
+        step_bits(&mut dwelling),
+        expected_second,
+        "the refused warm-up leaves the second production step unchanged"
     );
 }
 

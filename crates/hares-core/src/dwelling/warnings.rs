@@ -127,19 +127,39 @@ impl WarningLog {
     /// count is appended, so overflow is never silent.
     pub fn take(&mut self) -> Vec<Warning> {
         let mut out = std::mem::take(&mut self.pending);
-        if self.pending_dropped > 0 {
-            out.push(Warning {
-                step_index: None,
-                source: std::sync::Arc::from("warnings"),
-                message: format!(
-                    "warning drain capacity ({}) reached; {} additional warning(s) were dropped",
-                    Self::CAPACITY,
-                    self.pending_dropped
-                ),
-            });
+        if let Some(summary) = self.overflow_summary() {
+            out.push(summary);
             self.pending_dropped = 0;
         }
         out
+    }
+
+    /// The pending drain exactly as [`Self::take`] would return it, without
+    /// consuming it: the pending warnings in push order plus the overflow
+    /// summary when the drain dropped any. The assembly read-back records
+    /// it on `ResolvedModel` while leaving the drain for the caller's
+    /// later [`Self::take`].
+    #[must_use]
+    pub fn pending_warnings(&self) -> Vec<Warning> {
+        let mut out = self.pending.clone();
+        out.extend(self.overflow_summary());
+        out
+    }
+
+    /// The overflow summary a draining take appends, or `None` when the
+    /// drain dropped nothing: the one entry that makes overflow
+    /// non-silent, built in one place so [`Self::take`] and
+    /// [`Self::pending_warnings`] report the same count.
+    fn overflow_summary(&self) -> Option<Warning> {
+        (self.pending_dropped > 0).then(|| Warning {
+            step_index: None,
+            source: std::sync::Arc::from("warnings"),
+            message: format!(
+                "warning drain capacity ({}) reached; {} additional warning(s) were dropped",
+                Self::CAPACITY,
+                self.pending_dropped
+            ),
+        })
     }
 
     /// The log's full mutable state as a checkpoint section; the
@@ -246,6 +266,45 @@ mod tests {
         let (record, dropped) = log.run_record();
         assert_eq!(record.len(), WarningLog::CAPACITY);
         assert_eq!(dropped, 6);
+    }
+
+    #[test]
+    fn pending_warnings_reads_the_drain_without_consuming_it() {
+        let mut log = WarningLog::new();
+        log.push_warning(warning(None, "a"));
+        log.push_warning(warning(None, "b"));
+        assert_eq!(
+            log.pending_warnings()
+                .iter()
+                .map(|w| w.message.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        // The read left the drain intact: the later take returns it all.
+        assert_eq!(log.take().len(), 2);
+
+        // Overflowed: the read appends the one summary entry, exactly as
+        // the draining take does, without resetting the dropped count.
+        let mut log = WarningLog::new();
+        for i in 0..WarningLog::CAPACITY + 3 {
+            log.push_warning(warning(None, &format!("warning {i}")));
+        }
+        let read = log.pending_warnings();
+        assert_eq!(read.len(), WarningLog::CAPACITY + 1);
+        let summary = read.last().unwrap();
+        assert_eq!(summary.source.as_ref(), "warnings");
+        assert!(
+            summary
+                .message
+                .contains("3 additional warning(s) were dropped")
+        );
+        assert_eq!(
+            log.dropped(),
+            3,
+            "the read does not consume the dropped count"
+        );
+        assert_eq!(log.run_record().0.len(), WarningLog::CAPACITY);
+        assert_eq!(log.take().len(), WarningLog::CAPACITY + 1);
     }
 
     #[test]

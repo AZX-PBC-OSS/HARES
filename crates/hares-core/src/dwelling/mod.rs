@@ -90,6 +90,7 @@ use hares_types::{
     validate_core_contract,
 };
 use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
+#[cfg(test)]
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::{Map, Value};
@@ -2077,32 +2078,9 @@ fn build_from_blueprint_inner_with_seed(
     let mut dwelling = assemble_from_blueprint_with_seed(bp, settings, master_seed, warnings)?;
 
     if let Some(warmup_config) = settings.sim_config.warmup.config() {
-        // Save RNG state before warmup. The clock is reset after warmup for
-        // weather replay; restoring the RNG ensures the production phase
-        // starts from the same RNG position regardless of how many warmup
-        // iterations were needed. Two runs with the same initial seed
-        // produce identical stochastic output even when warmup converges
-        // in a different number of iterations.
-        let rng_seed_before = dwelling.rng.get_seed();
-        let rng_stream_before = dwelling.rng.get_stream();
+        #[cfg(feature = "observe")]
         let rng_word_pos_before = dwelling.rng.get_word_pos();
-        // The actors' decision state before warmup is the construction
-        // state: the warm-up's decides would otherwise carry over - the
-        // EV driver's rolled day, the Occupant's step counter, the
-        // driving sources' draw positions - and production would start
-        // from wherever the last warm-up day stopped, a different place
-        // for every warm-up day count. Actors hold decision state only,
-        // so the snapshot is their complete stochastic state; equipment's
-        // thermal state is warm-up's product and is restored by nothing
-        // here.
-        let actor_states: Vec<Vec<u8>> = dwelling
-            .actors
-            .iter()
-            .map(|actor| actor.save_state())
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|err| {
-                HaresError::Dwelling(format!("the pre-warm-up actor snapshot failed: {err}"))
-            })?;
+        let production_state = WarmupRunner::capture_production_state(&dwelling)?;
 
         match WarmupRunner::run_silent(&mut dwelling, warmup_config) {
             Err(err) => {
@@ -2125,27 +2103,7 @@ fn build_from_blueprint_inner_with_seed(
             Ok(_) => {}
         }
 
-        // Restore every actor to its pre-warmup decision state and rewind
-        // every equipment's stochastic schedule sources to their
-        // construction position: production starts where a no-warmup run
-        // would, whatever the warm-up drew.
-        for (actor, state) in dwelling.actors.iter_mut().zip(&actor_states) {
-            actor.load_state(state).map_err(|err| {
-                HaresError::Dwelling(format!(
-                    "the post-warm-up restore of actor '{}' failed: {err}",
-                    actor.name()
-                ))
-            })?;
-        }
-        for eq in &mut dwelling.equipment {
-            eq.reset_stochastic_state();
-        }
-
-        // Restore RNG state to pre-warmup position.
-        let mut restored_rng = ChaCha8Rng::from_seed(rng_seed_before);
-        restored_rng.set_stream(rng_stream_before);
-        restored_rng.set_word_pos(rng_word_pos_before);
-        dwelling.rng = restored_rng;
+        WarmupRunner::restore_production_state(&mut dwelling, production_state)?;
 
         let clock = SimClock::new(
             bp.local_start,
@@ -2223,9 +2181,8 @@ fn assemble_from_blueprint_with_seed(
         civil.civil_tz = bp.parsed_civil_tz;
         civil
     };
-    // The weather-year rule's Feb 29 skip, the production clock's own
-    // flag (the warm-up replays the run's first day, which no skip
-    // falls inside).
+    // The weather-year rule's Feb 29 skip, shared by production and by
+    // warm-up's replay when the replay crosses the skipped date.
     let mut clock = clock;
     clock.skip_feb29 = config
         .sim_config
@@ -2255,6 +2212,52 @@ fn assemble_from_blueprint_with_seed(
         Some(&bp.per_surface_irradiance),
     )
     .map_err(|err| HaresError::Io(format!("environment initialization failed: {err}")))?;
+
+    // The explicitly timestamped schedule's coverage of production and any
+    // warm-up replay: a file that cannot cover the half-open span is addressed
+    // cyclically from its first timestamp and wraps, which the caller must
+    // see once. Derive the production span from one step past the final
+    // simulated step's mapped read rather than assuming the raw calendar end:
+    // a run whose raw end falls within the typical-year Feb 29 skip stops
+    // before that day. Warm-up
+    // replays a full day's steps, so its coverage can extend past the mapped
+    // production end when the replay crosses the skipped date.
+    let mut production_clock = clock.clone();
+    production_clock.duration = config.sim_config.duration;
+    let mapped_production_end =
+        production_clock.mapped_end_for_steps(production_clock.total_steps());
+    let coverage_end = if bp.init_chrono > Duration::zero() {
+        let replay_steps = steps_per_day_exact(config.sim_config.time_res.num_milliseconds())?;
+        // Coverage ends after the last actual read, not at the next
+        // advanceable clock position. When Feb 29 starts exactly after the
+        // final read, the latter maps past the skipped day and would demand
+        // coverage for a day the replay never reads.
+        let replay_end = mapped_production_end.max(clock.mapped_end_for_steps(replay_steps));
+        // The assembly clock must be able to advance every one of the
+        // replay's steps: a skipped Feb 29 inside the span can leave
+        // duration + init_chrono shorter than one mapped replay day, and a
+        // clock that cannot hold the replay would fail a replay step once
+        // `current_step >= total_steps` with
+        // `Simulation("simulation already reached configured end")`. Widen
+        // the horizon to the coverage span's end
+        // (the time-domain analogue of `forcing_horizon_steps`' day floor
+        // above); production reads a fresh clock, so nothing else moves.
+        // The branch condition agrees with `forcing_horizon_steps`' warm-up
+        // arm: `init_chrono` is non-zero exactly when warm-up is configured.
+        let replay_span = replay_end - local_start;
+        if replay_span > clock.duration {
+            clock.duration = replay_span;
+        }
+        replay_end
+    } else {
+        mapped_production_end
+    };
+    if let Some(warning) = bp
+        .resampled_schedule
+        .coverage_warning(local_start, coverage_end)
+    {
+        warnings.push_warning(warning);
+    }
 
     // Reused scratch for the per-equipment drains below and in the step
     // loop: a step in which no equipment warns allocates nothing.
@@ -2926,6 +2929,10 @@ fn assemble_from_blueprint_with_seed(
             windows: resolved_windows,
             infiltration: solvers.resolved_infiltration.clone(),
             site: bp.site_location,
+            // Filled after assembly finishes (including actor
+            // registration), so every construction-time warning is in
+            // report order.
+            warnings: Vec::new(),
             clock: crate::resolved::ResolvedClock {
                 start: local_start.naive_local(),
                 utc_offset_s: (bp.site_location.utc_offset_h * 3600.0).round() as i32,
@@ -3157,6 +3164,13 @@ fn assemble_from_blueprint_with_seed(
         }
         return Err(err);
     }
+
+    // The assembly warnings as a caller-readable value: `validate()`
+    // returns the `ResolvedModel` and `Dwelling::resolved_model()` reads
+    // it back, so the warnings travel on the model (the `hares-types`
+    // warning contract). The read is non-destructive: the dwelling's own
+    // drain (`Dwelling::take_warnings`) and run record are left untouched.
+    dwelling.resolved.warnings = dwelling.warnings.pending_warnings();
 
     Ok(dwelling)
 }
@@ -3703,8 +3717,11 @@ impl Dwelling {
     /// overrides and before warm-up. Per equipment its resolved values
     /// (SI) and the active setpoint sources; per boundary the assembled
     /// RC network's effective R, C and layers; the resolved windows, the
-    /// infiltration inputs and the resolved site. Immutable from build on:
-    /// the value before the first step is the value after a full run.
+    /// infiltration inputs, the resolved site, and the assembly's
+    /// construction-time warnings as caller-readable values (the same
+    /// read-back `DwellingBlueprint::validate` returns). Immutable from
+    /// build on: the value before the first step is the value after a
+    /// full run, warnings included.
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
@@ -5315,6 +5332,21 @@ impl Dwelling {
     ///
     /// The outcome (days run, convergence, the final day's residuals) is
     /// recorded on [`Self::health`] at every return path once warm-up runs.
+    /// Once warm-up runs, both the success and failure paths restore every
+    /// actor's pre-warm-up state, reset every equipment item's stochastic
+    /// state, restore the dwelling RNG, preserve any pending explicit price and
+    /// tariff billing state, and rewind the production clock to step 0, so the
+    /// next [`Self::step`] or [`Self::simulate`] runs the full configured
+    /// horizon independently of the warm-up day count. Actor-interest
+    /// history starts fresh with the restarted production horizon. An actor
+    /// whose restore fails still completes the remaining cleanup: its error is
+    /// returned when warm-up otherwise succeeded, or logged and recorded as a
+    /// `"warmup"` warning while the primary warm-up error is returned when
+    /// warm-up also failed. A dwelling whose clock cannot hold one replay day
+    /// is refused before any state changes; configure warm-up at build time so
+    /// assembly can size the replay clock and forcing table for it. A dwelling
+    /// that has already committed a production step is likewise refused:
+    /// rewinding its clock cannot reconstruct that step's thermal and run state.
     pub fn run_warmup_converged(&mut self, warmup: &hares_input::WarmupConfig) -> Result<u32> {
         WarmupRunner::run_converged(self, warmup)
     }
@@ -18956,6 +18988,75 @@ latent_gain_fraction = 0.08
         );
     }
 
+    /// The post-build warm-up entry refuses loudly when the dwelling's own
+    /// clock cannot hold one replay day: running it anyway would fail a
+    /// replay step once `current_step >= total_steps` with
+    /// `Simulation("simulation already reached configured end")`, after the
+    /// replay had already mutated warm-up state, so the production run would
+    /// no longer be exportable for exact replay. The build's own warm-up is
+    /// unaffected: its assembly clock is widened to the replay's mapped end,
+    /// so a 1-hour February build still replays a full day.
+    #[test]
+    fn run_warmup_converged_refusal_leaves_the_production_run_replayable() {
+        let mut config = parity_candidate(
+            "cz4a_ashp_hpwh",
+            "2024-02-27T00:00:00-07:00",
+            900,
+            hares_input::Warmup::default(),
+        );
+        config.settings.sim_config.duration = chrono::Duration::hours(1);
+        let mut dwelling = Dwelling::from_config(config)
+            .expect("the build's own warm-up runs on the widened assembly clock");
+        assert!(
+            matches!(dwelling.health().warmup, WarmupOutcome::Ran { .. }),
+            "the build's default warm-up must have run, got {:?}",
+            dwelling.health().warmup
+        );
+
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig::default())
+            .expect_err("a 1-hour clock cannot hold warm-up's one-day replay");
+        assert!(
+            err.to_string().contains("full day's 96"),
+            "the refusal must name the replay's step need against the clock's \
+             horizon: {err}"
+        );
+
+        // The refusal happens before warm-up changes any state, so the
+        // untouched production run remains exportable for exact replay.
+        let result = dwelling
+            .simulate()
+            .expect("the refused warm-up leaves the production run runnable");
+        let export = tempfile::tempdir().expect("temp dir");
+        result
+            .export_replay(export.path())
+            .expect("a refused warm-up must not record a state-restoration replay blocker");
+    }
+
+    /// A successful caller-driven warm-up replays the first day, then rewinds
+    /// the production clock so the dwelling still runs its full configured
+    /// horizon rather than mistaking the replay's steps for production steps.
+    #[test]
+    fn caller_driven_warmup_rewinds_clock_for_the_production_run() {
+        let mut config = parity_candidate(
+            "cz4a_ashp_hpwh",
+            "2023-07-01T00:00:00-07:00",
+            3600,
+            hares_input::Warmup::Disabled,
+        );
+        config.settings.sim_config.duration = chrono::Duration::hours(24);
+        let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+        dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig::default())
+            .expect("the caller-driven warm-up runs");
+
+        for step in 0..24 {
+            dwelling.step().unwrap_or_else(|err| {
+                panic!("production step {step} of the configured 24 must run: {err}")
+            });
+        }
+    }
+
     /// A non-finite residual is never a comparison result: a recorded
     /// day-1 daily maximum overwritten with NaN (the zone's own state
     /// stays finite, so the per-step NaN check is not what fires) fails
@@ -18995,6 +19096,428 @@ latent_gain_fraction = 0.08
                 assert!(!converged);
             }
             other => panic!("expected WarmupOutcome::Ran, got {other:?}"),
+        }
+    }
+
+    /// Actor whose decision counter advances on every step (warm-up included)
+    /// and publishes that counter through telemetry so tests can observe
+    /// whether warm-up restoration returned the actor to its pre-warm-up state.
+    struct WarmupCountingActor {
+        name: String,
+        decisions: u32,
+        telemetry: Telemetry,
+        interests: Vec<ActorInterest>,
+    }
+
+    impl WarmupCountingActor {
+        const OUTPUT_VARIABLES: &'static [TelemetryField] = &[TelemetryField::step_count(
+            "decisions",
+            "Number of decide() invocations since construction or restore",
+        )];
+
+        fn new(name: &str) -> Self {
+            let mut telemetry = Telemetry::from_fields(Self::OUTPUT_VARIABLES);
+            telemetry.set("decisions", 0.0);
+            Self {
+                name: name.to_string(),
+                decisions: 0,
+                telemetry,
+                interests: Vec::new(),
+            }
+        }
+
+        fn with_interest(mut self, interest: ActorInterest) -> Self {
+            self.interests.push(interest);
+            self
+        }
+    }
+
+    impl crate::Actor for WarmupCountingActor {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn output_variables(&self) -> &[TelemetryField] {
+            Self::OUTPUT_VARIABLES
+        }
+
+        fn telemetry(&self) -> Option<&Telemetry> {
+            Some(&self.telemetry)
+        }
+
+        fn interests(&self) -> &[ActorInterest] {
+            &self.interests
+        }
+
+        fn decide(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _out: &mut Vec<hares_control::DispatchRequest>,
+        ) {
+            self.decisions += 1;
+            self.telemetry.set("decisions", f64::from(self.decisions));
+        }
+
+        fn save_state(&self) -> std::result::Result<Vec<u8>, HaresError> {
+            postcard::to_allocvec(&self.decisions)
+                .map_err(|e| HaresError::Io(format!("WarmupCountingActor save_state: {e}")))
+        }
+
+        fn load_state(&mut self, data: &[u8]) -> std::result::Result<(), HaresError> {
+            self.decisions = postcard::from_bytes(data)
+                .map_err(|e| HaresError::Io(format!("WarmupCountingActor load_state: {e}")))?;
+            self.telemetry.set("decisions", f64::from(self.decisions));
+            Ok(())
+        }
+    }
+
+    /// Actor whose `save_state` succeeds while `load_state` fails, exercising
+    /// partial-restoration handling in `WarmupRunner::restore_production_state`.
+    struct FailingRestoreActor {
+        name: String,
+    }
+
+    impl FailingRestoreActor {
+        fn new(name: &str) -> Self {
+            Self {
+                name: name.to_string(),
+            }
+        }
+    }
+
+    impl crate::Actor for FailingRestoreActor {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn output_variables(&self) -> &[TelemetryField] {
+            &[]
+        }
+
+        fn decide(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _out: &mut Vec<hares_control::DispatchRequest>,
+        ) {
+        }
+
+        fn save_state(&self) -> std::result::Result<Vec<u8>, HaresError> {
+            Ok(vec![1])
+        }
+
+        fn load_state(&mut self, _data: &[u8]) -> std::result::Result<(), HaresError> {
+            Err(HaresError::Io(
+                "simulated actor restore failure".to_string(),
+            ))
+        }
+    }
+
+    /// Minimal 24-hour hourly stochastic dwelling with warm-up disabled and
+    /// zero thermal feedback from the event load, so production power and
+    /// actor telemetry depend solely on restored stochastic and actor state.
+    fn warmup_restore_test_dwelling() -> Dwelling {
+        let (_dir, toml_path) = temp_toml("warmup_error_restore");
+        let content = r#"building_id = 9001
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 3600
+duration = 86400
+output_chunk_size = 1000
+master_seed = 42
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 10.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+clear_sky_solar = false
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+
+[event_load]
+active_power_w = 1500.0
+active_duration_s = 3600.0
+event_probability = 0.5
+sensible_gain_fraction = 0.0
+latent_gain_fraction = 0.0
+"#;
+        fs::write(&toml_path, content).expect("write warmup restore TOML");
+        Dwelling::from_toml_config(&toml_path).expect("build warmup restore dwelling")
+    }
+
+    /// Collect the full 24-hour production trace: each step's timestamp,
+    /// event-load electric power bits, and the counting actor's decision count.
+    fn collect_warmup_restore_trace(
+        dwelling: &mut Dwelling,
+        actor_name: &str,
+    ) -> Vec<(NaiveDateTime, u64, u64)> {
+        let mut trace = Vec::with_capacity(24);
+        for step_idx in 0..24 {
+            let step = dwelling.step().unwrap_or_else(|err| {
+                panic!("production step {step_idx} of the configured 24 must run: {err}")
+            });
+            let telemetry = dwelling.telemetry().expect("telemetry");
+            let decisions = telemetry
+                .actor_telemetry
+                .get(actor_name)
+                .and_then(|channels| channels.get("decisions"))
+                .copied()
+                .expect("counting actor publishes decisions telemetry");
+            trace.push((
+                step.timestamp,
+                step.net_electric_power_w.to_bits(),
+                decisions.to_bits(),
+            ));
+        }
+        trace
+    }
+
+    /// Build the pre-warm-up baseline RNG word position and 24-hour production
+    /// trace, asserting that both the stochastic event load and the counting
+    /// actor produce non-vacuous activity across the horizon.
+    fn expected_warmup_restore_baseline(
+        with_failing_actor: bool,
+        actor_name: &str,
+    ) -> (u128, Vec<(NaiveDateTime, u64, u64)>) {
+        let mut baseline = warmup_restore_test_dwelling();
+        if with_failing_actor {
+            baseline
+                .add_actor(Box::new(FailingRestoreActor::new("BrokenActor")))
+                .expect("register baseline failing actor");
+        }
+        baseline
+            .add_actor(Box::new(WarmupCountingActor::new(actor_name)))
+            .expect("register baseline counting actor");
+        let expected_rng_pos = baseline.rng.get_word_pos();
+        let expected_trace = collect_warmup_restore_trace(&mut baseline, actor_name);
+        assert!(
+            expected_trace
+                .iter()
+                .any(|(_, power_bits, _)| f64::from_bits(*power_bits) > 0.0),
+            "baseline must fire at least one stochastic event so power parity is non-vacuous"
+        );
+        assert_eq!(
+            expected_trace.last().map(|(_, _, d)| f64::from_bits(*d)),
+            Some(24.0),
+            "baseline actor must decide on every step of the 24-hour horizon"
+        );
+        (expected_rng_pos, expected_trace)
+    }
+
+    /// A non-latching failure during caller-driven warm-up must still restore
+    /// production's RNG, actor, and equipment stochastic state and rewind the
+    /// production clock to step 0 so the full configured horizon stays runnable.
+    #[test]
+    fn caller_driven_warmup_failure_restores_stochastic_state_and_rewinds_clock() {
+        let (expected_rng_pos, expected_trace) = expected_warmup_restore_baseline(false, "Counter");
+
+        let mut dwelling = warmup_restore_test_dwelling();
+        dwelling
+            .add_actor(Box::new(WarmupCountingActor::new("Counter")))
+            .expect("register actor");
+        assert_eq!(dwelling.rng.get_word_pos(), expected_rng_pos);
+
+        warmup_test_hooks::arm_nan_daily_max(1, 1);
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: 2,
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect_err("the day-2 comparison must fail with NanDetected");
+        assert!(
+            matches!(
+                &err,
+                HaresError::NanDetected {
+                    step_index: 2,
+                    zone_id: Some(zone),
+                    ..
+                } if zone.0 == 1
+            ),
+            "expected day-2 NanDetected for zone 1, got {err:?}"
+        );
+
+        assert_eq!(
+            dwelling.rng.get_word_pos(),
+            expected_rng_pos,
+            "dwelling RNG position must be restored after warm-up failure"
+        );
+        let actual_trace = collect_warmup_restore_trace(&mut dwelling, "Counter");
+        assert_eq!(
+            actual_trace, expected_trace,
+            "full production horizon, actor state, and equipment stochastic outputs \
+             must match the pre-warm-up baseline after a non-latching warm-up error"
+        );
+    }
+
+    /// If one actor's `load_state` fails during post-warm-up restoration,
+    /// `run_warmup_converged` must still restore subsequent actors, equipment
+    /// stochastic state, and RNG, and rewind the clock to step 0 before
+    /// returning the restore error.
+    #[test]
+    fn caller_driven_warmup_actor_restore_failure_still_restores_remaining_state_and_rewinds_clock()
+    {
+        let (expected_rng_pos, expected_trace) =
+            expected_warmup_restore_baseline(true, "LaterCounter");
+
+        let mut dwelling = warmup_restore_test_dwelling();
+        dwelling
+            .add_actor(Box::new(FailingRestoreActor::new("BrokenActor")))
+            .expect("register failing actor");
+        dwelling
+            .add_actor(Box::new(WarmupCountingActor::new("LaterCounter")))
+            .expect("register later actor");
+
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: 2,
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect_err("actor restore failure must be reported");
+        assert!(
+            err.to_string().contains("BrokenActor"),
+            "restore error must name the failing actor: {err}"
+        );
+        assert_eq!(
+            dwelling.rng.get_word_pos(),
+            expected_rng_pos,
+            "RNG must still be restored after an earlier actor load_state failure"
+        );
+        let actual_trace = collect_warmup_restore_trace(&mut dwelling, "LaterCounter");
+        assert_eq!(
+            actual_trace, expected_trace,
+            "subsequent actors, equipment stochastic state, and clock rewind must still \
+             complete after an earlier actor load_state failure"
+        );
+    }
+
+    /// When warm-up fails with a non-latching error and an actor also fails
+    /// `load_state`, `run_warmup_converged` must preserve the primary warm-up
+    /// error while still restoring remaining actors, equipment stochastic
+    /// state, RNG, and rewinding the clock.
+    #[test]
+    fn caller_driven_warmup_preserves_primary_error_when_restore_also_fails() {
+        let (expected_rng_pos, expected_trace) =
+            expected_warmup_restore_baseline(true, "LaterCounter");
+
+        let mut dwelling = warmup_restore_test_dwelling();
+        dwelling
+            .add_actor(Box::new(FailingRestoreActor::new("BrokenActor")))
+            .expect("register failing actor");
+        dwelling
+            .add_actor(Box::new(WarmupCountingActor::new("LaterCounter")))
+            .expect("register later actor");
+
+        warmup_test_hooks::arm_nan_daily_max(1, 1);
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: 2,
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect_err("the primary warm-up failure must be returned");
+        assert!(
+            matches!(
+                &err,
+                HaresError::NanDetected {
+                    step_index: 2,
+                    zone_id: Some(zone),
+                    ..
+                } if zone.0 == 1
+            ),
+            "primary warm-up error must be preserved over secondary restore failure, got {err:?}"
+        );
+        assert_eq!(
+            dwelling.rng.get_word_pos(),
+            expected_rng_pos,
+            "RNG must still be restored on combined warm-up + actor-restore failure"
+        );
+        let actual_trace = collect_warmup_restore_trace(&mut dwelling, "LaterCounter");
+        assert_eq!(
+            actual_trace, expected_trace,
+            "subsequent actors, equipment stochastic state, and clock rewind must still \
+             complete on combined warm-up + actor-restore failure"
+        );
+        let warnings = dwelling.take_warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.source.as_ref() == "warmup"
+                    && warning
+                        .message
+                        .contains("the post-warm-up restore failed after warm-up also failed")
+                    && warning.message.contains("BrokenActor")
+                    && warning.message.contains(&err.to_string())
+            }),
+            "the secondary restore failure must be surfaced as a warmup warning, got {warnings:?}"
+        );
+    }
+
+    /// Warm-up starts a fresh production horizon, so its actor-interest
+    /// history must not suppress the first production decision. This holds
+    /// after both a successful replay and a non-latching replay failure.
+    #[test]
+    fn caller_driven_warmup_resets_actor_interest_history_for_production() {
+        for fail_warmup in [false, true] {
+            let mut dwelling = warmup_restore_test_dwelling();
+            dwelling
+                .add_actor(Box::new(
+                    WarmupCountingActor::new("SparseCounter").with_interest(
+                        ActorInterest::ZoneTemperatureDelta {
+                            zone: ZoneId(1),
+                            threshold_c: 1000.0,
+                        },
+                    ),
+                ))
+                .expect("register sparse actor");
+
+            if fail_warmup {
+                warmup_test_hooks::arm_nan_daily_max(1, 1);
+            }
+            let result = dwelling.run_warmup_converged(&hares_input::WarmupConfig {
+                min_days: 2,
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            });
+            if fail_warmup {
+                assert!(
+                    matches!(result, Err(HaresError::NanDetected { .. })),
+                    "the failure arm must reach the non-latching residual error"
+                );
+            } else {
+                result.expect("the success arm must complete warm-up");
+            }
+
+            dwelling.step().expect("the first production step runs");
+            let telemetry = dwelling.telemetry().expect("telemetry");
+            let decisions = telemetry
+                .actor_telemetry
+                .get("SparseCounter")
+                .and_then(|channels| channels.get("decisions"))
+                .copied()
+                .expect("the sparse actor publishes its decision count");
+            assert_eq!(
+                decisions, 1.0,
+                "the first production step must call the sparse actor after warm-up, \
+                 fail_warmup={fail_warmup}"
+            );
         }
     }
 
@@ -20851,50 +21374,6 @@ occupancy = 1.0"#,
             err.to_string().contains("already initialized"),
             "rejection must be an initialization guard error, got: {:?}",
             err
-        );
-    }
-
-    // Temporary probe; deleted before the commit.
-    #[test]
-    fn probe_level0_union_schema() {
-        let mut dwelling = bestest_dwelling();
-        dwelling.reports = vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(0),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Memory,
-        }];
-        let mut load = TestEquipment::new("Sole Load", ControlCapabilities::empty());
-        load.init(&EquipmentConfig::default(), &dwelling.latest_env)
-            .expect("init load stub");
-        replace_equipment_for_test(&mut dwelling, vec![Box::new(load)]);
-        let catalogue = dwelling.catalogue();
-        let names: Vec<String> = catalogue
-            .variables_at_verbosity(0)
-            .iter()
-            .map(|v| v.name.to_string())
-            .collect();
-        println!("level0 count = {}", names.len());
-        println!(
-            "has total electric: {}",
-            names.iter().any(|n| n == "Total Electric Power (kW)")
-        );
-        println!(
-            "binding: {:?}",
-            dwelling.roster.recording.bindings.dwelling.total_electric
-        );
-        println!(
-            "union columns: {}",
-            dwelling.roster.union_schema.fields().len()
-        );
-        println!(
-            "union has total electric: {}",
-            dwelling
-                .roster
-                .union_schema
-                .fields()
-                .iter()
-                .any(|f| f.name() == "Total Electric Power (kW)")
         );
     }
 

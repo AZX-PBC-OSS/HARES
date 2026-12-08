@@ -11,7 +11,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
-use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err};
+use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err, warnings_to_py};
 use crate::py_enums::PyEndUse;
 use crate::py_hvac::{
     PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
@@ -168,12 +168,14 @@ impl PyDwellingBlueprint {
     /// Run the assembly alone and read the resolved model back as a dict:
     /// every construction-time check `build` runs, with no warm-up and no
     /// step. The dict carries the site with its per-field sources, the
-    /// clock, the boundaries' layers, each equipment's typed parameters
-    /// and the active setpoint sources; `Dwelling.resolved_model()` is the
-    /// fuller read-back (the equipment entries with their setpoint labels,
-    /// the windows and the infiltration block). The blueprint is not
-    /// consumed: the builder is cloned, the frozen blueprint the clone
-    /// freezes is validated and dropped.
+    /// clock, the boundaries' layers, each equipment's typed parameters,
+    /// the active setpoint sources and the assembly's construction-time
+    /// warnings (one `"{source}: {message}"` string each);
+    /// `Dwelling.resolved_model()` is the fuller read-back (the equipment
+    /// entries with their setpoint labels, the windows and the
+    /// infiltration block). The blueprint is not consumed: the builder is
+    /// cloned, the frozen blueprint the clone freezes is validated and
+    /// dropped.
     pub fn validate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let blueprint = self.frozen_for_readback(py, "validate")?;
         let model = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -401,10 +403,11 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
 
 /// The resolved model as the dict `DwellingBlueprint.validate()` returns:
 /// the site with its per-field sources, the clock, every boundary's layers,
-/// each equipment's typed parameters and the active setpoint sources.
-/// `Dwelling.resolved_model()` is the fuller read-back: the same equipment
-/// names, ids, end uses and parameters, with each entry's setpoint labels,
-/// plus the windows and the infiltration block.
+/// each equipment's typed parameters, the active setpoint sources and the
+/// assembly's construction-time warnings. `Dwelling.resolved_model()` is
+/// the fuller read-back: the same equipment names, ids, end uses and
+/// parameters, with each entry's setpoint labels, plus the windows and the
+/// infiltration block.
 pub(crate) fn resolved_model_to_py(
     py: Python<'_>,
     model: &hares_core::ResolvedModel,
@@ -531,5 +534,6 @@ pub(crate) fn resolved_model_to_py(
     out.set_item("boundaries", boundaries)?;
     out.set_item("equipment", equipment)?;
     out.set_item("setpoints", setpoints)?;
+    out.set_item("warnings", warnings_to_py(py, &model.warnings)?)?;
     Ok(out.into_any().unbind())
 }

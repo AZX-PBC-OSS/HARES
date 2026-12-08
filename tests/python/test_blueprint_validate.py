@@ -3,6 +3,8 @@ every assembly-time check runs, the resolved model reads back as a dict,
 and the catalogue equals the built dwelling's, all without running a
 step."""
 
+from pathlib import Path
+
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
@@ -110,3 +112,50 @@ def test_validate_rejects_an_infeasible_override():
         _blueprint(overrides=infeasible).validate()
     with pytest.raises(HaresEquipmentError, match="afue"):
         _blueprint(overrides=infeasible).build()
+
+
+def test_validate_surfaces_uncovered_explicit_schedule_warning(tmp_path: Path) -> None:
+    """An uncovered explicitly timestamped schedule surfaces its `schedule`
+    coverage warning directly on `validate()["warnings"]` as a caller-readable
+    value with no tracing subscriber installed."""
+    lines = Path(SCHEDULE).read_text().splitlines()
+    short_schedule = tmp_path / "short_timestamped_schedule.csv"
+    short_schedule.write_text(
+        f"timestamp,{lines[0]}\n"
+        f"2023-07-01T00:00:00-07:00,{lines[1]}\n"
+        f"2023-07-01T01:00:00-07:00,{lines[2]}\n"
+    )
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        str(short_schedule),
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            duration=48 * 3600,
+            time_res=3600,
+            start_time="2023-07-01T00:00:00",
+            warmup=None,
+        ),
+    )
+
+    model = blueprint.validate()
+
+    assert "warnings" in model, (
+        "validate() must surface assembly warnings under 'warnings', "
+        f"got keys {sorted(model)}"
+    )
+    warnings = model["warnings"]
+    assert isinstance(warnings, list)
+    assert all(isinstance(entry, str) for entry in warnings)
+    coverage = [
+        entry
+        for entry in warnings
+        if entry.startswith("schedule:") and "the schedule covers" in entry
+    ]
+    assert len(coverage) == 1, (
+        f"expected exactly one schedule coverage warning on validate(), got {warnings!r}"
+    )
+    assert blueprint.validate()["warnings"] == warnings, (
+        "validating the same blueprint again must return the same warning values"
+    )

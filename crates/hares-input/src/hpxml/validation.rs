@@ -820,27 +820,16 @@ pub fn validate_schedule_temporal_coverage(
         ));
     }
 
-    let schedule_start = schedule.timestamps[0];
-    let schedule_end_exclusive = *schedule.timestamps.last().expect("non-empty timestamps")
-        + Duration::seconds(i64::from(schedule.source_step_secs));
-
-    let mut gaps = Vec::new();
-    if simulation_start < schedule_start {
-        gaps.push(format!(
-            "missing start coverage: [{simulation_start}, {schedule_start})"
-        ));
-    }
-    if simulation_end > schedule_end_exclusive {
-        gaps.push(format!(
-            "missing end coverage: [{schedule_end_exclusive}, {simulation_end})"
+    if simulation_end <= simulation_start {
+        return Some(ValidationError::new(
+            "ScheduleCoverage",
+            "simulation_end must be after simulation_start",
         ));
     }
 
-    if gaps.is_empty() {
-        None
-    } else {
-        Some(ValidationError::new("ScheduleCoverage", gaps.join("; ")))
-    }
+    schedule
+        .coverage_warning(simulation_start, simulation_end)
+        .map(|warning| ValidationError::new("ScheduleCoverage", warning.message))
 }
 
 fn haversine_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f64 {

@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use hares_core::{DwellingConfig, SimulationConfig};
 
+#[path = "../support/day_schedule_csv.rs"]
+mod day_schedule_csv;
+use day_schedule_csv::day_schedule_csv;
 #[path = "../support/fixture_start.rs"]
 mod fixture_start;
 use fixture_start::fixture_start;
@@ -204,14 +207,21 @@ pub fn write_schedule_csv(path: &PathBuf) {
     // that carries a setpoint column next to them is the overlap the
     // setpoint rule warns (the OS-HPXML convention), which would degrade
     // every home the fleet status counts.
-    let rows = [
-        "Time,occupants,clothes_washer,clothes_dryer,dishwasher,cooking_range,hot_water_clothes_washer,hot_water_dishwasher",
-        "2021-01-01T00:00:00-07:00,1.0,0.10,0.10,0.10,0.10,0.10,0.10",
-        "2021-01-01T00:15:00-07:00,1.0,0.20,0.20,0.20,0.20,0.20,0.20",
-        "2021-01-01T00:30:00-07:00,1.0,0.15,0.15,0.15,0.15,0.15,0.15",
-        "2021-01-01T00:45:00-07:00,1.0,0.12,0.12,0.12,0.12,0.12,0.12",
-    ]
-    .join("\n");
+    //
+    // One full day at 15 min: the explicit schedule spans every regression
+    // run's horizon (the fleet-scale run is 24 h), so the run is covered and
+    // no home acquires a coverage warning.
+    const PATTERN: [&str; 4] = [
+        "1.0,0.10,0.10,0.10,0.10,0.10,0.10",
+        "1.0,0.20,0.20,0.20,0.20,0.20,0.20",
+        "1.0,0.15,0.15,0.15,0.15,0.15,0.15",
+        "1.0,0.12,0.12,0.12,0.12,0.12,0.12",
+    ];
+    let rows = day_schedule_csv(
+        "Time,occupants,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
+         hot_water_clothes_washer,hot_water_dishwasher",
+        &PATTERN,
+    );
     fs::write(path, rows).expect("failed to write schedule fixture");
 }
 

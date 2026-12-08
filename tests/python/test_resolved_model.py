@@ -2,8 +2,12 @@
 physics actually uses, readable from the built dwelling as a dict of SI
 floats and strings, before any step runs."""
 
+from pathlib import Path
+
 import pytest
-from conftest import make_dwelling
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
+
+from hares import DwellingBlueprint, SimulationConfig
 
 
 def read_back() -> dict:
@@ -90,6 +94,56 @@ def test_resolved_model_reads_identical_twice():
     first = dwelling.resolved_model()
     second = dwelling.resolved_model()
     assert first == second, "the read-back's dict builds identically on every read"
+
+
+def test_resolved_model_carries_the_assembly_warnings(tmp_path: Path) -> None:
+    """The read-back's ``warnings`` are the assembly's construction-time
+    warnings as ``"{source}: {message}"`` strings: the same list
+    ``DwellingBlueprint.validate()`` returns, equal across repeated reads,
+    and a non-destructive snapshot of what ``take_warnings()`` drains."""
+    hpxml = tmp_path / "window_above_the_guideline.xml"
+    # 1.4 Btu/(h*ft2*F) is above the EnergyPlus flat-glazing guideline and
+    # below the ceiling, so the build succeeds and records the window
+    # warning.
+    hpxml.write_text(
+        Path(HPXML)
+        .read_text()
+        .replace("<UFactor>0.33</UFactor>", "<UFactor>1.4</UFactor>", 1)
+    )
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(hpxml),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2023-01-01T00:00:00",
+            duration=3600,
+            time_res=3600,
+            warmup=None,
+        ),
+    )
+    validated = blueprint.validate()["warnings"]
+
+    dwelling = blueprint.build()
+    model = dwelling.resolved_model()
+
+    assert isinstance(model["warnings"], list)
+    assert all(isinstance(entry, str) for entry in model["warnings"])
+    assert any("WindowUFactor" in entry for entry in model["warnings"]), (
+        "the guideline-band window must warn, so the comparison is not vacuous"
+    )
+    assert model["warnings"] == validated, (
+        "the built dwelling's read-back and DwellingBlueprint.validate() "
+        "must carry the same assembly warnings"
+    )
+    assert dwelling.resolved_model()["warnings"] == model["warnings"], (
+        "the read-back's warnings build identically on every read"
+    )
+    assert dwelling.take_warnings() == model["warnings"], (
+        "the read-back is a snapshot, not a drain: the dwelling's own "
+        "take_warnings() still returns every assembly warning"
+    )
 
 
 def test_resolved_model_carries_the_run_clock():

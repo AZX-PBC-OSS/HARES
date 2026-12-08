@@ -13,7 +13,9 @@
 use std::path::PathBuf;
 
 use chrono::DateTime;
-use hares_input::{ColumnAggregation, ScheduleTimeSeries, parse_schedule_csv};
+use hares_input::{
+    ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin, parse_schedule_csv,
+};
 use hares_types::alloc_count::{CountingAllocator, thread_alloc_bytes, thread_allocations};
 
 #[global_allocator]
@@ -143,6 +145,7 @@ fn a_stamp_unaligned_to_its_own_step_still_expands() {
         column_index: [("occupants".to_string(), 0_usize)].into_iter().collect(),
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     };
 
     let resampled = source.resample(900).expect("upsample should work");

@@ -29,8 +29,8 @@ use std::path::PathBuf;
 
 use hares_input::defaults::DefaultsStore;
 use hares_input::{
-    ColumnAggregation, EquipmentSpec, ScheduleTimeSeries, inject_schedule_into_specs, parse_hpxml,
-    parse_schedule_csv, resolve_equipment,
+    ColumnAggregation, EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    inject_schedule_into_specs, parse_hpxml, parse_schedule_csv, resolve_equipment,
 };
 use hares_physics::units::temperature_f_to_c;
 use hares_types::{ScheduleSourceConfig, Warning};
@@ -400,6 +400,7 @@ fn missing_setpoints_resolve_to_the_default_profile_source() {
         column_index: [("occupants".to_string(), 0_usize)].into_iter().collect(),
         source_step_secs: 60,
         column_aggregations: vec![ColumnAggregation::Mean],
+        timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
     };
     let defaults_dir = repo_root().join("python/hares/defaults");
     let mut warnings: Vec<Warning> = Vec::new();

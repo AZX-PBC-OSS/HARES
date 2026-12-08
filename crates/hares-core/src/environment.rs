@@ -9,8 +9,9 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Timelike};
 use hares_input::forcing::{ForcingKey, ForcingRow, ForcingTable};
 use hares_input::hpxml::building::{BoundaryType, ZoneType};
 use hares_input::{
-    Building, GridServiceConfig, ParsedWeather, ScheduleTimeSeries, SiteLocation,
-    WeatherAddressing, WeatherInput, WeatherMeta, WeatherTimeSeries, monthly_day_counts,
+    Building, GridServiceConfig, ParsedWeather, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    SiteLocation, WeatherAddressing, WeatherInput, WeatherMeta, WeatherTimeSeries,
+    monthly_day_counts,
 };
 use hares_input::{schedule::ScheduleError, weather::WeatherError, weather::WeatherField};
 use hares_physics::{
@@ -303,8 +304,8 @@ impl StepWeatherEvaluator {
             );
         }
 
-        // The weather and schedule time series are addressed by calendar
-        // date; the mains inputs come from the file's own records.
+        // Weather is addressed by calendar date; schedule addressing follows
+        // the series' timestamp provenance. Mains inputs come from the file.
         let (mains_t_annual_avg_c, mains_dt_annual_range_c) =
             compute_mains_inputs(&weather, step_secs);
 
@@ -1037,6 +1038,25 @@ pub enum EnvironmentManagerError {
     Forcing(#[from] HaresError),
 }
 
+/// The sim grid's per-step row for an explicitly timestamped table: the
+/// elapsed seconds from its first timestamp, reduced into the table's cyclic
+/// span and divided to the grid's step. `rem_euclid` keeps a step before the
+/// first timestamp (a negative elapsed) on the cycle's tail rather than a
+/// wrapped row.
+fn elapsed_secs_to_row(elapsed_secs: i64, span_secs: i64, step_secs: u64) -> usize {
+    (elapsed_secs.rem_euclid(span_secs) as u64 / step_secs) as usize
+}
+
+/// The seconds from the 365-day calendar's Jan 1 to `t`: the shared day
+/// ordinal (Feb 29 sharing Mar 1) times the day length plus the time of day.
+fn calendar_seconds<T: Datelike + Timelike>(t: &T) -> u64 {
+    let day_ordinal_0 = u64::from(hares_types::schedule_day_ordinal(t)) - 1;
+    day_ordinal_0 * 86_400
+        + u64::from(t.hour()) * 3600
+        + u64::from(t.minute()) * 60
+        + u64::from(t.second())
+}
+
 fn check_override_carries(
     data: &[Vec<SurfaceIrradiance>],
     surface_id: u32,
@@ -1127,8 +1147,8 @@ pub struct EnvironmentManager {
     /// civil day-of-year across DST transition boundaries.
     #[cfg(feature = "observe")]
     pub(crate) obs_utc_day_of_year: u32,
-    /// When set, schedule indexing uses DST-aware civil time from this IANA
-    /// timezone instead of the fixed UTC offset. Weather indexing is unaffected.
+    /// When set, synthetic annual schedule indexing uses DST-aware civil time
+    /// from this IANA timezone. Explicit schedules and weather are unaffected.
     #[cfg(feature = "dst")]
     civil_tz: Option<chrono_tz::Tz>,
     /// Optional pre-computed per-surface irradiance for each timestep.
@@ -1177,9 +1197,9 @@ impl EnvironmentManager {
     /// Build an environment manager from weather/schedule series and parsed HPXML building.
     ///
     /// `civil_timezone` optionally specifies an IANA timezone string (e.g.
-    /// `"America/New_York"`) for DST-aware schedule indexing. When `None`,
-    /// schedules are indexed by the fixed UTC offset from `start_time`.
-    /// Requires the `dst` cargo feature; returns [`EnvironmentManagerError::DstNotEnabled`]
+    /// `"America/New_York"`) for DST-aware synthetic annual schedule indexing.
+    /// Explicit schedules always use their own timestamp-origin rule. Requires
+    /// the `dst` cargo feature; returns [`EnvironmentManagerError::DstNotEnabled`]
     /// if a timezone is supplied without the feature.
     pub fn new(
         weather: WeatherTimeSeries,
@@ -1240,16 +1260,6 @@ impl EnvironmentManager {
         )
     }
 
-    /// The blueprint build's constructor: the weather and schedule already
-    /// resampled to the blueprint's step (shared parses, one resample per
-    /// unique input), the resolved site location the manager's own
-    /// metadata copy carries (the shared series are never mutated). The
-    /// schedule is the build's own copy, cloned from the blueprint's
-    /// shared series: the assembly's unavailable-period zeroing and the
-    /// schedule injection write it. The forcing table resolves on the
-    /// weather handle the blueprint was built from, so every dwelling the
-    /// blueprint builds on one grid reads one table, and the table's
-    /// lifetime is the handle's.
     /// The blueprint build's constructor: the weather and schedule already
     /// resampled to the blueprint's step (shared parses, one resample per
     /// unique input), the resolved site location the manager's own
@@ -1635,23 +1645,30 @@ impl EnvironmentManager {
 
     /// Compute the schedule array index for the current timestep.
     ///
-    /// When a DST-aware civil timezone is configured, the schedule is indexed
-    /// by civil (wall-clock) time so that occupancy/rate schedules follow local
-    /// DST transitions naturally. Weather indexing is **not** affected -- solar
-    /// position and meteorological data are physical quantities tied to UTC, not
-    /// civil time.
+    /// The row is addressed by the table's provenance
+    /// ([`ScheduleTimestampOrigin`]):
     ///
-    /// In the fallback (non-DST) path the index is also derived from calendar
-    /// time, not a step counter. This ensures leap-year schedule alignment
-    /// (T-0032) is correct regardless of DST configuration.
+    /// - `SyntheticAnnual` (index-only or generated 365-day annual data) is
+    ///   addressed by calendar date: the shared day ordinal (Feb 29 sharing
+    ///   Mar 1) times the day length plus the time of day. With a DST-aware
+    ///   civil timezone configured the civil clock is read, so occupancy and
+    ///   rate schedules follow local DST transitions; weather indexing is
+    ///   unaffected, because solar position and meteorological data are
+    ///   physical quantities tied to UTC, not civil time. Leap-year alignment
+    ///   holds regardless of DST configuration.
+    /// - `ExplicitOffsetAware` is addressed by the exact UTC instant elapsed
+    ///   from the table's first timestamp, so an RFC 3339 CSV never has DST
+    ///   applied twice.
+    /// - `ExplicitLocalNaive` is addressed by the local standard-time seconds
+    ///   elapsed from the table's first timestamp, immune to a ResStock
+    ///   `WeatherMeta` `0.0` placeholder offset.
     ///
-    /// Both paths address the table cyclically: a civil address past the
-    /// table's span wraps to the cycle's start (the weather path's annual
-    /// modular indexing, the shared convention; see
-    /// docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic past
-    /// the table's span"). After a spring-forward the civil clock runs up
-    /// to 3600 s past a run-spanning table's end and the run's last steps
-    /// read the cycle's opening rows.
+    /// Every path addresses the table cyclically: an address past the table's
+    /// span wraps to the cycle's start (the shared annual modular indexing;
+    /// see docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic past
+    /// the table's span"). An explicitly timestamped table that cannot cover
+    /// the run is reported once by [`ScheduleTimeSeries::coverage_warning`]
+    /// during assembly.
     ///
     /// The returned index is the sim grid's per-step row: the published
     /// `schedule_row`, which the occupant's presence and the event replay
@@ -1663,40 +1680,46 @@ impl EnvironmentManager {
     fn compute_schedule_idx(&self, clock: &SimClock) -> usize {
         let schedule_len = self.schedule.len();
         let row_secs = self.schedule.source_step_secs;
-
-        #[cfg(feature = "dst")]
-        if let Some(tz) = self.civil_tz {
-            let sim_time = clock.current_time();
-            let civil = sim_time.with_timezone(&tz);
-            // The schedule rows are 365-day annual data; the row lookup's
-            // day-of-year is the shared 365-day-calendar ordinal.
-            let doy0 = u64::from(hares_types::schedule_day_ordinal(&civil)) - 1;
-            let h = civil.hour() as u64;
-            let m = civil.minute() as u64;
-            let s = civil.second() as u64;
-            let civil_secs = doy0 * 86400 + h * 3600 + m * 60 + s;
-            let step_secs = clock.time_res.num_seconds().unsigned_abs();
-            if step_secs == 0 {
-                return 0;
-            }
-            let year_secs = schedule_len as u64 * u64::from(row_secs);
-            return (civil_secs % year_secs / step_secs) as usize;
-        }
-
-        // Fallback: derive the schedule row from the current sim time with
-        // the same 365-day-calendar ordinal as the DST path.
-        let sim_time = clock.current_time();
-        let doy0 = u64::from(hares_types::schedule_day_ordinal(&sim_time)) - 1;
-        let h = sim_time.hour() as u64;
-        let m = sim_time.minute() as u64;
-        let s = sim_time.second() as u64;
-        let civil_secs = doy0 * 86400 + h * 3600 + m * 60 + s;
         let step_secs = clock.time_res.num_seconds().unsigned_abs();
-        if step_secs == 0 {
+        // A zero-length table, a zero row step, or a zero sim step has no
+        // addressable row: the first row is the caller's only safe answer.
+        if schedule_len == 0 || row_secs == 0 || step_secs == 0 {
             return 0;
         }
-        let year_secs = schedule_len as u64 * u64::from(row_secs);
-        (civil_secs % year_secs / step_secs) as usize
+        // The table's total span in seconds, checked so a pathological length
+        // cannot overflow the arithmetic (a non-positive span returns row 0).
+        let Some(span_secs) = (schedule_len as i64)
+            .checked_mul(i64::from(row_secs))
+            .filter(|&span| span > 0)
+        else {
+            return 0;
+        };
+
+        match self.schedule.timestamp_origin {
+            ScheduleTimestampOrigin::ExplicitOffsetAware => {
+                let elapsed_secs = clock
+                    .current_time()
+                    .signed_duration_since(self.schedule.timestamps[0])
+                    .num_seconds();
+                elapsed_secs_to_row(elapsed_secs, span_secs, step_secs)
+            }
+            ScheduleTimestampOrigin::ExplicitLocalNaive => {
+                let elapsed_secs = (clock.current_time().naive_local()
+                    - self.schedule.timestamps[0].naive_local())
+                .num_seconds();
+                elapsed_secs_to_row(elapsed_secs, span_secs, step_secs)
+            }
+            ScheduleTimestampOrigin::SyntheticAnnual => {
+                #[cfg(feature = "dst")]
+                let civil_secs = match self.civil_tz {
+                    Some(tz) => calendar_seconds(&clock.current_time().with_timezone(&tz)),
+                    None => calendar_seconds(&clock.current_time()),
+                };
+                #[cfg(not(feature = "dst"))]
+                let civil_secs = calendar_seconds(&clock.current_time());
+                (civil_secs % span_secs as u64 / step_secs) as usize
+            }
+        }
     }
     #[must_use]
     pub fn schedule(&self) -> &ScheduleTimeSeries {
@@ -3047,6 +3070,7 @@ mod tests {
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
     }
 
@@ -3063,7 +3087,46 @@ mod tests {
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         }
+    }
+
+    /// An explicitly timestamped schedule of `n` rows starting at `start`,
+    /// each row's single column its own index, so a read names its row.
+    fn explicit_schedule(
+        n: usize,
+        start: DateTime<FixedOffset>,
+        step_secs: u32,
+        origin: ScheduleTimestampOrigin,
+    ) -> ScheduleTimeSeries {
+        let timestamps: Vec<DateTime<FixedOffset>> = (0..n)
+            .map(|i| start + Duration::seconds(i64::from(step_secs) * i as i64))
+            .collect();
+        let values: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        let mut index = HashMap::new();
+        index.insert("row_idx".to_string(), 0);
+        ScheduleTimeSeries {
+            timestamps,
+            column_names: vec!["row_idx".to_string()],
+            columns: vec![values],
+            column_index: index,
+            source_step_secs: step_secs,
+            column_aggregations: vec![],
+            timestamp_origin: origin,
+        }
+    }
+
+    /// The schedule payload's first value for the manager's step.
+    fn first_schedule_value(manager: &mut EnvironmentManager, clock: &SimClock) -> f64 {
+        manager
+            .update(clock, &[])
+            .expect("update")
+            .domains
+            .schedule
+            .get()
+            .and_then(|d| d.custom_payload.clone())
+            .and_then(|p| p.first().copied())
+            .expect("schedule payload")
     }
 
     fn building(indoor_design_temp_c: Option<f64>) -> Building {
@@ -3662,6 +3725,286 @@ mod tests {
         let march_2_05h = 60 * 24 + 5;
         assert_eq!(row_at("2023-03-02T05:00:00+00:00"), Some(march_2_05h));
         assert_eq!(row_at("2024-03-02T05:00:00+00:00"), Some(march_2_05h));
+    }
+
+    /// A run beginning before an explicit schedule's first timestamp reads
+    /// the cycle's tail, the negative-elapsed counterpart of past-end wrap.
+    #[test]
+    fn explicit_schedule_before_its_first_timestamp_reads_the_cycle_tail() {
+        let schedule_start =
+            DateTime::parse_from_rfc3339("2023-07-01T00:00:00+00:00").expect("schedule start");
+        let run_start = schedule_start - Duration::hours(1);
+
+        for origin in [
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+            ScheduleTimestampOrigin::ExplicitLocalNaive,
+        ] {
+            let schedule = explicit_schedule(24, schedule_start, 3600, origin);
+            let mut manager = EnvironmentManager::new(
+                weather_series(),
+                schedule,
+                &building(Some(21.0)),
+                StdDuration::from_secs(3600),
+                run_start,
+                None,
+            )
+            .expect("manager");
+            let clock = SimClock::new(run_start, Duration::hours(1), Duration::hours(2));
+            assert_eq!(
+                manager.update(&clock, &[]).expect("update").schedule_row,
+                Some(23),
+                "one hour before the first row wraps to the last row for {origin:?}"
+            );
+        }
+    }
+
+    /// A timestamped CSV whose rows start on the run's own start date reads
+    /// its row 0 at step 0, never a rotated Jan 1 row.
+    #[test]
+    fn timestamped_schedule_starting_mid_year_reads_row_zero() {
+        let start = DateTime::parse_from_rfc3339("2023-07-01T00:00:00+00:00").expect("start");
+        let schedule = explicit_schedule(
+            8760,
+            start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .expect("manager");
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+        assert_eq!(
+            manager.update(&clock, &[]).expect("update").schedule_row,
+            Some(0),
+            "step 0 must read the schedule's own first row"
+        );
+    }
+
+    /// An explicit schedule crosses Dec 31 into Jan 1 by elapsed seconds:
+    /// the step at Jan 1 00:00 reads the row after Dec 31's, never the
+    /// calendar's Jan 1 row.
+    #[test]
+    fn explicit_schedule_crosses_the_year_boundary_by_elapsed_seconds() {
+        let start = DateTime::parse_from_rfc3339("2023-12-31T23:00:00+00:00").expect("start");
+        let schedule = explicit_schedule(
+            48,
+            start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .expect("manager");
+        let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(3));
+        let mut rows = Vec::new();
+        for _ in 0..3 {
+            rows.push(manager.update(&clock, &[]).expect("update").schedule_row);
+            clock.next();
+        }
+        assert_eq!(rows, vec![Some(0), Some(1), Some(2)]);
+    }
+
+    /// A 8784-row leap-year explicit schedule reads its own elapsed rows:
+    /// with the leap day simulated, Feb 29 00:00 reads row 1416 and Mar 1
+    /// reads row 1440; with the typical-year skip the run jumps from Feb 28
+    /// to Mar 1, so the step whose linear time is Feb 29 reads Mar 1's row.
+    #[test]
+    fn explicit_leap_year_schedule_reads_elapsed_rows_with_and_without_the_feb29_skip() {
+        let start = DateTime::parse_from_rfc3339("2024-01-01T00:00:00+00:00").expect("start");
+        let schedule = explicit_schedule(
+            8784,
+            start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+
+        let manager_and_clock = |skip_feb29: bool| {
+            let manager = EnvironmentManager::new(
+                weather_series(),
+                schedule.clone(),
+                &building(Some(21.0)),
+                StdDuration::from_secs(3600),
+                start,
+                None,
+            )
+            .expect("manager");
+            let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(2000));
+            clock.skip_feb29 = skip_feb29;
+            (manager, clock)
+        };
+        let advance = |manager: &mut EnvironmentManager, clock: &mut SimClock, steps: u64| {
+            for _ in 0..steps {
+                clock.next();
+            }
+            manager.update(clock, &[]).expect("update").schedule_row
+        };
+
+        let (mut manager, mut clock) = manager_and_clock(false);
+        // Feb 29 00:00 is 59 days in (Jan 31 + Feb 28) = 1416 h; Mar 1 is 1440 h.
+        assert_eq!(advance(&mut manager, &mut clock, 1416), Some(1416));
+        assert_eq!(advance(&mut manager, &mut clock, 24), Some(1440));
+
+        let (mut manager, mut clock) = manager_and_clock(true);
+        // The skipped day's rows are never read: Feb 29's step lands on Mar 1.
+        assert_eq!(advance(&mut manager, &mut clock, 1416), Some(1440));
+        assert_eq!(advance(&mut manager, &mut clock, 1), Some(1441));
+    }
+
+    /// A two-year explicit schedule cycles over its 17520-row span by
+    /// elapsed seconds: 2024-01-01 reads the second year's Jan 1 (row 8760)
+    /// and the span's own end (2024-12-31, 730 days on) wraps to row 0.
+    #[test]
+    fn explicit_multi_year_schedule_cycles_over_its_full_span() {
+        let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00+00:00").expect("start");
+        let schedule = explicit_schedule(
+            17_520,
+            start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .expect("manager");
+
+        let row_at = |manager: &mut EnvironmentManager, when: &str| {
+            let when = DateTime::parse_from_rfc3339(when).expect("when");
+            let clock = SimClock::new(when, Duration::hours(1), Duration::hours(2));
+            manager.update(&clock, &[]).expect("update").schedule_row
+        };
+        assert_eq!(
+            row_at(&mut manager, "2024-01-01T00:00:00+00:00"),
+            Some(8760)
+        );
+        assert_eq!(row_at(&mut manager, "2024-12-31T00:00:00+00:00"), Some(0));
+    }
+
+    /// A 2018-timestamped schedule run in 2023 addresses by elapsed seconds
+    /// (five years on) and reports the uncovered span once, naming both
+    /// years' drift.
+    #[test]
+    fn cross_year_explicit_schedule_addresses_by_elapsed_seconds_and_warns_uncovered() {
+        let schedule_start =
+            DateTime::parse_from_rfc3339("2018-01-01T00:00:00+00:00").expect("schedule");
+        let schedule = explicit_schedule(
+            24,
+            schedule_start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let run_start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00+00:00").expect("run");
+        let run_end = run_start + Duration::hours(2);
+
+        let warning = schedule
+            .coverage_warning(run_start, run_end)
+            .expect("a 2018 schedule cannot cover a 2023 run");
+        assert_eq!(warning.source.as_ref(), "schedule");
+        assert!(
+            warning.message.contains("2023") && warning.message.contains("2018"),
+            "the warning names both years: {}",
+            warning.message
+        );
+
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            run_start,
+            None,
+        )
+        .expect("manager");
+        let clock = SimClock::new(run_start, Duration::hours(1), Duration::hours(2));
+        // 2018-01-01 to 2023-01-01 is a whole number of days, so the cyclic
+        // span lands on row 0.
+        assert_eq!(
+            manager.update(&clock, &[]).expect("update").schedule_row,
+            Some(0)
+        );
+    }
+
+    /// A naive schedule whose stamps were localized under a `0.0` placeholder
+    /// offset is addressed by local wall clock: a Denver run reads row 0 at
+    /// its own start, never shifted by the site's offset.
+    #[test]
+    fn naive_schedule_with_placeholder_offset_reads_row_zero_at_the_run_start() {
+        let naive_start = utc_offset()
+            .with_ymd_and_hms(2023, 7, 1, 0, 0, 0)
+            .single()
+            .expect("naive start");
+        let schedule = explicit_schedule(
+            24,
+            naive_start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitLocalNaive,
+        );
+        let run_start = FixedOffset::west_opt(7 * 3600)
+            .expect("offset")
+            .with_ymd_and_hms(2023, 7, 1, 0, 0, 0)
+            .single()
+            .expect("run start");
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            run_start,
+            None,
+        )
+        .expect("manager");
+        let clock = SimClock::new(run_start, Duration::hours(1), Duration::hours(2));
+        assert_eq!(
+            manager.update(&clock, &[]).expect("update").schedule_row,
+            Some(0)
+        );
+    }
+
+    /// A mid-year explicit CSV upsampled from hourly rows to a 900 s grid
+    /// holds its source rows: the per-step row divides by the expansion, so
+    /// steps 0..3 read row 0 and step 4 reads row 1.
+    #[test]
+    fn held_row_upsampled_mid_year_csv_reads_row_zero_through_its_first_hour() {
+        let start = DateTime::parse_from_rfc3339("2023-07-01T00:00:00+00:00").expect("start");
+        let schedule = explicit_schedule(
+            8760,
+            start,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let mut manager = EnvironmentManager::new(
+            weather_series(),
+            schedule,
+            &building(Some(21.0)),
+            StdDuration::from_secs(900),
+            start,
+            None,
+        )
+        .expect("manager");
+        assert_eq!(manager.schedule_upsample_factor(), 4);
+        let mut clock = SimClock::new(start, Duration::seconds(900), Duration::hours(2));
+        let mut values = Vec::new();
+        for _ in 0..5 {
+            values.push(first_schedule_value(&mut manager, &clock));
+            clock.next();
+        }
+        assert_eq!(values, vec![0.0, 0.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -4324,7 +4667,7 @@ mod tests {
     /// The original non-DST fallback used `(step + schedule_start_offset) % len`,
     /// which accumulates the step counter linearly. After Feb 29 in a leap year,
     /// the step counter is +1 relative to the adjusted doy0, permanently shifting
-    /// the schedule by one day for the remainder of the year. T-0032.
+    /// the schedule by one day for the remainder of the year.
     #[test]
     fn non_dst_running_path_handles_leap_year_feb_29() {
         let n = 8760;
@@ -4341,6 +4684,7 @@ mod tests {
             column_index: col_idx,
             source_step_secs: 3600,
             column_aggregations: vec![],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         let weather = WeatherTimeSeries {
             meta: WeatherMeta {
@@ -5039,6 +5383,7 @@ mod tests {
                 column_index: index,
                 source_step_secs: 3600,
                 column_aggregations: vec![],
+                timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
             }
         }
 
@@ -5097,7 +5442,7 @@ mod tests {
         #[test]
         fn schedule_without_dst_unchanged() {
             // Use 2023 (non-leap year) to isolate DST behaviour from leap-year
-            // schedule offset concerns (T-0032).
+            // schedule offset concerns.
             let start = utc_offset().with_ymd_and_hms(2023, 3, 12, 6, 0, 0).unwrap();
             let mut mgr_no_dst = EnvironmentManager::new(
                 annual_hourly_weather(),
@@ -5122,7 +5467,7 @@ mod tests {
         /// Civil time jumps from 1:59:59 to 3:00:00. Schedule row for civil
         /// hour 2 AM is never accessed; hour 3 AM is used instead.
         /// Uses 2023 (non-leap year) to isolate DST behaviour from leap-year
-        /// schedule offset concerns (T-0032).
+        /// schedule offset concerns.
         #[test]
         fn schedule_spring_forward_skips_civil_hour() {
             // EST = UTC-5. At 2023-03-12T07:00:00Z the wall clock is 2:00 AM EST,
@@ -5164,7 +5509,7 @@ mod tests {
         /// Civil time 1:00 AM occurs twice. The schedule row for civil hour 1 AM
         /// is reused for both occurrences.
         /// Uses 2023 (non-leap year) to isolate DST behaviour from leap-year
-        /// schedule offset concerns (T-0032).
+        /// schedule offset concerns.
         #[test]
         fn schedule_fall_back_reuses_civil_hour() {
             // EDT = UTC-4. At 2023-11-05T05:00:00Z the wall clock is 1:00 AM EDT.
@@ -5200,6 +5545,53 @@ mod tests {
             assert!(
                 (val2 - 7393.0).abs() < 1e-6,
                 "second 1 AM (fall-back): expected row 7393, got {val2}"
+            );
+        }
+
+        /// America/Denver at a summer start, for all three origins: the
+        /// synthetic annual table reads the civil wall clock (MDT), while
+        /// both explicit origins read elapsed time from their own first
+        /// timestamp and never apply DST a second time.
+        #[test]
+        fn denver_summer_start_addresses_each_origin_correctly() {
+            let denver = FixedOffset::west_opt(7 * 3600).expect("offset");
+            let start = denver.with_ymd_and_hms(2023, 7, 1, 0, 0, 0).unwrap();
+            // The run's start is 01:00 civil time in Denver (MDT, UTC-6).
+            let tz: chrono_tz::Tz = "America/Denver".parse().unwrap();
+            let civil = start.with_timezone(&tz);
+            let civil_row = (u64::from(hares_types::schedule_day_ordinal(&civil)) - 1) * 24
+                + u64::from(civil.hour());
+            assert_eq!(civil_row, 181 * 24 + 1, "the summer start is 01:00 civil");
+
+            let row_for = |origin: ScheduleTimestampOrigin| {
+                let schedule = explicit_schedule(8760, start, 3600, origin);
+                let mut manager = EnvironmentManager::new(
+                    annual_hourly_weather(),
+                    schedule,
+                    &building(Some(21.0)),
+                    StdDuration::from_secs(3600),
+                    start,
+                    Some("America/Denver"),
+                )
+                .expect("manager");
+                let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+                manager.update(&clock, &[]).expect("update").schedule_row
+            };
+
+            assert_eq!(
+                row_for(ScheduleTimestampOrigin::SyntheticAnnual),
+                Some(civil_row as usize),
+                "the synthetic table reads the civil wall clock"
+            );
+            assert_eq!(
+                row_for(ScheduleTimestampOrigin::ExplicitOffsetAware),
+                Some(0),
+                "an offset-aware table reads elapsed instants from its first row"
+            );
+            assert_eq!(
+                row_for(ScheduleTimestampOrigin::ExplicitLocalNaive),
+                Some(0),
+                "a naive table reads local standard time from its first row"
             );
         }
 
@@ -5327,11 +5719,12 @@ mod tests {
                 column_index: index,
                 source_step_secs: 900,
                 column_aggregations: vec![],
+                timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
             }
         }
 
-        /// The documented cyclic-addressing convention's DST edge, the
-        /// reviewer's probe shape: a five-day March run at 900 s over
+        /// The documented cyclic-addressing convention's DST edge: a
+        /// five-day March run at 900 s over
         /// America/Denver's 2024 spring-forward. The table spans the run
         /// in fixed-offset time, each row's value its own index; after
         /// the spring-forward the civil clock runs up to 3600 s past the

@@ -200,7 +200,9 @@ offset = shifted / step_secs
 Weather wraps annually via modular indexing:
 `idx = (current_step + weather_start_offset) % weather.len()`
 
-Schedule offset uses the same pattern without the midpoint shift.
+Synthetic annual schedule offset uses the same pattern without the midpoint
+shift. Explicitly timestamped schedules instead use elapsed seconds from their
+first timestamp; see [Schedule Sources](schedule-sources.md#timestamp-addressing).
 
 ---
 
@@ -269,19 +271,34 @@ Output: `Vec<SurfaceIrradiance>` with `direct_w_m2`, `diffuse_w_m2`,
 
 ### Step 3: Schedule Values
 
-Index into schedule columns at `(current_step + schedule_offset) % len`.
-All columns extracted for the current row.
+The row the schedule columns read is `EnvironmentManager::compute_schedule_idx`
+(`crates/hares-core/src/environment.rs`), which dispatches on the table's
+timestamp origin (`ScheduleTimestampOrigin`). Every origin addresses the table
+cyclically: the address wraps modulo the table's span (rows times step). All
+columns extracted for the current row. The two explicit origins address the
+clock's mapped timestamps, so under a typical-year file that skips Feb 29 no
+step lands on Feb 29 and an explicit table's Feb 29 rows are unread.
+
+- **`SyntheticAnnual`** (index-only CSV or generated default): 365-day calendar
+  addressing from the step's date and time, with February 29 sharing March 1's
+  address and the cycle wrapping at the year end.
+- **`ExplicitOffsetAware`**: elapsed UTC seconds from the table's first
+  timestamp, divided by the sim step to the row.
+- **`ExplicitLocalNaive`**: elapsed local standard-time seconds from the
+  table's first timestamp, divided the same way.
 
 **DST-aware indexing** (optional, behind `dst` cargo feature): When a civil
 timezone is configured via `EnvironmentManager::new(civil_timezone: Some("America/New_York"))`,
-schedule indexing converts simulation time to civil time using `chrono-tz` before
-computing the schedule index. This correctly handles:
-- Spring forward: civil time jumps, schedule index skips one hour
-- Fall back: civil time repeats, schedule index reuses one hour
+the `SyntheticAnnual` origin converts simulation time to civil time using
+`chrono-tz` before computing the calendar address. This correctly handles:
+- Spring forward: civil time jumps, schedule address skips one hour
+- Fall back: civil time repeats, schedule address reuses one hour
 
-Weather indexing is **never** affected by DST — it stays on the fixed UTC offset,
-which is physically correct for outdoor conditions. Only occupancy/rate schedules
-that follow civil time use DST conversion.
+The two explicit origins are never DST-converted: they address by elapsed
+seconds from their own first timestamp, so the file's timestamps already fix
+the mapping. Weather indexing is also never affected by DST: it stays on the
+fixed UTC offset, which is physically correct for outdoor conditions. Only
+synthetic annual schedules follow civil time.
 
 When the `dst` feature is not compiled, supplying a timezone returns
 `EnvironmentManagerError::DstNotEnabled`.

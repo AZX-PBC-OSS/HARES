@@ -175,8 +175,20 @@ counting the steps that contributed a value.
 row's `Time`. A schedule row maps to a step by the step's local time of
 year divided by the step length, over a 365-day year: dates after
 February 28 in a leap year take their non-leap ordinal. With
-`civil_timezone` set, the local time is the step's civil time in that
-zone, so the schedule follows the wall clock through daylight saving.
+`civil_timezone` set in a `dst`-feature build of the engine, the local
+time is the step's civil time in that zone, so the schedule follows the
+wall clock through daylight saving; the extension this repository builds
+carries no `dst` feature, so a dwelling built with the setting fails at
+construction naming the feature.
+The annual addressing above is what an index-only or generated schedule
+gets. A schedule CSV with a `timestamp` or `time` column is addressed
+differently: its rows are addressed by the seconds elapsed from the
+file's first timestamp, not by the calendar. Rows carrying UTC offsets
+are addressed by true elapsed instants; naive rows by elapsed local
+standard-time wall-clock seconds, with no DST rules inferred. The
+addressing is cyclic past the file's own span, and a file that cannot
+cover the run reports a single `"schedule"` warning at initialization.
+See [Schedule Sources](schedule-sources.md) for the full contract.
 
 The weather is read by calendar date under the EnergyPlus typical and
 actual year rules (the config's `weather_year`, `typical` by default):
@@ -618,6 +630,15 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version` — it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- Explicitly timestamped schedule CSVs (a `timestamp` or `time` column) now
+  address their rows by the elapsed seconds from their first timestamp rather
+  than from Jan 1, so a mid-year file reads its row 0 at the run's first
+  step, and a table that cannot cover the run's span surfaces one
+  schedule coverage warning (the checked span widens to the 24-hour
+  warm-up day on sub-day runs with warm-up enabled). No golden manifest
+  changes: every committed golden uses an index-only schedule with the
+  annual calendar addressing.
 
 - The engine's conditioned zone holds its setpoints: the ideal-capacity
   controller targets the band's bounds inclusively (the mid-band carry

@@ -16,6 +16,8 @@ use hares_types::{
     FuelType, PortDeclaration, Telemetry,
 };
 
+#[path = "../tests/support/day_schedule_csv.rs"]
+mod day_schedule_csv;
 #[path = "../tests/support/fixture_start.rs"]
 mod fixture_start;
 
@@ -56,14 +58,21 @@ pub fn write_schedule_csv(path: &PathBuf) {
     // columns, so the HVAC setpoints come from the HPXML's own profiles.
     // The shipped defaults directory supplies the lighting and plug-load
     // profiles the file omits.
-    let rows = [
-        "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,hot_water_clothes_washer,hot_water_dishwasher",
-        "2021-01-01T00:00:00-07:00,0.10,0.0,0.0,0.0,0.1,0.0",
-        "2021-01-01T00:15:00-07:00,0.20,0.5,0.0,0.0,0.2,0.0",
-        "2021-01-01T00:30:00-07:00,0.15,0.5,0.3,0.0,0.15,0.3",
-        "2021-01-01T00:45:00-07:00,0.12,0.0,0.0,0.6,0.12,0.0",
-    ]
-    .join("\n");
+    //
+    // One full day at 15 min: the 24 h bench runs are covered without a
+    // coverage warning, while the longer multi-day runs (48 h, 30 d, 365 d)
+    // wrap cyclically past the day with their expected coverage warning.
+    const PATTERN: [&str; 4] = [
+        "0.10,0.0,0.0,0.0,0.1,0.0",
+        "0.20,0.5,0.0,0.0,0.2,0.0",
+        "0.15,0.5,0.3,0.0,0.15,0.3",
+        "0.12,0.0,0.0,0.6,0.12,0.0",
+    ];
+    let rows = day_schedule_csv::day_schedule_csv(
+        "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
+         hot_water_clothes_washer,hot_water_dishwasher",
+        &PATTERN,
+    );
     fs::write(path, rows).expect("failed to write schedule fixture");
 }
 

@@ -1594,26 +1594,36 @@ the references' differing scopes.
 - **Reference behavior:** none; OCHRE drives schedules from Python datetime
   objects and has no table-addressing convention to diverge from. The
   convention at issue is HARES's own, inherited from the weather path.
-- **HARES behavior:** the address is CYCLIC. The civil address
-  `(365-day ordinal seconds) / step` past the table's span wraps modulo
-  `table_len` to the cycle's opening rows, the same modular indexing the
-  weather path documents ("Weather wraps annually via modular indexing
-  ... Schedule offset uses the same pattern without the midpoint shift",
-  docs/weather-pipeline.md) and the schedule-backed sources' own
-  `BoundaryPolicy::Wrap` policy offers at the equipment layer.
+- **HARES behavior:** the address is CYCLIC. The address past the table's span
+  wraps modulo `table_len` to the cycle's opening rows, relative to the
+  addressing origin the table declares (`ScheduleTimestampOrigin`): the annual
+  calendar's Jan 1 for a `SyntheticAnnual` table (index-only or generated,
+  `(365-day ordinal seconds) / step`), the first timestamp's UTC instant for
+  an `ExplicitOffsetAware` CSV, and the first timestamp's local standard-time
+  wall clock for an `ExplicitLocalNaive` CSV. The wrap is the same modular
+  indexing the weather path documents ("Weather wraps annually via modular
+  indexing ... Schedule offset uses the same pattern without the midpoint
+  shift", docs/weather-pipeline.md) and the schedule-backed sources' own
+  `BoundaryPolicy::Wrap` policy offers at the equipment layer. An explicitly
+  timestamped table that cannot cover the run's span is reported once at
+  initialization by the structured `"schedule"` coverage warning
+  (`ScheduleTimeSeries::coverage_warning`), which names the table's covered
+  range and the run's needed range and conditionally adds leap-year drift and
+  offset-mismatch diagnostics; the cyclic wrap remains the addressing rule
+  the warning accompanies, not a replacement for it.
 - **Justification:** the wrap is the pinned convention, not an accident:
   `schedule_index_wraps_after_schedule_length` and
   `schedule_value_is_loaded_each_timestep` pin the modulo read past the
   span from the repository's earliest snapshot, and the annual tables the
   CSV path ships (8760 rows) never reach the wrap inside a year. The
   alternative (clamping an out-of-span address to the table's LAST row,
-  "a schedule holds its end state") was assessed against the reviewer's
-  edge and rejected: it breaks the two pinned periodic-read tests, breaks
+  "a schedule holds its end state") was assessed against the edge below
+  and rejected: it breaks the two pinned periodic-read tests, breaks
   the weather path's documented shared pattern for no schedule-side
   benefit (the annual CSVs the fixtures ship never leave the span), and
   would make the weather and schedule conventions disagree.
-- **The edge (the reviewer's probe), as the convention's example:** a
-  five-day March run at 900 s over America/Denver's 2024 spring-forward
+- **The edge, as the convention's example:** a five-day March run at 900 s
+  over America/Denver's 2024 spring-forward
   (`start_time = "2024-03-09T00:00:00-07:00"`, `civil_timezone =
   "America/Denver"`). The generated table spans the run in fixed-offset
   time; after the Mar 10 spring-forward the civil clock runs up to 3600 s
@@ -1631,14 +1641,21 @@ the references' differing scopes.
 - **Measured impact:** none on the shipped fixtures (annual tables, runs
   inside the span, the year-boundary case in span by the ordinal reset);
   the DST tail edge affects only a run whose civil clock overflows a
-  run-spanning table, the March probe shape above.
+  run-spanning table, the March edge shape above. An explicitly timestamped
+  CSV run past its span wraps the same way and is reported once by the
+  `"schedule"` coverage warning, so an uncovered explicit schedule is visible
+  in the run's warnings rather than silent.
 - **Pinning tests:**
   `crates/hares-core/src/environment.rs`
   `dst_run_tail_past_the_generated_tables_span_wraps_per_the_cyclic_convention`
-  (the probe shape's tail reading the cycle's opening rows),
+  (the spring-forward tail reading the cycle's opening rows),
   `schedule_index_wraps_after_schedule_length`,
   `schedule_value_is_loaded_each_timestep`,
-  `generated_schedule_dec31_wraps_to_the_jan1_profile`.
+  `generated_schedule_dec31_wraps_to_the_jan1_profile`,
+  `crates/hares-input/src/schedule.rs`'s `coverage_warning` tests and
+  `crates/hares-core/src/environment.rs`
+  `cross_year_explicit_schedule_addresses_by_elapsed_seconds_and_warns_uncovered`
+  (elapsed-seconds addressing across years with the warning).
 
 ## D-035: The HVAC `space_fraction` scales the metering, not the zone gains
 

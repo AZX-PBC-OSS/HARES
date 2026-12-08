@@ -147,14 +147,26 @@ impl DwellingBlueprint {
     /// built dwelling's `resolved_model()` carries. An infeasible input
     /// fails here with the same error the build fails with, in a fraction
     /// of its cost (the warm-up's simulated days are the build's cost the
-    /// caller does not pay to learn the input is infeasible).
+    /// caller does not pay to learn the input is infeasible). The
+    /// assembly's construction-time warnings travel as caller-readable
+    /// values on [`ResolvedModel::warnings`] (the same values a built
+    /// dwelling's `resolved_model()` carries) and are also emitted through
+    /// `tracing` on both paths, so a read-back that succeeds still reports
+    /// an uncovered explicit schedule.
     ///
     /// # Errors
     ///
     /// [`HaresError`] when the assembly fails, naming the cause the build
     /// names.
     pub fn validate(self: &Arc<Self>) -> Result<ResolvedModel, HaresError> {
-        let dwelling = self.assemble_for_readback()?;
+        let mut dwelling = self.assemble_for_readback()?;
+        // The returned model already carries the warnings
+        // (`ResolvedModel::warnings`); draining and tracing them here keeps
+        // the log signal for a caller with a subscriber installed (the
+        // `Err` path already traces).
+        for entry in dwelling.take_warnings() {
+            tracing::warn!("{entry}");
+        }
         Ok(dwelling.into_resolved_model())
     }
 

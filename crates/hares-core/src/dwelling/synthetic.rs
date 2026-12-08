@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use hares_input::{
-    Building, ColumnAggregation, ScheduleTimeSeries, SimulationConfig, WeatherMeta,
-    WeatherTimeSeries,
+    Building, ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin, SimulationConfig,
+    WeatherMeta, WeatherTimeSeries,
 };
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
@@ -2237,6 +2237,7 @@ pub(crate) fn build_synthetic_schedule(
             column_index,
             source_step_secs: step_secs,
             column_aggregations,
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         },
         event_window_schedule_col,
         event_probability_schedule_col,
@@ -3274,6 +3275,15 @@ flow_schedule_m3_s = {schedule}
                 "the error must name the field, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn synthetic_schedule_marks_code_built_rows_as_synthetic_annual() {
+        let result = build_synthetic_schedule(&diurnal_config()).expect("the schedule builds");
+        assert_eq!(
+            result.schedule.timestamp_origin,
+            ScheduleTimestampOrigin::SyntheticAnnual
+        );
     }
 
     /// The fan schedule expands to per-step values by the step's start

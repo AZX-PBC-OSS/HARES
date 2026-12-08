@@ -2,13 +2,13 @@
 //! computed at assembly, after defaults, autosizing and overrides and
 //! before warm-up, and read back through [`crate::Dwelling::resolved_model`]
 //! and `DwellingBlueprint::validate` (the runtime-memory ledger's read-back
-//! entry). SI units throughout.
+//! entry). SI units throughout the parameter values.
 
 use chrono::NaiveDateTime;
 use hares_envelope::boundary_rc::{BoundaryDiagnostic, BoundaryInput, ExteriorTarget, RCPath};
 use hares_input::hpxml::BoundaryType;
 use hares_input::{SetpointSource, SiteLocation};
-use hares_types::{EndUse, EquipmentId, ResolvedParameter};
+use hares_types::{EndUse, EquipmentId, ResolvedParameter, Warning};
 
 /// The envelope half of the read-back, computed where the RC network is
 /// assembled (`build_default_solvers`) and carried to the dwelling's
@@ -19,10 +19,11 @@ pub struct ResolvedEnvelope {
     pub windows: Vec<ResolvedWindow>,
 }
 
-/// The parameters the physics actually uses, per equipment: the built
-/// equipment's own resolved values (the trait method), the active
-/// setpoint sources the schedule resolution stamped on its spec, and the
-/// end use the equipment declares.
+/// The parameters the physics actually uses, per equipment (the built
+/// equipment's own resolved values, the active setpoint sources the
+/// schedule resolution stamped on its spec, and the end use the equipment
+/// declares), the assembled envelope, the resolved site and clock, and the
+/// assembly's construction-time warnings as caller-readable values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
     pub equipment: Vec<ResolvedEquipment>,
@@ -33,6 +34,16 @@ pub struct ResolvedModel {
     /// The run's horizon and clock, so a caller can check a table's row
     /// count against the engine.
     pub clock: ResolvedClock,
+    /// The construction- and assembly-time warnings collected up through
+    /// actor registration, in report order: the caller-readable channel
+    /// `DwellingBlueprint::validate` and `Dwelling::resolved_model` carry,
+    /// as `hares_types`' warning contract requires (a log line is never
+    /// the only signal). Immutable after assembly: the dwelling's own
+    /// drain ([`crate::Dwelling::take_warnings`]) and run record each retain up to
+    /// [`crate::dwelling::WarningLog::CAPACITY`] entries (further warnings
+    /// are counted, not stored), and warm-up and stepping never touch this
+    /// snapshot.
+    pub warnings: Vec<Warning>,
 }
 
 /// The run's clock at assembly: the first step's local standard time, the

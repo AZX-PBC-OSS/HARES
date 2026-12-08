@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, TimeZone, Timelike};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDateTime, TimeZone, Timelike};
 use thiserror::Error;
 
 use crate::weather::WeatherMeta;
@@ -36,6 +36,27 @@ pub enum ScheduleError {
     Resample(String),
     #[error("schedule coverage error: {0}")]
     Coverage(String),
+}
+
+/// Where a [`ScheduleTimeSeries`]'s timestamps came from, which decides how a
+/// simulation time addresses a row.
+///
+/// Deliberately not `Default`: every construction site names its provenance,
+/// so a series can never silently claim calendar addressing it does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleTimestampOrigin {
+    /// An index-only CSV (no time column), the generated default schedule, or
+    /// a code-built test fixture: 365-day annual data addressed by calendar
+    /// date (Jan 1 is row 0, Feb 29 shares Mar 1).
+    SyntheticAnnual,
+    /// A timestamped CSV whose rows carried naive local timestamps (no UTC
+    /// offset), addressed by elapsed local standard-time seconds from the
+    /// first row.
+    ExplicitLocalNaive,
+    /// A timestamped CSV whose rows carried explicit offsets (RFC 3339 or a
+    /// numeric offset), addressed by elapsed UTC instant seconds from the
+    /// first row.
+    ExplicitOffsetAware,
 }
 
 /// How to aggregate values when downsampling a schedule column.
@@ -116,6 +137,9 @@ pub struct ScheduleTimeSeries {
     /// Per-column aggregation strategy used when downsampling.
     /// Parallel to `column_names`; defaults to `Mean` for all columns.
     pub column_aggregations: Vec<ColumnAggregation>,
+    /// Where the timestamps came from, which decides how a simulation time
+    /// addresses a row.
+    pub timestamp_origin: ScheduleTimestampOrigin,
 }
 
 impl ScheduleTimeSeries {
@@ -129,6 +153,142 @@ impl ScheduleTimeSeries {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.timestamps.is_empty()
+    }
+
+    /// Whether the rows carry explicit timestamps (a timestamped CSV) rather
+    /// than synthetic 365-day annual ones.
+    #[must_use]
+    pub fn has_explicit_timestamps(&self) -> bool {
+        !matches!(
+            self.timestamp_origin,
+            ScheduleTimestampOrigin::SyntheticAnnual
+        )
+    }
+
+    /// The single-source-of-truth coverage check for an explicitly
+    /// timestamped table: `Some(warning)` when the half-open run span
+    /// `[local_start, local_end)` is not fully covered by the table's own
+    /// half-open span `[first, last + source_step_secs)`.
+    ///
+    /// Returns `None` for a synthetic annual table (its rows are addressed by
+    /// calendar date, so it always covers a run of any span), an empty table,
+    /// or a run span that is not positive. `ExplicitOffsetAware` compares the
+    /// ranges as true UTC instants; `ExplicitLocalNaive` compares their local
+    /// wall-clock parts, immune to a ResStock `WeatherMeta` `0.0` placeholder
+    /// offset. A mathematical end beyond the timestamp type's range covers
+    /// every representable run end and is written symbolically in a warning.
+    /// The warning names both half-open ranges and, when the run's
+    /// year differs from the table's, notes the leap-year day drift; an
+    /// `ExplicitOffsetAware` table whose first wall clock matches the run
+    /// start but whose offset differs also carries an offset-mismatch hint.
+    #[must_use]
+    pub fn coverage_warning(
+        &self,
+        local_start: DateTime<FixedOffset>,
+        local_end: DateTime<FixedOffset>,
+    ) -> Option<hares_types::Warning> {
+        if !self.has_explicit_timestamps() {
+            return None;
+        }
+        if local_end <= local_start {
+            return None;
+        }
+        let first = *self.timestamps.first()?;
+        let last = *self.timestamps.last()?;
+        let source_step = Duration::seconds(i64::from(self.source_step_secs));
+
+        let offset_mismatch = self.timestamp_origin == ScheduleTimestampOrigin::ExplicitOffsetAware
+            && local_start.naive_local() == first.naive_local()
+            && local_start.offset() != first.offset();
+
+        let (
+            req_start,
+            req_end,
+            sched_start,
+            sched_end,
+            sim_year,
+            sched_year,
+            missing_start,
+            missing_end,
+        ) = match self.timestamp_origin {
+            ScheduleTimestampOrigin::SyntheticAnnual => return None,
+            ScheduleTimestampOrigin::ExplicitOffsetAware => {
+                let end_exclusive = last.checked_add_signed(source_step);
+                let missing_start = local_start < first;
+                let missing_end = end_exclusive.is_some_and(|end| local_end > end);
+                if !missing_start && !missing_end {
+                    return None;
+                }
+                let sched_end = end_exclusive.map_or_else(
+                    || format!("{last} + {}s", self.source_step_secs),
+                    |end| end.to_string(),
+                );
+                (
+                    local_start.to_string(),
+                    local_end.to_string(),
+                    first.to_string(),
+                    sched_end,
+                    local_start.year(),
+                    first.year(),
+                    missing_start,
+                    missing_end,
+                )
+            }
+            ScheduleTimestampOrigin::ExplicitLocalNaive => {
+                let (ls, le) = (local_start.naive_local(), local_end.naive_local());
+                let fs = first.naive_local();
+                let end_exclusive = last.naive_local().checked_add_signed(source_step);
+                let missing_start = ls < fs;
+                let missing_end = end_exclusive.is_some_and(|end| le > end);
+                if !missing_start && !missing_end {
+                    return None;
+                }
+                let sched_end = end_exclusive.map_or_else(
+                    || format!("{} + {}s", last.naive_local(), self.source_step_secs),
+                    |end| end.to_string(),
+                );
+                (
+                    ls.to_string(),
+                    le.to_string(),
+                    fs.to_string(),
+                    sched_end,
+                    ls.year(),
+                    fs.year(),
+                    missing_start,
+                    missing_end,
+                )
+            }
+        };
+
+        let mut gaps = Vec::with_capacity(2);
+        if missing_start {
+            gaps.push(format!(
+                "missing start coverage: [{req_start}, {sched_start})"
+            ));
+        }
+        if missing_end {
+            gaps.push(format!("missing end coverage: [{sched_end}, {req_end})"));
+        }
+        let mut message = gaps.join("; ");
+        message.push_str("; ");
+        message.push_str(&format!(
+            "the schedule covers [{sched_start}, {sched_end}) but the run needs \
+             [{req_start}, {req_end}); the schedule is addressed cyclically from its first \
+             timestamp, so elapsed time past its span wraps to its start"
+        ));
+        if sim_year != sched_year {
+            message.push_str(&format!(
+                "; the run's year {sim_year} differs from the schedule's year {sched_year}, \
+                 so a leap year drifts the alignment by a day"
+            ));
+        }
+        if offset_mismatch {
+            message.push_str(
+                "; the run's start was anchored to the site's standard UTC offset while the \
+                 CSV's first timestamp carries a different offset",
+            );
+        }
+        Some(hares_types::Warning::new("schedule", message))
     }
 
     /// Get a scalar schedule value by column name and timestep index.
@@ -242,7 +402,9 @@ impl ScheduleTimeSeries {
     /// - **No-op** (`target_step_secs == source_step_secs`): returns a clone.
     ///
     /// In both cases `target_step_secs` must be an integer multiple (or divisor) of
-    /// `source_step_secs`.
+    /// `source_step_secs`. Downsampling an explicitly timestamped table also requires a
+    /// whole number of groups, so an incomplete final group is rejected rather than silently
+    /// discarded. Synthetic annual tables retain their inclusive-end downsampling behavior.
     pub fn resample(&self, target_step_secs: u32) -> Result<ScheduleTimeSeries, ScheduleError> {
         if target_step_secs == 0 {
             return Err(ScheduleError::Resample(
@@ -300,6 +462,7 @@ impl ScheduleTimeSeries {
                     column_index: self.column_index.clone(),
                     source_step_secs: self.source_step_secs,
                     column_aggregations: self.column_aggregations.clone(),
+                    timestamp_origin: self.timestamp_origin,
                 });
             }
 
@@ -328,6 +491,7 @@ impl ScheduleTimeSeries {
                 column_index: self.column_index.clone(),
                 source_step_secs: target_step_secs,
                 column_aggregations: self.column_aggregations.clone(),
+                timestamp_origin: self.timestamp_origin,
             })
         } else {
             // Downsampling: target is coarser than source -- aggregate groups.
@@ -344,6 +508,14 @@ impl ScheduleTimeSeries {
             if out_len == 0 {
                 return Err(ScheduleError::Resample(format!(
                     "downsampling by factor {factor} would produce an empty series (source length {})",
+                    self.timestamps.len()
+                )));
+            }
+            if self.has_explicit_timestamps() && !self.timestamps.len().is_multiple_of(factor) {
+                return Err(ScheduleError::Resample(format!(
+                    "downsampling {} source rows to a {target_step_secs}s step would discard \
+                     the incomplete final group; the source row count must be divisible by the \
+                     downsampling factor {factor}",
                     self.timestamps.len()
                 )));
             }
@@ -376,6 +548,7 @@ impl ScheduleTimeSeries {
                 column_index: self.column_index.clone(),
                 source_step_secs: target_step_secs,
                 column_aggregations: self.column_aggregations.clone(),
+                timestamp_origin: self.timestamp_origin,
             })
         }
     }
@@ -409,12 +582,21 @@ pub(crate) fn parse_schedule_csv_str(
     coverage_period: Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)>,
 ) -> Result<ScheduleTimeSeries, ScheduleError> {
     crate::parse_counts::bump_schedule();
-    let mut lines = contents.lines().filter(|line| !line.trim().is_empty());
+    // Strip a leading UTF-8 BOM so `csv::Position::byte()` offsets index the
+    // input directly and a BOM-prefixed header parses cleanly (`str::trim`
+    // does not remove U+FEFF).
+    let contents = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(contents.as_bytes());
+    let mut record = csv::StringRecord::new();
 
-    let header_line = lines
-        .next()
-        .ok_or_else(|| ScheduleError::Parse("schedule CSV is empty".to_string()))?;
-    let headers = parse_csv_line(header_line)?;
+    // The first non-blank record is the header.
+    if next_record_span(&mut reader, &mut record, contents)?.is_none() {
+        return Err(ScheduleError::Parse("schedule CSV is empty".to_string()));
+    }
+    let headers: Vec<String> = record.iter().map(str::to_string).collect();
     if headers.is_empty() {
         return Err(ScheduleError::Parse(
             "schedule CSV header has no columns".to_string(),
@@ -498,30 +680,58 @@ pub(crate) fn parse_schedule_csv_str(
 
     let mut timestamps = Vec::new();
     let mut columns = vec![Vec::new(); data_column_names.len()];
+    // Whether any timestamped row carried an explicit offset, and whether any
+    // was naive: a file that mixes the two is rejected before cadence
+    // inference, because the two conventions are addressed differently.
+    let mut saw_offset = false;
+    let mut saw_naive = false;
 
-    for (line_no, line) in lines.enumerate() {
-        let row = line_no + 2;
-        let fields = parse_csv_line(line)?;
-        if fields.len() != headers.len() {
+    while let Some((start, end)) = next_record_span(&mut reader, &mut record, contents)? {
+        let row = record.position().map_or(0, |position| position.line());
+        // `csv-core` closes a still-open quoted field at end of input without
+        // reporting it, so a truncated final quoted value would otherwise
+        // parse as if its closing quote were present. Once the reader enters
+        // a quoted field, record terminators are consumed as field content,
+        // so an unclosed quoted field swallows every remaining byte through
+        // EOF: only a record whose span reaches the end of the input can end
+        // inside one, and any earlier record was closed by an unquoted
+        // terminator. Checking the span end first keeps the scan O(1) per
+        // record instead of re-reading the rest of the file.
+        if end == contents.len()
+            && contents
+                .get(start..end)
+                .is_some_and(ends_inside_quoted_field)
+        {
+            return Err(ScheduleError::Parse(format!(
+                "row {row}: unterminated quoted field at end of CSV"
+            )));
+        }
+        if record.len() != headers.len() {
             return Err(ScheduleError::Parse(format!(
                 "row {row}: expected {} columns, found {}",
                 headers.len(),
-                fields.len()
+                record.len()
             )));
         }
 
         if let Some(tc) = time_col_idx {
-            let timestamp_raw = fields[tc].trim();
-            let timestamp = parse_timestamp(timestamp_raw, fallback_offset).map_err(|msg| {
-                ScheduleError::Parse(format!(
-                    "row {row}: failed to parse timestamp `{timestamp_raw}`: {msg}"
-                ))
-            })?;
+            let timestamp_raw = record.get(tc).unwrap_or("").trim();
+            let (timestamp, has_offset) =
+                parse_timestamp(timestamp_raw, fallback_offset).map_err(|msg| {
+                    ScheduleError::Parse(format!(
+                        "row {row}: failed to parse timestamp `{timestamp_raw}`: {msg}"
+                    ))
+                })?;
+            if has_offset {
+                saw_offset = true;
+            } else {
+                saw_naive = true;
+            }
             timestamps.push(timestamp);
         }
 
         for (out_col_idx, src_col_idx) in source_col_indices.iter().enumerate() {
-            let raw = fields[*src_col_idx].trim();
+            let raw = record.get(*src_col_idx).unwrap_or("").trim();
             // Two-stage parse (the psm3 precedent): an unreadable number and
             // a non-finite number are different defects and the error must
             // name which one occurred. `f64::from_str` accepts "nan"/"inf",
@@ -560,6 +770,20 @@ pub(crate) fn parse_schedule_csv_str(
         ));
     }
 
+    let timestamp_origin = if is_index_based {
+        ScheduleTimestampOrigin::SyntheticAnnual
+    } else if saw_offset && saw_naive {
+        return Err(ScheduleError::Parse(
+            "schedule CSV mixes timestamps with and without a UTC offset; the two are \
+             addressed differently, so every row must carry the same convention"
+                .to_string(),
+        ));
+    } else if saw_offset {
+        ScheduleTimestampOrigin::ExplicitOffsetAware
+    } else {
+        ScheduleTimestampOrigin::ExplicitLocalNaive
+    };
+
     let source_step_secs;
     if is_index_based {
         // Index-based schedule (no timestamp column): generate synthetic
@@ -583,6 +807,7 @@ pub(crate) fn parse_schedule_csv_str(
         column_index,
         source_step_secs,
         column_aggregations: vec![ColumnAggregation::Mean; num_columns],
+        timestamp_origin,
     };
 
     if let Some((simulation_start, simulation_end)) = coverage_period {
@@ -752,38 +977,24 @@ fn validate_coverage(
         ));
     }
 
-    let schedule_start = series.timestamps[0];
-    let schedule_end_exclusive = *series
-        .timestamps
-        .last()
-        .expect("series timestamps are non-empty")
-        + Duration::seconds(i64::from(series.source_step_secs));
-
-    let mut gaps = Vec::new();
-    if simulation_start < schedule_start {
-        gaps.push(format!(
-            "missing start coverage: [{simulation_start}, {schedule_start})"
-        ));
+    if let Some(warning) = series.coverage_warning(simulation_start, simulation_end) {
+        return Err(ScheduleError::Coverage(warning.message));
     }
-    if simulation_end > schedule_end_exclusive {
-        gaps.push(format!(
-            "missing end coverage: [{schedule_end_exclusive}, {simulation_end})"
-        ));
-    }
-
-    if gaps.is_empty() {
-        Ok(())
-    } else {
-        Err(ScheduleError::Coverage(gaps.join("; ")))
-    }
+    Ok(())
 }
 
+/// Parse one schedule timestamp, returning the localized instant and whether
+/// the raw text carried an explicit timezone offset.
+///
+/// An RFC 3339 or numeric-offset form carries its own offset (`true`); a naive
+/// form is localized through the `WeatherMeta` fallback (`false`). The flag is
+/// what lets the parser reject a file that mixes the two conventions.
 fn parse_timestamp(
     raw: &str,
     fallback_offset: Option<FixedOffset>,
-) -> Result<DateTime<FixedOffset>, String> {
+) -> Result<(DateTime<FixedOffset>, bool), String> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Ok(dt);
+        return Ok((dt, true));
     }
 
     for fmt in [
@@ -795,7 +1006,7 @@ fn parse_timestamp(
         "%Y-%m-%d %H:%M%z",
     ] {
         if let Ok(dt) = DateTime::parse_from_str(raw, fmt) {
-            return Ok(dt);
+            return Ok((dt, true));
         }
     }
 
@@ -813,7 +1024,7 @@ fn parse_timestamp(
                 .from_local_datetime(&naive)
                 .single()
                 .ok_or_else(|| "failed to localize timestamp with fallback timezone".to_string())?;
-            return Ok(local);
+            return Ok((local, false));
         }
     }
 
@@ -824,38 +1035,75 @@ pub(crate) fn normalize_column_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_csv_line(line: &str) -> Result<Vec<String>, ScheduleError> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && matches!(chars.peek(), Some('"')) {
-                    current.push('"');
-                    let _ = chars.next();
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            ',' if !in_quotes => {
-                values.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
+/// Read the next non-blank CSV record, returning the byte span of its raw
+/// input, or `None` at end of input.
+///
+/// `csv-core` skips truly empty lines but emits a whitespace-only line as a
+/// one-field record; the raw span distinguishes such a line (skipped) from a
+/// quoted empty field (kept).
+fn next_record_span(
+    reader: &mut csv::Reader<&[u8]>,
+    record: &mut csv::StringRecord,
+    contents: &str,
+) -> Result<Option<(usize, usize)>, ScheduleError> {
+    loop {
+        if !reader.read_record(record).map_err(csv_parse_error)? {
+            return Ok(None);
+        }
+        let start = record
+            .position()
+            .map_or(0, |position| position.byte() as usize);
+        let end = reader.position().byte() as usize;
+        if contents
+            .get(start..end)
+            .is_some_and(|raw| !raw.trim().is_empty())
+        {
+            return Ok(Some((start, end)));
         }
     }
+}
 
-    if in_quotes {
-        return Err(ScheduleError::Parse(
-            "unterminated quoted field in CSV line".to_string(),
-        ));
+/// Map a `csv::Error` to a row-numbered schedule parse error.
+fn csv_parse_error(err: csv::Error) -> ScheduleError {
+    let row = err
+        .position()
+        .map_or("unknown row".to_string(), |position| {
+            format!("row {}", position.line())
+        });
+    ScheduleError::Parse(format!("{row}: malformed CSV: {err}"))
+}
+
+/// Whether a raw CSV record ends inside an unterminated quoted field.
+///
+/// `csv-core` closes a still-open quoted field when the input ends instead of
+/// reporting it, so this mirrors its field-start rule: a quote opens a quoted
+/// field only as a field's first byte, a line terminator before any field
+/// content is discarded, and a quote inside an unquoted field stays literal.
+fn ends_inside_quoted_field(raw: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum State {
+        FieldStart,
+        Unquoted,
+        Quoted,
+        AfterQuote,
     }
 
-    values.push(current.trim().to_string());
-    Ok(values)
+    let mut state = State::FieldStart;
+    for byte in raw.bytes() {
+        state = match (state, byte) {
+            (State::FieldStart, b'"') => State::Quoted,
+            (State::FieldStart, b',' | b'\n' | b'\r') => State::FieldStart,
+            (State::FieldStart, _) => State::Unquoted,
+            (State::Unquoted, b',') => State::FieldStart,
+            (State::Unquoted, _) => State::Unquoted,
+            (State::Quoted, b'"') => State::AfterQuote,
+            (State::Quoted, _) => State::Quoted,
+            (State::AfterQuote, b'"') => State::Quoted,
+            (State::AfterQuote, b',') => State::FieldStart,
+            (State::AfterQuote, _) => State::Unquoted,
+        };
+    }
+    matches!(state, State::Quoted)
 }
 
 #[cfg(test)]
@@ -863,11 +1111,11 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use chrono::{DateTime, FixedOffset};
+    use chrono::{DateTime, Duration, FixedOffset};
 
     use super::{
-        ColumnAggregation, ScheduleError, ScheduleTimeSeries, parse_schedule_csv,
-        parse_schedule_csv_str,
+        ColumnAggregation, ScheduleError, ScheduleTimeSeries, ScheduleTimestampOrigin,
+        parse_schedule_csv, parse_schedule_csv_str,
     };
     use crate::weather::WeatherMeta;
 
@@ -1112,6 +1360,45 @@ mod tests {
     }
 
     #[test]
+    fn resample_rejects_an_incomplete_final_downsample_group() {
+        let mut csv = schedule_csv_1min_10rows();
+        csv.push_str("\n2021-01-01T00:10:00-07:00,110.0,11.0");
+        let series = parse_schedule_csv_str(&csv, &[], None, None).expect("the schedule parses");
+
+        let err = series
+            .resample(300)
+            .expect_err("an incomplete final group must not silently drop its source row");
+        assert!(matches!(err, ScheduleError::Resample(_)));
+        assert!(
+            err.to_string().contains("11") && err.to_string().contains("300"),
+            "the error names the source length and target step: {err}"
+        );
+    }
+
+    #[test]
+    fn inclusive_end_index_schedule_downsamples_without_rejecting_its_endpoint() {
+        let mut csv = String::from("load\n");
+        for row in 0..=8760 {
+            csv.push_str(&format!("{row}.0\n"));
+        }
+        let series =
+            parse_schedule_csv_str(&csv, &[], None, None).expect("the inclusive-end CSV parses");
+        assert_eq!(series.source_step_secs, 3600);
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::SyntheticAnnual
+        );
+
+        let downsampled = series
+            .resample(7200)
+            .expect("the duplicate annual endpoint is not a partial data group");
+        assert_eq!(downsampled.len(), 4380);
+        assert_eq!(downsampled.source_step_secs, 7200);
+        assert_eq!(downsampled.columns[0][0], 0.5);
+        assert_eq!(downsampled.columns[0][4379], 8758.5);
+    }
+
+    #[test]
     fn missing_required_column_returns_typed_error() {
         let csv = schedule_csv_15min_with_tz();
         let err = parse_schedule_csv_str(&csv, &["Not Present (kW)"], None, None)
@@ -1136,6 +1423,36 @@ mod tests {
         assert!(matches!(err, ScheduleError::Coverage(_)));
         assert!(err.to_string().contains("missing start coverage"));
         assert!(err.to_string().contains("missing end coverage"));
+    }
+
+    #[test]
+    fn coverage_validation_accepts_synthetic_annual_for_any_run_year() {
+        let mut csv = String::from("load\n");
+        for _ in 0..8760 {
+            csv.push_str("1.0\n");
+        }
+        let start = parse_fixed("2023-07-01T00:00:00-07:00");
+        let end = start + Duration::hours(2);
+
+        parse_schedule_csv_str(&csv, &[], None, Some((start, end)))
+            .expect("an annual cycle covers a run in any year");
+    }
+
+    #[test]
+    fn coverage_validation_compares_naive_schedules_by_wall_clock() {
+        let csv = [
+            "timestamp,load",
+            "2021-01-01 00:00:00,1.0",
+            "2021-01-01 01:00:00,2.0",
+        ]
+        .join("\n");
+        let mut meta = weather_meta();
+        meta.timezone_offset_h = 0.0;
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let end = parse_fixed("2021-01-01T02:00:00-07:00");
+
+        parse_schedule_csv_str(&csv, &[], Some(&meta), Some((start, end)))
+            .expect("naive coverage uses wall-clock fields, not the placeholder's UTC instants");
     }
 
     #[test]
@@ -1223,5 +1540,668 @@ mod tests {
                 "error must name the column for input {corrupt:?}, got: {err}"
             );
         }
+    }
+
+    /// A one-column series over `timestamps` with the given provenance, for
+    /// exercising parsing-adjacent behavior without a CSV.
+    fn explicit_series(
+        timestamps: Vec<DateTime<FixedOffset>>,
+        source_step_secs: u32,
+        timestamp_origin: ScheduleTimestampOrigin,
+    ) -> ScheduleTimeSeries {
+        let n = timestamps.len();
+        ScheduleTimeSeries {
+            timestamps,
+            column_names: vec!["load".to_string()],
+            columns: vec![vec![0.0; n]],
+            column_index: [("load".to_string(), 0usize)].into_iter().collect(),
+            source_step_secs,
+            column_aggregations: vec![ColumnAggregation::Mean],
+            timestamp_origin,
+        }
+    }
+
+    #[test]
+    fn index_only_csv_is_synthetic_annual() {
+        let mut csv = String::from("load\n");
+        for _ in 0..8760 {
+            csv.push_str("1.0\n");
+        }
+        let series =
+            parse_schedule_csv_str(&csv, &[], None, None).expect("an index-only CSV parses");
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::SyntheticAnnual
+        );
+        assert!(!series.has_explicit_timestamps());
+    }
+
+    #[test]
+    fn uniformly_naive_csv_is_explicit_local_naive() {
+        let csv = [
+            "timestamp,load",
+            "2021-01-01 00:00:00,1.0",
+            "2021-01-01 01:00:00,2.0",
+        ]
+        .join("\n");
+        let series = parse_schedule_csv_str(&csv, &[], Some(&weather_meta()), None)
+            .expect("a naive CSV localizes through the weather fallback");
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::ExplicitLocalNaive
+        );
+        assert!(series.has_explicit_timestamps());
+    }
+
+    #[test]
+    fn offset_aware_csv_is_explicit_offset_aware() {
+        let series = parse_schedule_csv_str(&schedule_csv_15min_with_tz(), &[], None, None)
+            .expect("an offset-aware CSV parses");
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::ExplicitOffsetAware
+        );
+        assert!(series.has_explicit_timestamps());
+    }
+
+    #[test]
+    fn varying_explicit_offsets_stay_offset_aware() {
+        let csv = [
+            "timestamp,load",
+            "2021-11-07 00:00:00-06:00,1.0",
+            "2021-11-07 01:00:00-07:00,2.0",
+        ]
+        .join("\n");
+        let series = parse_schedule_csv_str(&csv, &[], None, None)
+            .expect("rows with different explicit offsets are valid");
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::ExplicitOffsetAware
+        );
+    }
+
+    #[test]
+    fn mixed_offset_and_naive_rows_are_rejected_before_cadence_inference() {
+        let csv = [
+            "timestamp,load",
+            "2021-01-01 00:00:00-07:00,1.0",
+            "2021-01-01 01:00:00,2.0",
+            "2021-01-01 03:00:00,3.0",
+        ]
+        .join("\n");
+        let (_dir, path) = write_temp_csv(&csv);
+        let err = parse_schedule_csv(&path, &[], Some(&weather_meta()), None)
+            .expect_err("a file mixing offset-aware and naive rows must fail closed");
+        assert!(
+            matches!(err, ScheduleError::Parse(_)),
+            "the mixed conventions take precedence over the non-uniform UTC cadence: {err}"
+        );
+        assert!(
+            err.to_string().contains("mixes timestamps"),
+            "the error names the defect: {err}"
+        );
+    }
+
+    #[test]
+    fn resample_propagates_timestamp_origin_in_every_branch() {
+        for origin in [
+            ScheduleTimestampOrigin::SyntheticAnnual,
+            ScheduleTimestampOrigin::ExplicitLocalNaive,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        ] {
+            let start = parse_fixed("2021-01-01T00:00:00-07:00");
+
+            // No-op clone.
+            let quarter_hourly: Vec<_> =
+                (0..4).map(|i| start + Duration::minutes(15 * i)).collect();
+            let source = explicit_series(quarter_hourly, 900, origin);
+            let no_op = source.resample(900).expect("a no-op resample clones");
+            assert_eq!(no_op.timestamp_origin, origin);
+            assert_eq!(no_op.len(), 4, "the no-op branch clones the rows");
+
+            // Compact held-row upsample: stamps aligned to their own step, so the
+            // rows are held and their own step is unchanged.
+            let compact = source.resample(60).expect("a compact upsample works");
+            assert_eq!(compact.timestamp_origin, origin);
+            assert_eq!(compact.len(), 4, "the compact branch holds its rows");
+            assert_eq!(compact.source_step_secs, 900);
+
+            // Materialized upsample: a stamp unaligned to its own step spills, so
+            // the sub-steps are expanded into their own rows.
+            let half_hour = parse_fixed("2021-01-01T00:30:00-07:00");
+            let hourly: Vec<_> = (0..4).map(|i| half_hour + Duration::hours(i)).collect();
+            let unaligned = explicit_series(hourly, 3600, origin);
+            let materialized = unaligned
+                .resample(900)
+                .expect("a materialized upsample works");
+            assert_eq!(materialized.timestamp_origin, origin);
+            assert_eq!(materialized.len(), 16, "the materialized branch expands");
+            assert_eq!(materialized.source_step_secs, 900);
+
+            // Downsample.
+            let minutely: Vec<_> = (0..10).map(|i| start + Duration::minutes(i)).collect();
+            let fine = explicit_series(minutely, 60, origin);
+            let downsampled = fine.resample(300).expect("a downsample works");
+            assert_eq!(downsampled.timestamp_origin, origin);
+            assert_eq!(downsampled.len(), 2, "the downsample branch aggregates");
+            assert_eq!(downsampled.source_step_secs, 300);
+        }
+    }
+
+    #[test]
+    fn coverage_warning_is_none_for_synthetic_annual() {
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let series = explicit_series(
+            vec![start, start + Duration::hours(1)],
+            3600,
+            ScheduleTimestampOrigin::SyntheticAnnual,
+        );
+        let run_start = parse_fixed("2030-01-01T00:00:00-07:00");
+        assert!(
+            series
+                .coverage_warning(run_start, run_start + Duration::days(1))
+                .is_none(),
+            "a synthetic annual table always covers a run"
+        );
+    }
+
+    #[test]
+    fn coverage_warning_is_none_for_empty_series_and_non_positive_span() {
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let empty = explicit_series(
+            Vec::new(),
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        assert!(
+            empty
+                .coverage_warning(start, start + Duration::hours(1))
+                .is_none()
+        );
+
+        let series = explicit_series(
+            vec![start, start + Duration::hours(1)],
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        assert!(series.coverage_warning(start, start).is_none());
+        assert!(
+            series
+                .coverage_warning(start, start - Duration::hours(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn coverage_warning_is_none_when_the_range_is_covered() {
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let end_exclusive = start + Duration::hours(2);
+        let rows = vec![start, start + Duration::hours(1)];
+
+        let offset_aware = explicit_series(
+            rows.clone(),
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        assert!(
+            offset_aware
+                .coverage_warning(start, end_exclusive)
+                .is_none(),
+            "the whole half-open span is covered"
+        );
+        assert!(
+            offset_aware
+                .coverage_warning(
+                    start + Duration::minutes(30),
+                    end_exclusive - Duration::minutes(30)
+                )
+                .is_none(),
+            "a strict subset is covered"
+        );
+
+        let naive = explicit_series(rows, 3600, ScheduleTimestampOrigin::ExplicitLocalNaive);
+        assert!(
+            naive.coverage_warning(start, end_exclusive).is_none(),
+            "a naive table's wall-clock span covers the run"
+        );
+    }
+
+    #[test]
+    fn coverage_warning_names_the_uncovered_offset_aware_range() {
+        let start = parse_fixed("2023-01-01T00:00:00-07:00");
+        let series = explicit_series(
+            vec![start, start + Duration::hours(1)],
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let warning = series
+            .coverage_warning(
+                parse_fixed("2023-01-02T00:00:00-07:00"),
+                parse_fixed("2023-01-03T00:00:00-07:00"),
+            )
+            .expect("an uncovered run warns");
+        assert_eq!(&*warning.source, "schedule");
+        assert!(
+            warning.message.contains("2023-01-01") && warning.message.contains("2023-01-02"),
+            "the warning names both half-open ranges: {}",
+            warning.message
+        );
+        assert!(
+            warning.message.contains("cyclic"),
+            "the warning states the cyclic wrap: {}",
+            warning.message
+        );
+        assert!(
+            !warning.message.contains("different offset"),
+            "a matching offset adds no mismatch hint: {}",
+            warning.message
+        );
+    }
+
+    #[test]
+    fn coverage_warning_detects_a_run_starting_before_the_schedule() {
+        let start = parse_fixed("2023-01-01T00:00:00-07:00");
+        for origin in [
+            ScheduleTimestampOrigin::ExplicitLocalNaive,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        ] {
+            let series = explicit_series(vec![start, start + Duration::hours(1)], 3600, origin);
+            let warning = series
+                .coverage_warning(start - Duration::minutes(30), start + Duration::minutes(30));
+            assert!(
+                warning.is_some(),
+                "a run beginning before the first row is uncovered for {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_warning_uses_the_half_open_span_of_a_held_row_upsample() {
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let rows: Vec<_> = (0..4).map(|i| start + Duration::minutes(15 * i)).collect();
+        let source = explicit_series(rows, 900, ScheduleTimestampOrigin::ExplicitOffsetAware);
+        let upsampled = source.resample(60).expect("a compact upsample works");
+        let end_exclusive = start + Duration::hours(1);
+        assert!(
+            upsampled.coverage_warning(start, end_exclusive).is_none(),
+            "the held rows keep the source's half-open span"
+        );
+        assert!(
+            upsampled
+                .coverage_warning(end_exclusive, end_exclusive + Duration::hours(1))
+                .is_some(),
+            "past the span warns"
+        );
+    }
+
+    #[test]
+    fn coverage_warning_uses_the_half_open_span_of_a_materialized_upsample() {
+        let start = parse_fixed("2021-01-01T00:30:00-07:00");
+        let rows: Vec<_> = (0..4).map(|i| start + Duration::hours(i)).collect();
+        let source = explicit_series(rows, 3600, ScheduleTimestampOrigin::ExplicitOffsetAware);
+        let upsampled = source.resample(900).expect("a materialized upsample works");
+        let end_exclusive = start + Duration::hours(4);
+        assert!(
+            upsampled.coverage_warning(start, end_exclusive).is_none(),
+            "the expanded rows keep the source's half-open span"
+        );
+        assert!(
+            upsampled
+                .coverage_warning(end_exclusive, end_exclusive + Duration::hours(1))
+                .is_some(),
+            "past the span warns"
+        );
+    }
+
+    #[test]
+    fn coverage_warning_uses_the_half_open_span_of_a_downsample() {
+        let start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let rows: Vec<_> = (0..10).map(|i| start + Duration::minutes(i)).collect();
+        let source = explicit_series(rows, 60, ScheduleTimestampOrigin::ExplicitOffsetAware);
+        let downsampled = source.resample(300).expect("a downsample works");
+        let end_exclusive = start + Duration::minutes(10);
+        assert!(
+            downsampled.coverage_warning(start, end_exclusive).is_none(),
+            "the aggregated rows keep the source's half-open span"
+        );
+        assert!(
+            downsampled
+                .coverage_warning(end_exclusive, end_exclusive + Duration::minutes(5))
+                .is_some(),
+            "past the span warns"
+        );
+    }
+
+    #[test]
+    fn coverage_warning_compares_local_wall_clock_for_naive_csvs() {
+        // A naive CSV localized with a ResStock `WeatherMeta` `0.0` placeholder:
+        // the rows carry a UTC offset but the run is anchored at the site's
+        // -07:00. The naive comparison ignores the placeholder, so the run is
+        // covered even though the UTC instants differ by seven hours.
+        let csv = [
+            "timestamp,load",
+            "2021-01-01 00:00:00,1.0",
+            "2021-01-01 01:00:00,2.0",
+        ]
+        .join("\n");
+        let mut meta = weather_meta();
+        meta.timezone_offset_h = 0.0;
+        let series = parse_schedule_csv_str(&csv, &[], Some(&meta), None)
+            .expect("the naive CSV parses with the placeholder offset");
+        assert_eq!(
+            series.timestamp_origin,
+            ScheduleTimestampOrigin::ExplicitLocalNaive
+        );
+
+        let run_start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let run_end = parse_fixed("2021-01-01T02:00:00-07:00");
+        assert!(
+            series.coverage_warning(run_start, run_end).is_none(),
+            "the local wall-clock comparison is immune to the placeholder offset"
+        );
+    }
+
+    #[test]
+    fn coverage_warning_notes_leap_year_drift_across_years() {
+        let start = parse_fixed("2023-01-01T00:00:00-07:00");
+        let series = explicit_series(
+            vec![start, start + Duration::hours(1)],
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let warning = series
+            .coverage_warning(
+                parse_fixed("2024-06-01T00:00:00-07:00"),
+                parse_fixed("2024-06-02T00:00:00-07:00"),
+            )
+            .expect("an uncovered cross-year run warns");
+        assert!(
+            warning.message.contains("leap"),
+            "the warning notes the leap-year drift: {}",
+            warning.message
+        );
+    }
+
+    #[test]
+    fn coverage_checks_handle_the_latest_parseable_timestamp() {
+        let offset = FixedOffset::east_opt(0).expect("UTC is valid");
+        let last = DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&offset);
+        let first = last - Duration::hours(1);
+        let aware_csv = format!(
+            "timestamp,load\n{},1.0\n{},2.0\n",
+            first.format("%Y-%m-%d %H:%M:%S%:z"),
+            last.format("%Y-%m-%d %H:%M:%S%:z")
+        );
+        let naive_csv = format!(
+            "timestamp,load\n{},1.0\n{},2.0\n",
+            first.format("%Y-%m-%d %H:%M:%S"),
+            last.format("%Y-%m-%d %H:%M:%S")
+        );
+        let meta = WeatherMeta {
+            timezone_offset_h: 0.0,
+            ..weather_meta()
+        };
+
+        for (csv, fallback) in [(aware_csv, None), (naive_csv, Some(&meta))] {
+            let (_dir, path) = write_temp_csv(&csv);
+            let series = parse_schedule_csv(
+                &path,
+                &[],
+                fallback,
+                Some((first, first + Duration::minutes(30))),
+            )
+            .expect("coverage validation accepts the latest representable timestamps");
+            assert!(
+                series
+                    .coverage_warning(first, first + Duration::minutes(30))
+                    .is_none(),
+                "the run is inside the table's span for {:?}",
+                series.timestamp_origin
+            );
+            let warning = series
+                .coverage_warning(first - Duration::minutes(30), first + Duration::minutes(30))
+                .expect("a run starting before the table still warns");
+            assert!(
+                warning.message.contains("3600"),
+                "the warning names the mathematical end beyond the representable range: {}",
+                warning.message
+            );
+
+            let err = parse_schedule_csv(
+                &path,
+                &[],
+                fallback,
+                Some((first - Duration::minutes(30), first + Duration::minutes(30))),
+            )
+            .expect_err("a run starting before the table still fails coverage validation");
+            let shown = err.to_string();
+            assert!(shown.contains("missing start coverage"), "{shown}");
+            assert!(!shown.contains("missing end coverage"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn coverage_warning_hints_at_an_offset_mismatch() {
+        // The CSV's first row and the run start share a wall clock but carry
+        // different offsets, so the run's UTC start is past the table's end.
+        let csv = [
+            "timestamp,load",
+            "2021-01-01 00:00:00-06:00,1.0",
+            "2021-01-01 00:30:00-06:00,2.0",
+        ]
+        .join("\n");
+        let series =
+            parse_schedule_csv_str(&csv, &[], None, None).expect("the offset-aware CSV parses");
+        let run_start = parse_fixed("2021-01-01T00:00:00-07:00");
+        let warning = series
+            .coverage_warning(run_start, run_start + Duration::hours(1))
+            .expect("the offset-mismatched run warns");
+        assert!(
+            warning.message.contains("different offset"),
+            "the warning hints at the offset mismatch: {}",
+            warning.message
+        );
+    }
+
+    #[test]
+    fn parses_rfc4180_quoted_multiline_fields_and_escaped_quotes() {
+        let csv = concat!(
+            "Time,\"Clothes\nWasher \"\"Main\"\" (kW)\",\"HVAC\nHeating (C)\"\n",
+            "\"2021-01-01T00:00:00-07:00\",\"0.1\n\",20.0\n",
+            "2021-01-01T00:15:00-07:00,0.2,20.5\n",
+        );
+        let series = parse_schedule_csv_str(
+            csv,
+            &["Clothes Washer \"Main\" (kW)", "HVAC Heating (C)"],
+            None,
+            None,
+        )
+        .expect("RFC 4180 quoted multiline fields and escaped quotes should parse");
+
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.source_step_secs, 900);
+        assert_eq!(
+            series.column_names,
+            vec!["Clothes Washer \"Main\" (kW)", "HVAC Heating (C)"]
+        );
+        assert_eq!(
+            series
+                .get_value("Clothes Washer \"Main\" (kW)", 0)
+                .expect("first row value"),
+            0.1
+        );
+        assert_eq!(
+            series
+                .get_value("Clothes Washer \"Main\" (kW)", 1)
+                .expect("second row value"),
+            0.2
+        );
+        assert_eq!(
+            series
+                .get_value("HVAC Heating (C)", 0)
+                .expect("first row hvac"),
+            20.0
+        );
+    }
+
+    #[test]
+    fn parses_utf8_bom_prefixed_schedule_csv() {
+        let csv = concat!(
+            "\u{FEFF}Time,Load (kW)\n",
+            "2021-01-01T00:00:00-07:00,1.5\n",
+            "2021-01-01T00:15:00-07:00,2.5\n",
+        );
+        let series = parse_schedule_csv_str(csv, &["Load (kW)"], None, None)
+            .expect("UTF-8 BOM prefixed schedule CSV should parse");
+
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.source_step_secs, 900);
+        assert_eq!(series.column_names, vec!["Load (kW)"]);
+        assert_eq!(series.get_value("Load (kW)", 0).expect("row 0"), 1.5);
+        assert_eq!(series.get_value("Load (kW)", 1).expect("row 1"), 2.5);
+    }
+
+    #[test]
+    fn rejects_an_unterminated_quoted_field() {
+        // The quote swallows every later line to end of input.
+        let mid_file = concat!("load\n", "\"1.0\n", "2.0\n");
+        let err = parse_schedule_csv_str(mid_file, &[], None, None)
+            .expect_err("an unterminated quote must be rejected");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+
+        // The final field's closing quote is missing at end of input, which
+        // `csv-core` would otherwise close silently.
+        let final_field = concat!(
+            "Time,Load (kW)\n",
+            "2021-01-01T00:00:00-07:00,0.1\n",
+            "2021-01-01T00:15:00-07:00,\"0.2",
+        );
+        let err = parse_schedule_csv_str(final_field, &[], None, None)
+            .expect_err("a truncated final quoted value must be rejected");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+
+        // A blank line before the unterminated field must not hide it.
+        let after_blank = concat!("load\n", "\n", "\"1.0\n");
+        let err = parse_schedule_csv_str(after_blank, &[], None, None)
+            .expect_err("a blank line must not hide an unterminated quote");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+
+        let crlf_with_trailing_blank = concat!(
+            "Time,Load (kW)\r\n",
+            "2021-01-01T00:00:00-07:00,0.1\r\n",
+            "2021-01-01T00:15:00-07:00,\"0.2\r\n",
+            " \t\r\n",
+        );
+        let err = parse_schedule_csv_str(crlf_with_trailing_blank, &[], None, None)
+            .expect_err("CRLF and trailing whitespace must not hide a truncated quote");
+        assert!(
+            err.to_string().contains("unterminated quoted field"),
+            "the error names the defect: {err}"
+        );
+    }
+
+    #[test]
+    fn accepts_a_closed_quoted_final_field_at_each_record_boundary() {
+        for csv in [
+            concat!(
+                "Time,Load (kW)\n",
+                "2021-01-01T00:00:00-07:00,0.1\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"",
+            ),
+            concat!(
+                "Time,Load (kW)\n",
+                "2021-01-01T00:00:00-07:00,0.1\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"\n",
+            ),
+            concat!(
+                "Time,Load (kW)\r\n",
+                "2021-01-01T00:00:00-07:00,0.1\r\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"\r\n",
+            ),
+            concat!(
+                "Time,Load (kW)\r\n",
+                "2021-01-01T00:00:00-07:00,0.1\r\n",
+                "2021-01-01T00:15:00-07:00,\"0.2\"\r\n",
+                " \t\r\n",
+            ),
+        ] {
+            let series = parse_schedule_csv_str(csv, &["Load (kW)"], None, None)
+                .expect("a closed final quoted field is valid at every record boundary");
+            assert_eq!(series.len(), 2);
+            assert_eq!(series.get_value("Load (kW)", 1).expect("final value"), 0.2);
+        }
+    }
+
+    #[test]
+    fn parses_a_bom_before_blank_lines_and_crlf_records() {
+        let csv = concat!(
+            "\u{FEFF}\r\n",
+            " \t\r\n",
+            "Time,\"Load\r\n(kW)\"\r\n",
+            "2021-01-01T00:00:00-07:00,1.5\r\n",
+            "2021-01-01T00:15:00-07:00,2.5\r\n",
+        );
+        let series = parse_schedule_csv_str(csv, &["Load (kW)"], None, None)
+            .expect("a BOM, leading blank lines, and CRLF records should compose");
+
+        assert_eq!(series.column_names, vec!["Load (kW)"]);
+        assert_eq!(series.len(), 2);
+        assert_eq!(series.get_value("Load (kW)", 1).expect("final value"), 2.5);
+    }
+
+    #[test]
+    fn rejects_rows_with_the_wrong_column_count() {
+        let too_few = ["Time,Load (kW)", "2021-01-01T00:00:00-07:00"].join("\n");
+        let err = parse_schedule_csv_str(&too_few, &[], None, None)
+            .expect_err("a short row must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "schedule parse error: row 2: expected 2 columns, found 1"
+        );
+
+        let too_many = ["Time,Load (kW)", "2021-01-01T00:00:00-07:00,0.1,extra"].join("\n");
+        let err = parse_schedule_csv_str(&too_many, &[], None, None)
+            .expect_err("a long row must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "schedule parse error: row 2: expected 2 columns, found 3"
+        );
+    }
+
+    #[test]
+    fn skips_blank_lines_but_keeps_a_quoted_whitespace_field() {
+        // Leading, interior, and trailing blank and whitespace-only lines
+        // are ignored, matching the previous line-oriented parser.
+        let csv = concat!(
+            "\n",
+            "Time,Load (kW)\n",
+            "\n",
+            "2021-01-01T00:00:00-07:00,1.0\n",
+            "   \n",
+            "2021-01-01T00:15:00-07:00,2.0\n",
+            "  \n",
+        );
+        let series = parse_schedule_csv_str(csv, &[], None, None)
+            .expect("blank and whitespace-only lines are ignored");
+        assert_eq!(series.len(), 2);
+
+        // A quoted whitespace-only field is data, not a blank line: it is read
+        // and rejected as an unparseable value rather than silently skipped.
+        let quoted_blank = "load\n\"   \"\n1.0\n";
+        let err = parse_schedule_csv_str(quoted_blank, &[], None, None)
+            .expect_err("a quoted whitespace field is a data row");
+        assert!(
+            err.to_string().contains("failed to parse value"),
+            "the quoted field reaches the value parse: {err}"
+        );
     }
 }

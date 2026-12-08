@@ -105,6 +105,52 @@ fn resolved_model_available_before_simulating() {
     );
 }
 
+/// The warning snapshot is taken after assembly and before warm-up. A build
+/// that emits both an assembly warning and a warm-up non-convergence warning
+/// keeps only the former on the resolved model, while the dwelling's drain
+/// still carries both.
+#[test]
+fn resolved_model_warnings_exclude_warmup_warnings() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = base.replacen("<UFactor>0.33</UFactor>", "<UFactor>1.4</UFactor>", 1);
+    assert_ne!(base, edited, "the window U-factor anchor must match");
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let mut config = config(&hpxml_path);
+    config.settings.sim_config.warmup = hares_input::Warmup::Converge(hares_input::WarmupConfig {
+        min_days: 1,
+        max_days: 1,
+        ..hares_input::WarmupConfig::default()
+    });
+
+    let mut dwelling = Dwelling::from_config(config).expect("the warning-producing build runs");
+    let snapshot = dwelling.resolved_model().warnings.clone();
+    assert!(
+        snapshot
+            .iter()
+            .any(|warning| warning.message.contains("WindowUFactor")),
+        "the assembly warning must make this comparison non-vacuous: {snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .all(|warning| warning.source.as_ref() != "warmup"),
+        "the pre-warm-up snapshot must not acquire warm-up warnings: {snapshot:?}"
+    );
+
+    let drained = dwelling.take_warnings();
+    assert!(
+        drained
+            .iter()
+            .any(|warning| warning.message.contains("WindowUFactor"))
+            && drained.iter().any(|warning| {
+                warning.source.as_ref() == "warmup"
+                    && warning.message.contains("failed to converge")
+            }),
+        "the non-destructive snapshot leaves both warnings for the caller: {drained:?}"
+    );
+    assert_eq!(dwelling.resolved_model().warnings, snapshot);
+}
+
 /// Changing the HPXML's furnace efficiency changes only that furnace's
 /// AFUE in the read-back, to the edited value: every other reported
 /// parameter, every boundary, window and the infiltration are the same

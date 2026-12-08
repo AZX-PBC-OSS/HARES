@@ -1,15 +1,19 @@
 //! The warm-up convergence runner: EnergyPlus's warm-up criteria over the
-//! first day's replay, the outcome writes on every return path, and the
-//! state-restored replay blocker the public entry records.
+//! first day's replay, the outcome writes on every return path, production-state
+//! restoration, and the public entry's replay blocker.
 
+use hares_tariff::{BillingPeriodSummary, TariffEvaluator, TariffSnapshot};
 use hares_types::{HaresError, HealthEvent, ZoneId};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 
 use super::{Dwelling, Result, StepResult, steps_per_day_exact};
 use crate::health::{WarmupOutcome, WarmupResiduals};
 
 /// The dwelling's warm-up convergence runner.
 ///
-/// The runner owns the convergence loop and the outcome writes: the
+/// The runner owns the convergence loop, production-state capture and
+/// restoration, and the outcome writes: the
 /// per-day records, the EnergyPlus comparison, the mid-warm-up failure
 /// paths (a step error, a non-finite residual), the convergence return,
 /// the non-convergence warning and policy violation, and the
@@ -19,16 +23,181 @@ use crate::health::{WarmupOutcome, WarmupResiduals};
 /// representation.
 pub(super) struct WarmupRunner;
 
+/// The production random, actor decision, and tariff state that warm-up
+/// replays must not consume. Equipment stochastic sources are rewound through
+/// their existing reset hook; equipment thermal state and the prior step's
+/// electrical summary are warm-up's product and are not restored.
+pub(super) struct ProductionState {
+    rng_seed: [u8; 32],
+    rng_stream: u64,
+    rng_word_pos: u128,
+    actor_states: Vec<Vec<u8>>,
+    price_signal_applied: bool,
+    tariff_state: Option<TariffSnapshot>,
+    billing_summaries: Vec<BillingPeriodSummary>,
+}
+
 impl WarmupRunner {
-    /// The public entry's body: a state-restored replay blocker first
-    /// (a warm-up replay is not a production step the checkpoint's
-    /// audit may count), then the convergence loop.
+    /// Capture production's current state before warm-up draws from any
+    /// random stream or advances any actor's decision state.
+    pub(super) fn capture_production_state(dwelling: &Dwelling) -> Result<ProductionState> {
+        let actor_states = dwelling
+            .actors
+            .iter()
+            .map(|actor| actor.save_state())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|err| {
+                HaresError::Dwelling(format!("the pre-warm-up actor snapshot failed: {err}"))
+            })?;
+        Ok(ProductionState {
+            rng_seed: dwelling.rng.get_seed(),
+            rng_stream: dwelling.rng.get_stream(),
+            rng_word_pos: dwelling.rng.get_word_pos(),
+            actor_states,
+            price_signal_applied: dwelling.price_signal_applied,
+            tariff_state: dwelling
+                .tariff_evaluator
+                .as_ref()
+                .map(TariffEvaluator::snapshot_state),
+            billing_summaries: dwelling.billing_summaries.clone(),
+        })
+    }
+
+    /// Restore production's pre-warm-up random, actor decision, pending-price,
+    /// and tariff state: replay days never change the production sequence or
+    /// bill. Every actor, equipment stream, and the dwelling RNG is restored even
+    /// when one actor's `load_state` fails: a short-circuiting `?` would strand
+    /// later actors, the equipment, and the RNG holding warm-up's draws.
+    pub(super) fn restore_production_state(
+        dwelling: &mut Dwelling,
+        state: ProductionState,
+    ) -> Result<()> {
+        let mut failures: Vec<String> = Vec::new();
+        for (actor, state) in dwelling.actors.iter_mut().zip(&state.actor_states) {
+            if let Err(err) = actor.load_state(state) {
+                failures.push(format!(
+                    "the post-warm-up restore of actor '{}' failed: {err}",
+                    actor.name()
+                ));
+            }
+        }
+        for eq in &mut dwelling.equipment {
+            eq.reset_stochastic_state();
+        }
+        // Production restarts at step 0, so interest filters must see the
+        // same empty history as a fresh run rather than warm-up's last days.
+        dwelling.prev_zone_temps.clear();
+        dwelling.prior_zone_temps.clear();
+        dwelling.prev_equipment_modes.clear();
+        dwelling.prev_price_signal = Default::default();
+        // An explicit price is a one-production-step input. Warm-up must not
+        // consume its precedence over the attached tariff.
+        dwelling.price_signal_applied = state.price_signal_applied;
+        let mut restored_rng = ChaCha8Rng::from_seed(state.rng_seed);
+        restored_rng.set_stream(state.rng_stream);
+        restored_rng.set_word_pos(state.rng_word_pos);
+        dwelling.rng = restored_rng;
+        // Warm-up's accounting is replay work, not production consumption.
+        // Restore the tariff cursor, open-period accruals, and closed periods
+        // so the first production step prices and bills from the state the
+        // caller had before warm-up.
+        if let Some(snapshot) = &state.tariff_state {
+            match TariffEvaluator::from_snapshot(snapshot) {
+                Ok(evaluator) => dwelling.tariff_evaluator = Some(evaluator),
+                Err(err) => failures.push(format!(
+                    "the post-warm-up restore of the tariff evaluator failed: {err}"
+                )),
+            }
+        }
+        dwelling.billing_summaries = state.billing_summaries;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(HaresError::Dwelling(failures.join("; ")))
+        }
+    }
+
+    /// The public entry's body: refuse a run that has already committed a
+    /// production step or whose clock cannot replay before changing anything,
+    /// capture production's stochastic state, record the
+    /// state-restored replay blocker (a warm-up replay is not a production
+    /// step the checkpoint's audit may count), run the convergence loop, then
+    /// restore that state and rewind the production clock on both the success
+    /// and failure paths.
     pub(super) fn run_converged(
         dwelling: &mut Dwelling,
         warmup: &hares_input::WarmupConfig,
     ) -> Result<u32> {
+        if dwelling.clock.current_step() != 0 {
+            return Err(HaresError::Simulation(format!(
+                "warm-up must run before production stepping; the dwelling has already \
+                 committed {} production step(s), whose thermal and run state a replay cannot \
+                 reconstruct",
+                dwelling.clock.current_step()
+            )));
+        }
+        Self::ensure_clock_can_replay(dwelling)?;
+        let production_state = Self::capture_production_state(dwelling)?;
         dwelling.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);
-        Self::run_silent(dwelling, warmup)
+        let run_result = Self::run_silent(dwelling, warmup);
+        // Warm-up replays the first day; its steps are not production steps.
+        // The build installs a fresh production clock after `run_silent`, and
+        // the public entry owes its caller the same full configured horizon.
+        // A non-latching warm-up error must not strand the caller's dwelling
+        // mid-replay, so restore and rewind on every path.
+        let restore_result = Self::restore_production_state(dwelling, production_state);
+        dwelling.clock.current_step = 0;
+        match (run_result, restore_result) {
+            (Ok(days), Ok(())) => Ok(days),
+            (Ok(_), Err(restore_err)) => Err(restore_err),
+            (Err(primary_err), Ok(())) => Err(primary_err),
+            (Err(primary_err), Err(restore_err)) => {
+                // The typed primary error is what the caller acts on; the
+                // secondary restore failure must not be swallowed, so it is
+                // logged and recorded as a warning beside it.
+                tracing::error!(
+                    primary_error = %primary_err,
+                    restore_error = %restore_err,
+                    "warm-up failed and the post-warm-up restore also failed; \
+                     returning the warm-up failure"
+                );
+                dwelling.warnings.push_from(
+                    "warmup",
+                    format!(
+                        "the post-warm-up restore failed after warm-up also failed: \
+                         warm-up error: {primary_err}; restore error: {restore_err}"
+                    ),
+                );
+                Err(primary_err)
+            }
+        }
+    }
+
+    /// The replay's step count, or the refusal a too-short clock earns
+    /// before warm-up changes any state.
+    fn ensure_clock_can_replay(dwelling: &Dwelling) -> Result<u64> {
+        let steps_per_day = steps_per_day_exact(dwelling.clock.time_res.num_milliseconds())?;
+
+        // The replay advances the dwelling's clock one full day of steps
+        // from step 0 every iteration. A clock whose horizon cannot hold
+        // that day (a skipped Feb 29 can shorten a sub-day production
+        // horizon's step count below one day's steps) would make
+        // `Dwelling::run_timestep_inner` reject a step once
+        // `current_step >= total_steps` with
+        // `Simulation("simulation already reached configured end")`, failing
+        // the replay after it has already mutated warm-up state: refuse
+        // before any state changes instead. The build's own warm-up runs on
+        // an assembly clock widened to the replay's mapped end, so this only
+        // refuses a post-build call on a dwelling too short to replay.
+        if dwelling.clock.total_steps() < steps_per_day {
+            return Err(HaresError::Simulation(format!(
+                "the dwelling's clock holds {} steps but warm-up's replay needs a \
+                 full day's {steps_per_day}: run warm-up while building the dwelling \
+                 so the assembly clock spans the replay",
+                dwelling.clock.total_steps()
+            )));
+        }
+        Ok(steps_per_day)
     }
 
     /// The convergence loop's body, the record nothing path: the build's
@@ -39,7 +208,7 @@ impl WarmupRunner {
         dwelling: &mut Dwelling,
         warmup: &hares_input::WarmupConfig,
     ) -> Result<u32> {
-        let steps_per_day = steps_per_day_exact(dwelling.clock.time_res.num_milliseconds())?;
+        let steps_per_day = Self::ensure_clock_can_replay(dwelling)?;
 
         dwelling.is_warming_up = true;
 
