@@ -66,8 +66,9 @@ Zone air ──[R_film_int]── Layer 1 ──[R_12]── Layer 2 ──[R_23
   properties
 - **Material layers**: Layer resistance `R = thickness / (k · area)`, capacitance
   `C = ρ·c_p·thickness·area`
-- **Same-zone boundaries** (party walls): Keep inner half of layers only. For
-  odd layer counts, the middle layer's capacitance is halved
+- **Same-zone boundaries** (party walls): Cut the stack at the EnergyPlus
+  `Adiabatic` zero-flux plane and resolve each kept layer into the ISO 13786
+  diurnal sub-layer count (the shared cut and subdivision rule)
 - **Fallback**: No layers → aggregate R-value: `R = fallback_r / area`
 
 Every zone air node is guaranteed at least one resistance connection (falls back

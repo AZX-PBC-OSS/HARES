@@ -257,16 +257,13 @@ fn resolved_model_reports_autosized_capacity() {
 }
 
 /// Every non-slab opaque boundary's effective resistance equals the
-/// network's discrete chain to 1e-12 relative, recomputed from the
-/// read-back's own disclosure. An outside-facing boundary's chain is the
-/// layers' full series plus the films. A same-zone fin's chain is the
-/// kept layers' series minus the cut layer's outer half-resistor, the
-/// half-resistor the network never wires: both build paths drop it (the
-/// precomputed path removes the pad-average's first resistor, the cut
-/// stub), and the one interior film rides the zone-facing edge. The
-/// diagnostic's same-zone total (the full stack halved plus the film) is
-/// a different record and equals neither. Slabs (the F-factor perimeter
-/// method) report no layers.
+/// read-back's own layer series plus films to 1e-12 relative. An
+/// outside-facing boundary's series is every layer's resistance; a
+/// same-zone fin's is the EnergyPlus adiabatic zero-flux cut's kept-layer
+/// series (the cut layer scaled by its kept fraction), which the read-back
+/// reports. The diagnostic's total is that same series plus the films, so
+/// `sum(layers) + films == r_effective` uniformly. Slabs (the F-factor
+/// perimeter method) report no layers.
 #[test]
 fn resolved_layers_sum_to_the_boundary_resistance() {
     let dwelling =
@@ -293,22 +290,12 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
             continue;
         }
         let layers: f64 = boundary.layers.iter().map(|l| l.r_m2k_w).sum();
-        let expected = if boundary.same_zone {
-            let dropped = boundary
-                .layers
-                .first()
-                .map(|l| l.r_m2k_w / 2.0)
-                .unwrap_or(0.0);
-            layers + boundary.films_m2k_w - dropped
-        } else {
-            layers + boundary.films_m2k_w
-        };
+        let expected = layers + boundary.films_m2k_w;
         let relative = ((expected - boundary.r_effective_m2k_w) / boundary.r_effective_m2k_w).abs();
         assert!(
             relative <= 1e-12,
-            "boundary '{}': the network's chain (layers, minus the fin's dropped \
-             half-resistor, plus films) must equal the effective resistance {} \
-             to 1e-12 relative, got {relative}",
+            "boundary '{}': the read-back's layer series plus films must equal \
+             the effective resistance {} to 1e-12 relative, got {relative}",
             boundary.id,
             boundary.r_effective_m2k_w
         );
@@ -320,16 +307,15 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
     );
 }
 
-/// The same-zone fins' effective resistance pinned to the network's
-/// actual chain sums, the values the assembled legs conduct through: the
-/// furniture mass's one kept LUT layer contributes its inner half at the
-/// zone-facing edge, the partition wall's two kept layers drop the cut
-/// layer's outer half (the precomputed path removes the pad-average's
-/// first resistor, the cut stub). The read-back these pins replaced
-/// reported the kept layers' full series plus the film (1.645 for the
-/// furniture), two thirds above the network's chain.
+/// The same-zone fins' effective resistance pinned to the physical fin
+/// series plus the interior film: the EnergyPlus adiabatic zero-flux cut's
+/// kept-layer series, from the cut plane to the inside face. The furniture
+/// mass's single LUT layer keeps its interior half, the partition wall's
+/// symmetric stack keeps the middle layer's half plus the interior layer,
+/// and the one interior film rides the zone-facing edge. These are the
+/// values the read-back reports and the RC assembly's diagnostic total.
 #[test]
-fn same_zone_fin_r_pins_the_network_chain() {
+fn same_zone_fin_r_pins_the_physical_series() {
     let dwelling =
         Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
     let model = dwelling.resolved_model();
@@ -346,13 +332,13 @@ fn same_zone_fin_r_pins_the_network_chain() {
     assert!(
         (furniture.r_effective_m2k_w - 0.985_097_529_258_777_6).abs()
             < 1e-12 * furniture.r_effective_m2k_w,
-        "the furniture mass's effective R is the network's chain, got {}",
+        "the furniture mass's effective R is the physical fin series, got {}",
         furniture.r_effective_m2k_w
     );
     let wall = fin("interior_wall");
     assert!(
         (wall.r_effective_m2k_w - 0.517_777_529_258_777_6).abs() < 1e-12 * wall.r_effective_m2k_w,
-        "the interior partition wall's effective R is the network's chain, got {}",
+        "the interior partition wall's effective R is the physical fin series, got {}",
         wall.r_effective_m2k_w
     );
 }
@@ -939,7 +925,7 @@ fn capacitance_of<'a>(caps: &'a [BoundaryCapacitance], id: &str) -> &'a Boundary
 
 /// The multifamily fixture's party surfaces take the adjacent construction:
 /// the full stack is the Adjacent row's, and the wired network keeps the
-/// interior half the same-zone cut leaves.
+/// EnergyPlus adiabatic zero-flux cut's kept layers.
 #[test]
 fn multifamily_party_surface_assembly_capacitance() {
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
@@ -965,13 +951,30 @@ fn multifamily_party_surface_assembly_capacitance() {
         ceiling.full_kj_m2k
     );
 
+    let wired = |id: &str| capacitance_of(&caps, id).wired_kj_m2k;
+    assert!(
+        (wired("Wall2") - 20.847).abs() < 1e-3,
+        "Wall2's wired mass must be the cut's kept layers, got {}",
+        wired("Wall2")
+    );
+    assert!(
+        (wired("Floor1") - 3.219).abs() < 1e-3,
+        "Floor1's wired mass must be the cut's kept layers, got {}",
+        wired("Floor1")
+    );
+    assert!(
+        (wired("Floor2") - 2.399).abs() < 1e-3,
+        "Floor2's wired mass must be the cut's kept layers, got {}",
+        wired("Floor2")
+    );
+
     let wired_total: f64 = ["Wall2", "Floor1", "Floor2"]
         .iter()
         .map(|id| capacitance_of(&caps, id).wired_kj_k())
         .sum();
     assert!(
-        (wired_total - 760.65).abs() < 0.01,
-        "the party surfaces' wired RC capacitance must be 760.65 kJ/K, got {wired_total}"
+        (wired_total - 1038.94).abs() < 0.01,
+        "the party surfaces' wired RC capacitance must be 1038.94 kJ/K, got {wired_total}"
     );
 
     // The real Dwelling's read-back reports the same full stacks the raw
@@ -993,10 +996,10 @@ fn multifamily_party_surface_assembly_capacitance() {
 }
 
 /// The CMU multifamily fixture's party walls take the adjacent construction
-/// through the real assembly: the CMU stack's full mass is wired at half for
-/// the wall, the party floor keeps its floor-covering half, the party door
-/// attached to Wall3 is skipped (EnergyPlus prohibits subsurfaces on
-/// adiabatic surfaces), so Door1 is absent from the assembled network and
+/// through the real assembly: the wired mass is the EnergyPlus adiabatic
+/// zero-flux cut's kept layers, the party floor keeps its cut layers, the
+/// party door attached to Wall3 is skipped (EnergyPlus prohibits subsurfaces
+/// on adiabatic surfaces), so Door1 is absent from the assembled network and
 /// Wall3 keeps its full gross area.
 #[test]
 fn resstock_cmu_party_surface_assembly_capacitance() {
@@ -1012,8 +1015,8 @@ fn resstock_cmu_party_surface_assembly_capacitance() {
             wall.full_kj_m2k
         );
         assert!(
-            (wall.wired_kj_m2k - 122.580_7).abs() < 1e-3,
-            "{id}'s wired CMU mass must be the interior half, got {}",
+            (wall.wired_kj_m2k - 182.213).abs() < 1e-3,
+            "{id}'s wired CMU mass must be the cut's kept layers, got {}",
             wall.wired_kj_m2k
         );
     }
@@ -1037,8 +1040,8 @@ fn resstock_cmu_party_surface_assembly_capacitance() {
         floor.full_kj_m2k
     );
     assert!(
-        (floor.wired_kj_m2k - 0.926_825_745).abs() < 1e-6,
-        "Floor1's wired mass must be the floor-covering half, got {}",
+        (floor.wired_kj_m2k - 3.219).abs() < 1e-3,
+        "Floor1's wired mass must be the cut's kept layers, got {}",
         floor.wired_kj_m2k
     );
 }

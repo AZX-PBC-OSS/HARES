@@ -1840,7 +1840,7 @@ pub(crate) fn build_default_solvers(
         &envelope_diagnostics.boundaries,
         &thermal_solver.config().window_properties,
         &thermal_solver.config().window_ids_sorted,
-    );
+    )?;
 
     let resolved_infiltration =
         crate::resolved::resolved_infiltration(building, aim2_record.as_ref(), shielding_of().ok());

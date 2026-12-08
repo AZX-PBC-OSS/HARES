@@ -945,7 +945,7 @@ fn classify_boundary_row(
 ///
 /// Returns `None` for unmapped combinations (e.g. Window, which has its own
 /// U-factor path). An adjacent (adiabatic) party surface resolves through
-/// [`adjacent_boundary_name`]; `floor_or_ceiling` separates an adjacent
+/// `adjacent_boundary_name`; `floor_or_ceiling` separates an adjacent
 /// `Floor` from an adjacent `Ceiling`. Same-zone pairs resolve only for the
 /// conditioned partition wall; every other same-zone pair fails closed
 /// because the furniture masses carry explicit names.

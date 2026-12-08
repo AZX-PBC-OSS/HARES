@@ -26,11 +26,28 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(_SCRIPTS_DIR))
 from gen_ashrae_reference import (  # noqa: E402
     MIN_DELTA_T_TARP_NATURAL_K,
+    SAME_ZONE_ASSEMBLIES,
     FilmInputs,
+    _same_zone_node_count,
     ashrae_simple_interior_h_conv,
     film_resistances,
     tarp_h_natural,
 )
+
+
+def test_same_zone_node_count_derives_from_the_diurnal_rule() -> None:
+    """The reference resolves the cut layers rather than pinning CTF counts."""
+
+    furniture = SAME_ZONE_ASSEMBLIES["indoor_furniture"]
+    assert _same_zone_node_count(SAME_ZONE_ASSEMBLIES["interior_wall"]) == 2
+    assert _same_zone_node_count(furniture) == 4
+
+    thicker = [
+        (name, thickness * 4.0, conductivity, density, specific_heat)
+        for name, thickness, conductivity, density, specific_heat in furniture
+    ]
+    assert _same_zone_node_count(thicker) > 4
+
 
 # ---------------------------------------------------------------------------
 # Orientation boundary angles derived from:
