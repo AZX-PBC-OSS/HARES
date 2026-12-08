@@ -256,6 +256,26 @@ fn required_energy_j(
     system_id: &str,
     missing_reason: &'static str,
 ) -> std::result::Result<f64, HpxmlError> {
+    // Annual-energy units belong to usage fields, not a battery's nominal
+    // energy capacity. Reject them at this capacity boundary while leaving
+    // the generic energy reader's annual-unit support intact.
+    for declaration in node.children_named(element) {
+        let Some(units) = child_text(declaration, &UNITS) else {
+            continue;
+        };
+        if matches!(
+            units.to_ascii_lowercase().as_str(),
+            "kwh/year" | "kwh/yr" | "wh/year" | "wh/yr" | "therm/year" | "therm/yr"
+        ) {
+            return Err(HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id: system_id.to_string(),
+                value_received: units,
+                reason: "nominal capacity is energy, not energy per year".into(),
+            });
+        }
+    }
     match child_energy_j(node, element) {
         Ok(Some(joules)) => Ok(joules),
         Ok(None) => Err(HpxmlError::MissingField {
@@ -477,18 +497,23 @@ pub(super) fn resolve_ev(
                 });
             }
         }
-        // The pack capacity comes from the vehicle that names this charger;
-        // a charger no vehicle links to has no capacity to simulate with.
+        // The pack capacity comes from the vehicle that names this charger
+        // through ConnectedCharger/@idref. The vehicle pass above already
+        // rejected every linked vehicle missing a battery or its kWh
+        // capacity, so reaching here without a capacity means no vehicle
+        // links to this charger at all.
         let capacity_j = charger_id_opt
             .as_ref()
             .and_then(|id| capacity_j_by_charger.get(id))
             .copied()
             .ok_or_else(|| HpxmlError::MissingField {
-                path: "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
+                path: "Vehicle/VehicleType/ConnectedCharger",
                 system_kind: "EV",
                 system_id: charger_id.clone(),
-                reason: "the charger's linked vehicle declares no battery energy \
-                         capacity (kWh); no silent default permitted",
+                reason: "no Vehicle links to this charger through \
+                         ConnectedCharger/@idref; a linked vehicle's battery \
+                         energy capacity (kWh) is required to simulate charging \
+                         sessions, and no silent default is permitted",
             })?;
 
         // Published ChargingPower is already in watts: no unit conversion.
@@ -1074,8 +1099,9 @@ mod tests {
         }
     }
 
-    /// A charger no vehicle links to has no pack capacity to simulate with,
-    /// and fails loudly naming the missing capacity.
+    /// A charger no vehicle links to via `ConnectedCharger/@idref` fails
+    /// loudly naming the absent vehicle-to-charger link (never blaming a
+    /// nonexistent linked vehicle's battery capacity).
     #[test]
     fn ev_charger_without_linked_vehicle_is_a_missing_field() {
         let xml = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -1099,10 +1125,29 @@ mod tests {
         </HPXML>"#;
         let err = resolve_published_hpxml_xml(xml)
             .expect_err("a charger with no linked vehicle is rejected");
-        assert!(
-            matches!(err, HpxmlError::MissingField { .. }),
-            "expected MissingField, got {err:?}"
-        );
+        match err {
+            HpxmlError::MissingField {
+                path,
+                system_kind,
+                system_id,
+                reason,
+            } => {
+                assert_eq!(path, "Vehicle/VehicleType/ConnectedCharger");
+                assert_eq!(system_kind, "EV");
+                assert_eq!(system_id, "EVCharger1");
+                assert!(
+                    reason.contains("ConnectedCharger")
+                        && reason.to_ascii_lowercase().contains("vehicle"),
+                    "reason must explain that no Vehicle/ConnectedCharger links to this charger, \
+                     got: {reason}"
+                );
+                assert!(
+                    !reason.contains("linked vehicle declares no battery"),
+                    "reason must not blame a nonexistent linked vehicle's battery, got: {reason}"
+                );
+            }
+            other => panic!("expected MissingField, got {other:?}"),
+        }
     }
 
     /// A present but malformed or non-positive `Amperage` or
@@ -1676,6 +1721,74 @@ mod tests {
                 other => panic!("expected InvalidField for a missing idref, got {other:?}"),
             }
         }
+    }
+
+    /// A nominal battery capacity is energy, not an annual energy rate.
+    /// Rate-dimensioned declarations must fail at the resolver boundary
+    /// rather than producing a plausible pack size.
+    #[test]
+    fn nominal_capacity_rejects_rate_units_for_ev_and_battery() {
+        for units in [
+            "kWh/year",
+            "kWh/yr",
+            "Wh/year",
+            "Wh/yr",
+            "therm/year",
+            "therm/yr",
+        ] {
+            let err = resolve_ev_systems(&format!(
+                r#"<Systems>
+                  <Vehicles>
+                    <Vehicle><SystemIdentifier id="Vehicle1"/>
+                      <VehicleType><BatteryElectricVehicle>
+                        <Battery><NominalCapacity><Units>{units}</Units><Value>60</Value></NominalCapacity></Battery>
+                        <ConnectedCharger idref="EVCharger1"/>
+                      </BatteryElectricVehicle></VehicleType>
+                    </Vehicle>
+                  </Vehicles>
+                  <ElectricVehicleChargers>
+                    <ElectricVehicleCharger><SystemIdentifier id="EVCharger1"/>
+                      <ChargingLevel>2</ChargingLevel><ChargingPower>7200</ChargingPower>
+                    </ElectricVehicleCharger>
+                  </ElectricVehicleChargers>
+                </Systems>"#
+            ))
+            .expect_err("an energy-per-year unit is not a battery capacity");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
+                        ..
+                    }
+                ),
+                "{units} must be rejected as an invalid capacity, got {err:?}"
+            );
+        }
+
+        let battery_xml = r#"<HPXML><Building><BuildingDetails><Systems>
+          <Batteries><Battery><SystemIdentifier id="Bat1"/>
+            <RatedPowerOutput>5000</RatedPowerOutput>
+            <NominalCapacity><Units>kWh/year</Units><Value>60</Value></NominalCapacity>
+          </Battery></Batteries>
+        </Systems></BuildingDetails></Building></HPXML>"#;
+        let root = parse_xml_document(battery_xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        let err = resolve_batteries(details, &DefaultsStore::empty(), &mut specs)
+            .expect_err("a stationary battery capacity is not an annual energy rate");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "Battery/NominalCapacity",
+                    ..
+                }
+            ),
+            "kWh/year must be rejected as an invalid stationary capacity, got {err:?}"
+        );
     }
 
     /// Published HPXML declares NominalCapacity with maxOccurs="unbounded"

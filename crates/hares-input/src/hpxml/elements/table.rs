@@ -2745,7 +2745,7 @@ pub static TRACKING: HpxmlElement = HpxmlElement {
 /// a discriminator element (attic type, foundation type, finish type)
 pub static TYPE: HpxmlElement = HpxmlElement {
     name: "Type",
-    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type, which no fixture declares",
+    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
     unit: None,
     description: "a discriminator element (attic type, foundation type, finish type)",
 };

@@ -685,6 +685,50 @@ class TestReplaceEquipment:
         idx = tel["names"].index("TestEV")
         assert tel["power_w"][idx] == pytest.approx(3680.0, rel=1e-9)
 
+    def test_replacement_ev_preserves_and_uses_configured_charging_curve_lut(self):
+        import numpy as np
+
+        from hares import EV, LutType
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        # A charging curve that halves the configured ceiling at every SOC
+        # and temperature: if the replacement loses the LUT, the pack charges
+        # at the full 7200 W instead of 3600 W.
+        lut = {
+            "soc_grid": np.array([0.0, 0.5, 1.0]),
+            "temp_grid": np.array([0.0, 40.0]),
+            "crate_grid": np.array([1.0]),
+            "soh_grid": np.array([1.0]),
+            "lut": np.full((3, 2, 1, 1), 0.5, dtype=np.float32),
+        }
+        dw.replace_equipment(
+            "TestEV",
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+                charging_curve_lut=lut,
+            ),
+        )
+
+        assert dw.has_equipment_lut("TestEV", LutType.ChargingCurve)
+
+        dw.step()
+        tel = dw.telemetry().equipment()
+        idx = tel["names"].index("TestEV")
+        assert tel["power_w"][idx] == pytest.approx(3600.0, rel=1e-6)
+
     def test_invalid_ev_replacement_leaves_the_original_unchanged(self):
         from hares import EV
         from hares._hares import HaresEquipmentError

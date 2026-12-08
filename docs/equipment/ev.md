@@ -96,6 +96,20 @@ allocated total (a commanded zero zeroes the port), and the Ready-By mandate
 paces at the average power that lands its target SOC, bounded by the home
 EVSE rating.
 
+### HPXML EV Sources
+
+A single HPXML document may declare both published EV forms: a detailed
+`ElectricVehicleCharger` (with its linked `Vehicle`) under
+`BuildingDetails/Systems`, and a `PlugLoad` with
+`<PlugLoadType>electric vehicle charging</PlugLoadType>` under
+`BuildingDetails/MiscLoads`. Upstream treats the detailed vehicle and the
+flat plug load as separate components with no link between them, so the
+resolver preserves both as two independent EV equipment instances named
+`EV` and `Electric Vehicle`. Each carries its own equipment id, rating, and
+driver actor, and neither suppresses nor reconciles the other: there is no
+deduplication and no source precedence. A document that means one vehicle
+should declare one of the two forms, not both.
+
 ### Power Tapering
 
 - **PyBaMM LUT**: optional 4D curve (soc, temp, c_rate, soh → power_fraction). A configured LUT's temperature axis **is** the temperature-dependent capability — a measured curve already contains the manufacturer's low-temperature derate — so the linear BMS ramp below is *not* multiplied on top of it (one physical effect, applied once)

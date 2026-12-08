@@ -863,7 +863,7 @@ impl Ev {
                 self.warnings.push(Warning::new(
                     self.descriptor.name.as_str(),
                     format!(
-                        "EV: PowerSetpoint ({sp_w} W) exceeds rated power \
+                        "EV: PowerSetpoint ({sp_w} W) exceeds home EVSE rating \
                          ({home_rating_w} W) while Ready-By active: scheduler urgency \
                          power inconsistent with equipment capabilities"
                     ),
@@ -2914,5 +2914,4 @@ pub fn register_with_registry(registry: &mut EquipmentRegistry) {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

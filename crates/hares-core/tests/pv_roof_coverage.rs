@@ -355,6 +355,102 @@ fn replacing_pv_updates_geometry_when_surface_id_is_unchanged() {
     );
 }
 
+/// A flat north-facing panel must register its own geometry rather than
+/// borrowing an envelope surface with the same numeric ID.
+#[test]
+fn flat_north_pv_registers_its_own_orientation_geometry() {
+    let xml = base_pv_xml()
+        .replacen(
+            "<ArrayTilt>20.0</ArrayTilt>",
+            "<ArrayTilt>0.0</ArrayTilt>",
+            1,
+        )
+        .replacen(
+            "<ArrayAzimuth>180</ArrayAzimuth>",
+            "<ArrayAzimuth>0.0</ArrayAzimuth>",
+            1,
+        );
+    let dwelling = base_pv_dwelling("flat-north", &xml).expect("a flat north-facing PV builds");
+    let orientation = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_orientations().first().copied())
+        .expect("the flat panel has an orientation");
+    let geometry = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == orientation.surface_id)
+        .expect("the panel's irradiance surface is registered");
+
+    assert_eq!(
+        (geometry.tilt_deg, geometry.azimuth_deg),
+        (orientation.tilt_deg, orientation.azimuth_deg),
+        "the surface the panel reads must carry the panel's flat northern geometry"
+    );
+}
+
+/// Replacing the last reader of an orientation must refresh irradiance as
+/// well as registered geometry: the next step publishes the replacement's
+/// surface ID rather than the superseded one.
+#[test]
+fn replacing_last_pv_orientation_steps_with_live_irradiance() {
+    let mut dwelling = base_pv_dwelling("replace-live", &base_pv_xml()).expect("builds");
+    dwelling
+        .remove_equipment("PV #2")
+        .expect("the other reader of the original orientation removes");
+    let roof = omni_roof(&dwelling);
+    let old_surface_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_orientations().first().copied())
+        .expect("the original panel has an orientation")
+        .surface_id;
+    let config = roof_attached_pv_at_orientation(4000.0, roof.surface_id, 45.0, 90.0);
+    let new_surface_id = config
+        .require_typed::<PvConfig>("PV")
+        .and_then(|typed| typed.array_orientations("PV #1"))
+        .expect("the replacement orientation resolves")[0]
+        .surface_id;
+    assert_ne!(old_surface_id, new_surface_id);
+
+    let mut init_env = dwelling.latest_env().clone();
+    init_env
+        .weather
+        .solar_irradiance
+        .push(hares_types::SurfaceIrradiance {
+            surface_id: new_surface_id,
+            direct_w_m2: 0.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        });
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, &init_env)
+        .expect("the replacement initializes with its irradiance placeholder");
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the replacement is accepted");
+
+    dwelling
+        .step()
+        .expect("the replacement must find its irradiance on the next step");
+    let irradiance = &dwelling.latest_env().weather.solar_irradiance;
+    assert!(
+        irradiance.iter().any(|s| s.surface_id == new_surface_id),
+        "the live irradiance must carry replacement surface {new_surface_id}"
+    );
+    assert!(
+        irradiance.iter().all(|s| s.surface_id != old_surface_id),
+        "superseded surface {old_surface_id} has no live reader"
+    );
+}
+
 /// A replacement attachment names an envelope boundary, just as assembly
 /// requires. An unknown boundary must not be accepted and silently lose
 /// the replacement's roof shading.

@@ -59,6 +59,20 @@ const EV_BLOCK: &str = r#"
         </ElectricVehicleChargers>
 "#;
 
+/// An EV `PlugLoad`: the published flat-load form of an EV. Its annual
+/// energy selects the larger size tier (11.5 kW), so it is distinguishable
+/// from the 22 kW detailed charger above.
+const EV_PLUG_LOAD_BLOCK: &str = r#"
+        <PlugLoad>
+          <SystemIdentifier id='PlugLoadEV'/>
+          <PlugLoadType>electric vehicle charging</PlugLoadType>
+          <Load>
+            <Units>kWh/year</Units>
+            <Value>1500.0</Value>
+          </Load>
+        </PlugLoad>
+"#;
+
 fn config(hpxml: &Path, overrides: Option<Value>) -> DwellingConfig {
     let start_time = FixedOffset::west_opt(7 * 3600)
         .expect("valid fixture offset")
@@ -117,33 +131,65 @@ fn build_dwelling(overrides: Option<Value>) -> Result<Dwelling, hares_types::Har
     Dwelling::from_config(config(&hpxml_path, overrides))
 }
 
-fn ev(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
+/// Write the base sample with both published EV forms injected: the 22 kW
+/// detailed charger and an EV `PlugLoad`, so one document declares both.
+fn build_dwelling_with_both_ev_forms(
+    overrides: Option<Value>,
+) -> Result<Dwelling, hares_types::HaresError> {
+    let base_path = project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml");
+    let xml = std::fs::read_to_string(&base_path).expect("the base sample must be readable");
+    let with_charger = xml.replace("</Systems>", &format!("{EV_BLOCK}</Systems>"));
+    let patched =
+        with_charger.replace("</MiscLoads>", &format!("{EV_PLUG_LOAD_BLOCK}</MiscLoads>"));
+    assert_ne!(
+        xml, patched,
+        "the base sample must carry Systems and MiscLoads blocks"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir for the patched sample");
+    let hpxml_path = dir.path().join("base-both-ev.xml");
+    std::fs::write(&hpxml_path, &patched).expect("the patched sample must be writable");
+    Dwelling::from_config(config(&hpxml_path, overrides))
+}
+
+fn equipment_by_name<'a>(dwelling: &'a Dwelling, name: &str) -> &'a dyn hares_equipment::Equipment {
     dwelling
         .equipment()
         .iter()
-        .find(|eq| eq.descriptor().name == "EV")
+        .find(|eq| eq.descriptor().name == name)
         .map(Box::as_ref)
-        .expect("the HPXML ElectricVehicleCharger must assemble into an EV equipment")
+        .unwrap_or_else(|| panic!("equipment '{name}' must assemble"))
 }
 
-fn ev_resolved_parameter(dwelling: &Dwelling, name: &str) -> f64 {
-    ev(dwelling)
-        .resolved_parameters()
+fn resolved_parameter(eq: &dyn hares_equipment::Equipment, name: &str) -> f64 {
+    eq.resolved_parameters()
         .into_iter()
         .find(|p| p.name == name)
-        .unwrap_or_else(|| panic!("{name} is a resolved EV parameter"))
+        .unwrap_or_else(|| panic!("{name} is a resolved parameter"))
         .value
 }
 
-/// The EV's net electric draw [W] for the current step: positive while
-/// charging, negative while discharging.
-fn ev_net_power_w(dwelling: &Dwelling) -> f64 {
-    ev(dwelling)
+/// The equipment's net electric draw [W] for the current step: positive
+/// while charging, negative while discharging.
+fn equipment_net_power_w(dwelling: &Dwelling, name: &str) -> f64 {
+    equipment_by_name(dwelling, name)
         .core_output()
         .flows
         .electric_w
         .map(|p| p.net_consumption_w())
-        .expect("the EV publishes an electric flow every step")
+        .expect("the equipment publishes an electric flow every step")
+}
+
+fn ev(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
+    equipment_by_name(dwelling, "EV")
+}
+
+fn ev_resolved_parameter(dwelling: &Dwelling, name: &str) -> f64 {
+    resolved_parameter(ev(dwelling), name)
+}
+
+fn ev_net_power_w(dwelling: &Dwelling) -> f64 {
+    equipment_net_power_w(dwelling, "EV")
 }
 
 /// Step until the EV first draws positive power, returning that draw. Panics
@@ -197,6 +243,55 @@ fn hpxml_ev_override_is_honored_unclamped() {
     assert!(
         (first_charge_w - 15_000.0).abs() < 1e-6,
         "the overridden EV must charge at 15,000 W, got {first_charge_w} W"
+    );
+}
+
+/// A document declaring both published EV forms assembles two independent
+/// EVs, not one. OS-HPXML treats the detailed `ElectricVehicleCharger` and
+/// an `electric vehicle charging` `PlugLoad` as separate components, so the
+/// resolver preserves both names (`EV` and `Electric Vehicle`) with distinct
+/// equipment ids, each carrying its own rating and driver actor.
+#[test]
+fn hpxml_combined_charger_and_ev_plug_load_assemble_two_independent_evs() {
+    let mut dwelling =
+        build_dwelling_with_both_ev_forms(None).expect("a document with both EV forms must build");
+
+    let detailed = equipment_by_name(&dwelling, "EV");
+    let plug_load = equipment_by_name(&dwelling, "Electric Vehicle");
+
+    assert_ne!(
+        detailed.descriptor().id,
+        plug_load.descriptor().id,
+        "the two EV forms must have distinct equipment ids"
+    );
+    assert!(
+        (resolved_parameter(detailed, "max_charging_power_w") - 22_000.0).abs() < 1e-9,
+        "the detailed charger must keep its 22,000 W rating"
+    );
+    assert!(
+        (resolved_parameter(plug_load, "max_charging_power_w") - 11_500.0).abs() < 1e-9,
+        "the EV plug load must keep its larger size-tier 11,500 W rating"
+    );
+
+    // Both step and charge without colliding: each draws positive power at
+    // least once in the window.
+    let mut detailed_charged = false;
+    let mut plug_load_charged = false;
+    for _ in 0..MAX_CHARGE_STEPS {
+        dwelling.step().expect("the wired run steps");
+        detailed_charged |= equipment_net_power_w(&dwelling, "EV") > 0.0;
+        plug_load_charged |= equipment_net_power_w(&dwelling, "Electric Vehicle") > 0.0;
+        if detailed_charged && plug_load_charged {
+            break;
+        }
+    }
+    assert!(
+        detailed_charged,
+        "the detailed charger EV must charge at least once"
+    );
+    assert!(
+        plug_load_charged,
+        "the EV plug load must charge at least once"
     );
 }
 
