@@ -39,8 +39,10 @@ pub struct ResolvedModel {
     /// `DwellingBlueprint::validate` and `Dwelling::resolved_model` carry,
     /// as `hares_types`' warning contract requires (a log line is never
     /// the only signal). Immutable after assembly: the dwelling's own
-    /// drain (`Dwelling::take_warnings`) and run record still hold every
-    /// entry, and warm-up and stepping never touch this snapshot.
+    /// drain ([`crate::Dwelling::take_warnings`]) and run record each retain up to
+    /// [`crate::dwelling::WarningLog::CAPACITY`] entries (further warnings
+    /// are counted, not stored), and warm-up and stepping never touch this
+    /// snapshot.
     pub warnings: Vec<Warning>,
 }
 

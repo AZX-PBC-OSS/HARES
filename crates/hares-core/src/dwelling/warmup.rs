@@ -1,7 +1,8 @@
 //! The warm-up convergence runner: EnergyPlus's warm-up criteria over the
-//! first day's replay, the outcome writes on every return path, production's
-//! stochastic-state restoration, and the public entry's replay blocker.
+//! first day's replay, the outcome writes on every return path, production-state
+//! restoration, and the public entry's replay blocker.
 
+use hares_tariff::{BillingPeriodSummary, TariffEvaluator, TariffSnapshot};
 use hares_types::{HaresError, HealthEvent, ZoneId};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -11,8 +12,8 @@ use crate::health::{WarmupOutcome, WarmupResiduals};
 
 /// The dwelling's warm-up convergence runner.
 ///
-/// The runner owns the convergence loop, production's stochastic-state
-/// capture and restoration, and the outcome writes: the
+/// The runner owns the convergence loop, production-state capture and
+/// restoration, and the outcome writes: the
 /// per-day records, the EnergyPlus comparison, the mid-warm-up failure
 /// paths (a step error, a non-finite residual), the convergence return,
 /// the non-convergence warning and policy violation, and the
@@ -22,22 +23,24 @@ use crate::health::{WarmupOutcome, WarmupResiduals};
 /// representation.
 pub(super) struct WarmupRunner;
 
-/// The production random and actor decision state that warm-up replays must
-/// not consume. Equipment stochastic sources are rewound through their existing
-/// reset hook; equipment thermal state is warm-up's product and is not restored.
-pub(super) struct ProductionStochasticState {
+/// The production random, actor decision, and tariff state that warm-up
+/// replays must not consume. Equipment stochastic sources are rewound through
+/// their existing reset hook; equipment thermal state and the prior step's
+/// electrical summary are warm-up's product and are not restored.
+pub(super) struct ProductionState {
     rng_seed: [u8; 32],
     rng_stream: u64,
     rng_word_pos: u128,
     actor_states: Vec<Vec<u8>>,
+    price_signal_applied: bool,
+    tariff_state: Option<TariffSnapshot>,
+    billing_summaries: Vec<BillingPeriodSummary>,
 }
 
 impl WarmupRunner {
     /// Capture production's current state before warm-up draws from any
     /// random stream or advances any actor's decision state.
-    pub(super) fn capture_production_state(
-        dwelling: &Dwelling,
-    ) -> Result<ProductionStochasticState> {
+    pub(super) fn capture_production_state(dwelling: &Dwelling) -> Result<ProductionState> {
         let actor_states = dwelling
             .actors
             .iter()
@@ -46,22 +49,28 @@ impl WarmupRunner {
             .map_err(|err| {
                 HaresError::Dwelling(format!("the pre-warm-up actor snapshot failed: {err}"))
             })?;
-        Ok(ProductionStochasticState {
+        Ok(ProductionState {
             rng_seed: dwelling.rng.get_seed(),
             rng_stream: dwelling.rng.get_stream(),
             rng_word_pos: dwelling.rng.get_word_pos(),
             actor_states,
+            price_signal_applied: dwelling.price_signal_applied,
+            tariff_state: dwelling
+                .tariff_evaluator
+                .as_ref()
+                .map(TariffEvaluator::snapshot_state),
+            billing_summaries: dwelling.billing_summaries.clone(),
         })
     }
 
-    /// Restore production to its pre-warm-up random and actor decision state:
-    /// the number of replay days never changes the production random sequence.
-    /// Every actor, equipment stream, and the dwelling RNG is restored even
+    /// Restore production's pre-warm-up random, actor decision, pending-price,
+    /// and tariff state: replay days never change the production sequence or
+    /// bill. Every actor, equipment stream, and the dwelling RNG is restored even
     /// when one actor's `load_state` fails: a short-circuiting `?` would strand
     /// later actors, the equipment, and the RNG holding warm-up's draws.
     pub(super) fn restore_production_state(
         dwelling: &mut Dwelling,
-        state: ProductionStochasticState,
+        state: ProductionState,
     ) -> Result<()> {
         let mut failures: Vec<String> = Vec::new();
         for (actor, state) in dwelling.actors.iter_mut().zip(&state.actor_states) {
@@ -81,10 +90,26 @@ impl WarmupRunner {
         dwelling.prior_zone_temps.clear();
         dwelling.prev_equipment_modes.clear();
         dwelling.prev_price_signal = Default::default();
+        // An explicit price is a one-production-step input. Warm-up must not
+        // consume its precedence over the attached tariff.
+        dwelling.price_signal_applied = state.price_signal_applied;
         let mut restored_rng = ChaCha8Rng::from_seed(state.rng_seed);
         restored_rng.set_stream(state.rng_stream);
         restored_rng.set_word_pos(state.rng_word_pos);
         dwelling.rng = restored_rng;
+        // Warm-up's accounting is replay work, not production consumption.
+        // Restore the tariff cursor, open-period accruals, and closed periods
+        // so the first production step prices and bills from the state the
+        // caller had before warm-up.
+        if let Some(snapshot) = &state.tariff_state {
+            match TariffEvaluator::from_snapshot(snapshot) {
+                Ok(evaluator) => dwelling.tariff_evaluator = Some(evaluator),
+                Err(err) => failures.push(format!(
+                    "the post-warm-up restore of the tariff evaluator failed: {err}"
+                )),
+            }
+        }
+        dwelling.billing_summaries = state.billing_summaries;
         if failures.is_empty() {
             Ok(())
         } else {

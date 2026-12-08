@@ -690,11 +690,14 @@ pub(crate) fn parse_schedule_csv_str(
         let row = record.position().map_or(0, |position| position.line());
         // `csv-core` closes a still-open quoted field at end of input without
         // reporting it, so a truncated final quoted value would otherwise
-        // parse as if its closing quote were present. Refuse the last
-        // non-blank record before reading any of its fields.
-        if contents
-            .get(end..)
-            .is_none_or(|rest| rest.trim().is_empty())
+        // parse as if its closing quote were present. Once the reader enters
+        // a quoted field, record terminators are consumed as field content,
+        // so an unclosed quoted field swallows every remaining byte through
+        // EOF: only a record whose span reaches the end of the input can end
+        // inside one, and any earlier record was closed by an unquoted
+        // terminator. Checking the span end first keeps the scan O(1) per
+        // record instead of re-reading the rest of the file.
+        if end == contents.len()
             && contents
                 .get(start..end)
                 .is_some_and(ends_inside_quoted_field)

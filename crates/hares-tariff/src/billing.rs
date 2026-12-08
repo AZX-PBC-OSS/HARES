@@ -740,6 +740,7 @@ pub struct BillingPeriodCharges {
     pub total_export_kwh: f64,
 }
 
+#[derive(Clone, Debug)]
 pub struct BillingPeriodSummary {
     pub period_start: DateTime<Tz>,
     pub period_end: DateTime<Tz>,

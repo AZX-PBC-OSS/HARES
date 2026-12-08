@@ -19,9 +19,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   file reads its row 0 at the run's first step, and a table that cannot
   cover the run's span surfaces one `schedule` coverage warning (the
   checked span widens to the 24-hour warm-up day on sub-day runs with
-  warm-up enabled). Index-only CSVs keep the annual calendar addressing
-  and no committed golden manifest changes: every golden uses an
-  index-only schedule.
+  warm-up enabled). Downsampling such a table rejects an incomplete
+  trailing group fail-closed instead of discarding it: the source row
+  count must be divisible by the downsampling factor. Index-only CSVs
+  keep the annual calendar addressing, and no committed golden manifest
+  changes: every golden uses an index-only schedule.
 
 - Added: `CalibrationDwelling` and `CalibrationRun`, the immutable
   calibration evaluation surface. `CalibrationDwelling.from_dwelling(dwelling)`

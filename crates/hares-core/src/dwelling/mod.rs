@@ -3169,7 +3169,7 @@ fn assemble_from_blueprint_with_seed(
     // returns the `ResolvedModel` and `Dwelling::resolved_model()` reads
     // it back, so the warnings travel on the model (the `hares-types`
     // warning contract). The read is non-destructive: the dwelling's own
-    // drain (`Dwelling::take_warnings`) and run record keep every entry.
+    // drain (`Dwelling::take_warnings`) and run record are left untouched.
     dwelling.resolved.warnings = dwelling.warnings.pending_warnings();
 
     Ok(dwelling)
@@ -5334,9 +5334,10 @@ impl Dwelling {
     /// recorded on [`Self::health`] at every return path once warm-up runs.
     /// Once warm-up runs, both the success and failure paths restore every
     /// actor's pre-warm-up state, reset every equipment item's stochastic
-    /// state, restore the dwelling RNG, and rewind the production clock to
-    /// step 0, so the next [`Self::step`] or [`Self::simulate`] runs the full
-    /// configured horizon independently of the warm-up day count. Actor-interest
+    /// state, restore the dwelling RNG, preserve any pending explicit price and
+    /// tariff billing state, and rewind the production clock to step 0, so the
+    /// next [`Self::step`] or [`Self::simulate`] runs the full configured
+    /// horizon independently of the warm-up day count. Actor-interest
     /// history starts fresh with the restarted production horizon. An actor
     /// whose restore fails still completes the remaining cleanup: its error is
     /// returned when warm-up otherwise succeeded, or logged and recorded as a
