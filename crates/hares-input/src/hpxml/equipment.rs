@@ -92,7 +92,7 @@ pub fn resolve_equipment(
     )?;
     resolve_pv(details, defaults, &mut specs, warnings)?;
     resolve_batteries(details, defaults, &mut specs)?;
-    resolve_ev(details, defaults, &mut specs)?;
+    resolve_ev(details, defaults, &mut specs, warnings)?;
     resolve_generators(details, defaults, &mut specs)?;
     resolve_scheduled_loads(building, defaults, &mut specs, warnings)?;
     resolve_ventilation(details, defaults, &mut specs, warnings)?;

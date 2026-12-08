@@ -343,6 +343,115 @@ fn pv_spec_level_null_attachment_override_detaches_without_warning() {
     );
 }
 
+/// A typed spec's own roof binding is explicit configuration, not an
+/// automatic-attachment candidate. It remains authoritative without a
+/// contradictory no-roof warning when its orientation is outside the
+/// automatic matcher's tolerance.
+#[test]
+fn pv_typed_config_attachment_skips_auto_attachment() {
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    let roof_boundary_id = baseline
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .map(|(boundary_id, _)| boundary_id)
+        .next()
+        .expect("base-pv.xml auto-attaches its PVs to Roof1");
+
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-pv.xml"),
+        None,
+        10,
+    ))
+    .expect("the base PV blueprint builds");
+    let mut spec = blueprint
+        .remove_equipment("PV #1")
+        .expect("the PV spec is available");
+    let other = blueprint
+        .remove_equipment("PV #2")
+        .expect("the second spec is available to preserve assembly order");
+    let mut typed = spec
+        .typed_config
+        .as_ref()
+        .expect("the PV spec carries typed config")
+        .require_typed::<hares_equipment::PvConfig>("PV")
+        .expect("the typed PV config reads");
+    typed.tilt_deg = Some(45.0);
+    typed.attached_boundary_id = Some(roof_boundary_id);
+    let owner = spec
+        .instance_name
+        .clone()
+        .unwrap_or_else(|| spec.name.clone());
+    spec.typed_config = Some(
+        hares_equipment::EquipmentConfig::from_typed(owner, "PV".to_string(), typed)
+            .expect("the explicitly attached typed PV config builds"),
+    );
+    blueprint
+        .add_equipment_spec(spec)
+        .expect("the explicitly attached PV spec rejoins");
+    blueprint
+        .add_equipment_spec(other)
+        .expect("the unmodified second PV rejoins in its original order");
+
+    let mut dwelling = blueprint
+        .build()
+        .expect("an explicit typed-config roof attachment must build");
+    let pv = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .expect("the explicitly attached PV assembles");
+    assert_eq!(
+        pv.pv_roof_attachments(),
+        vec![(roof_boundary_id, 4000.0)],
+        "the typed config's roof binding must survive assembly"
+    );
+    assert!(
+        dwelling
+            .environment
+            .pv_roof_coverage(roof_boundary_id)
+            .is_some(),
+        "the explicitly bound PV shades its named roof"
+    );
+    assert!(
+        !build_warnings(&mut dwelling)
+            .iter()
+            .any(|message| message.contains("PV #1") && message.contains("attaches to no roof")),
+        "an explicitly bound PV must not emit a contradictory no-roof warning"
+    );
+}
+
+/// An attachment override names a roof boundary, not an arbitrary envelope
+/// surface. A wall must be rejected rather than silently shaded as if it
+/// were the roof the configuration contract describes.
+#[test]
+fn pv_attached_boundary_override_rejects_a_wall() {
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    let wall_id = baseline
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| (surface.tilt_deg - 90.0).abs() < 1e-9)
+        .expect("base-pv.xml carries a vertical wall")
+        .surface_id;
+
+    let err = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"attached_boundary_id": wall_id}})),
+        10,
+    ))
+    .err()
+    .expect("a wall is not a valid PV roof attachment");
+
+    assert!(
+        err.to_string().contains("not a roof"),
+        "the error must identify the non-roof attachment, got: {err}"
+    );
+}
+
 /// A single-element `arrays` override is still a multi-array config: each
 /// array's own `attached_boundary_id` (absent here) attaches it, so
 /// automatic attachment must not run and must not warn, even though

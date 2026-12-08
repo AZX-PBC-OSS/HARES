@@ -255,10 +255,6 @@ mod tests {
                 "a water heater's efficiency standard; no fixture declares one",
             ),
             (
-                "StandbyPower",
-                "a spa's standby power; no fixture declares a spa",
-            ),
-            (
                 "SystemType",
                 "a cooling system's type wrapper (the ducted/unducted form); the fixtures use the simple CoolingSystemType",
             ),

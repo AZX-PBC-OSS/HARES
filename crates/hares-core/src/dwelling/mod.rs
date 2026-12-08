@@ -717,11 +717,13 @@ fn attach_pv_to_roofs(
         if config.arrays.is_some() {
             continue;
         }
-        // A caller that named `attached_boundary_id` in either typed-override
-        // channel has taken control of the roof binding (a specific roof or
-        // an explicit `null` detachment), so automatic attachment must
-        // neither overwrite it nor warn that no roof matched.
-        if spec.typed_overrides.contains_key("attached_boundary_id")
+        // A typed config's present binding, or a caller that named
+        // `attached_boundary_id` in either typed-override channel (a specific
+        // roof or an explicit `null` detachment), has taken control of the
+        // roof binding. Automatic attachment must neither overwrite it nor
+        // warn that no roof matched.
+        if config.attached_boundary_id.is_some()
+            || spec.typed_overrides.contains_key("attached_boundary_id")
             || override_sets_attached_boundary_id(overrides, &spec.name)?
         {
             continue;
@@ -880,6 +882,13 @@ fn register_pv_roof_shading(
                      roof's area is required to register its shading coverage"
                 )));
             };
+            if boundary.boundary_type != hares_input::hpxml::building::BoundaryType::Roof {
+                return Err(HaresError::Dwelling(format!(
+                    "PV '{pv_name}' attaches to boundary {bid} ('{}'), which is not a roof; \
+                     roof shading requires a roof boundary",
+                    boundary.id
+                )));
+            }
             let geom = geometry.get(bid as usize).ok_or_else(|| {
                 HaresError::Dwelling(format!(
                     "PV '{pv_name}' attaches to boundary {bid} whose \

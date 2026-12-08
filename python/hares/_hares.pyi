@@ -1525,6 +1525,10 @@ class EV:
     def n_parallel(self) -> int | None: ...
     @property
     def cell_resistance_ohm(self) -> float | None: ...
+    @property
+    def chemistry(self) -> BatteryChemistry | None: ...
+    @property
+    def fuel_economy_j_per_m(self) -> float | None: ...
     def __init__(
         self,
         name: str,
@@ -1548,6 +1552,8 @@ class EV:
         n_series: int | None = ...,
         n_parallel: int | None = ...,
         cell_resistance_ohm: float | None = ...,
+        chemistry: BatteryChemistry | None = ...,
+        fuel_economy_j_per_m: float | None = ...,
         charging_curve_lut: str | dict[str, Any] | None = ...,
         der_1547: dict[str, Any] | None = ...,
     ) -> None: ...

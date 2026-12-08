@@ -25,11 +25,13 @@ fn no_power_when_disconnected() {
     assert_eq!(ports.electrical.load_power_w, 0.0);
 }
 
+/// An explicit L1 rating below the 1,800 W preset default is honored
+/// verbatim: no level band clamps a configured sub-default L1 rating up.
 #[test]
-fn l1_default_power_is_1p4_w() {
+fn l1_sub_default_configured_power_is_honored() {
     let mut raw = base_raw();
     raw.insert(KEY_CHARGING_LEVEL.to_string(), "L1".into());
-    raw.remove(KEY_MAX_CHARGING_POWER_W);
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 1400.0.into());
     let config = ev_config(raw);
     let mut ev = Ev::new(config.clone());
     let env = sample_env();
@@ -496,7 +498,7 @@ fn thermal_decay_occurs_when_disconnected() {
 #[test]
 fn cold_temperature_blocks_charging_without_heater() {
     // Heater pinned off: the subject is the plating-cutoff charge block
-    // itself — the preconditioning path that pairs with it has its own
+    // itself -- the preconditioning path that pairs with it has its own
     // coverage (battery_heater_warms_pack_while_cold_derate_blocks_charging
     // and the heater tests below).
     let mut raw = base_raw();
@@ -521,14 +523,14 @@ fn cold_temperature_blocks_charging_without_heater() {
 /// The additional-load identity (pre-fix pin was the defective physics:
 /// heater draw was deducted from the charge leg's DC, slowing SOC gain
 /// while the charger billed it). With the heater as a pack-side DC load
-/// covered by the charger's raised import, the pack-side charge rate —
-/// and therefore the SOC gain — is identical to the no-heater case while
+/// covered by the charger's raised import, the pack-side charge rate --
+/// and therefore the SOC gain -- is identical to the no-heater case while
 /// the cap is slack, and the port draws the heater's AC-equivalent on top.
 #[test]
 fn heater_draw_bills_ac_equivalent_without_slowing_pack_charge_rate() {
     // Cold band (−2..10 °C): charging and preconditioning run together;
     // the supply cap stays slack (0.6 kW charge + 1.33 kW heater ≪ 7.2 kW
-    // rating), which is the identity's precondition — at a binding cap the
+    // rating), which is the identity's precondition -- at a binding cap the
     // clamp legitimately diverges and is covered separately.
     let heater_w = 1200.0_f64;
     let eta = 0.9_f64;
@@ -624,7 +626,7 @@ fn heater_only_grid_draw_when_fully_cold_derated() {
 
     // The heater is a pack-side DC load fed by the charger's raised import:
     // the port bills the heater's AC-equivalent (heater_dc / η), and the
-    // pack nets exactly zero — the cells neither gain nor lose while the
+    // pack nets exactly zero -- the cells neither gain nor lose while the
     // heater warms them. The pre-fix identity (port = heater nameplate)
     // omitted the η conversion.
     let power_w = ev.telemetry().get("active_power_kw").unwrap();
@@ -646,21 +648,21 @@ fn heater_only_grid_draw_when_fully_cold_derated() {
     );
     // The heater actually warms the pack (a gate that keys heater heat on
     // charge power bills energy while warming nothing exactly when warming
-    // is needed — below the charge cutoff).
-    // The tiny extra beyond Q_heater·dt/C — there is none: the pack nets
+    // is needed -- below the charge cutoff).
+    // The tiny extra beyond Q_heater·dt/C -- there is none: the pack nets
     // zero in this state, so no current crosses the cell internal
     // resistance. The heater is a parallel DC load on the charger bus
     // (not a series element through the cells); its heat reaches the
     // pack through the thermal equation, and a nonzero ohmic loss here
     // would count the heater's current as cell heating while SOC nets it
-    // out of the pack — the same heat-misattribution class D2 closed
+    // out of the pack -- the same heat-misattribution class D2 closed
     // (one effect, attributed once).
     let delta_k = ev.battery_temp_c - temp_before;
     let mass = ev.thermal_mass_j_per_k;
     let ohmic_w = ev.telemetry().get("ohmic_loss_w").unwrap();
     assert_eq!(
         ohmic_w, 0.0,
-        "the heater-only state nets the cells to zero current — its I2R must be exactly zero, got {ohmic_w} W"
+        "the heater-only state nets the cells to zero current -- its I2R must be exactly zero, got {ohmic_w} W"
     );
     let expected_delta_k = 500.0 * 900.0 / mass;
     assert!(
@@ -673,12 +675,12 @@ fn heater_only_grid_draw_when_fully_cold_derated() {
 /// The charging arm's I²R basis is the cells' net DC power alone: while
 /// connected the heater is a parallel DC load on the charger bus, so its
 /// current never crosses the cell internal resistance and must not enter
-/// the shared ohmic solve — its heat reaches the pack through the thermal
+/// the shared ohmic solve -- its heat reaches the pack through the thermal
 /// equation instead. The heater-only face of this rule is pinned above
 /// (ohmic exactly zero); this pins the charging face: with the supply cap
 /// slack, a simultaneous charge + heater step reports the same cell ohmic
 /// loss as the same step with the heater off. Feeding the heater-inclusive
-/// bus draw to the solve (one current, attributed twice — the D2 shape)
+/// bus draw to the solve (one current, attributed twice -- the D2 shape)
 /// would add the heater's own I²R (~0.17 W at this 1.2 kW draw) on top of
 /// the charge leg's ~0.03 W.
 #[test]
@@ -686,7 +688,7 @@ fn heater_current_never_enters_cell_ohmic_loss_while_charging() {
     // Premise mirrors `heater_draw_bills_ac_equivalent_without_slowing_pack_charge_rate`:
     // cold derate band (−1 °C, ramp −2..10 °C → charge leg ≈ 0.6 kW), heater
     // 1.2 kW below its 0 °C threshold, supply cap slack (0.6 + 1.33 ≪ 7.2 kW
-    // rating) — the identity's precondition, so the charge leg is identical
+    // rating) -- the identity's precondition, so the charge leg is identical
     // with and without the heater and any ohmic difference is attribution,
     // not allocation.
     let ohmic_after_one_charge_step = |heater_w: f64| -> f64 {
@@ -720,7 +722,7 @@ fn heater_current_never_enters_cell_ohmic_loss_while_charging() {
     assert!(
         (with_heater - without_heater).abs() < 1e-6,
         "the heater's current must not enter the cell ohmic loss while connected: \
-         charge + heater reported {with_heater} W vs charge-only {without_heater} W — \
+         charge + heater reported {with_heater} W vs charge-only {without_heater} W -- \
          the heater-inclusive bus draw is being fed to the I2R solve again \
          (one current, attributed twice)"
     );
@@ -821,7 +823,7 @@ fn cc_cv_taper_omitted_when_lut_present() {
 /// (just above the 0.85 transition point). The old flat CC_CV_MARGIN=0.85
 /// under-estimated charge time at this SOC by applying a 15% derate from the
 /// start of the CV region; the new SOC-dependent taper at SOC 0.88 gives a
-/// multiplier of 0.86 — a small improvement over the old flat value, but
+/// multiplier of 0.86 -- a small improvement over the old flat value, but
 /// indicative of the fix's primary benefit (no derating below the transition,
 /// tested separately in `cc_cv_taper_no_derating_below_transition`).
 #[test]

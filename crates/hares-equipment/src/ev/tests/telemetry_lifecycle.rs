@@ -215,7 +215,7 @@ fn actor_seed_nightly_returns_ev_seed() {
             ));
             assert_eq!(plug_in_policy, hares_types::PlugInPolicy::Always);
             // The seed carries the degradation-adjusted rating (rated × SOH,
-            // temperature-independent) — never the live usable capacity, so
+            // temperature-independent) -- never the live usable capacity, so
             // the driver's belief model does not freeze the init-time
             // ambient into the whole run. Fresh pack: SOH 1.0 → exactly the
             // 60 kWh rating, at any init temperature.
@@ -450,7 +450,7 @@ fn soc_clamps_at_boundaries() {
 
     // A finite overdraw is truncated to the pack's remaining energy: SOC
     // lands exactly at 0 (never below), and the undeliverable remainder is
-    // accounted as observable drive shortfall — not silently dropped, and
+    // accounted as observable drive shortfall -- not silently dropped, and
     // not an error that would vanish into a warning string while the day's
     // profile kept reporting the dispatched energy.
     ev2.apply_control_unchecked(&ControlSignal::EvDrive {
@@ -485,7 +485,7 @@ fn soc_clamps_at_boundaries() {
 }
 
 /// The shortfall is cumulative (successive overdraws sum, not last-write)
-/// and survives a checkpoint round-trip — the checkpoint schema gained the
+/// and survives a checkpoint round-trip -- the checkpoint schema gained the
 /// field (v4), so a save/load must not silently reset the accounting.
 #[test]
 fn drive_shortfall_accumulates_and_survives_checkpoint() {
@@ -591,7 +591,7 @@ fn connection_state_transitions_are_valid() {
 }
 
 /// Pack heating during a charge session is I²R through the cell resistance
-/// — the only cell heat the electrical model produces — never the charger's
+/// -- the only cell heat the electrical model produces -- never the charger's
 /// AC→DC conversion loss. Pre-fix, `(1−η)·P` (720 W here) was injected into
 /// the pack, producing a 129.6 K rise in one hour; the physical I²R at
 /// Level 2 currents is O(10 W), a ~1 K rise into this test's 20 kJ/K mass
@@ -620,13 +620,13 @@ fn charge_session_pack_heating_is_i2r_only() {
     let power_w = ev.telemetry().get("active_power_kw").unwrap();
     assert!(power_w > 0.0, "EV should be charging");
 
-    // The I²R magnitude rule: single-digit watts at Level 2 — two orders of
+    // The I²R magnitude rule: single-digit watts at Level 2 -- two orders of
     // magnitude below the conversion loss (720 W) the pre-fix model
     // attributed to the pack.
     let ohmic_w = ev.telemetry().get("ohmic_loss_w").unwrap();
     assert!(
         (1.0..20.0).contains(&ohmic_w),
-        "I2R at Level 2 currents must be O(10 W), got {ohmic_w} W — \
+        "I2R at Level 2 currents must be O(10 W), got {ohmic_w} W -- \
          conversion losses are being attributed to the pack again"
     );
 

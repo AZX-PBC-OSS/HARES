@@ -755,6 +755,12 @@ pub struct PyEv {
     /// Cell internal resistance [Ω]; `None` → the 5 mΩ cell default.
     #[pyo3(get)]
     pub cell_resistance_ohm: Option<f64>,
+    /// Cell chemistry; `None` → the NMC OCV/U_neg tables.
+    #[pyo3(get)]
+    pub chemistry: Option<PyBatteryChemistry>,
+    /// Wall-to-wheels fuel economy [J/m]; `None` → the equipment default.
+    #[pyo3(get)]
+    pub fuel_economy_j_per_m: Option<f64>,
     /// Optional 4D charging curve LUT (soc × temp × c_rate × soh → power_fraction).
     pub charging_curve_lut: Option<RegularGridInterpolator>,
     /// The export inverter's IEEE 1547-2018 response surface (`der_1547`):
@@ -767,7 +773,7 @@ pub struct PyEv {
 #[pymethods]
 impl PyEv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, charging_curve_lut=None, der_1547=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, **unexpected))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -792,6 +798,8 @@ impl PyEv {
         n_series: Option<u32>,
         n_parallel: Option<u32>,
         cell_resistance_ohm: Option<f64>,
+        chemistry: Option<PyBatteryChemistry>,
+        fuel_economy_j_per_m: Option<f64>,
         charging_curve_lut: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
@@ -832,6 +840,8 @@ impl PyEv {
             n_series,
             n_parallel,
             cell_resistance_ohm,
+            chemistry,
+            fuel_economy_j_per_m,
             charging_curve_lut: lut,
             der_1547,
         })
@@ -852,13 +862,7 @@ impl PyEv {
     ) -> Self {
         let rust_vid: VehicleId = vehicle_id.into();
         let rust_aid: EvArchetypeId = archetype_id.into();
-        let spec = rust_vid.spec();
-        let preset = rust_aid.preset();
-        let mut ev = Self::from_spec(spec);
-        ev.max_charging_power_w =
-            Some(max_charging_power_w.unwrap_or_else(|| preset.effective_charging_power_w(spec)));
-        ev.charging_level = Some(PyChargingLevel::from(preset.charging_level));
-        ev
+        Self::from_spec_with_preset(rust_vid.spec(), rust_aid.preset(), max_charging_power_w)
     }
 
     #[staticmethod]
@@ -966,9 +970,26 @@ impl PyEv {
             n_series: None,
             n_parallel: None,
             cell_resistance_ohm: None,
+            chemistry: Some(PyBatteryChemistry::from(spec.chemistry)),
+            fuel_economy_j_per_m: Some(spec.fuel_economy_j_per_m()),
             charging_curve_lut: None,
             der_1547: None,
         }
+    }
+
+    /// The catalog defaults plus an archetype preset's charging level and
+    /// effective power: the one construction `from_vehicle_with_archetype`
+    /// and `add_ev_with_driver` share, so the two paths cannot drift.
+    pub(crate) fn from_spec_with_preset(
+        spec: &VehicleSpec,
+        preset: &hares_equipment::ev::catalog::ArchetypePreset,
+        max_charging_power_w: Option<f64>,
+    ) -> Self {
+        let mut ev = Self::from_spec(spec);
+        ev.max_charging_power_w =
+            Some(max_charging_power_w.unwrap_or_else(|| preset.effective_charging_power_w(spec)));
+        ev.charging_level = Some(PyChargingLevel::from(preset.charging_level));
+        ev
     }
 }
 

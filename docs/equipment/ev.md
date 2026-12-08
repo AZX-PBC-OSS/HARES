@@ -110,6 +110,22 @@ driver actor, and neither suppresses nor reconciles the other: there is no
 deduplication and no source precedence. A document that means one vehicle
 should declare one of the two forms, not both.
 
+**Modeled `ElectricVehicleCharger` fields**: `ChargingPower` (W),
+`ChargingLevel`, `Amperage` + `ACPowerSourceVoltage` (the L1 circuit), and the
+linked vehicle's `Battery/NominalCapacity` (kWh) and
+`Vehicle/FuelEconomyCombined`. `FuelEconomyCombined` accepts the HPXML 4.0
+electric units `kWh/mile`, `mile/kWh`, and `mpge` (EPA 33.705 kWh per gallon
+gasoline equivalent); a liquid-fuel unit (`mpg`, `km/L`), a missing or unknown
+unit, or a non-positive value fails the build closed rather than silently
+falling back to the default.
+
+**Unmodeled fields are warned, not dropped**: a modeled charger whose linked
+vehicle declares `MilesDrivenPerYear`, `HoursDrivenPerWeek`,
+`FuelEconomyCity`, `FuelEconomyHighway`, or `FractionChargedLocation`, or whose
+charger declares `Count` > 1 or `StandbyPower` > 0, resolves normally and
+raises one structured `hpxml` warning naming every such field.
+`Vehicle/Mileage` (odometer metadata) is intentionally left unread.
+
 ### Power Tapering
 
 - **PyBaMM LUT**: optional 4D curve (soc, temp, c_rate, soh → power_fraction). A configured LUT's temperature axis **is** the temperature-dependent capability — a measured curve already contains the manufacturer's low-temperature derate — so the linear BMS ramp below is *not* multiplied on top of it (one physical effect, applied once)

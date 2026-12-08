@@ -548,6 +548,18 @@ impl EvConfig {
                 "EV cell_resistance_ohm must be finite and > 0".to_string(),
             ));
         }
+        // Fuel economy scales every driving trip's energy (`distance ×
+        // fuel_economy` in the EV driver), so a zero, negative, or
+        // non-finite override would silently dispatch free or invalid
+        // driving energy. Reject it at the config boundary rather than
+        // falling back to the default.
+        if let Some(fe) = self.fuel_economy_j_per_m
+            && (!fe.is_finite() || fe <= 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "EV fuel_economy_j_per_m must be finite and > 0, got {fe}"
+            )));
+        }
         for (name, val) in [
             ("v2l_soc_reserve", self.v2l_soc_reserve),
             ("v2g_soc_reserve", self.v2g_soc_reserve),

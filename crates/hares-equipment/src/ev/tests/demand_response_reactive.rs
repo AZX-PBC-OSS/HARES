@@ -622,7 +622,7 @@ fn ev_unplugged_produces_zero_reactive() {
     .unwrap();
 
     // Even with a q_setpoint commanded, Q must be 0 when unplugged
-    // (contactor open — no grid connection).
+    // (contactor open -- no grid connection).
     ev.q_setpoint_var = Some(2.0);
 
     let mut ports = PortSlots::default();
@@ -639,7 +639,7 @@ fn ev_unplugged_produces_zero_reactive() {
     approx_eq(ports.electrical.reactive_power_var, 0.0);
 }
 
-/// Grid outage (de-energized bus): the home EVSE is dead — charging and the
+/// Grid outage (de-energized bus): the home EVSE is dead -- charging and the
 /// battery heater stop, SOC holds, and no vars are produced. An islanded
 /// home (backup source holding the bus at nominal) can keep charging from
 /// the on-site source.
@@ -719,7 +719,7 @@ fn v2l_discharge_not_gated_by_outage_and_counts_as_island_source() {
     })
     .unwrap();
 
-    // Utility outage with a dead bus: discharge continues — the EV is the
+    // Utility outage with a dead bus: discharge continues -- the EV is the
     // source.
     let mut env_outage = sample_env();
     env_outage.grid.voltage_pu = 0.0;

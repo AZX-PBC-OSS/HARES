@@ -24,12 +24,42 @@ graph TD
 
 ## Array Model
 
-**Source**: `pv/array_config.rs`
+**Source**: `crates/hares-equipment/src/pv/config.rs`, `crates/hares-equipment/src/pv/array_config.rs`
 
-- **Single array**: config parsed with unindexed keys (`capacity_w` (SI), `tilt_deg`, `azimuth_deg`)
-- **Multi-array** (via `array_count`): each array indexed as `array_0_*`, `array_1_*`, etc.
+A PV system is configured as either a single array or a list of arrays.
+`PvConfig` uses `#[serde(deny_unknown_fields)]`, so an unknown key is a
+deserialization error (there is no `array_count` / `array_0_*` dialect).
+
+- **Single array**: the top-level fields `capacity_w` (SI), `tilt_deg`,
+  `azimuth_deg`, `module_type`, `noct_c`, `array_type`, `sam_lut_path`, and an
+  optional `attached_boundary_id`. `tilt_deg` must be within `[0, 90]` and
+  `azimuth_deg` within `[0, 360)`; a missing orientation is reported as a
+  `MissingInput`.
+- **Multi-array**: the optional `arrays` list of `PvArraySpec` entries, each
+  carrying its own `capacity_w`, `tilt_deg`, `azimuth_deg`, `module_type`,
+  `noct_c`, `array_type`, `sam_lut_path`, and `attached_boundary_id`. When
+  `arrays` is present and non-empty, the top-level `capacity_w` must equal the
+  sum of the per-array capacities, and the other top-level singular array
+  fields are ignored in favour of the per-array specs.
 - Each array's (tilt, azimuth) quantized to a `surface_id` for irradiance lookup
 - Module types: Standard (gamma=-0.0047/C), Premium (-0.0035), ThinFilm (-0.0020)
+
+### Roof attachment
+
+Assembly (`crates/hares-core/src/dwelling/mod.rs`, `attach_pv_to_roofs`)
+attaches a single-array PV to the closest matching roof within 15 deg of
+azimuth and 10 deg of tilt (an omnidirectional roof matches by tilt alone,
+within 10 deg), unless the typed config or an override explicitly names
+`attached_boundary_id` (an explicit `null` detaches it). Multi-array PVs
+(`arrays.is_some()`, including a
+single-element list) are never auto-attached; each `PvArraySpec` carries its own
+`attached_boundary_id`.
+
+Roster mutations (`add`, `remove`, `replace`, `clear`) rebuild the PV irradiance
+surface suffix and reconcile roof coverage from the live roster only after
+preflight succeeds (`crates/hares-core/src/dwelling/roster.rs`,
+`reconcile_pv_environment`), leaving environment PV state unchanged on a
+rejected mutation.
 
 ## Cell Temperature (SAM-NOCT)
 
@@ -37,7 +67,7 @@ graph TD
 T_cell = T_amb + (E_POA / 800) * (NOCT - 20) * (9.5 / (5.7 + 3.8 * wind_speed))
 ```
 
-- Default NOCT = 47C (configurable per array)
+- Default NOCT = 45C for the default open-rack array type (configurable per array)
 - At wind speed = 1.0 m/s, wind correction = 1.0 (baseline)
 - Higher wind reduces cell temperature, increasing efficiency
 

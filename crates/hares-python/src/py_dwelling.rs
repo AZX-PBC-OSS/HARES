@@ -655,8 +655,10 @@ fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
         v2g_enabled: None,
         v2g_soc_reserve: None,
         v2g_max_discharge_w: None,
-        chemistry: None,
-        fuel_economy_j_per_m: None,
+        chemistry: ev
+            .chemistry
+            .map(|c| BatteryChemistry::from(c).as_config_str().to_string()),
+        fuel_economy_j_per_m: ev.fuel_economy_j_per_m,
         ready_soc: None,
         charging_strategy: None,
         plug_in_policy: None,
@@ -1826,50 +1828,15 @@ impl PyDwelling {
 
         let max_power_w = preset.effective_charging_power_w(spec);
 
-        let config = EquipmentConfig::from_typed(
-            spec.label.to_string(),
-            "EV".to_string(),
-            EvConfig {
-                equipment_id: None,
-                capacity_j: spec.capacity_j(),
-                charging_level: Some(preset.charging_level.to_string()),
-                max_charging_power_w: max_power_w,
-                charging_efficiency: None,
-                l1_current_a: None,
-                l1_voltage_v: None,
-                soc_max: None,
-                initial_soc: None,
-                battery_temp_c: None,
-                min_charge_temp_c: None,
-                full_power_temp_c: None,
-                heater_power_w: None,
-                heater_threshold_c: None,
-                thermal_mass_j_per_k: None,
-                ua_w_per_k: None,
-                n_series: None,
-                n_parallel: None,
-                cell_resistance_ohm: None,
-                v2l_enabled: None,
-                v2l_soc_reserve: None,
-                v2l_max_discharge_w: None,
-                v2g_enabled: None,
-                v2g_soc_reserve: None,
-                v2g_max_discharge_w: None,
-                chemistry: None,
-                fuel_economy_j_per_m: None,
-                ready_soc: None,
-                charging_strategy: None,
-                plug_in_policy: None,
-                power_limit_w: None,
-                initial_connection_state: None,
-                power_factor: None,
-                charger_capacity_va: None,
-                cc_cv_transition_soc: None,
-                charging_priority: None,
-                discharge_respects_deadline: true,
-                der_1547: None,
-            },
-        )
+        // One shared construction path with `EV.from_vehicle_with_archetype`:
+        // routing through `ev_config_from_py` carries the catalog's
+        // `chemistry` and `fuel_economy_j_per_m` instead of a second
+        // hand-written `EvConfig` literal that can drift.
+        let config = ev_config_from_py(&PyEv::from_spec_with_preset(
+            spec,
+            preset,
+            Some(max_power_w),
+        ))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
 
         let mut eq = self

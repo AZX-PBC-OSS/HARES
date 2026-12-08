@@ -316,3 +316,21 @@ fn hpxml_ev_out_of_envelope_override_fails_the_build() {
         "the error must name the shared AC envelope, got: {msg}"
     );
 }
+
+/// Non-positive fuel economy overrides fail closed when the dwelling builds
+/// rather than letting driving steps dispatch zero or negative energy.
+#[test]
+fn hpxml_ev_non_positive_fuel_economy_override_fails_the_build() {
+    for bad in [0.0, -1.0] {
+        let err = build_dwelling(Some(json!({"EV": {"fuel_economy_j_per_m": bad}})))
+            .err()
+            .unwrap_or_else(|| {
+                panic!("fuel_economy_j_per_m={bad} override must fail the dwelling build")
+            });
+        let msg = err.to_string();
+        assert!(
+            msg.contains("fuel_economy_j_per_m"),
+            "the error must name fuel_economy_j_per_m for {bad}, got: {msg}"
+        );
+    }
+}

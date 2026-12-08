@@ -1046,13 +1046,13 @@ fn ev_config_validate_accepts_active_power_priority_and_large_discharge_ratings(
     );
 }
 
-/// The pack-thermal and topology fields the I-07 alignment added are
-/// config-surface boundary inputs: an unphysical value that silently
+/// The pack-thermal and topology fields are config-surface boundary
+/// inputs: an unphysical value that silently
 /// falls through to the physics (a zero thermal mass, a negative
 /// resistance, a zero series count) produces NaN temperatures or
 /// division-by-zero deep in the step loop instead of a named error at
 /// the boundary. Each rule rejects its invalid value, and the paired
-/// boundary-legal value passes — so an inverted comparison or a dropped
+/// boundary-legal value passes -- so an inverted comparison or a dropped
 /// rule fails loudly here, not silently in a 45-day run.
 #[test]
 fn ev_config_validate_rejects_invalid_pack_thermal_and_topology_fields() {
@@ -1159,6 +1159,40 @@ fn ev_config_validate_rejects_non_finite_temperature_fields() {
         })
         .is_ok()
     );
+}
+
+#[test]
+fn ev_config_validate_rejects_non_positive_and_non_finite_fuel_economy() {
+    let mut valid = minimal_ev_config();
+    valid.fuel_economy_j_per_m = Some(671.08);
+    assert!(
+        valid.validate().is_ok(),
+        "a positive finite fuel_economy_j_per_m must be accepted"
+    );
+
+    let env = sample_env();
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cfg = minimal_ev_config();
+        cfg.fuel_economy_j_per_m = Some(bad);
+        let err = cfg
+            .validate()
+            .expect_err(&format!("must reject fuel_economy_j_per_m={bad}"));
+        assert!(
+            err.to_string().contains("fuel_economy_j_per_m"),
+            "error must name fuel_economy_j_per_m, got: {err}"
+        );
+
+        if bad.is_finite() {
+            let ec =
+                crate::EquipmentConfig::from_typed("test_ev".to_string(), "EV".to_string(), cfg)
+                    .unwrap();
+            let mut ev = Ev::new(ec.clone());
+            assert!(
+                ev.init(&ec, &env).is_err(),
+                "Ev::init must reject fuel_economy_j_per_m={bad}"
+            );
+        }
+    }
 }
 
 #[test]

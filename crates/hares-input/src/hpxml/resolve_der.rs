@@ -328,10 +328,95 @@ fn optional_positive_f64(
     Ok(Some(value))
 }
 
+/// The EPA gasoline gallon-equivalent energy used to convert an `mpge`
+/// figure to kWh/mi: 33.705 kWh per US gallon, matching OpenStudio-HPXML
+/// (`HPXMLtoOpenStudio/resources/vehicle.rb`, `Vehicle.apply_electric_vehicle`).
+const KWH_PER_GALLON_GASOLINE_EQUIVALENT: f64 = 33.705;
+
+/// One vehicle linked to an `ElectricVehicleCharger` through
+/// `ConnectedCharger/@idref`: the data the EV model consumes plus the
+/// published vehicle fields HPXML carries that HARES does not yet model.
+struct LinkedVehicle {
+    capacity_j: f64,
+    fuel_economy_j_per_m: Option<f64>,
+    /// Names of present vehicle fields HARES does not model, warned once on
+    /// the modeled charger so a valid ResStock document still resolves.
+    unmodeled_fields: Vec<&'static str>,
+}
+
+/// Read a vehicle's `<FuelEconomyCombined>` in the HPXML 4.0 electric units
+/// (`kWh/mile`, `mile/kWh`, `mpge`) and convert it to J/m. Absent is
+/// `Ok(None)`; a present but unusable declaration (missing or unknown unit,
+/// missing or non-numeric value, or a non-positive/non-finite result) fails
+/// closed rather than silently falling back to the default.
+fn vehicle_fuel_economy_j_per_m(
+    vehicle: &XmlNode,
+    vehicle_id: &str,
+) -> std::result::Result<Option<f64>, HpxmlError> {
+    let Some(combined) = vehicle.child(&FUEL_ECONOMY_COMBINED) else {
+        return Ok(None);
+    };
+    let invalid = |value_received: String, reason: Cow<'static, str>| HpxmlError::InvalidField {
+        path: "Vehicle/FuelEconomyCombined",
+        system_kind: "EV",
+        system_id: vehicle_id.to_string(),
+        value_received,
+        reason,
+    };
+    let units = combined
+        .child(&UNITS)
+        .map(|node| node.text.trim().to_string())
+        .filter(|units| !units.is_empty())
+        .ok_or_else(|| {
+            invalid(
+                String::new(),
+                "FuelEconomyCombined requires a <Units> value".into(),
+            )
+        })?;
+    let value_text = combined
+        .child(&VALUE)
+        .map(|node| node.text.trim().to_string())
+        .unwrap_or_default();
+    let value = parse_trimmed_f64(&value_text)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| {
+            invalid(
+                value_text.clone(),
+                "FuelEconomyCombined <Value> must be a finite number greater than 0".into(),
+            )
+        })?;
+    let kwh_per_mile = match units.to_ascii_lowercase().as_str() {
+        "kwh/mile" => value,
+        "mile/kwh" => 1.0 / value,
+        "mpge" => KWH_PER_GALLON_GASOLINE_EQUIVALENT / value,
+        _ => {
+            return Err(invalid(
+                format!("{value} {units}"),
+                format!(
+                    "FuelEconomyCombined unit '{units}' is not a supported HPXML electric \
+                     unit; use kWh/mile, mile/kWh or mpge"
+                )
+                .into(),
+            ));
+        }
+    };
+    let j_per_m = uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(kwh_per_mile)
+        .get::<uom::si::energy::joule>()
+        / uom::si::f64::Length::new::<uom::si::length::mile>(1.0).get::<uom::si::length::meter>();
+    if !j_per_m.is_finite() || j_per_m <= 0.0 {
+        return Err(invalid(
+            format!("{value} {units}"),
+            "FuelEconomyCombined must convert to a finite, positive fuel economy".into(),
+        ));
+    }
+    Ok(Some(j_per_m))
+}
+
 pub(super) fn resolve_ev(
     details: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
+    warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), HpxmlError> {
     let chargers = details.path(&[&SYSTEMS, &ELECTRIC_VEHICLE_CHARGERS]);
 
@@ -363,7 +448,7 @@ pub(super) fn resolve_ev(
     // Published HPXML links a charger to its vehicle through the vehicle's
     // ConnectedCharger/@idref; index each linked vehicle's pack capacity by
     // the charger it names (mirroring resolve_pv's AttachedToInverter/@idref).
-    let mut capacity_j_by_charger: HashMap<String, f64> = HashMap::new();
+    let mut linked_vehicle_by_charger: HashMap<String, LinkedVehicle> = HashMap::new();
     if let Some(vehicles) = details.path(&[&SYSTEMS, &VEHICLES]) {
         for vehicle in vehicles.children_named(&VEHICLE) {
             let Some(vehicle_type) = vehicle.child(&VEHICLE_TYPE) else {
@@ -429,8 +514,27 @@ pub(super) fn resolve_ev(
                     "vehicle battery energy capacity (kWh) is required to simulate \
                      charging sessions; no silent default permitted",
                 )?;
-                if capacity_j_by_charger
-                    .insert(charger_id.clone(), capacity_j)
+                let mut unmodeled_fields = Vec::new();
+                for (element, name) in [
+                    (&MILES_DRIVEN_PER_YEAR, "MilesDrivenPerYear"),
+                    (&HOURS_DRIVEN_PER_WEEK, "HoursDrivenPerWeek"),
+                    (&FUEL_ECONOMY_CITY, "FuelEconomyCity"),
+                    (&FUEL_ECONOMY_HIGHWAY, "FuelEconomyHighway"),
+                ] {
+                    if vehicle.child(element).is_some() {
+                        unmodeled_fields.push(name);
+                    }
+                }
+                if electric_vehicle.child(&FRACTION_CHARGED_LOCATION).is_some() {
+                    unmodeled_fields.push("FractionChargedLocation");
+                }
+                let linked = LinkedVehicle {
+                    capacity_j,
+                    fuel_economy_j_per_m: vehicle_fuel_economy_j_per_m(vehicle, &vehicle_id)?,
+                    unmodeled_fields,
+                };
+                if linked_vehicle_by_charger
+                    .insert(charger_id.clone(), linked)
                     .is_some()
                 {
                     return Err(HpxmlError::InvalidField {
@@ -502,10 +606,9 @@ pub(super) fn resolve_ev(
         // rejected every linked vehicle missing a battery or its kWh
         // capacity, so reaching here without a capacity means no vehicle
         // links to this charger at all.
-        let capacity_j = charger_id_opt
+        let linked = charger_id_opt
             .as_ref()
-            .and_then(|id| capacity_j_by_charger.get(id))
-            .copied()
+            .and_then(|id| linked_vehicle_by_charger.get(id))
             .ok_or_else(|| HpxmlError::MissingField {
                 path: "Vehicle/VehicleType/ConnectedCharger",
                 system_kind: "EV",
@@ -594,7 +697,7 @@ pub(super) fn resolve_ev(
         }
         let cfg = EvConfig {
             equipment_id: None,
-            capacity_j,
+            capacity_j: linked.capacity_j,
             charging_level,
             max_charging_power_w,
             charging_efficiency: None,
@@ -619,7 +722,7 @@ pub(super) fn resolve_ev(
             v2g_soc_reserve: None,
             v2g_max_discharge_w: None,
             chemistry: None,
-            fuel_economy_j_per_m: None,
+            fuel_economy_j_per_m: linked.fuel_economy_j_per_m,
             ready_soc: None,
             charging_strategy: None,
             plug_in_policy: None,
@@ -635,6 +738,33 @@ pub(super) fn resolve_ev(
         let mut spec = build_typed_spec("EV".to_string(), FuelType::Electric, cfg, defaults)?;
         spec.system_id = charger_id_opt;
         specs.push(spec);
+
+        // The published vehicle and charger fields HARES does not model are
+        // surfaced once per modeled charger: real ResStock documents still
+        // resolve, and the modeling boundary is visible instead of silent.
+        // A single-charger `<Count>1</Count>` and an explicit zero standby
+        // draw are modeled/neutral and need no warning.
+        let mut unmodeled = linked.unmodeled_fields.clone();
+        if let Some(count) = charger.child(&COUNT)
+            && parse_trimmed_f64(count.text.trim()).is_some_and(|count| count > 1.0)
+        {
+            unmodeled.push("Count");
+        }
+        if let Some(standby) = charger.child(&STANDBY_POWER)
+            && parse_trimmed_f64(standby.text.trim()).is_some_and(|power| power > 0.0)
+        {
+            unmodeled.push("StandbyPower");
+        }
+        if !unmodeled.is_empty() {
+            warnings.push(Warning::new(
+                "hpxml",
+                format!(
+                    "ElectricVehicleCharger '{charger_id}' carries fields HARES does not \
+                     model: {}",
+                    unmodeled.join(", ")
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -807,7 +937,12 @@ mod tests {
             .path(&[&BUILDING, &BUILDING_DETAILS])
             .expect("details must exist");
         let mut specs = Vec::new();
-        resolve_ev(details, &DefaultsStore::empty(), &mut specs)?;
+        resolve_ev(
+            details,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )?;
         Ok(specs)
     }
 
@@ -1412,13 +1547,27 @@ mod tests {
     }
 
     /// The committed ResStock declarations resolve through the real document
-    /// parser with their published watt ratings and linked pack capacities.
+    /// parser with their published watt ratings, linked pack capacities, and
+    /// linked `FuelEconomyCombined`; the vehicle fields HARES does not model
+    /// are surfaced as structured `hpxml` warnings rather than dropped.
     #[test]
     fn committed_resstock_ev_chargers_resolve_with_linked_capacities() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for (building_id, power_w, capacity_kwh, expected_level) in [
-            ("bldg0176775", 5690.0, 79.29, hares_types::ChargingLevel::L2),
-            ("bldg0442669", 1600.0, 66.88, hares_types::ChargingLevel::L1),
+        for (building_id, power_w, capacity_kwh, fuel_economy_kwh_per_mi, expected_level) in [
+            (
+                "bldg0176775",
+                5690.0,
+                79.29,
+                0.22002,
+                hares_types::ChargingLevel::L2,
+            ),
+            (
+                "bldg0442669",
+                1600.0,
+                66.88,
+                0.267513,
+                hares_types::ChargingLevel::L1,
+            ),
         ] {
             let path = root.join(format!(
                 "tests/fixtures/resstock/2025.1/{building_id}/home.xml"
@@ -1426,8 +1575,14 @@ mod tests {
             let xml = std::fs::read_to_string(&path).expect("ResStock HPXML reads");
             let building = crate::hpxml::parse_hpxml_str(&xml).expect("ResStock HPXML parses");
             let mut specs = Vec::new();
-            resolve_ev(&building.details_xml, &DefaultsStore::empty(), &mut specs)
-                .expect("the committed EV charger resolves");
+            let mut warnings = Vec::new();
+            resolve_ev(
+                &building.details_xml,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("the committed EV charger resolves");
 
             assert_eq!(specs.len(), 1, "{building_id} declares one charger");
             assert_eq!(specs[0].system_id.as_deref(), Some("EVCharger1"));
@@ -1446,6 +1601,35 @@ mod tests {
                 Some(expected_level),
                 "{building_id}"
             );
+            let expected_j_per_m = uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(
+                fuel_economy_kwh_per_mi,
+            )
+            .get::<uom::si::energy::joule>()
+                / uom::si::f64::Length::new::<uom::si::length::mile>(1.0)
+                    .get::<uom::si::length::meter>();
+            let actual_j_per_m = cfg
+                .fuel_economy_j_per_m
+                .expect("{building_id} links its vehicle's FuelEconomyCombined");
+            assert!(
+                (actual_j_per_m - expected_j_per_m).abs() < 1e-6,
+                "{building_id} maps FuelEconomyCombined to J/m, got {actual_j_per_m}"
+            );
+
+            let hpxml_warnings: Vec<&str> = warnings
+                .iter()
+                .filter(|w| w.source.as_ref() == "hpxml")
+                .map(|w| w.message.as_str())
+                .collect();
+            for field in [
+                "MilesDrivenPerYear",
+                "HoursDrivenPerWeek",
+                "FractionChargedLocation",
+            ] {
+                assert!(
+                    hpxml_warnings.iter().any(|msg| msg.contains(field)),
+                    "{building_id} must warn on unmodeled {field}, got: {hpxml_warnings:?}"
+                );
+            }
         }
     }
 
@@ -1930,6 +2114,250 @@ mod tests {
                 );
             }
             other => panic!("expected InvalidField for Ah-only Battery, got {other:?}"),
+        }
+    }
+
+    fn resolve_published_hpxml_with_warnings(
+        extra_bev_elements: &str,
+        extra_vehicle_elements: &str,
+        extra_charger_elements: &str,
+    ) -> std::result::Result<(Vec<EquipmentSpec>, Vec<Warning>), HpxmlError> {
+        let xml = format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <Site>
+                      <SiteType>suburban</SiteType>
+                      <Latitude>40.0</Latitude>
+                      <Longitude>-105.0</Longitude>
+                    </Site>
+                    <BuildingConstruction>
+                      <ConditionedFloorArea>1500</ConditionedFloorArea>
+                      <ConditionedBuildingVolume units="ft3">12000</ConditionedBuildingVolume>
+                      <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <Enclosure><Walls/></Enclosure>
+                  <Systems>
+                    <Vehicles>
+                      <Vehicle>
+                        <SystemIdentifier id="Vehicle1"/>
+                        <VehicleType>
+                          <BatteryElectricVehicle>
+                            <Battery>
+                              <NominalCapacity>
+                                <Units>kWh</Units>
+                                <Value>79.29</Value>
+                              </NominalCapacity>
+                            </Battery>
+                            {extra_bev_elements}
+                            <ConnectedCharger idref="EVCharger1"/>
+                          </BatteryElectricVehicle>
+                        </VehicleType>
+                        {extra_vehicle_elements}
+                      </Vehicle>
+                    </Vehicles>
+                    <ElectricVehicleChargers>
+                      <ElectricVehicleCharger>
+                        <SystemIdentifier id="EVCharger1"/>
+                        <ChargingLevel>2</ChargingLevel>
+                        <ChargingPower>5690.0</ChargingPower>
+                        {extra_charger_elements}
+                      </ElectricVehicleCharger>
+                    </ElectricVehicleChargers>
+                  </Systems>
+                </BuildingDetails>
+              </Building>
+            </HPXML>"#
+        );
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("HPXML must parse");
+        let mut warnings = Vec::new();
+        let specs = crate::hpxml::equipment::resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut warnings,
+        )?;
+        Ok((specs, warnings))
+    }
+
+    #[test]
+    fn published_hpxml_ev_maps_fuel_economy_and_warns_on_unmodeled_fields() {
+        let (specs, warnings) = resolve_published_hpxml_with_warnings(
+            "<FractionChargedLocation><Location>Home</Location><Percentage>0.7</Percentage></FractionChargedLocation>",
+            r#"<MilesDrivenPerYear>1000.0</MilesDrivenPerYear>
+               <HoursDrivenPerWeek>0.871731</HoursDrivenPerWeek>
+               <FuelEconomyCity><Units>kWh/mile</Units><Value>0.20</Value></FuelEconomyCity>
+               <FuelEconomyHighway><Units>kWh/mile</Units><Value>0.24</Value></FuelEconomyHighway>
+               <FuelEconomyCombined>
+                 <Units>kWh/mile</Units>
+                 <Value>0.22002</Value>
+               </FuelEconomyCombined>"#,
+            "<Count>2</Count><StandbyPower>5.0</StandbyPower>",
+        )
+        .expect("published HPXML vehicle with usage and economy fields must resolve");
+
+        let cfg = ev_typed_config(&specs);
+        let expected_j_per_m = uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(0.22002)
+            .get::<uom::si::energy::joule>()
+            / uom::si::f64::Length::new::<uom::si::length::mile>(1.0)
+                .get::<uom::si::length::meter>();
+        let actual = cfg
+            .fuel_economy_j_per_m
+            .expect("FuelEconomyCombined must populate EvConfig::fuel_economy_j_per_m");
+        assert!(
+            (actual - expected_j_per_m).abs() < 1e-6,
+            "expected {expected_j_per_m} J/m, got {actual} J/m"
+        );
+
+        let hpxml_warnings: Vec<&str> = warnings
+            .iter()
+            .filter(|w| w.source.as_ref() == "hpxml")
+            .map(|w| w.message.as_str())
+            .collect();
+        for field in [
+            "MilesDrivenPerYear",
+            "HoursDrivenPerWeek",
+            "FractionChargedLocation",
+            "FuelEconomyCity",
+            "FuelEconomyHighway",
+            "Count",
+            "StandbyPower",
+        ] {
+            assert!(
+                hpxml_warnings.iter().any(|msg| msg.contains(field)),
+                "expected structured hpxml warning naming {field}, got: {hpxml_warnings:?}"
+            );
+        }
+        assert_eq!(
+            hpxml_warnings.len(),
+            1,
+            "one modeled charger consolidates its unmodeled fields into one warning: {hpxml_warnings:?}"
+        );
+    }
+
+    /// Neutral charger metadata needs no degradation warning, while a
+    /// charger declared not present produces neither an EV nor warnings
+    /// about fields on the vehicle that would have linked to it.
+    #[test]
+    fn published_hpxml_ev_warnings_respect_neutral_and_absent_chargers() {
+        let (specs, warnings) = resolve_published_hpxml_with_warnings(
+            "",
+            "",
+            "<Count>1</Count><StandbyPower>0</StandbyPower>",
+        )
+        .expect("neutral charger metadata resolves");
+        assert!(specs.iter().any(|spec| spec.name == "EV"));
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.message.contains("does not model")),
+            "Count=1 and zero StandbyPower need no unmodeled-field warning: {warnings:?}"
+        );
+
+        let (specs, warnings) = resolve_published_hpxml_with_warnings(
+            "<FractionChargedLocation><Location>Home</Location><Percentage>0.7</Percentage></FractionChargedLocation>",
+            "<MilesDrivenPerYear>1000</MilesDrivenPerYear><FuelEconomyCity><Units>kWh/mile</Units><Value>0.2</Value></FuelEconomyCity>",
+            "<Type>not present</Type><Count>2</Count><StandbyPower>5</StandbyPower>",
+        )
+        .expect("a charger declared not present resolves as absent");
+        assert!(specs.iter().all(|spec| spec.name != "EV"));
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.message.contains("does not model")),
+            "an absent charger must not warn about unmodeled simulation fields: {warnings:?}"
+        );
+    }
+
+    /// The `mile/kWh` reciprocal and the `mpge` gasoline-equivalent unit map
+    /// to the same J/m the catalog uses, case-insensitively.
+    #[test]
+    fn published_hpxml_ev_maps_reciprocal_and_mpge_fuel_economy_units() {
+        for (units, value, kwh_per_mile) in
+            [("mile/kWh", "4.0", 0.25), ("MPGe", "135.0", 33.705 / 135.0)]
+        {
+            let (specs, _) = resolve_published_hpxml_with_warnings(
+                "",
+                &format!(
+                    "<FuelEconomyCombined><Units>{units}</Units><Value>{value}</Value></FuelEconomyCombined>"
+                ),
+                "",
+            )
+            .unwrap_or_else(|e| panic!("{value} {units} must resolve, got {e}"));
+            let cfg = ev_typed_config(&specs);
+            let expected_j_per_m =
+                uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(kwh_per_mile)
+                    .get::<uom::si::energy::joule>()
+                    / uom::si::f64::Length::new::<uom::si::length::mile>(1.0)
+                        .get::<uom::si::length::meter>();
+            let actual = cfg
+                .fuel_economy_j_per_m
+                .expect("a supported unit must populate fuel_economy_j_per_m");
+            assert!(
+                (actual - expected_j_per_m).abs() < 1e-6,
+                "{value} {units} must map to {expected_j_per_m} J/m, got {actual} J/m"
+            );
+        }
+    }
+
+    #[test]
+    fn published_hpxml_ev_rejects_invalid_fuel_economy() {
+        for (units, value) in [
+            ("kWh/mile", "0.0"),
+            ("kWh/mile", "-0.25"),
+            ("kWh/mile", "not-a-number"),
+            ("mile/kWh", "0.0"),
+            ("mile/kWh", "NaN"),
+            ("mpge", "0.0"),
+            ("mpge", "inf"),
+            ("kWh/mile", "-inf"),
+            ("mpg", "100.0"),
+            ("km/L", "20.0"),
+        ] {
+            let err = resolve_published_hpxml_with_warnings(
+                "",
+                &format!(
+                    "<FuelEconomyCombined><Units>{units}</Units><Value>{value}</Value></FuelEconomyCombined>"
+                ),
+                "",
+            )
+            .expect_err(&format!(
+                "invalid FuelEconomyCombined ({value} {units}) must fail closed"
+            ));
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        system_kind: "EV",
+                        ..
+                    }
+                ),
+                "expected InvalidField for EV FuelEconomyCombined ({value} {units}), got {err:?}"
+            );
+        }
+
+        for combined in [
+            "<FuelEconomyCombined><Value>0.25</Value></FuelEconomyCombined>",
+            "<FuelEconomyCombined><Units>kWh/mile</Units></FuelEconomyCombined>",
+        ] {
+            let err = resolve_published_hpxml_with_warnings("", combined, "")
+                .expect_err("an incomplete FuelEconomyCombined must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "Vehicle/FuelEconomyCombined",
+                        system_kind: "EV",
+                        ..
+                    }
+                ),
+                "expected a located InvalidField for {combined}, got {err:?}"
+            );
         }
     }
 }

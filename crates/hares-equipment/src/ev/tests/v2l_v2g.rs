@@ -109,7 +109,7 @@ fn v2l_discharge_lands_on_soc_reserve_floor() {
     );
 }
 
-/// The same floor-landing contract for V2G export — the cap computation is
+/// The same floor-landing contract for V2G export -- the cap computation is
 /// a separate copy in `compute_v2g_discharge`, so it needs its own pin.
 #[test]
 fn v2g_discharge_lands_on_soc_reserve_floor() {
@@ -698,7 +698,7 @@ fn daily_degradation_rescales_usable_capacity() {
         "usable capacity {} must equal rated·(1−fade)·derate = {expected}",
         ev.battery_capacity_j
     );
-    // The runtime divisor must differ from the rated value — otherwise SOC
+    // The runtime divisor must differ from the rated value -- otherwise SOC
     // arithmetic would still be using the undegraded capacity (the bug).
     assert!(
         (ev.battery_capacity_j - ev.battery_capacity_j_rated).abs() > 1e-6,
@@ -708,8 +708,8 @@ fn daily_degradation_rescales_usable_capacity() {
     );
 }
 
-/// Integration test for the runtime effect (T-0421 directive core): a
-/// fixed-energy drive moves SOC by `energy / usable_capacity`, i.e. it scales
+/// Integration test for the runtime effect: a fixed-energy drive moves
+/// SOC by `energy / usable_capacity`, i.e. it scales
 /// as `1/SOH` relative to a fresh pack. Before the fix a fixed drive always
 /// moved SOC by `energy / rated`, independent of the pack's aged state.
 #[test]
@@ -778,7 +778,7 @@ fn fixed_drive_soc_swing_scales_with_degraded_capacity() {
 }
 
 /// Checkpoint restore must recompute the degraded usable capacity from the
-/// rated capacity (set by `init`) and the restored SOH — mirroring
+/// rated capacity (set by `init`) and the restored SOH -- mirroring
 /// `Battery::load_state`. `battery_capacity_kwh_rated` is not serialized; it is
 /// re-established by `init` before `load_state`. The source pack carries an
 /// injected 10 % fade (a state a long-aged pack reaches); the restore must

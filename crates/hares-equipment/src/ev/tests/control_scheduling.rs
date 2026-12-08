@@ -58,7 +58,7 @@ fn ev_drive_reduces_soc() {
     })
     .unwrap();
 
-    // The drive debits against the usable capacity — rated scaled by the
+    // The drive debits against the usable capacity -- rated scaled by the
     // reversible temperature derate at the pack's temperature (the
     // unpinned config initializes at the 10 °C ambient).
     let expected_drop = 10.0 / (60.0 * capacity_derate_at(10.0));
@@ -70,7 +70,7 @@ fn ev_drive_reduces_soc() {
 }
 
 /// Drive energy heats the pack at its equivalent discharge current
-/// through the same shared I²R solve — the drive-side instance of the
+/// through the same shared I²R solve -- the drive-side instance of the
 /// loss-attribution rule. The `EvDrive` kWh is consumed by the next step
 /// as an equivalent power through the pack electrical model. UA pinned to
 /// 0 with the pack at ambient so the entire temperature rise is the
@@ -78,7 +78,7 @@ fn ev_drive_reduces_soc() {
 /// zeroes its heat) leaves the pack exactly at ambient and fails here.
 /// Material for the cold-charge contract: at the post-alignment day-scale
 /// time constant, most of a commute's heat is still in the pack at the
-/// charge-window start — single-digit kelvin on the 0–10 °C derate ramp.
+/// charge-window start -- single-digit kelvin on the 0--10 °C derate ramp.
 #[test]
 fn drive_energy_heats_the_pack_at_its_equivalent_discharge_current() {
     let mut raw = base_raw();
@@ -87,7 +87,7 @@ fn drive_energy_heats_the_pack_at_its_equivalent_discharge_current() {
     raw.insert(KEY_UA_W_PER_K.to_string(), 0.0.into());
     let config = ev_config(raw);
     let mut ev = Ev::new(config.clone());
-    let env = sample_env(); // ambient 10 °C — equal to the pinned pack temperature
+    let env = sample_env(); // ambient 10 °C -- equal to the pinned pack temperature
     ev.init(&config, &env).unwrap();
     ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
         state: EvConnectionState::Disconnected,
@@ -125,7 +125,7 @@ fn drive_energy_heats_the_pack_at_its_equivalent_discharge_current() {
     assert!(
         rise > 0.1,
         "a 15 kWh drive must warm the pack measurably through its equivalent \
-         discharge current (expected ~{expected_rise} K), got {rise} K — the pending-drive \
+         discharge current (expected ~{expected_rise} K), got {rise} K -- the pending-drive \
          I2R mechanism is not reaching the thermal equation"
     );
 }
@@ -172,7 +172,7 @@ fn ev_drive_while_away_plugged_in_rejected() {
 /// Hypothesis: `EvDrive` with negative kWh bypasses the handler's overdraw
 /// guard (`kwh > available_j` is false for any negative value), so the SOC
 /// arithmetic `soc - kwh / battery_capacity_j` runs with a negated term and
-/// *raises* SOC — energy from nowhere. The equipment's direct control surface
+/// *raises* SOC -- energy from nowhere. The equipment's direct control surface
 /// (`apply_control_unchecked`, a public trait method) performs no payload
 /// validation of its own. Physical invariant: a drive command must never
 /// increase SOC, whether the signal is accepted or rejected.
@@ -239,7 +239,7 @@ fn ev_drive_nan_kwh_must_not_poison_soc_or_power() {
     );
 
     // The poison must not leak into the power path either: plug back in at
-    // home and step — a healthy EV at 20% SOC with no setpoint must charge.
+    // home and step -- a healthy EV at 20% SOC with no setpoint must charge.
     ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
         state: EvConnectionState::HomePluggedIn,
     })
@@ -263,7 +263,7 @@ fn ev_drive_nan_kwh_must_not_poison_soc_or_power() {
 /// Hypothesis: the EvDrive overdraw guard `kwh > available_j` is one-sided.
 /// Positive infinity is rejected (it exceeds available energy), but negative
 /// infinity passes (it is never greater than a finite bound) and
-/// `(soc - (-inf) / capacity).clamp(0.0, 1.0)` evaluates to exactly 1.0 — a
+/// `(soc - (-inf) / capacity).clamp(0.0, 1.0)` evaluates to exactly 1.0 -- a
 /// free full charge from negative-infinite "driving". Physical invariant: a
 /// drive command must never increase SOC.
 #[test]
@@ -295,7 +295,7 @@ fn ev_drive_infinite_kwh_must_not_create_energy() {
         "rejected +inf drive must leave SOC unchanged, got {soc} (was {soc_before})"
     );
 
-    // Negative infinity: the same guard is blind to it — SOC must not rise.
+    // Negative infinity: the same guard is blind to it -- SOC must not rise.
     let _ = ev.apply_control_unchecked(&ControlSignal::EvDrive {
         energy_j: f64::NEG_INFINITY,
     });
@@ -666,7 +666,7 @@ fn ready_by_clears_latched_zero_power_hold() {
         max_soc: None,
     })
     .unwrap();
-    // Tight deadline (2:00) at 22:00 — the BMS must charge immediately.
+    // Tight deadline (2:00) at 22:00 -- the BMS must charge immediately.
     env.current_time = dt(2026, 1, 1, 22, 0, 0);
     ev.apply_control_unchecked(&ControlSignal::EvSetReadyBy {
         departure_hour: 2.0,
@@ -686,7 +686,7 @@ fn ready_by_clears_latched_zero_power_hold() {
 /// The deadline-guarantee exception to the hold: with a ready-by deadline
 /// latched and urgent, a zero-power hold dispatched *after* the ready-by
 /// (the composer's target-then-rate order means a later idle step's hold
-/// lands on top of an earlier `EvSetReadyBy`) must not veto charging —
+/// lands on top of an earlier `EvSetReadyBy`) must not veto charging --
 /// `compute_charging_power_w` raises the request to the BMS's
 /// deadline-required power (`requested = bms_power.max(requested)`), so a
 /// soft hold never strands the driver. This is the one scenario where an
@@ -729,7 +729,7 @@ fn urgent_ready_by_deadline_charges_through_latched_hold() {
 /// A hold latched at checkpoint time must survive an equipment checkpoint
 /// round-trip: the v4 checkpoint carries `power_setpoint_w`/`soc_target`,
 /// and a field dropped on save or restore would silently resurrect the
-/// charge-to-full BMS default after every restart — the exact symptom the
+/// charge-to-full BMS default after every restart -- the exact symptom the
 /// explicit-hold contract exists to prevent, resurfacing only in
 /// checkpoint-restart runs where no actor re-dispatch is between restore
 /// and the next step.
@@ -803,21 +803,21 @@ fn latched_hold_and_target_survive_equipment_checkpoint_round_trip() {
     );
 }
 
-/// The range-anxiety override dispatches `SOCTarget{band}` — no rate — so
+/// The range-anxiety override dispatches `SOCTarget{band}` -- no rate -- so
 /// the `SOCTarget` arm's hold-clear leaves the BMS in full control
 /// (`requested = bms_power` on the no-setpoint branch). The BMS's deadline
-/// pacing computes its deficit against `soc_target.or(ready_by_soc)` — the
-/// override's band target shadows the ready-by's own — so a maximally
+/// pacing computes its deficit against `soc_target.or(ready_by_soc)` -- the
+/// override's band target shadows the ready-by's own -- so a maximally
 /// urgent ready-by deadline (42 kWh needed, 1 h left) recomputes its
 /// deficit against the band (6 kWh ≈ 0.93 h < 1 h "plenty of time") and
 /// commands zero: the urgent deadline charges nothing, and the override's
 /// minimal top-up never flows either. Contrast
 /// `urgent_ready_by_deadline_charges_through_latched_hold`, where the
-/// latched HOLD leaves `soc_target` unset and the deadline charges — the
+/// latched HOLD leaves `soc_target` unset and the deadline charges -- the
 /// override's target, not the hold, is what silences it.
 #[test]
 fn band_soc_target_must_not_veto_urgent_ready_by_charging() {
-    // Phase A (precondition): the deadline alone charges — 0.2 → 0.9 needs
+    // Phase A (precondition): the deadline alone charges -- 0.2 → 0.9 needs
     // 42 kWh against a 1 h deadline, so the BMS is maximally urgent.
     let mut raw = base_raw();
     raw.insert(KEY_INITIAL_SOC.to_string(), 0.2.into());
@@ -841,11 +841,11 @@ fn band_soc_target_must_not_veto_urgent_ready_by_charging() {
         ev.soc
     );
 
-    // Phase B (the attack): the same session, with the range-anxiety
+    // Phase B (with range-anxiety SOCTarget): the same session, with the range-anxiety
     // override's minimal-charge dispatch (SOCTarget at the band) landing on
     // top of the latched deadline. The override exists to protect a short
     // driver and fires precisely when time is short; the deadline is
-    // unmet and urgent. Charging must continue — instead the band target
+    // unmet and urgent. Charging must continue -- instead the band target
     // shadows the deadline's deficit basis and the BMS paces to zero.
     let mut ev = Ev::new(config.clone());
     let mut env = sample_env();
@@ -868,8 +868,8 @@ fn band_soc_target_must_not_veto_urgent_ready_by_charging() {
     assert!(
         ev.soc > 0.2,
         "an urgent ready-by deadline must keep charging when the range-anxiety override's \
-         band target lands on top of it — the override tops up minimally toward the band \
-         and the deadline still needs 42 kWh in 1 h — instead the band target shadowed \
+         band target lands on top of it -- the override tops up minimally toward the band \
+         and the deadline still needs 42 kWh in 1 h -- instead the band target shadowed \
          the deadline's deficit basis and charging stopped: soc {}",
         ev.soc
     );
@@ -878,7 +878,7 @@ fn band_soc_target_must_not_veto_urgent_ready_by_charging() {
 /// The same shadowing defect has a second branch: with SOC already above
 /// the band target but below the deadline's departure target, the
 /// `soc >= soc_limit` early return fired at the band and returned zero
-/// before the deadline branch ever ran — the deadline was vetoed by a
+/// before the deadline branch ever ran -- the deadline was vetoed by a
 /// ceiling it was supposed to outrank. The effective destination while a
 /// ready-by is latched is the max of the controller target and the
 /// deadline's own, so the early return cannot stop charging short of the
@@ -886,7 +886,7 @@ fn band_soc_target_must_not_veto_urgent_ready_by_charging() {
 #[test]
 fn band_soc_target_ceiling_must_not_stop_charging_short_of_urgent_deadline() {
     // SOC 0.4 is above the band (0.3) but well short of the deadline's 0.9
-    // departure target — 30 kWh needed against a 1 h deadline, urgent.
+    // departure target -- 30 kWh needed against a 1 h deadline, urgent.
     let mut raw = base_raw();
     raw.insert(KEY_INITIAL_SOC.to_string(), 0.4.into());
     let config = ev_config(raw);
@@ -912,7 +912,7 @@ fn band_soc_target_ceiling_must_not_stop_charging_short_of_urgent_deadline() {
     assert!(
         ev.soc > 0.4,
         "an urgent ready-by deadline must keep charging above the band target but short of \
-         its own 0.9 departure target — instead the band ceiling stopped charging at the \
+         its own 0.9 departure target -- instead the band ceiling stopped charging at the \
          early return: soc {}",
         ev.soc
     );
@@ -920,7 +920,7 @@ fn band_soc_target_ceiling_must_not_stop_charging_short_of_urgent_deadline() {
 
 /// The mirror direction of the band-veto fix: the effective destination
 /// while a ready-by is latched is the max of the two targets, so a
-/// controller target ABOVE the deadline's raises the destination — the
+/// controller target ABOVE the deadline's raises the destination -- the
 /// deadline's lower departure target must not cap a higher configured
 /// ceiling. SOC 0.7 is already above the deadline's 0.6 target; a
 /// "deadline target always wins" rule would early-return zero here.
@@ -950,7 +950,7 @@ fn controller_target_above_ready_by_raises_destination() {
     ev.step(&env, Duration::minutes(15), &mut ports).unwrap();
     assert!(
         ev.soc > 0.7,
-        "a controller target (0.95) above the deadline's (0.6) must raise the destination — \
+        "a controller target (0.95) above the deadline's (0.6) must raise the destination -- \
          charging must continue past the satisfied deadline target: soc {}",
         ev.soc
     );
@@ -1330,7 +1330,7 @@ fn deadline_guarantee_raises_power_above_setpoint_when_urgent() {
 }
 
 /// With `ExternalAuthority`, the same urgent deadline + low setpoint
-/// scenario respects the external setpoint — the BMS deadline logic is
+/// scenario respects the external setpoint -- the BMS deadline logic is
 /// bypassed. The external controller bears sole responsibility.
 #[test]
 fn external_authority_respects_setpoint_despite_urgent_deadline() {
@@ -1373,12 +1373,12 @@ fn external_authority_respects_setpoint_despite_urgent_deadline() {
 
 /// The controller-vs-deadline destination fix (`target = max(controller,
 /// deadline)` in `compute_charging_power_w`) is scoped by its own comment
-/// to the default `DeadlineGuarantee` — "under the default … the deadline
+/// to the default `DeadlineGuarantee` -- "under the default … the deadline
 /// is the hard one". `ExternalAuthority` is the opposite contract: the
 /// external controller bears sole responsibility and the BMS deadline
 /// logic is not applied. The max() applies unconditionally, so a deadline
 /// target *above* the controller's commanded destination raises the charge
-/// destination under ExternalAuthority too — the deadline logic the
+/// destination under ExternalAuthority too -- the deadline logic the
 /// priority promises not to apply now shapes the destination. A controller
 /// commanding "toward 0.3 at 1 kW" with a stale 0.9 ready-by latched must
 /// stop at 0.3; instead the pack rides to 0.9.
@@ -1399,7 +1399,7 @@ fn external_authority_deadline_target_must_not_raise_controller_destination() {
 
     // The scheduling layer latched a ready-by deadline earlier in the
     // session; the controller then commands its own, lower destination and
-    // rate (SOCTarget first — clearing any hold — then the rate).
+    // rate (SOCTarget first -- clearing any hold -- then the rate).
     env.current_time = dt(2026, 1, 1, 22, 0, 0);
     ev.apply_control_unchecked(&ControlSignal::EvSetReadyBy {
         departure_hour: 23.0,
@@ -1431,7 +1431,7 @@ fn external_authority_deadline_target_must_not_raise_controller_destination() {
     assert!(
         ev.soc <= 0.31,
         "under ExternalAuthority the controller's commanded destination (SOCTarget 0.3) \
-         must govern — the latched ready-by deadline's 0.9 target must not raise the \
+         must govern -- the latched ready-by deadline's 0.9 target must not raise the \
          charge destination when the priority promises the deadline logic is not \
          applied: soc {}",
         ev.soc
@@ -1441,9 +1441,9 @@ fn external_authority_deadline_target_must_not_raise_controller_destination() {
 /// Companion to `external_authority_deadline_target_must_not_raise_controller_destination`:
 /// that test commands a rate alongside the target, so the verbatim-setpoint
 /// pacing path is what stops at the controller's destination. This one
-/// commands the target WITHOUT a rate — under `ExternalAuthority` with no
+/// commands the target WITHOUT a rate -- under `ExternalAuthority` with no
 /// setpoint the BMS still paces (`requested = bms_power`), now against the
-/// priority-scoped destination — and the stale higher deadline target must
+/// priority-scoped destination -- and the stale higher deadline target must
 /// not raise that destination on this path either. Sensitive to the scoped
 /// `max()` in `compute_charging_power_w` exactly as the sibling test is.
 #[test]
@@ -1462,7 +1462,7 @@ fn external_authority_target_without_rate_paces_to_controller_destination() {
     assert_eq!(ev.charging_priority, ChargingPriority::ExternalAuthority);
 
     // Stale ready-by deadline latched earlier; the controller commands a
-    // destination only (SOCTarget first — clearing any hold — and no rate).
+    // destination only (SOCTarget first -- clearing any hold -- and no rate).
     env.current_time = dt(2026, 1, 1, 22, 0, 0);
     ev.apply_control_unchecked(&ControlSignal::EvSetReadyBy {
         departure_hour: 23.0,
@@ -1477,7 +1477,7 @@ fn external_authority_target_without_rate_paces_to_controller_destination() {
     .unwrap();
 
     // Step 2 h at 15 min, staying inside the deadline window. The pack
-    // must pace toward the controller's 0.3 and stop there — not ride the
+    // must pace toward the controller's 0.3 and stop there -- not ride the
     // deadline's 0.9, and not stall at the start SOC.
     let mut ports = PortSlots::default();
     for step in 0..8 {
@@ -1493,7 +1493,7 @@ fn external_authority_target_without_rate_paces_to_controller_destination() {
     assert!(
         ev.soc <= 0.31,
         "under ExternalAuthority the controller's commanded destination (SOCTarget 0.3) \
-         must govern on the BMS-pacing path too — the latched ready-by deadline's 0.9 \
+         must govern on the BMS-pacing path too -- the latched ready-by deadline's 0.9 \
          must not raise it: soc {}",
         ev.soc
     );
@@ -1525,7 +1525,7 @@ fn deadline_guarantee_respects_setpoint_when_not_urgent() {
     })
     .unwrap();
 
-    // 19:00 with departure at 7:00 — 12 hours remaining, SOC deficit
+    // 19:00 with departure at 7:00 -- 12 hours remaining, SOC deficit
     // is only 0.05, needs < 1 h. BMS reports no urgency.
     env.current_time = dt(2026, 1, 1, 19, 0, 0);
     let mut ports = PortSlots::default();
@@ -1538,7 +1538,7 @@ fn deadline_guarantee_respects_setpoint_when_not_urgent() {
     );
 }
 
-/// Default `charging_priority` is `DeadlineGuarantee` — matches real‑world
+/// Default `charging_priority` is `DeadlineGuarantee` -- matches real‑world
 /// smart EVSE behaviour where cost optimization yields to departure readiness.
 #[test]
 fn charging_priority_defaults_to_deadline_guarantee() {

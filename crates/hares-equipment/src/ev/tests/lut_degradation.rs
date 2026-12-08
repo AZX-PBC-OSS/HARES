@@ -109,11 +109,11 @@ fn degradation_state_survives_checkpoint() {
 /// The pre-fix bug: Ev::update_degradation() ran rainflow.push() and
 /// degradation.accumulate() *before* the day-boundary check.  The first
 /// step of day 2 was accumulated into day 1's b1_accum, then lost when
-/// update_daily() reset it — leaving day 2's b1_accum at zero.
+/// update_daily() reset it -- leaving day 2's b1_accum at zero.
 ///
 /// This test exercises the full Ev::step() code path.  It runs a full day
 /// of steps, then one step into the next day, and asserts that b1_accum
-/// is non-zero — the first step of the new day was accumulated correctly.
+/// is non-zero -- the first step of the new day was accumulated correctly.
 /// A revert of the fix would leave b1_accum at zero because the step
 /// content is cleared by the day-boundary reset.
 ///
@@ -149,12 +149,12 @@ fn ev_q_li1_independent_of_steps_per_day_across_midnight_boundaries() {
         env.current_time += ChronoDuration::seconds(dt.as_secs() as i64);
     }
 
-    // Day 2: one step — this triggers the boundary update for day 1,
+    // Day 2: one step -- this triggers the boundary update for day 1,
     // then accumulates into day 2's b1_accum.
     ports.zero();
     ev.step(&env, dt, &mut ports).unwrap();
 
-    // After the step, b1_accum must be non-zero — the first step of
+    // After the step, b1_accum must be non-zero -- the first step of
     // the new day was accumulated into the correct day, not lost.
     assert!(
         ev.degradation.b1_accum.abs() > 0.0,

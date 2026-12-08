@@ -756,7 +756,7 @@ pub static COP: HpxmlElement = HpxmlElement {
 /// the `<Count>` element the parser reads under its parent
 pub static COUNT: HpxmlElement = HpxmlElement {
     name: "Count",
-    context: "BuildingDetails/Lighting/CeilingFan/Count | BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/Count",
+    context: "BuildingDetails/Lighting/CeilingFan/Count | BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/Count | BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Count",
     unit: None,
     description: "the <Count> element the parser reads under its parent",
 };
@@ -1270,6 +1270,14 @@ pub static FRAC_SENSIBLE: HpxmlElement = HpxmlElement {
     description: "the <FracSensible> element the parser reads under its parent",
 };
 
+/// the `<FractionChargedLocation>` element the parser reads under its parent
+pub static FRACTION_CHARGED_LOCATION: HpxmlElement = HpxmlElement {
+    name: "FractionChargedLocation",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/FractionChargedLocation | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/PlugInHybridElectricVehicle/FractionChargedLocation",
+    unit: None,
+    description: "the share of charging sessions a vehicle does at a given location, which HARES does not model",
+};
+
 /// the fraction of the cooling load the equipment serves
 pub static FRACTION_COOLING_LOAD_SERVED: HpxmlElement = HpxmlElement {
     name: "FractionCoolingLoadServed",
@@ -1372,6 +1380,30 @@ pub static FREEZER: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Appliances/Freezer",
     unit: None,
     description: "the <Freezer> element the parser reads under its parent",
+};
+
+/// the `<FuelEconomyCity>` element the parser reads under its parent
+pub static FUEL_ECONOMY_CITY: HpxmlElement = HpxmlElement {
+    name: "FuelEconomyCity",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/FuelEconomyCity",
+    unit: None,
+    description: "a vehicle's city fuel economy, which HARES does not model",
+};
+
+/// the `<FuelEconomyCombined>` element the parser reads under its parent
+pub static FUEL_ECONOMY_COMBINED: HpxmlElement = HpxmlElement {
+    name: "FuelEconomyCombined",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/FuelEconomyCombined",
+    unit: None,
+    description: "a vehicle's combined fuel economy in the document's electric units",
+};
+
+/// the `<FuelEconomyHighway>` element the parser reads under its parent
+pub static FUEL_ECONOMY_HIGHWAY: HpxmlElement = HpxmlElement {
+    name: "FuelEconomyHighway",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/FuelEconomyHighway",
+    unit: None,
+    description: "a vehicle's highway fuel economy, which HARES does not model",
 };
 
 /// the `<FuelLoad>` element the parser reads under its parent
@@ -1580,6 +1612,14 @@ pub static HOT_WATER_TEMPERATURE: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Systems/WaterHeating/WaterHeatingSystem/HotWaterTemperature",
     unit: None,
     description: "the <HotWaterTemperature> element the parser reads under its parent",
+};
+
+/// the `<HoursDrivenPerWeek>` element the parser reads under its parent
+pub static HOURS_DRIVEN_PER_WEEK: HpxmlElement = HpxmlElement {
+    name: "HoursDrivenPerWeek",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/HoursDrivenPerWeek",
+    unit: None,
+    description: "a vehicle's weekly driving hours, which HARES does not model",
 };
 
 /// the `<HoursInOperation>` element the parser reads under its parent
@@ -1924,6 +1964,14 @@ pub static MICROWAVE: HpxmlElement = HpxmlElement {
     context: "Appliances (the microwave container; BEopt/OCHRE schedules only)",
     unit: None,
     description: "the <Microwave> element the parser reads under its parent",
+};
+
+/// the `<MilesDrivenPerYear>` element the parser reads under its parent
+pub static MILES_DRIVEN_PER_YEAR: HpxmlElement = HpxmlElement {
+    name: "MilesDrivenPerYear",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/MilesDrivenPerYear",
+    unit: None,
+    description: "a vehicle's annual mileage, which HARES does not model",
 };
 
 /// the `<MinCapacity>` element the parser reads under its parent
@@ -2569,7 +2617,7 @@ pub static STANDARD: HpxmlElement = HpxmlElement {
 /// the `<StandbyPower>` element the parser reads under its parent
 pub static STANDBY_POWER: HpxmlElement = HpxmlElement {
     name: "StandbyPower",
-    context: "PermanentSpa and PortableElectricSpa",
+    context: "PermanentSpa and PortableElectricSpa | BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/StandbyPower",
     unit: None,
     description: "the <StandbyPower> element the parser reads under its parent",
 };
@@ -3269,6 +3317,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FRAC_LATENT,
     &FRAC_RADIANT,
     &FRAC_SENSIBLE,
+    &FRACTION_CHARGED_LOCATION,
     &FRACTION_COOLING_LOAD_SERVED,
     &FRACTION_COOL_LOAD_SERVED,
     &FRACTION_DEHUMIDIFICATION_LOAD_SERVED,
@@ -3282,6 +3331,9 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FRAME_FLOORS,
     &FRAMING_FACTOR,
     &FREEZER,
+    &FUEL_ECONOMY_CITY,
+    &FUEL_ECONOMY_COMBINED,
+    &FUEL_ECONOMY_HIGHWAY,
     &FUEL_LOAD,
     &FUEL_LOAD_TYPE,
     &FUEL_TYPE,
@@ -3308,6 +3360,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &HOT_TUBS,
     &HOT_WATER_DISTRIBUTION,
     &HOT_WATER_TEMPERATURE,
+    &HOURS_DRIVEN_PER_WEEK,
     &HOURS_IN_OPERATION,
     &HPXML,
     &HSPF,
@@ -3351,6 +3404,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &MAX_POWER_OUTPUT,
     &MECHANICAL_VENTILATION,
     &MICROWAVE,
+    &MILES_DRIVEN_PER_YEAR,
     &MIN_CAPACITY,
     &MINIMUM_CAPACITY,
     &MISC_LOADS,

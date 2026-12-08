@@ -46,7 +46,6 @@ const KEY_CHEMISTRY: &str = "chemistry";
 const KEY_CHARGING_PRIORITY: &str = "charging_priority";
 const KEY_SOC_MAX: &str = "soc_max";
 const DEFAULT_CAPACITY_J: f64 = 75.0 * 3.6e6;
-const L1_CHARGING_POWER_W: f64 = 1400.0;
 
 fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> chrono::DateTime<FixedOffset> {
     FixedOffset::east_opt(0)
@@ -114,8 +113,8 @@ fn sample_env() -> EnvironmentState {
 
 fn ev_config(raw: HashMap<String, crate::config::ConfigValue>) -> EquipmentConfig {
     // The typed EvConfig built directly, in SI: the raw EV payload path is
-    // gone, so the fixture builder overrides the typed fields and applies
-    // the default charging-power rule from its typed inputs only.
+    // gone, so the fixture builder overrides the typed fields and requires
+    // the same charging-power input as the production config.
     let get_f64 = |keys: &[&str]| {
         keys.iter()
             .find_map(|key| raw.get(*key).and_then(crate::config::ConfigValue::as_f64))
@@ -146,21 +145,11 @@ fn ev_config(raw: HashMap<String, crate::config::ConfigValue>) -> EquipmentConfi
         })
         .unwrap_or(DEFAULT_CAPACITY_J);
 
-    let default_level = charging_level.clone().unwrap_or_else(|| "L2".to_string());
-    let max_charging_power_w = get_f64(&[KEY_MAX_CHARGING_POWER_W]).unwrap_or_else(|| {
-        match default_level.as_str() {
-            "L1" => L1_CHARGING_POWER_W,
-            // The L2 default charging-power rule, typed inputs only: the
-            // vehicle number from the capacity (the BEV default; the
-            // vehicle_type raw key is gone with the raw path).
-            _ => {
-                let capacity_kwh = uom::si::f64::Energy::new::<uom::si::energy::joule>(capacity_j)
-                    .get::<uom::si::energy::kilowatt_hour>();
-                let range_miles = capacity_kwh / 0.325;
-                if range_miles < 175.0 { 3600.0 } else { 11500.0 }
-            }
-        }
-    });
+    // `EvConfig::max_charging_power_w` is a required `f64` with no
+    // omitted-power default inside `Ev`, so the fixture builder requires
+    // it too; an L1 default belongs to the Python boundary, not here.
+    let max_charging_power_w = get_f64(&[KEY_MAX_CHARGING_POWER_W])
+        .expect("ev_config requires max_charging_power_w (EvConfig has no omitted-power default)");
 
     EquipmentConfig::from_typed(
         "EV #1".to_string(),

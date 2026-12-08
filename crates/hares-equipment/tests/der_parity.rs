@@ -599,8 +599,9 @@ fn pv_peak_generation_in_good_conditions() {
 // ---------------------------------------------------------------------------
 #[test]
 fn pv_power_temperature_derating() {
-    // surface_id for tilt=0, azimuth=180 at resolution=5°:
-    // rounded_tilt = 0, rounded_az = 180 → surface_id = 0 * 100_000 + 18000 = 18000
+    // surface_id for tilt=0, azimuth=180 at resolution=5°: a flat surface
+    // uses the flat high-bit namespace, `FLAT_SURFACE_ID_NAMESPACE | 18000`
+    // (`surface_id_for_orientation`).
     let pv_surface_id = surface_id_for_orientation(0.0, 180.0, 5.0).unwrap();
 
     let make_pv = |outdoor_temp_c: f64| {

@@ -3,8 +3,8 @@ use super::*;
 // ── Pack thermal / preconditioning mechanism coverage ──────────────
 
 /// A configured charging-curve LUT's temperature axis IS the
-/// temperature-dependent charge capability — a measured curve already
-/// contains the manufacturer's low-temperature derate — so the linear BMS
+/// temperature-dependent charge capability -- a measured curve already
+/// contains the manufacturer's low-temperature derate -- so the linear BMS
 /// ramp is not multiplied on top of it. The `min_charge_temp_c` safety
 /// cutoff survives unconditionally: a curve cannot grant permission to
 /// charge below the plating boundary.
@@ -45,7 +45,7 @@ fn lut_temperature_axis_is_the_capability_not_the_linear_ramp() {
     assert!(
         (power_w - expected).abs() < 1e-3,
         "LUT temperature axis must be the capability: expected {expected} W \
-         (rated x LUT fraction), got {power_w} — the linear ramp is being \
+         (rated x LUT fraction), got {power_w} -- the linear ramp is being \
          multiplied on top (one physical effect applied twice)"
     );
 
@@ -94,7 +94,7 @@ fn cold_charge_session_allocates_supply_bound_with_charge_priority() {
     raw.insert(KEY_BATTERY_TEMP_C.to_string(), 8.0.into());
     raw.insert(KEY_MIN_CHARGE_TEMP_C.to_string(), 0.0.into());
     raw.insert(KEY_FULL_POWER_TEMP_C.to_string(), 10.0.into());
-    // Default heater (5 kW) and threshold (5 °C): 8 °C ≤ … no — 8 > 5, the
+    // Default heater (5 kW) and threshold (5 °C): 8 °C ≤ … no -- 8 > 5, the
     // heater is off. Use a threshold above the pack temperature so the
     // heater participates: threshold 10 °C.
     raw.insert(KEY_HEATER_THRESHOLD_C.to_string(), 10.0.into());
@@ -111,7 +111,7 @@ fn cold_charge_session_allocates_supply_bound_with_charge_priority() {
     let heater_ac_w = heater_w / 0.9;
     let charge_leg_w = port_w - heater_ac_w;
 
-    // The invariant: the heater never takes budget charging could use —
+    // The invariant: the heater never takes budget charging could use --
     // the charge leg holds its full derated demand, the heater is
     // throttled to the remainder, and the port respects the rating.
     assert!(
@@ -128,7 +128,7 @@ fn cold_charge_session_allocates_supply_bound_with_charge_priority() {
         "port draw must never exceed the EVSE rating, got {port_w}"
     );
 
-    // Hand-off: step until the pack passes the threshold — the heater
+    // Hand-off: step until the pack passes the threshold -- the heater
     // stops and the full bound returns to charging.
     for _ in 0..40 {
         let mut ports = PortSlots::default();
@@ -144,7 +144,7 @@ fn cold_charge_session_allocates_supply_bound_with_charge_priority() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "above the threshold the heater is off — the whole bound returns \
+        "above the threshold the heater is off -- the whole bound returns \
          to charging"
     );
 }
@@ -180,7 +180,7 @@ fn dr_scales_the_allocated_total_as_a_multiplier() {
     let baseline = ev.telemetry().get("active_power_kw").unwrap();
     assert!((baseline - 5760.0).abs() < 1e-3);
 
-    // High (0.5): the allocated total is halved — 2.88 kW, not the ceiling
+    // High (0.5): the allocated total is halved -- 2.88 kW, not the ceiling
     // form's min(7.2, 3.6) = 3.6 (which would leave a below-half-rating
     // demand completely uncurtailed).
     let mut ev = make_ev();
@@ -217,7 +217,7 @@ fn dr_scales_the_allocated_total_as_a_multiplier() {
 }
 
 /// The taper bound lands the pack exactly on its commanded target with
-/// the heater running — the heater's diversion is covered by the charger's
+/// the heater running -- the heater's diversion is covered by the charger's
 /// raised import, so no overshoot and no systematic shortfall.
 #[test]
 fn charging_with_heater_lands_exactly_on_target() {
@@ -260,7 +260,7 @@ fn charging_with_heater_lands_exactly_on_target() {
 
 /// A commanded `power_setpoint_w` is a total-draw bound: with the heater
 /// running, its AC-equivalent is carved out within the command and the
-/// charge leg receives the remainder — the port never draws more than the
+/// charge leg receives the remainder -- the port never draws more than the
 /// dispatch commands, and once the pack is warm the full command returns
 /// to charging.
 #[test]
@@ -314,22 +314,22 @@ fn commanded_power_setpoint_bounds_total_draw_with_heater_running() {
 }
 
 /// The deadline-raise exception to the setpoint bound, with the heater
-/// running — the combination the allocator's `!deadline_raise_active`
+/// running -- the combination the allocator's `!deadline_raise_active`
 /// filter exists for, and the one surface neither sibling test touches:
 /// the setpoint-bound-with-heater test has no deadline, and the
 /// deadline-raise test has no heater. While a `DeadlineGuarantee` raise
 /// is active the commanded setpoint is a soft floor (the total may
-/// legitimately exceed it — clamping it would defeat the deadline, the
+/// legitimately exceed it -- clamping it would defeat the deadline, the
 /// exact contract conflict the resolution recorded), and the
 /// supply-bound priority rule governs instead: within the EVSE rating
-/// charging draws first and the heater takes the remainder — the heater
+/// charging draws first and the heater takes the remainder -- the heater
 /// never takes budget charging could use, deadline or not.
 #[test]
 fn urgent_deadline_with_heater_exceeds_soft_setpoint_within_the_supply_bound() {
     // Cold derate band: 2 °C → derate 0.2 → charge demand 7.2 × 0.2 =
     // 1.44 kW AC; heater 1.5 kW → 1.667 kW AC-equivalent (its carve-out
     // alone exceeds the 1.0 kW setpoint, so the charge leg under the
-    // setpoint would be zero — the deadline raise is what restores it).
+    // setpoint would be zero -- the deadline raise is what restores it).
     let mut raw = base_raw();
     raw.insert(KEY_INITIAL_SOC.to_string(), 0.2.into());
     raw.insert(KEY_EFFICIENCY.to_string(), 0.9.into());
@@ -366,7 +366,7 @@ fn urgent_deadline_with_heater_exceeds_soft_setpoint_within_the_supply_bound() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         1500.0,
-        "preconditioning continues during a deadline raise — the heater \
+        "preconditioning continues during a deadline raise -- the heater \
          must not be starved by the raise either"
     );
     assert!(
@@ -377,9 +377,9 @@ fn urgent_deadline_with_heater_exceeds_soft_setpoint_within_the_supply_bound() {
     assert!(
         port_w <= 7200.0 + 1e-6,
         "the raise is bounded by the supply-bound rule (the EVSE rating), \
-         not free — got {port_w} kW"
+         not free -- got {port_w} kW"
     );
-    // The priority invariant survives the raise: charging draws first —
+    // The priority invariant survives the raise: charging draws first --
     // the charge leg is the full derated demand, the heater takes the
     // remainder on top (a heater monopolizing the budget during a
     // deadline fails here).
@@ -451,7 +451,7 @@ fn cold_v2l_export_conserves_pack_energy_and_stops_at_floor() {
         soc_before - ev.soc
     );
 
-    // Floor invariant: run to the reserve — the pack never lands below it,
+    // Floor invariant: run to the reserve -- the pack never lands below it,
     // and at the floor both the export and the heater stop.
     let mut hit_floor = false;
     for _ in 0..400 {
@@ -483,15 +483,15 @@ fn cold_v2l_export_conserves_pack_energy_and_stops_at_floor() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "at the floor the heater stops with the export — preconditioning \
+        "at the floor the heater stops with the export -- preconditioning \
          must not drain the pack below the departure floor"
     );
     assert!(ev.soc >= 0.2 - 1e-9);
 }
 
 /// The discharge arm is the one state where the heater's current crosses
-/// the cell terminals — the pack is the source for both the export
-/// conversion and the heater's DC draw — so the shared ohmic solve's
+/// the cell terminals -- the pack is the source for both the export
+/// conversion and the heater's DC draw -- so the shared ohmic solve's
 /// basis there is the pack-side total (export/η + heater). The charging
 /// arm excludes the heater (pinned in
 /// `heater_current_never_enters_cell_ohmic_loss_while_charging` and the
@@ -537,11 +537,11 @@ fn cold_discharge_ohmic_loss_covers_export_and_heater_terminal_currents() {
         heater_w > 0.0,
         "premise guard: a cold pack discharging still preconditions"
     );
-    // The port carries the export alone — the export magnitude observable.
+    // The port carries the export alone -- the export magnitude observable.
     let export_w = -ev.telemetry().get("active_power_kw").unwrap();
 
     // Oracle: the shared solve on the pack-side total draw (export
-    // converted at η plus the heater's DC draw — both terminal currents in
+    // converted at η plus the heater's DC draw -- both terminal currents in
     // this state) at the post-debit SOC's OCV, exactly what production
     // feeds it on the discharge arm.
     let eta = ev.charging_efficiency.max(0.01);
@@ -557,7 +557,7 @@ fn cold_discharge_ohmic_loss_covers_export_and_heater_terminal_currents() {
 
     // Non-vacuous discrimination: excluding the heater's current (the
     // regression this gate exists to catch) drops the ohmic loss by the
-    // heater's full I²R — the 5 kW heater's ~14 A is a large share of the
+    // heater's full I²R -- the 5 kW heater's ~14 A is a large share of the
     // terminal current at a 3 kW export.
     let export_dc_w = export_w / eta;
     let expected_export_only = ev.pack_electrical().solve(ocv, -export_dc_w).ohmic_loss_w;
@@ -565,7 +565,7 @@ fn cold_discharge_ohmic_loss_covers_export_and_heater_terminal_currents() {
         expected_with_heater > expected_export_only + 1.0,
         "the heater's terminal current must contribute measurably on the \
          discharge arm: {expected_with_heater} W with it vs {expected_export_only} W \
-         without — a discrimination gap too small to catch the regression"
+         without -- a discrimination gap too small to catch the regression"
     );
 }
 
@@ -611,8 +611,8 @@ fn preconditioning_pack_reports_heating_mode() {
 }
 
 /// An EV commanded to vars at zero real power (plugged in, at target,
-/// heater off) is genuinely active — the inverter is exchanging reactive
-/// power — and reports `On`, with the guard's active-mode flow rule
+/// heater off) is genuinely active -- the inverter is exchanging reactive
+/// power -- and reports `On`, with the guard's active-mode flow rule
 /// satisfied through the reactive term.
 #[test]
 fn commanded_vars_at_zero_real_power_report_on_mode() {
@@ -624,7 +624,7 @@ fn commanded_vars_at_zero_real_power_report_on_mode() {
     let mut ev = Ev::new(config.clone());
     let env = sample_env();
     ev.init(&config, &env).unwrap();
-    // At target (default ready_soc = soc_max = 1.0 > 0.9 — pin soc_max so
+    // At target (default ready_soc = soc_max = 1.0 > 0.9 -- pin soc_max so
     // 0.9 is the target and no charge demand exists).
     ev.apply_control_unchecked(&ControlSignal::SOCTarget {
         target_soc: 0.9,
@@ -657,8 +657,8 @@ fn commanded_vars_at_zero_real_power_report_on_mode() {
 
 /// The away arm's CoreOutput is the dwelling-side truth: zero electric
 /// flows (an off-site load must not enter the dwelling's electrical
-/// summary, which feeds BMS dispatch) with a mode consistent with them —
-/// `Off` — whether the vehicle is charging away or preconditioning. The
+/// summary, which feeds BMS dispatch) with a mode consistent with them --
+/// `Off` -- whether the vehicle is charging away or preconditioning. The
 /// mode/flow guard validates every CoreOutput; an away `Charging`/`Heating`
 /// mode with zero flows fails the simulation (caught by the Python
 /// integration suite during the fix; pinned here at the equipment level).
@@ -666,7 +666,7 @@ fn commanded_vars_at_zero_real_power_report_on_mode() {
 /// `HEATER_POWER_W`.
 #[test]
 fn away_activity_reports_off_mode_consistent_with_zero_dwelling_flows() {
-    // Cold pack: preconditioning while away-charging — the heater runs.
+    // Cold pack: preconditioning while away-charging -- the heater runs.
     let mut raw = base_raw();
     raw.insert(KEY_INITIAL_SOC.to_string(), 0.3.into());
     raw.insert(KEY_BATTERY_TEMP_C.to_string(), (-5.0f64).into());
@@ -711,7 +711,7 @@ fn away_activity_reports_off_mode_consistent_with_zero_dwelling_flows() {
                  core contract",
     );
 
-    // Warm pack: away charging — same dwelling-side contract.
+    // Warm pack: away charging -- same dwelling-side contract.
     let mut raw_warm = base_raw();
     raw_warm.insert(KEY_INITIAL_SOC.to_string(), 0.3.into());
     raw_warm.insert(KEY_BATTERY_TEMP_C.to_string(), 20.0.into());
@@ -753,11 +753,11 @@ fn away_activity_reports_off_mode_consistent_with_zero_dwelling_flows() {
 
 /// Preconditioning needs a supply: the heater gate keys on pack
 /// temperature *whenever the vehicle is connected with an energized
-/// supply* — so with the contact open (`Disconnected`) or plugged in away
+/// supply* -- so with the contact open (`Disconnected`) or plugged in away
 /// with no charger commanded, a cold pack must not draw or warm anything.
 /// The D3 fix removed the gate's charge-demand keying; these are the
 /// no-supply arms of the same gate, where the correct behavior is still
-/// "off" — the inverse regression (a heater that runs from nothing)
+/// "off" -- the inverse regression (a heater that runs from nothing)
 /// would bill phantom energy at the port or silently drain the pack to
 /// warm itself.
 #[test]
@@ -789,17 +789,17 @@ fn heater_does_not_run_without_a_supply_disconnected_or_away_idle() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "a disconnected pack has no supply — the heater must stay off"
+        "a disconnected pack has no supply -- the heater must stay off"
     );
     assert_eq!(ev.telemetry().get("active_power_kw").unwrap(), 0.0);
     assert_eq!(ev.soc, soc_before, "nothing may debit a disconnected pack");
     assert_eq!(
         ev.battery_temp_c, -5.0,
-        "with UA = 0 the temperature can only move if heat was applied — \
+        "with UA = 0 the temperature can only move if heat was applied -- \
          a disconnected pack must warm nothing"
     );
 
-    // Away and idle: plugged in off-site but no away charger commanded —
+    // Away and idle: plugged in off-site but no away charger commanded --
     // the only modeled away supply is the commanded away charger.
     let mut ev = make_cold_ev();
     ev.apply_control_unchecked(&ControlSignal::EvPlugIn {
@@ -819,7 +819,7 @@ fn heater_does_not_run_without_a_supply_disconnected_or_away_idle() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "an away pack with no commanded charger has no supply — the heater \
+        "an away pack with no commanded charger has no supply -- the heater \
          must stay off"
     );
     assert_eq!(ev.telemetry().get("active_power_kw").unwrap(), 0.0);
@@ -832,8 +832,8 @@ fn heater_does_not_run_without_a_supply_disconnected_or_away_idle() {
 
 /// A de-energized home bus removes the EVSE supply: during a utility
 /// outage a cold plugged-in pack must not draw the heater (the EVSE is
-/// dead — nothing to convert, nothing to bill), while the same pack
-/// *discharging* (V2L — the vehicle itself is the supply; the cold-
+/// dead -- nothing to convert, nothing to bill), while the same pack
+/// *discharging* (V2L -- the vehicle itself is the supply; the cold-
 /// weather outage with the vehicle backing up the home is the flagship
 /// collision the floor invariant exists for) keeps preconditioning.
 /// Pins both arms of the gate's dead-bus supply resolution.
@@ -869,17 +869,17 @@ fn grid_outage_suspends_preconditioning_except_while_the_vehicle_discharges() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "the heater must not draw during an outage — the EVSE supply is \
+        "the heater must not draw during an outage -- the EVSE supply is \
          dead, so thermal management is suspended (recovering after the \
          event is bounded and modeled)"
     );
     assert_eq!(
         ev.battery_temp_c, -5.0,
-        "with UA = 0 the temperature can only move if heat was applied — \
+        "with UA = 0 the temperature can only move if heat was applied -- \
          an outage pack must warm nothing"
     );
 
-    // V2L segment: same dead bus, but the vehicle is discharging — it is
+    // V2L segment: same dead bus, but the vehicle is discharging -- it is
     // its own supply, so preconditioning continues.
     let mut raw = base_raw();
     raw.insert(KEY_INITIAL_SOC.to_string(), 0.5.into());
@@ -909,14 +909,14 @@ fn grid_outage_suspends_preconditioning_except_while_the_vehicle_discharges() {
     );
     assert!(
         ev.telemetry().get("heater_power_w").unwrap() > 0.0,
-        "a discharging vehicle is its own supply — a cold pack keeps \
+        "a discharging vehicle is its own supply -- a cold pack keeps \
          preconditioning through the outage (the flagship cold-weather \
          outage case), and the floor invariant bounds the draw"
     );
 }
 
 /// The heater gate is independent of charge demand: a pack already at
-/// its target (zero charge demand — nothing to charge, nothing blocked
+/// its target (zero charge demand -- nothing to charge, nothing blocked
 /// by the derate) still preconditions while cold. The pre-fix gate keyed
 /// heater activity on charge demand (`would_charge_underated`), which is
 /// dead exactly when the vehicle is satisfied-and-cold: this is that
@@ -945,7 +945,7 @@ fn heater_preconditions_an_idle_pack_with_no_charge_demand() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         1500.0,
-        "a cold pack preconditions even with zero charge demand — the \
+        "a cold pack preconditions even with zero charge demand -- the \
          heater gate keys on pack temperature, not on charge demand"
     );
     let port_w = ev.telemetry().get("active_power_kw").unwrap();
@@ -957,7 +957,7 @@ fn heater_preconditions_an_idle_pack_with_no_charge_demand() {
     );
     assert_eq!(
         ev.soc, soc_before,
-        "the charger's raised import covers the heater exactly — the pack \
+        "the charger's raised import covers the heater exactly -- the pack \
          nets zero and SOC must not move"
     );
     assert_eq!(
@@ -974,8 +974,8 @@ fn heater_preconditions_an_idle_pack_with_no_charge_demand() {
     .expect("idle preconditioning must satisfy the core contract");
 }
 
-/// The DR fraction is a multiplier on the *allocated AC total* — the
-/// charge leg plus the heater's AC-equivalent — and a commanded zero
+/// The DR fraction is a multiplier on the *allocated AC total* -- the
+/// charge leg plus the heater's AC-equivalent -- and a commanded zero
 /// (GridEmergency) suspends thermal management entirely: port and heater
 /// both go to zero. The heater-composed total is the allocation the cold
 /// charging session's normal control path actually runs; the withdrawn
@@ -1014,7 +1014,7 @@ fn dr_scales_the_charge_plus_heater_total_and_grid_emergency_suspends_preconditi
          kW, got {baseline} kW"
     );
 
-    // High (0.5): the *allocated total* is halved — both legs scale.
+    // High (0.5): the *allocated total* is halved -- both legs scale.
     let mut ev = make_ev();
     ev.apply_control_unchecked(&ControlSignal::DemandResponse {
         level: DRLevel::High,
@@ -1033,12 +1033,12 @@ fn dr_scales_the_charge_plus_heater_total_and_grid_emergency_suspends_preconditi
     );
     assert!(
         ev.telemetry().get("heater_power_w").unwrap() > 0.0,
-        "routine DR throttles the heater, it does not starve it — the \
+        "routine DR throttles the heater, it does not starve it -- the \
          steady-state hold is comfortably inside High's allocation"
     );
 
     // GridEmergency (a commanded zero): the port zeroes AND the heater
-    // suspends — thermal management is suspended entirely until the
+    // suspends -- thermal management is suspended entirely until the
     // event clears, which is commanded behavior, not a defect.
     let mut ev = make_ev();
     ev.apply_control_unchecked(&ControlSignal::DemandResponse {
@@ -1057,23 +1057,23 @@ fn dr_scales_the_charge_plus_heater_total_and_grid_emergency_suspends_preconditi
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "a commanded zero suspends preconditioning with it — the DR \
+        "a commanded zero suspends preconditioning with it -- the DR \
          multiplier applies to the allocated total, heater included"
     );
 }
 
 /// A commanded zero (`GridEmergency`) during a commanded V2L/V2G discharge
-/// zeroes the exported AC power — the port — while the discharge dispatch
+/// zeroes the exported AC power -- the port -- while the discharge dispatch
 /// and the pack-side heater stay active by design (the heater's
 /// discharge-side draw is bounded by the floor invariant, not the DR
 /// fraction). The pack then nets negative on the heater's DC draw alone,
-/// and `classify_mode` — keying on the pack-side net rate — reports
+/// and `classify_mode` -- keying on the pack-side net rate -- reports
 /// `Discharging` with every published flow at zero: the exported AC power
 /// is `-0.0`, no reactive is served (unity power factor on a zero inverter
 /// leg), and the EV emits no thermal or fuel. The mode-flow guard's Rule 1
 /// (an active mode requires a nonzero flow) rejects that (mode, flows)
 /// pair, and the dwelling's post-step `validate_core_contract` fails the
-/// simulation — the cold-weather V2L backup event, the plan's flagship
+/// simulation -- the cold-weather V2L backup event, the plan's flagship
 /// discharge case, is exactly where a grid emergency and a cold pack
 /// collide.
 #[test]
@@ -1122,7 +1122,7 @@ fn grid_emergency_discharge_with_running_heater_publishes_a_guard_valid_output()
     assert!(
         ev.telemetry().get("heater_power_w").unwrap() > 0.0,
         "the discharge-side heater is bounded by the floor invariant, not \
-         the DR fraction — it keeps preconditioning through the event"
+         the DR fraction -- it keeps preconditioning through the event"
     );
     hares_types::equipment::validate_core_contract(
         ev.descriptor(),
@@ -1137,7 +1137,7 @@ fn grid_emergency_discharge_with_running_heater_publishes_a_guard_valid_output()
 
 /// The same GridEmergency discharge corner through the V2G leg: both
 /// discharge legs share `compute_discharge` and the pack-side heater
-/// netting, so the class spans them — a fix keyed to the V2L leg alone
+/// netting, so the class spans them -- a fix keyed to the V2L leg alone
 /// would leave the grid-service leg failing the same guard.
 #[test]
 fn grid_emergency_v2g_discharge_with_running_heater_publishes_a_guard_valid_output() {
@@ -1199,14 +1199,14 @@ fn grid_emergency_v2g_discharge_with_running_heater_publishes_a_guard_valid_outp
 /// does, so a regression that relabels the pack-fed preconditioning pack
 /// (the export commanded to zero while the discharge-side heater draws
 /// from the pack) as `Off` would stay green above while losing the label
-/// the fix defines — energized and connected, exchanging nothing at the
+/// the fix defines -- energized and connected, exchanging nothing at the
 /// port, the same label the stationary Battery reports for a
 /// commanded-zero discharge and the guard's own `resolve_idle` maps
 /// active-with-zero-flow states to. This gate pins the mode **value** on
 /// the shared `classify_mode` choke point (one call site, both discharge
-/// legs through `compute_discharge` — the V2G leg's gate above proves
-/// the corner is reached on that leg too), and — in the restore family's
-/// round-trip pattern — the checkpointed label at restore: a restore
+/// legs through `compute_discharge` -- the V2G leg's gate above proves
+/// the corner is reached on that leg too), and -- in the restore family's
+/// round-trip pattern -- the checkpointed label at restore: a restore
 /// that re-derived the mode from the zero port (`Off`) would silently
 /// lose the saved state's discharge dispatch, guard-valid, uncaught by
 /// the mid-discharge restore gate (whose premise exports nonzero).
@@ -1247,7 +1247,7 @@ fn pack_fed_preconditioning_reports_and_restores_standby_mode() {
     ev.step(&env, Duration::minutes(15), &mut ports).unwrap();
 
     // Non-vacuous preconditions: the corner is really the corner (zero
-    // port, running heater — the same shape the gates above assert).
+    // port, running heater -- the same shape the gates above assert).
     assert_eq!(
         ev.telemetry().get("active_power_kw").unwrap(),
         0.0,
@@ -1258,18 +1258,18 @@ fn pack_fed_preconditioning_reports_and_restores_standby_mode() {
         "precondition: the discharge-side heater keeps preconditioning \
          through the event"
     );
-    // The gate's own content: the step's label is `Standby` — not `Off`,
+    // The gate's own content: the step's label is `Standby` -- not `Off`,
     // which the contract would accept just as silently.
     assert_eq!(
         ev.core_output().state.operating_mode,
         Some(OperatingMode::Standby),
-        "a pack-fed preconditioning pack must report `Standby` — energized \
-         and connected, exchanging nothing at the port — not `Off`"
+        "a pack-fed preconditioning pack must report `Standby` -- energized \
+         and connected, exchanging nothing at the port -- not `Off`"
     );
 
     // The restore face: the checkpointed label survives the round-trip
     // (the restore publishes the checkpointed `last_mode` verbatim, so
-    // the restored state matches the saved state — the family's contract).
+    // the restored state matches the saved state -- the family's contract).
     let state = ev.save_state().unwrap();
     let mut restored = Ev::new(config.clone());
     restored.init(&config, &env).unwrap();
@@ -1278,7 +1278,7 @@ fn pack_fed_preconditioning_reports_and_restores_standby_mode() {
         restored.core_output().state.operating_mode,
         Some(OperatingMode::Standby),
         "a checkpoint saved in the pack-fed preconditioning corner must \
-         restore the `Standby` label — a restore that re-derives the mode \
+         restore the `Standby` label -- a restore that re-derives the mode \
          from the zero port loses the saved state's discharge dispatch"
     );
     hares_types::equipment::validate_core_contract(
@@ -1291,16 +1291,16 @@ fn pack_fed_preconditioning_reports_and_restores_standby_mode() {
 
 /// A charge leg below the mode classifier's `1e-9` kW charging threshold
 /// must still publish a (mode, flows) pair the core contract accepts.
-/// The taper limit is a continuum — `(soc_limit − soc) · capacity / dt /
-/// η` — so any SOC residue below the target produces a nonzero charge
+/// The taper limit is a continuum -- `(soc_limit − soc) · capacity / dt /
+/// η` -- so any SOC residue below the target produces a nonzero charge
 /// leg, and a residue small enough (float dust after a taper landing, or
 /// a hand-set SOC 1e-12 below target) puts the pack-side net below the
 /// classifier's charging threshold while the published electric flow is
 /// still nonzero: `classify_mode` reports `Off`, and the mode-flow
-/// guard's Rule 2 (Off forbids non-zero flows) rejects the pair — the
+/// guard's Rule 2 (Off forbids non-zero flows) rejects the pair -- the
 /// dwelling's post-step `validate_core_contract` fails the simulation.
 /// Pre-fix the classifier keyed on the port power's sign (any positive
-/// power charged — active mode with a nonzero flow, guard-safe); the
+/// power charged -- active mode with a nonzero flow, guard-safe); the
 /// threshold introduced the window.
 #[test]
 fn sub_threshold_charge_leg_off_mode_still_publishes_a_nonzero_flow() {
@@ -1314,7 +1314,7 @@ fn sub_threshold_charge_leg_off_mode_still_publishes_a_nonzero_flow() {
     ev.init(&config, &env).unwrap();
     // Target 0.9 with the SOC 1e-12 below it: the taper limit is
     // ~2.7e-10 kW, inside the classifier's sub-threshold window (0, 1e-9]
-    // kW — nonzero at the port, below the charging classification.
+    // kW -- nonzero at the port, below the charging classification.
     ev.apply_control_unchecked(&ControlSignal::SOCTarget {
         target_soc: 0.9,
         min_soc: None,
@@ -1325,7 +1325,7 @@ fn sub_threshold_charge_leg_off_mode_still_publishes_a_nonzero_flow() {
     let mut ports = PortSlots::default();
     ev.step(&env, Duration::minutes(15), &mut ports).unwrap();
 
-    // The corner's observable shape: the charge leg really flowed — a
+    // The corner's observable shape: the charge leg really flowed -- a
     // nonzero, sub-threshold port draw.
     let port_w = ev.telemetry().get("active_power_kw").unwrap();
     assert!(
@@ -1340,20 +1340,20 @@ fn sub_threshold_charge_leg_off_mode_still_publishes_a_nonzero_flow() {
     )
     .expect(
         "a sub-threshold charge leg must publish a (mode, flows) pair the \
-             core contract accepts — Off with a nonzero flow fails Rule 2",
+             core contract accepts -- Off with a nonzero flow fails Rule 2",
     );
 }
 
 /// The natural-reachability face of the sub-threshold window: a real
 /// charging session's last step before the target is taper-limited
 /// (headroom below one step's demand-limited SOC gain), and the residue
-/// the landing leaves is float-dust — one to a few ULPs of the target
+/// the landing leaves is float-dust -- one to a few ULPs of the target
 /// SOC. The violation window is `residue ≲ 4.2e-12 SOC` (the charge
 /// leg's post-η net ≤ the classifier's 1e-9 kW threshold while the
 /// pre-η port flow stays nonzero), so a landing that rounds short by
 /// even one ULP of 0.9 (≈1.1e-16) lands inside it. This sweep drives
-/// landings from legal starting SOCs across the whole residue range —
-/// a single ULP below the target up to demand-limited overshoots —
+/// landings from legal starting SOCs across the whole residue range --
+/// a single ULP below the target up to demand-limited overshoots --
 /// collecting (not failing fast on) any step whose published (mode,
 /// flows) pair the dwelling's contract rejects, then asserts none. The
 /// failure message is the measured boundary map; the 1e-12 residue is
@@ -1425,7 +1425,7 @@ fn taper_landings_across_a_soc_sweep_publish_contract_valid_outputs() {
         violating.is_empty(),
         "taper landings from these SOC residues below the charge target \
          published (mode, flows) pairs the dwelling's core contract \
-         rejects (Off mode with a nonzero sub-threshold charge flow — \
+         rejects (Off mode with a nonzero sub-threshold charge flow -- \
          the violation window measured against the classifier's 1e-9 kW \
          threshold): {violating:?}"
     );
@@ -1433,11 +1433,11 @@ fn taper_landings_across_a_soc_sweep_publish_contract_valid_outputs() {
 
 /// The discharge-side mirror of
 /// `sub_threshold_charge_leg_off_mode_still_publishes_a_nonzero_flow`:
-/// the same exact-sign keying on the export leg — a V2L landing that
+/// the same exact-sign keying on the export leg -- a V2L landing that
 /// rounds short of the reserve floor leaves the next step's export
 /// capped to the float-dust headroom (inside (−1e-9, 0) kW, nonzero at
 /// the port), and the pre-fix `< −1e-9` epsilon classified it `Off`
-/// while the published electric flow carried the value — the same
+/// while the published electric flow carried the value -- the same
 /// Rule 2 violation (Off forbids nonzero flows) the charge-side gate
 /// pins from the other leg. One gate on the shared `classify_mode`
 /// choke point: the charge-side gate cannot catch an export-leg epsilon
@@ -1447,8 +1447,8 @@ fn taper_landings_across_a_soc_sweep_publish_contract_valid_outputs() {
 fn sub_threshold_export_leg_discharge_mode_still_publishes_a_nonzero_flow() {
     // The floor mirror of the charge gate's premise: the SOC sits 1e-12
     // ABOVE the reserve floor, so the discharge budget caps the export
-    // to the float-dust headroom — ~2.2e-10 kW at this capacity, inside
-    // (−1e-9, 0) — nonzero at the port, below the old classification
+    // to the float-dust headroom -- ~2.2e-10 kW at this capacity, inside
+    // (−1e-9, 0) -- nonzero at the port, below the old classification
     // threshold.
     let mut raw = base_raw();
     raw.insert(KEY_INITIAL_SOC.to_string(), 0.200_000_000_001_f64.into());
@@ -1472,7 +1472,7 @@ fn sub_threshold_export_leg_discharge_mode_still_publishes_a_nonzero_flow() {
     let mut ports = PortSlots::default();
     ev.step(&env, Duration::minutes(15), &mut ports).unwrap();
 
-    // The corner's observable shape: the export really flowed — a
+    // The corner's observable shape: the export really flowed -- a
     // nonzero, sub-threshold negative port flow.
     let port_w = ev.telemetry().get("active_power_kw").unwrap();
     assert!(
@@ -1480,12 +1480,12 @@ fn sub_threshold_export_leg_discharge_mode_still_publishes_a_nonzero_flow() {
         "precondition: the export leg must be nonzero and within the \
          classifier's sub-threshold window (−1e-6, 0] W, got {port_w}"
     );
-    // The label: the tiny export is a grid-facing discharge — `Discharging`,
+    // The label: the tiny export is a grid-facing discharge -- `Discharging`,
     // never `Off` (which the guard would reject with the nonzero flow).
     assert_eq!(
         ev.core_output().state.operating_mode,
         Some(OperatingMode::Discharging),
-        "a sub-threshold export leg must report `Discharging` — not `Off`, \
+        "a sub-threshold export leg must report `Discharging` -- not `Off`, \
          which pairs with the nonzero published flow into a Rule 2 violation"
     );
     hares_types::equipment::validate_core_contract(
@@ -1495,14 +1495,14 @@ fn sub_threshold_export_leg_discharge_mode_still_publishes_a_nonzero_flow() {
     )
     .expect(
         "a sub-threshold export leg must publish a (mode, flows) pair the \
-             core contract accepts — Off with a nonzero flow fails Rule 2",
+             core contract accepts -- Off with a nonzero flow fails Rule 2",
     );
 }
 
 /// A latched var setpoint must not be served by a de-energized EVSE: the
 /// dead-bus gate zeroes the reactive flow (`compute_reactive_var` is
 /// skipped when the bus is dead and the leg is not discharging), so an
-/// outage step while charging-idle publishes `Off` with all-zero flows —
+/// outage step while charging-idle publishes `Off` with all-zero flows --
 /// a vars leak here would publish the vars-only `On` mode on a dead bus
 /// (physically impossible: a dead EVSE cannot exchange vars), so the
 /// mode and the reactive flow are pinned together with the contract.
@@ -1527,14 +1527,14 @@ fn dead_bus_suppresses_a_latched_var_setpoint_flows_all_zero() {
     assert_eq!(
         ev.telemetry().get("reactive_power_kvar").unwrap(),
         0.0,
-        "a de-energized EVSE must serve no vars — the dead-bus gate zeroes \
+        "a de-energized EVSE must serve no vars -- the dead-bus gate zeroes \
          the latched setpoint"
     );
     assert_eq!(
         ev.core_output().state.operating_mode,
         Some(OperatingMode::Off),
         "with the reactive flow zeroed by the dead bus, the mode must be \
-         Off — not the vars-only `On` label a served setpoint would earn"
+         Off -- not the vars-only `On` label a served setpoint would earn"
     );
     hares_types::equipment::validate_core_contract(
         ev.descriptor(),
@@ -1546,7 +1546,7 @@ fn dead_bus_suppresses_a_latched_var_setpoint_flows_all_zero() {
 
 /// The away arm zeroes the reactive flow: a latched var setpoint must not
 /// leak into the away state, whose mode is `Off` with zero dwelling flows
-/// — a leak would pair `Off` with a nonzero reactive flow (Rule 2) and
+/// -- a leak would pair `Off` with a nonzero reactive flow (Rule 2) and
 /// kill every dwelling step while the vehicle is off-site.
 #[test]
 fn away_arm_zeroes_a_latched_var_setpoint_off_mode_flows_all_zero() {
@@ -1573,13 +1573,13 @@ fn away_arm_zeroes_a_latched_var_setpoint_off_mode_flows_all_zero() {
     assert_eq!(
         ev.telemetry().get("reactive_power_kvar").unwrap(),
         0.0,
-        "the away arm must zero the latched var setpoint — an off-site \
+        "the away arm must zero the latched var setpoint -- an off-site \
          vehicle contributes no reactive flow to the dwelling"
     );
     assert_eq!(
         ev.core_output().state.operating_mode,
         Some(OperatingMode::Off),
-        "the away mode is `Off`, the dwelling-side truth — and it must \
+        "the away mode is `Off`, the dwelling-side truth -- and it must \
          pair with the zeroed flows or Rule 2 fails every dwelling step"
     );
     hares_types::equipment::validate_core_contract(
@@ -1593,8 +1593,8 @@ fn away_arm_zeroes_a_latched_var_setpoint_off_mode_flows_all_zero() {
 /// The out-of-domain whipsaw pathology stays gone: through ten days of
 /// physical-temperature charge/drive cycling the usable capacity stays
 /// within a physical band of rated and day-over-day changes stay bounded.
-/// Pre-fix, misattributed charger losses drove the pack to 165–281 °C and
-/// the Smith 2017 fit returned negative fade — capacity whipsawing
+/// Pre-fix, misattributed charger losses drove the pack to 165--281 °C and
+/// the Smith 2017 fit returned negative fade -- capacity whipsawing
 /// 75 → 208 → 75 kWh day over day.
 #[test]
 fn usable_capacity_stays_physical_through_daily_cycling() {
@@ -1654,7 +1654,7 @@ fn usable_capacity_stays_physical_through_daily_cycling() {
             // The physical day-over-day bound: the reversible temperature
             // derate spans ≈8% across the residential cold band (0.86 at
             // 0 °C to ~1.0 at 25 °C) plus the break-in loss's first-day
-            // step (≤2.8%) — anything beyond ~11% is the whipsaw class.
+            // step (≤2.8%) -- anything beyond ~11% is the whipsaw class.
             (capacity - prev_capacity).abs() <= 0.11 * rated,
             "day-over-day capacity change must stay bounded (<= 11% of \
              rated: the derate span plus the break-in transient), changed \
@@ -1911,8 +1911,8 @@ fn raw_config_cold_charging_defaults_preserved() {
 
 /// A dispatched `power_limit_w = 0` is the second entry to the
 /// commanded-zero invariant (GridEmergency is the first, covered in the
-/// DR test): the limit enters through the *supply bound* —
-/// `min(rating, power_limit)` at ev/mod.rs — not through the DR
+/// DR test): the limit enters through the *supply bound* --
+/// `min(rating, power_limit)` at ev/mod.rs -- not through the DR
 /// multiplier, so a regression that applies the dispatched limit only to
 /// the charge leg (leaving the heater drawing under a commanded zero)
 /// is invisible to the DR test and caught here. The port zeroes and the
@@ -1948,19 +1948,19 @@ fn commanded_power_limit_zero_suspends_preconditioning_with_the_port() {
     assert_eq!(
         ev.telemetry().get("heater_power_w").unwrap(),
         0.0,
-        "the commanded zero must suspend the heater with the port — the \
+        "the commanded zero must suspend the heater with the port -- the \
          limit bounds the charger's whole AC input (charge leg + heater \
          AC-equivalent), not the charge leg alone"
     );
     assert_eq!(
         ev.battery_temp_c, temp_before,
-        "with UA = 0 the temperature can only move if heat was applied — \
+        "with UA = 0 the temperature can only move if heat was applied -- \
          a zero-limited step must warm nothing"
     );
 }
 
 /// The capacity-derived thermal defaults carry their cited densities, and
-/// the derivation *scales* with capacity — the anti-flat-constant
+/// the derivation *scales* with capacity -- the anti-flat-constant
 /// invariant. D1's defect was a flat 20 kJ/K mass for every pack; a
 /// regression to any flat constant can pass the 75 kWh parked-pack
 /// regression's window while silently mis-scaling every other vehicle
@@ -2061,7 +2061,7 @@ fn raw_and_typed_config_cold_derate_equivalence() {
 fn raw_and_typed_default_battery_temp_c_are_consistent() {
     let env = sample_env();
 
-    // Raw construction (registry factory path — cannot init, raw configs
+    // Raw construction (registry factory path -- cannot init, raw configs
     // are refused at init): no battery_temp_c key → the pre-init
     // placeholder DEFAULT_BATTERY_TEMP_C, which init replaces by cascade.
     let raw_config = EquipmentConfig::raw("test_ev".to_string(), "EV".to_string(), base_raw());
@@ -2069,7 +2069,7 @@ fn raw_and_typed_default_battery_temp_c_are_consistent() {
     assert_eq!(raw_ev.battery_temp_c, DEFAULT_BATTERY_TEMP_C);
 
     // Typed path (the production init path): None battery_temp_c →
-    // outdoor ambient (the Battery's cascade — explicit config, else
+    // outdoor ambient (the Battery's cascade -- explicit config, else
     // ambient; the EV has no zone). The placeholder never survives into
     // the simulation.
     let cfg = EvConfig {

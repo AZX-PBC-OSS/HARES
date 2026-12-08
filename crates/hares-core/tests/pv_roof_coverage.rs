@@ -491,6 +491,51 @@ fn replacing_pv_rejects_unknown_roof_attachment() {
     );
 }
 
+/// A replacement attachment must name a roof, not merely an existing
+/// envelope surface. Accepting a wall would silently apply roof-shading
+/// coverage to the wrong physical surface.
+#[test]
+fn replacing_pv_rejects_non_roof_attachment() {
+    let mut dwelling =
+        base_pv_dwelling("replace-wall", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let original_coverage = dwelling.environment.pv_roof_coverage(roof.surface_id);
+    let wall_id = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| (surface.tilt_deg - 90.0).abs() < 1e-9)
+        .expect("the sample carries a vertical wall")
+        .surface_id;
+    let config = roof_attached_pv(1000.0, wall_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    let err = dwelling
+        .replace_equipment("PV #1", replacement)
+        .map(|_| ())
+        .expect_err("a wall attachment rejects the replacement");
+
+    assert!(
+        err.to_string().contains("not a roof"),
+        "the error names the non-roof attachment, got: {err}"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(wall_id),
+        None,
+        "a rejected wall attachment must not shade the wall"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        original_coverage,
+        "the rejected replacement leaves the original roof shading unchanged"
+    );
+}
+
 /// A replacement cannot put more collector area on a roof than the roof
 /// has. The same over-subscription that assembly rejects must fail before
 /// the roster or its existing shading changes.

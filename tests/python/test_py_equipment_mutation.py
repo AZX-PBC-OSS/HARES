@@ -297,6 +297,24 @@ class TestAddEvChargingConfiguration:
         with pytest.raises(HaresEquipmentError, match="max_charging_power_w"):
             dw.add_ev(EV("TestEV", capacity_j=270000000, max_charging_power_w=50000.0))
 
+    @pytest.mark.parametrize(
+        "fuel_economy_j_per_m",
+        [0.0, -1.0, float("nan"), float("inf"), float("-inf")],
+        ids=["zero", "negative", "nan", "infinite", "negative-infinite"],
+    )
+    def test_rejects_invalid_fuel_economy(self, fuel_economy_j_per_m):
+        from hares import EV
+
+        dw = _make_dwelling()
+        with pytest.raises(ValueError, match="fuel_economy_j_per_m"):
+            dw.add_ev(
+                EV(
+                    "TestEV",
+                    capacity_j=270000000,
+                    fuel_economy_j_per_m=fuel_economy_j_per_m,
+                )
+            )
+
     def test_rejects_l1_current_without_voltage(self):
         from hares import EV
         from hares._hares import HaresEquipmentError

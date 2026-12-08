@@ -40,11 +40,11 @@ pub struct PvConfig {
     pub azimuth_deg: Option<f64>,
 
     /// The envelope boundary index of the roof this array attaches to, so
-    /// its collector area shades that roof's solar gains. Decided at
-    /// assembly by the attachment rule (the roof's orientation read from
-    /// the envelope's registered surface geometry); `None` when the array
-    /// matched no roof. The multi-array path carries the attachment on
-    /// each [`PvArraySpec`] instead.
+    /// its collector area shades that roof's solar gains. An explicit value
+    /// is authoritative; otherwise assembly decides it by the attachment
+    /// rule (the roof's orientation read from the envelope's registered
+    /// surface geometry). `None` means no attachment. The multi-array path
+    /// carries the attachment on each [`PvArraySpec`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_boundary_id: Option<u32>,
 
@@ -317,8 +317,9 @@ impl hares_types::DescribeFields for PvConfig {
                 hares_types::FieldMeta {
                     description: Some(
                         "the envelope boundary index of the roof the array \
-                         attaches to, decided at assembly by the attachment \
-                         rule; absent when the array matched no roof",
+                         attaches to; explicit configuration is authoritative, \
+                         otherwise assembly applies the attachment rule; absent \
+                         means no attachment",
                     ),
                     ..Default::default()
                 },

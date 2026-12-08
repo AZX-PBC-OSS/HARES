@@ -69,8 +69,8 @@ fn ev_set_ready_by_rejects_out_of_domain_values() {
 /// `PowerSetpoint` with a non-finite active power must be rejected on the
 /// unchecked path too: the battery, PV, and scheduled-load arms all guard
 /// this value at the arm level. On the EV a NaN setpoint is silently
-/// accepted and then silently disarms charging — `f64::max` swallows NaN,
-/// so the setpoint resolves to 0 kW with no error, forever — while −∞
+/// accepted and then silently disarms charging -- `f64::max` swallows NaN,
+/// so the setpoint resolves to 0 kW with no error, forever -- while −∞
 /// satisfies the `< 0.0` discharge gate whenever v2g/v2l is enabled and is
 /// silently saturated to the hardware maximum, a garbage request
 /// indistinguishable from "discharge everything you can".
@@ -120,7 +120,7 @@ fn power_setpoint_rejects_non_finite_active_power_on_unchecked_path() {
 
 /// The EV arms' SOC-window guards must also hold on the unchecked path
 /// (the checked path is covered by the central validator, but
-/// `apply_control_unchecked` bypasses it — the arms are the last line for
+/// `apply_control_unchecked` bypasses it -- the arms are the last line for
 /// the window fields they store raw).
 #[test]
 fn ev_soc_window_fields_reject_non_finite_on_unchecked_path() {
@@ -165,7 +165,7 @@ fn ev_soc_window_fields_reject_non_finite_on_unchecked_path() {
 /// `SOCTarget` with a non-finite target must be rejected on the unchecked
 /// path too: the battery arm rejects it after clamping, while the EV arm's
 /// `clamp(0.0, 1.0)` keeps NaN (`f64::clamp` propagates NaN), making
-/// `soc >= soc_limit` compare false forever — the EV then charges at full
+/// `soc >= soc_limit` compare false forever -- the EV then charges at full
 /// power toward a target it can never reach, even at `soc_max` where the
 /// drawn energy vanishes in the SOC clamp. ±∞ silently becomes a plausible
 /// target (1.0 / 0.0) standing in for garbage, which the checked path's
@@ -196,7 +196,7 @@ fn soc_target_rejects_non_finite_target_on_unchecked_path() {
 /// components of this signal, so a non-finite `min_soc`/`max_soc` reaches
 /// the arm, is stored raw, and is then silently substituted with defaults
 /// downstream (`v2g_soc_reserve.max(NaN)` returns the reserve; the
-/// `limit.min(NaN)` cap no-ops) — a requested constraint that quietly
+/// `limit.min(NaN)` cap no-ops) -- a requested constraint that quietly
 /// never applies, the present-but-invalid silently-substituted shape.
 #[test]
 fn power_setpoint_rejects_non_finite_soc_window_on_checked_path() {
@@ -231,13 +231,13 @@ fn power_setpoint_rejects_non_finite_soc_window_on_checked_path() {
 /// `SOCTarget` with finite but out-of-domain values must be rejected on the
 /// unchecked path too: the arm's new guards stop non-finite values, but a
 /// finite `target_soc` outside [0, 1] is silently clamped into a plausible
-/// target (5.0 → 1.0, −0.5 → 0.0 — the latter silently disarms charging,
+/// target (5.0 → 1.0, −0.5 → 0.0 -- the latter silently disarms charging,
 /// this initiative's original symptom class), and an inverted or
 /// out-of-domain window silently collapses the charge target
 /// (`limit.max(min).min(max)`: min 0.8 / max 0.2 caps a 0.9 target at 0.2;
 /// a window value above 1 or below 0 has no SOC meaning at all). The
 /// central validator rejects all of these on the checked path, and the
-/// battery arm rejects inverted bounds at the arm — the EV arm must not be
+/// battery arm rejects inverted bounds at the arm -- the EV arm must not be
 /// the one surface where garbage quietly becomes a different constraint.
 #[test]
 fn soc_target_rejects_out_of_domain_values_on_unchecked_path() {
@@ -285,7 +285,7 @@ fn soc_target_rejects_out_of_domain_values_on_unchecked_path() {
 /// `PowerSetpoint`'s SOC window must be domain-checked on the unchecked
 /// path too: the arm's new guards stop non-finite values, but a finite
 /// out-of-domain or inverted window is stored raw and silently rewrites
-/// behaviour — `min_soc` above 1 puts the v2g/v2l discharge floor above
+/// behaviour -- `min_soc` above 1 puts the v2g/v2l discharge floor above
 /// any reachable SOC (discharge permanently disabled), an inverted window
 /// caps the charge target at the max while flooring at the min, and a
 /// negative `max_soc` disarms charging outright. The central validator
@@ -473,7 +473,7 @@ fn actor_seed_returns_ev_seed_for_every_charging_strategy() {
 
     // Exhaustiveness tripwire: this match names every `ChargingStrategy`
     // variant with no wildcard arm, so adding a variant to the enum fails
-    // compilation here until the author adds a sample to the list above —
+    // compilation here until the author adds a sample to the list above --
     // a new variant cannot silently escape the every-variant assertion.
     for s in &strategies {
         match s {
@@ -845,7 +845,7 @@ fn init_errors_on_unknown_departure_constraint_fields() {
 /// power) must restore a core output that satisfies the workspace's own
 /// mode/flow guard. `load_state` restores the step-outcome `last_mode`
 /// (checkpoint v5) but zeroes `reactive_power_var` as a step outcome, so
-/// the rebuilt output pairs an active mode with all-zero flows — exactly
+/// the rebuilt output pairs an active mode with all-zero flows -- exactly
 /// the pair `validate_core_contract`'s Rule 1 treats as a hard error.
 /// Pre-fix, the restored mode was re-derived from the restored port power
 /// and could never disagree with its own flows; restore-time consistency
@@ -896,16 +896,16 @@ fn var_support_checkpoint_restores_an_output_the_mode_flow_guard_accepts() {
 /// `effective_j = battery_capacity_j · soh`, but `refresh_usable_capacity`
 /// has already folded the SOH into `battery_capacity_j` (usable =
 /// rated · SOH · temperature derate), so an aged pack's c-rate is computed
-/// over the SOH-squared capacity — the degradation factor applied twice,
+/// over the SOH-squared capacity -- the degradation factor applied twice,
 /// skewing every configured LUT's c-rate axis (the second application grew
 /// when this fix layered the temperature derate into the same field's
 /// meaning without re-deriving this consumer).
 #[test]
 fn lut_c_rate_axis_receives_the_soh_scaled_capacity_once() {
     // The c-rate axis steps between the correct single-SOH c-rate
-    // (7.2 kW / (60 kWh · 0.9 · derate(25 °C)) = 0.1332 — full power) and
+    // (7.2 kW / (60 kWh · 0.9 · derate(25 °C)) = 0.1332 -- full power) and
     // the double-SOH c-rate (7.2 kW / (60 · 0.9² · derate(25 °C)) = 0.1480
-    // — zero power), so the two derivations are unambiguously
+    // -- zero power), so the two derivations are unambiguously
     // distinguishable in the delivered power.
     let lut = crate::ndinterp::RegularGridInterpolator::new(
         vec![
@@ -940,12 +940,12 @@ fn lut_c_rate_axis_receives_the_soh_scaled_capacity_once() {
     // The expected capacity is derived from the pack's ACTUAL post-step
     // temperature (published in the same telemetry): the fix under test
     // delivers full charge power, whose I²R heat warms the pack ~0.012 K
-    // over the step, and the usable capacity is temperature-dependent —
+    // over the step, and the usable capacity is temperature-dependent --
     // hardcoding the 25 °C step-start temperature here would fail by
     // ~3.7e-3 kWh under the CORRECT behavior (it only held pre-fix because
     // the defect zeroed the power, so no current flowed and no heat was
     // produced). Deriving from the actual temperature keeps the
-    // precondition's purpose — the injected fade must be in effect — at
+    // precondition's purpose -- the injected fade must be in effect -- at
     // the same 1e-9 tolerance.
     let expected_capacity =
         60.0 * 3.6e6 * 0.9 * capacity_derate_at(ev.telemetry().get(tk::BATTERY_TEMP_C).unwrap());
@@ -964,18 +964,18 @@ fn lut_c_rate_axis_receives_the_soh_scaled_capacity_once() {
         "the LUT's c-rate axis must see the SOH scaling exactly once \
          (c_rate = 7200 W / {expected_capacity:.3} J × 3600 ≈ 0.1332 per \
          hour, inside the LUT's full-power band): expected 7200 W, got \
-         {power_w} — the c-rate was computed over the SOH-squared capacity, \
+         {power_w} -- the c-rate was computed over the SOH-squared capacity, \
          applying the degradation factor twice"
     );
 }
 
 /// The charging-LUT c-rate divisor is the degradation-adjusted rating, and
 /// temperature enters the lookup only through the LUT's own temperature
-/// axis — never through the divisor. `refresh_usable_capacity` scales
+/// axis -- never through the divisor. `refresh_usable_capacity` scales
 /// `battery_capacity_j` by the reversible cold-capacity derate every step,
 /// so dividing by it (the pre-alignment behavior) would apply the
-/// temperature twice through two channels — the c-rate axis and the LUT's
-/// temperature axis — inflating the c-rate ≈1.3× at 0 °C (≈1.5× at −7 °C)
+/// temperature twice through two channels -- the c-rate axis and the LUT's
+/// temperature axis -- inflating the c-rate ≈1.3× at 0 °C (≈1.5× at −7 °C)
 /// and bin-shifting every configured lookup (the same
 /// one-physical-effect-applied-once rule the sibling Battery's LUT follows
 /// through the same shared `pack_electrical::charging_lut_c_rate` home).
@@ -1014,7 +1014,7 @@ fn lut_c_rate_divisor_is_temperature_independent() {
         (power_w - 3600.0).abs() < 1e-3,
         "the LUT's c-rate axis must see the temperature-independent rating \
          (c_rate = 7200/60e6×3600 = 0.12 per hour, mid-band → half power = \
-         3.6 kW): got {power_w} kW — the divisor was the temperature-derated usable \
+         3.6 kW): got {power_w} kW -- the divisor was the temperature-derated usable \
          capacity (c_rate ≈ 0.145 → zero power), applying the reversible \
          derate twice through two channels"
     );
@@ -1022,12 +1022,12 @@ fn lut_c_rate_divisor_is_temperature_independent() {
 
 /// A checkpoint taken mid-preconditioning must restore the reactive flow
 /// the step published. The step keys the reactive computation on the
-/// *inverter leg* — the charge/export conversion only — because the pack
+/// *inverter leg* -- the charge/export conversion only -- because the pack
 /// heater is a DC-fed resistive load that is not inverter-coupled: it
 /// produces no vars and consumes no kVA headroom (the same rule the
 /// stationary Battery's step documents). The restore instead recomputes
-/// `compute_reactive_var(self.active_power_w)` over the *port total* —
-/// the heater-inclusive basis the step's own rule forbids — so an idle
+/// `compute_reactive_var(self.active_power_w)` over the *port total* --
+/// the heater-inclusive basis the step's own rule forbids -- so an idle
 /// preconditioning checkpoint (inverter leg exactly zero) that published
 /// no vars restores 2.7 kVAR of vars from nothing at the default 5 kW
 /// heater and pf 0.9.
@@ -1037,7 +1037,7 @@ fn heater_active_checkpoint_restores_the_reactive_flow_the_step_published() {
     raw.insert(KEY_INITIAL_SOC.to_string(), 1.0.into());
     // Explicit pack temperature wins the init cascade: 3 °C is above the
     // plating cutoff (charging legal) and below the 5 °C heater threshold
-    // (preconditioning active) with SOC at target — the idle-preconditioning
+    // (preconditioning active) with SOC at target -- the idle-preconditioning
     // state.
     raw.insert(KEY_BATTERY_TEMP_C.to_string(), 3.0.into());
     raw.insert(KEY_POWER_FACTOR.to_string(), 0.9.into());
@@ -1056,7 +1056,7 @@ fn heater_active_checkpoint_restores_the_reactive_flow_the_step_published() {
     let q_saved = ev.telemetry().get(tk::REACTIVE_POWER_KVAR).unwrap();
     assert_eq!(
         q_saved, 0.0,
-        "precondition: the step publishes no vars while preconditioning — \
+        "precondition: the step publishes no vars while preconditioning -- \
          the inverter leg is zero and the DC-fed heater produces none"
     );
 
@@ -1071,18 +1071,18 @@ fn heater_active_checkpoint_restores_the_reactive_flow_the_step_published() {
 
 /// The heater-draw face of the same restore-fidelity contract the v6
 /// reactive fix established: the leg/heater split of the port total is
-/// transient step state that is not derivable at restore — the identical
-/// underivable-basis argument the v6 comment makes for the reactive flow —
+/// transient step state that is not derivable at restore -- the identical
+/// underivable-basis argument the v6 comment makes for the reactive flow --
 /// so the step-published heater draw must be restored verbatim too, not
 /// zeroed. The restore currently zeroes `heater_draw_w` while restoring
 /// the heater-funded port power (`active_power_w`), the `Heating` mode,
-/// and the verbatim reactive flow — publishing a state no live step can
+/// and the verbatim reactive flow -- publishing a state no live step can
 /// produce: `classify_mode` yields `Heating` only when `heater_draw_w > 0`,
 /// so a live step always pairs the mode with a real draw, and its billing
 /// rule always decomposes the port as charge leg + heater AC-equivalent.
 /// The restored pair (mode `Heating`, port 5.56 kW, heater column 0 W,
 /// pack netting zero) is heater-funded port power with the heater column
-/// at zero — the same published-state infidelity the reactive fix removed
+/// at zero -- the same published-state infidelity the reactive fix removed
 /// for the q column.
 #[test]
 fn heater_active_checkpoint_restores_the_heater_draw_the_step_published() {
@@ -1125,17 +1125,17 @@ fn heater_active_checkpoint_restores_the_heater_draw_the_step_published() {
         "a heater-active checkpoint must restore the step-published heater \
          draw: the leg/heater split of the restored port power is not \
          derivable at restore (the same underivable-basis argument the v6 \
-         reactive restore makes), and zeroing it pairs the `Heating` mode — \
-         which `classify_mode` only ever produces with a nonzero draw — \
+         reactive restore makes), and zeroing it pairs the `Heating` mode -- \
+         which `classify_mode` only ever produces with a nonzero draw -- \
          with a zero heater column"
     );
 }
 
 /// The away-intake face of the same restore-fidelity family: the away arm's
 /// actual charge intake (`away_charge_actual_w`, published as
-/// `AWAY_CHARGE_POWER_KW` — the documented way away charging is observed)
+/// `AWAY_CHARGE_POWER_KW` -- the documented way away charging is observed)
 /// is a step-computed value whose basis (the away charge leg) is not
-/// derivable from the checkpoint — `active_power_w` is 0 in the away
+/// derivable from the checkpoint -- `active_power_w` is 0 in the away
 /// state, and nothing else checkpointed reconstructs the intake. Its
 /// discharge-side sibling (`v2l_power_w`) is checkpointed verbatim (v8)
 /// for exactly this reason; the away intake is not, so a checkpoint saved
@@ -1183,8 +1183,8 @@ fn away_charging_checkpoint_restores_the_intake_the_step_published() {
         intake_restored, intake_saved,
         "an away-charging checkpoint must restore the step-published intake: \
          its basis (the away charge leg) is not derivable from the \
-         checkpoint — the same underivable-basis criterion the v7/v8 fixes \
-         applied to the heater draw and the V2L dispatch state — and the \
+         checkpoint -- the same underivable-basis criterion the v7/v8 fixes \
+         applied to the heater draw and the V2L dispatch state -- and the \
          zero it currently publishes misreports an active away session"
     );
 }
@@ -1193,7 +1193,7 @@ fn away_charging_checkpoint_restores_the_intake_the_step_published() {
 /// transparent: the restored day anchor (`last_daily_update_day`), the
 /// restored rainflow history, and the restored degradation accumulators
 /// must drive `update_degradation`'s day-boundary update exactly as the
-/// uninterrupted run's own state does — one boundary, fed the pre-restart
+/// uninterrupted run's own state does -- one boundary, fed the pre-restart
 /// day's SOC history. Twin equivalence: two EVs stepped in lockstep across
 /// midnight, one checkpoint-restored between the steps, must end
 /// byte-identical or the restart changed the simulation.
@@ -1205,7 +1205,7 @@ fn checkpoint_restart_across_a_day_boundary_matches_the_uninterrupted_twin() {
     let mut env_post = sample_env();
     env_post.current_time = dt(2026, 1, 2, 0, 0, 0);
 
-    // Twin A: the uninterrupted run — one pre-midnight step, one
+    // Twin A: the uninterrupted run -- one pre-midnight step, one
     // post-midnight step (the second fires the day boundary).
     let mut twin_a = Ev::new(config.clone());
     twin_a.init(&config, &env_pre).unwrap();
@@ -1240,7 +1240,7 @@ fn checkpoint_restart_across_a_day_boundary_matches_the_uninterrupted_twin() {
         "a checkpoint restart across a day boundary must be transparent: \
          the restored day anchor and the restored rainflow/degradation \
          state must drive the midnight boundary exactly as the \
-         uninterrupted run's own state does — a diverging checkpoint means \
+         uninterrupted run's own state does -- a diverging checkpoint means \
          the restore changed the simulation"
     );
 }
@@ -1249,13 +1249,13 @@ fn checkpoint_restart_across_a_day_boundary_matches_the_uninterrupted_twin() {
 /// taken mid-V2L-discharge must restore the island-source availability
 /// the step published. `island_source_available` reads `v2l_active`, so
 /// a restore that leaves it false (the pre-derivation placeholder)
-/// reports no island source for the whole restore-to-first-step window —
+/// reports no island source for the whole restore-to-first-step window --
 /// a dwelling mid-outage would conclude its backup vehicle is not a
 /// source exactly when it is. The restore now derives the pair losslessly
 /// from already-checkpointed state (`v2l_active ⟺ last_mode ==
 /// Discharging`, the export being the only negative-net path; and
 /// `v2l_power_w = −active_power_w`, the port carrying the export
-/// alone) — this gate pins that derivation: no schema change to guard,
+/// alone) -- this gate pins that derivation: no schema change to guard,
 /// just the restored-state-matches-saved-state contract.
 #[test]
 fn mid_discharge_checkpoint_restores_island_source_availability() {
@@ -1305,7 +1305,7 @@ fn mid_discharge_checkpoint_restores_island_source_availability() {
     );
     assert!(
         restored.island_source_available(),
-        "a mid-discharge checkpoint must restore island-source availability — \
+        "a mid-discharge checkpoint must restore island-source availability -- \
          the dwelling's islanding reads it, and a restore window that \
          reports no source is a restored state no live step produced"
     );
@@ -1325,14 +1325,14 @@ fn mid_discharge_checkpoint_restores_island_source_availability() {
 /// The restore-fidelity contract's floor-held face: a discharge stays
 /// dispatched (negative setpoint latched, V2L enabled) with the pack at
 /// the reserve floor. `compute_discharge` returns (0, 0) at the floor,
-/// but the step still publishes `v2l_active = true` — the field keys on
+/// but the step still publishes `v2l_active = true` -- the field keys on
 /// the *dispatch* (`is_discharge`, set whenever the discharge leg
-/// exists), not the exported power — alongside a zero net rate and
+/// exists), not the exported power -- alongside a zero net rate and
 /// therefore `last_mode = Off`. The restore derives `v2l_active` from
 /// `last_mode == Discharging`, which is false here: the restored state
 /// diverges from the saved one, and `island_source_available` (which
 /// reads `v2l_active`) flips false for the restore window. Same family
-/// as the F4/F5 restore infidelities — a derivation that approximates
+/// as the F4/F5 restore infidelities -- a derivation that approximates
 /// rather than reproduces the step-published state; the faithful fix
 /// mirrors the v6/v7 pattern (checkpoint the published values verbatim),
 /// since the export flow cannot disambiguate this corner either (it is
@@ -1395,7 +1395,7 @@ fn floor_held_discharge_checkpoint_restores_the_published_v2l_state() {
 /// The charging-with-heater face of the same restore-basis defect: at a
 /// bound-binding cold session the port equals the kVA rating, so the
 /// restore's port-total basis leaves zero kVA headroom and a commanded
-/// q-setpoint the step served in full restores clamped to zero — the
+/// q-setpoint the step served in full restores clamped to zero -- the
 /// commanded var support vanishes across the checkpoint round-trip.
 #[test]
 fn commanded_vars_served_at_a_bound_binding_checkpoint_survive_restore() {
@@ -1543,22 +1543,6 @@ fn ready_by_urgency_warning_uses_home_evse_rating_and_watt_units() {
         !message.contains("kW"),
         "watt values must not be labeled kW: {message}"
     );
-}
-
-#[test]
-fn dbg_publish_value() {
-    let config = ev_config(base_raw());
-    let mut ev = Ev::new(config.clone());
-    let env = sample_env();
-    ev.init(&config, &env).unwrap();
-    let mut ports = PortSlots::default();
-    ev.step(&env, Duration::minutes(60), &mut ports).unwrap();
-    eprintln!(
-        "DBG active_power_w={} electrical_port={}",
-        ev.telemetry().get("active_power_kw").unwrap(),
-        ports.electrical.load_power_w
-    );
-    eprintln!("DBG p only");
 }
 
 /// Availability keys on delivered watts, not the commanded flag: at the

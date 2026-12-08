@@ -1127,6 +1127,9 @@ pub struct EnvironmentManager {
     /// this prefix, so the reconciliation that drops a removed panel's
     /// surface only ever touches the suffix and never an envelope surface.
     envelope_surface_count: usize,
+    /// The envelope surface IDs that are roofs. PV attachments name this
+    /// subset, not arbitrary walls, floors, windows, or other boundaries.
+    roof_surface_ids: std::collections::HashSet<u32>,
     /// The declared grid service state: the baseline voltage and both the
     /// instantaneous and nominal frequency the environment publishes when
     /// no runtime override is active. A runtime override replaces the
@@ -1409,6 +1412,13 @@ impl EnvironmentManager {
             .map(|idx| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
         let surfaces = build_surface_geometry(building)?;
         let envelope_surface_count = surfaces.len();
+        let roof_surface_ids = building
+            .boundaries
+            .iter()
+            .enumerate()
+            .filter(|(_, boundary)| boundary.boundary_type == BoundaryType::Roof)
+            .map(|(index, _)| index as u32)
+            .collect();
         // The blueprint's per-surface irradiance table: built on the
         // blueprint's first build from its surfaces and its forcing table
         // (the same functions of the same inputs the per-step computation
@@ -1499,6 +1509,7 @@ impl EnvironmentManager {
             ambient_locations: Vec::new(),
             surfaces,
             envelope_surface_count,
+            roof_surface_ids,
             unavailable_flags,
             base_grid,
             grid_override: None,
@@ -1685,6 +1696,12 @@ impl EnvironmentManager {
     ) -> Result<(), HaresError> {
         for &(surface_id, _) in attachments {
             let idx = surface_id as usize;
+            if idx < self.envelope_surface_count && !self.roof_surface_ids.contains(&surface_id) {
+                return Err(HaresError::Dwelling(format!(
+                    "PV attaches to boundary {surface_id}, which is not a roof; \
+                     roof shading requires a roof boundary"
+                )));
+            }
             let roof_area = if idx < self.envelope_surface_count {
                 self.surfaces.get(idx).map(|geometry| geometry.area_m2)
             } else {
@@ -5169,8 +5186,8 @@ mod tests {
     fn retain_pv_surfaces_keeps_an_envelope_surface_a_panel_reused() {
         let mut env = manager();
         let envelope_count = env.surface_count();
-        // A flat panel's quantised orientation id can coincide with an
-        // envelope boundary id; the registration dedups the geometry.
+        // A caller-supplied PV surface id can coincide with an envelope
+        // boundary id; the registration dedups the geometry.
         let envelope_id = env.surface_geometry()[0].surface_id;
         env.register_pv_surface(pv_surface(envelope_id)).unwrap();
         assert_eq!(env.surface_count(), envelope_count);
