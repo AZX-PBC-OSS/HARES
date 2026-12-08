@@ -155,24 +155,12 @@ mod tests {
                 "a heat pump's backup kind; the fixtures declare no backup",
             ),
             (
-                "BatteryCapacity",
-                "an EV's battery capacity; no fixture declares an EV in HPXML",
-            ),
-            (
                 "BranchPipingLoopLength",
                 "a recirculation loop's branch length; no fixture declares recirculation",
             ),
             (
-                "ChargingLevel",
-                "an EV's charging level; no fixture declares an EV in HPXML",
-            ),
-            (
                 "ElectricalPowerOutput",
                 "a generator's rated output; no fixture declares a generator",
-            ),
-            (
-                "ElectricVehicle",
-                "an EV element; no fixture declares one in HPXML",
             ),
             (
                 "FractionCoolingLoadServed",
@@ -215,10 +203,6 @@ mod tests {
             (
                 "MaxCapacity",
                 "an AutosizingLimits element's maximum; no fixture declares limits",
-            ),
-            (
-                "MaxChargingPower",
-                "an EV's maximum charging power; no fixture declares an EV in HPXML",
             ),
             (
                 "MinCapacity",
@@ -269,10 +253,6 @@ mod tests {
             (
                 "Standard",
                 "a water heater's efficiency standard; no fixture declares one",
-            ),
-            (
-                "StandbyPower",
-                "a spa's standby power; no fixture declares a spa",
             ),
             (
                 "SystemType",

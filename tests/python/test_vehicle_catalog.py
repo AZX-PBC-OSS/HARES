@@ -1,8 +1,9 @@
 """Tests for the EV vehicle catalog."""
 
 import pytest
+from conftest import make_dwelling
 
-from hares import EV, VehicleId
+from hares import EV, ChargingLevel, EvArchetypeId, VehicleId
 
 VEHICLE_IDS = EV.vehicle_catalog()
 
@@ -63,8 +64,72 @@ class TestEvCatalogFactories:
         for factory in shorthands:
             ev = factory()
             assert ev.capacity_j is not None and ev.capacity_j > 0
+            assert ev.charging_level == ChargingLevel.L2
+
+    def test_from_vehicle_exposes_l2_charging_level(self):
+        ev = EV.from_vehicle(VehicleId.tesla_model_y_lr())
+        assert ev.charging_level == ChargingLevel.L2
 
     def test_custom_ev_still_works(self):
         ev = EV("Custom", capacity_j=720000000)
         assert ev.name == "Custom"
         assert ev.capacity_j == 720000000
+
+
+class TestEvCatalogPhysicsPreservation:
+    """Catalog vehicle factories preserve catalog fuel economy and cell
+    chemistry through Dwelling.add_ev and Dwelling.add_ev_with_driver."""
+
+    @pytest.mark.parametrize(
+        ("factory", "expected_kwh_per_mi", "expected_chemistry"),
+        [
+            (EV.jeep_4xe, 0.680, "NMC"),
+            (lambda: EV.from_vehicle(VehicleId.tesla_model_y_lr()), 0.280, "NCA"),
+            (lambda: EV.by_vehicle_id("ford_mache_sr"), 0.330, "LFP"),
+            (
+                lambda: EV.from_vehicle_with_archetype(
+                    VehicleId.tesla_model_y_sr(),
+                    EvArchetypeId.daily_commuter_l2(),
+                ),
+                0.274,
+                "LFP",
+            ),
+        ],
+        ids=[
+            "jeep-4xe-shorthand",
+            "model-y-lr-from-vehicle",
+            "mache-sr-by-id",
+            "model-y-sr-archetype",
+        ],
+    )
+    def test_add_ev_preserves_catalog_fuel_economy_and_chemistry(
+        self, factory, expected_kwh_per_mi, expected_chemistry
+    ):
+        dw = make_dwelling(duration_s=60, time_res_s=60)
+        ev = factory()
+        dw.add_ev(ev)
+        result = dw.simulate()
+
+        ev_eq = next(eq for eq in dw.equipment() if eq.name == ev.name)
+        assert ev_eq.telemetry()["fuel_economy_kwh_per_mi"] == pytest.approx(
+            expected_kwh_per_mi, rel=1e-6
+        )
+
+        prov = next(p for p in result.provenance.equipment if p.name == ev.name)
+        assert prov.ocv_source is not None and expected_chemistry in prov.ocv_source
+
+    def test_add_ev_with_driver_preserves_catalog_fuel_economy_and_chemistry(self):
+        dw = make_dwelling(duration_s=60, time_res_s=60)
+        dw.add_ev_with_driver(
+            VehicleId.ford_mache_sr(),
+            EvArchetypeId.daily_commuter_l2(),
+            seed=1,
+        )
+        result = dw.simulate()
+
+        ev_name = EV.ford_mache_sr().name
+        ev_eq = next(eq for eq in dw.equipment() if eq.name == ev_name)
+        assert ev_eq.telemetry()["fuel_economy_kwh_per_mi"] == pytest.approx(0.330, rel=1e-6)
+
+        prov = next(p for p in result.provenance.equipment if p.name == ev_name)
+        assert prov.ocv_source is not None and "LFP" in prov.ocv_source

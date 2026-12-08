@@ -55,6 +55,46 @@ def _ev_power_col(df, vehicle_label: str) -> str:
     pytest.fail(f"No power column for '{vehicle_label}' in {df.columns}")
 
 
+def _hpxml_with_ev(
+    tmp_path,
+    name: str,
+    *,
+    max_charging_power_w: float,
+    capacity_kwh: float,
+):
+    """The committed base sample with one Level 2 ``ElectricVehicleCharger`` injected."""
+    from conftest import HPXML
+
+    with open(HPXML) as base:
+        xml = base.read().replace(
+            "</Systems>",
+            "<Vehicles>"
+            "<Vehicle>"
+            "<SystemIdentifier id='ev1-vehicle'/>"
+            "<VehicleType>"
+            "<BatteryElectricVehicle>"
+            "<Battery><NominalCapacity><Units>kWh</Units>"
+            f"<Value>{capacity_kwh}</Value></NominalCapacity></Battery>"
+            "<ConnectedCharger idref='ev1'/>"
+            "</BatteryElectricVehicle>"
+            "</VehicleType>"
+            "</Vehicle>"
+            "</Vehicles>"
+            "<ElectricVehicleChargers>"
+            "<ElectricVehicleCharger>"
+            "<SystemIdentifier id='ev1'/>"
+            "<ChargingLevel>2</ChargingLevel>"
+            f"<ChargingPower>{max_charging_power_w}</ChargingPower>"
+            "</ElectricVehicleCharger>"
+            "</ElectricVehicleChargers>"
+            "</Systems>",
+        )
+    assert "ElectricVehicleCharger" in xml, "injection point </Systems> not found"
+    path = tmp_path / f"{name}.xml"
+    path.write_text(xml)
+    return path
+
+
 class TestArchetypeTariffIntegration:
 
     def test_ev_with_tariff_produces_nonempty_billing(self):
@@ -307,7 +347,7 @@ class TestChargingLoadProfile:
         )
 
     def test_l1_charge_power_realistic(self):
-        """L1 charging should be in the 1.0-1.8 kW range (120V/12-15A)."""
+        """An L1 archetype charges within its preset's 1.8 kW EVSE limit."""
         from hares import EvArchetypeId, VehicleId
 
         dw = make_dwelling(
@@ -329,10 +369,45 @@ class TestChargingLoadProfile:
         max_power = charging[col].max()
 
         assert isinstance(max_power, (int, float)) and max_power <= 1.9, (
-            f"L1 max power {max_power:.2f} kW exceeds L1 limit (~1.8 kW)"
+            f"L1 max power {max_power:.2f} kW exceeds the archetype's 1.8 kW EVSE limit"
         )
         assert isinstance(median_power, (int, float)) and median_power >= 0.5, (
-            f"L1 median power {median_power:.2f} kW too low -- L1 should draw ~1.4 kW"
+            f"L1 median power {median_power:.2f} kW too low -- the archetype's "
+            "EVSE limit is 1.8 kW"
+        )
+
+    @pytest.mark.parametrize(
+        ("max_charging_power_w", "expected_kw"),
+        [(None, 1.8), (3680.0, 3.68)],
+        ids=["default-1800w", "override-3680w"],
+    )
+    def test_l1_archetype_add_ev_charges_at_exact_evse_limit(
+        self, max_charging_power_w, expected_kw
+    ):
+        """An L1 archetype EV attached through add_ev charges at exactly the
+        archetype's EVSE ceiling (its 1,800 W default, or an explicit
+        override) and never above it."""
+        from hares import EV, EvArchetypeId, VehicleId
+
+        dw = make_dwelling(
+            duration_s=3 * 86400, time_res_s=900, seed=42, verbosity=1
+        )
+        dw.initialize()
+        dw.add_ev(
+            EV.from_vehicle_with_archetype(
+                VehicleId.tesla_model_y_lr(),
+                EvArchetypeId.daily_commuter_l1(),
+                max_charging_power_w=max_charging_power_w,
+            )
+        )
+        df = dw.simulate().reports[0].table()
+        col = _ev_power_col(df, "Tesla Model Y LR AWD")
+        charging = df.filter(pl.col(col) > 0.1)
+
+        assert charging.height > 0, "the L1 commuter must charge within three days"
+        max_power = _scalar(charging[col].max(), "max L1 EV power")
+        assert max_power == pytest.approx(expected_kw, rel=1e-9), (
+            f"L1 EV power {max_power:.4f} kW must equal the {expected_kw} kW ceiling"
         )
 
 
@@ -346,25 +421,13 @@ class TestHpxmlDeclaredEv:
     """
 
     def test_hpxml_declared_ev_default_strategy_charges(self, tmp_path):
-        from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+        from conftest import HARES_DEFAULTS, SCHEDULE, WEATHER
 
         from hares import Dwelling
 
-        xml = open(HPXML).read().replace(
-            "</Systems>",
-            "<ElectricVehicles>"
-            "<ElectricVehicle>"
-            "<SystemIdentifier id='ev1'/>"
-            "<ChargingLevel>Level 2</ChargingLevel>"
-            "<MaxChargingPower>7.2</MaxChargingPower>"
-            "<BatteryCapacity><Value>60</Value><Units>kWh</Units></BatteryCapacity>"
-            "</ElectricVehicle>"
-            "</ElectricVehicles>"
-            "</Systems>",
+        hpxml_path = _hpxml_with_ev(
+            tmp_path, "with_ev", max_charging_power_w=7200.0, capacity_kwh=60
         )
-        assert "ElectricVehicle" in xml, "injection point </Systems> not found"
-        hpxml_path = tmp_path / "with_ev.xml"
-        hpxml_path.write_text(xml)
 
         dw = Dwelling.from_hpxml(
             str(hpxml_path),
@@ -389,6 +452,50 @@ class TestHpxmlDeclaredEv:
             f"HPXML-declared default-strategy EV must charge over 3 days "
             f"(got {charge_kwh:.1f} kWh); a flat column means no driver actor "
             "was attached at construction to simulate driving"
+        )
+
+    def test_hpxml_22kw_ev_charges_at_declared_rating(self, tmp_path):
+        """A 22 kW HPXML ElectricVehicleCharger reaches the physics unclamped.
+
+        The unified AC contract honors every valid rating within the
+        43,650 W envelope; the retired contract clamped L2 to 11.5 kW, so
+        a 22.0 kW peak through the Python entry point proves the HPXML
+        resolver, the assembly, and the charging physics share one
+        envelope with no silent rewriting in between.
+        """
+        from conftest import HARES_DEFAULTS, SCHEDULE, WEATHER
+
+        from hares import Dwelling
+
+        hpxml_path = _hpxml_with_ev(
+            tmp_path, "with_ev_22kw", max_charging_power_w=22000.0, capacity_kwh=75
+        )
+
+        dw = Dwelling.from_hpxml(
+            str(hpxml_path),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            # A summer start keeps the pack above the plating cutoff, so
+            # the peak draw is the EVSE rating itself, not a heater leg.
+            config=SimulationConfig(
+                start_time="2019-07-01T00:00:00",
+                duration=3 * 86400,
+                time_res=900,
+                master_seed=42,
+                reports=_frame_report(1),
+            ),
+        )
+        dw.initialize()
+        df = dw.simulate().reports[0].table()
+
+        col = _ev_power_col(df, "EV")
+        peak_kw = _scalar(df[col].max(), "peak EV power")
+        assert peak_kw == pytest.approx(22.0, rel=1e-9), (
+            f"the 22 kW HPXML EV must charge at its declared rating "
+            f"(peak {peak_kw:.2f} kW); a lower peak means the rating was "
+            "rewritten between the resolver and the physics"
         )
 
 
@@ -606,15 +713,12 @@ class TestDefaultStrategyEv:
         """set_electric_tariff called mid-run, while the EV is away on its
         trip, evicts the auto-registered driver and rebuilds a fresh one.
 
-        A fresh EvDriverActor is born believing it is home and plugged in
-        (phase=HomePluggedIn, no day event) while the equipment is actually
-        Disconnected mid-depletion: the in-flight trip's remaining energy is
-        abandoned, and the only code path that ever re-plugs the vehicle is
-        a later day's full depart -> drive -> arrive cycle. This pins the
-        survival invariants after the rebuild: exactly one driver, the
-        vehicle keeps driving (SOC moves), and it actually recharges (SOC
-        gains > 2% within some 24h window). A frozen SOC or a never-charging
-        EV is the stranded-vehicle failure shape.
+        The rebuilt driver must take over the prior driver's decision and RNG
+        state while the equipment is Disconnected mid-depletion. This pins the
+        survival invariants after the rebuild: exactly one driver, the vehicle
+        keeps driving (SOC moves), and it actually recharges (SOC gains > 2%
+        within some 24h window). A frozen SOC or a never-charging EV is the
+        stranded-vehicle failure shape.
         """
         from hares import EV
 
@@ -652,11 +756,10 @@ class TestDefaultStrategyEv:
 
         assert drops >= 2, (
             "setup failed: never caught the EV mid-trip (two consecutive "
-            f"SOC drops) within {total_steps} steps; the attack is vacuous"
+            f"SOC drops) within {total_steps} steps; the check is vacuous"
         )
 
-        # Mid-trip: evicts EvDriver:EV1 and rebuilds a fresh driver whose
-        # internal state disagrees with the equipment's actual state.
+        # Mid-trip: rebuild EvDriver:EV1 while the equipment is disconnected.
         dw.set_electric_tariff(tariff)
 
         dw.step()
@@ -692,24 +795,23 @@ class TestDefaultStrategyEv:
         )
         assert best_gain > 0.02, (
             f"EV must recharge after the mid-trip rebuild (best 24h-window "
-            f"SOC gain {best_gain:.3f}); no gain means the fresh driver, "
-            "which assumes home-and-plugged-in, never re-plugged the "
-            "vehicle on a later arrival"
+            f"SOC gain {best_gain:.3f}); no gain means the rebuilt driver "
+            "failed to take over the trip or never re-plugged the vehicle "
+            "on a later arrival"
         )
 
     def test_set_tariff_mid_trip_does_not_amputate_in_flight_trip(self):
         """Setting a tariff mid-trip must not silently cancel the rest of
         the in-flight trip.
 
-        The eviction + rebuild in auto_register_actors replaces the
-        driver with a fresh actor that has no knowledge of the trip in
-        flight; the remaining drive energy of that trip is never
-        dispatched. With an Immediate strategy a flat tariff changes no
-        charging decision, so an identical control dwelling that never
-        sets the tariff must follow the *same* SOC trajectory: any
-        divergence after the tariff call is the amputated trip, not
-        tariff effects. Both runs share one seed, so the schedules are
-        identical and the trajectories are comparable step-for-step.
+        The actor rebuild must take over the prior driver's decision and
+        RNG state so the remaining drive energy is still dispatched. With
+        an Immediate strategy a flat tariff changes no charging decision,
+        so an identical control dwelling that never sets the tariff must
+        follow the *same* SOC trajectory: any divergence after the tariff
+        call is the amputated trip, not tariff effects. Both runs share one
+        seed, so the schedules are identical and the trajectories are
+        comparable step-for-step.
         """
         from hares import EV
 
@@ -724,11 +826,11 @@ class TestDefaultStrategyEv:
             socs = []
             prev = None
             drops = 0
-            armed = False
+            tariff_pending = set_tariff_mid_trip
             for _ in range(3 * 96):
-                if set_tariff_mid_trip and armed and drops >= 2:
+                if tariff_pending and drops >= 2:
                     dw.set_electric_tariff(tariff)
-                    armed = False
+                    tariff_pending = False
                 dw.step()
                 tel = dw.telemetry().equipment()
                 idx = tel["names"].index("EV1")
@@ -737,17 +839,18 @@ class TestDefaultStrategyEv:
                 if prev is not None:
                     drops = drops + 1 if soc < prev - 0.005 else 0
                 prev = soc
+            assert not tariff_pending, "the tariff run must attach its tariff mid-trip"
             return socs
 
         control = run(set_tariff_mid_trip=False)
-        attack = run(set_tariff_mid_trip=True)
-        assert len(control) == len(attack) == 3 * 96, (
+        with_tariff = run(set_tariff_mid_trip=True)
+        assert len(control) == len(with_tariff) == 3 * 96, (
             f"both runs must record every step (got {len(control)} vs "
-            f"{len(attack)}); the comparison is meaningless otherwise"
+            f"{len(with_tariff)}); the comparison is meaningless otherwise"
         )
 
-        worst = max(abs(a - c) for a, c in zip(attack, control, strict=True))
-        assert worst < 0.05, (
+        worst = max(abs(a - c) for a, c in zip(with_tariff, control, strict=True))
+        assert worst == 0.0, (
             f"mid-trip tariff diverged the EV's SOC trajectory from the "
             f"no-tariff control by {worst:.3f} SOC; an Immediate strategy "
             "ignores prices, so the divergence is the in-flight trip being "
@@ -804,15 +907,13 @@ class TestDefaultStrategyEv:
         """Re-adding the same vehicle after remove_equipment must not
         double-drive it.
 
-        remove_equipment leaves the manually attached driver orphaned
-        (it only removes equipment), and add_actor has no duplicate-name
-        guard, so a second add_ev_with_driver for the same vehicle
-        attaches a second same-named driver. Telemetry is name-keyed and
-        cannot distinguish one driver from two, so the observable is
-        energy: the re-added vehicle's charging over 3 days must be
-        comparable to a single-add control dwelling -- roughly twice the
-        control means two drivers are depleting (and recharging) one
-        vehicle, and near zero means the re-added vehicle lost its driver.
+        Re-registration must leave exactly one driver bound to the new
+        equipment. Telemetry is name-keyed and cannot distinguish one driver
+        from two, so the observable is energy: the re-added vehicle's charging
+        over 3 days must be comparable to a single-add control dwelling.
+        Roughly twice the control means two drivers are depleting (and
+        recharging) one vehicle, and near zero means the re-added vehicle lost
+        its driver.
         """
         from hares import EvArchetypeId, VehicleId
 

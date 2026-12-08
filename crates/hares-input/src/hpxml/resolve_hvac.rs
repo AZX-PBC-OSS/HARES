@@ -420,7 +420,8 @@ fn compute_duct_config(
                 system_id: duct_params.zone_type.clone().unwrap_or_default(),
                 value_received: other.to_string(),
                 reason: "unrecognized duct zone type for the ASHRAE 152 duct DSE \
-                         calculation; no default zone model may be substituted",
+                         calculation; no default zone model may be substituted"
+                    .into(),
             });
         }
     };
@@ -589,7 +590,9 @@ fn afue_from_params(
             system_kind,
             system_id: name.to_string(),
             value_received: format!("{value}"),
-            reason: "AFUE must be in [0.0, 1.0]; AFUE > 1.0 violates the Second Law of Thermodynamics",
+            reason:
+                "AFUE must be in [0.0, 1.0]; AFUE > 1.0 violates the Second Law of Thermodynamics"
+                    .into(),
         });
     }
     Ok(value)
@@ -626,7 +629,8 @@ fn resistance_efficiency_from_params(
             system_id: name.to_string(),
             value_received: format!("{value}"),
             reason: "Electric resistance efficiency must be in range (0.0, 1.0]; \
-                     value 1.0 (100%) is the conventional choice",
+                     value 1.0 (100%) is the conventional choice"
+                .into(),
         });
     }
     Ok(value)
@@ -2470,7 +2474,8 @@ pub(super) fn resolve_hvac(
                     value_received: system_type.clone(),
                     reason: "unsupported cooling system type; no equipment class \
                              exists for it and a skipped system would silently leave \
-                             the home without its cooling equipment",
+                             the home without its cooling equipment"
+                        .into(),
                 });
             }
         };
@@ -3210,7 +3215,8 @@ fn insert_efficiency_params(
             system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
             value_received: EfficiencyMetric::Ceer.unit_label().to_string(),
             reason: "CEER applies only to room air conditioners; central and \
-                     mini-split equipment must state SEER, EER, kW/ton, or COP",
+                     mini-split equipment must state SEER, EER, kW/ton, or COP"
+                .into(),
         });
     }
 
@@ -3248,7 +3254,7 @@ fn insert_efficiency_params(
                         system_kind: system.kind.label(),
                         system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
                         value_received: format!("{value} kW/ton"),
-                        reason: "kW/ton efficiency must be finite and greater than 0",
+                        reason: "kW/ton efficiency must be finite and greater than 0".into(),
                     });
                 }
                 kw_per_ton = Some(12.0 / value);
@@ -3363,7 +3369,7 @@ fn insert_backup_eir(
                 system_kind: system.kind.label(),
                 system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
                 value_received: rating.metric.unit_label().to_string(),
-                reason: "backup heating efficiency must be Percent, AFUE, or COP",
+                reason: "backup heating efficiency must be Percent, AFUE, or COP".into(),
             });
         }
     };
@@ -3373,7 +3379,7 @@ fn insert_backup_eir(
             system_kind: system.kind.label(),
             system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
             value_received: format!("{}", rating.value),
-            reason: "backup heating efficiency must be positive before inversion to EIR",
+            reason: "backup heating efficiency must be positive before inversion to EIR".into(),
         });
     }
     params.insert("backup_eir".to_string(), json!(1.0 / efficiency));
@@ -3465,7 +3471,8 @@ fn parse_compressor_type(
                 system_kind,
                 system_id: system_id.to_string(),
                 value_received: raw.to_string(),
-                reason: "CompressorType must be one of: single stage, two stage, variable speed",
+                reason: "CompressorType must be one of: single stage, two stage, variable speed"
+                    .into(),
             })
         }
     }

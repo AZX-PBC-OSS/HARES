@@ -1492,6 +1492,12 @@ class EV:
     @property
     def max_charging_power_w(self) -> float | None: ...
     @property
+    def charging_level(self) -> ChargingLevel | None: ...
+    @property
+    def l1_current_a(self) -> float | None: ...
+    @property
+    def l1_voltage_v(self) -> float | None: ...
+    @property
     def initial_soc(self) -> float | None: ...
     @property
     def initial_connection_state(self) -> EvConnectionState | None: ...
@@ -1519,12 +1525,19 @@ class EV:
     def n_parallel(self) -> int | None: ...
     @property
     def cell_resistance_ohm(self) -> float | None: ...
+    @property
+    def chemistry(self) -> BatteryChemistry | None: ...
+    @property
+    def fuel_economy_j_per_m(self) -> float | None: ...
     def __init__(
         self,
         name: str,
         *,
         capacity_j: float | None = ...,
         max_charging_power_w: float | None = ...,
+        charging_level: ChargingLevel | None = ...,
+        l1_current_a: float | None = ...,
+        l1_voltage_v: float | None = ...,
         initial_soc: float | None = ...,
         initial_connection_state: EvConnectionState | None = ...,
         power_factor: float | None = ...,
@@ -1539,6 +1552,8 @@ class EV:
         n_series: int | None = ...,
         n_parallel: int | None = ...,
         cell_resistance_ohm: float | None = ...,
+        chemistry: BatteryChemistry | None = ...,
+        fuel_economy_j_per_m: float | None = ...,
         charging_curve_lut: str | dict[str, Any] | None = ...,
         der_1547: dict[str, Any] | None = ...,
     ) -> None: ...
@@ -1548,6 +1563,8 @@ class EV:
     def from_vehicle_with_archetype(
         vehicle_id: VehicleId,
         archetype_id: EvArchetypeId,
+        *,
+        max_charging_power_w: float | None = ...,
     ) -> EV: ...
     @staticmethod
     def by_vehicle_id(id: str) -> EV: ...
@@ -3624,7 +3641,9 @@ class Dwelling:
         an IdealThermostat targeting it, is removed with it, and the removal
         is reported in `take_warnings()`: its control no longer applies."""
         ...
-    def replace_equipment(self, name: str, equipment: Battery | PV | EV) -> None: ...
+    def replace_equipment(
+        self, name: str, equipment: Battery | PV | EV | ProtocolBridge
+    ) -> None: ...
     def update_equipment(
         self,
         name: str,

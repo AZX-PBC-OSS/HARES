@@ -121,6 +121,50 @@ class TestBatteryInterface:
 
 
 # ---------------------------------------------------------------------------
+# Spot-check: EV interface
+# ---------------------------------------------------------------------------
+
+
+class TestEvInterface:
+    def test_charging_fields_default_to_none(self) -> None:
+        ev = hares.EV(name="ev", capacity_j=270000000)
+        assert ev.charging_level is None
+        assert ev.l1_current_a is None
+        assert ev.l1_voltage_v is None
+
+    def test_charging_fields_round_trip_when_provided(self) -> None:
+        ev = hares.EV(
+            name="ev",
+            capacity_j=270000000,
+            charging_level=hares.ChargingLevel.L1,
+            l1_current_a=16.0,
+            l1_voltage_v=230.0,
+        )
+        assert ev.charging_level == hares.ChargingLevel.L1
+        assert ev.l1_current_a == 16.0
+        assert ev.l1_voltage_v == 230.0
+
+    def test_chemistry_and_fuel_economy_round_trip_when_provided(self) -> None:
+        ev = hares.EV(
+            name="ev",
+            capacity_j=270000000,
+            chemistry=hares.BatteryChemistry.lfp(),
+            fuel_economy_j_per_m=671.08,
+        )
+        assert ev.chemistry == hares.BatteryChemistry.lfp()
+        assert ev.fuel_economy_j_per_m == 671.08
+
+    def test_from_vehicle_with_archetype_accepts_power_override(self) -> None:
+        ev = hares.EV.from_vehicle_with_archetype(
+            hares.VehicleId.tesla_model_y_lr(),
+            hares.EvArchetypeId.daily_commuter_l1(),
+            max_charging_power_w=3680.0,
+        )
+        assert ev.max_charging_power_w == 3680.0
+        assert ev.charging_level == hares.ChargingLevel.L1
+
+
+# ---------------------------------------------------------------------------
 # Spot-check: ControlSignal interface
 # ---------------------------------------------------------------------------
 

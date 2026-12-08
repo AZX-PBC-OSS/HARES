@@ -1,13 +1,27 @@
 """Tests for equipment mutation API -- add, remove, replace, update equipment at runtime."""
 
 import pytest
-from conftest import make_dwelling
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
 
 
 def _make_dwelling():
     dw = make_dwelling(duration_s=3600, time_res_s=60)
     dw.initialize()
     return dw
+
+
+def _zero_solar_override(surface_ids, n_steps=3):
+    import numpy as np
+
+    return {
+        int(sid): {
+            "direct": np.zeros(n_steps),
+            "diffuse": np.zeros(n_steps),
+            "reflected": np.zeros(n_steps),
+            "aoi": np.zeros(n_steps),
+        }
+        for sid in surface_ids
+    }
 
 
 class TestAddEquipment:
@@ -184,6 +198,132 @@ class TestAddEquipment:
         )
 
 
+class TestAddEvChargingConfiguration:
+    """The EV charging level, L1 circuit, and power ceiling reach the charging
+    physics through ``Dwelling.add_ev``, and invalid configs fail closed."""
+
+    @staticmethod
+    def _first_step_power(dw, name):
+        dw.step()
+        tel = dw.telemetry().equipment()
+        return tel["power_w"][tel["names"].index(name)]
+
+    @pytest.mark.parametrize("power_w", [15000.0, 2300.0])
+    def test_charges_at_exact_configured_power(self, power_w):
+        from hares import EV
+
+        dw = _make_dwelling()
+        # Warm pack and low SOC: the first step draws the configured EVSE
+        # ceiling rather than being bounded by the cold-start heater or the
+        # taper toward the target.
+        dw.add_ev(
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=power_w,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        assert self._first_step_power(dw, "TestEV") == pytest.approx(power_w, rel=1e-9)
+
+    def test_l1_circuit_reaches_charging_physics(self):
+        from hares import EV, ChargingLevel
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "L1EV",
+                capacity_j=270000000,
+                charging_level=ChargingLevel.L1,
+                l1_current_a=16.0,
+                l1_voltage_v=230.0,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        # The 16 A x 230 V = 3,680 W circuit governs the L1 session.
+        assert self._first_step_power(dw, "L1EV") == pytest.approx(3680.0, rel=1e-9)
+
+    @pytest.mark.parametrize("capacity_j", [144_000_000.0, 270_000_000.0])
+    def test_l1_omitted_power_defaults_to_l1_not_l2(self, capacity_j):
+        from hares import EV, ChargingLevel
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "DefaultL1EV",
+                capacity_j=capacity_j,
+                charging_level=ChargingLevel.L1,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        # Plain L1 without explicit power or circuit defaults to the 1,800 W
+        # L1 preset rating rather than an L2 size-tier default (7,200/11,500 W).
+        assert self._first_step_power(dw, "DefaultL1EV") == pytest.approx(1800.0, rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ("current_a", "voltage_v", "field"),
+        [
+            (-1.0, 120.0, "l1_current_a"),
+            (16.0, float("nan"), "l1_voltage_v"),
+            (200.0, 230.0, "l1_current_a"),
+        ],
+        ids=["negative-current", "non-finite-voltage", "above-ac-envelope"],
+    )
+    def test_invalid_l1_circuit_with_omitted_power_reports_circuit_error(
+        self, current_a, voltage_v, field
+    ):
+        from hares import EV, ChargingLevel
+
+        dw = _make_dwelling()
+        with pytest.raises(ValueError, match=field):
+            dw.add_ev(
+                EV(
+                    "InvalidL1EV",
+                    capacity_j=270000000,
+                    charging_level=ChargingLevel.L1,
+                    l1_current_a=current_a,
+                    l1_voltage_v=voltage_v,
+                )
+            )
+
+    def test_rejects_power_above_ac_envelope(self):
+        from hares import EV
+        from hares._hares import HaresEquipmentError
+
+        dw = _make_dwelling()
+        with pytest.raises(HaresEquipmentError, match="max_charging_power_w"):
+            dw.add_ev(EV("TestEV", capacity_j=270000000, max_charging_power_w=50000.0))
+
+    @pytest.mark.parametrize(
+        "fuel_economy_j_per_m",
+        [0.0, -1.0, float("nan"), float("inf"), float("-inf")],
+        ids=["zero", "negative", "nan", "infinite", "negative-infinite"],
+    )
+    def test_rejects_invalid_fuel_economy(self, fuel_economy_j_per_m):
+        from hares import EV
+
+        dw = _make_dwelling()
+        with pytest.raises(ValueError, match="fuel_economy_j_per_m"):
+            dw.add_ev(
+                EV(
+                    "TestEV",
+                    capacity_j=270000000,
+                    fuel_economy_j_per_m=fuel_economy_j_per_m,
+                )
+            )
+
+    def test_rejects_l1_current_without_voltage(self):
+        from hares import EV
+        from hares._hares import HaresEquipmentError
+
+        dw = _make_dwelling()
+        with pytest.raises(HaresEquipmentError, match="l1_voltage_v"):
+            dw.add_ev(EV("TestEV", capacity_j=270000000, l1_current_a=16.0))
+
+
 class TestRemoveEquipment:
     def test_remove_added_equipment(self):
         from hares import Battery
@@ -219,6 +359,97 @@ class TestRemoveEquipment:
         assert "TestBat" not in tel["names"], (
             "Removed battery should not appear in equipment telemetry"
         )
+
+    def test_removing_pv_releases_its_surface(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope_surfaces = set(dw.surface_ids())
+        dw.add_pv(PV("TestPV", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        assert len(set(dw.surface_ids()) - envelope_surfaces) == 1
+
+        dw.remove_equipment("TestPV")
+
+        assert set(dw.surface_ids()) == envelope_surfaces
+
+    def test_removing_one_of_two_shared_orientation_panels_keeps_its_surface(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope_surfaces = set(dw.surface_ids())
+        dw.add_pv(PV("RoofA", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        dw.add_pv(PV("RoofB", capacity_w=4000, tilt=30.0, azimuth=180.0))
+        shared = set(dw.surface_ids()) - envelope_surfaces
+        assert len(shared) == 1
+
+        dw.remove_equipment("RoofA")
+
+        # RoofB still reads the shared orientation surface.
+        assert set(dw.surface_ids()) - envelope_surfaces == shared
+
+    def test_clear_equipment_releases_pv_surfaces(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope_surfaces = set(dw.surface_ids())
+        dw.add_pv(PV("RoofA", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        dw.add_pv(PV("RoofB", capacity_w=4000, tilt=45.0, azimuth=90.0))
+        assert len(set(dw.surface_ids()) - envelope_surfaces) == 2
+
+        dw.clear_equipment()
+
+        assert set(dw.surface_ids()) == envelope_surfaces
+
+    def test_removing_pv_preserves_surviving_array_output(self):
+        """The remaining array reads its own irradiance after cleanup."""
+        from pathlib import Path
+
+        from hares import Dwelling, DwellingBlueprint, SimulationConfig
+
+        hpxml = str(Path(HPXML).with_name("base-pv.xml"))
+
+        def config():
+            return SimulationConfig(
+                start_time="2019-07-01T12:00:00",
+                duration=120,
+                time_res=60,
+                master_seed=0,
+            )
+
+        changed = Dwelling.from_hpxml(
+            hpxml,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        changed.initialize()
+        changed.remove_equipment("PV #1")
+
+        blueprint = DwellingBlueprint.from_hpxml(
+            hpxml,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        blueprint.remove_equipment("PV #1")
+        control = blueprint.build()
+        control.initialize()
+
+        changed.step()
+        control.step()
+        changed_telemetry = changed.telemetry().equipment()
+        control_telemetry = control.telemetry().equipment()
+        changed_power = changed_telemetry["power_w"][
+            changed_telemetry["names"].index("PV #2")
+        ]
+        control_power = control_telemetry["power_w"][
+            control_telemetry["names"].index("PV #2")
+        ]
+        assert changed_power == pytest.approx(control_power, rel=1e-9)
 
 
 class TestReplaceEquipment:
@@ -273,6 +504,274 @@ class TestReplaceEquipment:
         assert not math.isnan(tel["soc"][idx]), (
             "Replaced battery SOC should not be NaN"
         )
+
+    def test_replacement_battery_uses_its_configuration(self):
+        from hares import Battery, ControlSignal
+
+        # Summer noon: the pack is warm enough that its configured 10 kW
+        # charge rating, not the cold-start derate, sets the ceiling.
+        dw = make_dwelling(
+            duration_s=3600,
+            time_res_s=60,
+            start_time="2019-07-01T12:00:00",
+        )
+        dw.add_battery(Battery("TestBat", capacity_j=36000000))
+        dw.replace_equipment(
+            "TestBat",
+            Battery(
+                "TestBat",
+                capacity_j=72000000,
+                max_charge_w=10000,
+                max_discharge_w=10000,
+                initial_soc=0.2,
+                standby_power_w=0.0,
+            ),
+        )
+        dw.apply_control("TestBat", ControlSignal.power_setpoint(active_power_w=10000))
+
+        dw.step()
+
+        tel = dw.telemetry().equipment()
+        assert tel["power_w"][tel["names"].index("TestBat")] == pytest.approx(10000)
+
+    def test_replacement_battery_preserves_configured_luts(self):
+        from hares import Battery, LutType
+
+        dw = _make_dwelling()
+        dw.add_battery(Battery("TestBat", capacity_j=36000000))
+        dw.replace_equipment(
+            "TestBat",
+            Battery(
+                "TestBat",
+                capacity_j=36000000,
+                ocv_table=[(0.0, 2.8), (0.5, 3.3), (1.0, 3.6)],
+                uneg_table=[(0.0, 1.2), (0.5, 0.12), (1.0, 0.08)],
+            ),
+        )
+
+        assert dw.has_equipment_lut("TestBat", LutType.Ocv)
+        assert dw.has_equipment_lut("TestBat", LutType.UNeg)
+
+    def test_replacement_pv_uses_its_configuration(self):
+        from hares import PV
+
+        dw = make_dwelling(
+            duration_s=3600,
+            time_res_s=60,
+            start_time="2019-01-01T12:00:00",
+        )
+        dw.add_pv(PV("TestPV", capacity_w=1000, tilt=30.0, azimuth=180.0))
+        dw.replace_equipment(
+            "TestPV",
+            PV("TestPV", capacity_w=5000, tilt=30.0, azimuth=180.0),
+        )
+
+        dw.step()
+
+        tel = dw.telemetry().equipment()
+        power_w = tel["power_w"][tel["names"].index("TestPV")]
+        # The old 1 kW panel cannot produce this much power; the configured
+        # 5 kW replacement can at solar noon.
+        assert power_w < -1000.0
+
+    def test_rejected_pv_replacement_registers_no_surface(self):
+        from hares import PV
+        from hares._hares import HaresConfigError
+
+        dw = _make_dwelling()
+        dw.add_pv(PV("TestPV", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        surfaces = dw.surface_ids()
+
+        # A replacement the dwelling refuses (here, a missing target) leaves
+        # the registered irradiance surfaces unchanged even though the new
+        # panel was built and initialized.
+        with pytest.raises(HaresConfigError, match="not found"):
+            dw.replace_equipment(
+                "No Such PV",
+                PV("TestPV", capacity_w=5000, tilt=45.0, azimuth=90.0),
+            )
+
+        assert dw.surface_ids() == surfaces
+
+    def test_pv_replacement_releases_superseded_surface(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope_surfaces = set(dw.surface_ids())
+        dw.add_pv(PV("TestPV", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        old_pv_surfaces = set(dw.surface_ids()) - envelope_surfaces
+        assert len(old_pv_surfaces) == 1
+
+        dw.replace_equipment(
+            "TestPV",
+            PV("TestPV", capacity_w=5000, tilt=45.0, azimuth=90.0),
+        )
+
+        new_surfaces = set(dw.surface_ids())
+        new_pv_surfaces = new_surfaces - envelope_surfaces
+        assert len(new_pv_surfaces) == 1
+        assert new_pv_surfaces != old_pv_surfaces
+
+    def test_replacement_override_need_not_carry_the_superseded_surface(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope_surfaces = set(dw.surface_ids())
+        dw.add_pv(PV("TestPV", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        superseded = set(dw.surface_ids()) - envelope_surfaces
+        dw.replace_equipment(
+            "TestPV",
+            PV("TestPV", capacity_w=5000, tilt=45.0, azimuth=90.0),
+        )
+        live = set(dw.surface_ids()) - envelope_surfaces
+
+        # An override carrying only the live surfaces (the envelope plus the
+        # replacement's orientation) is accepted: the superseded orientation
+        # is no longer required, so a removed panel does not widen the
+        # override contract.
+        dw.set_solar_override(
+            _zero_solar_override((envelope_surfaces | live) - superseded)
+        )
+
+        assert dw.has_solar_override()
+
+    def test_pv_replacement_rejected_when_active_override_lacks_new_surface(self):
+        from hares import PV
+        from hares._hares import HaresConfigError
+
+        dw = _make_dwelling()
+        dw.add_pv(PV("TestPV", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        surfaces = dw.surface_ids()
+        dw.set_solar_override(_zero_solar_override(surfaces))
+
+        with pytest.raises(HaresConfigError, match="PV surface"):
+            dw.replace_equipment(
+                "TestPV",
+                PV("TestPV", capacity_w=5000, tilt=45.0, azimuth=90.0),
+            )
+
+        assert dw.surface_ids() == surfaces
+        assert dw.equipment_names().count("TestPV") == 1
+        dw.step()
+
+    def test_replacement_protocol_bridge_uses_its_handlers(self):
+        from hares import EV, ControlSignal, ProtocolBridge
+
+        dw = _make_dwelling()
+        dw.add_protocol_bridge(ProtocolBridge("Bridge"))
+        dw.add_ev(
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        dw.replace_equipment("Bridge", ProtocolBridge("Bridge", json_handlers=[17]))
+        payload = (
+            b'[{"target":"TestEV","signal":{"PowerSetpoint":'
+            b'{"active_power_w":1234.0,"reactive_power_var":null}}}]'
+        )
+
+        dw.apply_control("Bridge", ControlSignal.protocol_native(17, payload))
+        dw.step()
+
+        tel = dw.telemetry().equipment()
+        assert tel["power_w"][tel["names"].index("TestEV")] == pytest.approx(1234.0)
+
+    def test_replacement_ev_uses_its_l1_circuit_configuration(self):
+        from hares import EV, ChargingLevel
+
+        dw = _make_dwelling()
+        dw.add_ev(EV("TestEV", capacity_j=270000000, max_charging_power_w=7200))
+        dw.replace_equipment(
+            "TestEV",
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                charging_level=ChargingLevel.L1,
+                l1_current_a=16.0,
+                l1_voltage_v=230.0,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            ),
+        )
+
+        dw.step()
+        tel = dw.telemetry().equipment()
+        idx = tel["names"].index("TestEV")
+        assert tel["power_w"][idx] == pytest.approx(3680.0, rel=1e-9)
+
+    def test_replacement_ev_preserves_and_uses_configured_charging_curve_lut(self):
+        import numpy as np
+
+        from hares import EV, LutType
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+        # A charging curve that halves the configured ceiling at every SOC
+        # and temperature: if the replacement loses the LUT, the pack charges
+        # at the full 7200 W instead of 3600 W.
+        lut = {
+            "soc_grid": np.array([0.0, 0.5, 1.0]),
+            "temp_grid": np.array([0.0, 40.0]),
+            "crate_grid": np.array([1.0]),
+            "soh_grid": np.array([1.0]),
+            "lut": np.full((3, 2, 1, 1), 0.5, dtype=np.float32),
+        }
+        dw.replace_equipment(
+            "TestEV",
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+                charging_curve_lut=lut,
+            ),
+        )
+
+        assert dw.has_equipment_lut("TestEV", LutType.ChargingCurve)
+
+        dw.step()
+        tel = dw.telemetry().equipment()
+        idx = tel["names"].index("TestEV")
+        assert tel["power_w"][idx] == pytest.approx(3600.0, rel=1e-6)
+
+    def test_invalid_ev_replacement_leaves_the_original_unchanged(self):
+        from hares import EV
+        from hares._hares import HaresEquipmentError
+
+        dw = _make_dwelling()
+        dw.add_ev(
+            EV(
+                "TestEV",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.2,
+                battery_temp_c=20.0,
+            )
+        )
+
+        with pytest.raises(HaresEquipmentError, match="max_charging_power_w"):
+            dw.replace_equipment(
+                "TestEV",
+                EV("TestEV", capacity_j=270000000, max_charging_power_w=50000),
+            )
+
+        dw.step()
+        tel = dw.telemetry().equipment()
+        idx = tel["names"].index("TestEV")
+        assert tel["power_w"][idx] == pytest.approx(7200.0, rel=1e-9)
 
 
 class TestUpdateEquipment:
@@ -439,6 +938,33 @@ class TestSetEquipmentLut:
 
 
 class TestMultipleMutations:
+    def test_unrelated_roster_change_preserves_assembled_pv_surfaces(self):
+        from pathlib import Path
+
+        from hares import Battery, Dwelling, SimulationConfig
+
+        dw = Dwelling.from_hpxml(
+            str(Path(HPXML).with_name("base-pv.xml")),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        dw.initialize()
+        assert any(eq.name.startswith("PV") for eq in dw.equipment())
+        surfaces = dw.surface_ids()
+
+        dw.add_battery(Battery("TestBat", capacity_j=36000000))
+
+        assert dw.surface_ids() == surfaces
+        dw.step()
+
     def test_add_battery_and_pv_then_step(self):
         from hares import PV, Battery
 

@@ -12,7 +12,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use super::config::EvConfig;
+use super::config::{EV_L1_DEFAULT_CHARGING_POWER_W, EvConfig};
 use crate::EquipmentConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -483,6 +483,16 @@ pub struct ArchetypePreset {
     pub id: EvArchetypeId,
     pub label: &'static str,
     pub charging_level: ChargingLevel,
+    /// The EVSE's AC power limit \[W\] for this archetype, or `None` when the
+    /// archetype leaves the vehicle's onboard charger to govern. The four L1
+    /// archetypes model a standard 120 V / 15 A branch circuit (1,800 W), the
+    /// nominal branch-circuit breaker rating kept for legacy preset
+    /// continuity. Under NFPA 70 (NEC) Article 625.41 an EVSE is a continuous
+    /// load limited to 80% of the branch-circuit rating, so a standard
+    /// 120 V / 15 A circuit's continuous draw is 1,440 W (12 A x 120 V, the
+    /// SAE J1772 AC Level 1 case); state that circuit explicitly with
+    /// `l1_current_a = 12.0, l1_voltage_v = 120.0`.
+    pub evse_power_limit_w: Option<f64>,
     pub strategy: ChargingStrategy,
     pub plug_in_policy: PlugInPolicy,
     pub event_day_ratio: f64,
@@ -519,12 +529,6 @@ pub struct ArchetypePreset {
     pub away_charge_power_kw: f64,
 }
 
-/// Level 1 charging's power cap (kW): an L1 session draws at the vehicle's
-/// L2 rating only up to this ceiling.
-pub const L1_CAP_KW: f64 = 1.8;
-/// The same cap in W (SI), the value the SI config fills clamp against.
-pub const L1_CAP_W: f64 = 1800.0;
-
 /// The driving sources' key tags: one `(name, (byte index, tag byte))`
 /// row per source. Each source's key derivation flips its tag's byte into
 /// the driver's key, so the day-roll generator and the driving sources
@@ -552,6 +556,17 @@ fn apply_source_tag(mut seed: [u8; 32], (byte_index, tag): (usize, u8)) -> [u8; 
 }
 
 impl ArchetypePreset {
+    /// The AC EVSE charging-power rating \[W\] for a vehicle of `spec` under
+    /// this archetype: the vehicle's Level 2 rating, bounded by the
+    /// archetype's EVSE limit when it carries one.
+    #[must_use]
+    pub fn effective_charging_power_w(&self, spec: &VehicleSpec) -> f64 {
+        match self.evse_power_limit_w {
+            Some(limit_w) => spec.charger_power_w().min(limit_w),
+            None => spec.charger_power_w(),
+        }
+    }
+
     /// Build the runtime `ScheduleSource` for daily miles from this preset.
     ///
     /// Simple archetypes produce a `ScheduleSource::Stochastic` with log-normal
@@ -730,6 +745,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::DailyCommuterL2,
         label: "Daily Commuter L2",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::Nightly {
             off_peak_start_hour: 22.0,
             off_peak_end_hour: 6.0,
@@ -762,6 +778,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::DailyCommuterL1,
         label: "Daily Commuter L1",
         charging_level: ChargingLevel::L1,
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.90,
@@ -785,6 +802,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::LongCommuterL2,
         label: "Long Commuter L2",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.70,
@@ -809,6 +827,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::WfhOccasional,
         label: "WFH Occasional",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::LowSoc {
             threshold: 0.3,
             target_soc: 0.8,
@@ -837,6 +856,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::WfhL1Minimal,
         label: "WFH L1 Minimal",
         charging_level: ChargingLevel::L1,
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.90,
@@ -860,6 +880,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::HeavyUseSuv,
         label: "Heavy-Use SUV",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::Nightly {
             off_peak_start_hour: 22.0,
             off_peak_end_hour: 6.0,
@@ -888,6 +909,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::ShiftWorker,
         label: "Shift Worker",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::PreDeparture {
             target_soc: 0.9,
             departure_schedule: vec![],
@@ -913,6 +935,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::WeekendWarrior,
         label: "Weekend Warrior",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::LowSoc {
             threshold: 0.3,
             target_soc: 0.8,
@@ -939,6 +962,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::WorkplaceCharger,
         label: "Workplace Charger",
         charging_level: ChargingLevel::L1,
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.85,
@@ -961,6 +985,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::RetireeL1,
         label: "Retiree L1",
         charging_level: ChargingLevel::L1,
+        evse_power_limit_w: Some(EV_L1_DEFAULT_CHARGING_POWER_W),
         strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
         plug_in_policy: PlugInPolicy::Always,
         event_day_ratio: 0.90,
@@ -984,6 +1009,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::PhevCommuter,
         label: "PHEV Commuter",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::Nightly {
             off_peak_start_hour: 22.0,
             off_peak_end_hour: 6.0,
@@ -1011,6 +1037,7 @@ static ARCHETYPE_CATALOG: &[ArchetypePreset] = &[
         id: EvArchetypeId::TouOptimizerCa,
         label: "TOU Optimizer CA",
         charging_level: ChargingLevel::L2,
+        evse_power_limit_w: None,
         strategy: ChargingStrategy::TouAware {
             target_soc: 0.9,
             departure_schedule: vec![],
@@ -1403,6 +1430,61 @@ mod tests {
             let parsed: EvArchetypeId = s.parse().unwrap();
             assert_eq!(parsed, id);
         }
+    }
+
+    /// The archetype's EVSE limit is preset-owned and matches its charging
+    /// level: every L1 archetype caps at a 120 V / 15 A circuit, every L2
+    /// archetype carries no cap of its own.
+    #[test]
+    fn archetype_evse_power_limit_matches_charging_level() {
+        for &id in EvArchetypeId::ALL {
+            let preset = id.preset();
+            match preset.charging_level {
+                ChargingLevel::L1 => assert_eq!(
+                    preset.evse_power_limit_w,
+                    Some(1800.0),
+                    "{}: L1 archetype must cap at 1,800 W",
+                    preset.label
+                ),
+                ChargingLevel::L2 => assert_eq!(
+                    preset.evse_power_limit_w, None,
+                    "{}: L2 archetype must carry no EVSE cap",
+                    preset.label
+                ),
+            }
+        }
+    }
+
+    /// `effective_charging_power_w` bounds an above-cap vehicle at the L1
+    /// preset limit, leaves a below-cap vehicle untouched, and lets an L2
+    /// archetype's vehicle rating govern.
+    #[test]
+    fn archetype_effective_charging_power_bounds_vehicle_rating() {
+        let l1 = EvArchetypeId::DailyCommuterL1.preset();
+        let l2 = EvArchetypeId::DailyCommuterL2.preset();
+        let tesla = VehicleId::TeslaModelYLr.spec();
+
+        // Tesla Model Y LR (11,500 W) is capped to the L1 preset's 1,800 W.
+        assert_eq!(l1.effective_charging_power_w(tesla), 1800.0);
+
+        // A vehicle rated below the cap passes through unchanged. No
+        // catalog vehicle is rated below 1,800 W, so the spec is synthesized.
+        let below_cap = VehicleSpec {
+            id: VehicleId::NissanLeaf30,
+            label: "L1 below-cap test vehicle",
+            capacity_kwh: 24.0,
+            max_l2_power_kw: 1.2,
+            dcfc_power_kw: None,
+            chemistry: BatteryChemistry::Lfp,
+            range_miles: 100.0,
+            fuel_economy_kwh_per_mi: 0.25,
+            degradation_per_year: 0.01,
+            vehicle_type: VehicleType::Bev,
+        };
+        assert_eq!(l1.effective_charging_power_w(&below_cap), 1200.0);
+
+        // An L2 archetype leaves the vehicle's own rating to govern.
+        assert_eq!(l2.effective_charging_power_w(tesla), 11500.0);
     }
 
     #[test]

@@ -92,7 +92,7 @@ pub fn resolve_equipment(
     )?;
     resolve_pv(details, defaults, &mut specs, warnings)?;
     resolve_batteries(details, defaults, &mut specs)?;
-    resolve_ev(details, defaults, &mut specs)?;
+    resolve_ev(details, defaults, &mut specs, warnings)?;
     resolve_generators(details, defaults, &mut specs)?;
     resolve_scheduled_loads(building, defaults, &mut specs, warnings)?;
     resolve_ventilation(details, defaults, &mut specs, warnings)?;
@@ -1277,17 +1277,30 @@ mod tests {
         );
     }
 
-    /// HPXML ElectricVehicle: resolve_ev emits a typed EV config with the expected fields.
+    /// HPXML ElectricVehicleCharger: resolve_ev emits a typed EV config with the expected fields.
     #[test]
     fn hpxml_ev_keys_emitted_with_correct_names() {
         let xml = minimal_wh_xml(
-            r#"<ElectricVehicles>
-          <ElectricVehicle>
-            <ChargingLevel>Level 2</ChargingLevel>
-            <MaxChargingPower>7.2</MaxChargingPower>
-            <BatteryCapacity><Value>60</Value><Units>kWh</Units></BatteryCapacity>
-          </ElectricVehicle>
-        </ElectricVehicles>"#,
+            r#"<Vehicles>
+          <Vehicle>
+            <SystemIdentifier id="Vehicle1"/>
+            <VehicleType>
+              <BatteryElectricVehicle>
+                <Battery>
+                  <NominalCapacity><Units>kWh</Units><Value>60</Value></NominalCapacity>
+                </Battery>
+                <ConnectedCharger idref="EVCharger1"/>
+              </BatteryElectricVehicle>
+            </VehicleType>
+          </Vehicle>
+        </Vehicles>
+        <ElectricVehicleChargers>
+          <ElectricVehicleCharger>
+            <SystemIdentifier id="EVCharger1"/>
+            <ChargingLevel>2</ChargingLevel>
+            <ChargingPower>7200</ChargingPower>
+          </ElectricVehicleCharger>
+        </ElectricVehicleChargers>"#,
         );
         let building = parse_building(&xml).expect("should parse");
         let specs = resolve_equipment(
@@ -1311,7 +1324,7 @@ mod tests {
             .typed()
             .expect("EV typed config");
 
-        assert_eq!(typed.charging_level.as_deref(), Some("Level 2"));
+        assert_eq!(typed.charging_level.as_deref(), Some("2"));
         assert!(
             (typed.max_charging_power_w - 7200.0).abs() < 1e-9,
             "max_charging_power_w={}, expected 7200.0",

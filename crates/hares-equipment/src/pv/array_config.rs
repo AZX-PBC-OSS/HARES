@@ -103,8 +103,6 @@ pub struct PvArray {
     pub array_type: ArrayType,
     pub surface_id: Option<u32>,
     pub sam_lut_path: Option<String>,
-    /// Envelope boundary index this array is attached to (for roof shading).
-    pub attached_boundary_id: Option<u32>,
 }
 
 impl PvArray {
@@ -210,6 +208,12 @@ fn round_to_resolution(value: f64, resolution: f64) -> f64 {
     (value / resolution).round() * resolution
 }
 
+/// Namespace for flat PV orientation surfaces. Envelope surfaces use small
+/// sequential boundary IDs, which the legacy packed orientation ID collides
+/// with only when its quantised tilt is zero. Keep every non-flat ID stable
+/// while giving that flat bucket a disjoint high-bit namespace.
+const FLAT_SURFACE_ID_NAMESPACE: u32 = 0x8000_0000;
+
 pub fn surface_id_for_orientation(
     tilt_deg: f64,
     azimuth_deg: f64,
@@ -240,6 +244,9 @@ pub fn surface_id_for_orientation(
     let tilt_centideg = (rounded_tilt * 100.0).round() as u32;
     let az_centideg = (rounded_az * 100.0).round() as u32;
 
+    if tilt_centideg == 0 {
+        return Ok(FLAT_SURFACE_ID_NAMESPACE | az_centideg);
+    }
     Ok(tilt_centideg * 100_000 + az_centideg)
 }
 
@@ -412,7 +419,6 @@ mod tests {
             array_type: ArrayType::OpenRack,
             surface_id: None,
             sam_lut_path: None,
-            attached_boundary_id: None,
         }
     }
 

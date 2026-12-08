@@ -91,6 +91,19 @@ fn net_electric_for(overrides: Option<Value>, hpxml: &str, steps: usize) -> Vec<
     step_n(&mut dwelling, steps)
 }
 
+/// Every warning the build raised, construction-time warnings included.
+fn build_warnings(dwelling: &mut Dwelling) -> Vec<String> {
+    let mut messages: Vec<String> = dwelling
+        .warnings
+        .run_record()
+        .0
+        .iter()
+        .map(|w| w.message.clone())
+        .collect();
+    messages.extend(dwelling.take_warnings().into_iter().map(|w| w.message));
+    messages
+}
+
 #[test]
 fn pv_capacity_kw_override_changes_generation() {
     let baseline = net_electric_for(None, "base-pv.xml", 4);
@@ -104,6 +117,409 @@ fn pv_capacity_kw_override_changes_generation() {
         baseline != enlarged,
         "a PV capacity override of 9 kW must change the run against the \
          5 kW baseline; net electric baseline {baseline:?} vs override {enlarged:?}"
+    );
+}
+
+#[test]
+fn pv_orientation_override_builds_and_changes_generation() {
+    let baseline = net_electric_for(None, "base-pv.xml", 4);
+    let mut dwelling = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"tilt_deg": 35.0}})),
+        10,
+    ))
+    .expect("a PV tilt_deg override crossing a surface bucket must build");
+
+    let pv_orientations: Vec<_> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_orientations())
+        .collect();
+    assert!(
+        !pv_orientations.is_empty(),
+        "base-pv.xml must assemble PV orientations"
+    );
+    assert!(
+        pv_orientations
+            .iter()
+            .all(|o| (o.tilt_deg - 35.0).abs() < 1e-9),
+        "every PV orientation must reflect the 35 deg override, got {pv_orientations:?}"
+    );
+    for orientation in &pv_orientations {
+        let expected_id = orientation.surface_id;
+        assert!(
+            dwelling
+                .environment
+                .surface_geometry()
+                .iter()
+                .any(|s| s.surface_id == expected_id && (s.tilt_deg - 35.0).abs() < 1e-9),
+            "environment must register the post-override surface {expected_id} at 35 deg"
+        );
+    }
+
+    let tilted = step_n(&mut dwelling, 4);
+    assert!(
+        baseline != tilted,
+        "a PV tilt_deg override of 35 deg must change generation against the \
+         20 deg baseline; net electric baseline {baseline:?} vs override {tilted:?}"
+    );
+}
+
+#[test]
+fn pv_orientation_override_drives_roof_attachment() {
+    // base-pv.xml's Roof1 has pitch 6/12 (~26.6 deg, omnidirectional) and both
+    // PV arrays are 20.0 deg (within the 10 deg tilt tolerance). Overriding
+    // tilt_deg to 45.0 deg moves both arrays 18.4 deg away from Roof1, so
+    // automatic roof attachment must read the post-override tilt and leave
+    // Roof1 unattached rather than attaching from the pre-override 20 deg tilt.
+    let mut dwelling = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"tilt_deg": 45.0}})),
+        10,
+    ))
+    .expect("a PV tilt_deg override outside roof tolerance must still build");
+
+    let roof_tilt = (6.0_f64 / 12.0).atan().to_degrees();
+    let roof_id = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|s| s.omni_directional && s.area_m2 > 50.0 && (s.tilt_deg - roof_tilt).abs() < 1.0)
+        .expect("base-pv.xml must register Roof1")
+        .surface_id;
+
+    let attached: Vec<_> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .collect();
+    assert!(
+        attached.is_empty(),
+        "45 deg overridden PVs must not auto-attach to the 26.6 deg roof, got {attached:?}"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof_id),
+        None,
+        "unattached PVs must leave Roof1 unshaded"
+    );
+
+    let warnings = build_warnings(&mut dwelling);
+    assert!(
+        warnings.iter().any(|w| w.contains("attaches to no roof")),
+        "expected an unattached-roof warning for the 45 deg override, got {warnings:?}"
+    );
+}
+
+/// An explicit `attached_boundary_id` override takes control of the roof
+/// binding: an explicit binding attaches to the named roof even when the
+/// overridden tilt no longer matches it, and an explicit `null` detaches.
+/// Neither warns that no roof matched, and the detached case proves the
+/// guard checks the override layer key rather than the merged value (a
+/// `null` merges to `None`, indistinguishable from an absent key).
+#[test]
+fn pv_explicit_attached_boundary_id_override_skips_auto_attachment() {
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    let roof_boundary_id = baseline
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .map(|(boundary_id, _)| boundary_id)
+        .next()
+        .expect("base-pv.xml auto-attaches its PVs to Roof1");
+
+    // An explicit binding at a tilt outside Roof1's tolerance still attaches
+    // to the named roof, with coverage and no no-roof warning.
+    let mut bound = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"tilt_deg": 45.0, "attached_boundary_id": roof_boundary_id}})),
+        10,
+    ))
+    .expect("an explicit attached_boundary_id override must build");
+    let attachments: Vec<_> = bound
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .collect();
+    assert!(
+        !attachments.is_empty() && attachments.iter().all(|(id, _)| *id == roof_boundary_id),
+        "explicit binding must attach to roof {roof_boundary_id}, got {attachments:?}"
+    );
+    assert!(
+        bound
+            .environment
+            .pv_roof_coverage(roof_boundary_id)
+            .is_some(),
+        "an explicitly bound PV must shade its named roof"
+    );
+    assert!(
+        !build_warnings(&mut bound)
+            .iter()
+            .any(|w| w.contains("attaches to no roof")),
+        "an explicitly bound PV must not warn that it attaches to no roof"
+    );
+
+    // An explicit `null` detaches at both a matching and a non-matching tilt,
+    // and neither warns.
+    for overrides in [
+        json!({"PV": {"attached_boundary_id": null}}),
+        json!({"PV": {"tilt_deg": 45.0, "attached_boundary_id": null}}),
+    ] {
+        let mut detached =
+            Dwelling::from_config(config(&fixture("base-pv.xml"), Some(overrides), 10))
+                .expect("an explicit null attachment override must build");
+        let attachments: Vec<_> = detached
+            .equipment()
+            .iter()
+            .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+            .flat_map(|eq| eq.pv_roof_attachments())
+            .collect();
+        assert!(
+            attachments.is_empty(),
+            "an explicit null attachment must leave the PV detached, got {attachments:?}"
+        );
+        assert_eq!(
+            detached.environment.pv_roof_coverage(roof_boundary_id),
+            None,
+            "a detached PV must leave Roof1 unshaded"
+        );
+        assert!(
+            !build_warnings(&mut detached)
+                .iter()
+                .any(|w| w.contains("attaches to no roof")),
+            "an explicit null attachment must not warn that it attaches to no roof"
+        );
+    }
+}
+
+/// The spec-level typed override channel has the same explicit-null
+/// detachment semantics as the dwelling-level map. Landing the override on
+/// the typed payload must not turn `null` into a conflicting attachment.
+#[test]
+fn pv_spec_level_null_attachment_override_detaches_without_warning() {
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-pv.xml"),
+        None,
+        10,
+    ))
+    .expect("the base PV blueprint builds");
+    let mut spec = blueprint
+        .remove_equipment("PV #1")
+        .expect("the spec is available for a typed override");
+    let other = blueprint
+        .remove_equipment("PV #2")
+        .expect("the second spec is available to preserve assembly order");
+    spec.typed_overrides
+        .insert("attached_boundary_id".to_string(), Value::Null);
+    blueprint
+        .add_equipment_spec(spec)
+        .expect("the typed null override is schema-valid");
+    blueprint
+        .add_equipment_spec(other)
+        .expect("the unmodified second PV rejoins in its original order");
+
+    let mut dwelling = blueprint
+        .build()
+        .expect("an explicit spec-level null attachment must detach, not fail the build");
+    let attachments = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .expect("the overridden PV assembles")
+        .pv_roof_attachments();
+    assert!(
+        attachments.is_empty(),
+        "explicit null leaves no roof attachment"
+    );
+    assert!(
+        !build_warnings(&mut dwelling)
+            .iter()
+            .any(|message| message.contains("PV #1") && message.contains("attaches to no roof")),
+        "an explicitly detached PV must not emit an automatic-attachment warning"
+    );
+}
+
+/// A typed spec's own roof binding is explicit configuration, not an
+/// automatic-attachment candidate. It remains authoritative without a
+/// contradictory no-roof warning when its orientation is outside the
+/// automatic matcher's tolerance.
+#[test]
+fn pv_typed_config_attachment_skips_auto_attachment() {
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    let roof_boundary_id = baseline
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .map(|(boundary_id, _)| boundary_id)
+        .next()
+        .expect("base-pv.xml auto-attaches its PVs to Roof1");
+
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-pv.xml"),
+        None,
+        10,
+    ))
+    .expect("the base PV blueprint builds");
+    let mut spec = blueprint
+        .remove_equipment("PV #1")
+        .expect("the PV spec is available");
+    let other = blueprint
+        .remove_equipment("PV #2")
+        .expect("the second spec is available to preserve assembly order");
+    let mut typed = spec
+        .typed_config
+        .as_ref()
+        .expect("the PV spec carries typed config")
+        .require_typed::<hares_equipment::PvConfig>("PV")
+        .expect("the typed PV config reads");
+    typed.tilt_deg = Some(45.0);
+    typed.attached_boundary_id = Some(roof_boundary_id);
+    let owner = spec
+        .instance_name
+        .clone()
+        .unwrap_or_else(|| spec.name.clone());
+    spec.typed_config = Some(
+        hares_equipment::EquipmentConfig::from_typed(owner, "PV".to_string(), typed)
+            .expect("the explicitly attached typed PV config builds"),
+    );
+    blueprint
+        .add_equipment_spec(spec)
+        .expect("the explicitly attached PV spec rejoins");
+    blueprint
+        .add_equipment_spec(other)
+        .expect("the unmodified second PV rejoins in its original order");
+
+    let mut dwelling = blueprint
+        .build()
+        .expect("an explicit typed-config roof attachment must build");
+    let pv = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .expect("the explicitly attached PV assembles");
+    assert_eq!(
+        pv.pv_roof_attachments(),
+        vec![(roof_boundary_id, 4000.0)],
+        "the typed config's roof binding must survive assembly"
+    );
+    assert!(
+        dwelling
+            .environment
+            .pv_roof_coverage(roof_boundary_id)
+            .is_some(),
+        "the explicitly bound PV shades its named roof"
+    );
+    assert!(
+        !build_warnings(&mut dwelling)
+            .iter()
+            .any(|message| message.contains("PV #1") && message.contains("attaches to no roof")),
+        "an explicitly bound PV must not emit a contradictory no-roof warning"
+    );
+}
+
+/// An attachment override names a roof boundary, not an arbitrary envelope
+/// surface. A wall must be rejected rather than silently shaded as if it
+/// were the roof the configuration contract describes.
+#[test]
+fn pv_attached_boundary_override_rejects_a_wall() {
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    let wall_id = baseline
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| (surface.tilt_deg - 90.0).abs() < 1e-9)
+        .expect("base-pv.xml carries a vertical wall")
+        .surface_id;
+
+    let err = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"attached_boundary_id": wall_id}})),
+        10,
+    ))
+    .err()
+    .expect("a wall is not a valid PV roof attachment");
+
+    assert!(
+        err.to_string().contains("not a roof"),
+        "the error must identify the non-roof attachment, got: {err}"
+    );
+}
+
+/// A single-element `arrays` override is still a multi-array config: each
+/// array's own `attached_boundary_id` (absent here) attaches it, so
+/// automatic attachment must not run and must not warn, even though
+/// `array_orientations` yields one orientation that would otherwise match
+/// no roof at the overridden 45 deg tilt.
+#[test]
+fn pv_single_element_arrays_override_skips_auto_attachment() {
+    let mut dwelling = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {
+            "capacity_w": 5500.0,
+            "arrays": [{"capacity_w": 5500.0, "tilt_deg": 45.0, "azimuth_deg": 180.0}]
+        }})),
+        10,
+    ))
+    .expect("a single-element arrays override must build");
+
+    let roof_tilt = (6.0_f64 / 12.0).atan().to_degrees();
+    let roof_id = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|s| s.omni_directional && s.area_m2 > 50.0 && (s.tilt_deg - roof_tilt).abs() < 1.0)
+        .expect("base-pv.xml must register Roof1")
+        .surface_id;
+
+    let attachments: Vec<_> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .flat_map(|eq| eq.pv_roof_attachments())
+        .collect();
+    assert!(
+        attachments.is_empty(),
+        "a multi-array PV must not auto-attach, got {attachments:?}"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof_id),
+        None,
+        "an unattached multi-array PV must leave Roof1 unshaded"
+    );
+    assert!(
+        !build_warnings(&mut dwelling)
+            .iter()
+            .any(|w| w.contains("attaches to no roof")),
+        "a multi-array PV must not warn that it attaches to no roof"
+    );
+}
+
+#[test]
+fn pv_capacity_override_over_roof_area_reports_assembly_roof_diagnostic() {
+    // base-pv.xml's Roof1 is ~140.2 m^2 (~29.4 kW ceiling at 2 m^2 / 420 W).
+    // Overriding PV capacity to 50 kW per array (100 kW total on Roof1) must
+    // fail in register_pv_roof_shading with the rich assembly diagnostic
+    // naming Roof1 rather than passing pre-override 5.5 kW and falling through
+    // to the generic runtime coverage check.
+    let err = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"capacity_w": 50_000.0}})),
+        10,
+    ))
+    .err()
+    .expect("over-subscribed post-override PV roof coverage must fail the build");
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Roof1"),
+        "expected assembly roof-shading diagnostic naming Roof1, got: {msg}"
     );
 }
 

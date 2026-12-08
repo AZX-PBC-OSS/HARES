@@ -598,7 +598,8 @@ fn typed_alias_config<T: EquipmentTypedConfig>(name: &str, cfg: T) -> EquipmentC
 fn env_with_pv_surface() -> EnvironmentState {
     let mut env = default_env();
     env.weather.solar_irradiance = vec![SurfaceIrradiance {
-        surface_id: 0,
+        surface_id: hares_equipment::pv::surface_id_for_orientation(0.0, 0.0, 5.0)
+            .expect("the flat test orientation has a valid surface ID"),
         direct_w_m2: 800.0,
         diffuse_w_m2: 100.0,
         reflected_w_m2: 50.0,

@@ -295,7 +295,8 @@ fn resolve_permanent_spas(
                 value_received: idref,
                 reason: "the AttachedToPool idref does not resolve to a resolved pool \
                          equipment load; a spa whose pump and heater loads cannot be \
-                         found is rejected, not skipped",
+                         found is rejected, not skipped"
+                    .into(),
             });
         };
         tracing::info!("PermanentSpa resolved pool equipment via AttachedToPool/@idref");

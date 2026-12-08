@@ -5,6 +5,8 @@
 //! roof's area, and every failure names its inputs.
 
 use hares_core::{COLLECTOR_AREA_PER_W, Dwelling, DwellingConfig, DwellingSettings};
+use hares_equipment::pv::PvArraySpec;
+use hares_equipment::{EquipmentConfig, EquipmentRegistry, PvConfig};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use serde_json::json;
 use std::path::PathBuf;
@@ -24,18 +26,16 @@ time_res = 900
     .expect("the sim config parses")
 }
 
-/// The base-pv sample's config from the given HPXML text: the file is
-/// written to a temp path named for the test, so tests editing the
-/// document (the roof's azimuth, a system's tilt or capacity) never share
-/// a file.
-fn base_pv_config(name: &str, xml: &str) -> DwellingConfig {
+/// Build the base-pv sample's dwelling from the given HPXML text: the file
+/// is written into a per-test temp directory that lives only for the build,
+/// so tests editing the document (the roof's azimuth, a system's tilt or
+/// capacity) never share a file and the system temp directory is left clean.
+fn base_pv_dwelling(name: &str, xml: &str) -> Result<Dwelling, hares_types::HaresError> {
     let root = repo_root();
-    let path = std::env::temp_dir().join(format!(
-        "hares-pv-roof-coverage-{name}-{}.xml",
-        std::process::id()
-    ));
+    let dir = tempfile::tempdir().expect("temp dir for the edited base-pv.xml");
+    let path = dir.path().join(format!("{name}.xml"));
     std::fs::write(&path, xml).expect("write the edited base-pv.xml");
-    DwellingConfig {
+    Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(path),
         schedule: Some(InputSource::Path(
             root.join("data/examples/BEopt_example_schedule.csv"),
@@ -45,13 +45,90 @@ fn base_pv_config(name: &str, xml: &str) -> DwellingConfig {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(json!({})), 1, None),
-    }
+    })
 }
 
 fn base_pv_xml() -> String {
     let root = repo_root();
     std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
         .expect("base-pv.xml reads")
+}
+
+fn roof_attached_pv(capacity_w: f64, roof_id: u32) -> EquipmentConfig {
+    roof_attached_pv_at_orientation(capacity_w, roof_id, 20.0, 180.0)
+}
+
+/// A multi-array PV whose two arrays both attach to `roof_id`, for the
+/// runtime `pv_roof_attachments` reconciliation path.
+fn multi_array_pv(capacities: [f64; 2], roof_id: u32) -> EquipmentConfig {
+    let array = |capacity_w: f64| PvArraySpec {
+        capacity_w,
+        tilt_deg: Some(20.0),
+        azimuth_deg: Some(180.0),
+        module_type: None,
+        noct_c: None,
+        array_type: None,
+        sam_lut_path: None,
+        attached_boundary_id: Some(roof_id),
+    };
+    EquipmentConfig::from_typed(
+        "PV Multi".to_string(),
+        "PV".to_string(),
+        PvConfig {
+            equipment_id: None,
+            zone_id: None,
+            capacity_w: capacities.iter().sum(),
+            tilt_deg: None,
+            azimuth_deg: None,
+            attached_boundary_id: None,
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            system_losses_fraction: None,
+            inverter_efficiency: None,
+            inverter_capacity_w: None,
+            power_factor: None,
+            surface_resolution_deg: None,
+            sam_lut_path: None,
+            soiling: None,
+            arrays: Some(vec![array(capacities[0]), array(capacities[1])]),
+            der_1547: None,
+        },
+    )
+    .expect("the typed multi-array PV config builds")
+}
+
+fn roof_attached_pv_at_orientation(
+    capacity_w: f64,
+    roof_id: u32,
+    tilt_deg: f64,
+    azimuth_deg: f64,
+) -> EquipmentConfig {
+    EquipmentConfig::from_typed(
+        "PV #1".to_string(),
+        "PV".to_string(),
+        PvConfig {
+            equipment_id: None,
+            zone_id: None,
+            capacity_w,
+            tilt_deg: Some(tilt_deg),
+            azimuth_deg: Some(azimuth_deg),
+            attached_boundary_id: Some(roof_id),
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            system_losses_fraction: None,
+            inverter_efficiency: None,
+            inverter_capacity_w: None,
+            power_factor: None,
+            surface_resolution_deg: None,
+            sam_lut_path: None,
+            soiling: None,
+            arrays: None,
+            der_1547: None,
+        },
+    )
+    .expect("the typed PV config builds")
 }
 
 /// The base-pv sample's roof in the environment's registered geometry: the
@@ -98,8 +175,7 @@ fn build_warnings(dwelling: &mut Dwelling) -> Vec<String> {
 /// roof's area.
 #[test]
 fn hpxml_pv_registers_roof_coverage() {
-    let dwelling =
-        Dwelling::from_config(base_pv_config("omni", &base_pv_xml())).expect("the dwelling builds");
+    let dwelling = base_pv_dwelling("omni", &base_pv_xml()).expect("the dwelling builds");
     let roof = omni_roof(&dwelling);
     let expected =
         4000.0 * COLLECTOR_AREA_PER_W / roof.area_m2 + 1500.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
@@ -113,12 +189,403 @@ fn hpxml_pv_registers_roof_coverage() {
     );
 }
 
+#[test]
+fn removing_pv_releases_its_roof_coverage() {
+    let mut dwelling = base_pv_dwelling("remove", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let remaining = 1500.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id) > Some(remaining),
+        "both assembled arrays initially cover the roof"
+    );
+
+    dwelling
+        .remove_equipment("PV #1")
+        .expect("the first assembled panel is removed");
+
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(remaining),
+        "only the surviving array's collector area still shades the roof"
+    );
+}
+
+/// Re-adding the removed panel must restore a usable irradiance surface,
+/// not just its roster entry and roof coverage.
+#[test]
+fn readding_removed_pv_restores_irradiance_surface() {
+    let mut dwelling = base_pv_dwelling("readd", &base_pv_xml()).expect("the dwelling builds");
+    let removed = dwelling
+        .remove_equipment("PV #1")
+        .expect("the panel removes");
+    let orientations = removed.pv_orientations();
+    assert!(
+        !orientations.is_empty(),
+        "the assembled panel has an orientation"
+    );
+    let registered = |dwelling: &Dwelling, surface_id: u32| {
+        dwelling
+            .environment
+            .surface_geometry()
+            .iter()
+            .find(|surface| surface.surface_id == surface_id)
+            .cloned()
+    };
+    assert!(
+        orientations
+            .iter()
+            .all(|orientation| registered(&dwelling, orientation.surface_id).is_none()),
+        "the removal drops the panel's irradiance surface"
+    );
+
+    dwelling
+        .add_equipment(removed)
+        .expect("the removed panel can join again");
+    for orientation in &orientations {
+        let surface = registered(&dwelling, orientation.surface_id)
+            .expect("the re-added panel's irradiance surface registers again");
+        assert_eq!(
+            (surface.tilt_deg, surface.azimuth_deg),
+            (orientation.tilt_deg, orientation.azimuth_deg),
+            "the restored surface carries the panel's own orientation, so it \
+             computes the orientation's irradiance"
+        );
+    }
+    dwelling
+        .step()
+        .expect("the re-added panel must find its irradiance surface");
+}
+
+/// Clearing the roster leaves no panel to shade the roof: the coverage
+/// entry drops out rather than surviving the equipment that produced it.
+#[test]
+fn clearing_pv_releases_its_roof_coverage() {
+    let mut dwelling = base_pv_dwelling("clear", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    assert!(
+        dwelling
+            .environment
+            .pv_roof_coverage(roof.surface_id)
+            .is_some(),
+        "the assembled arrays cover the roof"
+    );
+
+    dwelling.clear_equipment().expect("the roster clears");
+
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        None,
+        "no panel remains, so the roof carries no shading"
+    );
+}
+
+/// A replacement is the live panel: its own capacity and attachment, not
+/// the evicted array's, decide the roof's shading. The 4,000 W array is
+/// swapped for a 1,000 W one on the same roof, so the coverage falls to
+/// the replacement plus the surviving 1,500 W array.
+#[test]
+fn replacing_pv_uses_the_replacement_capacity() {
+    let mut dwelling = base_pv_dwelling("replace", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let config = roof_attached_pv(1000.0, roof.surface_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the replacement is accepted");
+
+    let expected =
+        1000.0 * COLLECTOR_AREA_PER_W / roof.area_m2 + 1500.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(expected),
+        "the replacement's 1,000 W and the surviving 1,500 W array shade the roof"
+    );
+}
+
+/// A replacement whose orientation changes within one surface-resolution
+/// bucket keeps the same surface ID, but its irradiance geometry must still
+/// follow the replacement rather than the evicted panel.
+#[test]
+fn replacing_pv_updates_geometry_when_surface_id_is_unchanged() {
+    let mut dwelling =
+        base_pv_dwelling("replace-geometry", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let old_orientation = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_orientations().first().copied())
+        .expect("the original panel has an orientation");
+    let config = roof_attached_pv_at_orientation(4000.0, roof.surface_id, 21.0, 180.0);
+    let new_orientation = config
+        .require_typed::<PvConfig>("PV")
+        .and_then(|typed| typed.array_orientations("PV #1"))
+        .expect("the replacement orientation resolves")
+        .first()
+        .copied()
+        .expect("one array orientation");
+    assert_eq!(old_orientation.surface_id, new_orientation.surface_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the replacement is accepted");
+
+    let geometry = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == new_orientation.surface_id)
+        .expect("the live orientation surface remains registered");
+    assert_eq!(
+        (geometry.tilt_deg, geometry.azimuth_deg),
+        (new_orientation.tilt_deg, new_orientation.azimuth_deg),
+        "the unchanged ID must not retain the evicted panel's geometry"
+    );
+}
+
+/// A flat north-facing panel must register its own geometry rather than
+/// borrowing an envelope surface with the same numeric ID.
+#[test]
+fn flat_north_pv_registers_its_own_orientation_geometry() {
+    let xml = base_pv_xml()
+        .replacen(
+            "<ArrayTilt>20.0</ArrayTilt>",
+            "<ArrayTilt>0.0</ArrayTilt>",
+            1,
+        )
+        .replacen(
+            "<ArrayAzimuth>180</ArrayAzimuth>",
+            "<ArrayAzimuth>0.0</ArrayAzimuth>",
+            1,
+        );
+    let dwelling = base_pv_dwelling("flat-north", &xml).expect("a flat north-facing PV builds");
+    let orientation = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_orientations().first().copied())
+        .expect("the flat panel has an orientation");
+    let geometry = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == orientation.surface_id)
+        .expect("the panel's irradiance surface is registered");
+
+    assert_eq!(
+        (geometry.tilt_deg, geometry.azimuth_deg),
+        (orientation.tilt_deg, orientation.azimuth_deg),
+        "the surface the panel reads must carry the panel's flat northern geometry"
+    );
+}
+
+/// Replacing the last reader of an orientation must refresh irradiance as
+/// well as registered geometry: the next step publishes the replacement's
+/// surface ID rather than the superseded one.
+#[test]
+fn replacing_last_pv_orientation_steps_with_live_irradiance() {
+    let mut dwelling = base_pv_dwelling("replace-live", &base_pv_xml()).expect("builds");
+    dwelling
+        .remove_equipment("PV #2")
+        .expect("the other reader of the original orientation removes");
+    let roof = omni_roof(&dwelling);
+    let old_surface_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_orientations().first().copied())
+        .expect("the original panel has an orientation")
+        .surface_id;
+    let config = roof_attached_pv_at_orientation(4000.0, roof.surface_id, 45.0, 90.0);
+    let new_surface_id = config
+        .require_typed::<PvConfig>("PV")
+        .and_then(|typed| typed.array_orientations("PV #1"))
+        .expect("the replacement orientation resolves")[0]
+        .surface_id;
+    assert_ne!(old_surface_id, new_surface_id);
+
+    let mut init_env = dwelling.latest_env().clone();
+    init_env
+        .weather
+        .solar_irradiance
+        .push(hares_types::SurfaceIrradiance {
+            surface_id: new_surface_id,
+            direct_w_m2: 0.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        });
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, &init_env)
+        .expect("the replacement initializes with its irradiance placeholder");
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the replacement is accepted");
+
+    dwelling
+        .step()
+        .expect("the replacement must find its irradiance on the next step");
+    let irradiance = &dwelling.latest_env().weather.solar_irradiance;
+    assert!(
+        irradiance.iter().any(|s| s.surface_id == new_surface_id),
+        "the live irradiance must carry replacement surface {new_surface_id}"
+    );
+    assert!(
+        irradiance.iter().all(|s| s.surface_id != old_surface_id),
+        "superseded surface {old_surface_id} has no live reader"
+    );
+}
+
+/// A replacement attachment names an envelope boundary, just as assembly
+/// requires. An unknown boundary must not be accepted and silently lose
+/// the replacement's roof shading.
+#[test]
+fn replacing_pv_rejects_unknown_roof_attachment() {
+    let mut dwelling =
+        base_pv_dwelling("replace-unknown-roof", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let original_coverage = dwelling.environment.pv_roof_coverage(roof.surface_id);
+    let config = roof_attached_pv(1000.0, u32::MAX);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    let err = dwelling
+        .replace_equipment("PV #1", replacement)
+        .map(|_| ())
+        .expect_err("an unknown roof attachment rejects the replacement");
+
+    assert!(
+        err.to_string().contains(&u32::MAX.to_string()),
+        "the error names the unknown boundary, got: {err}"
+    );
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "PV #1"),
+        "the rejected replacement leaves the original panel in place"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        original_coverage,
+        "the rejected replacement leaves the original shading unchanged"
+    );
+}
+
+/// A replacement attachment must name a roof, not merely an existing
+/// envelope surface. Accepting a wall would silently apply roof-shading
+/// coverage to the wrong physical surface.
+#[test]
+fn replacing_pv_rejects_non_roof_attachment() {
+    let mut dwelling =
+        base_pv_dwelling("replace-wall", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let original_coverage = dwelling.environment.pv_roof_coverage(roof.surface_id);
+    let wall_id = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| (surface.tilt_deg - 90.0).abs() < 1e-9)
+        .expect("the sample carries a vertical wall")
+        .surface_id;
+    let config = roof_attached_pv(1000.0, wall_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    let err = dwelling
+        .replace_equipment("PV #1", replacement)
+        .map(|_| ())
+        .expect_err("a wall attachment rejects the replacement");
+
+    assert!(
+        err.to_string().contains("not a roof"),
+        "the error names the non-roof attachment, got: {err}"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(wall_id),
+        None,
+        "a rejected wall attachment must not shade the wall"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        original_coverage,
+        "the rejected replacement leaves the original roof shading unchanged"
+    );
+}
+
+/// A replacement cannot put more collector area on a roof than the roof
+/// has. The same over-subscription that assembly rejects must fail before
+/// the roster or its existing shading changes.
+#[test]
+fn replacing_pv_rejects_roof_coverage_above_one() {
+    let mut dwelling =
+        base_pv_dwelling("replace-over", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let original = dwelling.environment.pv_roof_coverage(roof.surface_id);
+    let config = roof_attached_pv(30_000.0, roof.surface_id);
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the replacement PV");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+
+    let err = dwelling
+        .replace_equipment("PV #1", replacement)
+        .map(|_| ())
+        .expect_err("an over-subscribed roof rejects the replacement");
+
+    assert!(
+        err.to_string().contains("above its area"),
+        "the error names the physical limit, got: {err}"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        original,
+        "the rejected replacement leaves the existing shading unchanged"
+    );
+    let nameplate_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| {
+            eq.resolved_parameters()
+                .into_iter()
+                .find(|parameter| parameter.name == "nameplate_w")
+        })
+        .expect("the original PV remains in the roster")
+        .value;
+    assert_eq!(nameplate_w, 4000.0);
+}
+
 /// The same run raises no attachment warning: both arrays attach, so the
 /// warning log names neither.
 #[test]
 fn hpxml_pv_attachment_raises_no_warning() {
-    let mut dwelling =
-        Dwelling::from_config(base_pv_config("omni-quiet", &base_pv_xml())).expect("builds");
+    let mut dwelling = base_pv_dwelling("omni-quiet", &base_pv_xml()).expect("builds");
     let warnings = build_warnings(&mut dwelling);
     for pv in ["PV #1", "PV #2"] {
         assert!(
@@ -142,7 +609,7 @@ fn pv_on_an_oriented_roof_matches_by_azimuth() {
         "<Pitch>6.0</Pitch><Azimuth>180</Azimuth>",
         1,
     );
-    let mut dwelling = Dwelling::from_config(base_pv_config("oriented", &xml)).expect("builds");
+    let mut dwelling = base_pv_dwelling("oriented", &xml).expect("builds");
     let roof = pitched_roof(&dwelling)
         .find(|s| !s.omni_directional)
         .cloned()
@@ -174,7 +641,7 @@ fn pv_on_an_oriented_roof_matches_by_azimuth() {
 #[test]
 fn pv_without_orientation_is_an_assembly_error() {
     let xml = base_pv_xml().replacen("<ArrayTilt>20.0</ArrayTilt>", "", 1);
-    let err = Dwelling::from_config(base_pv_config("no-tilt", &xml))
+    let err = base_pv_dwelling("no-tilt", &xml)
         .map(|_| ())
         .expect_err("a PV without ArrayTilt fails construction");
     let message = err.to_string();
@@ -198,7 +665,7 @@ fn roof_coverage_above_one_is_an_assembly_error() {
         "<MaxPowerOutput>30000.0</MaxPowerOutput>",
         1,
     );
-    let err = Dwelling::from_config(base_pv_config("over", &xml))
+    let err = base_pv_dwelling("over", &xml)
         .map(|_| ())
         .expect_err("the over-subscribed roof fails construction");
     let message = err.to_string();
@@ -213,5 +680,85 @@ fn roof_coverage_above_one_is_an_assembly_error() {
     assert!(
         message.contains("m²"),
         "the error must state the roof's area, got: {message}"
+    );
+}
+
+/// An unrelated roster change (removing and re-adding a non-PV equipment)
+/// runs `install_roster_caches` -> `reconcile_pv_environment`, which
+/// re-derives roof shading from the live PV attachments; the assembled
+/// coverage must be preserved rather than lost or doubled.
+#[test]
+fn unrelated_roster_change_preserves_assembled_roof_coverage() {
+    let mut dwelling =
+        base_pv_dwelling("preserve-coverage", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let before = dwelling
+        .environment
+        .pv_roof_coverage(roof.surface_id)
+        .expect("the assembled arrays cover the roof");
+    let unrelated = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.clone())
+        .find(|name| name != "PV #1" && name != "PV #2")
+        .expect("the base-pv sample carries a non-PV equipment");
+
+    let removed = dwelling
+        .remove_equipment(&unrelated)
+        .expect("an unrelated equipment removes");
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(before),
+        "removing '{unrelated}' must preserve the assembled roof coverage"
+    );
+
+    dwelling
+        .add_equipment(removed)
+        .expect("the unrelated equipment re-adds");
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(before),
+        "re-adding '{unrelated}' must preserve the assembled roof coverage"
+    );
+}
+
+/// A multi-array PV attaches each array to its own roof through the runtime
+/// `pv_roof_attachments` path: adding it sums both arrays' collector areas
+/// over the roof, and removing it releases exactly that shading.
+#[test]
+fn multi_array_pv_reconciles_roof_coverage_on_add_and_remove() {
+    let mut dwelling =
+        base_pv_dwelling("multi-array", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let before = dwelling
+        .environment
+        .pv_roof_coverage(roof.surface_id)
+        .expect("the assembled arrays cover the roof");
+    let config = multi_array_pv([1000.0, 2000.0], roof.surface_id);
+    let mut pv = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the multi-array PV");
+    pv.init(&config, dwelling.latest_env())
+        .expect("the multi-array PV initializes against the live environment");
+    dwelling
+        .add_equipment(pv)
+        .expect("the multi-array PV is accepted");
+
+    let added = before
+        + 1000.0 * COLLECTOR_AREA_PER_W / roof.area_m2
+        + 2000.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(added),
+        "both multi-array capacities must shade the roof"
+    );
+
+    dwelling
+        .remove_equipment("PV Multi")
+        .expect("the multi-array PV removes");
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(before),
+        "removing the multi-array PV must release exactly its roof shading"
     );
 }

@@ -490,7 +490,8 @@ pub(crate) fn parse_unavailable_periods(
                 value_received: column.trim().to_string(),
                 reason: "the four period types are Vacancy, Power Outage, \
                          No Space Heating, No Space Cooling (the table's \
-                         Schedule Name values)",
+                         Schedule Name values)"
+                    .into(),
             })?;
         let begin_month = require_f64(&BEGIN_MONTH)? as u32;
         let begin_day = require_f64(&BEGIN_DAY_OF_MONTH)? as u32;
@@ -517,7 +518,7 @@ pub(crate) fn parse_unavailable_periods(
                         system_kind: "Unavailable Period",
                         system_id: id.clone(),
                         value_received: raw.to_string(),
-                        reason: range_reason,
+                        reason: range_reason.into(),
                     })
                 }
                 Some(raw) => Ok(raw as u32),
@@ -546,7 +547,7 @@ pub(crate) fn parse_unavailable_periods(
                 system_kind: "Unavailable Period",
                 system_id: id.clone(),
                 value_received: format!("{begin_month}, {end_month}"),
-                reason: "months must be one of 1 to 12",
+                reason: "months must be one of 1 to 12".into(),
             });
         }
         for (month, day, name) in [
@@ -560,7 +561,8 @@ pub(crate) fn parse_unavailable_periods(
                     system_id: id.clone(),
                     value_received: format!("{month}/{day} ({name})"),
                     reason: "the date does not exist on a non-leap calendar; the day \
-                             must be one the month has",
+                             must be one the month has"
+                        .into(),
                 });
             }
         }
@@ -573,7 +575,8 @@ pub(crate) fn parse_unavailable_periods(
                     system_id: id,
                     value_received: raw.clone(),
                     reason: "the options are regular schedule, always available, \
-                         always unavailable",
+                         always unavailable"
+                        .into(),
                 })?
             }
         };

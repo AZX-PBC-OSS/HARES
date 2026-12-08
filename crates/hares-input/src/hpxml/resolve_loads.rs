@@ -676,7 +676,8 @@ pub(super) fn resolve_scheduled_loads(
                                 system_id: element_id(node)
                                     .unwrap_or_else(|| "unknown".to_string()),
                                 value_received: "false".to_string(),
-                                reason: "a fuel-fired clothes dryer must be vented to outdoors",
+                                reason: "a fuel-fired clothes dryer must be vented to outdoors"
+                                    .into(),
                             });
                         }
                         let frac_lost = if vented {
@@ -1087,7 +1088,8 @@ pub(super) fn resolve_scheduled_loads(
                         system_id: element_id(group).unwrap_or_else(|| "unknown".to_string()),
                         value_received: other.to_string(),
                         reason: "unrecognized lighting type; the light fraction would \
-                                 not be accounted, so the group is rejected instead",
+                                 not be accounted, so the group is rejected instead"
+                            .into(),
                     });
                 }
                 None if frac != 0.0 => {
@@ -1120,7 +1122,8 @@ pub(super) fn resolve_scheduled_loads(
                         system_id: element_id(lighting).unwrap_or_else(|| "unknown".to_string()),
                         value_received: other.to_string(),
                         reason: "unrecognized lighting location; no defaulting rule \
-                                 exists for a location the input does not name",
+                                 exists for a location the input does not name"
+                            .into(),
                     });
                 }
             }
@@ -1626,7 +1629,7 @@ fn appliance_site(
         system_kind: tag,
         system_id: element_id(node).unwrap_or_else(|| "unknown".to_string()),
         value_received: location.to_string(),
-        reason,
+        reason: reason.into(),
     };
     let zone_type = match location.trim().to_ascii_lowercase().as_str() {
         "conditioned space"

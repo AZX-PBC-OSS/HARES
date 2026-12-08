@@ -551,7 +551,8 @@ pub(super) fn resolve_water_heaters(
                     system_id: element_id(wh).unwrap_or_else(|| "unknown".to_string()),
                     value_received: raw.to_string(),
                     reason: "the share of the home's hot-water load the system serves \
-                             cannot be negative",
+                             cannot be negative"
+                        .into(),
                 });
             }
             Some(raw) => {

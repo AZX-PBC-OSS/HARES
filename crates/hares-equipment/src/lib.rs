@@ -75,6 +75,8 @@ pub use der1547::{
     Der1547Tables, trip_reason,
 };
 pub use ev::ChargingCurveLut;
+pub use ev::EV_AC_MAX_CHARGING_POWER_W;
+pub use ev::EV_L1_DEFAULT_CHARGING_POWER_W;
 pub use ev::EvConfig;
 pub use gain_fractions::{
     GAIN_KEY_ALIASES, GAIN_KEYS, canonical_gain_key, canonicalize_gain_params,
@@ -605,6 +607,24 @@ pub trait Equipment: Send + Sync {
     /// clear the flag.
     fn unmark_initialized(&mut self) {}
 
+    /// The PV orientations this equipment reads irradiance from, empty for
+    /// every non-PV equipment. `Dwelling` uses the geometry to register a
+    /// returning or replacement panel and reconciles the environment's
+    /// registered surfaces against the live roster after every change.
+    fn pv_orientations(&self) -> Vec<crate::pv::PvOrientation> {
+        Vec::new()
+    }
+
+    /// The roof-attached collector capacity of this equipment as
+    /// `(roof surface ID, capacity watts)` pairs, empty for every
+    /// non-PV equipment and for a panel attached to no roof. `Dwelling`
+    /// derives each roof's PV shading coverage from the live roster's
+    /// pairs after a roster change, so a removed, replaced, or resized
+    /// panel stops shading its old roof.
+    fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+        Vec::new()
+    }
+
     // -----------------------------------------------------------------
     // LUT injection (overridden by Battery and EV)
     // -----------------------------------------------------------------
@@ -737,6 +757,8 @@ mod tests {
         state_value: f64,
         core_output: CoreOutput,
         initialized: bool,
+        pv_orientations: Vec<crate::pv::PvOrientation>,
+        pv_roof_attachments: Vec<(u32, f64)>,
     }
 
     impl MockEquipment {
@@ -761,6 +783,8 @@ mod tests {
                 state_value: 0.0,
                 core_output: CoreOutput::default(),
                 initialized: false,
+                pv_orientations: Vec::new(),
+                pv_roof_attachments: Vec::new(),
             }
         }
     }
@@ -864,6 +888,14 @@ mod tests {
         fn unmark_initialized(&mut self) {
             self.initialized = false;
         }
+
+        fn pv_orientations(&self) -> Vec<crate::pv::PvOrientation> {
+            self.pv_orientations.clone()
+        }
+
+        fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+            self.pv_roof_attachments.clone()
+        }
     }
 
     fn sample_env() -> EnvironmentState {
@@ -934,9 +966,16 @@ mod tests {
 
     #[test]
     fn delegate_equipment_forwards_guard_methods_and_identity_to_inner() {
-        let mut wrapper = WrappedMock {
-            inner: MockEquipment::new(ControlCapabilities::POWER_SETPOINT),
-        };
+        let expected_orientations = vec![crate::pv::PvOrientation {
+            tilt_deg: 25.0,
+            azimuth_deg: 180.0,
+            surface_id: 7,
+        }];
+        let expected_attachments = vec![(7, 6000.0)];
+        let mut inner = MockEquipment::new(ControlCapabilities::POWER_SETPOINT);
+        inner.pv_orientations = expected_orientations.clone();
+        inner.pv_roof_attachments = expected_attachments.clone();
+        let mut wrapper = WrappedMock { inner };
         assert!(!wrapper.is_initialized());
         wrapper.mark_initialized();
         assert!(
@@ -948,18 +987,30 @@ mod tests {
             !wrapper.is_initialized(),
             "unmark_initialized through the wrapper must reach the inner equipment's guard flag"
         );
-        // The identity setter forwards too — and the guard it consults is
+        // The identity setter forwards too -- and the guard it consults is
         // the inner's (now down), so the write lands.
         wrapper
             .set_equipment_id(EquipmentId(9))
             .expect("identity write through the wrapper must land");
         assert_eq!(wrapper.descriptor().id, EquipmentId(9));
-        // With the inner's guard back up, the forwarded setter must reject —
+        // With the inner's guard back up, the forwarded setter must reject --
         // the guard check runs on the inner, not on a wrapper-level default.
         wrapper.mark_initialized();
         assert!(
             wrapper.set_equipment_id(EquipmentId(10)).is_err(),
             "the forwarded setter must consult the inner equipment's guard flag"
+        );
+        // Both PV inspection accessors forward through the macro rather than
+        // falling back to Equipment's empty defaults.
+        assert_eq!(
+            wrapper.pv_orientations(),
+            expected_orientations,
+            "pv_orientations through the wrapper must reach the inner equipment"
+        );
+        assert_eq!(
+            wrapper.pv_roof_attachments(),
+            expected_attachments,
+            "pv_roof_attachments through the wrapper must reach the inner equipment"
         );
     }
 

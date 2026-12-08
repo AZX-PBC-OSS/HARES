@@ -5,8 +5,10 @@
 //! discipline: validate the candidate, plan every derived cache against the
 //! prospective roster with [`Dwelling::plan_roster_caches`] (which reads
 //! `self` and may fail), and only on `Ok` mutate the roster and install the
-//! plan with [`Dwelling::install_roster_caches`] (which cannot fail). A
-//! rejected change therefore leaves the dwelling exactly as it was.
+//! plan with [`Dwelling::install_roster_caches`], which applies the plan and
+//! decides nothing (its PV reconciliation registers the surfaces the plan
+//! preflighted, asserting that preflight). A rejected change therefore
+//! leaves the dwelling exactly as it was.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -958,6 +960,48 @@ impl Dwelling {
         })
     }
 
+    /// Bring the environment's PV state to what the live roster implies.
+    ///
+    /// Orientation surfaces: rebuild the PV suffix from the live panels,
+    /// including geometry when a reorientation stays in the same quantised
+    /// surface-ID bucket, so a removed, replaced, or reoriented panel's old
+    /// surface leaves with it, a returning or replacement panel finds its
+    /// irradiance surface again, and the solar override contract and per-step
+    /// irradiance work follow the live roster. Registration is
+    /// the plan's preflighted decision applied (see
+    /// [`Self::plan_roster_caches`]), never a new one, so it asserts rather
+    /// than fails. Roof shading: replace the coverage map with the one
+    /// the live panels' attachments and capacities imply, so a departed
+    /// panel stops shading its roof and a resized one stops shading it by
+    /// its old area. Envelope surfaces are never touched. Called by
+    /// [`Self::install_roster_caches`], the single point every roster
+    /// change funnels through, only after the change commits, so a
+    /// rejected change leaves the environment's PV state as it was.
+    fn reconcile_pv_environment(&mut self) {
+        let orientations: Vec<hares_equipment::PvOrientation> = self
+            .equipment
+            .iter()
+            .flat_map(|eq| eq.pv_orientations())
+            .collect();
+        // Rebuild the PV suffix from the live roster, not just its ID set:
+        // two orientations can share a quantised ID, and a replacement may
+        // change its geometry without leaving that bucket. Clearing first
+        // makes the first live panel's geometry authoritative again instead
+        // of retaining the evicted panel's geometry through ID dedup.
+        self.environment.retain_pv_surfaces(&[]);
+        for orientation in orientations {
+            self.environment
+                .register_pv_orientation(orientation)
+                .expect("roster planning preflighted every live PV orientation");
+        }
+        let attachments: Vec<(u32, f64)> = self
+            .equipment
+            .iter()
+            .flat_map(|eq| eq.pv_roof_attachments())
+            .collect();
+        self.environment.reconcile_pv_roof_coverage(&attachments);
+    }
+
     /// Removes all equipment. Every actor with a target the equipment
     /// served is evicted with it (see [`Self::remove_equipment`]).
     ///
@@ -1372,6 +1416,15 @@ impl Dwelling {
         let ambient_locations = self
             .environment
             .plan_ambient_locations(equipment.iter().filter_map(|eq| eq.ambient_location()))?;
+        for orientation in equipment.iter().flat_map(|eq| eq.pv_orientations()) {
+            self.environment.check_pv_surface(orientation.surface_id)?;
+        }
+        let pv_roof_attachments: Vec<(u32, f64)> = equipment
+            .iter()
+            .flat_map(|eq| eq.pv_roof_attachments())
+            .collect();
+        self.environment
+            .validate_pv_roof_coverage(&pv_roof_attachments)?;
 
         let pre_step = if self.clock.current_step == 0 {
             let declarations: Vec<PortDeclaration> = equipment
@@ -1707,11 +1760,13 @@ impl Dwelling {
 
     /// Installs a plan computed by [`Self::plan_roster_caches`]. Every
     /// fallible decision, and every read of equipment output, already
-    /// happened in the plan, so nothing here can fail or run equipment
-    /// code; the only actor code it runs is the name accessor and
-    /// [`Actor::resolve_equipment_id`], which must not panic. Every
-    /// entrance commits its new equipment and actor rosters immediately
-    /// before calling this.
+    /// happened in the plan, so nothing here decides: the PV reconciliation
+    /// reads the equipment's orientation and attachment accessors and
+    /// applies the surfaces the plan preflighted (asserting that preflight
+    /// rather than repeating it), and the only actor code it runs is the
+    /// name accessor and [`Actor::resolve_equipment_id`], which must not
+    /// panic. Every entrance commits its new equipment and actor rosters
+    /// immediately before calling this.
     fn install_roster_caches(&mut self, plan: RosterPlan) {
         // Every roster change funnels here (add, remove, replace, actor
         // changes, the assembly install). The step path's persistent
@@ -1817,6 +1872,14 @@ impl Dwelling {
                 self.log_output_keys_without_columns();
             }
         }
+        // The environment's PV surfaces and roof shading follow the live
+        // roster, so a removed, replaced, or reoriented panel's old
+        // orientation surface and its old roof shading leave with it, and
+        // the solar override contract and per-step irradiance work stay
+        // with the equipment that reads them. This is the one choke point
+        // every equipment and actor change funnels through, so a new
+        // mutation cannot forget it.
+        self.reconcile_pv_environment();
     }
 
     /// Reports output-scoped telemetry keys that have no output column, so

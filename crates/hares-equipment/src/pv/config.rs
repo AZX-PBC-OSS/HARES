@@ -40,11 +40,11 @@ pub struct PvConfig {
     pub azimuth_deg: Option<f64>,
 
     /// The envelope boundary index of the roof this array attaches to, so
-    /// its collector area shades that roof's solar gains. Decided at
-    /// assembly by the attachment rule (the roof's orientation read from
-    /// the envelope's registered surface geometry); `None` when the array
-    /// matched no roof. The multi-array path carries the attachment on
-    /// each [`PvArraySpec`] instead.
+    /// its collector area shades that roof's solar gains. An explicit value
+    /// is authoritative; otherwise assembly decides it by the attachment
+    /// rule (the roof's orientation read from the envelope's registered
+    /// surface geometry). `None` means no attachment. The multi-array path
+    /// carries the attachment on each [`PvArraySpec`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_boundary_id: Option<u32>,
 
@@ -154,6 +154,31 @@ impl PvConfig {
                 .map(|(i, a)| orientation(&format!("arrays[{i}]."), a.tilt_deg, a.azimuth_deg))
                 .collect(),
             None => Ok(vec![orientation("", self.tilt_deg, self.azimuth_deg)?]),
+        }
+    }
+
+    /// The `(roof boundary id, collector capacity watts)` pairs this config
+    /// attaches: the multi-array path carries one pair per attached array,
+    /// the single-array path at the top level. This is the single extraction
+    /// both assembly (`register_pv_roof_shading`) and runtime reconciliation
+    /// (`PV::pv_roof_attachments`) read, so the initial shading and every
+    /// post-roster-change shading cannot diverge.
+    #[must_use]
+    pub fn roof_attachments(&self) -> Vec<(u32, f64)> {
+        match &self.arrays {
+            Some(arrays) => arrays
+                .iter()
+                .filter_map(|array| {
+                    array
+                        .attached_boundary_id
+                        .map(|boundary_id| (boundary_id, array.capacity_w))
+                })
+                .collect(),
+            None => self
+                .attached_boundary_id
+                .map(|boundary_id| (boundary_id, self.capacity_w))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -292,8 +317,9 @@ impl hares_types::DescribeFields for PvConfig {
                 hares_types::FieldMeta {
                     description: Some(
                         "the envelope boundary index of the roof the array \
-                         attaches to, decided at assembly by the attachment \
-                         rule; absent when the array matched no roof",
+                         attaches to; explicit configuration is authoritative, \
+                         otherwise assembly applies the attachment rule; absent \
+                         means no attachment",
                     ),
                     ..Default::default()
                 },

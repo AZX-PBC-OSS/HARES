@@ -203,49 +203,61 @@ fn battery_with_required_fields_resolves() {
 
 // --- EV ---------------------------------------------------------------------
 
+/// A published-HPXML EV systems block whose `<Battery>` inner XML and
+/// charger `<ChargingPower>` element vary by case.
+fn ev_systems_xml(battery_inner: &str, charging_power: Option<&str>) -> String {
+    let charging_power = charging_power
+        .map(|w| format!("<ChargingPower>{w}</ChargingPower>"))
+        .unwrap_or_default();
+    format!(
+        r#"<Systems>
+          <Vehicles>
+            <Vehicle>
+              <SystemIdentifier id="Vehicle1"/>
+              <VehicleType>
+                <BatteryElectricVehicle>
+                  <Battery>{battery_inner}</Battery>
+                  <ConnectedCharger idref="EVCharger1"/>
+                </BatteryElectricVehicle>
+              </VehicleType>
+            </Vehicle>
+          </Vehicles>
+          <ElectricVehicleChargers>
+            <ElectricVehicleCharger>
+              <SystemIdentifier id="EVCharger1"/>
+              <ChargingLevel>2</ChargingLevel>
+              {charging_power}
+            </ElectricVehicleCharger>
+          </ElectricVehicleChargers>
+        </Systems>"#
+    )
+}
+
 #[test]
 fn ev_missing_battery_capacity_errors() {
-    let xml = wrap_systems(
-        r#"<Systems>
-          <ElectricVehicles>
-            <ElectricVehicle>
-              <SystemIdentifier id="ev1"/>
-              <MaxChargingPower>7.2</MaxChargingPower>
-            </ElectricVehicle>
-          </ElectricVehicles>
-        </Systems>"#,
+    let xml = wrap_systems(&ev_systems_xml("", Some("7200")));
+    expect_missing(
+        resolve(&xml),
+        "Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
+        "EV",
     );
-    expect_missing(resolve(&xml), "ElectricVehicle/BatteryCapacity", "EV");
 }
 
 #[test]
 fn ev_missing_max_charging_power_errors() {
-    let xml = wrap_systems(
-        r#"<Systems>
-          <ElectricVehicles>
-            <ElectricVehicle>
-              <SystemIdentifier id="ev1"/>
-              <BatteryCapacity><Units>kWh</Units><Value>75</Value></BatteryCapacity>
-            </ElectricVehicle>
-          </ElectricVehicles>
-        </Systems>"#,
-    );
-    expect_missing(resolve(&xml), "ElectricVehicle/MaxChargingPower", "EV");
+    let xml = wrap_systems(&ev_systems_xml(
+        "<NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity>",
+        None,
+    ));
+    expect_missing(resolve(&xml), "ElectricVehicleCharger/ChargingPower", "EV");
 }
 
 #[test]
 fn ev_with_required_fields_resolves() {
-    let xml = wrap_systems(
-        r#"<Systems>
-          <ElectricVehicles>
-            <ElectricVehicle>
-              <SystemIdentifier id="ev1"/>
-              <BatteryCapacity><Units>kWh</Units><Value>75</Value></BatteryCapacity>
-              <MaxChargingPower>7.2</MaxChargingPower>
-            </ElectricVehicle>
-          </ElectricVehicles>
-        </Systems>"#,
-    );
+    let xml = wrap_systems(&ev_systems_xml(
+        "<NominalCapacity><Units>kWh</Units><Value>75</Value></NominalCapacity>",
+        Some("7200"),
+    ));
     let specs = resolve(&xml).expect("EV should resolve");
     assert!(specs.iter().any(|s| s.name == "EV"));
 }

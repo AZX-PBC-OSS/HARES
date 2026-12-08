@@ -205,6 +205,11 @@ pub struct PV {
     telemetry: Telemetry,
     core_output: CoreOutput,
     arrays: Vec<PvArray>,
+    /// The `(roof boundary id, collector capacity watts)` pairs the config
+    /// attaches, snapshotted at init from [`PvConfig::roof_attachments`].
+    /// Neither the boundary id nor an array's capacity changes after init, so
+    /// the runtime list and assembly's derivation cannot diverge.
+    roof_attachments: Vec<(u32, f64)>,
     surface_resolution_deg: f64,
     /// The config's nameplate as it entered, in W (SI): the read-back
     /// reports it directly, so the stored unit and the arrays' kW
@@ -340,6 +345,7 @@ impl PV {
             telemetry,
             core_output: CoreOutput::default(),
             arrays,
+            roof_attachments: Vec::new(),
             surface_resolution_deg: DEFAULT_SURFACE_RESOLUTION_DEG,
             capacity_w: 0.0,
             inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
@@ -724,12 +730,12 @@ impl PV {
                     array_type,
                     surface_id: Some(orientation.surface_id),
                     sam_lut_path: spec.sam_lut_path.clone(),
-                    attached_boundary_id: spec.attached_boundary_id,
                 };
                 array.validate()?;
                 Ok(array)
             })
             .collect::<crate::Result<Vec<_>>>()?;
+        self.roof_attachments = c.roof_attachments();
 
         self.inverter_efficiency = c
             .inverter_efficiency
@@ -1021,6 +1027,23 @@ impl Equipment for PV {
 
     fn ports(&self) -> &[PortDeclaration] {
         &self.ports
+    }
+
+    fn pv_orientations(&self) -> Vec<PvOrientation> {
+        self.arrays
+            .iter()
+            .filter_map(|array| {
+                array.surface_id.map(|surface_id| PvOrientation {
+                    tilt_deg: array.tilt_deg,
+                    azimuth_deg: array.azimuth_deg,
+                    surface_id,
+                })
+            })
+            .collect()
+    }
+
+    fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+        self.roof_attachments.clone()
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
@@ -5188,7 +5211,6 @@ mod tests {
             array_type: ArrayType::OpenRack,
             surface_id: Some(1),
             sam_lut_path: None,
-            attached_boundary_id: None,
         };
 
         // At STC: irradiance=1000, temp=25, wind=1.0, losses=0, inv_eff=1.0

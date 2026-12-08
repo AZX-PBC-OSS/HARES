@@ -33,6 +33,14 @@ pub static ABOVE_APARTMENT: HpxmlElement = HpxmlElement {
     description: "the <AboveApartment> element the parser reads under its parent",
 };
 
+/// the `<ACPowerSourceVoltage>` element the parser reads under its parent
+pub static AC_POWER_SOURCE_VOLTAGE: HpxmlElement = HpxmlElement {
+    name: "ACPowerSourceVoltage",
+    context: "BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/ACPowerSourceVoltage",
+    unit: None,
+    description: "the AC power source voltage an EV charger draws from, volts",
+};
+
 /// the `<active_duration_s>` element the parser reads under its parent
 pub static ACTIVE_DURATION_S: HpxmlElement = HpxmlElement {
     name: "active_duration_s",
@@ -135,6 +143,14 @@ pub static AMBIENT: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Enclosure/Foundations/Foundation/FoundationType/Ambient",
     unit: None,
     description: "the <Ambient> element the parser reads under its parent",
+};
+
+/// the `<Amperage>` element the parser reads under its parent
+pub static AMPERAGE: HpxmlElement = HpxmlElement {
+    name: "Amperage",
+    context: "BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Amperage",
+    unit: None,
+    description: "the maximum current an EV charger supplies to the vehicle, amperes",
 };
 
 /// the `<Basement>` element the parser reads under its parent
@@ -412,17 +428,17 @@ pub static BATTERIES: HpxmlElement = HpxmlElement {
 /// the `<Battery>` element the parser reads under its parent
 pub static BATTERY: HpxmlElement = HpxmlElement {
     name: "Battery",
-    context: "BuildingDetails/Systems/Batteries/Battery | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/Battery",
+    context: "BuildingDetails/Systems/Batteries/Battery | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/Battery | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/PlugInHybridElectricVehicle/Battery",
     unit: None,
     description: "the <Battery> element the parser reads under its parent",
 };
 
-/// the `<BatteryCapacity>` element the parser reads under its parent
-pub static BATTERY_CAPACITY: HpxmlElement = HpxmlElement {
-    name: "BatteryCapacity",
-    context: "Systems/ElectricVehicles/ElectricVehicle",
+/// the `<BatteryElectricVehicle>` element the parser reads under its parent
+pub static BATTERY_ELECTRIC_VEHICLE: HpxmlElement = HpxmlElement {
+    name: "BatteryElectricVehicle",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle",
     unit: None,
-    description: "the <BatteryCapacity> element the parser reads under its parent",
+    description: "a battery electric vehicle's declaration",
 };
 
 /// the `<BeginDayOfMonth>` element the parser reads under its parent
@@ -537,6 +553,14 @@ pub static CHARGING_LEVEL: HpxmlElement = HpxmlElement {
     description: "the <ChargingLevel> element the parser reads under its parent",
 };
 
+/// the `<ChargingPower>` element the parser reads under its parent
+pub static CHARGING_POWER: HpxmlElement = HpxmlElement {
+    name: "ChargingPower",
+    context: "BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/ChargingPower",
+    unit: None,
+    description: "the maximum charging rate an EV charger delivers, watts",
+};
+
 /// the `<ClimateandRiskZones>` element the parser reads under its parent
 pub static CLIMATEAND_RISK_ZONES: HpxmlElement = HpxmlElement {
     name: "ClimateandRiskZones",
@@ -641,6 +665,14 @@ pub static CONDUCTIVITY: HpxmlElement = HpxmlElement {
     description: "the <Conductivity> element the parser reads under its parent",
 };
 
+/// the `<ConnectedCharger>` element the parser reads under its parent
+pub static CONNECTED_CHARGER: HpxmlElement = HpxmlElement {
+    name: "ConnectedCharger",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/ConnectedCharger | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/PlugInHybridElectricVehicle/ConnectedCharger",
+    unit: None,
+    description: "the EV charger a vehicle connects to (idref to its SystemIdentifier)",
+};
+
 /// the `<CookingRange>` element the parser reads under its parent
 pub static COOKING_RANGE: HpxmlElement = HpxmlElement {
     name: "CookingRange",
@@ -724,7 +756,7 @@ pub static COP: HpxmlElement = HpxmlElement {
 /// the `<Count>` element the parser reads under its parent
 pub static COUNT: HpxmlElement = HpxmlElement {
     name: "Count",
-    context: "BuildingDetails/Lighting/CeilingFan/Count | BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/Count",
+    context: "BuildingDetails/Lighting/CeilingFan/Count | BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/Count | BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Count",
     unit: None,
     description: "the <Count> element the parser reads under its parent",
 };
@@ -921,20 +953,20 @@ pub static ELECTRIC_AUXILIARY_ENERGY: HpxmlElement = HpxmlElement {
     description: "the <ElectricAuxiliaryEnergy> element the parser reads under its parent",
 };
 
-/// the `<ElectricVehicle>` element the parser reads under its parent
-pub static ELECTRIC_VEHICLE: HpxmlElement = HpxmlElement {
-    name: "ElectricVehicle",
-    context: "Systems/ElectricVehicles",
+/// the `<ElectricVehicleCharger>` element the parser reads under its parent
+pub static ELECTRIC_VEHICLE_CHARGER: HpxmlElement = HpxmlElement {
+    name: "ElectricVehicleCharger",
+    context: "BuildingDetails/Systems/ElectricVehicleChargers",
     unit: None,
-    description: "the <ElectricVehicle> element the parser reads under its parent",
+    description: "one electric vehicle charger declaration",
 };
 
-/// the `<ElectricVehicles>` element the parser reads under its parent
-pub static ELECTRIC_VEHICLES: HpxmlElement = HpxmlElement {
-    name: "ElectricVehicles",
-    context: "Systems (the EV container)",
+/// the `<ElectricVehicleChargers>` element the parser reads under its parent
+pub static ELECTRIC_VEHICLE_CHARGERS: HpxmlElement = HpxmlElement {
+    name: "ElectricVehicleChargers",
+    context: "BuildingDetails/Systems (the EV charger container)",
     unit: None,
-    description: "the <ElectricVehicles> element the parser reads under its parent",
+    description: "the electric vehicle chargers container",
 };
 
 /// the site's elevation above sea level
@@ -1238,6 +1270,14 @@ pub static FRAC_SENSIBLE: HpxmlElement = HpxmlElement {
     description: "the <FracSensible> element the parser reads under its parent",
 };
 
+/// the `<FractionChargedLocation>` element the parser reads under its parent
+pub static FRACTION_CHARGED_LOCATION: HpxmlElement = HpxmlElement {
+    name: "FractionChargedLocation",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/FractionChargedLocation | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/PlugInHybridElectricVehicle/FractionChargedLocation",
+    unit: None,
+    description: "the share of charging sessions a vehicle does at a given location, which HARES does not model",
+};
+
 /// the fraction of the cooling load the equipment serves
 pub static FRACTION_COOLING_LOAD_SERVED: HpxmlElement = HpxmlElement {
     name: "FractionCoolingLoadServed",
@@ -1340,6 +1380,30 @@ pub static FREEZER: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Appliances/Freezer",
     unit: None,
     description: "the <Freezer> element the parser reads under its parent",
+};
+
+/// the `<FuelEconomyCity>` element the parser reads under its parent
+pub static FUEL_ECONOMY_CITY: HpxmlElement = HpxmlElement {
+    name: "FuelEconomyCity",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/FuelEconomyCity",
+    unit: None,
+    description: "a vehicle's city fuel economy, which HARES does not model",
+};
+
+/// the `<FuelEconomyCombined>` element the parser reads under its parent
+pub static FUEL_ECONOMY_COMBINED: HpxmlElement = HpxmlElement {
+    name: "FuelEconomyCombined",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/FuelEconomyCombined",
+    unit: None,
+    description: "a vehicle's combined fuel economy in the document's electric units",
+};
+
+/// the `<FuelEconomyHighway>` element the parser reads under its parent
+pub static FUEL_ECONOMY_HIGHWAY: HpxmlElement = HpxmlElement {
+    name: "FuelEconomyHighway",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/FuelEconomyHighway",
+    unit: None,
+    description: "a vehicle's highway fuel economy, which HARES does not model",
 };
 
 /// the `<FuelLoad>` element the parser reads under its parent
@@ -1548,6 +1612,14 @@ pub static HOT_WATER_TEMPERATURE: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Systems/WaterHeating/WaterHeatingSystem/HotWaterTemperature",
     unit: None,
     description: "the <HotWaterTemperature> element the parser reads under its parent",
+};
+
+/// the `<HoursDrivenPerWeek>` element the parser reads under its parent
+pub static HOURS_DRIVEN_PER_WEEK: HpxmlElement = HpxmlElement {
+    name: "HoursDrivenPerWeek",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/HoursDrivenPerWeek",
+    unit: None,
+    description: "a vehicle's weekly driving hours, which HARES does not model",
 };
 
 /// the `<HoursInOperation>` element the parser reads under its parent
@@ -1870,14 +1942,6 @@ pub static MAX_CAPACITY: HpxmlElement = HpxmlElement {
     description: "the <MaxCapacity> element the parser reads under its parent",
 };
 
-/// the `<MaxChargingPower>` element the parser reads under its parent
-pub static MAX_CHARGING_POWER: HpxmlElement = HpxmlElement {
-    name: "MaxChargingPower",
-    context: "Systems/ElectricVehicles/ElectricVehicle",
-    unit: None,
-    description: "the <MaxChargingPower> element the parser reads under its parent",
-};
-
 /// the PV system's or inverter's maximum power output, watts
 pub static MAX_POWER_OUTPUT: HpxmlElement = HpxmlElement {
     name: "MaxPowerOutput",
@@ -1900,6 +1964,14 @@ pub static MICROWAVE: HpxmlElement = HpxmlElement {
     context: "Appliances (the microwave container; BEopt/OCHRE schedules only)",
     unit: None,
     description: "the <Microwave> element the parser reads under its parent",
+};
+
+/// the `<MilesDrivenPerYear>` element the parser reads under its parent
+pub static MILES_DRIVEN_PER_YEAR: HpxmlElement = HpxmlElement {
+    name: "MilesDrivenPerYear",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/MilesDrivenPerYear",
+    unit: None,
+    description: "a vehicle's annual mileage, which HARES does not model",
 };
 
 /// the `<MinCapacity>` element the parser reads under its parent
@@ -1961,7 +2033,7 @@ pub static NATURAL_VENTILATION: HpxmlElement = HpxmlElement {
 /// the `<NominalCapacity>` element the parser reads under its parent
 pub static NOMINAL_CAPACITY: HpxmlElement = HpxmlElement {
     name: "NominalCapacity",
-    context: "BuildingDetails/Systems/Batteries/Battery/NominalCapacity | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
+    context: "BuildingDetails/Systems/Batteries/Battery/NominalCapacity | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity | BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/PlugInHybridElectricVehicle/Battery/NominalCapacity",
     unit: None,
     description: "the <NominalCapacity> element the parser reads under its parent",
 };
@@ -2076,6 +2148,14 @@ pub static PIPING_LENGTH: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Systems/WaterHeating/HotWaterDistribution/SystemType/Standard/PipingLength",
     unit: None,
     description: "the <PipingLength> element the parser reads under its parent",
+};
+
+/// the `<PlugInHybridElectricVehicle>` element the parser reads under its parent
+pub static PLUG_IN_HYBRID_ELECTRIC_VEHICLE: HpxmlElement = HpxmlElement {
+    name: "PlugInHybridElectricVehicle",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/VehicleType/PlugInHybridElectricVehicle",
+    unit: None,
+    description: "a plug-in hybrid electric vehicle's declaration",
 };
 
 /// the `<Pitch>` element the parser reads under its parent
@@ -2537,7 +2617,7 @@ pub static STANDARD: HpxmlElement = HpxmlElement {
 /// the `<StandbyPower>` element the parser reads under its parent
 pub static STANDBY_POWER: HpxmlElement = HpxmlElement {
     name: "StandbyPower",
-    context: "PermanentSpa and PortableElectricSpa",
+    context: "PermanentSpa and PortableElectricSpa | BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/StandbyPower",
     unit: None,
     description: "the <StandbyPower> element the parser reads under its parent",
 };
@@ -2713,7 +2793,7 @@ pub static TRACKING: HpxmlElement = HpxmlElement {
 /// a discriminator element (attic type, foundation type, finish type)
 pub static TYPE: HpxmlElement = HpxmlElement {
     name: "Type",
-    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type; and 13 more parent paths in the fixture corpus",
+    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
     unit: None,
     description: "a discriminator element (attic type, foundation type, finish type)",
 };
@@ -2844,6 +2924,30 @@ pub static VENTED: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Appliances/ClothesDryer/Vented | BuildingDetails/Enclosure/Attics/Attic/AtticType/Attic/Vented | BuildingDetails/Enclosure/Foundations/Foundation/FoundationType/Crawlspace/Vented",
     unit: None,
     description: "the <Vented> element the parser reads under its parent",
+};
+
+/// the `<Vehicle>` element the parser reads under its parent
+pub static VEHICLE: HpxmlElement = HpxmlElement {
+    name: "Vehicle",
+    context: "BuildingDetails/Systems/Vehicles",
+    unit: None,
+    description: "one vehicle declaration",
+};
+
+/// the `<Vehicles>` element the parser reads under its parent
+pub static VEHICLES: HpxmlElement = HpxmlElement {
+    name: "Vehicles",
+    context: "BuildingDetails/Systems (the vehicle container)",
+    unit: None,
+    description: "the vehicles container",
+};
+
+/// the `<VehicleType>` element the parser reads under its parent
+pub static VEHICLE_TYPE: HpxmlElement = HpxmlElement {
+    name: "VehicleType",
+    context: "BuildingDetails/Systems/Vehicles/Vehicle/VehicleType",
+    unit: None,
+    description: "a vehicle's type choice (battery or plug-in hybrid electric)",
 };
 
 /// the `<VentilationFan>` element the parser reads under its parent
@@ -3059,6 +3163,7 @@ pub static WITHIN_INFILTRATION_VOLUME: HpxmlElement = HpxmlElement {
 /// parallel list.
 pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &ABOVE_APARTMENT,
+    &AC_POWER_SOURCE_VOLTAGE,
     &ACTIVE_DURATION_S,
     &ACTIVE_POWER_W,
     &ADJUSTED_ANNUALK_WH,
@@ -3072,6 +3177,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &AIR_LEAKAGE,
     &ALTITUDE,
     &AMBIENT,
+    &AMPERAGE,
     &ANNUAL_CONSUMPTIONK_BTU,
     &ANNUAL_COOLING_EFFICIENCY,
     &ANNUAL_HEATING_EFFICIENCY,
@@ -3106,7 +3212,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BASEMENT,
     &BATTERIES,
     &BATTERY,
-    &BATTERY_CAPACITY,
+    &BATTERY_ELECTRIC_VEHICLE,
     &BEGIN_DAY_OF_MONTH,
     &BEGIN_HOUR_OF_DAY,
     &BEGIN_MONTH,
@@ -3121,6 +3227,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &CEILING_FAN,
     &CHARGE_DEFECT_RATIO,
     &CHARGING_LEVEL,
+    &CHARGING_POWER,
     &CLIMATEAND_RISK_ZONES,
     &CLIMATE_ZONE,
     &CLIMATE_ZONE_IECC,
@@ -3134,6 +3241,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &CONDITIONED_BUILDING_VOLUME,
     &CONDITIONED_FLOOR_AREA,
     &CONDUCTIVITY,
+    &CONNECTED_CHARGER,
     &COOKING_RANGE,
     &COOLDOWN_DURATION_S,
     &COOLING_AIRFLOW_CFM,
@@ -3170,8 +3278,8 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &EFFICIENCY,
     &ELECTRICAL_POWER_OUTPUT,
     &ELECTRIC_AUXILIARY_ENERGY,
-    &ELECTRIC_VEHICLE,
-    &ELECTRIC_VEHICLES,
+    &ELECTRIC_VEHICLE_CHARGER,
+    &ELECTRIC_VEHICLE_CHARGERS,
     &ELEVATION,
     &EMITTANCE,
     &ENCLOSURE,
@@ -3209,6 +3317,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FRAC_LATENT,
     &FRAC_RADIANT,
     &FRAC_SENSIBLE,
+    &FRACTION_CHARGED_LOCATION,
     &FRACTION_COOLING_LOAD_SERVED,
     &FRACTION_COOL_LOAD_SERVED,
     &FRACTION_DEHUMIDIFICATION_LOAD_SERVED,
@@ -3222,6 +3331,9 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FRAME_FLOORS,
     &FRAMING_FACTOR,
     &FREEZER,
+    &FUEL_ECONOMY_CITY,
+    &FUEL_ECONOMY_COMBINED,
+    &FUEL_ECONOMY_HIGHWAY,
     &FUEL_LOAD,
     &FUEL_LOAD_TYPE,
     &FUEL_TYPE,
@@ -3248,6 +3360,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &HOT_TUBS,
     &HOT_WATER_DISTRIBUTION,
     &HOT_WATER_TEMPERATURE,
+    &HOURS_DRIVEN_PER_WEEK,
     &HOURS_IN_OPERATION,
     &HPXML,
     &HSPF,
@@ -3288,10 +3401,10 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &LONGITUDE,
     &LOW_FLOW,
     &MAX_CAPACITY,
-    &MAX_CHARGING_POWER,
     &MAX_POWER_OUTPUT,
     &MECHANICAL_VENTILATION,
     &MICROWAVE,
+    &MILES_DRIVEN_PER_YEAR,
     &MIN_CAPACITY,
     &MINIMUM_CAPACITY,
     &MISC_LOADS,
@@ -3316,6 +3429,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &PIPING_LENGTH,
     &PITCH,
     &PLACE_SETTING_CAPACITY,
+    &PLUG_IN_HYBRID_ELECTRIC_VEHICLE,
     &PLUG_LOAD,
     &PLUG_LOAD_TYPE,
     &POOL,
@@ -3409,6 +3523,9 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &USED_FOR_WHOLE_BUILDING_VENTILATION,
     &UTC_OFFSET,
     &VALUE,
+    &VEHICLE,
+    &VEHICLES,
+    &VEHICLE_TYPE,
     &VENTED,
     &VENTILATION_FAN,
     &VENTILATION_FANS,
@@ -3441,8 +3558,14 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
 /// Every element whose presence fails the parse. The parser's
 /// rejection scan runs over this list, so a caller can see what the
 /// parser refuses and why.
-pub static HPXML_REJECTED_ELEMENTS: &[&RejectedHpxmlElement] =
-    &[&HAS_FLUE_OR_CHIMNEY_REJECTED, &ACTIVE_POWER_KW_REJECTED];
+pub static HPXML_REJECTED_ELEMENTS: &[&RejectedHpxmlElement] = &[
+    &HAS_FLUE_OR_CHIMNEY_REJECTED,
+    &ACTIVE_POWER_KW_REJECTED,
+    &ELECTRIC_VEHICLES_REJECTED,
+    &ELECTRIC_VEHICLE_REJECTED,
+    &BATTERY_CAPACITY_REJECTED,
+    &MAX_CHARGING_POWER_REJECTED,
+];
 
 /// The legacy flue flag: HARES reads `HasFlueOrChimneyInConditionedSpace`,
 /// never the older name; the parse's rejection scan searches the whole
@@ -3461,6 +3584,37 @@ pub static HAS_FLUE_OR_CHIMNEY_REJECTED: RejectedHpxmlElement = RejectedHpxmlEle
     context: "AirInfiltrationMeasurement/extension",
     reason: "deprecated element <HasFlueOrChimney>; rename it to
              <HasFlueOrChimneyInConditionedSpace>",
+};
+
+/// The retired private EV dialect: HARES reads published HPXML
+/// `ElectricVehicleChargers/ElectricVehicleCharger`; the private
+/// container is refused, naming the replacement.
+pub static ELECTRIC_VEHICLES_REJECTED: RejectedHpxmlElement = RejectedHpxmlElement {
+    name: "ElectricVehicles",
+    context: "BuildingDetails/Systems",
+    reason: "removed element <ElectricVehicles>; use the published HPXML
+             <ElectricVehicleChargers><ElectricVehicleCharger>",
+};
+
+pub static ELECTRIC_VEHICLE_REJECTED: RejectedHpxmlElement = RejectedHpxmlElement {
+    name: "ElectricVehicle",
+    context: "BuildingDetails/Systems",
+    reason: "removed element <ElectricVehicle>; use the published HPXML
+             <ElectricVehicleChargers><ElectricVehicleCharger>",
+};
+
+pub static BATTERY_CAPACITY_REJECTED: RejectedHpxmlElement = RejectedHpxmlElement {
+    name: "BatteryCapacity",
+    context: "BuildingDetails/Systems",
+    reason: "removed element <BatteryCapacity>; use the published HPXML
+             Vehicles/Vehicle/VehicleType/BatteryElectricVehicle/Battery/NominalCapacity",
+};
+
+pub static MAX_CHARGING_POWER_REJECTED: RejectedHpxmlElement = RejectedHpxmlElement {
+    name: "MaxChargingPower",
+    context: "BuildingDetails/Systems",
+    reason: "removed element <MaxChargingPower>; use the published HPXML
+             ElectricVehicleCharger/ChargingPower (watts)",
 };
 
 /// The FoundationType choice children the parser's dispatches name:
