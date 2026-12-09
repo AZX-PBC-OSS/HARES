@@ -16,7 +16,7 @@ use hares_equipment::config::ConfigValue;
 use hares_equipment::ev::Ev;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{Equipment, EquipmentConfig};
-use hares_types::EndUse;
+use hares_types::{EndUse, EquipmentId};
 
 /// Write a minimal synthetic-TOML dwelling (no equipment, just envelope).
 fn write_minimal_toml(path: &Path) {
@@ -286,6 +286,85 @@ fn equipment_core_keys_match_after_checkpoint_restore() {
     assert_eq!(
         pre_save_core_keys, post_restore_core_keys,
         "equipment_core keys must survive checkpoint round-trip unchanged"
+    );
+}
+
+/// A checkpoint carrying foreign equipment entries must not leak them into
+/// the restored dwelling's snapshot: `load_checkpoint` filters the restored
+/// maps to the live roster, so no actor reads a foreign equipment's output
+/// after a restore.
+#[test]
+fn load_checkpoint_evicts_foreign_equipment_snapshot_entries() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml_path, mut dwelling_a) = build_dwelling_with_base_load(dir.path());
+    for _ in 0..3 {
+        dwelling_a.step().expect("step in dwelling A");
+    }
+    let mut checkpoint = dwelling_a
+        .save_checkpoint()
+        .expect("save checkpoint from A");
+
+    // A foreign name and a foreign id, as a hand-edited or foreign-built
+    // checkpoint could carry.
+    checkpoint.env_equipment_telemetry.insert(
+        "ForeignEquipment".to_string(),
+        hares_types::Telemetry::new(),
+    );
+    let foreign_id = EquipmentId(u32::MAX);
+    checkpoint
+        .env_equipment_core
+        .insert(foreign_id, hares_types::CoreOutput::default());
+
+    let (_toml_path_b, mut dwelling_b) = build_dwelling_with_base_load(dir.path());
+    dwelling_b
+        .load_checkpoint(checkpoint)
+        .expect("load checkpoint into B");
+
+    let env = dwelling_b.latest_env();
+    assert!(
+        !env.equipment_telemetry.contains_key("ForeignEquipment"),
+        "the checkpoint's foreign telemetry entry must be evicted on restore"
+    );
+    assert!(
+        !env.equipment_core.contains_key(&foreign_id),
+        "the checkpoint's foreign core entry must be evicted on restore"
+    );
+    // The live roster's own entries survive the filter.
+    assert!(
+        env.equipment_telemetry.contains_key("BaseLoad"),
+        "the live equipment's telemetry entry must survive the restore filter"
+    );
+    assert!(
+        !env.equipment_core.is_empty(),
+        "the live equipment's core entries must survive the restore filter"
+    );
+}
+
+/// Restoring an earlier checkpoint into the same dwelling must invalidate
+/// humidity-alpha slots warmed by the later steps. The first restored step
+/// registers and writes the same telemetry as an uninterrupted first step.
+#[test]
+fn checkpoint_restore_refreshes_warm_humidity_alpha_caches() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml_path, mut restored) = build_dwelling_with_base_load(dir.path());
+    let checkpoint = restored.save_checkpoint().expect("save initial state");
+    for _ in 0..2 {
+        restored.step().expect("warm the alpha caches");
+    }
+
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore the initial state over warm caches");
+    restored.step().expect("first restored step");
+
+    let (_reference_toml, mut reference) = build_dwelling_with_base_load(dir.path());
+    reference.step().expect("reference first step");
+    let solver_key = hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY;
+    let restored_telemetry = &restored.latest_env().equipment_telemetry[solver_key];
+    let reference_telemetry = &reference.latest_env().equipment_telemetry[solver_key];
+    assert_eq!(
+        restored_telemetry, reference_telemetry,
+        "the warm pre-restore cache must not misaddress the restored alpha schema"
     );
 }
 
@@ -715,6 +794,79 @@ fn rejected_checkpoint_leaves_the_dwelling_unchanged() {
     offered.simulate().expect("offered run");
     untouched.simulate().expect("untouched run");
     assert_frames_bitwise_equal(&recorded_frame(&untouched), &recorded_frame(&offered));
+}
+
+/// Malformed report rows are rejected by the run-surface validation, before
+/// any equipment or building state changes. The over-full tail deliberately
+/// preserves the batch count, so only the tail-shape check can reject it.
+#[test]
+fn invalid_report_rows_are_rejected_before_restoring_state() {
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 5,
+    };
+    let mut config = resumable_dwelling_config(&case);
+    config.settings.sim_config.output_chunk_size = 2;
+
+    let mut donor = Dwelling::from_config(config.clone()).expect("build donor dwelling");
+    for _ in 0..case.checkpoint_step {
+        donor.step().expect("donor step");
+    }
+    let valid = donor.save_checkpoint().expect("save checkpoint");
+    assert_eq!(valid.reports[0].rows.buffered_rows, 1);
+    assert_eq!(valid.reports[0].rows.batches_built, 2);
+
+    let mut overfull = valid.clone();
+    overfull.reports[0].rows.buffered_rows = 2;
+    assert_eq!(
+        overfull.reports[0].rows.batches_built,
+        overfull.reports[0].rows.expected_batches(2),
+        "the bad tail must pass the independent batch-count check"
+    );
+    let mut wrong_validity = valid.clone();
+    assert!(wrong_validity.reports[0].rows.valid.pop().is_some());
+
+    let non_nullable_column = donor
+        .flushed_batches()
+        .first()
+        .expect("the checkpoint has a flushed batch")
+        .schema()
+        .fields()
+        .iter()
+        .skip(1)
+        .position(|field| !field.is_nullable())
+        .expect("the report has a non-nullable value column");
+    let mut null_in_required = valid;
+    null_in_required.reports[0].rows.valid[non_nullable_column] = false;
+
+    let mut offered = Dwelling::from_config(config.clone()).expect("build offered dwelling");
+    let mut untouched = Dwelling::from_config(config).expect("build untouched dwelling");
+    offered.step().expect("offered step");
+    untouched.step().expect("untouched step");
+    let expected = untouched.save_checkpoint().expect("save untouched");
+
+    for (bad, expected_error) in [
+        (overfull, "not smaller than the chunk size"),
+        (wrong_validity, "validity entries"),
+        (null_in_required, "non-nullable"),
+    ] {
+        let err = offered
+            .load_checkpoint(bad)
+            .expect_err("malformed report rows must be rejected");
+        assert!(
+            err.to_string().contains(expected_error),
+            "the error names the malformed report shape: {err}"
+        );
+        assert_eq!(
+            offered.save_checkpoint().expect("save offered"),
+            expected,
+            "a rejected report section changed the dwelling"
+        );
+    }
 }
 
 /// Writes the resume building with its local exhaust fans replaced by one

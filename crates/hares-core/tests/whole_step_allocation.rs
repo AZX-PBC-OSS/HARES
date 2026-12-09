@@ -47,37 +47,45 @@
 //!   this window's day carries the EV arrival, the driver's schedule
 //!   events and the battery, all now zero;
 //! - the June SelfConsumption window (the same dwelling, the battery's
-//!   BMS in `SelfConsumption`, three warm-in days then the fourth
-//!   day asserted, the SHR registration and the first cooling step
-//!   landed in the warm-in) pins the BMS's decision transitions; the
-//!   cooling equipment's SHR write runs in the window's steady state
-//!   (twenty cooling steps, zero each);
+//!   BMS in `SelfConsumption`, five warm-in days then the sixth day
+//!   asserted, the SHR registration and the first cooling step landed
+//!   in the warm-in) pins the BMS's decision transitions; the cooling
+//!   equipment's SHR write runs in the window's steady state (twenty
+//!   cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
 //!   water heater, a 360-step warm-in then the asserted window) pins
 //!   the gas water heater's steady state (the burner and pilot fire
 //!   every window step, zero each) and the minisplit's first cooling
-//!   step's SHR registration plus snapshot key copy (52 allocations,
-//!   with zero curve-index clamps because the resolved per-stage curves
-//!   keep the clamp from firing).
+//!   step's SHR registration, schema adoption and capacity-cache fill
+//!   (7 allocations, named in the test below; with zero curve-index
+//!   clamps because the resolved per-stage curves keep the clamp from
+//!   firing);
+//! - the recording-enabled January window (the cz6b parity dwelling with
+//!   live `Memory` reports covering both identity and gather projections
+//!   inside a single pre-sized chunk) pins zero steady-state allocations
+//!   across `record_step`, cached column reads, `ReportProjection`,
+//!   `RowWriter`, and `StreamingRecorder::push_row*`.
 //!
-//! The census (the profiling instrument at this commit, three runs per
-//! fixture, identical per run): consumer_shape_900s carries 315
-//! allocations over its 35,040-step year and 3 violating steps — step 0
-//! the maps' and buffers' first inserts (263), step 1 the snapshot
-//! maps' capacity settle (1), step 12,563 the first cooling step's SHR
-//! registration and the snapshot's copy of the new key (51) — and the
-//! three sum. der_pv_battery_ev_900s carries 441 over its 960 steps and
-//! 53 violating steps, the BMS's decision transitions and the EV
-//! driver's day events, one to two each. A deliberately introduced
-//! per-step allocation adds 96 to the January window and fails it (the
-//! mutation check).
+//! The census (the profiling instrument, three runs per fixture,
+//! identical per run): consumer_shape_900s carries 112 allocations over
+//! its 35,040-step year and 3 violating steps: step 0 the maps' and
+//! buffers' first inserts (104), step 1 the snapshot maps' capacity
+//! settle (2), step 12,272 the first cooling step's SHR registration and
+//! the snapshot's adoption of the new schema (6), and the three sum.
+//! der_pv_battery_ev_900s's violating steps are the BMS's decision
+//! transitions and the EV driver's day events, one to two each. A
+//! deliberately introduced per-step allocation adds 96 to the January
+//! window and fails it (the mutation check).
 //!
 //! The assertion runs in the default PR profile: each window is two to
-//! four days of its parity dwelling at 900 s, and the whole file is a
+//! seven days of its parity dwelling at 900 s, and the whole file is a
 //! few seconds.
 
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, StepResult};
-use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
+use hares_input::{
+    DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, SimulationConfig,
+    WeatherInput,
+};
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use std::path::PathBuf;
 
@@ -85,14 +93,16 @@ use std::path::PathBuf;
 static GLOBAL: CountingAllocator = CountingAllocator;
 
 /// A window's dwelling: the parity fixture's directory at 900 s steps,
-/// with the window's start time (the fixture's own when `None`) and the
-/// settings' battery override (the fixture's own when `None`). No
-/// reports: the tests read in-memory state, nothing is recorded.
-fn window_dwelling(
+/// with the window's start time (the fixture's own when `None`), the
+/// settings' battery override (the fixture's own when `None`), optional
+/// reports, and an optional output chunk size override.
+fn window_dwelling_with_reports(
     fixture: &str,
     start_time: Option<&str>,
     overrides: Option<serde_json::Value>,
     steps: usize,
+    reports: Vec<ReportSpec>,
+    output_chunk_size: Option<usize>,
 ) -> Dwelling {
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     root.push("../../tests/fixtures/parity");
@@ -121,7 +131,10 @@ fn window_dwelling(
     }
     sim_config.time_res = chrono::Duration::seconds(900);
     sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
-    sim_config.reports = Vec::new();
+    sim_config.reports = reports;
+    if let Some(chunk_size) = output_chunk_size {
+        sim_config.output_chunk_size = chunk_size;
+    }
     let overrides = overrides.or_else(|| {
         config_value
             .get("overrides")
@@ -141,6 +154,16 @@ fn window_dwelling(
     Dwelling::from_config(config).expect("fixture dwelling must load")
 }
 
+/// A window's dwelling with no reports configured (in-memory state only).
+fn window_dwelling(
+    fixture: &str,
+    start_time: Option<&str>,
+    overrides: Option<serde_json::Value>,
+    steps: usize,
+) -> Dwelling {
+    window_dwelling_with_reports(fixture, start_time, overrides, steps, Vec::new(), None)
+}
+
 /// The cz6b parity dwelling as the first window loads it: the fixture's
 /// own January start and its `Manual` battery declaration, two days.
 fn january_dwelling() -> Dwelling {
@@ -148,8 +171,8 @@ fn january_dwelling() -> Dwelling {
 }
 
 /// The June `SelfConsumption` window's dwelling: the same fixture with
-/// the battery's BMS in `SelfConsumption`, four days (three warm-in,
-/// the fourth asserted).
+/// the battery's BMS in `SelfConsumption`, seven days configured (five
+/// warm-in days, the sixth asserted).
 fn june_selfconsumption_dwelling() -> Dwelling {
     let overrides = serde_json::json!({
         "Battery": {"bms_mode": "{\"SelfConsumption\": {\"min_soc\": 0.1, \"max_soc\": 0.95, \"solar_only_charging\": false}}"}
@@ -163,8 +186,8 @@ fn june_selfconsumption_dwelling() -> Dwelling {
 }
 
 /// The June gas-water-heater window's dwelling: the cz5a minisplit
-/// fixture (the gas water heater, the draft-inducer fan), four days
-/// (three warm-in, the fourth asserted).
+/// fixture (the gas water heater, the draft-inducer fan), six days
+/// configured (360 warm-in steps, then 96 asserted).
 fn june_gas_water_heater_dwelling() -> Dwelling {
     window_dwelling(
         "cz5a_minisplit_gas_wh",
@@ -188,7 +211,7 @@ fn step_n(dwelling: &mut Dwelling, step_result: &mut StepResult, count: usize, l
 /// allocate exactly zero.
 ///
 /// The window's day carries the row's named events in their removed or
-/// pre-sized forms: the EV driver's 18:00 arrival (step 168 — the
+/// pre-sized forms: the EV driver's 18:00 arrival (step 168: the
 /// dispatch buffers, the composer's label and the rainflow buffers are
 /// construction-sized), the battery's held decision, the schedule
 /// events. Every step is exactly zero, so the bound is zero; a new
@@ -265,23 +288,34 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     assert_eq!(
         after - before,
         8,
-        "the June SelfConsumption window allocated {} times over the 96 \\
-         steps after the warm-in: the named events are the BMS's decision \\
-         transitions (the window's decide/re-evaluation content-change \\
+        "the June SelfConsumption window allocated {} times over the 96 \
+         steps after the warm-in: the named events are the BMS's decision \
+         transitions (the window's decide/re-evaluation content-change \
          writes); anything else moves this bound and must be named",
         after - before,
     );
 }
 
 /// The June gas-water-heater window: after the warm-in (360 steps), the
-/// window's 96 steps allocate exactly 52: the first cooling step's SHR
-/// registration and the snapshot's copy of the new key (the resolved
-/// per-stage curves keep the curve-index clamp at zero, so no clamp-source
-/// record is written). The gas water heater fires every window step (the
-/// pilot's standby draw, the morning burner) and allocates exactly zero
-/// each: the heat-injection scratch is the equipment's persistent buffer.
-/// The remaining minisplit cooling steps (the SHR write's steady state)
-/// allocate exactly zero each.
+/// window's 96 steps allocate exactly 7, all on the first cooling step.
+/// The dense `Telemetry` storage makes that step's SHR registration and
+/// snapshot adoption explicit, with the resolved per-stage curves keeping
+/// the curve-index clamp at zero (so no clamp-source record is written):
+///
+/// 1. the lazily registered `shr` key's owned `String`;
+/// 2. `Arc::make_mut` cloning the snapshot-shared schema: the fresh `Arc`
+///    allocation plus the cloned `keys` vector and `HashTable` index;
+/// 3. the schema `keys` vector growing to hold the new key;
+/// 4. the snapshot adopting the new schema, its `values` vector growing by
+///    one;
+/// 5. the HVAC speed selections' config-frozen capacity-fraction cache
+///    filling at the first cooling selection.
+///
+/// The gas water heater fires every window step (the pilot's standby draw,
+/// the morning burner) and allocates exactly zero each: the heat-injection
+/// scratch is the equipment's persistent buffer. The remaining minisplit
+/// cooling steps (the SHR write's steady state and the now-filled capacity
+/// cache) allocate exactly zero each.
 #[test]
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
@@ -298,11 +332,68 @@ fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     );
     assert_eq!(
         after - before,
-        52,
+        7,
         "the June gas-water-heater window allocated {} times over the 96 \
-         steps after the 360-step warm-in: the named event is the first \
-         cooling step's SHR registration and snapshot key copy (with zero \
-         curve-index clamps); anything else moves this bound and must be named",
+         steps after the 360-step warm-in: the named events are the first \
+         cooling step's SHR registration (key string, schema clone, keys \
+         growth), the snapshot's schema adoption (values growth), and the \
+         capacity-fraction cache fill (with zero curve-index clamps); \
+         anything else moves this bound and must be named",
         after - before,
     );
+}
+
+/// Recording-enabled steady-state allocation witness: configures real `Memory`
+/// reports covering both `ReportProjection::Identity` (`verbosity = 2`) and
+/// `ReportProjection::Gather` (`verbosity = 1`) inside a chunk larger than the
+/// 192-step horizon (so no mid-window Arrow chunk flush runs), warms in 96
+/// steps, and asserts zero allocations across the next 96 steps while proving
+/// both reports recorded all 192 rows.
+#[test]
+fn the_whole_step_with_memory_reports_allocates_nothing_in_steady_state() {
+    let reports = vec![
+        ReportSpec {
+            name: "full".to_string(),
+            selection: Selection::Verbosity(2),
+            frequency: Frequency::Timestep,
+            destination: Destination::Memory,
+        },
+        ReportSpec {
+            name: "summary".to_string(),
+            selection: Selection::Verbosity(1),
+            frequency: Frequency::Timestep,
+            destination: Destination::Memory,
+        },
+    ];
+    let mut dwelling =
+        window_dwelling_with_reports("cz6b_pv_battery_ev", None, None, 192, reports, Some(256));
+    let mut step_result = StepResult::default();
+
+    step_n(&mut dwelling, &mut step_result, 96, "recording warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "recording asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the recording-enabled steady-state step path allocated {} times over 96 steps",
+        after - before,
+    );
+
+    let result = dwelling.finish().expect("finish runs");
+    assert_eq!(result.reports.len(), 2, "both configured reports finish");
+    for report in &result.reports {
+        let batch_rows: usize = report.batches().iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            report.rows, 192,
+            "report '{}' must record all 192 steps",
+            report.name
+        );
+        assert_eq!(
+            batch_rows, 192,
+            "report '{}' must flush all 192 rows into batches",
+            report.name
+        );
+    }
 }

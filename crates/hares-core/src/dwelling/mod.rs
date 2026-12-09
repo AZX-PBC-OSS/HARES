@@ -129,7 +129,7 @@ use crate::observer::{
 };
 #[cfg(feature = "observe")]
 use crate::observer_capture;
-use roster::RosterCaches;
+use roster::{RosterCaches, is_live_telemetry_name};
 
 use conversions::{
     apply_humidity_update_to_zones, apply_thermal_update_to_zones, chrono_to_std_duration,
@@ -1309,8 +1309,16 @@ pub struct Dwelling {
     /// scratch (cleared, refilled) instead of a fresh `format!` per zone
     /// per step, so the step's steady state allocates nothing. The key
     /// text is a pure function of the zone id; nothing outside the call
-    /// reads the scratch.
+    /// reads the scratch. The scratch is written only on a cache miss or a
+    /// rejected value; a steady-state finite hit resolves the slot from the
+    /// caches below.
     humidity_alpha_key_scratch: String,
+    /// Per-zone slot caches for the humidity solver's semi-implicit alpha
+    /// telemetry, aligned with `latest_env.zones` across steps. The zone id
+    /// rides with each cache, so a reordered or replaced zone list (a
+    /// checkpoint restore) resets the cache instead of writing the slot of
+    /// the zone that used to occupy the position.
+    humidity_alpha_caches: conversions::ZoneAlphaTelemetryCaches,
     /// Reused scratch for the step's runtime stage-rank sequence: the
     /// ranks the step's three equipment phase loops push, which the
     /// stage-ordering invariant (`check_equipment_step_order`) reads at
@@ -1399,11 +1407,6 @@ pub struct Dwelling {
     /// The custom domain slot handle of each installed solver, in the
     /// same order: resolved once at installation, read every step.
     custom_solver_slots: Vec<hares_types::CustomDomainSlot>,
-    /// The live equipment ids the per-step snapshot retain reads.
-    /// Computed by the roster plan, installed by
-    /// `install_roster_caches`, and rebuilt on every equipment and actor
-    /// change.
-    active_equipment_ids: HashSet<EquipmentId>,
     /// Pre-allocated DomainUpdate buffers for each built-in solver, reused per step.
     thermal_update_buf: hares_types::DomainUpdate,
     humidity_update_buf: hares_types::DomainUpdate,
@@ -3085,6 +3088,7 @@ fn assemble_from_blueprint_with_seed(
         warnings: std::mem::take(warnings),
         warning_scratch: Vec::new(),
         humidity_alpha_key_scratch: String::new(),
+        humidity_alpha_caches: conversions::ZoneAlphaTelemetryCaches::default(),
         #[cfg(debug_assertions)]
         executed_actors_scratch: std::collections::HashSet::new(),
         stepped_stage_ranks: Vec::new(),
@@ -3111,7 +3115,6 @@ fn assemble_from_blueprint_with_seed(
         },
         custom_domain_solvers: Vec::new(),
         custom_solver_slots: Vec::new(),
-        active_equipment_ids: HashSet::new(),
         thermal_update_buf: hares_types::DomainUpdate::empty(hares_types::THERMAL),
         humidity_update_buf: hares_types::DomainUpdate::empty(hares_types::HUMIDITY),
         electrical_update_buf: hares_types::DomainUpdate::empty(hares_types::ELECTRICAL),
@@ -4235,17 +4238,16 @@ impl Dwelling {
             }
         }
 
-        // BTreeMaps keep actor and channel iteration deterministic; equipment
-        // `Telemetry` maps are HashMaps, so channels are re-collected rather
-        // than cloned.
+        // BTreeMaps keep actor and channel iteration deterministic; a
+        // `Telemetry`'s own registration order is insertion order, so its
+        // channels are re-collected into a sorted map rather than cloned.
         let mut actor_telemetry: std::collections::BTreeMap<
             String,
             std::collections::BTreeMap<String, f64>,
         > = std::collections::BTreeMap::new();
         let collect_channels = |tel: &hares_types::Telemetry| {
-            tel.0
-                .iter()
-                .map(|(k, &v)| (k.clone(), v))
+            tel.iter_all()
+                .map(|(k, v)| (k.to_string(), v))
                 .collect::<std::collections::BTreeMap<String, f64>>()
         };
 
@@ -4445,12 +4447,15 @@ impl Dwelling {
         if let Some(tel) = self.solver_feedback_actor.telemetry() {
             actor_channels.insert(
                 self.solver_feedback_actor.name().to_string(),
-                tel.0.keys().cloned().collect(),
+                tel.keys().map(str::to_string).collect(),
             );
         }
         for actor in &self.actors {
             if let Some(tel) = actor.telemetry() {
-                actor_channels.insert(actor.name().to_string(), tel.0.keys().cloned().collect());
+                actor_channels.insert(
+                    actor.name().to_string(),
+                    tel.keys().map(str::to_string).collect(),
+                );
             }
         }
         let surface = ObservationSurface {
@@ -5180,7 +5185,7 @@ impl Dwelling {
 
     /// Populates `latest_env.equipment_core` and `latest_env.equipment_telemetry`
     /// by snapshotting the current `core_output()` and `telemetry()` from every
-    /// equipment instance.  Called after `load_checkpoint` so that the first
+    /// equipment instance. Called by `restore_building_state` so that the first
     /// post-restore step's actors see committed equipment state rather than an
     /// empty map (which would force fallback paths in SOC-dependent actors like
     /// `EvDriverActor` and `BatteryManagementActor`).
@@ -5205,18 +5210,16 @@ impl Dwelling {
     fn snapshot_equipment_entry(&mut self, idx: usize) {
         let eq = self.equipment[idx].as_ref();
         let desc = eq.descriptor();
-        let id = self
-            .equipment_id_by_name
-            .get(&desc.name)
-            .copied()
-            .expect("invariant: equipment_id_by_name is built from this equipment set");
-        // Identity desync invariant: the name→id map is rebuilt only by
-        // a roster change, while equipment-side consumers read
+        // The roster's equipment ids are index-parallel with `self.equipment`
+        // (`install_roster_caches` builds them from the same vector), so the
+        // id resolves positionally with no name hashing.
+        let id = self.roster.equipment_ids[idx];
+        // Identity desync invariant: the roster ids are rebuilt only by a
+        // roster change, while equipment-side consumers read
         // `descriptor().id` live. A divergence here means some code path
-        // mutated an equipment's id after registration, so every
-        // id-keyed lookup would address the wrong equipment. No public
-        // API can reach it; this assert catches any future internal
-        // mutator.
+        // mutated an equipment's id after registration, so every id-keyed
+        // lookup would address the wrong equipment. No public API can reach
+        // it; this assert catches any future internal mutator.
         debug_assert_eq!(
             id, desc.id,
             "equipment '{}' id drifted from its registered identity",
@@ -7339,7 +7342,7 @@ destination = "memory"
             .iter()
             .filter_map(|actor| {
                 actor.telemetry().map(|tel| {
-                    let mut keys: Vec<String> = tel.0.keys().cloned().collect();
+                    let mut keys: Vec<String> = tel.keys().map(str::to_string).collect();
                     keys.sort();
                     (actor.name().to_string(), keys)
                 })
@@ -7492,7 +7495,6 @@ destination = "memory"
         // field's doc carries the proof).
         dwelling.roster.equipment_execution_order = compute_equipment_execution_order(&equipment);
         dwelling.roster.equipment_ids = equipment.iter().map(|eq| eq.descriptor().id).collect();
-        dwelling.active_equipment_ids = equipment.iter().map(|eq| eq.descriptor().id).collect();
         dwelling.roster.hvac_thermal_consistency =
             build_hvac_thermal_consistency(&dwelling.ports, &equipment);
         // The full producer bindings, rebuilt from the recorder's frozen
@@ -7526,19 +7528,7 @@ destination = "memory"
         dwelling
             .solver_feedback_actor
             .set_dispatch_targets(compute_equipment_dispatch_targets(&equipment));
-        dwelling.latest_env.equipment_telemetry.retain(|name, _| {
-            name == hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
-                || dwelling
-                    .equipment
-                    .iter()
-                    .any(|eq| eq.descriptor().name == *name)
-        });
-        dwelling.latest_env.equipment_core.retain(|id, _| {
-            dwelling
-                .equipment
-                .iter()
-                .any(|eq| eq.descriptor().id == *id)
-        });
+        dwelling.retain_live_equipment_snapshots();
         for eq in &dwelling.equipment {
             dwelling
                 .latest_env
@@ -12109,7 +12099,7 @@ occupancy = 1.0
 
         for actor in &actors {
             if let Some(tel) = actor.telemetry() {
-                for (key, &value) in &tel.0 {
+                for (key, value) in tel.iter_all() {
                     let col_name = format!("actor:{}:{}", actor.name(), key);
                     if let Some(&idx) = column_index.get(&col_name) {
                         scratch[idx] = value;
@@ -12840,9 +12830,8 @@ master_seed = 0
                 .find(|eq| eq.descriptor().name == "ASHP Cooler")
                 .unwrap_or_else(|| panic!("the fixture home builds an ASHP cooler"))
                 .telemetry()
-                .0
                 .keys()
-                .cloned()
+                .map(str::to_string)
                 .collect();
             keys.sort_unstable();
             keys
@@ -14634,34 +14623,47 @@ occupancy = 0.0
             .step()
             .expect("one failure is within the default budget");
 
-        let recorded = |column: &str| -> Vec<f64> {
-            dwelling
-                .flushed_batches()
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column_by_name(column)
-                        .unwrap_or_else(|| panic!("the frame has a {column} column"))
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                        .expect("numeric columns are f64")
-                        .values()
-                        .to_vec()
-                })
-                .collect()
+        use arrow::array::Array as _;
+        let recorded = |column: &str| -> Vec<(f64, bool)> {
+            let mut cells = Vec::new();
+            for batch in dwelling.flushed_batches() {
+                let values = batch
+                    .column_by_name(column)
+                    .unwrap_or_else(|| panic!("the frame has a {column} column"))
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                    .expect("numeric columns are f64");
+                cells
+                    .extend((0..values.len()).map(|row| (values.value(row), values.is_valid(row))));
+            }
+            cells
         };
         // The PV's irradiance is the absorbed (soiled, capacity-weighted)
         // irradiance its step computes, an output of the step like its
-        // power: a failed step computed none.
-        for (flow, delivered) in [
-            (format!("{heater} {ELECTRIC_POWER_SUFFIX}"), 0.5),
-            (format!("{heater} {COMPRESSOR_POWER_KW_SUFFIX}"), 0.5),
-            (end_use_electric_power_column(&EndUse::HVAC_HEATING), 0.5),
-            (format!("PV {PV_IRRADIANCE_SUFFIX}"), 640.0),
-            (format!("PV {PV_DC_POWER_SUFFIX}"), 0.2),
+        // power: a failed step computed none. Nullable flow cells stay
+        // null; non-nullable flows and aggregates carry a valid zero.
+        for (flow, delivered, failed_valid) in [
+            (format!("{heater} {ELECTRIC_POWER_SUFFIX}"), 0.5, true),
+            (format!("{heater} {COMPRESSOR_POWER_KW_SUFFIX}"), 0.5, false),
+            (
+                end_use_electric_power_column(&EndUse::HVAC_HEATING),
+                0.5,
+                true,
+            ),
+            (format!("PV {PV_IRRADIANCE_SUFFIX}"), 640.0, false),
+            (format!("PV {PV_DC_POWER_SUFFIX}"), 0.2, false),
         ] {
-            assert_eq!(recorded(&flow), vec![delivered, 0.0], "{flow}");
+            assert_eq!(
+                recorded(&flow),
+                vec![(delivered, true), (0.0, failed_valid)],
+                "{flow}"
+            );
         }
+        assert_eq!(
+            recorded("HVAC Duct Losses (W)"),
+            vec![(0.0, true); 2],
+            "the aggregate's zero stays valid across the failed step"
+        );
         for (column, committed) in [
             (format!("{heater} {SPEED_SUFFIX}"), 2.0),
             (format!("{heater} {DEFROST_STATE_SUFFIX}"), 1.0),
@@ -14673,7 +14675,7 @@ occupancy = 0.0
             (format!("EV {EV_CONNECTION_STATE_SUFFIX}"), 1.0),
             (format!("EV {EV_CHARGING_LEVEL_SUFFIX}"), 2.0),
         ] {
-            assert_eq!(recorded(&column), vec![committed; 2], "{column}");
+            assert_eq!(recorded(&column), vec![(committed, true); 2], "{column}");
         }
     }
 
@@ -16479,13 +16481,114 @@ destination = "memory"
             )))
             .expect("add");
         let id = dwelling.equipment_id_by_name["Removed"];
+        // A step populates both snapshot maps from the live roster; removal
+        // must evict the core output and the telemetry entry together.
+        dwelling.run_timestep(false).expect("step");
         assert!(dwelling.latest_env().equipment_core.contains_key(&id));
+        assert!(
+            dwelling
+                .latest_env()
+                .equipment_telemetry
+                .contains_key("Removed")
+        );
 
         dwelling.remove_equipment("Removed").expect("remove");
 
         assert!(
             !dwelling.latest_env().equipment_core.contains_key(&id),
             "the removed equipment's core output must leave the snapshot at removal"
+        );
+        assert!(
+            !dwelling
+                .latest_env()
+                .equipment_telemetry
+                .contains_key("Removed"),
+            "the removed equipment's telemetry must leave the snapshot at removal"
+        );
+    }
+
+    /// Replacing equipment drops the replaced equipment's entry from the
+    /// environment snapshot at once, so nothing reads the old equipment's
+    /// output under its old name afterwards.
+    #[test]
+    fn replaced_equipment_leaves_the_environment_snapshot_at_replacement() {
+        let mut dwelling = bestest_dwelling();
+        dwelling
+            .add_equipment(Box::new(TestEquipment::new(
+                "Original",
+                ControlCapabilities::empty(),
+            )))
+            .expect("add");
+        let old_id = dwelling.equipment_id_by_name["Original"];
+        dwelling.run_timestep(false).expect("step");
+        assert!(dwelling.latest_env().equipment_core.contains_key(&old_id));
+        assert!(
+            dwelling
+                .latest_env()
+                .equipment_telemetry
+                .contains_key("Original")
+        );
+
+        dwelling
+            .replace_equipment(
+                "Original",
+                Box::new(TestEquipment::new(
+                    "Replacement",
+                    ControlCapabilities::empty(),
+                )),
+            )
+            .expect("replace");
+
+        assert!(
+            !dwelling.latest_env().equipment_core.contains_key(&old_id),
+            "the replaced equipment's core output must leave the snapshot at replacement"
+        );
+        assert!(
+            !dwelling
+                .latest_env()
+                .equipment_telemetry
+                .contains_key("Original"),
+            "the replaced equipment's telemetry must leave the snapshot at replacement"
+        );
+    }
+
+    /// Replacement-in-kind must not leave the evicted equipment's state in
+    /// the actor-facing snapshot, including when the replacement explicitly
+    /// reuses the evictee's id.
+    #[test]
+    fn replacement_in_kind_refreshes_core_and_telemetry_snapshots() {
+        let mut dwelling = bestest_dwelling();
+        let mut original = TestEquipment::new("Original", ControlCapabilities::empty());
+        original.descriptor.core_capabilities = CoreCapabilities::HAS_MODE;
+        original.telemetry.insert("last_power_kw", 7.0);
+        original.core_output.state.operating_mode = Some(OperatingMode::Off);
+        dwelling.add_equipment(Box::new(original)).expect("add");
+        let id = dwelling.equipment_id_by_name["Original"];
+        dwelling.run_timestep(false).expect("step");
+        assert_eq!(
+            dwelling.latest_env().equipment_telemetry["Original"].get("last_power_kw"),
+            Some(7.0)
+        );
+
+        let mut replacement = TestEquipment::new("Original", ControlCapabilities::empty());
+        replacement.descriptor.core_capabilities = CoreCapabilities::HAS_MODE;
+        replacement.descriptor.id = id;
+        replacement.telemetry.insert("last_power_kw", 37.5);
+        replacement.core_output.state.operating_mode = Some(OperatingMode::Standby);
+        dwelling
+            .replace_equipment("Original", Box::new(replacement))
+            .expect("replace in kind");
+
+        let env = dwelling.latest_env();
+        assert_eq!(
+            env.equipment_telemetry["Original"].get("last_power_kw"),
+            Some(37.5),
+            "the replacement's telemetry must replace the evicted equipment's snapshot"
+        );
+        assert_eq!(
+            env.equipment_core[&id].state.operating_mode,
+            Some(OperatingMode::Standby),
+            "reusing the id must not retain the evicted equipment's core output"
         );
     }
 
@@ -16865,9 +16968,8 @@ destination = "memory"
             .and_then(|a| a.telemetry())
             .unwrap_or_else(|| panic!("{actor} is registered and publishes telemetry"));
         let mut entries: Vec<(String, u64)> = telemetry
-            .0
-            .iter()
-            .map(|(key, value)| (key.clone(), value.to_bits()))
+            .iter_all()
+            .map(|(key, value)| (key.to_string(), value.to_bits()))
             .collect();
         entries.sort();
         entries
@@ -21011,7 +21113,10 @@ occupancy = 0.0
                 .expect("full recorder");
         dwelling.recorders = vec![named_recorder, full_recorder];
         dwelling.roster.row_plan = row_plan;
-        dwelling.roster.recording.projections = dwelling.roster.row_plan.projections().to_vec();
+        dwelling
+            .roster
+            .recording
+            .install_projections(&dwelling.roster.row_plan);
         dwelling.roster.union_schema = schema;
         dwelling.roster.expected_columns = expected;
         dwelling.roster.recording.bindings = bindings;
@@ -21118,7 +21223,10 @@ occupancy = 0.0
             destination: hares_input::Destination::Memory,
         }];
         dwelling.roster.row_plan = row_plan;
-        dwelling.roster.recording.projections = dwelling.roster.row_plan.projections().to_vec();
+        dwelling
+            .roster
+            .recording
+            .install_projections(&dwelling.roster.row_plan);
         dwelling.roster.union_schema = schema;
         dwelling.roster.expected_columns = golden_columns.keys().cloned().collect();
         dwelling.roster.recording.bindings = bindings;
@@ -21437,7 +21545,7 @@ occupancy = 1.0"#,
     /// identically built dwellings step in lockstep; one reuses one
     /// buffer, one takes a fresh result per step.
     #[test]
-    fn rev_p1_into_matches_byvalue_every_step() {
+    fn step_into_matches_step_by_value_every_step() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let hpxml = root.join("tests/fixtures/hpxml/ochre_samples/base.xml");
         let schedule = root.join("data/examples/BEopt_example_schedule.csv");
@@ -21481,12 +21589,13 @@ occupancy = 1.0"#,
         assert_eq!(shared.zone_temperatures_c.len(), last_fresh_len);
     }
 
-    /// The step path's in-place telemetry snapshot must leave the map
-    /// content-identical to a fresh insert per step, including when a
-    /// foreign stale key and a wrong-shaped, value-corrupted entry are
-    /// injected between steps.
+    /// A live equipment's snapshot entry corrupted between steps (a stale
+    /// key plus a wrong value under a real key) is overwritten by the next
+    /// step's in-place snapshot: the entry is content-identical to a fresh
+    /// snapshot of the equipment, so a between-steps mutation cannot reach
+    /// the next step's actors.
     #[test]
-    fn rev_p1_telemetry_snapshot_rebuilds_content() {
+    fn snapshot_overwrites_corrupted_live_equipment_telemetry() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let hpxml = root.join("tests/fixtures/hpxml/ochre_samples/base.xml");
         let schedule = root.join("data/examples/BEopt_example_schedule.csv");
@@ -21512,36 +21621,40 @@ occupancy = 1.0"#,
         let names: Vec<String> = dwelling.equipment_id_by_name.keys().cloned().collect();
         assert!(!names.is_empty(), "fixture has equipment");
 
-        // Inject: (a) a foreign stale name; (b) under a live name, a
-        // wrong-shaped telemetry (stale key + corrupted live value).
-        dwelling
-            .latest_env
-            .equipment_telemetry
-            .insert("rev_p1_stale_equipment".to_string(), Telemetry::new());
-        let victim = names[0].clone();
+        // Corrupt one live equipment's entry: a stale key plus a wrong value
+        // under a real key. Choose an unsealed, populated entry and prove
+        // both writes landed, so the rebuild assertion cannot pass because
+        // the fixture rejected the corruption itself.
+        let (victim, corrupted_key) = names
+            .iter()
+            .find_map(|name| {
+                let entry = &dwelling.latest_env.equipment_telemetry[name];
+                if entry.is_sealed() {
+                    return None;
+                }
+                entry
+                    .keys()
+                    .next()
+                    .map(|key| (name.clone(), key.to_string()))
+            })
+            .expect("the fixture has an unsealed equipment entry with a live key");
         {
             let entry = dwelling
                 .latest_env
                 .equipment_telemetry
                 .get_mut(&victim)
-                .expect("the first step inserted the live equipment's entry");
-            entry.0.insert("rev_p1_stale_key".to_string(), 42.0);
-            entry.0.insert("defrost_cycle_state".to_string(), 999.0);
+                .expect("the selected live equipment entry exists");
+            entry.insert("snapshot_corruption_marker".to_string(), 42.0);
+            entry.insert(corrupted_key.clone(), 999.0);
+            assert_eq!(entry.get("snapshot_corruption_marker"), Some(42.0));
+            assert_eq!(entry.get(&corrupted_key), Some(999.0));
         }
 
-        dwelling.run_timestep(false).expect("step after injection");
+        dwelling.run_timestep(false).expect("step after corruption");
 
-        // The snapshot must equal a fresh per-equipment snapshot: the
-        // foreign name is gone, every live equipment's map content is
-        // exactly its equipment's live telemetry (keys AND values AND
-        // latches, via the derived Debug).
-        assert!(
-            !dwelling
-                .latest_env
-                .equipment_telemetry
-                .contains_key("rev_p1_stale_equipment"),
-            "a stale foreign entry survived the step"
-        );
+        // The snapshot must equal a fresh per-equipment snapshot: every live
+        // equipment's map content is exactly its equipment's live telemetry
+        // (keys, values, and latches, via the NaN-aware `PartialEq`).
         for name in &names {
             let entry = dwelling
                 .latest_env
@@ -21555,12 +21668,11 @@ occupancy = 1.0"#,
                 .expect("name resolves to equipment");
             let fresh = dwelling.equipment[idx].as_ref().telemetry();
             assert_eq!(
-                format!("{entry:?}"),
-                format!("{fresh:?}"),
+                entry, fresh,
                 "the snapshot entry for {name} is not content-identical to a fresh snapshot"
             );
             assert!(
-                !entry.0.contains_key("rev_p1_stale_key"),
+                !entry.contains_key("snapshot_corruption_marker"),
                 "a stale key survived the step in {name}'s entry"
             );
         }

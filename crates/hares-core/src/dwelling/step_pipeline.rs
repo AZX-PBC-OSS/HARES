@@ -319,7 +319,7 @@ impl StepPipeline {
             if d.latest_env.equipment_core.is_empty() {
                 return Err(HaresError::InvalidState(format!(
                     "equipment_core is empty on first post-restore step {}; \
-                     load_checkpoint must call snapshot_equipment_state",
+                     load_checkpoint must populate env_equipment_core",
                     d.clock.current_step(),
                 )));
             }
@@ -1569,6 +1569,7 @@ impl StepPipeline {
             &mut d.latest_env,
             &d.humidity_update_buf,
             &mut d.humidity_alpha_key_scratch,
+            &mut d.humidity_alpha_caches,
         );
         #[cfg(test)]
         d.record_snapshot_allocations(
@@ -1853,6 +1854,25 @@ impl StepPipeline {
             }
         }
 
+        // Humidity solver telemetry finiteness: checked after zone_temperature_nan
+        // so a NaN zone temperature reports its primary root cause first while any
+        // non-finite humidity alpha still fails closed at the step boundary.
+        if let Some((key, value)) = d
+            .latest_env
+            .equipment_telemetry
+            .get(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
+            .and_then(hares_types::Telemetry::non_finite_latch)
+        {
+            return Err(HaresError::NanDetected {
+                step_index: d.clock.current_step(),
+                zone_id: None,
+                value_name: format!(
+                    "telemetry key '{key}' on '{}' (rejected value {value})",
+                    hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
+                ),
+            });
+        }
+
         d.check_step_invariants(self.dt)?;
 
         // End of the `invariants` phase; the per-step telemetry snapshot
@@ -1940,7 +1960,7 @@ impl StepPipeline {
                     slot.actor_telemetry_keys.push(Arc::clone(cached));
                     continue;
                 }
-                let mut keys: Vec<String> = tel.0.keys().cloned().collect();
+                let mut keys: Vec<String> = tel.keys().map(str::to_string).collect();
                 keys.sort();
                 let entry = Arc::new((actor.name().to_string(), keys));
                 if tel.is_sealed() {
@@ -1994,17 +2014,33 @@ impl StepPipeline {
         // equipment that stepped this timestep. Snapshot runs AFTER all
         // equipment phases (Independent + Electrical + Thermal in Step 3) so
         // nothing is one step stale.
+        //
+        // Snapshot hygiene is enforced at the boundaries that can change it,
+        // never here: `install_roster_caches` filters both maps to the live
+        // roster on every equipment-set change, and `load_checkpoint` filters
+        // the restored maps against the live roster. The per-step
+        // retain/reserve that repeated that work every step is gone, so a
+        // foreign key reaching this point means some path mutated the
+        // equipment set outside the roster funnel; these debug assertions are
+        // the guard that keeps such a path from silently feeding stale state
+        // to actors. Compiled out in release, where the roster funnel is the
+        // only mutation path.
+        debug_assert!(
+            d.latest_env
+                .equipment_core
+                .keys()
+                .all(|id| d.roster.equipment_ids.contains(id)),
+            "equipment_core carries a key outside the live roster"
+        );
+        debug_assert!(
+            d.latest_env
+                .equipment_telemetry
+                .keys()
+                .all(|name| is_live_telemetry_name(&d.equipment_id_by_name, name)),
+            "equipment_telemetry carries a key outside the live roster"
+        );
         #[cfg(test)]
         let equipment_alloc_before = thread_allocations();
-        d.latest_env
-            .equipment_core
-            .retain(|id, _| d.active_equipment_ids.contains(id));
-        d.latest_env.equipment_core.reserve(d.equipment.len());
-        d.latest_env.equipment_telemetry.retain(|name, _| {
-            name == hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
-                || d.equipment_id_by_name.contains_key(name)
-        });
-        d.latest_env.equipment_telemetry.reserve(d.equipment.len());
         for idx in 0..d.equipment.len() {
             if d.step_failed[idx] {
                 continue;

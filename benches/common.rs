@@ -859,8 +859,8 @@ pub fn assert_checkpoint_round_trip(
         let Some(continuous_telemetry) = continuous_end.env_equipment_telemetry.get(name) else {
             continue;
         };
-        if telemetry.0.contains_key("shr") && !continuous_telemetry.0.contains_key("shr") {
-            telemetry.0.remove("shr");
+        if telemetry.contains_key("shr") && !continuous_telemetry.contains_key("shr") {
+            telemetry.unregister("shr");
             narrowed += 1;
         }
     }

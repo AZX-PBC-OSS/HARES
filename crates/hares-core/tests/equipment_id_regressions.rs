@@ -1270,11 +1270,10 @@ fn midrun_equipment_add_with_recording_gets_empty_map_not_panic() {
 /// `midrun_equipment_add_with_recording_gets_empty_map_not_panic`, but at
 /// verbosity 7 where the global "HVAC Duct Losses (W)" column exists. The
 /// column-map builder scopes the `expected` predicate to schema-known
-/// equipment (so the added equipment's map is entirely empty), but
-/// `record_step`'s debug invariant `if v >= 5 { debug_assert!(cols.duct_losses.is_some()) }`
-/// is NOT scoped that way: it demands the duct-losses column for every
-/// equipment, schema-known or not. A mid-run add at verbosity >= 5 should
-/// therefore panic the debug build on the first recorded step after the add.
+/// equipment, so the added equipment's map is empty except for the
+/// duct-losses aggregate, which resolves for any equipment when the schema
+/// carries it. A mid-run add at verbosity >= 5 must record the next step
+/// without panicking.
 #[test]
 fn midrun_equipment_add_with_recording_at_high_verbosity_does_not_panic() {
     let tmp = tempfile::tempdir().expect("temp dir");
@@ -1299,17 +1298,15 @@ fn midrun_equipment_add_with_recording_at_high_verbosity_does_not_panic() {
 
 /// The same mid-run add, but the added equipment's TYPED END USE matches
 /// the HVAC column family (`with_end_use(HVAC_HEATING)`, the descriptor's
-/// declaration, the retired name-string classifier's replacement), so
-/// record_step's type-gated verbosity-7 debug invariants (`fan_power`,
-/// `runtime_fraction`, and for the heat-pump-heater and cooling families
-/// `defrost_state`, `er_power`, `shr`, `latent_gains`) apply to it. Those
-/// columns resolve
-/// through the `in_schema` gate — a mid-run add after the schema froze is
-/// schema-unknown, so its map is empty by design — and the invariants must
-/// not demand per-equipment columns the schema never emitted: the
-/// established contract for schema-unknown equipment is missing values,
-/// never misattributed ones. The global `HVAC Duct Losses (W)` aggregate is
-/// the one column such equipment still resolves (it accumulates every
+/// declaration, the retired name-string classifier's replacement), so the
+/// type-gated verbosity-7 columns (`fan_power`, `runtime_fraction`, and for
+/// the heat-pump-heater and cooling families `defrost_state`, `er_power`,
+/// `shr`, `latent_gains`) would apply to a schema-known instance. Those
+/// columns resolve through the `in_schema` gate: a mid-run add after the
+/// schema froze is schema-unknown, so it resolves no per-equipment columns
+/// by design, and the established contract is missing values, never
+/// misattributed ones. The global `HVAC Duct Losses (W)` aggregate is the
+/// one column such equipment still resolves (it accumulates every
 /// equipment's contribution), pinned by the sibling test above.
 #[test]
 fn midrun_add_of_hvac_end_use_equipment_at_high_verbosity_does_not_panic() {

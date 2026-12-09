@@ -78,7 +78,7 @@ impl Dwelling {
             }
         }
 
-        Ok(DwellingCheckpoint {
+        let checkpoint = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: self.bldg_id,
             timestep_index: self.clock.current_step(),
@@ -134,7 +134,9 @@ impl Dwelling {
                 island_excess_w: self.island_excess_w,
             },
             warnings: self.warnings.snapshot(),
-        })
+        };
+        checkpoint.validate_for_json()?;
+        Ok(checkpoint)
     }
 
     /// Restore simulation state from a checkpoint.
@@ -250,16 +252,16 @@ impl Dwelling {
         self.island_excess_w = cp.electrical.island_excess_w;
         self.warnings.restore(cp.warnings.clone());
 
-        // Populate latest_env.equipment_core and equipment_telemetry from the
-        // restored equipment state so that actors read correct SOC, power flows,
-        // and connection state on the first post-restore step; then overwrite
-        // with the checkpoint's own carried maps: the actor-facing snapshots
-        // the saved run's actors read are the exact state to resume from,
-        // wherever an equipment's rebuilt telemetry differs from its
-        // committed one.
-        self.snapshot_equipment_state();
+        // Restore the checkpoint's actor-facing equipment snapshots directly:
+        // the saved run's actors read these exact maps at save time, which can
+        // differ from rebuilt equipment telemetry whenever an equipment's
+        // committed state diverges from its latest step snapshot. Then filter
+        // against the live roster and reserve capacity so any foreign keys
+        // from a hand-edited checkpoint are dropped once here rather than on
+        // every step.
         self.latest_env.equipment_telemetry = cp.env_equipment_telemetry;
         self.latest_env.equipment_core = cp.env_equipment_core;
+        self.retain_live_equipment_snapshots();
         self.restored_from_checkpoint = true;
         self.step_failed.fill(false);
         // The restore replaces all of a run's state, the finished-run latch
@@ -283,11 +285,14 @@ impl Dwelling {
     /// `DwellingBlueprint::build()` and already initialized via
     /// `Equipment::init()`. The tariff evaluator's state is not restored
     /// either (the clock resets to step 0; the segment attaches its own
-    /// tariff as assembly does). The checkpoint is validated before anything
-    /// changes, so on error the dwelling is left as it was. The segment
-    /// re-runs its steps from the start, so a finished run's recorded
-    /// result is cleared with the rest of the run's state: the segment's
-    /// own `finish()` finalises the re-run.
+    /// tariff as assembly does). The checkpoint and recorder lifecycle
+    /// constraints are validated before anything changes, so on error the
+    /// dwelling is left as it was. The segment re-runs its steps from the
+    /// start, so a finished or started run's recorded result, `Memory`
+    /// recorders, and metrics accumulator are reset cleanly for the rerun
+    /// (already-started or published file/callback recorders fail closed
+    /// without mutating dwelling state): the segment's own `finish()`
+    /// finalises the re-run.
     ///
     /// Refused on a run that ended part way through a step: its equipment
     /// is half-stepped and this restore keeps it (`load_checkpoint` resumes
@@ -305,10 +310,36 @@ impl Dwelling {
             )));
         }
         self.validate_building_state(cp)?;
+        for (recorder, spec) in self.recorders.iter().zip(self.reports.iter()) {
+            recorder.validate_reset_for_rerun().map_err(|err| {
+                HaresError::Io(format!(
+                    "restore_building_state: report '{}': {err}",
+                    spec.name
+                ))
+            })?;
+        }
+        let fresh_metrics = if self.sim_config.metrics
+            && (self.run_result.is_some() || self.clock.current_step() > 0)
+        {
+            self.build_metrics_calculator(&self.roster.union_schema, &self.roster.catalogue)?
+        } else {
+            None
+        };
         self.apply_building_state(cp)?;
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
         self.snapshot_equipment_state();
+        for (recorder, spec) in self.recorders.iter_mut().zip(self.reports.iter()) {
+            recorder.reset_for_rerun().map_err(|err| {
+                HaresError::Io(format!(
+                    "restore_building_state: report '{}': {err}",
+                    spec.name
+                ))
+            })?;
+        }
+        if let Some(calculator) = fresh_metrics {
+            self.metrics_calculator = Some(calculator);
+        }
         self.run_result = None;
         self.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);
         Ok(())
@@ -369,46 +400,16 @@ impl Dwelling {
                  configures {dwelling_names:?}"
             )));
         }
-        // The row streams must fit this dwelling's recorders.
+        // The row streams must fit this dwelling's recorders. The recorder
+        // owns the complete check, including schema nullability, so this
+        // pre-mutation gate cannot drift from the restore it fronts.
         for (section, recorder) in cp.reports.iter().zip(&self.recorders) {
-            let width = recorder.schema().fields().len().saturating_sub(1);
-            let rows = section.rows.timestamps.len();
-            if section.rows.chunk_size != recorder.chunk_size() {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' was written with chunk size {}, \
-                     this run uses {}",
-                    section.name,
-                    section.rows.chunk_size,
-                    recorder.chunk_size()
-                )));
-            }
-            if section.rows.values.len() != rows * width {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' carries {} values for {} rows of \
-                     {} columns",
-                    section.name,
-                    section.rows.values.len(),
-                    rows,
-                    width
-                )));
-            }
-            if section.rows.buffered_rows > rows {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' buffers {} rows beyond its {}",
-                    section.name, section.rows.buffered_rows, rows
-                )));
-            }
-            // The batch count must agree with the flushed shape the rows
-            // rebuild: the restore would refuse it, and here is before
-            // anything changed.
-            let expected_batches = section.rows.expected_batches(recorder.chunk_size());
-            if section.rows.batches_built != expected_batches {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' names {} built batches but its \
-                     rows rebuild {expected_batches}",
-                    section.name, section.rows.batches_built
-                )));
-            }
+            recorder.validate_rows(&section.rows).map_err(|err| {
+                HaresError::Io(format!(
+                    "checkpoint restore: report '{}': {err}",
+                    section.name
+                ))
+            })?;
         }
         // The metrics section's presence must match the request, and its
         // plan must resolve the same slots the fresh calculator's does;

@@ -706,8 +706,8 @@ fn finished_dwelling_loads_a_mid_run_checkpoint_and_finishes_anew() {
 }
 
 /// The same rule for the partial prior-segment restore: a finished
-/// dwelling accepts `restore_building_state`, steps again from the
-/// segment start and finalises its own result.
+/// dwelling accepts `restore_building_state`, resets its `Memory` recorders
+/// cleanly, steps again from the segment start and finalises its own result.
 #[test]
 fn finished_dwelling_restores_building_state_and_finishes_anew() {
     let toml = sim_toml(&memory_report("frame", 2));
@@ -734,6 +734,77 @@ fn finished_dwelling_restores_building_state_and_finishes_anew() {
     assert!(
         !std::sync::Arc::ptr_eq(&stale, &fresh),
         "finish() after the restore returns the re-run's own result, not the stale Arc"
+    );
+
+    let stale_report = &stale.reports[0];
+    let fresh_report = &fresh.reports[0];
+    let fresh_batch_rows: usize = fresh_report.batches().iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        fresh_report.rows, 96,
+        "the re-run's result must report the re-run's 96 rows"
+    );
+    assert_eq!(
+        fresh_batch_rows, 96,
+        "the re-run's result must carry the re-run's 96 rows of batches"
+    );
+    // 96 rows at output_chunk_size = 40 produce 3 batches (40 + 40 + 16).
+    assert_eq!(fresh_report.batches().len(), 3);
+    assert_eq!(fresh_report.batches_delivered, 3);
+    // Starting step 0 from step 10's thermal state produces different step-0
+    // temperatures/loads than the initial run, confirming the fresh batches
+    // hold newly recorded rerun rows rather than the stale pre-restore batches.
+    assert_ne!(
+        stale_report.batches(),
+        fresh_report.batches(),
+        "the re-run's batches must carry fresh data from the restored state, not stale batches"
+    );
+}
+
+/// A finished dwelling with a file-backed report refuses
+/// `restore_building_state` before mutating any state: the finished latch,
+/// cached `RunResult`, and published Parquet file remain intact.
+#[test]
+fn finished_file_backed_dwelling_rejects_restore_building_state_without_mutating() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let path = tmp.path().join("published.parquet");
+    let report = format!(
+        "\n[[reports]]\nname = \"disk\"\nselection = {{ verbosity = 2 }}\ndestination = {{ parquet = {{ path = {:?}, overwrite = false }} }}\n",
+        path.to_string_lossy()
+    );
+    let toml = sim_toml(&report);
+    let mut dwelling = Dwelling::from_config(dwelling_config(&toml)).expect("dwelling builds");
+    for _ in 0..10 {
+        dwelling.step().expect("step runs");
+    }
+    let checkpoint = dwelling.save_checkpoint().expect("save checkpoint");
+    for _ in 10..96 {
+        dwelling.step().expect("step runs");
+    }
+    let finished = dwelling.finish().expect("finish runs");
+    let published_bytes = std::fs::read(&path).expect("published parquet reads");
+
+    let err = dwelling
+        .restore_building_state(&checkpoint)
+        .expect_err("a finished file-backed dwelling must reject restore_building_state");
+    assert!(
+        matches!(err, HaresError::Io(_)) && err.to_string().contains("disk"),
+        "expected an actionable Io error naming the report, got: {err:?}"
+    );
+    assert!(
+        dwelling.step().is_err(),
+        "rejected restore must leave the finished latch intact"
+    );
+    let after = dwelling
+        .finish()
+        .expect("finish remains idempotent after rejected restore");
+    assert!(
+        std::sync::Arc::ptr_eq(&finished, &after),
+        "rejected restore must keep the original RunResult intact"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("published parquet reads after refusal"),
+        published_bytes,
+        "rejected restore must not alter the published file"
     );
 }
 

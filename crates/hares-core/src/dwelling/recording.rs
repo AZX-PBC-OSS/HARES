@@ -26,8 +26,8 @@ use std::collections::HashMap;
 use hares_envelope::EnvelopeComponentGains;
 use hares_equipment::Equipment;
 use hares_output::recording::{DiagnosticsBindings, OutputRowBindings, ZoneColumnCaches};
-use hares_output::{MetricsCalculator, OutputError, RowWriter, StreamingRecorder};
-use hares_types::{EnvironmentState, HaresError, PortSlots, ZoneId, telemetry_keys as tk};
+use hares_output::{MetricsCalculator, OutputError, RowPlan, RowWriter, StreamingRecorder};
+use hares_types::{EnvironmentState, HaresError, PortSlots, ZoneId};
 
 use crate::Actor;
 
@@ -137,6 +137,33 @@ pub(super) fn build_envelope_columns(column_index: &HashMap<String, usize>) -> V
         .collect()
 }
 
+/// One report's projection of the union row, classified once when the row
+/// plan is installed: the identity mapping lets the step push the union row
+/// straight to the recorder, every other mapping gathers through the reused
+/// scratch buffers. The classification is not per step: the plan is frozen
+/// for the run, so each report's projection is either the whole row or a
+/// fixed subset for its whole life.
+#[derive(Debug)]
+pub(super) enum ReportProjection {
+    /// The report's columns are the union row's slots `0..union_slots` in
+    /// order, so the union row is already the report's row.
+    Identity,
+    /// The union slots the report's columns select, in the report's own
+    /// column order.
+    Gather(Vec<usize>),
+}
+
+impl ReportProjection {
+    /// Classifies one report's projection against the union row's width.
+    fn classify(projection: &[usize], union_slots: usize) -> Self {
+        if projection.len() == union_slots && projection.iter().copied().eq(0..union_slots) {
+            Self::Identity
+        } else {
+            Self::Gather(projection.to_vec())
+        }
+    }
+}
+
 /// The dwelling's recording layer: the frozen producer bindings and the
 /// step's record path's own state. Installed by every roster change's
 /// plan (the bindings follow the roster, the rest the schema freeze).
@@ -154,10 +181,11 @@ pub(super) struct RecordingLayer {
     /// attribution) go through them, and the state-snapshot phase's
     /// zone-temperature fill reads the environment indices.
     pub(super) zones: ZoneColumnCaches,
-    /// The row plan's per-report projections, copied at freeze: the layer
-    /// pushes each report's projected row to its recorder through these
-    /// indices.
-    pub(super) projections: Vec<Vec<usize>>,
+    /// The row plan's per-report projections, classified at freeze: an
+    /// identity report pushes the union row itself, a gather report its
+    /// selected slots. The layer pushes each report's row to its recorder
+    /// through these.
+    pub(super) projections: Vec<ReportProjection>,
     /// Reused scratch for the per-report projected rows: the union row's
     /// values one report's projection selects, pushed to that report's
     /// recorder. Cleared and refilled per report per step.
@@ -214,6 +242,19 @@ pub(super) fn actor_telemetry_views<'a>(
 }
 
 impl RecordingLayer {
+    /// Installs the frozen row plan's per-report projections, classifying
+    /// each once here (at plan install) into the identity fast path or a
+    /// gather. The bindings and the plan are frozen together, so a plan
+    /// install is the only place a projection can change.
+    pub(super) fn install_projections(&mut self, plan: &RowPlan) {
+        let union_slots = plan.slots();
+        self.projections = plan
+            .projections()
+            .iter()
+            .map(|projection| ReportProjection::classify(projection, union_slots))
+            .collect();
+    }
+
     /// Writes one step's row and feeds every report's recorder: the
     /// dwelling-level columns, the per-equipment columns, the end-use
     /// aggregates, the actor telemetry columns, the zone columns, the
@@ -235,7 +276,7 @@ impl RecordingLayer {
         // per row as the milliseconds the Timestamp(Millisecond, None)
         // field carries.
         let time_ms = inputs.step.timestamp.and_utc().timestamp_millis();
-        let dwelling_columns = &self.bindings.dwelling;
+        let dwelling_columns = &mut self.bindings.dwelling;
 
         if let Some(idx) = dwelling_columns.total_electric {
             writer.write(idx, inputs.step.net_electric_power_w);
@@ -254,11 +295,13 @@ impl RecordingLayer {
         // state columns (mode, setpoint, SOC, schedule) read the committed
         // state; the flow and telemetry columns read what the equipment
         // delivered this step, which for a failed-and-rolled-back step is
-        // nothing.
+        // nothing. The telemetry-backed columns read through their cached
+        // slot, so a key is hashed once per schema generation, never per
+        // step.
         for (eq_idx, (eq, cols)) in inputs
             .equipment
             .iter()
-            .zip(&self.bindings.equipment)
+            .zip(self.bindings.equipment.iter_mut())
             .enumerate()
         {
             let co = eq.core_output();
@@ -281,11 +324,11 @@ impl RecordingLayer {
             if let Some(idx) = cols.speed {
                 writer.write_opt(idx, co.state.speed_index.map(f64::from));
             }
-            if let Some(idx) = cols.defrost_state {
-                writer.write_opt(idx, eq.telemetry().get(tk::DEFROST_CYCLE_STATE)); // allowed: defrost cycle state remains telemetry-only until CoreOutput gains a defrost_state field.
+            if let Some(col) = &mut cols.defrost_state {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: defrost cycle state remains telemetry-only until CoreOutput gains a defrost_state field.
             }
-            for &(key, idx) in &cols.v8_state_columns {
-                writer.write_opt(idx, eq.telemetry().get(key)); // allowed: v8 telemetry pass-through uses pre-resolved tk:: constants bound to `key`.
+            for col in &mut cols.v8_state_columns {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: v8 telemetry pass-through binds pre-resolved tk:: constants in TelemetryColumn.key.
             }
             if inputs.step_failed[eq_idx] {
                 // The step failed and was rolled back: the equipment
@@ -308,20 +351,20 @@ impl RecordingLayer {
                 if let Some(idx) = cols.energy_kwh {
                     writer.write(idx, 0.0);
                 }
-                if let Some(idx) = cols.er_power {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.er_power {
+                    writer.write(col.column, 0.0);
                 }
-                if let Some(idx) = cols.fan_power {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.fan_power {
+                    writer.write(col.column, 0.0);
                 }
                 if let Some(idx) = cols.main_power {
                     writer.write(idx, 0.0);
                 }
-                if let Some(idx) = cols.runtime_fraction {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.runtime_fraction {
+                    writer.write(col.column, 0.0);
                 }
-                if let Some(idx) = cols.latent_gains {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.latent_gains {
+                    writer.write(col.column, 0.0);
                 }
                 continue;
             }
@@ -379,63 +422,63 @@ impl RecordingLayer {
                     co.flows.electric_w.map_or(0.0, |e| e.net_consumption_w()) * dt_s,
                 );
             }
-            if let Some(idx) = cols.er_power {
+            if let Some(col) = &mut cols.er_power {
                 // OCHRE HVAC.py:1464-1467: ER Power = er_capacity * er_eir_rated * space_fraction / 1000.
                 // Maps to BACKUP_ER_KW (already space-fraction-adjusted in heater step).
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(0.0), // allowed: ER power remains telemetry-only until CoreOutput gains an er_power field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: ER power remains telemetry-only until CoreOutput gains an er_power field.
                 );
             }
             // Per-equipment HVAC performance columns at v7.
             // Some read from CoreOutput (setpoint, capacity, COP, speed, main_power),
             // the rest remain telemetry-only until their fields are promoted.
-            if let Some(idx) = cols.shr {
+            if let Some(col) = &mut cols.shr {
                 // The sensible heat ratio exists while the step delivered
                 // sensible cooling: the cell is null otherwise (the
                 // telemetry key holds the last cooling step's value, not a
-                // per-step presence), never a 0.0 sentinel.
-                writer.write_opt(
-                    idx,
-                    co.flows
-                        .sensible_cooling_w
-                        .filter(|sc| *sc < 0.0)
-                        .and_then(|_| eq.telemetry().get(tk::SHR)), // allowed: SHR remains telemetry-only until CoreOutput gains an SHR field.
-                );
+                // per-step presence), never a 0.0 sentinel. The read is
+                // gated before the cached lookup so a non-cooling step
+                // never reads the last cooling step's value.
+                let value = co
+                    .flows
+                    .sensible_cooling_w
+                    .filter(|sc| *sc < 0.0)
+                    .and_then(|_| col.get(eq.telemetry())); // allowed: SHR remains telemetry-only until CoreOutput gains an SHR field.
+                writer.write_opt(col.column, value);
             }
-            if let Some(idx) = cols.fan_power {
+            if let Some(col) = &mut cols.fan_power {
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0), // allowed: fan power remains telemetry-only until CoreOutput gains a fan power field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: fan power remains telemetry-only until CoreOutput gains a fan power field.
                 );
             }
             if let Some(idx) = cols.main_power {
                 writer.write(idx, co.performance.main_power_w.unwrap_or(0.0));
             }
-            if let Some(idx) = cols.runtime_fraction {
+            if let Some(col) = &mut cols.runtime_fraction {
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(0.0), // allowed: runtime fraction remains telemetry-only until CoreOutput gains an RTF field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: runtime fraction remains telemetry-only until CoreOutput gains an RTF field.
                 );
             }
-            if let Some(idx) = cols.latent_gains {
+            if let Some(col) = &mut cols.latent_gains {
                 // OCHRE HVAC.py:595: Latent Gains = latent_gain * space_fraction (pre-DSE).
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::LATENT_GAINS_W).unwrap_or(0.0), // allowed: latent gains remains telemetry-only until CoreOutput gains a latent gains field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: latent gains remains telemetry-only until CoreOutput gains a latent gains field.
                 );
             }
-            if let Some(idx) = cols.duct_losses {
+            if let Some(col) = &mut cols.duct_losses {
                 // Aggregate column: sum duct_loss_w across all HVAC equipment.
-                // Only the first equipment's index is used; all HVAC contributions
-                // are accumulated into the same row slot.
+                // All HVAC contributions are accumulated into the same row slot.
                 writer.add(
-                    idx,
-                    eq.telemetry().get(tk::DUCT_LOSS_W).unwrap_or(0.0), // allowed: duct loss remains telemetry-only until CoreOutput gains a duct loss field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: duct loss remains telemetry-only until CoreOutput gains a duct loss field.
                 );
             }
-            for &(key, idx) in &cols.v8_flow_columns {
-                writer.write_opt(idx, eq.telemetry().get(key)); // allowed: v8 telemetry pass-through uses pre-resolved tk:: constants bound to `key`.
+            for col in &mut cols.v8_flow_columns {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: v8 telemetry pass-through binds pre-resolved tk:: constants in TelemetryColumn.key.
             }
         }
 
@@ -472,17 +515,17 @@ impl RecordingLayer {
             }
         }
 
-        // Actor telemetry columns: pre-resolved column indices avoid
-        // per-timestep format!() allocation (parallel to the plan's
+        // Actor telemetry columns: pre-resolved bindings avoid per-timestep
+        // format!() allocation and key hashing (parallel to the plan's
         // equipment bindings). A key the actor did not emit this step
         // leaves its cell unwritten, null.
-        for (actor, pre_resolved) in inputs.actors.iter().zip(&self.bindings.actors) {
+        for (actor, pre_resolved) in inputs.actors.iter().zip(&mut self.bindings.actors) {
             if let Some(tel) = actor.telemetry() {
-                for (key, column_idx) in pre_resolved {
-                    if let Some(value) = tel.get(key) {
+                for col in pre_resolved {
+                    if let Some(value) = col.get(tel) {
                         // The actors hold SI values; the declared unit's
                         // reporting column converts once in the writer.
-                        writer.write(*column_idx, value);
+                        writer.write(col.column, value);
                     }
                 }
             }
@@ -556,46 +599,46 @@ impl RecordingLayer {
         // reconcile the keys are absent and the cells stay unwritten, null.
         if let Some(first_hvac_pos) = dwelling_columns.first_hvac {
             let first_hvac = &inputs.equipment[first_hvac_pos];
-            if let Some(idx) = dwelling_columns.scheduled_heating_setpoint {
+            if let Some(col) = &mut dwelling_columns.scheduled_heating_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: setpoint telemetry keys are populated by HVAC
                     // equipment reconcile logic after the first timestep; before
                     // that the cell stays unwritten, null.
-                    first_hvac.telemetry().get(tk::SCHEDULE_HEATING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
-            if let Some(idx) = dwelling_columns.scheduled_cooling_setpoint {
+            if let Some(col) = &mut dwelling_columns.scheduled_cooling_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: see the scheduled heating setpoint read above.
-                    first_hvac.telemetry().get(tk::SCHEDULE_COOLING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
-            if let Some(idx) = dwelling_columns.runtime_heating_setpoint {
+            if let Some(col) = &mut dwelling_columns.runtime_heating_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: see the scheduled heating setpoint read above.
-                    first_hvac.telemetry().get(tk::RUNTIME_HEATING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
-            if let Some(idx) = dwelling_columns.runtime_cooling_setpoint {
+            if let Some(col) = &mut dwelling_columns.runtime_cooling_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: see the scheduled heating setpoint read above.
-                    first_hvac.telemetry().get(tk::RUNTIME_COOLING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
         }
 
         for &(zone, value) in &gains.infiltration_by_zone {
-            if let Some(&idx) = self.zones.infiltration_columns.get(&zone) {
+            if let Some(idx) = self.zones.infiltration_column(zone) {
                 writer.write(idx, value);
             }
         }
 
         for &(zone, value) in &gains.interior_lwr_by_zone {
-            if let Some(&idx) = self.zones.lwr_columns.get(&zone) {
+            if let Some(idx) = self.zones.interior_lwr_column(zone) {
                 writer.write(idx, value);
             }
         }
@@ -608,7 +651,7 @@ impl RecordingLayer {
         // is reported in the separate "HVAC Duct Losses (W)" column at
         // verbosity 5, not here.
         for thermal in &inputs.ports.thermal {
-            if let Some(&(heat_idx, cool_idx)) = self.zones.hvac_columns.get(&thermal.zone) {
+            if let Some((heat_idx, cool_idx)) = self.zones.hvac_thermal_columns(thermal.zone) {
                 writer.write(
                     heat_idx,
                     thermal.sensible_for_category(hares_types::ThermalCategory::HvacHeating),
@@ -639,8 +682,8 @@ impl RecordingLayer {
 
         // Every report's recorder gets the row its selection projected out
         // of the union row, in the report's own column order. The
-        // projections were copied at freeze; the union row's borrow ends
-        // with the producers' writes above.
+        // projections were classified at freeze; the union row's borrow
+        // ends with the producers' writes above.
         // The run metrics' one path: the accumulator is fed per step from
         // the row plan's producer slots, before anything reads the row
         // onward. `None` when the run did not request metrics: the step
@@ -651,19 +694,49 @@ impl RecordingLayer {
             })?;
         }
         for (recorder, projection) in recorders.iter_mut().zip(self.projections.iter()) {
-            self.projected_row_buf.clear();
-            self.projected_row_buf
-                .extend(projection.iter().map(|&slot| writer.row()[slot]));
-            self.projected_valid_buf.clear();
-            self.projected_valid_buf
-                .extend(projection.iter().map(|&slot| writer.valid(slot)));
-            if let Err(err) =
-                recorder.push_row(time_ms, &self.projected_row_buf, &self.projected_valid_buf)
-            {
-                return Err(recorder_error("record push", err));
-            }
+            push_report_row(
+                recorder,
+                projection,
+                writer,
+                time_ms,
+                &mut self.projected_row_buf,
+                &mut self.projected_valid_buf,
+            )
+            .map_err(|err| recorder_error("record push", err))?;
         }
         Ok(())
+    }
+}
+
+/// Pushes one report's row to its recorder through the projection the layer
+/// classified at install. An identity projection hands the union row
+/// straight to the recorder (the all-valid fast path when no slot is null,
+/// otherwise the packed validity words); a gather projection copies its
+/// selected slots into the reused scratch buffers first. The one place the
+/// step path touches a recorder.
+fn push_report_row(
+    recorder: &mut StreamingRecorder,
+    projection: &ReportProjection,
+    writer: &RowWriter<'_>,
+    time_ms: i64,
+    gather_row: &mut Vec<f64>,
+    gather_valid: &mut Vec<bool>,
+) -> std::result::Result<(), OutputError> {
+    match projection {
+        ReportProjection::Identity => {
+            if writer.all_valid() {
+                recorder.push_row_all_valid(time_ms, writer.row())
+            } else {
+                recorder.push_row_bits(time_ms, writer.row(), writer.validity_words())
+            }
+        }
+        ReportProjection::Gather(slots) => {
+            gather_row.clear();
+            gather_row.extend(slots.iter().map(|&slot| writer.row()[slot]));
+            gather_valid.clear();
+            gather_valid.extend(slots.iter().map(|&slot| writer.valid(slot)));
+            recorder.push_row(time_ms, gather_row, gather_valid)
+        }
     }
 }
 
@@ -725,5 +798,149 @@ pub(super) fn recorder_error(context: &str, err: OutputError) -> HaresError {
     match err {
         OutputError::Callback { report, message } => HaresError::Callback { report, message },
         other => HaresError::Io(format!("{context} failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Array, Float64Array};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use hares_input::Destination;
+    use hares_types::Unit;
+
+    use super::*;
+
+    fn value_schema(columns: &[&str]) -> Schema {
+        let mut fields = vec![Field::new(
+            "Time",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )];
+        fields.extend(
+            columns
+                .iter()
+                .map(|name| Field::new(*name, DataType::Float64, true)),
+        );
+        Schema::new(fields)
+    }
+
+    fn memory_recorder(schema: Schema, chunk_size: usize) -> StreamingRecorder {
+        StreamingRecorder::new(schema, chunk_size, Destination::Memory).expect("memory recorder")
+    }
+
+    /// Every value column of a recorder's flushed batches as
+    /// `(is_valid, bits)` rows, concatenated in flush order.
+    fn recorded_columns(recorder: &StreamingRecorder, columns: usize) -> Vec<Vec<(bool, u64)>> {
+        let mut out = vec![Vec::new(); columns];
+        for batch in recorder.flushed_batches() {
+            for (column, rows) in out.iter_mut().enumerate() {
+                let array = batch
+                    .column(column + 1)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("f64 value column");
+                for row in 0..array.len() {
+                    rows.push((array.is_valid(row), array.value(row).to_bits()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn projection_classification_matches_the_union_row() {
+        // The full row in order is the identity mapping.
+        assert!(matches!(
+            ReportProjection::classify(&[0, 1, 2], 3),
+            ReportProjection::Identity
+        ));
+        // A proper subset, a reordering, and an empty projection against a
+        // non-empty row all gather.
+        assert!(matches!(
+            ReportProjection::classify(&[0, 1], 3),
+            ReportProjection::Gather(_)
+        ));
+        assert!(matches!(
+            ReportProjection::classify(&[2, 0], 3),
+            ReportProjection::Gather(_)
+        ));
+        assert!(matches!(
+            ReportProjection::classify(&[], 3),
+            ReportProjection::Gather(_)
+        ));
+        // An empty union row is trivially the identity.
+        assert!(matches!(
+            ReportProjection::classify(&[], 0),
+            ReportProjection::Identity
+        ));
+    }
+
+    /// An identity projection and a reordered subset gather record the same
+    /// cells: the identity report's columns 0..n match the gather report's
+    /// selected slots, across all-valid and mixed-null steps. This exercises
+    /// both recorder hand-offs an identity projection chooses between (the
+    /// all-valid fast path and the packed validity words) and the gather
+    /// scratch path.
+    #[test]
+    fn identity_and_gather_projections_record_identical_batches() {
+        // The union row spans three columns; report 0 records all three in
+        // order (identity), report 1 records columns 2 and 0 in that order
+        // (a reordered subset: gather).
+        let mut plan = RowPlan::from_resolved_projections(
+            3,
+            vec![Unit::None; 3],
+            vec![vec![0, 1, 2], vec![2, 0]],
+        );
+        let mut layer = RecordingLayer::default();
+        layer.install_projections(&plan);
+
+        let mut recorders = vec![
+            memory_recorder(value_schema(&["A", "B", "C"]), 4),
+            memory_recorder(value_schema(&["C", "A"]), 4),
+        ];
+
+        // Three steps: one all-valid, one with slot 1 null, one with slots
+        // 0 and 2 null. The two projections must record the same cells.
+        let steps: [&[Option<f64>]; 3] = [
+            &[Some(1.0), Some(2.0), Some(3.0)],
+            &[Some(4.0), None, Some(6.0)],
+            &[None, Some(8.0), None],
+        ];
+        let mut scratch_row = Vec::new();
+        let mut scratch_valid = Vec::new();
+        for (step, values) in steps.iter().enumerate() {
+            let timestamp = step as i64 * 1_000;
+            plan.begin_row(timestamp);
+            let mut writer = plan.writer();
+            for (slot, value) in values.iter().enumerate() {
+                if let Some(value) = value {
+                    writer.write(slot, *value);
+                }
+            }
+            for (recorder, projection) in recorders.iter_mut().zip(layer.projections.iter()) {
+                push_report_row(
+                    recorder,
+                    projection,
+                    &writer,
+                    timestamp,
+                    &mut scratch_row,
+                    &mut scratch_valid,
+                )
+                .expect("push");
+            }
+        }
+        for recorder in &mut recorders {
+            recorder.flush_and_close().expect("close");
+        }
+
+        let identity = recorded_columns(&recorders[0], 3);
+        let gather = recorded_columns(&recorders[1], 2);
+        assert_eq!(identity[0].len(), 3, "one recorded row per step");
+        assert_eq!(gather[0], identity[2], "gather column 0 is union slot 2");
+        assert_eq!(gather[1], identity[0], "gather column 1 is union slot 0");
+        assert!(
+            identity[1].iter().any(|&(valid, _)| !valid),
+            "the mixed-null steps must record a null through both paths"
+        );
     }
 }

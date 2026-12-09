@@ -944,10 +944,12 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "chrono",
+ "hashbrown",
  "libm",
  "rand",
  "rand_chacha",
  "rand_distr",
+ "rustc-hash",
  "serde",
  "serde_json",
  "strum",

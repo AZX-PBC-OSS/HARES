@@ -15,11 +15,12 @@
 //! writer that reads them and the gains-typed envelope extractors live
 //! with the gains type in `hares-core`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use arrow::datatypes::Schema;
 use hares_equipment::Equipment;
-use hares_types::{HaresError, Telemetry, ZoneId, telemetry_keys as tk};
+use hares_types::{HaresError, Telemetry, TelemetrySlotCache, ZoneId, telemetry_keys as tk};
 
 use crate::Catalogue;
 use crate::catalogue::EquipmentColumnFamilies;
@@ -51,7 +52,50 @@ pub fn build_output_column_index(schema: &Schema) -> HashMap<String, usize> {
         .collect()
 }
 
-/// Pre-resolved output column indices for one equipment piece.
+/// One telemetry-backed output column: the telemetry key it reads, the
+/// output column it writes, and a reusable slot cache.
+///
+/// The cache resolves both a present key (its dense telemetry slot) and an
+/// absent key (a cached miss) in O(1) after the first read, and refreshes
+/// itself whenever the telemetry's schema generation changes (a lazily
+/// registered channel, an `unregister`, or a state restore), so steady-state
+/// steps do not rehash the key. Built with the row plan's bindings; read by
+/// `record_step`.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetryColumn {
+    /// The telemetry key the column reads.
+    pub key: Cow<'static, str>,
+    /// The output column the value writes.
+    pub column: usize,
+    /// The key's cached telemetry slot, refreshed on a schema change.
+    cache: TelemetrySlotCache,
+}
+
+impl TelemetryColumn {
+    /// Binds `key` to output `column` with a fresh (unresolved) cache.
+    fn new(key: Cow<'static, str>, column: usize) -> Self {
+        Self {
+            key,
+            column,
+            cache: TelemetrySlotCache::default(),
+        }
+    }
+
+    /// Reads this column's value from `telemetry` through the cached slot.
+    /// A permanently absent key resolves `None` in O(1) after the first
+    /// read; a withdrawn value reads `None`.
+    pub fn get(&mut self, telemetry: &Telemetry) -> Option<f64> {
+        self.cache.get(telemetry, &self.key)
+    }
+}
+
+/// Binds a resolved output column to its telemetry `key`, or `None` when
+/// the schema carries no such column.
+fn telemetry_column(key: &'static str, column: Option<usize>) -> Option<TelemetryColumn> {
+    column.map(|column| TelemetryColumn::new(Cow::Borrowed(key), column))
+}
+
+/// Pre-resolved output bindings for one equipment piece.
 #[derive(Debug, Clone, Default)]
 pub struct EquipmentColumns {
     pub electric_power: Option<usize>,
@@ -65,21 +109,20 @@ pub struct EquipmentColumns {
     pub power_factor: Option<usize>,
     pub energy_kwh: Option<usize>,
     pub schedule: Option<usize>,
-    pub defrost_state: Option<usize>,
-    pub er_power: Option<usize>,
-    pub shr: Option<usize>,
+    pub defrost_state: Option<TelemetryColumn>,
+    pub er_power: Option<TelemetryColumn>,
+    pub shr: Option<TelemetryColumn>,
     pub speed: Option<usize>,
-    pub fan_power: Option<usize>,
+    pub fan_power: Option<TelemetryColumn>,
     pub main_power: Option<usize>,
-    pub runtime_fraction: Option<usize>,
-    pub latent_gains: Option<usize>,
-    pub duct_losses: Option<usize>,
-    /// Verbosity-8 per-equipment telemetry columns, as
-    /// (telemetry_key, column_index), split by what the value is: a state
-    /// is recorded even for a failed step (it keeps the committed value), a
-    /// flow is not (the failed step delivered nothing).
-    pub v8_state_columns: Vec<(&'static str, usize)>,
-    pub v8_flow_columns: Vec<(&'static str, usize)>,
+    pub runtime_fraction: Option<TelemetryColumn>,
+    pub latent_gains: Option<TelemetryColumn>,
+    pub duct_losses: Option<TelemetryColumn>,
+    /// Verbosity-8 per-equipment telemetry columns, split by what the value
+    /// is: a state is recorded even for a failed step (it keeps the
+    /// committed value), a flow is not (the failed step delivered nothing).
+    pub v8_state_columns: Vec<TelemetryColumn>,
+    pub v8_flow_columns: Vec<TelemetryColumn>,
 }
 
 /// What a frame column's value is, which decides what a failed step
@@ -342,17 +385,23 @@ fn plan_equipment_columns(
             let energy_kwh = resolve(&format!("{name} {ENERGY_SUFFIX}"))?;
             let schedule = resolve(&format!("{name} {SCHEDULE_SUFFIX}"))?;
             let defrost_state = if is_hp_heater {
-                resolve(&format!("{name} {DEFROST_STATE_SUFFIX}"))?
+                telemetry_column(
+                    tk::DEFROST_CYCLE_STATE,
+                    resolve(&format!("{name} {DEFROST_STATE_SUFFIX}"))?,
+                )
             } else {
                 None
             };
             let er_power = if is_hp_heater {
-                resolve(&format!("{name} {ER_POWER_SUFFIX}"))?
+                telemetry_column(
+                    tk::BACKUP_ER_KW,
+                    resolve(&format!("{name} {ER_POWER_SUFFIX}"))?,
+                )
             } else {
                 None
             };
             let shr = if is_cooling {
-                resolve(&format!("{name} {SHR_SUFFIX}"))?
+                telemetry_column(tk::SHR, resolve(&format!("{name} {SHR_SUFFIX}"))?)
             } else {
                 None
             };
@@ -362,7 +411,7 @@ fn plan_equipment_columns(
                 None
             };
             let fan_power = if is_hvac {
-                resolve(&format!("{name} {FAN_POWER_SUFFIX}"))?
+                telemetry_column(tk::FAN_KW, resolve(&format!("{name} {FAN_POWER_SUFFIX}"))?)
             } else {
                 None
             };
@@ -372,12 +421,18 @@ fn plan_equipment_columns(
                 None
             };
             let runtime_fraction = if is_hvac {
-                resolve(&format!("{name} {RUNTIME_FRACTION_SUFFIX}"))?
+                telemetry_column(
+                    tk::RUNTIME_FRACTION,
+                    resolve(&format!("{name} {RUNTIME_FRACTION_SUFFIX}"))?,
+                )
             } else {
                 None
             };
             let latent_gains = if is_cooling {
-                resolve(&format!("{name} {LATENT_GAINS_SUFFIX}"))?
+                telemetry_column(
+                    tk::LATENT_GAINS_W,
+                    resolve(&format!("{name} {LATENT_GAINS_SUFFIX}"))?,
+                )
             } else {
                 None
             };
@@ -392,12 +447,15 @@ fn plan_equipment_columns(
             // must still count toward the aggregate (gating it on
             // `in_schema` would fail the invariant and silently undercount
             // the aggregate in release builds).
-            let duct_losses = resolve_against_index(
-                HVAC_DUCT_LOSSES_COL,
-                column_index,
-                &name,
-                expected.contains(HVAC_DUCT_LOSSES_COL),
-            )?;
+            let duct_losses = telemetry_column(
+                tk::DUCT_LOSS_W,
+                resolve_against_index(
+                    HVAC_DUCT_LOSSES_COL,
+                    column_index,
+                    &name,
+                    expected.contains(HVAC_DUCT_LOSSES_COL),
+                )?,
+            );
 
             // V8 per-equipment telemetry diagnostic columns: resolved
             // leniently (a column no report selects is skipped), so the
@@ -465,7 +523,7 @@ fn build_end_use_aggregate_indices(
 }
 
 /// Resolve each actor's telemetry columns against the output column
-/// index: `(key, index)` entry lists, one per actor, in actor order.
+/// index: [`TelemetryColumn`] entry lists, one per actor, in actor order.
 /// Actors without telemetry get an empty entry list — the positional
 /// `zip` against the actor vector in `record_step` requires a per-actor
 /// entry regardless. Shared by the fresh-schema and frozen-schema roster
@@ -479,18 +537,18 @@ fn build_end_use_aggregate_indices(
 fn build_actor_column_map(
     actors: &[(&str, Option<&Telemetry>)],
     column_index: &HashMap<String, usize>,
-) -> Vec<Vec<(String, usize)>> {
+) -> Vec<Vec<TelemetryColumn>> {
     actors
         .iter()
         .map(|(actor_name, telemetry)| {
             let Some(tel) = telemetry else {
                 return Vec::new();
             };
-            let mut entries = Vec::with_capacity(tel.0.len());
-            for key in tel.0.keys() {
+            let mut entries = Vec::with_capacity(tel.len());
+            for key in tel.keys() {
                 let col_name = format!("actor:{actor_name}:{key}");
                 if let Some(&idx) = column_index.get(&col_name) {
-                    entries.push((key.clone(), idx));
+                    entries.push(TelemetryColumn::new(Cow::Owned(key.to_string()), idx));
                 }
             }
             entries
@@ -498,7 +556,7 @@ fn build_actor_column_map(
         .collect()
 }
 
-type V8Columns = Vec<(&'static str, usize)>;
+type V8Columns = Vec<TelemetryColumn>;
 
 /// Resolves one column name against the freeze-time column index. Schema
 /// drift for a column the schema owes the equipment (`expected`) is a typed
@@ -563,10 +621,10 @@ pub struct DwellingColumns {
     /// Position of the first HVAC or water-heater equipment, whose
     /// telemetry feeds the setpoint chain columns.
     pub first_hvac: Option<usize>,
-    pub scheduled_heating_setpoint: Option<usize>,
-    pub scheduled_cooling_setpoint: Option<usize>,
-    pub runtime_heating_setpoint: Option<usize>,
-    pub runtime_cooling_setpoint: Option<usize>,
+    pub scheduled_heating_setpoint: Option<TelemetryColumn>,
+    pub scheduled_cooling_setpoint: Option<TelemetryColumn>,
+    pub runtime_heating_setpoint: Option<TelemetryColumn>,
+    pub runtime_cooling_setpoint: Option<TelemetryColumn>,
 }
 
 /// Resolves the dwelling-level columns of the row plan against the
@@ -593,10 +651,22 @@ fn build_dwelling_columns(
         dhi_w_m2: resolve("DHI (W/m2)"),
         grid_frequency_hz: resolve("Grid Frequency (Hz)"),
         first_hvac,
-        scheduled_heating_setpoint: resolve(SCHEDULED_HEATING_SETPOINT_COL),
-        scheduled_cooling_setpoint: resolve(SCHEDULED_COOLING_SETPOINT_COL),
-        runtime_heating_setpoint: resolve(RUNTIME_HEATING_SETPOINT_COL),
-        runtime_cooling_setpoint: resolve(RUNTIME_COOLING_SETPOINT_COL),
+        scheduled_heating_setpoint: telemetry_column(
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            resolve(SCHEDULED_HEATING_SETPOINT_COL),
+        ),
+        scheduled_cooling_setpoint: telemetry_column(
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            resolve(SCHEDULED_COOLING_SETPOINT_COL),
+        ),
+        runtime_heating_setpoint: telemetry_column(
+            tk::RUNTIME_HEATING_SETPOINT_C,
+            resolve(RUNTIME_HEATING_SETPOINT_COL),
+        ),
+        runtime_cooling_setpoint: telemetry_column(
+            tk::RUNTIME_COOLING_SETPOINT_C,
+            resolve(RUNTIME_COOLING_SETPOINT_COL),
+        ),
     }
 }
 
@@ -610,8 +680,8 @@ pub struct OutputRowBindings {
     /// End-use aggregate electric-power column of each equipment, in
     /// equipment-vector order.
     pub end_use_aggregates: Vec<Option<usize>>,
-    /// Telemetry key to output column of each actor, in actor order.
-    pub actors: Vec<Vec<(String, usize)>>,
+    /// Telemetry columns of each actor, in actor order.
+    pub actors: Vec<Vec<TelemetryColumn>>,
     /// The slots valid every step whose value is the row's zero: the
     /// summed cells whose contributors exist (the duct losses slot when
     /// the dwelling has HVAC equipment; every bound end-use aggregate
@@ -787,7 +857,11 @@ pub fn build_output_row_bindings(
         .copied()
         .collect();
     if has_hvac {
-        always_valid_slots.extend(equipment_columns.iter().filter_map(|c| c.duct_losses));
+        always_valid_slots.extend(
+            equipment_columns
+                .iter()
+                .filter_map(|c| c.duct_losses.as_ref().map(|col| col.column)),
+        );
     }
     let claimed = claimed_slots(&dwelling, &equipment_columns, &end_use_aggregates);
     for (slot, field) in schema.fields().iter().skip(1).enumerate() {
@@ -827,11 +901,11 @@ fn claimed_slots(
         claimed.extend(cols.reactive_power);
         claimed.extend(cols.energy_kwh);
         claimed.extend(cols.schedule);
-        claimed.extend(cols.er_power);
-        claimed.extend(cols.fan_power);
+        claimed.extend(cols.er_power.as_ref().map(|col| col.column));
+        claimed.extend(cols.fan_power.as_ref().map(|col| col.column));
         claimed.extend(cols.main_power);
-        claimed.extend(cols.runtime_fraction);
-        claimed.extend(cols.latent_gains);
+        claimed.extend(cols.runtime_fraction.as_ref().map(|col| col.column));
+        claimed.extend(cols.latent_gains.as_ref().map(|col| col.column));
     }
     claimed.extend(end_use_aggregates.iter().flatten());
     claimed
@@ -839,8 +913,8 @@ fn claimed_slots(
 
 /// Resolves v8 per-equipment telemetry diagnostic columns for the given
 /// equipment instance, as (state columns, flow columns) of
-/// (telemetry_key, column_index) pairs populated directly from equipment
-/// telemetry in record_step.
+/// [`TelemetryColumn`] bindings populated directly from equipment telemetry
+/// in record_step.
 fn resolve_v8_columns(
     instance_name: &str,
     column_index: &HashMap<String, usize>,
@@ -890,9 +964,10 @@ fn resolve_v8_columns(
         }
         for &(key, suffix, value) in defs {
             if let Some(&idx) = column_index.get(&format!("{instance_name} {suffix}")) {
+                let column = TelemetryColumn::new(Cow::Borrowed(key), idx);
                 match value {
-                    State => state.push((key, idx)),
-                    Flow => flow.push((key, idx)),
+                    State => state.push(column),
+                    Flow => flow.push(column),
                 }
             }
         }
@@ -900,15 +975,23 @@ fn resolve_v8_columns(
     (state, flow)
 }
 
-/// Pre-resolved zone column indices for record_step, avoiding per-step format!() allocations.
+/// Pre-resolved zone column indices for `record_step`: the per-zone
+/// infiltration, interior-LWR and HVAC attribution columns, each a table
+/// of `(zone, column)` pairs sorted by zone id so a lookup is a binary
+/// search with no per-step hashing, beside the sorted zone ids and the
+/// environment and temperature-column indices the record path reads
+/// positionally.
 #[derive(Default)]
 pub struct ZoneColumnCaches {
-    /// ZoneId → column_index for per-zone infiltration columns (non-indoor only).
-    pub infiltration_columns: HashMap<ZoneId, usize>,
-    /// ZoneId → column_index for per-zone interior LWR columns.
-    pub lwr_columns: HashMap<ZoneId, usize>,
-    /// ZoneId → (heating_col, cooling_col) for per-zone HVAC thermal attribution columns.
-    pub hvac_columns: HashMap<ZoneId, (usize, usize)>,
+    /// `(zone, column)` pairs, sorted by zone id: the non-indoor zones'
+    /// infiltration columns.
+    infiltration_columns: Vec<(ZoneId, usize)>,
+    /// `(zone, column)` pairs, sorted by zone id: every zone's interior
+    /// long-wave radiation exchange column.
+    lwr_columns: Vec<(ZoneId, usize)>,
+    /// `(zone, (heating, cooling))` pairs, sorted by zone id: every zone's
+    /// per-zone HVAC thermal attribution columns.
+    hvac_columns: Vec<(ZoneId, (usize, usize))>,
     /// Zone IDs in sorted order for StepResult construction.
     pub sorted_zone_ids: Vec<ZoneId>,
     /// For each entry in sorted_zone_ids, the index into EnvironmentState::zones where
@@ -917,6 +1000,33 @@ pub struct ZoneColumnCaches {
     /// For each entry in sorted_zone_ids, the output column index for zone temperature,
     /// or None if no temperature column exists for that zone.
     pub zone_temp_col_indices: Vec<Option<usize>>,
+}
+
+impl ZoneColumnCaches {
+    /// The infiltration column of `zone`, or `None` when it has none (the
+    /// indoor zone and any zone without the column).
+    pub fn infiltration_column(&self, zone: ZoneId) -> Option<usize> {
+        lookup_zone_column(&self.infiltration_columns, zone).copied()
+    }
+
+    /// The interior-LWR column of `zone`, or `None` when it has none.
+    pub fn interior_lwr_column(&self, zone: ZoneId) -> Option<usize> {
+        lookup_zone_column(&self.lwr_columns, zone).copied()
+    }
+
+    /// The `(heating, cooling)` attribution columns of `zone`, or `None`
+    /// when it has none.
+    pub fn hvac_thermal_columns(&self, zone: ZoneId) -> Option<(usize, usize)> {
+        lookup_zone_column(&self.hvac_columns, zone).copied()
+    }
+}
+
+/// Binary-searches a `(zone, value)` table sorted by zone id.
+fn lookup_zone_column<T>(table: &[(ZoneId, T)], zone: ZoneId) -> Option<&T> {
+    table
+        .binary_search_by_key(&zone, |&(id, _)| id)
+        .ok()
+        .map(|index| &table[index].1)
 }
 
 /// The zone's output column label: the indoor zone by its role, an attic
@@ -945,12 +1055,14 @@ pub fn build_zone_column_caches(
     let mut sorted_zone_ids: Vec<ZoneId> = zones.iter().map(|z| z.id).collect();
     sorted_zone_ids.sort();
 
-    let mut infiltration_columns = HashMap::new();
-    let mut lwr_columns = HashMap::new();
-    let mut hvac_columns = HashMap::new();
+    let mut infiltration_columns = Vec::new();
+    let mut lwr_columns = Vec::new();
+    let mut hvac_columns = Vec::new();
     let mut zone_env_indices = Vec::with_capacity(sorted_zone_ids.len());
     let mut zone_temp_col_indices = Vec::with_capacity(sorted_zone_ids.len());
 
+    // `sorted_zone_ids` is sorted, so each table is built in ascending
+    // zone-id order: the lookup helpers' binary search precondition.
     for &zone_id in &sorted_zone_ids {
         // Pre-compute the index of this zone in the zones slice for O(1) hot-loop access.
         let env_idx = zones.iter().position(|z| z.id == zone_id);
@@ -961,19 +1073,19 @@ pub fn build_zone_column_caches(
         if zone_id != indoor_zone {
             let inf_key = format!("Infiltration Heat Gain - {label} (W)");
             if let Some(&idx) = column_index.get(&inf_key) {
-                infiltration_columns.insert(zone_id, idx);
+                infiltration_columns.push((zone_id, idx));
             }
         }
         let lwr_key = format!("Interior LWR Exchange - {label} (W)");
         if let Some(&idx) = column_index.get(&lwr_key) {
-            lwr_columns.insert(zone_id, idx);
+            lwr_columns.push((zone_id, idx));
         }
         let heat_key = format!("HVAC Heating Delivered - {label} (W)");
         let cool_key = format!("HVAC Cooling Delivered - {label} (W)");
         if let (Some(&heat_idx), Some(&cool_idx)) =
             (column_index.get(&heat_key), column_index.get(&cool_key))
         {
-            hvac_columns.insert(zone_id, (heat_idx, cool_idx));
+            hvac_columns.push((zone_id, (heat_idx, cool_idx)));
         }
         zone_env_indices.push(env_idx);
         zone_temp_col_indices.push(temp_col);
@@ -1858,9 +1970,7 @@ mod tests {
         let caches = build_zone_column_caches(&zones, &zone_types, ZoneId(1), &column_index);
 
         let (heat_idx, cool_idx) = caches
-            .hvac_columns
-            .get(&ZoneId(1))
-            .copied()
+            .hvac_thermal_columns(ZoneId(1))
             .expect("Indoor zone must have HVAC column indices at verbosity 6");
         assert_ne!(
             heat_idx, cool_idx,
@@ -1907,6 +2017,92 @@ mod tests {
         assert!((record_scratch[cool_idx] - 200.0).abs() < 1e-9);
     }
 
+    /// The dense zone tables answer by zone id exactly as the direct schema
+    /// lookups do: every present zone resolves its infiltration (non-indoor
+    /// only), interior-LWR and HVAC attribution columns, and a zone absent
+    /// from the roster resolves none of the three.
+    #[test]
+    fn zone_column_caches_lookup_parity_for_present_and_absent_zones() {
+        use hares_input::hpxml::ZoneType;
+
+        // Deliberately unsorted, sparse ids prove the builder establishes
+        // the binary-search ordering instead of inheriting roster order.
+        let zones = vec![
+            ZoneState {
+                id: ZoneId(30),
+                temperature_c: 30.0,
+                humidity_ratio: 0.008,
+                volume_m3: 120.0,
+            },
+            ZoneState {
+                id: ZoneId(10),
+                temperature_c: 21.0,
+                humidity_ratio: 0.008,
+                volume_m3: 200.0,
+            },
+            ZoneState {
+                id: ZoneId(20),
+                temperature_c: 25.0,
+                humidity_ratio: 0.008,
+                volume_m3: 80.0,
+            },
+        ];
+        let zone_types = vec![ZoneType::Attic, ZoneType::Conditioned, ZoneType::Garage];
+        let schema = crate::build_schema_for_specs(
+            &[],
+            6,
+            &[
+                (ZoneId(10), "Indoor".to_string()),
+                (ZoneId(20), "Zone_20".to_string()),
+                (ZoneId(30), "Attic".to_string()),
+            ],
+        );
+        let column_index = build_output_column_index(&schema);
+        let caches = build_zone_column_caches(&zones, &zone_types, ZoneId(10), &column_index);
+
+        assert_eq!(
+            caches.sorted_zone_ids,
+            vec![ZoneId(10), ZoneId(20), ZoneId(30)]
+        );
+        let expected = |name: &str| column_index.get(name).copied();
+
+        // The indoor zone has no infiltration column; the other zones do.
+        assert_eq!(caches.infiltration_column(ZoneId(10)), None);
+        for (zone, label) in [(ZoneId(20), "Zone_20"), (ZoneId(30), "Attic")] {
+            assert_eq!(
+                caches.infiltration_column(zone),
+                expected(&format!("Infiltration Heat Gain - {label} (W)")),
+                "zone {zone:?} infiltration column"
+            );
+        }
+        for (zone, label) in [
+            (ZoneId(10), "Indoor"),
+            (ZoneId(20), "Zone_20"),
+            (ZoneId(30), "Attic"),
+        ] {
+            assert_eq!(
+                caches.interior_lwr_column(zone),
+                expected(&format!("Interior LWR Exchange - {label} (W)")),
+                "zone {zone:?} interior-LWR column"
+            );
+            assert_eq!(
+                caches.hvac_thermal_columns(zone),
+                Some((
+                    expected(&format!("HVAC Heating Delivered - {label} (W)")).unwrap(),
+                    expected(&format!("HVAC Cooling Delivered - {label} (W)")).unwrap(),
+                )),
+                "zone {zone:?} HVAC attribution columns"
+            );
+        }
+
+        // Misses below, between and above the stored ids resolve no column.
+        for absent in [ZoneId(1), ZoneId(15), ZoneId(99)] {
+            assert_eq!(caches.infiltration_column(absent), None);
+            assert_eq!(caches.interior_lwr_column(absent), None);
+            assert_eq!(caches.hvac_thermal_columns(absent), None);
+        }
+    }
+
     /// The name-to-column index the row plan's freeze resolves against is
     /// built from the schema's value columns alone: the timestamp column
     /// leads and is excluded, so slot 0 is the first value column.
@@ -1948,11 +2144,64 @@ mod tests {
             map[0].is_empty(),
             "an actor without telemetry binds nothing"
         );
+        assert_eq!(map[1].len(), 1, "the telemetry key resolves to one column");
         assert_eq!(
-            map[1],
-            vec![("away".to_string(), 0)],
+            map[1][0].key.as_ref(),
+            "away",
+            "the binding carries the actor's telemetry key"
+        );
+        assert_eq!(
+            map[1][0].column, 0,
             "the telemetry key resolves to its schema column"
         );
+    }
+
+    /// A telemetry column resolves its key through the cached slot and
+    /// re-resolves it whenever the telemetry schema changes, so the record
+    /// path reads a key once per schema generation and never sees a stale
+    /// slot: a lazily registered key appears, a withdrawn value reads null,
+    /// a structural change re-resolves, and an `unregister` reads a miss.
+    #[test]
+    fn telemetry_column_reads_through_the_cached_slot_across_schema_changes() {
+        let mut telemetry = Telemetry::with_capacity(4);
+        let mut column = super::TelemetryColumn::new(Cow::Borrowed("shr"), 3);
+        assert_eq!(column.column, 3, "the binding keeps its output column");
+
+        // A permanently absent key reads None (the cached miss).
+        assert_eq!(column.get(&telemetry), None);
+
+        // The cooling equipment's lazy registration: the key appears and
+        // the column auto-invalidates on the new schema generation.
+        telemetry.set_or_register("shr", 0.8);
+        assert_eq!(column.get(&telemetry), Some(0.8));
+
+        // A structural change (another key) bumps the generation; the
+        // column re-resolves the same key.
+        telemetry.insert("other", 1.0);
+        assert_eq!(column.get(&telemetry), Some(0.8));
+
+        // A withdrawn value (the producer's per-step absence) reads null.
+        telemetry.remove("shr");
+        assert_eq!(column.get(&telemetry), None);
+
+        // Re-writing the registered key reads the new value.
+        telemetry.set_or_register("shr", 0.5);
+        assert_eq!(column.get(&telemetry), Some(0.5));
+
+        // `unregister` removes the key: the column reads a cached miss.
+        telemetry.unregister("shr");
+        assert_eq!(column.get(&telemetry), None);
+
+        // Re-registering after the withdrawal reads the new value.
+        telemetry.set_or_register("shr", 0.9);
+        assert_eq!(column.get(&telemetry), Some(0.9));
+
+        // The state-restore path replaces the whole telemetry map: the
+        // column re-resolves against the restored schema.
+        let mut restored = Telemetry::with_capacity(2);
+        restored.insert("shr", 0.2);
+        telemetry.clone_from(&restored);
+        assert_eq!(column.get(&telemetry), Some(0.2));
     }
 
     /// Diagnostics zone column names parse by zone id and kind, and a name

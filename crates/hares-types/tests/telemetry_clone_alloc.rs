@@ -7,7 +7,7 @@
 use std::hint::black_box;
 
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
-use hares_types::{DomainId, DomainUpdate, Telemetry, ZoneId};
+use hares_types::{DomainId, DomainUpdate, Telemetry, TelemetryField, ZoneId};
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
@@ -19,37 +19,31 @@ fn telemetry_with_keys(keys: &[&str], offset: f64) -> Telemetry {
         .collect()
 }
 
-/// Latches the non-finite write the entry's test names: a rejected `insert`
-/// leaves the value out of the map and the `(key, value)` in the latch.
-fn telemetry_latched_non_finite() -> Telemetry {
-    let mut t = telemetry_with_keys(&["power_kw"], 1.0);
-    t.insert("power_kw", f64::NAN);
+/// A fresh map with the given keys, then a rejected non-finite write: the
+/// `(key, value)` lands in the non-finite latch and the value is untouched.
+fn telemetry_latched_non_finite(key: &str) -> Telemetry {
+    let mut t = telemetry_with_keys(&[key], 1.0);
+    t.insert(key.to_string(), f64::NAN);
     t
 }
 
-/// Latches the unknown key: the first `set` of an unregistered key.
-fn telemetry_latched_unknown_key() -> Telemetry {
+/// A fresh map with the given keys, then a `set` of an unregistered key:
+/// the unknown-key latch holds the first such name.
+fn telemetry_latched_unknown_key(key: &str) -> Telemetry {
     let mut t = telemetry_with_keys(&["power_kw"], 1.0);
-    t.set("unregistered", 2.0);
+    t.set(key, 2.0);
     t
 }
 
-fn assert_clone_from_allocates_zero(dst: &mut Telemetry, src: &Telemetry) {
+fn allocations_of_clone_from(dst: &mut Telemetry, src: &Telemetry) -> u64 {
     black_box(&dst);
     let before = thread_allocations().expect("the test installs the counting allocator");
     dst.clone_from(src);
     let after = thread_allocations().expect("the test installs the counting allocator");
-    assert_eq!(
-        after - before,
-        0,
-        "clone_from between matched-shape maps must not allocate"
-    );
+    after - before
 }
 
-fn assert_clone_from_copies_latches(dst: &mut Telemetry, src: &Telemetry) {
-    dst.clone_from(src);
-    // The map's values are never non-finite and compare directly.
-    assert_eq!(dst.0, src.0, "clone_from must copy every value");
+fn assert_latches_match(dst: &Telemetry, src: &Telemetry) {
     // The non-finite latch carries NaN, which is never equal to itself:
     // compare the key and the bit pattern.
     let latch = |t: &Telemetry| {
@@ -69,72 +63,115 @@ fn assert_clone_from_copies_latches(dst: &mut Telemetry, src: &Telemetry) {
 }
 
 #[test]
-fn telemetry_clone_from_same_keys_allocates_nothing() {
-    let keys = ["power_kw", "soc", "reactive_power_var"];
-
-    // Same keys, no latch: the in-place path overwrites the f64 slots and
-    // allocates nothing. The values equal the source afterwards.
-    let mut dst = telemetry_with_keys(&keys, 0.0);
-    let src = telemetry_with_keys(&keys, 10.0);
-    assert_clone_from_allocates_zero(&mut dst, &src);
-    assert_eq!(dst, src, "same-key clone_from must copy every value");
-    assert_eq!(dst.non_finite_latch(), None);
-    assert_eq!(dst.unknown_key_latch(), None);
-
-    // Both latches clean on both sides is the steady state above; the
-    // same assertion with the latches explicitly set on neither side but
-    // the destination holding a stale latch: a clean source clears both
-    // latches of a latched destination.
-    let mut latched_dst = telemetry_with_keys(&keys, 0.0);
-    latched_dst.insert("power_kw", f64::NAN);
-    latched_dst.set("unregistered", 1.0);
-    assert!(latched_dst.non_finite_latch().is_some());
-    assert!(latched_dst.unknown_key_latch().is_some());
-    let clean_src = telemetry_with_keys(&keys, 10.0);
-    assert_clone_from_allocates_zero(&mut latched_dst, &clean_src);
-    assert_eq!(latched_dst, clean_src);
+fn clone_from_with_a_shared_schema_allocates_nothing() {
+    // `src.clone()` shares the schema `Arc`, so the fast path overwrites the
+    // f64 slots in place.
+    let src = telemetry_with_keys(&["power_kw", "soc", "reactive_power_var"], 10.0);
+    let mut dst = src.clone();
+    dst.set("power_kw", 0.0);
     assert_eq!(
-        latched_dst.non_finite_latch(),
-        None,
-        "a clean source clears the non-finite latch"
+        allocations_of_clone_from(&mut dst, &src),
+        0,
+        "clone_from between maps sharing a schema must not allocate"
     );
-    assert_eq!(
-        latched_dst.unknown_key_latch(),
-        None,
-        "a clean source clears the unknown-key latch"
-    );
-
-    // Different key sets: the fallback path. The result equals the source.
-    let mut dst = telemetry_with_keys(&["power_kw", "extra"], 0.0);
-    let src = telemetry_with_keys(&["power_kw", "soc"], 5.0);
-    dst.clone_from(&src);
-    assert_eq!(
-        dst, src,
-        "a different key set falls back and still equals the source"
-    );
+    assert_eq!(dst, src, "a shared-schema clone_from must copy every value");
 }
 
 #[test]
-fn telemetry_clone_from_copies_a_latched_source_on_both_paths() {
-    // The in-place path (same keys): a latched source yields a latched copy.
-    let mut dst = telemetry_with_keys(&["power_kw"], 0.0);
-    let src = telemetry_latched_non_finite();
-    assert_clone_from_copies_latches(&mut dst, &src);
+fn clone_from_with_a_distinct_schema_reuses_value_capacity() {
+    // Two independently built maps hold distinct schema `Arc`s but the same
+    // keys, so the fallback adopts the source's schema and copies the values
+    // into the destination's already-sufficient capacity.
+    let keys = ["power_kw", "soc", "reactive_power_var"];
+    let src = telemetry_with_keys(&keys, 10.0);
+    let mut dst = telemetry_with_keys(&keys, 0.0);
+    assert_eq!(
+        allocations_of_clone_from(&mut dst, &src),
+        0,
+        "clone_from with a sufficient value capacity must not allocate"
+    );
+    assert_eq!(dst, src, "the adopted-schema path must copy every value");
 
-    // The fallback path (different keys): same latch rule.
-    let mut dst = telemetry_with_keys(&["other_key"], 0.0);
-    let src = telemetry_latched_non_finite();
-    assert_clone_from_copies_latches(&mut dst, &src);
+    // A shorter destination grows through the fallback and still equals the
+    // source.
+    let mut short = telemetry_with_keys(&["power_kw"], 0.0);
+    short.clone_from(&src);
+    assert_eq!(short, src);
+}
 
-    // The unknown-key latch, in place (same keys).
-    let mut dst = telemetry_with_keys(&["power_kw"], 0.0);
-    let src = telemetry_latched_unknown_key();
-    assert_clone_from_copies_latches(&mut dst, &src);
+#[test]
+fn clone_from_clears_a_destination_latch_on_both_paths() {
+    // A clean source clears both latches of a latched destination, on the
+    // shared-schema fast path and the distinct-schema fallback.
+    let clean = telemetry_with_keys(&["power_kw"], 1.0);
+    let mut fast_dst = clean.clone();
+    fast_dst.insert("power_kw", f64::NAN);
+    fast_dst.set("unregistered", 1.0);
+    assert!(fast_dst.non_finite_latch().is_some());
+    assert!(fast_dst.unknown_key_latch().is_some());
+    assert_eq!(allocations_of_clone_from(&mut fast_dst, &clean), 0);
+    assert_eq!(fast_dst, clean);
+    assert!(fast_dst.non_finite_latch().is_none());
+    assert!(fast_dst.unknown_key_latch().is_none());
 
-    // The unknown-key latch, fallback path (different keys).
-    let mut dst = telemetry_with_keys(&["other_key"], 0.0);
-    let src = telemetry_latched_unknown_key();
-    assert_clone_from_copies_latches(&mut dst, &src);
+    let mut slow_dst = telemetry_latched_non_finite("power_kw");
+    slow_dst.set("unregistered", 1.0);
+    let clean_other = telemetry_with_keys(&["power_kw"], 10.0);
+    assert_eq!(allocations_of_clone_from(&mut slow_dst, &clean_other), 0);
+    assert_eq!(slow_dst, clean_other);
+    assert!(slow_dst.non_finite_latch().is_none());
+    assert!(slow_dst.unknown_key_latch().is_none());
+}
+
+#[test]
+fn clone_from_copies_a_source_latch_on_both_paths() {
+    // A latched source yields a latched copy, on the shared-schema fast path
+    // and the distinct-schema fallback.
+    let shared_src = telemetry_latched_non_finite("power_kw");
+    let mut shared_dst = shared_src.clone();
+    shared_dst.set("power_kw", 0.0);
+    shared_dst.clone_from(&shared_src);
+    assert_latches_match(&shared_dst, &shared_src);
+
+    let mut fallback_dst = telemetry_with_keys(&["other_key"], 0.0);
+    let fallback_src = telemetry_latched_non_finite("power_kw");
+    fallback_dst.clone_from(&fallback_src);
+    assert_latches_match(&fallback_dst, &fallback_src);
+
+    // The unknown-key latch, on both paths.
+    let unknown_src = telemetry_latched_unknown_key("unregistered");
+    let mut unknown_shared = unknown_src.clone();
+    unknown_shared.clone_from(&unknown_src);
+    assert_latches_match(&unknown_shared, &unknown_src);
+    let mut unknown_fallback = telemetry_with_keys(&["other_key"], 0.0);
+    unknown_fallback.clone_from(&unknown_src);
+    assert_latches_match(&unknown_fallback, &unknown_src);
+}
+
+#[test]
+fn clone_from_of_a_sealed_map_allocates_nothing() {
+    // The seal is a shared `Arc<HashSet>`: cloning it across the pointer
+    // copy is a refcount bump, never a heap allocation.
+    let fields = [
+        TelemetryField::power_kw("charge_kw", "charging power"),
+        TelemetryField::ratio("soc", "state of charge"),
+    ];
+    let src = Telemetry::from_fields(&fields);
+    let mut dst = src.clone();
+    dst.set("charge_kw", 9.0);
+    assert_eq!(
+        allocations_of_clone_from(&mut dst, &src),
+        0,
+        "clone_from of a sealed map must not allocate"
+    );
+    assert_eq!(dst, src);
+    assert!(dst.is_sealed());
+
+    // Two independently built sealed maps share the declaration set's
+    // contents but not its `Arc`; the seal still copies without allocating.
+    let other = Telemetry::from_fields(&fields);
+    assert_eq!(allocations_of_clone_from(&mut dst, &other), 0);
+    assert_eq!(dst, other);
 }
 
 #[test]
