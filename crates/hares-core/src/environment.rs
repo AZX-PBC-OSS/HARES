@@ -2960,6 +2960,84 @@ mod tests {
         assert_weather_row_idx_parity(&manager, "actual-year file");
     }
 
+    /// Sub-hourly steps read their slot inside an hourly record's interpolated
+    /// block, and multi-hour steps read the downsampled row. Expected values
+    /// come straight from the original hourly fixture, independently of the
+    /// evaluator's own layout mapping; the per-step evaluator is the parity
+    /// oracle for the remaining weather channels. A mid-hour start exercises
+    /// the interpolation's within-hour offset.
+    #[test]
+    fn forcing_weather_row_idx_matches_resampled_layouts() {
+        for (name, step_secs, start) in [
+            (
+                "interpolated hourly weather",
+                900,
+                utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 30, 0).unwrap(),
+            ),
+            (
+                "downsampled hourly weather",
+                7200,
+                utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap(),
+            ),
+        ] {
+            let source = row_indexed_weather(365);
+            let hourly_wind = source.wind_speed_m_s.clone();
+            let manager = EnvironmentManager::new_with_options(
+                source,
+                hourly_schedule(120),
+                &building(Some(21.0)),
+                StdDuration::from_secs(step_secs),
+                start,
+                EnvironmentInitOptions {
+                    horizon_steps: Some(120),
+                    ..EnvironmentInitOptions::default()
+                },
+            )
+            .expect("manager");
+            let evaluator = &manager.weather_evaluator;
+            let mut per_step = evaluator.clone();
+            per_step.forcing = None;
+            let table = manager.forcing_table().expect("the table built");
+
+            for step in 0..table.len() {
+                let now = evaluator.time_at(step as u64);
+                let record = now.ordinal0() as usize * 24 + now.hour() as usize;
+                let (expected_row, expected_wind) = match step_secs {
+                    900 => {
+                        let row_in_hour =
+                            (now.minute() as usize * 60 + now.second() as usize) / 900;
+                        let weight = (row_in_hour + 1) as f64 / 4.0;
+                        // The default first-hour rule uses hour 24 of the
+                        // run's first day; later hours use the previous row.
+                        let previous = if record == 0 { 23 } else { record - 1 };
+                        (
+                            record * 4 + row_in_hour,
+                            hourly_wind[previous] * (1.0 - weight) + hourly_wind[record] * weight,
+                        )
+                    }
+                    7200 => {
+                        let row = record / 2;
+                        (row, (hourly_wind[row * 2] + hourly_wind[row * 2 + 1]) / 2.0)
+                    }
+                    _ => unreachable!("the case table selects the layout"),
+                };
+                assert_eq!(
+                    table.row(step).weather_row_idx as usize,
+                    expected_row,
+                    "{name}: step {step} stored the wrong resampled row"
+                );
+                let actual = evaluator.evaluate(now, step as u64).expect("evaluate");
+                assert_eq!(
+                    actual.wind_speed_m_s.to_bits(),
+                    expected_wind.to_bits(),
+                    "{name}: step {step} published weather from the wrong source rows"
+                );
+                let fallback = per_step.evaluate(now, step as u64).expect("per-step");
+                assert_step_weather_bits_equal(&actual, &fallback, name);
+            }
+        }
+    }
+
     /// Asserts every forcing row's `weather_row_idx` equals the row the
     /// per-step calendar-date addressing resolves, and that the evaluated
     /// step reads the wind speed of that stored row.

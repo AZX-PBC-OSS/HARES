@@ -80,6 +80,15 @@ fn build_dwelling_with_base_load(dir: &Path) -> (PathBuf, Dwelling) {
     (toml_path, dwelling)
 }
 
+fn dwelling_with_scheduled_space(dir: &Path) -> Dwelling {
+    let (_toml, mut dwelling) = build_dwelling_with_base_load(dir);
+    dwelling
+        .environment
+        .set_ambient_locations([AmbientLocation::OtherHousingUnit])
+        .expect("the building has a conditioned zone");
+    dwelling
+}
+
 /// If `prior_electrical_summary` is not checkpointed, the first post-restore
 /// step sees an all-zeros ElectricalSummary and actors that read
 /// `env.electrical` make decisions on stale data. This test saves a
@@ -726,20 +735,15 @@ fn resumed_run_equals_continuous_run() {
 #[test]
 fn restored_zones_drive_the_next_step_scheduled_space_air() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let with_ambient = || {
-        let (_toml, mut dwelling) = build_dwelling_with_base_load(dir.path());
-        dwelling
-            .environment
-            .set_ambient_locations([AmbientLocation::OtherHousingUnit])
-            .expect("the building has a conditioned zone");
-        dwelling
-    };
     let k = 5;
 
-    let initial_zones = with_ambient().latest_env().zones.clone();
+    let initial_zones = dwelling_with_scheduled_space(dir.path())
+        .latest_env()
+        .zones
+        .clone();
 
     // The uninterrupted run through the first post-checkpoint step.
-    let mut continuous = with_ambient();
+    let mut continuous = dwelling_with_scheduled_space(dir.path());
     for _ in 0..=k {
         continuous.step().expect("continuous step");
     }
@@ -752,12 +756,12 @@ fn restored_zones_drive_the_next_step_scheduled_space_air() {
 
     // The interrupted run: k steps, checkpoint, restore into a fresh
     // dwelling, one more step.
-    let mut interrupted = with_ambient();
+    let mut interrupted = dwelling_with_scheduled_space(dir.path());
     for _ in 0..k {
         interrupted.step().expect("interrupted step");
     }
     let checkpoint = interrupted.save_checkpoint().expect("save checkpoint");
-    let mut resumed = with_ambient();
+    let mut resumed = dwelling_with_scheduled_space(dir.path());
     resumed
         .load_checkpoint(checkpoint)
         .expect("restore checkpoint");
@@ -800,6 +804,101 @@ fn restored_zones_drive_the_next_step_scheduled_space_air() {
         "the restored run's zones at the first post-restore step are the continuous run's",
     );
     assert_ambient_air_bitwise_equal(&resumed.latest_env().ambient_other_space_c, &continuous_air);
+}
+
+/// A checkpoint taken before the first step restores the initial environment
+/// even when the target has already run: equipment joining immediately after
+/// the load must not see the target's later clock, weather, or space air.
+#[test]
+fn run_start_checkpoint_restores_the_initial_environment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let donor = dwelling_with_scheduled_space(dir.path());
+    let checkpoint = donor.save_checkpoint().expect("save run-start checkpoint");
+    let mut restored = dwelling_with_scheduled_space(dir.path());
+    for _ in 0..5 {
+        restored.step().expect("target step before restore");
+    }
+
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore run-start checkpoint");
+
+    let zone = restored
+        .latest_env()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("the conditioned zone restored");
+    let air = restored
+        .latest_env()
+        .ambient_other_space_c
+        .other_housing_unit
+        .expect("the occupied placement has air immediately after restore");
+    assert_eq!(
+        air.dry_bulb_c.to_bits(),
+        zone.temperature_c.to_bits(),
+        "the run-start snapshot mixes initial zones with the target's later air"
+    );
+    assert_eq!(
+        restored.latest_env().current_time,
+        donor.latest_env().current_time,
+        "the run-start checkpoint must restore the initial environment timestamp"
+    );
+    assert_eq!(
+        format!("{:?}", restored.latest_env().weather),
+        format!("{:?}", donor.latest_env().weather),
+        "the run-start checkpoint must restore the initial weather"
+    );
+}
+
+/// A prior-segment restore publishes one coherent snapshot to the segment's
+/// post-build equipment initialization: scheduled-space air is recomputed
+/// from the transferred zones before that callback can add equipment.
+#[test]
+fn building_state_restore_refreshes_scheduled_space_air() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut donor = dwelling_with_scheduled_space(dir.path());
+    for _ in 0..5 {
+        donor.step().expect("donor step");
+    }
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+    let mut restored = dwelling_with_scheduled_space(dir.path());
+    assert_ne!(
+        restored.latest_env().zones,
+        donor.latest_env().zones,
+        "the donor zones must drift from the fresh segment's initial state"
+    );
+
+    restored
+        .restore_building_state(&checkpoint)
+        .expect("restore building state");
+
+    let zone = restored
+        .latest_env()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("the conditioned zone restored");
+    let air = restored
+        .latest_env()
+        .ambient_other_space_c
+        .other_housing_unit
+        .expect("the occupied placement has air immediately after restore");
+    assert_eq!(
+        air.dry_bulb_c.to_bits(),
+        zone.temperature_c.to_bits(),
+        "the restored snapshot mixes transferred zones with the fresh target's air"
+    );
+    let expected_wet_bulb = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+        zone.temperature_c,
+        zone.humidity_ratio,
+        restored.latest_env().weather.pressure_pa(),
+    );
+    assert_eq!(
+        air.wet_bulb_c.to_bits(),
+        expected_wet_bulb.to_bits(),
+        "the restored snapshot's air must use the transferred humidity as well as temperature"
+    );
 }
 
 /// Asserts two zone-state slices are bit-identical, distinguishing `-0.0`

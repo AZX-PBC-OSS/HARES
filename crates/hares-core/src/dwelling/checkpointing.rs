@@ -16,6 +16,7 @@ use crate::checkpoint::{
     ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, EquipmentStateCheckpoint,
     ReportSection,
 };
+use crate::health::WarmupOutcome;
 use crate::rng::{EV_DRIVER_STREAM_COUNT, RNG_STREAM_EV_DRIVER_BASE};
 use hares_tariff::{BillingPeriodSummary, TariffEvaluator, TariffSnapshot};
 
@@ -190,7 +191,20 @@ impl Dwelling {
             .iter()
             .map(|summary| BillingPeriodSummary::from_snapshot(summary.clone(), evaluator_tz))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let last_step_env = self.last_step_environment(&cp)?;
+        let restore_step = match cp.timestep_index {
+            0 => match cp.health.warmup {
+                WarmupOutcome::Ran { .. } => {
+                    // Warm-up replays the first day and resets its clock on
+                    // every iteration. Its final environment, which the
+                    // run-start checkpoint carries, is the replay day's last
+                    // step, not production step 0.
+                    super::steps_per_day_exact(self.clock.time_res.num_milliseconds())? - 1
+                }
+                WarmupOutcome::Disabled => 0,
+            },
+            step => step - 1,
+        };
+        let restore_env = self.environment_with_checkpoint_zones(&cp, restore_step)?;
         self.load_component_states(&equipment_blobs, &actor_blobs, |dwelling| {
             dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream)
         })?;
@@ -199,9 +213,7 @@ impl Dwelling {
             .map(|state| state.consecutive_step_failures)
             .collect();
 
-        if let Some(env) = last_step_env {
-            self.latest_env = env;
-        }
+        self.latest_env = restore_env;
         self.apply_building_state(&cp)?;
         self.clock.current_step = cp.timestep_index;
         let mut restored_rng = ChaCha8Rng::from_seed(cp.rng_state);
@@ -325,7 +337,13 @@ impl Dwelling {
         } else {
             None
         };
+        // The segment's post-build callback can initialize equipment against
+        // this snapshot before the first step. Recompute it at the segment's
+        // start from the transferred zones, before mutating the dwelling, so
+        // a failure still leaves the restore target unchanged.
+        let env = self.environment_with_checkpoint_zones(cp, 0)?;
         self.apply_building_state(cp)?;
+        self.latest_env = env;
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
         self.snapshot_equipment_state();
@@ -345,30 +363,26 @@ impl Dwelling {
         Ok(())
     }
 
-    /// The environment snapshot of the step before `timestep_index`, as the
-    /// run that wrote the checkpoint holds it between steps: equipment
-    /// initialised against it before the next step (an add after a resume)
-    /// sees the same time and weather as in that run. Computed on a copy,
-    /// so a failure leaves the dwelling's snapshot unchanged. `None` for a
-    /// checkpoint taken before the first step.
-    fn last_step_environment(
+    /// The environment at `step`, with its zones and scheduled-space air
+    /// restored from the checkpoint. A full restore passes the preceding
+    /// production step, or the environment step that preceded production
+    /// for a run-start checkpoint, so equipment joining immediately
+    /// afterwards sees the restored time and weather as well as the restored
+    /// zones. Computed on a clone so a failure leaves the dwelling's snapshot
+    /// unchanged.
+    fn environment_with_checkpoint_zones(
         &mut self,
         cp: &DwellingCheckpoint,
-    ) -> Result<Option<EnvironmentState>> {
-        let Some(last_step) = cp.timestep_index.checked_sub(1) else {
-            return Ok(None);
-        };
-        let mut last_step_clock = self.clock.clone();
-        last_step_clock.current_step = last_step;
+        step: u64,
+    ) -> Result<EnvironmentState> {
+        let mut clock = self.clock.clone();
+        clock.current_step = step;
         let mut env = self.latest_env.clone();
 
-        // The snapshot is immediately available to equipment joining after
-        // a restore, so its scheduled-space air must read the checkpoint's
-        // zones, not whatever the restore target held before the call. Dry-run
-        // the already-validated thermal restore on a clone to settle the
-        // clone's zones without mutating the dwelling before the restore's
-        // other failure points have passed. `apply_building_state` performs
-        // the real restore below.
+        // Dry-run the already-validated thermal restore on a clone to settle
+        // the environment's zones without mutating the dwelling before the
+        // restore's other failure points have passed. `apply_building_state`
+        // performs the real restore after this computation succeeds.
         let mut restored_thermal = self.thermal_solver.clone();
         restored_thermal
             .restore_state(&cp.thermal)
@@ -389,8 +403,8 @@ impl Dwelling {
         }
 
         self.environment
-            .update_in_place_preserving_zones(&mut env, &last_step_clock)?;
-        Ok(Some(env))
+            .update_in_place_preserving_zones(&mut env, &clock)?;
+        Ok(env)
     }
 
     /// The run-surface sections' validation, before anything changes: the
