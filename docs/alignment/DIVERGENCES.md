@@ -675,7 +675,14 @@ the references' differing scopes.
   v1.12.0 replaces with the Addendum 82 `cop47full` interpolation table
   (`defaults.rb:8288-8298`): HARES's absolute COP at a given outdoor
   temperature is therefore lower than OS-HPXML's read of the same unit
-  (measured below); the curve shapes now agree.
+  (measured below); the curve shapes now agree. The single-speed
+  analytical policy is unchanged and now explicit: a one-speed unit never
+  queries the multispeed CSV on either axis, so the anchor-model default
+  curves above remain the single-speed ASHP's whole heating model. A
+  stated `HSPF2` folds onto `HSPF` by the ducting-aware MINHERS Addendum
+  71f ratio (0.85 ducted, 0.90 ductless) before the same
+  `HSPF / 3.412141633` conversion, so the *2 transition metric reaches
+  the identical rated point a legacy `HSPF` statement would.
 - **Measured impact:** for the 12 kW, HSPF 9.5 ASHP of the pinning tests
   at -17 °C outdoor (dry January air, RH ≈ 80%): full-load compressor
   COP 1.80 → 1.56, capacity at -17 °C 5.82 kW → 5.18 kW. Between the anchors
@@ -1037,7 +1044,22 @@ the references' differing scopes.
   declared `min_compressor_fraction` (HPXML `MinimumCapacity`) keeps the
   even family from that fraction as the explicit override: declaredness
   is explicit (an `Option` through the resolve path, not a sentinel
-  compare), so a declared 0.25 keeps the even family too. The fan's
+  compare), so a declared 0.25 keeps the even family too. The lookup that
+  applies these rows is now continuous: a requested efficiency between the
+  family's anchors interpolates the bracketing rows' stage COPs and SHRs,
+  one beyond them scales the boundary anchor proportionally and clamps to
+  the metric's physical bounds, and a request for fewer speeds than the
+  family carries selects the endpoints-preserving subset
+  (`round(k * (m - 1) / (n - 1))` for `k = 0..n-1`, `m` the stored
+  family's stage count and `n` the requested count) with the source
+  top-capacity ratio kept (a 4-to-2 down-sample of the `MSHP Heater`
+  rows keeps the 1.2 top).
+  OCHRE does none of this: its loader keys the row on (equipment name,
+  rated efficiency, speed count) and raises on any miss (`HVAC.py:774-786`),
+  so a unit rated between its calibrated anchors, or declared at two speeds
+  against a four-speed family, has no OCHRE counterpart. The shipped rows
+  themselves stay verbatim and byte-pinned; the continuous machinery only
+  derives from them at resolve time and never writes back. The fan's
   specific power normalizes to the top stage's airflow (OCHRE's
   `rated_flow_rate = max(flow_rate_list)`, `HVAC.py:145-150`), sized
   after the stage table is final. The biquadratic temperature curves are
@@ -1517,7 +1539,12 @@ the references' differing scopes.
   diverge from the reference's code: the MSHP Heater's CSV flow ratios
   (0.55556, 0.66667, 0.77778, 1.0) disagree per stage with its capacity
   ratios (0.4, 0.6, 0.8, 1.2), whose proportional flow the reference
-  actually dispatches.
+  actually dispatches. The continuous resolution keeps them dead: an
+  interpolated rating takes the lower bracket's airflow ratios (an
+  inter-bracket disagreement is recorded as an advisory flag only), and a
+  down-sampled table subsamples the source rows' ratios without ever
+  reading them into the fan model. The capacity-proportional dispatch is
+  unchanged.
 - **Justification:** class (a). The reference's loader comment
   misdescribes its code; the code is the behavior, and HARES follows the
   code. The columns stay dead data on both sides.
@@ -1810,3 +1837,104 @@ the references' differing scopes.
 - **Pinning tests:** the parity fixtures' fuel-unit end-use
   reconciliation (the same suite as D-035's), and the per-class step
   scaling tests in `furnace.rs`, `boiler.rs`, and `baseboard.rs`.
+
+## D-037: `EER2` folds to `EER` by the RESNET 301-2022 Addendum C ducting-aware table
+
+- **Quantity:** the `EER` a stated `EER2` rating converts to for central
+  air conditioners and heat-pump coolers, and whether the conversion
+  depends on the equipment's ducting.
+- **Reference behavior:** ANSI/RESNET/ICC 301-2022 Addendum C-2024
+  Table 4.4.4.1(1) pairs each `EER2` test procedure with the equipment's
+  ducting: the ducted split and packaged ratio is 0.95
+  (`EER = EER2 / 0.95`) and the ductless ratio is 1.00
+  (`EER = EER2 / 1.00`). OCHRE has no `EER2` behavior at all: its parser
+  accepts `Percent`, `AFUE`, `EER`, `SEER` and `HSPF` and raises on any
+  other units (`ochre/utils/hpxml.py:850-858`), so no parity contract
+  constrains this conversion.
+- **HARES behavior (since this fix):** canonicalization folds `EER2` onto
+  `EER` by the ducting-aware factor (`hvac_rating.rs`
+  `eer2_to_eer_factor`): divided by 0.95 when the equipment has ducts,
+  passed through unchanged when ductless, with the fold recorded as
+  `RatingConversion::ResnetRegression` provenance. This replaces an
+  earlier undifferentiated `1 / 0.96` factor that averaged the split and
+  packaged test variants and applied the result to ductless units too.
+- **Justification:** class (b). The prior factor was an approximation
+  ("the exact factor varies by equipment type ... which HPXML cannot
+  distinguish") where the standard's own ducting-aware table exists, and
+  it inflated a ductless unit's `EER` by about 4% with no test-procedure
+  difference to justify it. HPXML does distinguish the case that matters
+  here: ducted versus ductless distribution.
+- **Measured impact:** a ducted 15.0 `EER2` unit converts to 15.79 `EER`
+  (15.63 under the old factor); a ductless 15.0 `EER2` unit converts to
+  15.00 (15.63 before). The converted value drives the analytical
+  single-speed `EIR = 3.412141633 / EER`, so those units' rated compressor
+  efficiencies moved accordingly.
+- **Pinning tests:** `crates/hares-input/src/hvac_rating.rs`
+  (`eer2_canonicalizes_by_ducting` fails when either arm reverts),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs`
+  (`eer2_ducted_is_converted_to_eer_with_resnet_301_2022_factor`,
+  `eer2_ductless_passes_through_unchanged`).
+
+## D-038: `CSPF` is a native cooling rating converted from the ISO standard, not a regression
+
+- **Quantity:** the cooling model of a unit rated only in the ISO 16358-1
+  seasonal performance factor (`CSPF`): whether HARES accepts the rating,
+  and what it converts to at one speed and at many.
+- **Reference behavior:** none. OCHRE's parser rejects the units outright
+  (`ochre/utils/hpxml.py:850-858`, "Unknown inputs for HVAC Cooling
+  efficiency"), so a `CSPF`-only document has no OCHRE model and there is
+  no OCHRE conversion to diverge from.
+- **HARES behavior (since this change):** `AnnualCoolingEfficiency
+  [Units="CSPF"]` parses on cooling channels only (heating and backup
+  channels reject it). Speed inference follows the equipment class: a room
+  air conditioner is one speed; a mini-split keeps its declared count or
+  the four-speed default; a ducted central air conditioner or air-to-air
+  heat pump rated only in `CSPF` fails closed without an explicit
+  `<CompressorType>`. A fixed-speed air-cooled unit converts analytically
+  by ISO 16358-1:2013 Clause 6.4 (`hares-physics` `hvac_ratings.rs`): the
+  ratio `alpha` between `CSPF` and the rated 35 C `COP` is derived from
+  the standard's own 15-bin T1 distribution (`alpha = 1.0619019842759088`,
+  `EIR_35 = alpha / CSPF`), and the Clause 6.4.4 cycling coefficient
+  `C_D = 0.25` reaches the runtime as the typed config's explicit
+  `plf_cd` without touching the Winkler startup ramp. The conversion is
+  scoped strictly to the standard's air-cooled coverage (ISO 5151,
+  ISO 13253, ISO 15042): fixed-speed ground- and water-source heat pumps
+  fail closed, since the air-side T1 bins and the air-cooled cycling
+  coefficient do not describe their loops. A multi-speed `CSPF` unit
+  resolves native `CSPF` rows from the loaded defaults first; otherwise
+  only the 4-speed ductless `MSHP Cooler` bridges through the
+  Park et al. (2020) Table B1 alternative linear fit
+  (`SEER = 1.039 * CSPF - 0.088` Wh/Wh, `R^2 = 1.000`), gated on the
+  paper's Table 4 market envelope ([4.10, 12.31] Wh/Wh) and reported with
+  one consolidated warning naming the citation, the market-screening
+  caveat, and the native-CSV override. Every other multi-speed `CSPF`
+  configuration fails closed with a missing-rated-point error. The
+  paper's primary sigmoid fit and its statistics belong to a different
+  equation and are never attached to the linear arm.
+- **Justification:** class (a). The reference declines the rating
+  entirely; HARES accepts the metric the equipment classes in scope
+  actually publish and converts it from the primary source (the ISO bin
+  summation) rather than a fitted regression, and refuses the
+  configurations no primary source covers instead of guessing. The one
+  fitted bridge (Park et al. 2020) is scoped to the exact equipment class
+  the study measured (ductless variable-speed mini-splits),
+  envelope-checked, and warned.
+- **Measured impact:** none on the parity corpus: no fixture rates a unit
+  in `CSPF`, and OCHRE raises on the units before any model exists. The
+  capability is new coverage, not a changed number on an existing path.
+- **Pinning tests:** `crates/hares-physics/src/hvac_ratings.rs`
+  (`t1_bin_hours_sum_to_the_reference_total`,
+  `t1_load_numerator_is_the_exact_analytical_value`,
+  `t1_energy_denominator_and_alpha_match_the_derivation`,
+  `park_bridge_matches_table_b1`),
+  `crates/hares-input/src/hpxml/resolve_hvac.rs`
+  (`cspf_fixed_speed_room_ac_resolves_analytically_with_iso_plf_cd`,
+  `cspf_fixed_speed_ducted_ac_and_heat_pump_coolers_resolve_analytically`,
+  `cspf_ground_and_water_source_heat_pumps_fail_closed`,
+  `cspf_four_speed_mini_split_bridges_park_inside_the_envelope`,
+  `cspf_four_speed_mini_split_outside_the_envelope_fails_closed`,
+  `cspf_two_speed_mini_split_without_native_rows_fails_closed`),
+  `crates/hares-equipment/src/hvac/cooling_config.rs`
+  (`explicit_plf_cd_overrides_the_derived_coefficient`),
+  `crates/hares-input/tests/hvac_csv_tests.rs`
+  (`native_cspf_rows_load_and_resolve_without_crossing_kinds`).

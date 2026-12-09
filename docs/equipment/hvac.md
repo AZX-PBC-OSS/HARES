@@ -22,6 +22,83 @@ There is exactly one numeric encoding of operating modes: `OperatingMode::as_cod
 
 Per-component power telemetry (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backup_er_kw`, `pan_heater_kw`, `pump_power_kw`) is scaled by `space_fraction` consistently with `electric_kw`, so components sum to the unit total. The telemetry keys keep their reporting spellings; every value under them is watts (SI) since the run-state commit. Gross (unscaled) values used for companion physics (e.g. the GSHP borehole balance) are kept in equipment state, not telemetry. Exception: `defrost_extra_power_w` is a diagnostic in W of the defrost draw at the unit (for reverse-cycle defrost it is already contained in `compressor_kw`; for resistive defrost it is a separate resistive element reported only by this key).
 
+## Efficiency Ratings and Multi-Speed Resolution
+
+**Source**: `crates/hares-input/src/hvac_rating.rs`, `crates/hares-input/src/defaults.rs`, `crates/hares-input/src/hpxml/resolve_hvac.rs`, `crates/hares-physics/src/hvac_ratings.rs`
+
+HPXML efficiency ratings flow through a typed vocabulary of twelve live metrics (`SEER`, `SEER2`, `EER`, `EER2`, `CEER`, `kW/ton`, `HSPF`, `HSPF2`, `AFUE`, `Percent`, `COP`, `CSPF`). Each cross-metric conversion happens exactly once, at the site the table below names, and records structured provenance:
+
+| Stated metric | Canonical metric | Conversion |
+|---------------|------------------|------------|
+| `SEER2` | `SEER` | divided by 0.95 (ducted) or 1.00 (ductless), MINHERS Addendum 71f |
+| `EER2` | `EER` | divided by 0.95 (ducted) or 1.00 (ductless), ANSI/RESNET/ICC 301-2022 Addendum C-2024 Table 4.4.4.1(1) |
+| `CEER` | `EER` | multiplied by 1.01 (CEC conversion table, as OpenStudio-HPXML); room air conditioners only, rejected fail-closed on central and mini-split equipment, and there only when no other stated cooling metric fills the `EER` slot |
+| `kW/ton` | `EER` | inverted exactly (`12 / kW/ton`) |
+| `HSPF2` | `HSPF` | divided by 0.85 (ducted) or 0.90 (ductless), MINHERS Addendum 71f |
+| `AFUE` | percent | the HPXML fraction multiplied by 100 exactly once, on the furnace lookup path |
+| `Percent` | fraction | a value above 1.0 divided by 100 |
+| `COP` | `EER` (cooling), `COP` (heating) | a cooling COP multiplied by 3.412141633 into the EER slot by the resolver's rating precedence; a heating COP passes through |
+| `CSPF` | `CSPF` (native multi-speed), `EER` (fixed speed), or `SEER` (scoped fallback) | native lookup first; ISO 16358-1 for fixed speed; Park et al. (2020) Table B1 for the scoped fallback |
+
+Inside the defaults store the lookups are strictly kind-isolated: a query in one rating kind never reads another kind's rows. Cross-metric conversions happen only at the sites the table above names, never inside the store. Native multi-speed `CSPF` keeps its own kind and its raw stated value for the first defaults lookup; only a native-family miss can enter the scoped Park bridge.
+
+### Continuous Multi-Speed Resolution
+
+Multi-speed stage tables (per-stage capacity ratios, COPs, and SHRs) resolve from `defaults/HVAC Multispeed Parameters.csv` through `DefaultsStore::resolve_hvac_multispeed`, which resolves continuously instead of requiring an exact keyed row:
+
+- **Exact hit (fast path):** a requested rating matching a stored anchor within `1e-12` returns the stored row by reference, with no interpolation arithmetic and no per-stage allocation. The borrow survives only at a declared stage count: an exact rating that still downsamples copies and subsamples the row.
+- **In-range interpolation:** a rating strictly between two anchors linearly interpolates the bracketing rows' stage COPs and SHRs. Bracket shape is validated fail-closed: the two brackets' capacity ratios must agree within `1e-12` and their SHR counts must match, otherwise resolution fails with an incompatible-bracket error rather than averaging unlike tables. Capacity and airflow ratios come from the lower bracket; a disagreement between the brackets' airflow ratios is recorded as an advisory flag only (the CSV's Air Flow Ratio columns stay unread, so the flag never changes the fan model).
+- **Out-of-range extrapolation:** a rating beyond the family's anchors scales the boundary anchor proportionally (`cops[i] * (rating / anchor)`), holds the ratios and SHRs at the boundary anchor, and clamps the result to the metric's physical bounds: combustion efficiencies (`AFUE`, `Percent`) to [0.5, 1.0], every other metric to [0.5, 20.0]. A clamped extrapolation is flagged.
+- **Curves are never interpolated across efficiency tiers:** the biquadratic temperature curves, PLR quadratics, and flow-fraction curves always come from one selected curve family (see the fallback table below); only the stage scalars interpolate.
+- **Cross-speed selection is downsample-only:** when the store carries the requested rating kind only at more speeds than requested, the endpoints-preserving subset `round(k * (m - 1) / (n - 1))` for `k = 0..n-1` is selected, `m` being the stored family's stage count and `n` the requested count. A 4-speed family answering a 2-speed request yields stages `[0, 3]` and keeps the source top-capacity ratio (`1.2` on the shipped MSHP rows) rather than renormalizing to 1.0, so the top stage stays coupled to its overdrive point. The store never upsamples: a request for more speeds than any family of that kind carries returns a no-family error.
+- **A miss is refused, not substituted:** no family for the requested kind, or incompatible interpolation brackets, returns the store's structured error; the resolver never answers from another rating kind. It reports one warning naming the miss and any curve fallback, then collapses that axis to one speed so a builder never sees a multi-speed count without stage data (a mini-split instead keeps its declared stage count on its internal fallback ladder). A `CSPF` axis fails the whole resolve closed (see below).
+- **Observability:** exact hits and routine in-range interpolation log at debug level only. Any of extrapolation, clamping, downsampling, curve fallback, or the CSPF bridge emits exactly one consolidated warning per axis naming what degraded.
+
+### Mini-Split Speed Modes and Curve Fallbacks
+
+A mini-split whose HPXML document omits `<CompressorType>` keeps the four-speed variable-speed model (the reference default). A declared compressor type is honored end to end as genuine speed control:
+
+| `<CompressorType>` | Cooling control | Heating control |
+|--------------------|-----------------|-----------------|
+| `single stage` | `SingleSpeed` | `SingleSpeed` |
+| `two stage` | `TwoSpeedSetpoint` | `TwoSpeedTime` |
+| `variable speed` | `VariableSpeedIdeal` (4 stages) | `VariableSpeedIdeal` (4 stages) |
+
+The mini-split curve families follow the declared stage count, borrowing a shipped family when the equipment's own family has no variant for it:
+
+| Equipment | Speeds | Curve family | Fallback |
+|-----------|--------|--------------|----------|
+| MSHP Cooler | 4 | `MSHP Cooler.csv` `Variable_1..4` | none |
+| MSHP Cooler | 2 | `ASHP Cooler.csv` `Double_1..2` | yes |
+| MSHP Cooler | 1 | `ASHP Cooler.csv` `Single_1` | yes |
+| MSHP Heater | 4 | `MSHP Heater.csv` `Variable_1..4` | none |
+| MSHP Heater | 2 | `ASHP Heater.csv` `Double_1..2` | yes |
+| MSHP Heater | 1 | `MSHP Heater.csv` `Single_1` | none |
+
+Every fallback is named in the axis's consolidated warning.
+
+### Analytical Single-Speed Policy
+
+A unit declared at one speed never queries the multispeed CSV on either axis. Its rated point converts analytically: `EIR = 3.412141633 / rating` for a stated `SEER`, `EER`, or `HSPF`, `EIR = 1 / COP` for a stated COP, the fractional `AFUE` as-is, or the ISO 16358-1 conversion for a fixed-speed `CSPF`. The rationale: HARES's stage EIR is the gross compressor/coil EIR and the indoor fan is modeled separately, so a CSV stage row derived from net (fan-inclusive) test ratings would double-count indoor fan energy. A one-speed request therefore never borrows a multi-speed family either; the single-speed model is analytical all the way down.
+
+### ISO 16358-1 CSPF Cooling
+
+`AnnualCoolingEfficiency` with `Units="CSPF"` is accepted on cooling channels only (heating and backup channels reject it). Speed inference follows the equipment class: a room air conditioner is single-speed; a mini-split defaults to four speeds and honors an explicit `<CompressorType>`; a ducted central air conditioner or air-to-air heat pump rated only in `CSPF` must declare `<CompressorType>` and fails closed without one.
+
+A fixed-speed air-cooled unit converts analytically per ISO 16358-1:2013 Clause 6.4 (`crates/hares-physics/src/hvac_ratings.rs`): the seasonal load and energy are summed over the standard's 15-bin T1 temperature distribution (1,817 h, load line 20 C to 35 C, capacity/power ratios 1.077/0.914, cycling coefficient `C_D = 0.25`), which makes the ratio `alpha` between `CSPF` and the rated 35 C COP a constant of the bin distribution (`alpha = 1.0619019842759088`):
+
+```
+COP_35 = CSPF / alpha        EIR_35 = alpha / CSPF
+```
+
+The conversion is scoped strictly to the standard's air-cooled coverage (ISO 5151, ISO 13253, ISO 15042): room air conditioners, single-speed central air conditioners, and single-speed ASHP and MSHP coolers. Fixed-speed ground-source and water-source heat pumps fail closed: the air-side T1 bins and the air-cooled cycling coefficient do not describe a ground or water loop, so no conversion applies. Fixed-speed air-cooled units also receive `plf_cd = 0.25` (the Clause 6.4.4 cycling degradation coefficient) through the typed configs' explicit `plf_cd` override, without touching the Winkler startup ramp.
+
+A multi-speed `CSPF` unit resolves in precedence order:
+
+1. Native `CSPF` rows in the loaded defaults (including equipment-specific custom CSVs) resolve directly without the Park bridge or its warning. The usual degraded-resolution reporting still applies: native extrapolation, downsampling, or a mini-split curve fallback warns exactly as it does for any other rating kind.
+2. Otherwise, and only for a 4-speed ductless MSHP Cooler whose declared 4-speed SEER family resolves as declared, the Park et al. (2020) Table B1 alternative linear fit bridges the rating: `SEER = 1.039 * CSPF - 0.088` in Wh/Wh. The bridged SEER must lie inside the paper's Table 4 market-screening envelope ([4.10, 12.31] Wh/Wh), and the bridge emits one consolidated warning naming the citation, the market-screening caveat (the fit is a market-screening approximation, not a primary-source rating conversion), and the native-CSV override. Citation note: the `R^2 = 1.000` statistic belongs to this Table B1 linear equation; the paper's primary sigmoid fit and its statistics are a different equation and are never attached here.
+3. Every other multi-speed `CSPF` configuration without native rows (two-speed mini-splits, ducted equipment, ground- and water-source heat pumps) fails closed with a missing-rated-point error naming the equipment and why no conversion applies.
+
 ## Heat Pump
 
 **Source**: `crates/hares-equipment/src/hvac/heat_pump/`
@@ -49,6 +126,8 @@ Speed control modes:
 - **TwoSpeed**: Setpoint/time/alternating switching between two stages
 - **MultiSpeedInterpolated**: Linear interpolation between bracketing stages
 - **VariableSpeed**: Ideal modulation to match load
+
+How HPXML declarations select these modes and the stage tables and curve families behind them is documented in [Efficiency Ratings and Multi-Speed Resolution](#efficiency-ratings-and-multi-speed-resolution).
 
 ### Part-Load Degradation
 
