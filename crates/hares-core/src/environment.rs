@@ -18,8 +18,8 @@ use hares_physics::{
     constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C},
     psychrometrics::{humidity_ratio_from_tdp, moist_air_enthalpy, wet_bulb_from_humidity_ratio},
     solar::{
-        OMNI_AZIMUTH_SAMPLES, SkyIrradiance, SolarPosition, SunPosition, SurfaceOrientation,
-        omni_directional_irradiance, perez_tilted_irradiance, solar_position,
+        OMNI_AZIMUTH_SAMPLES, PerezStepSky, PrecomputedOrientation, RawPoa, SkyIrradiance,
+        SolarPosition, extraterrestrial_irradiance, solar_position,
     },
     water_mains::{Hemisphere, water_mains_temperature_c},
 };
@@ -32,7 +32,6 @@ use hares_types::{
 };
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
-use std::hash::{Hash, Hasher};
 use thiserror::Error;
 
 use crate::SimClock;
@@ -646,353 +645,92 @@ pub struct SurfaceGeometry {
     pub omni_directional: bool,
 }
 
-/// The per-surface irradiance table: one row per step index of the run's
-/// horizon, each row the blueprint's surfaces' irradiance for that step.
+/// The compact per-manager solar projection plan.
 ///
-/// The blueprint's per-surface Perez and incidence are functions of the
-/// step's weather and solar position (which the forcing table already
-/// resolves per step for the whole grid) and of the blueprint's own
-/// surface geometry (which never varies within a blueprint), so the table
-/// is computed once per blueprint -- from its surfaces and its forcing
-/// table, by the same functions of the same inputs the per-step
-/// computation in [`EnvironmentManager::update_in_place`] runs -- and
-/// shared by every dwelling the blueprint builds. Two dwellings of one
-/// blueprint read identical bits (`Arc` shared). The table is keyed on
-/// its content across the process (the content cache that
-/// `shared_surface_irradiance_table` resolves): two independently constructed
-/// blueprints of identical content -- the same surfaces, the same weather
-/// and forcing, the same time base and horizon -- share ONE table
-/// instance, and constructions of different content never share (the
-/// key's digest carries every bit the build reads; a difference in any of
-/// them keys differently). Immutable after construction, plain data
-/// (`Send + Sync`), read concurrently during stepping.
-///
-/// Sized to the run's own horizon: the rows cover the forcing table's
-/// length, which the dwelling build bounds to the run's duration (at
-/// least one day when warm-up replays the first day) -- every step index
-/// a run can read, never a fixed horizon. About 40 bytes per surface and
-/// step: about 41 MiB for a year at 900 s on a 31-surface home.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SurfaceIrradianceTable {
-    /// Flat row-major storage: step index `s`'s row is
-    /// `[s * surfaces_per_row .. (s + 1) * surfaces_per_row]`.
-    rows: Vec<SurfaceIrradiance>,
-    surfaces_per_row: usize,
+/// A plan is derived from the manager's surfaces and PV roof coverage, so it
+/// holds no state that outlives them. It is the compact replacement for the
+/// former annual per-surface irradiance memoization: instead of materializing
+/// every surface's irradiance for the whole horizon, it evaluates the step's
+/// sky once and projects it onto each unique orientation, deduplicating
+/// orientations by exact bit key so a shared tilt and azimuth evaluates once
+/// per step.
+#[derive(Debug, Clone)]
+struct SolarProjectionPlan {
+    /// The unique orientations in first-seen surface order; each is evaluated
+    /// once per step into `orient_scratch`.
+    unique_orientations: Vec<PrecomputedOrientation>,
+    /// One `(surface_id, orientation_idx)` per surface, in the manager's
+    /// `surfaces` order: the identity to scatter and the orientation to read.
+    surface_to_orient: Vec<(u32, usize)>,
+    /// One plane-of-array result per unique orientation, reused every step so a
+    /// step allocates nothing.
+    orient_scratch: Vec<RawPoa>,
+    /// The PV roof coverage of each surface, aligned with `surface_to_orient`:
+    /// `0.0` when the surface carries none. The computed path reads this dense
+    /// column so a step never scans the coverage map.
+    pv_roof_coverage_slots: Vec<f64>,
 }
 
-impl SurfaceIrradianceTable {
-    /// The number of rows (one per step index of the horizon).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.rows.len() / self.surfaces_per_row.max(1)
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// The number of surfaces each row carries.
-    #[must_use]
-    pub fn surfaces_per_row(&self) -> usize {
-        self.surfaces_per_row
-    }
-
-    /// The table's own size in bytes: the row payload. The measurement log
-    /// records this per resolution and horizon.
-    #[must_use]
-    pub fn size_bytes(&self) -> usize {
-        self.rows.len() * std::mem::size_of::<SurfaceIrradiance>()
-    }
-
-    /// The row for one step index, when the index is inside the horizon.
-    #[must_use]
-    pub fn get_row(&self, step_index: usize) -> Option<&[SurfaceIrradiance]> {
-        let start = step_index.checked_mul(self.surfaces_per_row)?;
-        self.rows.get(start..start + self.surfaces_per_row)
-    }
-
-    /// Builds the table from the evaluator's per-step inputs and the
-    /// blueprint's surfaces: for each step index of the horizon, the step's
-    /// sky and sun (the resampled weather row's irradiance and albedo, the
-    /// forcing row's solar position and day of year -- the same reads the
-    /// step's [`StepWeather`] carries) and the same per-surface call the
-    /// per-step computation makes, in the same order. Each row entry is
-    /// bitwise the value the per-step computation produces for that step
-    /// and surface: the same function, the same arguments, memoized. The
-    /// per-step reads run through [`table_step_inputs`], the helper the
-    /// content key hashes, so the key and the build cannot diverge.
+impl SolarProjectionPlan {
+    /// Builds the plan over `surfaces`, deduplicating orientations by exact bit
+    /// key and resolving each surface's roof coverage from `pv_roof_coverage`.
+    ///
+    /// The key excludes `surface_id` and `area_m2`, which do not affect the
+    /// plane-of-array result, so two surfaces that differ only in identity or
+    /// area share one evaluation. Every surface still binds, in order, so the
+    /// scattered irradiance keeps the manager's own surface order.
     fn build(
-        evaluator: &StepWeatherEvaluator,
         surfaces: &[SurfaceGeometry],
-    ) -> Result<Self, HaresError> {
-        let forcing = evaluator.forcing.as_ref().ok_or_else(|| {
-            HaresError::InvalidState(
-                "the per-surface irradiance table builds only over a forcing table; \
-                 the per-step forcing path computes the irradiance per step"
-                    .to_string(),
-            )
-        })?;
-        let horizon = forcing.len();
-        let elevation_m = evaluator.weather_meta.elevation_m;
-        let mut rows = Vec::with_capacity(horizon * surfaces.len());
-        for step in 0..horizon {
-            let inputs = table_step_inputs(evaluator, forcing, step)?;
-            for surface in surfaces {
-                rows.push(compute_surface_irradiance(
-                    surface,
-                    inputs.sky.ghi,
-                    inputs.sky.dni,
-                    inputs.sky.dhi,
-                    inputs.sun.zenith_deg,
-                    inputs.sun.azimuth_deg,
-                    inputs.sun.day_of_year,
-                    inputs.ground_albedo,
-                    elevation_m,
-                ));
-            }
+        pv_roof_coverage: &std::collections::HashMap<u32, f64>,
+    ) -> Self {
+        let mut unique_orientations: Vec<PrecomputedOrientation> = Vec::new();
+        let mut orientation_index: std::collections::HashMap<(u64, u64, bool, usize), usize> =
+            std::collections::HashMap::new();
+        let mut surface_to_orient = Vec::with_capacity(surfaces.len());
+        for surface in surfaces {
+            let sample_count = OMNI_AZIMUTH_SAMPLES;
+            let key = (
+                surface.tilt_deg.to_bits(),
+                surface.azimuth_deg.to_bits(),
+                surface.omni_directional,
+                sample_count,
+            );
+            let orientation_idx = *orientation_index.entry(key).or_insert_with(|| {
+                let orientation = if surface.omni_directional {
+                    PrecomputedOrientation::omnidirectional(surface.tilt_deg, sample_count)
+                } else {
+                    PrecomputedOrientation::single_azimuth(surface.tilt_deg, surface.azimuth_deg)
+                };
+                unique_orientations.push(orientation);
+                unique_orientations.len() - 1
+            });
+            surface_to_orient.push((surface.surface_id, orientation_idx));
         }
-        Ok(Self {
-            rows,
-            surfaces_per_row: surfaces.len(),
-        })
-    }
-
-    /// The empty table: a build failure's placeholder, filtered out before
-    /// it reaches a manager (the manager then computes per step as
-    /// before). Never read.
-    fn empty() -> Self {
+        let pv_roof_coverage_slots = surfaces
+            .iter()
+            .map(|surface| {
+                pv_roof_coverage
+                    .get(&surface.surface_id)
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        let orient_scratch = vec![
+            RawPoa {
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            };
+            unique_orientations.len()
+        ];
         Self {
-            rows: Vec::new(),
-            surfaces_per_row: 0,
+            unique_orientations,
+            surface_to_orient,
+            orient_scratch,
+            pv_roof_coverage_slots,
         }
     }
-}
-
-/// One step's derived table inputs: the sky and sun a row entry is
-/// computed from. [`SurfaceIrradianceTable::build`] consumes these and the
-/// content key hashes them, so the key and the build read one helper and
-/// cannot diverge.
-struct TableStepInputs {
-    sky: SkyIrradiance,
-    ground_albedo: f64,
-    sun: SunPosition,
-}
-
-/// The step's start time by the run's calendar and the weather row its
-/// read reaches: the same addressing the evaluator's `evaluate` runs for
-/// the step when the stepping clock's time base is the construction's (the
-/// guard `forcing_row` applies). A table built over these reads therefore
-/// reads the weather rows a run over that clock reads. The forcing row's
-/// solar position and zenith: the same values the step's `StepWeather`
-/// carries (the zenith is the forcing row's own `(90° − altitude).max(0.0)`,
-/// the expression the per-step path applies to the same altitude bits).
-fn table_step_inputs(
-    evaluator: &StepWeatherEvaluator,
-    forcing: &ForcingTable,
-    step: usize,
-) -> Result<TableStepInputs, HaresError> {
-    let now = evaluator.time_at(step as u64);
-    let weather_idx = if evaluator.weather.is_empty() {
-        0
-    } else {
-        evaluator.row_at(now.naive_local())?
-    };
-    let row = forcing.row(step);
-    Ok(TableStepInputs {
-        sky: SkyIrradiance {
-            ghi: evaluator.weather.get(WeatherField::GhiWM2, weather_idx),
-            dni: evaluator.weather.get(WeatherField::DniWM2, weather_idx),
-            dhi: evaluator.weather.get(WeatherField::DhiWM2, weather_idx),
-        },
-        ground_albedo: evaluator
-            .weather
-            .get(WeatherField::SurfaceAlbedo, weather_idx),
-        sun: SunPosition {
-            zenith_deg: row.solar_zenith_deg,
-            azimuth_deg: row.solar_azimuth_deg,
-            day_of_year: row.day_of_year,
-        },
-    })
-}
-
-/// The content key's hasher: two independent 64-bit digests of the same
-/// stream, each seeded with its own domain tag, so a colliding pair is a
-/// 2^-128 state, not a 2^-64 one. Bit patterns throughout (`f64` hashed as
-/// its bits): a NaN payload or a signed-zero difference keys differently.
-struct TableKeyHasher {
-    lanes: [std::collections::hash_map::DefaultHasher; 2],
-}
-
-impl TableKeyHasher {
-    fn new() -> Self {
-        let mut hasher = Self {
-            lanes: [
-                std::collections::hash_map::DefaultHasher::new(),
-                std::collections::hash_map::DefaultHasher::new(),
-            ],
-        };
-        "hares-core surface-irradiance-table key, lane a".hash(&mut hasher.lanes[0]);
-        "hares-core surface-irradiance-table key, lane b".hash(&mut hasher.lanes[1]);
-        hasher
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        for lane in &mut self.lanes {
-            value.hash(lane);
-        }
-    }
-
-    fn write_f64(&mut self, value: f64) {
-        self.write_u64(value.to_bits());
-    }
-
-    fn finish(self) -> [u64; 2] {
-        [self.lanes[0].finish(), self.lanes[1].finish()]
-    }
-}
-
-/// The table's content key: a digest of everything
-/// [`SurfaceIrradianceTable::build`] reads, in run order -- the site's
-/// elevation, each step's derived sky and sun (through
-/// [`table_step_inputs`], the helper the build itself consumes) and the
-/// surfaces' geometry. Two constructions agreeing here produce bitwise
-/// identical tables; constructions differing in any hashed bit never
-/// share. `None` when the build itself would fail before any row (no
-/// forcing table), or when a step's addressing fails the way the build's
-/// would: the caller falls through to the build, whose own error or
-/// warning surfaces as before.
-fn table_content_key(
-    evaluator: &StepWeatherEvaluator,
-    surfaces: &[SurfaceGeometry],
-) -> Option<[u64; 2]> {
-    let forcing = evaluator.forcing.as_ref()?;
-    let mut hasher = TableKeyHasher::new();
-    hasher.write_f64(evaluator.weather_meta.elevation_m);
-    for step in 0..forcing.len() {
-        let inputs = table_step_inputs(evaluator, forcing, step).ok()?;
-        hasher.write_f64(inputs.sky.ghi);
-        hasher.write_f64(inputs.sky.dni);
-        hasher.write_f64(inputs.sky.dhi);
-        hasher.write_f64(inputs.ground_albedo);
-        hasher.write_f64(inputs.sun.zenith_deg);
-        hasher.write_f64(inputs.sun.azimuth_deg);
-        hasher.write_u64(u64::from(inputs.sun.day_of_year));
-    }
-    for surface in surfaces {
-        hasher.write_u64(u64::from(surface.surface_id));
-        hasher.write_f64(surface.azimuth_deg);
-        hasher.write_f64(surface.tilt_deg);
-        hasher.write_f64(surface.area_m2);
-        hasher.write_u64(u64::from(surface.omni_directional));
-    }
-    Some(hasher.finish())
-}
-
-/// The process's table cache: the last few built tables, held strongly,
-/// keyed on the content key. Identical content shares ONE table instance
-/// across independently constructed blueprints (the sharing rule), and
-/// the cache's strong holds keep a table alive a bounded depth past its
-/// last blueprint, so a workload that constructs and drops dwellings of
-/// one content in tight succession (the benchmark batch's shape: one
-/// construction per timed iteration) neither rebuilds the table nor rides
-/// the allocator's mmap/munmap cycle on it: the table's free landing in
-/// the drop's sequence resets the allocator's dynamic mmap threshold
-/// below the resampled series' chunk size, and every following
-/// construction then re-faults the whole series through fresh mappings
-/// (measured: the drop's 3.4 ms munmap and the construction's 60-85 ms
-/// page faults per iteration, against 45 us and settled pages when the
-/// table survives). The depth bounds the pinned memory to a few tables
-/// whatever the workload.
-const SURFACE_TABLE_CACHE_DEPTH: usize = 2;
-
-type SurfaceTableCache = std::sync::Mutex<Vec<([u64; 2], std::sync::Arc<SurfaceIrradianceTable>)>>;
-
-static SURFACE_TABLE_CACHE: std::sync::OnceLock<SurfaceTableCache> = std::sync::OnceLock::new();
-
-/// The one table for this evaluator-and-surfaces content: the cache's
-/// entry when the content was built before (two independently constructed
-/// blueprints of identical content share it), a fresh build cached under
-/// the key when not. The build runs outside the cache's lock (parallel
-/// constructions of different contents never serialize behind each
-/// other's builds) and the evicted tables' deallocation runs outside it
-/// too (their frees can be large). The build failure's placeholder is
-/// never cached: each blueprint's first build retries it and warns as
-/// before, and the per-blueprint cell keeps the failure cached per
-/// blueprint exactly as the row's first landing had it.
-fn shared_surface_irradiance_table(
-    evaluator: &StepWeatherEvaluator,
-    surfaces: &[SurfaceGeometry],
-) -> Arc<SurfaceIrradianceTable> {
-    let Some(key) = table_content_key(evaluator, surfaces) else {
-        return build_table_or_empty(evaluator, surfaces);
-    };
-    let cache = SURFACE_TABLE_CACHE
-        .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(SURFACE_TABLE_CACHE_DEPTH)));
-    // The hit path: the lock held for the lookup and the LRU touch only.
-    {
-        let mut cache = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = cache.iter().position(|(cached, _)| *cached == key) {
-            let table = std::sync::Arc::clone(&cache[slot].1);
-            let entry = cache.remove(slot);
-            cache.insert(0, entry);
-            return table;
-        }
-    }
-    let built = match SurfaceIrradianceTable::build(evaluator, surfaces) {
-        Ok(table) => std::sync::Arc::new(table),
-        Err(err) => {
-            tracing::warn!(
-                "the per-surface irradiance table's build failed ({err}); \
-                 the per-surface irradiance computes per step as before"
-            );
-            // Not cached: the next blueprint's build retries, and the
-            // per-blueprint cell caches the failure for its own builds.
-            return std::sync::Arc::new(SurfaceIrradianceTable::empty());
-        }
-    };
-    // The insert: re-check first (a racing build of the same content may
-    // hold the slot now; its table is bitwise this one's by the key, and
-    // this build's own drops unused, outside the lock), then evict to the
-    // depth and release the evicted tables past the lock.
-    let evicted;
-    {
-        let mut cache = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = cache.iter().position(|(cached, _)| *cached == key) {
-            let table = std::sync::Arc::clone(&cache[slot].1);
-            return table;
-        }
-        cache.insert(0, (key, std::sync::Arc::clone(&built)));
-        if cache.len() > SURFACE_TABLE_CACHE_DEPTH {
-            evicted = cache.split_off(SURFACE_TABLE_CACHE_DEPTH);
-        } else {
-            evicted = Vec::new();
-        }
-    }
-    drop(evicted);
-    built
-}
-
-/// The build, with the failure's warning and the empty placeholder: the
-/// caller's fallback when the content cannot be keyed.
-fn build_table_or_empty(
-    evaluator: &StepWeatherEvaluator,
-    surfaces: &[SurfaceGeometry],
-) -> Arc<SurfaceIrradianceTable> {
-    Arc::new(match SurfaceIrradianceTable::build(evaluator, surfaces) {
-        Ok(table) => table,
-        Err(err) => {
-            tracing::warn!(
-                "the per-surface irradiance table's build failed ({err}); \
-                 the per-surface irradiance computes per step as before"
-            );
-            SurfaceIrradianceTable::empty()
-        }
-    })
 }
 
 /// Errors returned by [`EnvironmentManager`].
@@ -1185,14 +923,15 @@ pub struct EnvironmentManager {
     /// [`crate::resample_weather`] evaluate steps through it, so the run's
     /// internal series and the exposed one are one computation.
     weather_evaluator: StepWeatherEvaluator,
-    /// The blueprint's shared per-surface irradiance table: built once per
-    /// blueprint from its surfaces and its forcing table, handed to every
-    /// dwelling the blueprint builds. `None` for a direct construction
-    /// (no blueprint behind the manager), when the per-step forcing path
-    /// was forced at the blueprint's first build, or when the table's own
-    /// build failed (the run then fails at the failing step exactly as it
-    /// would have, through the per-step computation).
-    shared_irradiance: Option<Arc<SurfaceIrradianceTable>>,
+    /// The on-the-fly solar projection plan: every surface's orientation and
+    /// roof coverage, derived from `surfaces` and `pv_roof_coverage` and
+    /// rebuilt whenever either changes. It replaces the annual per-surface
+    /// irradiance table: each step computes the sky once and projects it.
+    solar_projection_plan: SolarProjectionPlan,
+    /// The manager-local extraterrestrial-irradiance cache: one slot keyed on
+    /// day of year. The value is a pure function of the day, so a run over one
+    /// day evaluates it once rather than per step, with no global state.
+    cached_i0: Option<(u32, f64)>,
     /// The slot writes' allocation accumulator; this crate's test build
     /// only. The dwelling's snapshot-allocation test reads it.
     #[cfg(test)]
@@ -1264,7 +1003,7 @@ impl EnvironmentManager {
         }
 
         Self::from_resampled(
-            file, weather, schedule, building, step_secs, start_time, None, None, None, options,
+            file, weather, schedule, building, step_secs, start_time, None, None, options,
         )
     }
 
@@ -1277,10 +1016,7 @@ impl EnvironmentManager {
     /// schedule injection write it. The forcing table resolves on the
     /// weather handle the blueprint was built from, so every dwelling the
     /// blueprint builds on one grid reads one table, and the table's
-    /// lifetime is the handle's. The blueprint's per-surface irradiance
-    /// cell rides along: the table builds on the blueprint's first build
-    /// and every later construction shares it.
-    #[allow(clippy::too_many_arguments)]
+    /// lifetime is the handle's.
     pub(crate) fn new_shared(
         weather_handle: &ParsedWeather,
         schedule: ScheduleTimeSeries,
@@ -1289,9 +1025,6 @@ impl EnvironmentManager {
         start_time: DateTime<FixedOffset>,
         site_location: &SiteLocation,
         options: EnvironmentInitOptions<'_>,
-        per_surface_irradiance: Option<
-            &std::sync::OnceLock<std::sync::Arc<SurfaceIrradianceTable>>,
-        >,
     ) -> Result<Self, EnvironmentManagerError> {
         let step_secs = u32::try_from(time_res.as_secs()).unwrap_or(u32::MAX);
         if step_secs == 0 {
@@ -1316,7 +1049,6 @@ impl EnvironmentManager {
             start_time,
             Some(site_location),
             Some(weather_handle),
-            per_surface_irradiance,
             options,
         )
     }
@@ -1332,9 +1064,6 @@ impl EnvironmentManager {
         start_time: DateTime<FixedOffset>,
         site_location: Option<&SiteLocation>,
         weather_handle: Option<&ParsedWeather>,
-        per_surface_irradiance: Option<
-            &std::sync::OnceLock<std::sync::Arc<SurfaceIrradianceTable>>,
-        >,
         options: EnvironmentInitOptions<'_>,
     ) -> Result<Self, EnvironmentManagerError> {
         if weather.is_empty() {
@@ -1419,30 +1148,12 @@ impl EnvironmentManager {
             .filter(|(_, boundary)| boundary.boundary_type == BoundaryType::Roof)
             .map(|(index, _)| index as u32)
             .collect();
-        // The blueprint's per-surface irradiance table: built on the
-        // blueprint's first build from its surfaces and its forcing table
-        // (the same functions of the same inputs the per-step computation
-        // runs, so every row entry is bitwise the value the per-step path
-        // produces), held as an `Arc` on the blueprint, shared by every
-        // dwelling the blueprint builds -- and, through the process's
-        // content registry, by every independently constructed blueprint
-        // of identical content: identical content shares one table
-        // instance, different content never shares. No table when the
-        // caller passed no blueprint cell, when the per-step forcing path
-        // was forced (the per-step irradiance computation is part of that
-        // path), or when the build failed (the per-step computation stays;
-        // the run fails at the failing step exactly as it would have). A
-        // manager whose clock later diverges from the construction's time
-        // base bypasses the table per step (the same guard the forcing
-        // row's read applies) -- never a stale row.
-        let shared_irradiance = per_surface_irradiance
-            .and_then(|cell| {
-                weather_evaluator.forcing.as_ref()?;
-                Some(Arc::clone(cell.get_or_init(|| {
-                    shared_surface_irradiance_table(&weather_evaluator, &surfaces)
-                })))
-            })
-            .filter(|table| !table.is_empty());
+        // The solar projection plan: derived from the blueprint's surfaces
+        // and the (initially empty) PV roof coverage. Every later change to
+        // either rebuilds it, so it never holds a stale surface or a stale
+        // coverage slot.
+        let pv_roof_coverage = std::collections::HashMap::new();
+        let solar_projection_plan = SolarProjectionPlan::build(&surfaces, &pv_roof_coverage);
         // The initial conditions read the weather at the run's start: the
         // record of the hour the start lies in, the same calendar-date
         // addressing every step's read uses.
@@ -1526,11 +1237,12 @@ impl EnvironmentManager {
             civil_tz,
             solar_override: None,
             pv_surface_ids: Vec::new(),
-            pv_roof_coverage: std::collections::HashMap::new(),
+            pv_roof_coverage,
             solar_irradiance_buf: Vec::with_capacity(num_surfaces),
             schedule_values_buf: Vec::with_capacity(num_schedule_cols),
             weather_evaluator,
-            shared_irradiance,
+            solar_projection_plan,
+            cached_i0: None,
             #[cfg(test)]
             slot_write_allocations: 0,
         })
@@ -1584,6 +1296,14 @@ impl EnvironmentManager {
         &self.surfaces
     }
 
+    /// Rebuild the solar projection plan from the current surfaces and PV roof
+    /// coverage. Called by every mutator of either, so the plan always derives
+    /// from the live state and never holds a stale surface or coverage slot.
+    fn rebuild_solar_projection_plan(&mut self) {
+        self.solar_projection_plan =
+            SolarProjectionPlan::build(&self.surfaces, &self.pv_roof_coverage);
+    }
+
     /// Register a PV array orientation, which need not match an envelope
     /// boundary, as a surface to compute irradiance for. Deduplicates by
     /// `surface_id`. Rejected when an active solar override lacks it.
@@ -1599,6 +1319,7 @@ impl EnvironmentManager {
         {
             self.surfaces.push(geom);
             self.solar_irradiance_buf.reserve(1);
+            self.rebuild_solar_projection_plan();
         }
         Ok(())
     }
@@ -1650,6 +1371,7 @@ impl EnvironmentManager {
         if !stale.is_empty() {
             self.surfaces
                 .retain(|surface| !stale.contains(&surface.surface_id));
+            self.rebuild_solar_projection_plan();
         }
         self.pv_surface_ids.retain(|id| required.contains(id));
     }
@@ -1743,6 +1465,7 @@ impl EnvironmentManager {
     /// commits, so a rejected change leaves the coverage as it was.
     pub fn reconcile_pv_roof_coverage(&mut self, attachments: &[(u32, f64)]) {
         self.pv_roof_coverage = self.derive_pv_roof_coverage(attachments);
+        self.rebuild_solar_projection_plan();
     }
 
     /// Record the fraction of a roof surface covered by PV panels.
@@ -1755,6 +1478,7 @@ impl EnvironmentManager {
     /// clamp stands between an over-subscribed roof and the report of it.
     pub fn set_pv_roof_coverage(&mut self, surface_id: u32, fraction: f64) {
         self.pv_roof_coverage.insert(surface_id, fraction);
+        self.rebuild_solar_projection_plan();
     }
 
     /// The registered coverage fraction of a roof surface, `None` when the
@@ -2036,6 +1760,39 @@ impl EnvironmentManager {
         }
     }
 
+    /// The extraterrestrial normal irradiance for `day_of_year`, memoized in
+    /// the manager's one slot. The value is a pure function of the day, so a
+    /// run over one day evaluates it once rather than per step, with no global
+    /// state shared across managers.
+    fn cached_extraterrestrial_irradiance(&mut self, day_of_year: u32) -> f64 {
+        if let Some((cached_day, i0)) = self.cached_i0
+            && cached_day == day_of_year
+        {
+            return i0;
+        }
+        let i0 = extraterrestrial_irradiance(day_of_year);
+        self.cached_i0 = Some((day_of_year, i0));
+        i0
+    }
+
+    /// Apply PV roof shading to the buffer rows by surface id. The solar
+    /// override path uses this: its rows follow the override's own order, so
+    /// the plan's dense coverage column (aligned with `self.surfaces`) does
+    /// not apply.
+    fn apply_pv_roof_coverage_by_surface_id(&mut self) {
+        if self.pv_roof_coverage.is_empty() {
+            return;
+        }
+        for irr in &mut self.solar_irradiance_buf {
+            if let Some(&coverage) = self.pv_roof_coverage.get(&irr.surface_id) {
+                let exposed = 1.0 - coverage;
+                irr.direct_w_m2 *= exposed;
+                irr.diffuse_w_m2 *= exposed;
+                irr.reflected_w_m2 *= exposed;
+            }
+        }
+    }
+
     /// Update `state` in-place for the current clock step.
     ///
     /// Reads zone temperatures from the internal buffer (populated by a prior
@@ -2087,9 +1844,9 @@ impl EnvironmentManager {
         }
 
         // day_of_year is computed once (in the evaluator) and passed unchanged to solar_position(),
-        // omni_directional_irradiance(), and perez_tilted_irradiance(). All three consumers
-        // read the same let-binding, so UTC-vs-civil divergence during DST transitions
-        // cannot produce a split between solar geometry and irradiance computation.
+        // extraterrestrial_irradiance(), and the step's Perez sky. All consumers read the
+        // same let-binding, so UTC-vs-civil divergence during DST transitions cannot
+        // produce a split between solar geometry and irradiance computation.
 
         let ground_albedo = weather.ground_albedo;
 
@@ -2100,70 +1857,54 @@ impl EnvironmentManager {
         if let Some(ref overrides) = self.solar_override {
             let idx = (step + self.weather_evaluator.start_row) % overrides.len();
             self.solar_irradiance_buf.extend_from_slice(&overrides[idx]);
+            // The override rows follow the override's own surface order, so
+            // the PV roof coverage is looked up by surface id rather than the
+            // plan's dense column (which is aligned with `self.surfaces`).
+            self.apply_pv_roof_coverage_by_surface_id();
         } else {
-            // The blueprint's shared table: this step's per-surface
-            // irradiance was computed once per blueprint by the same
-            // functions of the same inputs the per-step computation below
-            // runs (the same call, the same arguments, memoized), so the
-            // copied row is bitwise the row that computation produces for
-            // this step. The read is guarded by the forcing row's own
-            // guard: a clock whose time base is not the construction's, a
-            // step past the horizon, or a forced per-step path computes
-            // below instead of reading a stale row. Rows only reach the
-            // table's width: a surface a PV registration appended after
-            // the blueprint's own (the table never carried it) computes
-            // with the tail below.
-            let shared_table = match self.shared_irradiance.as_ref() {
-                Some(table) if self.weather_evaluator.forcing_row(now, step).is_some() => {
-                    table.get_row(step).map(|row| (Arc::clone(table), row))
-                }
-                _ => None,
-            };
-            if let Some((_table, table_row)) = shared_table {
-                let base = table_row.len().min(self.surfaces.len());
-                self.solar_irradiance_buf
-                    .extend_from_slice(&table_row[..base]);
-                for surface in &self.surfaces[base..] {
-                    let irr = compute_surface_irradiance(
-                        surface,
-                        ghi,
-                        dni,
-                        dhi,
-                        solar_zenith_deg,
-                        pos.azimuth_deg,
-                        day_of_year,
-                        ground_albedo,
-                        self.weather_evaluator.weather_meta.elevation_m,
-                    );
-                    self.solar_irradiance_buf.push(irr);
-                }
-            } else {
-                self.solar_irradiance_buf
-                    .extend(self.surfaces.iter().map(|surface| {
-                        compute_surface_irradiance(
-                            surface,
-                            ghi,
-                            dni,
-                            dhi,
-                            solar_zenith_deg,
-                            pos.azimuth_deg,
-                            day_of_year,
-                            ground_albedo,
-                            self.weather_evaluator.weather_meta.elevation_m,
-                        )
-                    }));
+            // The step's sky, built once and projected onto the plan's unique
+            // orientations: the same terms the per-surface calls computed,
+            // with the step-invariant work hoisted out of the per-surface
+            // loop. Each unique orientation evaluates once and scatters to
+            // every surface that carries it, in the manager's surface order.
+            let i0 = self.cached_extraterrestrial_irradiance(day_of_year);
+            let sky = PerezStepSky::new(
+                SkyIrradiance { ghi, dni, dhi },
+                solar_zenith_deg,
+                pos.azimuth_deg,
+                ground_albedo,
+                i0,
+                self.weather_evaluator.weather_meta.elevation_m,
+            );
+            let plan = &mut self.solar_projection_plan;
+            for (orientation, scratch) in plan
+                .unique_orientations
+                .iter()
+                .zip(plan.orient_scratch.iter_mut())
+            {
+                *scratch = sky.evaluate(orientation);
             }
-        }
-
-        // Apply PV roof shading in-place: reduce irradiance on covered roof surfaces.
-        if !self.pv_roof_coverage.is_empty() {
-            for irr in &mut self.solar_irradiance_buf {
-                if let Some(&coverage) = self.pv_roof_coverage.get(&irr.surface_id) {
+            for (slot, &(surface_id, orientation_idx)) in plan.surface_to_orient.iter().enumerate()
+            {
+                let poa = plan.orient_scratch[orientation_idx];
+                let coverage = plan.pv_roof_coverage_slots[slot];
+                let (direct_w_m2, diffuse_w_m2, reflected_w_m2) = if coverage != 0.0 {
                     let exposed = 1.0 - coverage;
-                    irr.direct_w_m2 *= exposed;
-                    irr.diffuse_w_m2 *= exposed;
-                    irr.reflected_w_m2 *= exposed;
-                }
+                    (
+                        poa.direct_w_m2 * exposed,
+                        poa.diffuse_w_m2 * exposed,
+                        poa.reflected_w_m2 * exposed,
+                    )
+                } else {
+                    (poa.direct_w_m2, poa.diffuse_w_m2, poa.reflected_w_m2)
+                };
+                self.solar_irradiance_buf.push(SurfaceIrradiance {
+                    surface_id,
+                    direct_w_m2,
+                    diffuse_w_m2,
+                    reflected_w_m2,
+                    angle_of_incidence_rad: poa.angle_of_incidence_rad,
+                });
             }
         }
 
@@ -2343,74 +2084,6 @@ impl EnvironmentManager {
     #[must_use]
     pub fn forcing_table(&self) -> Option<&Arc<ForcingTable>> {
         self.weather_evaluator.forcing.as_ref()
-    }
-
-    /// The blueprint's shared per-surface irradiance table this manager
-    /// reads, or `None` for a direct construction (no blueprint behind
-    /// the manager), a forced per-step path, or a failed table build.
-    /// The blueprint test's sharing witness reads it (`Arc::ptr_eq`
-    /// across two builds of one blueprint).
-    #[must_use]
-    pub fn shared_surface_irradiance(&self) -> Option<&Arc<SurfaceIrradianceTable>> {
-        self.shared_irradiance.as_ref()
-    }
-}
-
-/// One surface's irradiance: the same call, the same arguments, the
-/// per-step computation in [`EnvironmentManager::update_in_place`] runs --
-/// omnidirectional (azimuth-averaged) Perez for surfaces with unknown
-/// orientation, single-azimuth Perez otherwise. The blueprint table's
-/// build and the step's per-surface loop both go through this function, so
-/// a table row's entry is bitwise the per-step value for the same step.
-#[allow(clippy::too_many_arguments)]
-fn compute_surface_irradiance(
-    surface: &SurfaceGeometry,
-    ghi: f64,
-    dni: f64,
-    dhi: f64,
-    solar_zenith_deg: f64,
-    solar_azimuth_deg: f64,
-    day_of_year: u32,
-    ground_albedo: f64,
-    elevation_m: f64,
-) -> SurfaceIrradiance {
-    if surface.omni_directional {
-        // Omnidirectional (azimuth-averaged) Perez model for
-        // walls/roofs with unknown orientation.  N=12 uniformly-
-        // spaced azimuth samples avoid south-facing bias that a
-        // single 180° default would introduce.
-        // Perez et al. (1990) anisotropic diffuse model;
-        // Duffie & Beckman (2020) Eq. 1.6.2 -- azimuth appears in
-        // three AOI terms.
-        omni_directional_irradiance(
-            surface.surface_id,
-            SkyIrradiance { ghi, dni, dhi },
-            SunPosition {
-                zenith_deg: solar_zenith_deg,
-                azimuth_deg: solar_azimuth_deg,
-                day_of_year,
-            },
-            surface.tilt_deg,
-            ground_albedo,
-            OMNI_AZIMUTH_SAMPLES,
-            elevation_m,
-        )
-    } else {
-        perez_tilted_irradiance(
-            surface.surface_id,
-            SkyIrradiance { ghi, dni, dhi },
-            SunPosition {
-                zenith_deg: solar_zenith_deg,
-                azimuth_deg: solar_azimuth_deg,
-                day_of_year,
-            },
-            SurfaceOrientation {
-                tilt_deg: surface.tilt_deg,
-                azimuth_deg: surface.azimuth_deg,
-            },
-            ground_albedo,
-            elevation_m,
-        )
     }
 }
 
@@ -3139,7 +2812,6 @@ mod tests {
                     utc_offset_source: hares_input::FieldSource::WeatherFile,
                 },
                 options,
-                None,
             )
             .expect("the manager builds over the actual 2020 file");
             let table = manager
@@ -5313,7 +4985,7 @@ mod tests {
     #[test]
     fn pv_roof_shading_reduces_irradiance() {
         use chrono::Duration as ChronoDuration;
-        let start = ts(0);
+        let start = ts(12);
         let mut env = EnvironmentManager::new(
             weather_series(),
             schedule_series(),
@@ -5335,20 +5007,256 @@ mod tests {
         let surface_0_id = baseline.weather.solar_irradiance[0].surface_id;
         let baseline_direct = baseline.weather.solar_irradiance[0].direct_w_m2;
 
-        // Set 50% coverage on that surface.
+        assert!(
+            baseline_direct > 0.0,
+            "the noon fixture needs direct sun to prove shading"
+        );
+
+        // Set 50% coverage on that surface. The dense plan slot must scale the
+        // next computed row by exactly the legacy multiplication.
         env.set_pv_roof_coverage(surface_0_id, 0.5);
         let shaded = env.update(&clock, &[]).unwrap();
         let shaded_direct = shaded.weather.solar_irradiance[0].direct_w_m2;
+        assert_eq!(
+            shaded_direct.to_bits(),
+            (baseline_direct * 0.5).to_bits(),
+            "50% coverage must halve the computed direct beam bit for bit"
+        );
+    }
 
-        // Irradiance should be halved.
-        let ratio = if baseline_direct > 0.0 {
-            shaded_direct / baseline_direct
-        } else {
-            0.5 // If baseline is zero, shaded should also be zero.
+    /// The solar override stays authoritative and PV roof coverage still scales
+    /// it: the override's rows are published in the override's own order, and a
+    /// covered surface's direct, diffuse and reflected components are reduced
+    /// by `(1 - coverage)` while its angle of incidence is untouched.
+    #[test]
+    fn solar_override_rows_are_scaled_by_pv_roof_coverage() {
+        let start = ts(0);
+        let mut env = EnvironmentManager::new(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .unwrap();
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(1));
+        let ids: Vec<u32> = env
+            .surface_geometry()
+            .iter()
+            .map(|surface| surface.surface_id)
+            .collect();
+        let row: Vec<SurfaceIrradiance> = ids
+            .iter()
+            .rev()
+            .map(|&surface_id| SurfaceIrradiance {
+                surface_id,
+                direct_w_m2: 100.0,
+                diffuse_w_m2: 50.0,
+                reflected_w_m2: 25.0,
+                angle_of_incidence_rad: 1.0,
+            })
+            .collect();
+        env.set_solar_override(vec![row]).unwrap();
+        env.set_pv_roof_coverage(ids[1], 0.25);
+
+        let state = env.update(&clock, &[]).unwrap();
+        assert_eq!(state.weather.solar_irradiance.len(), ids.len());
+        for (index, irr) in state.weather.solar_irradiance.iter().enumerate() {
+            let scale: f64 = if irr.surface_id == ids[1] { 0.75 } else { 1.0 };
+            assert_eq!(
+                irr.surface_id,
+                ids[ids.len() - 1 - index],
+                "the override's own order"
+            );
+            assert_eq!(irr.direct_w_m2.to_bits(), (100.0 * scale).to_bits());
+            assert_eq!(irr.diffuse_w_m2.to_bits(), (50.0 * scale).to_bits());
+            assert_eq!(irr.reflected_w_m2.to_bits(), (25.0 * scale).to_bits());
+            assert_eq!(irr.angle_of_incidence_rad.to_bits(), 1.0_f64.to_bits());
+        }
+    }
+
+    /// `update_in_place` allocates nothing in steady state on the computed,
+    /// solar-override, and PV-roof-coverage paths: the projection plan, its
+    /// scratch and the step's buffers are all sized before the measured steps,
+    /// so each step is a pure write into retained capacity. The counting
+    /// allocator is installed by this crate's test build.
+    #[test]
+    fn update_in_place_allocates_nothing_in_steady_state() {
+        use hares_types::alloc_count::thread_allocations;
+
+        // Prime the allocator's installed flag so both reads below are `Some`.
+        std::hint::black_box(Box::new(0u8));
+
+        let start = ts(0);
+        let mut env = EnvironmentManager::new(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .unwrap();
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+        let mut state = env.update(&clock, &[]).unwrap();
+
+        // The computed path: the first swaps settle the state's solar vec and
+        // the domain slots' retained capacity.
+        for _ in 0..3 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let before = thread_allocations().expect("the test build installs the counting allocator");
+        for _ in 0..4 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let after = thread_allocations().expect("the test build installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "the computed path allocated {} times in steady state",
+            after - before
+        );
+
+        // The solar-override path with PV coverage: the override's rows are
+        // copied into the retained buffer and shaded by surface id.
+        let roof_id = env.surface_geometry()[0].surface_id;
+        env.set_pv_roof_coverage(roof_id, 0.25);
+        env.set_solar_override(override_for(&env, u32::MAX))
+            .unwrap();
+        for _ in 0..2 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let before = thread_allocations().expect("the test build installs the counting allocator");
+        for _ in 0..4 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let after = thread_allocations().expect("the test build installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "the solar-override path allocated {} times in steady state",
+            after - before
+        );
+
+        // The PV-roof-coverage path: the dense coverage column scales the
+        // computed rows without touching the map.
+        env.clear_solar_override();
+        for _ in 0..2 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let before = thread_allocations().expect("the test build installs the counting allocator");
+        for _ in 0..4 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let after = thread_allocations().expect("the test build installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "the PV-roof-coverage path allocated {} times in steady state",
+            after - before
+        );
+    }
+
+    /// The reconciled roof coverage reaches the computed irradiance, not only
+    /// the coverage map: deriving coverage from attachments and rebuilding the
+    /// plan scales the published rows on the next step.
+    #[test]
+    fn reconciled_roof_coverage_scales_the_computed_irradiance() {
+        let start = ts(12);
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(1));
+        let new_manager = || {
+            EnvironmentManager::new(
+                weather_series(),
+                schedule_series(),
+                &building(Some(21.0)),
+                StdDuration::from_secs(3600),
+                start,
+                None,
+            )
+            .unwrap()
         };
+
+        let mut baseline_env = new_manager();
+        let baseline = baseline_env.update(&clock, &[]).unwrap();
+        let roof_id = baseline.weather.solar_irradiance[0].surface_id;
+        let baseline_direct = baseline.weather.solar_irradiance[0].direct_w_m2;
         assert!(
-            (ratio - 0.5).abs() < 0.01,
-            "expected ~50% reduction, got ratio={ratio:.4}"
+            baseline_direct > 0.0,
+            "the noon step must carry a direct beam for the shading to scale"
+        );
+
+        let mut shaded_env = new_manager();
+        let roof_area = shaded_env.surface_geometry()[0].area_m2;
+        let capacity_w = 0.5 * roof_area / crate::COLLECTOR_AREA_PER_W;
+        shaded_env.reconcile_pv_roof_coverage(&[(roof_id, capacity_w)]);
+        let shaded = shaded_env.update(&clock, &[]).unwrap();
+        let shaded_direct = shaded.weather.solar_irradiance[0].direct_w_m2;
+        let ratio = shaded_direct / baseline_direct;
+        assert!(
+            (ratio - 0.5).abs() < 1e-12,
+            "the reconciled coverage must halve the computed direct beam, got ratio {ratio}"
+        );
+    }
+
+    /// Registering a PV surface appends it to the published irradiance on the
+    /// next step, and retaining only the live orientations drops the stale one:
+    /// the projection plan rebuilds with the surface list, so no step reads a
+    /// surface the roster no longer carries.
+    #[test]
+    fn published_irradiance_follows_registered_surfaces() {
+        let start = ts(12);
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(1));
+        let mut env = EnvironmentManager::new(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .unwrap();
+
+        env.register_pv_surface(pv_surface(999_999)).unwrap();
+        let registered: Vec<u32> = env
+            .surface_geometry()
+            .iter()
+            .map(|surface| surface.surface_id)
+            .collect();
+        let published: Vec<u32> = env
+            .update(&clock, &[])
+            .unwrap()
+            .weather
+            .solar_irradiance
+            .iter()
+            .map(|irr| irr.surface_id)
+            .collect();
+        assert_eq!(
+            published, registered,
+            "the registered PV surface must be published in registration order"
+        );
+
+        env.retain_pv_surfaces(&[]);
+        let registered: Vec<u32> = env
+            .surface_geometry()
+            .iter()
+            .map(|surface| surface.surface_id)
+            .collect();
+        let published: Vec<u32> = env
+            .update(&clock, &[])
+            .unwrap()
+            .weather
+            .solar_irradiance
+            .iter()
+            .map(|irr| irr.surface_id)
+            .collect();
+        assert_eq!(
+            published, registered,
+            "the dropped PV surface must leave the published irradiance"
+        );
+        assert!(
+            !published.contains(&999_999),
+            "the retained-away surface must not be published"
         );
     }
 

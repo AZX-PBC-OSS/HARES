@@ -13,6 +13,13 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Removed: the `hares_core::environment::SurfaceIrradianceTable` type and
+  `EnvironmentManager::shared_surface_irradiance()` from the Rust API. Each
+  step's per-surface irradiance is now computed on the fly from a compact
+  per-manager `SolarProjectionPlan`, so the annual per-surface table, its
+  process-global cache and its content key are gone; published irradiance is
+  unchanged.
+
 - Added: native ISO 16358-1:2013 `CSPF` cooling support on HPXML
   `AnnualCoolingEfficiency` elements (rejected on heating and backup
   channels). Fixed-speed air-cooled units convert analytically via Clause

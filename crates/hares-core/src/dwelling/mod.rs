@@ -2251,7 +2251,6 @@ fn assemble_from_blueprint_with_seed(
             weather_year: config.sim_config.weather_year,
             grid: config.sim_config.grid,
         },
-        Some(&bp.per_surface_irradiance),
     )
     .map_err(|err| HaresError::Io(format!("environment initialization failed: {err}")))?;
 
