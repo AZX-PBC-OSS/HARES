@@ -1,24 +1,30 @@
-//! The per-step output column access: the hash lookups the step path
-//! performed against the name-to-position map, against the frozen row
-//! plan's index writes.
+//! The per-step output column access and the dense telemetry hot path.
 //!
-//! Both sides do one step's worth of output work on the verbosity-2 schema
-//! of a small single-family model: the before side fills the reused row
-//! buffer the way `record_step` filled its roster-held `record_scratch`
-//! and resolves every column name the step path touches (hits and misses
-//! alike, the envelope gain names included); the after side begins the
-//! frozen plan's row and writes the same hit slots by index. Both sides
-//! observe the whole row, so no side's write work can be dead-store
-//! eliminated.
+//! The `output_row_plan` group does one step's worth of output work on the
+//! verbosity-2 schema of a small single-family model: the before side fills
+//! the reused row buffer the way `record_step` filled its roster-held
+//! `record_scratch` and resolves every column name the step path touches
+//! (hits and misses alike, the envelope gain names included); the after
+//! side begins the frozen plan's row and writes the same hit slots by
+//! index. Both sides observe the whole row, so no side's write work can be
+//! dead-store eliminated.
+//!
+//! The `output_row_plan/telemetry` group measures the dense telemetry hot
+//! path itself across realistic channel counts: a small equipment map, a
+//! medium multi-equipment map, and a large dwelling-level map. Each case
+//! runs one operation per registered channel and reports the per-channel
+//! cost, so the N-shaped scaling of the keyed read/write, the slot-cache
+//! read, the cached write, and the shared-schema snapshot copy is visible
+//! side by side. Every read and write is observed through `black_box`.
 
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::time::Duration;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hares_input::Selection;
 use hares_output::{RowPlan, SchemaSurface, build_schema_for_specs};
-use hares_types::ZoneId;
+use hares_types::{Telemetry, TelemetrySlotCache, ZoneId};
 
 /// The column names the step path touches every step at verbosity 2: the
 /// dwelling-level context columns plus every envelope gain name (at this
@@ -146,5 +152,149 @@ fn bench_output_row_plan(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_output_row_plan);
+/// The channel counts the telemetry group measures: a small equipment map, a
+/// medium multi-equipment map, and a large dwelling-level map. The same
+/// three shapes run every operation so the per-channel cost of the keyed
+/// path, the cached path, and the shared-schema copy compare directly.
+const TELEMETRY_CHANNEL_COUNTS: &[usize] = &[16, 64, 256];
+
+/// The dense telemetry hot path across realistic channel counts.
+///
+/// `set` and `get` pay the keyed hash on every channel, the slot-cache read
+/// and the two cached writes resolve each channel once and then pay a dense
+/// index, and `clone_from` copies the values under a shared schema (the
+/// steady-state snapshot: the producer and its snapshot agree on the key
+/// set, so the copy never rehashes or clones a key).
+fn bench_telemetry(c: &mut Criterion) {
+    let mut group = c.benchmark_group("output_row_plan/telemetry");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(3));
+
+    for &channel_count in TELEMETRY_CHANNEL_COUNTS {
+        group.throughput(Throughput::Elements(channel_count as u64));
+
+        let keys: Vec<String> = (0..channel_count)
+            .map(|index| format!("telemetry_channel_{index}"))
+            .collect();
+        let mut telemetry = Telemetry::with_capacity(channel_count);
+        for key in &keys {
+            telemetry.insert(key.clone(), 0.0);
+        }
+
+        // The keyed write: one hash per channel per step.
+        group.bench_with_input(
+            BenchmarkId::new("set", channel_count),
+            &channel_count,
+            |b, _| {
+                let mut telemetry = telemetry.clone();
+                b.iter(|| {
+                    for key in &keys {
+                        telemetry.set(black_box(key.as_str()), 1.0);
+                    }
+                    black_box(&telemetry);
+                });
+            },
+        );
+
+        // The keyed read: one hash per channel per step.
+        group.bench_with_input(
+            BenchmarkId::new("get", channel_count),
+            &channel_count,
+            |b, _| {
+                b.iter(|| {
+                    let mut observed = 0.0;
+                    for key in &keys {
+                        observed +=
+                            black_box(telemetry.get(black_box(key.as_str()))).unwrap_or(0.0);
+                    }
+                    black_box(observed);
+                });
+            },
+        );
+
+        // The consumer read through one slot cache per channel: the first
+        // read resolves the channel, every later read is a dense index.
+        group.bench_with_input(
+            BenchmarkId::new("slot_cache_get", channel_count),
+            &channel_count,
+            |b, _| {
+                let mut caches = vec![TelemetrySlotCache::default(); channel_count];
+                for (cache, key) in caches.iter_mut().zip(&keys) {
+                    black_box(cache.get(&telemetry, key));
+                }
+                b.iter(|| {
+                    let mut observed = 0.0;
+                    for (cache, key) in caches.iter_mut().zip(&keys) {
+                        observed += black_box(cache.get(&telemetry, black_box(key.as_str())))
+                            .unwrap_or(0.0);
+                    }
+                    black_box(observed);
+                });
+            },
+        );
+
+        // The producer write through one slot cache per channel: the cache
+        // is warmed first, so the timed loop is the dense-store fast path.
+        group.bench_with_input(
+            BenchmarkId::new("set_cached", channel_count),
+            &channel_count,
+            |b, _| {
+                let mut telemetry = telemetry.clone();
+                let mut caches = vec![TelemetrySlotCache::default(); channel_count];
+                for (cache, key) in caches.iter_mut().zip(&keys) {
+                    telemetry.set_cached(cache, key, 0.0);
+                }
+                b.iter(|| {
+                    for (cache, key) in caches.iter_mut().zip(&keys) {
+                        telemetry.set_cached(cache, black_box(key.as_str()), 1.0);
+                    }
+                    black_box(&telemetry);
+                });
+            },
+        );
+
+        // The keyless cached write: the caller formatted no key, so the
+        // fast path is a dense store and the `false` fallback is untaken.
+        group.bench_with_input(
+            BenchmarkId::new("try_set_cached", channel_count),
+            &channel_count,
+            |b, _| {
+                let mut telemetry = telemetry.clone();
+                let mut caches = vec![TelemetrySlotCache::default(); channel_count];
+                for (cache, key) in caches.iter_mut().zip(&keys) {
+                    telemetry.set_cached(cache, key, 0.0);
+                }
+                b.iter(|| {
+                    let mut applied = 0usize;
+                    for cache in &caches {
+                        if telemetry.try_set_cached(black_box(cache), 1.0) {
+                            applied += 1;
+                        }
+                    }
+                    black_box(applied);
+                });
+            },
+        );
+
+        // The steady-state snapshot: both maps share the schema `Arc`, so
+        // the copy is a single `copy_from_slice` of the values.
+        group.bench_with_input(
+            BenchmarkId::new("clone_from", channel_count),
+            &channel_count,
+            |b, _| {
+                let source = telemetry.clone();
+                let mut destination = source.clone();
+                b.iter(|| {
+                    destination.clone_from(black_box(&source));
+                    black_box(&destination);
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_output_row_plan, bench_telemetry);
 criterion_main!(benches);
