@@ -45,24 +45,6 @@ use super::{
     DEFAULT_TANK_DIAMETER_M, DEFAULT_TANK_HEIGHT_M, DEFAULT_TANK_VOLUME_M3, DEFAULT_UA_W_PER_K,
 };
 
-// The heat pump water heater's per-step heat-injection allocation accumulator,
-// read by the site's witness test only: the step brackets the scratch's
-// refill. The counting allocator is installed by this crate's test build
-// alone.
-#[cfg(test)]
-thread_local! {
-    static HPWH_HEAT_INJECTIONS_SITE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// The accumulator's read-and-reset, for the witness test. Thread-local:
-/// the coverage build runs the suite in one process on many threads, so a
-/// process-global accumulator would count other threads' heat pump water
-/// heaters' fills inside this thread's witness window.
-#[cfg(test)]
-pub(crate) fn hpwh_heat_injections_site() -> u64 {
-    HPWH_HEAT_INJECTIONS_SITE.take()
-}
-
 /// v3: the state no longer carries a ramp target setpoint (this type has
 /// no setpoint ramp).
 /// v5: added `last_nominal_draw_w`, the assembled base that un-scales the
@@ -1098,8 +1080,6 @@ impl Equipment for HeatPumpWH {
         // known up front, so the buffer allocates once and the step's steady
         // state pays nothing. The divisor is the weights' precomputed sum, so
         // the division order (and therefore the physics) is unchanged.
-        #[cfg(test)]
-        let site_before = hares_types::alloc_count::thread_allocations();
         fill_heat_injections(
             &mut self.heat_injections_scratch,
             &self.condenser_node_weights,
@@ -1107,13 +1087,6 @@ impl Equipment for HeatPumpWH {
             q_tank_delivered_w,
             self.tank.n_nodes(),
         );
-        #[cfg(test)]
-        if let (Some(before), Some(after)) =
-            (site_before, hares_types::alloc_count::thread_allocations())
-        {
-            HPWH_HEAT_INJECTIONS_SITE
-                .with(|site| site.set(site.get().saturating_add(after.saturating_sub(before))));
-        }
 
         let appliance_draw_kg_s = self
             .appliance_draw_source
@@ -2525,14 +2498,10 @@ mod tests {
         );
     }
 
-    /// The heat pump water heater's heat-injection allocation, the witness
-    /// for the census's per-water-heater-step site: the step built a fresh
-    /// `heat_injections` vector every step (the condenser's per-node shares
-    /// are known up front, so the buffer is a scratch). The site accumulator
-    /// brackets exactly the scratch's refill. Initialization preallocates the
-    /// buffer, so every active step, including the first, must allocate zero.
+    /// Initialization preallocates the heat-injection scratch, so every active
+    /// step, including the first, allocates nothing across the complete step.
     #[test]
-    fn hpwh_heat_injections_are_allocation_free_on_active_steps() {
+    fn hpwh_active_steps_are_allocation_free() {
         for tank_nodes in [1, 6, 12] {
             let mut typed = base_typed_config();
             typed.tank_nodes = Some(tank_nodes);
@@ -2542,27 +2511,30 @@ mod tests {
             eq.init(&config, &e).unwrap();
 
             let mut p = ports();
-            let _ = super::hpwh_heat_injections_site();
-            for _ in 0..4 {
+            for step in 0..4 {
+                let before = hares_types::alloc_count::thread_allocations()
+                    .expect("the unit-test allocator is installed");
                 eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+                let after = hares_types::alloc_count::thread_allocations()
+                    .expect("the unit-test allocator is installed");
+                assert_eq!(
+                    after,
+                    before,
+                    "the {tank_nodes}-node active step {step} allocated {} times",
+                    after.saturating_sub(before)
+                );
                 assert!(
                     eq.compressor_on,
                     "the {tank_nodes}-node fixture must actively heat"
                 );
             }
-            let total = super::hpwh_heat_injections_site();
-            assert_eq!(
-                total, 0,
-                "the {tank_nodes}-node heat-injection buffer allocated {total} \
-                 times over 4 active steps"
-            );
         }
     }
 
     /// The runtime-derived scratch (`heat_injections_scratch`,
     /// `condenser_weight_sum`) lives outside `HpwhState` v5: a checkpoint
     /// saves and restores byte-identically, and the restored unit steps on
-    /// with bit-identical physics and the same allocation-free fill.
+    /// with bit-identical physics and allocation-free steps.
     #[test]
     fn checkpoint_round_trips_byte_identically_and_steps_remain_allocation_free() {
         // A v5 blob from before the runtime scratch was introduced pins the
@@ -2607,20 +2579,24 @@ mod tests {
         );
 
         // Both units now take an identical step: the restored one must match
-        // the original bit for bit, with an allocation-free fill. Fresh port
-        // slots on both sides: the comparison must see only the step's own
-        // contribution, not the warm-up step's residue.
-        let _ = super::hpwh_heat_injections_site();
+        // the original bit for bit, with no allocation in either complete step.
+        // Fresh port slots on both sides: the comparison must see only the
+        // step's own contribution, not the warm-up step's residue.
         let mut p = ports();
         let mut p_restored = ports();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
         eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
         restored
             .step(&e, Duration::from_secs(60), &mut p_restored)
             .unwrap();
-        let allocations = super::hpwh_heat_injections_site();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
         assert_eq!(
-            allocations, 0,
-            "the restored unit's heat-injection fill allocated {allocations} times"
+            after,
+            before,
+            "the original and restored steps allocated {} times",
+            after.saturating_sub(before)
         );
 
         for (node, (original, restored)) in eq

@@ -2055,22 +2055,99 @@ mod defrost_tests {
             "a higher inlet wet-bulb must raise the EIR-curve defrost power"
         );
 
-        // OnDemand never reads the wet-bulb, so `None` is accepted.
-        let on_demand = DefrostConfig {
-            defrost_eir_coeffs: Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
-            ..on_demand_config()
-        };
-        assert!(!on_demand.uses_inlet_wet_bulb(-5.0));
-        let result = evaluate_defrost(
-            &on_demand,
-            DefrostInputs {
-                inlet_wb_c: None,
-                ..inputs
-            },
-        );
-        assert!(
-            result.active,
-            "OnDemand ignores the wet-bulb and stays active below the threshold"
-        );
+        // Every configuration for which the predicate is false must accept
+        // `None` and produce exactly the same result with a supplied value.
+        // This includes inactive and non-EIR branches, not only OnDemand.
+        let eir = Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let cases = [
+            (
+                "OnDemand",
+                DefrostConfig {
+                    defrost_eir_coeffs: eir,
+                    ..on_demand_config()
+                },
+                inputs,
+            ),
+            (
+                "Disabled",
+                DefrostConfig {
+                    control: DefrostControl::Disabled,
+                    defrost_eir_coeffs: eir,
+                    ..timed_config()
+                },
+                inputs,
+            ),
+            ("Timed ReverseCycle without EIR", timed_config(), inputs),
+            (
+                "Timed Resistive",
+                DefrostConfig {
+                    strategy: DefrostStrategy::Resistive,
+                    defrost_eir_coeffs: eir,
+                    resistive_defrost_capacity_w: 1_000.0,
+                    ..timed_config()
+                },
+                inputs,
+            ),
+            (
+                "warm OAT",
+                DefrostConfig {
+                    defrost_eir_coeffs: eir,
+                    ..timed_config()
+                },
+                DefrostInputs {
+                    outdoor_db_c: timed_config().max_oat_defrost_c,
+                    ..inputs
+                },
+            ),
+            (
+                "zero time fraction",
+                DefrostConfig {
+                    defrost_time_fraction: 0.0,
+                    defrost_eir_coeffs: eir,
+                    ..timed_config()
+                },
+                inputs,
+            ),
+        ];
+        for (label, config, case_inputs) in cases {
+            assert!(
+                !config.uses_inlet_wet_bulb(case_inputs.outdoor_db_c),
+                "{label} must not require the wet-bulb"
+            );
+            let without_wb = evaluate_defrost(
+                &config,
+                DefrostInputs {
+                    inlet_wb_c: None,
+                    ..case_inputs
+                },
+            );
+            let with_wb = evaluate_defrost(
+                &config,
+                DefrostInputs {
+                    inlet_wb_c: Some(20.0),
+                    ..case_inputs
+                },
+            );
+            assert_eq!(without_wb.active, with_wb.active, "{label}: active");
+            assert_eq!(
+                [
+                    without_wb.time_fraction,
+                    without_wb.capacity_multiplier,
+                    without_wb.power_multiplier,
+                    without_wb.q_defrost_w,
+                    without_wb.extra_power_w,
+                ]
+                .map(f64::to_bits),
+                [
+                    with_wb.time_fraction,
+                    with_wb.capacity_multiplier,
+                    with_wb.power_multiplier,
+                    with_wb.q_defrost_w,
+                    with_wb.extra_power_w,
+                ]
+                .map(f64::to_bits),
+                "{label}: an unused wet-bulb must not change the result"
+            );
+        }
     }
 }

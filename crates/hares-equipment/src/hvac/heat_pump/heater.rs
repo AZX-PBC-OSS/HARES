@@ -324,7 +324,7 @@ impl HeaterControl {
 struct HeaterStep {
     thermal_output_w: f64,
     electric_w: f64,
-    /// Compressor-only electric power [kW], excluding fan, ER backup, and pan heater.
+    /// Compressor-only electric power [W], excluding fan, ER backup, and pan heater.
     /// Used for COP per AHRI/SEER convention.
     compressor_w: f64,
     fan_w: f64,
@@ -1576,7 +1576,7 @@ impl HeatPumpHeaterCore {
         // Record borehole heat exchange for transient ground model.
         // Heating mode: heat is extracted FROM the ground (negative Q in
         // Eskilson's convention). Q_ground = -(thermal_output - compressor_power).
-        // Note: thermal_output_w is in W, compressor_w is in kW.
+        // Note: thermal_output_w and compressor_w are both in W.
         let borehole_heat_w = -(step.thermal_output_w - (step.compressor_w));
         self.source_temp
             .record_source_heat_rate(borehole_heat_w, dt_s);

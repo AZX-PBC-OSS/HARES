@@ -461,7 +461,7 @@ reporting is documented in
 Key checks:
 
 - **Electrical balance**: solver net matches port accumulation
-  (tolerance: 0.001 kW)
+  (tolerance: 0.001 W)
 - **Zone temperature bounds**: all zone temperatures within [−50, 80] °C
   and finite
 - **Timestep validity**: dt > 0 and finite
