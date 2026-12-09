@@ -32,6 +32,11 @@
 //! [`tracing::info!`] so the chosen geometry can never silently default to
 //! the prime meridian / UTC again.
 //!
+//! [`resolve_site_location_with_diagnostics`] performs the same resolution
+//! but returns those warnings and the announce line as typed
+//! [`SiteDiagnostic`] values instead of writing them, for a caller that must
+//! collect them on worker threads and emit them in a deterministic order.
+//!
 //! The resolved [`SiteLocation`] is the single source of truth: callers write
 //! it back into both the building's `Site` and the weather file's
 //! [`WeatherMeta`] so every downstream consumer (solar position, start-time
@@ -293,6 +298,39 @@ impl SiteLocation {
     }
 }
 
+/// One site-location resolution event, as a typed value the caller emits.
+///
+/// The resolver produces these instead of writing tracing events inline, so a
+/// parallel pre-pass can collect them from worker threads and emit them
+/// serially in a deterministic order through [`emit_site_diagnostics`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SiteDiagnostic {
+    /// Two present sources disagree beyond the field's threshold.
+    Disagreement {
+        field: &'static str,
+        unit: &'static str,
+        source_a: FieldSource,
+        value_a: f64,
+        source_b: FieldSource,
+        value_b: f64,
+        threshold: f64,
+    },
+    /// The UTC offset was looked up from the resolved coordinates.
+    UtcOffsetFromTimezoneLookup {
+        latitude_deg: f64,
+        longitude_deg: f64,
+        iana_timezone: String,
+        utc_offset_h: f64,
+    },
+    /// The UTC offset was derived from longitude after the lookup failed.
+    UtcOffsetDerivedFromLongitude {
+        longitude_deg: f64,
+        derived_utc_offset_h: f64,
+    },
+    /// The resolved location, announced once per resolution.
+    Resolved(SiteLocation),
+}
+
 /// The three explicit value sources for a field, highest precedence first.
 /// Shared by coordinate and UTC-offset resolution so the disagreement-warning
 /// and precedence-selection logic lives in exactly one place.
@@ -307,28 +345,30 @@ fn candidates(over: Option<f64>, hpxml: Option<f64>, weather: Option<f64>) -> Ca
     ]
 }
 
-/// Warn on every pairwise disagreement between *present* candidate sources
+/// Record every pairwise disagreement between *present* candidate sources
 /// that exceeds `threshold`, so a deliberate override or a nearby-station
 /// mismatch is always surfaced before the highest-precedence value is chosen.
-fn warn_on_disagreement(field: &str, unit: &str, candidates: &Candidates, threshold: f64) {
+fn record_disagreements(
+    field: &'static str,
+    unit: &'static str,
+    candidates: &Candidates,
+    threshold: f64,
+    diagnostics: &mut Vec<SiteDiagnostic>,
+) {
     for i in 0..candidates.len() {
         for j in (i + 1)..candidates.len() {
-            if let (Some(a), Some(b)) = (candidates[i].1, candidates[j].1)
-                && (a - b).abs() > threshold
+            if let (Some(value_a), Some(value_b)) = (candidates[i].1, candidates[j].1)
+                && (value_a - value_b).abs() > threshold
             {
-                tracing::warn!(
+                diagnostics.push(SiteDiagnostic::Disagreement {
                     field,
-                    %unit,
-                    source_a = candidates[i].0.label(),
-                    value_a = a,
-                    source_b = candidates[j].0.label(),
-                    value_b = b,
+                    unit,
+                    source_a: candidates[i].0,
+                    value_a,
+                    source_b: candidates[j].0,
+                    value_b,
                     threshold,
-                    "site {field}: {} ({a} {unit}) and {} ({b} {unit}) disagree by more than \
-                     {threshold} {unit}; using highest-precedence source",
-                    candidates[i].0.label(),
-                    candidates[j].0.label(),
-                );
+                });
             }
         }
     }
@@ -341,24 +381,55 @@ fn select_by_precedence(candidates: &Candidates) -> Option<(f64, FieldSource)> {
         .find_map(|&(source, value)| value.map(|v| (v, source)))
 }
 
+/// A coordinate field's resolution parameters: the label and unit its
+/// disagreement event carries, the threshold beyond which two present
+/// sources disagree, and the value used when no source supplies one.
+struct CoordSpec {
+    name: &'static str,
+    unit: &'static str,
+    threshold: f64,
+    default: f64,
+}
+
+const LATITUDE_SPEC: CoordSpec = CoordSpec {
+    name: "latitude",
+    unit: "°",
+    threshold: COORD_MISMATCH_THRESHOLD_DEG,
+    default: 0.0,
+};
+const LONGITUDE_SPEC: CoordSpec = CoordSpec {
+    name: "longitude",
+    unit: "°",
+    threshold: COORD_MISMATCH_THRESHOLD_DEG,
+    default: 0.0,
+};
+const ELEVATION_SPEC: CoordSpec = CoordSpec {
+    name: "elevation",
+    unit: "m",
+    // Elevation rarely matters enough to warn; use a large threshold so
+    // only gross disagreements (>500 m) surface.
+    threshold: 500.0,
+    default: 0.0,
+};
+
 /// Resolve a single coordinate (lat/lon/elevation) by precedence
-/// override → HPXML → weather, warning when two present sources disagree.
+/// override → HPXML → weather, recording a disagreement when two present
+/// sources disagree.
 ///
-/// `default` is used only when no source supplies the value (reported with
-/// [`FieldSource::WeatherFile`], the lowest-precedence real source).
-/// Disagreement is judged against `threshold`; `name`/`unit` label the warning.
+/// `spec` carries the field's label and unit for the event, the threshold
+/// beyond which two present sources disagree, and the value used only when
+/// no source supplies one (reported with [`FieldSource::WeatherFile`], the
+/// lowest-precedence real source).
 fn resolve_coord(
-    name: &str,
-    unit: &str,
+    spec: &CoordSpec,
     over: Option<f64>,
     hpxml: Option<f64>,
     weather: Option<f64>,
-    threshold: f64,
-    default: f64,
+    diagnostics: &mut Vec<SiteDiagnostic>,
 ) -> (f64, FieldSource) {
     let cands = candidates(over, hpxml, weather);
-    warn_on_disagreement(name, unit, &cands, threshold);
-    select_by_precedence(&cands).unwrap_or((default, FieldSource::WeatherFile))
+    record_disagreements(spec.name, spec.unit, &cands, spec.threshold, diagnostics);
+    select_by_precedence(&cands).unwrap_or((spec.default, FieldSource::WeatherFile))
 }
 
 /// Resolve the building's site location from all available sources.
@@ -366,7 +437,7 @@ fn resolve_coord(
 /// See the [module docs](self) for the precedence rules. The returned
 /// [`SiteLocation`] always has finite lat/lon/UTC-offset. Emits `warn!` on
 /// cross-source disagreement and an `info!` announcing the final values and
-/// their provenance.
+/// their provenance, through [`emit_site_diagnostics`].
 ///
 /// Whether the weather file's lat/lon/timezone are real or `0.0` placeholders
 /// is read from [`WeatherMeta::has_embedded_location`]: EPW/PSM3/TMY3 set it
@@ -380,40 +451,51 @@ pub fn resolve_site_location(
     weather: &WeatherMeta,
     over: &SiteLocationOverride,
 ) -> SiteLocation {
+    let (resolved, diagnostics) = resolve_site_location_with_diagnostics(site, weather, over);
+    emit_site_diagnostics(&diagnostics);
+    resolved
+}
+
+/// Resolve the building's site location and return the events it would emit
+/// instead of writing them.
+///
+/// The same resolution as [`resolve_site_location`], with every warning and
+/// the announce line as a typed [`SiteDiagnostic`] in emission order. A
+/// parallel pre-pass resolves its homes on worker threads and emits the
+/// collected diagnostics serially, so no worker writes a tracing event.
+#[must_use]
+pub fn resolve_site_location_with_diagnostics(
+    site: &Site,
+    weather: &WeatherMeta,
+    over: &SiteLocationOverride,
+) -> (SiteLocation, Vec<SiteDiagnostic>) {
     let has_location = weather.has_embedded_location;
     let weather_lat = has_location.then_some(weather.latitude);
     let weather_lon = has_location.then_some(weather.longitude);
     let weather_elev = has_location.then_some(weather.elevation_m);
     let weather_tz = has_location.then_some(weather.timezone_offset_h);
 
+    let mut diagnostics = Vec::new();
     let (latitude_deg, latitude_source) = resolve_coord(
-        "latitude",
-        "°",
+        &LATITUDE_SPEC,
         over.latitude_deg,
         site.latitude_deg,
         weather_lat,
-        COORD_MISMATCH_THRESHOLD_DEG,
-        0.0,
+        &mut diagnostics,
     );
     let (longitude_deg, longitude_source) = resolve_coord(
-        "longitude",
-        "°",
+        &LONGITUDE_SPEC,
         over.longitude_deg,
         site.longitude_deg,
         weather_lon,
-        COORD_MISMATCH_THRESHOLD_DEG,
-        0.0,
+        &mut diagnostics,
     );
     let (elevation_m, elevation_source) = resolve_coord(
-        "elevation",
-        "m",
+        &ELEVATION_SPEC,
         over.elevation_m,
         site.elevation_m,
         weather_elev,
-        // Elevation rarely matters enough to warn; use a large threshold so
-        // only gross disagreements (>500 m) surface.
-        500.0,
-        0.0,
+        &mut diagnostics,
     );
 
     let (utc_offset_h, utc_offset_source) = resolve_utc_offset(
@@ -422,6 +504,7 @@ pub fn resolve_site_location(
         weather_tz,
         latitude_deg,
         longitude_deg,
+        &mut diagnostics,
     );
 
     let resolved = SiteLocation {
@@ -434,9 +517,8 @@ pub fn resolve_site_location(
         elevation_source,
         utc_offset_source,
     };
-
-    announce(&resolved);
-    resolved
+    diagnostics.push(SiteDiagnostic::Resolved(resolved));
+    (resolved, diagnostics)
 }
 
 /// Resolve the UTC offset by precedence
@@ -447,9 +529,16 @@ fn resolve_utc_offset(
     weather: Option<f64>,
     resolved_latitude_deg: f64,
     resolved_longitude_deg: f64,
+    diagnostics: &mut Vec<SiteDiagnostic>,
 ) -> (f64, FieldSource) {
     let cands = candidates(over, hpxml, weather);
-    warn_on_disagreement("UTC offset", "h", &cands, UTC_OFFSET_MISMATCH_THRESHOLD_H);
+    record_disagreements(
+        "UTC offset",
+        "h",
+        &cands,
+        UTC_OFFSET_MISMATCH_THRESHOLD_H,
+        diagnostics,
+    );
     if let Some(selected) = select_by_precedence(&cands) {
         return selected;
     }
@@ -460,52 +549,111 @@ fn resolve_utc_offset(
     if let Some((offset_h, tz_name)) =
         standard_offset_from_coords(resolved_latitude_deg, resolved_longitude_deg)
     {
-        tracing::info!(
-            latitude_deg = resolved_latitude_deg,
-            longitude_deg = resolved_longitude_deg,
-            iana_timezone = %tz_name,
-            utc_offset_h = offset_h,
-            "site UTC offset: no source provided an offset; looked up {offset_h:+}h \
-             (standard time, {tz_name}) from coordinates. DST is applied separately via \
-             civil_timezone when enabled.",
-        );
+        diagnostics.push(SiteDiagnostic::UtcOffsetFromTimezoneLookup {
+            latitude_deg: resolved_latitude_deg,
+            longitude_deg: resolved_longitude_deg,
+            iana_timezone: tz_name,
+            utc_offset_h: offset_h,
+        });
         return (offset_h, FieldSource::TimezoneLookup);
     }
 
     let derived = (resolved_longitude_deg / DEGREES_PER_HOUR).round();
-    tracing::warn!(
-        longitude_deg = resolved_longitude_deg,
-        derived_utc_offset_h = derived,
-        "site UTC offset: no source provided an offset and coordinate-based timezone lookup \
-         failed (coordinates may be over open ocean); derived {derived:+}h from longitude \
-         {resolved_longitude_deg}° (round(lon/15)). This ignores political and DST boundaries; \
-         pass an explicit UTC offset or an HPXML Site/TimeZone/UTCOffset for civil-time accuracy.",
-    );
+    diagnostics.push(SiteDiagnostic::UtcOffsetDerivedFromLongitude {
+        longitude_deg: resolved_longitude_deg,
+        derived_utc_offset_h: derived,
+    });
     (derived, FieldSource::DerivedFromLongitude)
 }
 
-/// Emit a single `info!` line announcing the resolved location and provenance.
-fn announce(loc: &SiteLocation) {
-    tracing::info!(
-        latitude_deg = loc.latitude_deg,
-        latitude_source = loc.latitude_source.label(),
-        longitude_deg = loc.longitude_deg,
-        longitude_source = loc.longitude_source.label(),
-        elevation_m = loc.elevation_m,
-        elevation_source = loc.elevation_source.label(),
-        utc_offset_h = loc.utc_offset_h,
-        utc_offset_source = loc.utc_offset_source.label(),
-        "resolved site location: lat={:.4}° ({}), lon={:.4}° ({}), elev={:.0}m ({}), \
-         UTC{:+}h ({})",
-        loc.latitude_deg,
-        loc.latitude_source.label(),
-        loc.longitude_deg,
-        loc.longitude_source.label(),
-        loc.elevation_m,
-        loc.elevation_source.label(),
-        loc.utc_offset_h,
-        loc.utc_offset_source.label(),
-    );
+/// Emit the tracing events a resolution's diagnostics describe, in order.
+///
+/// [`resolve_site_location`] emits through this, and a parallel pre-pass
+/// collects its workers' diagnostics and calls this serially on one thread,
+/// so the emitted events and their order are identical to a serial
+/// resolution's.
+pub fn emit_site_diagnostics(diagnostics: &[SiteDiagnostic]) {
+    for diagnostic in diagnostics {
+        match diagnostic {
+            SiteDiagnostic::Disagreement {
+                field,
+                unit,
+                source_a,
+                value_a,
+                source_b,
+                value_b,
+                threshold,
+            } => {
+                let field = *field;
+                let unit = *unit;
+                tracing::warn!(
+                    field,
+                    %unit,
+                    source_a = source_a.label(),
+                    value_a = value_a,
+                    source_b = source_b.label(),
+                    value_b = value_b,
+                    threshold,
+                    "site {field}: {} ({value_a} {unit}) and {} ({value_b} {unit}) disagree by more \
+                     than {threshold} {unit}; using highest-precedence source",
+                    source_a.label(),
+                    source_b.label(),
+                );
+            }
+            SiteDiagnostic::UtcOffsetFromTimezoneLookup {
+                latitude_deg,
+                longitude_deg,
+                iana_timezone,
+                utc_offset_h,
+            } => {
+                tracing::info!(
+                    latitude_deg = latitude_deg,
+                    longitude_deg = longitude_deg,
+                    iana_timezone = %iana_timezone,
+                    utc_offset_h = utc_offset_h,
+                    "site UTC offset: no source provided an offset; looked up {utc_offset_h:+}h \
+                     (standard time, {iana_timezone}) from coordinates. DST is applied separately \
+                     via civil_timezone when enabled.",
+                );
+            }
+            SiteDiagnostic::UtcOffsetDerivedFromLongitude {
+                longitude_deg,
+                derived_utc_offset_h,
+            } => {
+                tracing::warn!(
+                    longitude_deg = longitude_deg,
+                    derived_utc_offset_h = derived_utc_offset_h,
+                    "site UTC offset: no source provided an offset and coordinate-based timezone \
+                     lookup failed (coordinates may be over open ocean); derived \
+                     {derived_utc_offset_h:+}h from longitude {longitude_deg}° (round(lon/15)). \
+                     This ignores political and DST boundaries; pass an explicit UTC offset or an \
+                     HPXML Site/TimeZone/UTCOffset for civil-time accuracy.",
+                );
+            }
+            SiteDiagnostic::Resolved(loc) => {
+                tracing::info!(
+                    latitude_deg = loc.latitude_deg,
+                    latitude_source = loc.latitude_source.label(),
+                    longitude_deg = loc.longitude_deg,
+                    longitude_source = loc.longitude_source.label(),
+                    elevation_m = loc.elevation_m,
+                    elevation_source = loc.elevation_source.label(),
+                    utc_offset_h = loc.utc_offset_h,
+                    utc_offset_source = loc.utc_offset_source.label(),
+                    "resolved site location: lat={:.4}° ({}), lon={:.4}° ({}), elev={:.0}m ({}), \
+                     UTC{:+}h ({})",
+                    loc.latitude_deg,
+                    loc.latitude_source.label(),
+                    loc.longitude_deg,
+                    loc.longitude_source.label(),
+                    loc.elevation_m,
+                    loc.elevation_source.label(),
+                    loc.utc_offset_h,
+                    loc.utc_offset_source.label(),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -698,6 +846,93 @@ mod tests {
                 ..SiteLocationOverride::default()
             }
             .is_empty()
+        );
+    }
+
+    /// The typed resolver returns the same location and the diagnostics a
+    /// serial resolution emits, and writes no tracing event itself: a
+    /// parallel pre-pass resolves on worker threads through this, so no
+    /// worker writes a tracing event.
+    #[test]
+    fn typed_resolution_writes_no_tracing_and_orders_its_diagnostics() {
+        let s = site(Some(33.5), Some(-86.5), Some(100.0), Some(-6.0));
+        let w = weather_embedded(40.0, -105.0, 1609.0, -7.0);
+        let mut resolved = None;
+        let mut diagnostics = Vec::new();
+        let logs = crate::hpxml::test_support::captured_debug(|| {
+            let (location, events) =
+                resolve_site_location_with_diagnostics(&s, &w, &SiteLocationOverride::default());
+            resolved = Some(location);
+            diagnostics = events;
+        });
+        assert!(
+            logs.is_empty(),
+            "the typed resolver writes no tracing event, got: {logs}"
+        );
+        let location = resolved.expect("the resolution returns a location");
+        assert_eq!(location.latitude_deg, 33.5);
+        assert_eq!(location.utc_offset_h, -6.0);
+        assert_eq!(
+            diagnostics,
+            vec![
+                SiteDiagnostic::Disagreement {
+                    field: "latitude",
+                    unit: "°",
+                    source_a: FieldSource::Hpxml,
+                    value_a: 33.5,
+                    source_b: FieldSource::WeatherFile,
+                    value_b: 40.0,
+                    threshold: COORD_MISMATCH_THRESHOLD_DEG,
+                },
+                SiteDiagnostic::Disagreement {
+                    field: "longitude",
+                    unit: "°",
+                    source_a: FieldSource::Hpxml,
+                    value_a: -86.5,
+                    source_b: FieldSource::WeatherFile,
+                    value_b: -105.0,
+                    threshold: COORD_MISMATCH_THRESHOLD_DEG,
+                },
+                SiteDiagnostic::Disagreement {
+                    field: "elevation",
+                    unit: "m",
+                    source_a: FieldSource::Hpxml,
+                    value_a: 100.0,
+                    source_b: FieldSource::WeatherFile,
+                    value_b: 1609.0,
+                    threshold: 500.0,
+                },
+                SiteDiagnostic::Disagreement {
+                    field: "UTC offset",
+                    unit: "h",
+                    source_a: FieldSource::Hpxml,
+                    value_a: -6.0,
+                    source_b: FieldSource::WeatherFile,
+                    value_b: -7.0,
+                    threshold: UTC_OFFSET_MISMATCH_THRESHOLD_H,
+                },
+                SiteDiagnostic::Resolved(location),
+            ]
+        );
+    }
+
+    /// The public resolver still emits its diagnostics through the same typed
+    /// events: the disagreement warning and the announce line reach the
+    /// subscriber.
+    #[test]
+    fn public_resolver_emits_the_typed_diagnostics() {
+        let s = site(Some(33.5), Some(-86.5), Some(100.0), Some(-6.0));
+        let w = weather_embedded(40.0, -105.0, 1609.0, -7.0);
+        let logs = crate::hpxml::test_support::captured_debug(|| {
+            let _ = resolve_site_location(&s, &w, &SiteLocationOverride::default());
+        });
+        assert!(
+            logs.contains("disagree by more than"),
+            "the disagreement warning reaches the subscriber, got: {logs}"
+        );
+        assert!(
+            logs.contains("resolved site location"),
+            "the announce line reaches the subscriber, got: {logs}"
         );
     }
 }

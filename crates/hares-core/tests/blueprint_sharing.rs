@@ -456,7 +456,35 @@ fn site_offset_reads_content_sources() {
         hares_core::dwelling::site_offset(&content_config).expect("the content offset resolves");
     assert_eq!(
         from_paths, from_content,
-        "the pre-pass reads content from memory"
+        "the direct resolver reads content from memory"
+    );
+
+    let cache = hares_input::SiteMetaCache::new();
+    let cached_path = hares_core::dwelling::site_offset_cached_with_diagnostics(
+        &cache,
+        &path_config.hpxml,
+        &path_config.weather,
+        &path_config.settings.sim_config.site_location,
+    );
+    let cached_content = hares_core::dwelling::site_offset_cached_with_diagnostics(
+        &cache,
+        &content_config.hpxml,
+        &content_config.weather,
+        &content_config.settings.sim_config.site_location,
+    );
+    assert_eq!(
+        cached_path.offset.expect("the cached path offset resolves"),
+        from_paths
+    );
+    assert_eq!(
+        cached_content
+            .offset
+            .expect("the cached content offset resolves"),
+        from_content
+    );
+    assert_eq!(
+        cached_path.diagnostics, cached_content.diagnostics,
+        "path and content sources produce the same typed diagnostics"
     );
 }
 

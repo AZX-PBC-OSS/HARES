@@ -27,7 +27,9 @@ use step_pipeline::ProfilePhase;
 use step_pipeline::StepPipeline;
 use warmup::WarmupRunner;
 
+pub use blueprint::SiteOffsetResolution;
 pub use blueprint::site_offset;
+pub use blueprint::site_offset_cached_with_diagnostics;
 pub use blueprint::site_offset_from_inputs;
 pub use blueprint::{DwellingBlueprint, DwellingBlueprintBuilder};
 pub use conversions::{building_to_boundary_inputs, building_to_zone_inputs, stage_rank};

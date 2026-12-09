@@ -5,10 +5,12 @@
 //! The seeding contract: every home's streams derive from the master seed
 //! and the home's own building id (`hares_types::rng::dwelling_seed`), so
 //! the fleet's parallel stepping must not re-seed, share or advance any
-//! home's streams differently than a standalone build does. The fixture is
-//! the EV-charging parity home (an EV driver actor and event-load
-//! equipment: every seeded component class), two homes of it, and the
-//! fleet's per-step series compared bitwise against two standalone runs.
+//! home's streams differently than a standalone build does. Stepping parity
+//! uses the EV-charging parity home (an EV driver actor and event-load
+//! equipment: every seeded component class), two homes of it, and compares
+//! the fleet's per-step series bitwise against two standalone runs. Streaming
+//! `Fleet::simulate` parity uses a ResStock event-load home and compares its
+//! hourly power against the standalone series.
 //!
 //! Two seeds under one master seed must also come out different: the
 //! building id mixes the derivation, so two homes that differ in nothing
@@ -16,9 +18,10 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Duration};
+use arrow::array::{Array, Float64Array};
+use chrono::{DateTime, Duration, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
-use hares_fleet::SteppableFleet;
+use hares_fleet::{Fleet, FleetReport, SteppableFleet};
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -133,6 +136,74 @@ fn fleet_stepping_propagates_the_master_seed_bitwise() {
         "fleet home 2's stochastic series must be bitwise the standalone \
          run's"
     );
+}
+
+/// The streaming fleet entry point preserves the standalone home's seeded
+/// series too: its hourly aggregate is the step-order mean of the same net
+/// power values, bitwise.
+#[test]
+fn fleet_simulate_matches_standalone_stochastic_power_bitwise() {
+    let mut config = cz5a_config(42, 1);
+    let fixture = project_root().join("tests/fixtures/resstock/2025.1/bldg0019694");
+    config.hpxml = hares_input::InputSource::Path(fixture.join("home.xml"));
+    config.schedule = Some(hares_input::InputSource::Path(
+        fixture.join("in.schedules.csv"),
+    ));
+    config.weather = hares_input::WeatherInput::Path(
+        project_root().join("tests/fixtures/resstock/2025.1/weather/G5300330_2018.csv"),
+    );
+    config.settings.sim_config.weather_year = hares_input::WeatherYear::Actual;
+    let offset = hares_core::dwelling::site_offset(&config).expect("the site offset resolves");
+    config.settings.sim_config.start_time = offset
+        .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
+        .single()
+        .expect("the local start is valid");
+    let standalone = standalone_series(config.clone());
+    let result = Fleet::from_buildings(vec![config])
+        .expect("the home config is valid for a fleet")
+        .simulate(
+            &FleetReport {
+                selection: hares_input::Selection::Verbosity(2),
+                frequency: hares_input::Frequency::Hourly,
+                health_policy: hares_input::HealthPolicy::default(),
+            },
+            2,
+            std::num::NonZeroUsize::new(1).expect("one home per chunk"),
+        )
+        .expect("the streaming fleet runs");
+    assert_eq!(result.homes[0].status, hares_fleet::HomeStatus::Ok);
+
+    let power_slot = result
+        .aggregate
+        .schema_ref()
+        .fields()
+        .iter()
+        .position(|field| field.name() == "Total Electric Power (kW)")
+        .expect("the aggregate carries total electric power");
+    let power = result
+        .aggregate
+        .column(power_slot)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("total electric power is f64");
+    let actual: Vec<u64> = power
+        .iter()
+        .map(|value| value.expect("covered power").to_bits())
+        .collect();
+    let expected: Vec<u64> = standalone
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|hour| {
+            (hour
+                .iter()
+                .map(|step| f64::from_bits(step[0]) / 1000.0)
+                .sum::<f64>()
+                / 4.0)
+                .to_bits()
+        })
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 /// Two homes that differ only in building id draw different streams under

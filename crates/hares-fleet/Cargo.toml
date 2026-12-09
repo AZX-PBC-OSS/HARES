@@ -29,6 +29,9 @@ parquet = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
 hares-control = { workspace = true }
+# The pre-pass tests capture the serial diagnostics emission through a
+# subscriber, so the emission order is observable.
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 # The unit tests' global counting allocator and the step-handoff
 # witnesses read the leaf's profiling-gated module: this dev-dependency
 # turns the feature on for the test targets alone.

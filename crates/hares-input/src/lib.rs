@@ -78,8 +78,8 @@ pub use hpxml::{
 pub use input::{InputRecord, InputRecordSource, InputRecords, defaults_files_digest};
 pub use inputs::{
     DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedInputsCache,
-    ParsedSchedule, ParsedWeather, ScheduleGeneration, WeatherInput, read_site_input,
-    read_weather_meta_input,
+    ParsedSchedule, ParsedWeather, ScheduleGeneration, SiteMetaCache, WeatherInput,
+    read_site_input, read_weather_meta_input,
 };
 pub use psm3::parse_psm3;
 pub use resstock::{
@@ -100,7 +100,10 @@ pub use schedule_resolve::{
     inject_schedule_into_specs, inject_schedule_into_specs_with_pre_period,
 };
 pub use setpoint_source::SetpointSource;
-pub use site_location::{FieldSource, SiteLocation, SiteLocationOverride, resolve_site_location};
+pub use site_location::{
+    FieldSource, SiteDiagnostic, SiteLocation, SiteLocationOverride, emit_site_diagnostics,
+    resolve_site_location, resolve_site_location_with_diagnostics,
+};
 pub use tmy3::parse_tmy3;
 pub use unavailable_periods::{
     NaturalVentilation, UnavailableKind, UnavailablePeriod, apply_unavailable_periods,

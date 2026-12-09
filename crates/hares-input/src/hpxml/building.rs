@@ -805,7 +805,8 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
 /// Reads one HPXML document's `Site` alone: the elevation, the latitude,
 /// the longitude and the `TimeZone/UTCOffset` the site-location resolution
 /// reads, with no `Building` built. The fleet's alignment pre-pass reads a
-/// home's site offset through this, before any home is parsed.
+/// home's site through [`read_site_input`](crate::read_site_input), which
+/// shares this extraction from either a path or in-memory content.
 pub fn read_site(path: &Path) -> Result<Site, HpxmlError> {
     let xml = fs::read_to_string(path).map_err(|source| HpxmlError::Io {
         path: path.display().to_string(),

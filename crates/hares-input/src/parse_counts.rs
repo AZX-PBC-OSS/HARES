@@ -4,6 +4,10 @@
 //! (the fleet's shared parses) reads each unique input once; these
 //! counters are the proof instrument, and a `doc(hidden)` diagnostic
 //! surface, not an API commitment.
+//!
+//! The site and weather-header reads the fleet alignment pre-pass performs
+//! are counted separately: the pre-pass caches each unique site and weather
+//! header, so a fleet that shares them reads each once, never once per home.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +17,10 @@ static WEATHER_PARSES: AtomicU64 = AtomicU64::new(0);
 static SCHEDULE_PARSES: AtomicU64 = AtomicU64::new(0);
 static DEFAULTS_LOADS: AtomicU64 = AtomicU64::new(0);
 static PROFILE_LOADS: AtomicU64 = AtomicU64::new(0);
+static SITE_READS: AtomicU64 = AtomicU64::new(0);
+static WEATHER_META_READS: AtomicU64 = AtomicU64::new(0);
 
-// The calling thread's own mirror of the five counters: the snapshot the
+// The calling thread's own mirror of the counters: the snapshot the
 // in-process probes read, because a sibling test on another thread parses
 // concurrently and the process-global counters move under its samples.
 thread_local! {
@@ -28,6 +34,8 @@ struct ParseCountsCell {
     schedule: Cell<u64>,
     defaults: Cell<u64>,
     profiles: Cell<u64>,
+    site_reads: Cell<u64>,
+    weather_meta_reads: Cell<u64>,
 }
 
 /// The parse counts, read as one snapshot.
@@ -46,6 +54,10 @@ pub struct ParseCounts {
     pub defaults: u64,
     /// Default schedule profile loads (`load_default_profiles`).
     pub profiles: u64,
+    /// Site-only HPXML reads (`read_site_input`).
+    pub site_reads: u64,
+    /// Weather-header reads (`read_weather_meta_input`).
+    pub weather_meta_reads: u64,
 }
 
 #[doc(hidden)]
@@ -78,6 +90,18 @@ pub fn bump_profiles() {
     THREAD_PARSE_COUNTS.with(|c| c.profiles.set(c.profiles.get() + 1));
 }
 
+#[doc(hidden)]
+pub fn bump_site_read() {
+    SITE_READS.fetch_add(1, Ordering::Relaxed);
+    THREAD_PARSE_COUNTS.with(|c| c.site_reads.set(c.site_reads.get() + 1));
+}
+
+#[doc(hidden)]
+pub fn bump_weather_meta_read() {
+    WEATHER_META_READS.fetch_add(1, Ordering::Relaxed);
+    THREAD_PARSE_COUNTS.with(|c| c.weather_meta_reads.set(c.weather_meta_reads.get() + 1));
+}
+
 /// The calling thread's own parse counts: the snapshot for tests that prove
 /// a construction path parsed each unique input once while the runner runs
 /// sibling tests on other threads of the same process.
@@ -89,6 +113,8 @@ pub fn parse_counts_thread() -> ParseCounts {
         schedule: c.schedule.get(),
         defaults: c.defaults.get(),
         profiles: c.profiles.get(),
+        site_reads: c.site_reads.get(),
+        weather_meta_reads: c.weather_meta_reads.get(),
     })
 }
 
@@ -102,5 +128,7 @@ pub fn parse_counts() -> ParseCounts {
         schedule: SCHEDULE_PARSES.load(Ordering::Relaxed),
         defaults: DEFAULTS_LOADS.load(Ordering::Relaxed),
         profiles: PROFILE_LOADS.load(Ordering::Relaxed),
+        site_reads: SITE_READS.load(Ordering::Relaxed),
+        weather_meta_reads: WEATHER_META_READS.load(Ordering::Relaxed),
     }
 }
