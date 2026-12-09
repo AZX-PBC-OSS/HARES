@@ -26,7 +26,7 @@ Per-component power telemetry (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backu
 
 **Source**: `crates/hares-input/src/hvac_rating.rs`, `crates/hares-input/src/defaults.rs`, `crates/hares-input/src/hpxml/resolve_hvac.rs`, `crates/hares-physics/src/hvac_ratings.rs`
 
-HPXML efficiency ratings flow through a typed vocabulary of twelve live metrics (`SEER`, `SEER2`, `EER`, `EER2`, `CEER`, `kW/ton`, `HSPF`, `HSPF2`, `AFUE`, `Percent`, `COP`, `CSPF`). Each cross-metric conversion happens exactly once, at the site the table below names, and records structured provenance:
+HPXML efficiency ratings flow through a typed vocabulary of twelve live metrics (`SEER`, `SEER2`, `EER`, `EER2`, `CEER`, `kW/ton`, `HSPF`, `HSPF2`, `AFUE`, `Percent`, `COP`, `CSPF`). Each cross-metric conversion happens exactly once, at the site the table below names:
 
 | Stated metric | Canonical metric | Conversion |
 |---------------|------------------|------------|
@@ -51,7 +51,7 @@ Multi-speed stage tables (per-stage capacity ratios, COPs, and SHRs) resolve fro
 - **Out-of-range extrapolation:** a rating beyond the family's anchors scales the boundary anchor proportionally (`cops[i] * (rating / anchor)`), holds the ratios and SHRs at the boundary anchor, and clamps the result to the metric's physical bounds: combustion efficiencies (`AFUE`, `Percent`) to [0.5, 1.0], every other metric to [0.5, 20.0]. A clamped extrapolation is flagged.
 - **Curves are never interpolated across efficiency tiers:** the biquadratic temperature curves, PLR quadratics, and flow-fraction curves always come from one selected curve family (see the fallback table below); only the stage scalars interpolate.
 - **Cross-speed selection is downsample-only:** when the store carries the requested rating kind only at more speeds than requested, the endpoints-preserving subset `round(k * (m - 1) / (n - 1))` for `k = 0..n-1` is selected, `m` being the stored family's stage count and `n` the requested count. A 4-speed family answering a 2-speed request yields stages `[0, 3]` and keeps the source top-capacity ratio (`1.2` on the shipped MSHP rows) rather than renormalizing to 1.0, so the top stage stays coupled to its overdrive point. The store never upsamples: a request for more speeds than any family of that kind carries returns a no-family error.
-- **A miss is refused, not substituted:** no family for the requested kind, or incompatible interpolation brackets, returns the store's structured error; the resolver never answers from another rating kind. It reports one warning naming the miss and any curve fallback, then collapses that axis to one speed so a builder never sees a multi-speed count without stage data (a mini-split instead keeps its declared stage count on its internal fallback ladder). A `CSPF` axis fails the whole resolve closed (see below).
+- **A miss is refused, not substituted:** no family for the requested kind, or incompatible interpolation brackets, returns the store's structured error; the resolver never answers from another rating kind. It reports one warning naming the miss and any curve fallback. When the store carries multispeed data, a non-mini-split axis then collapses to one speed so a builder never sees a multi-speed count without stage data; a mini-split instead keeps its declared stage count on its internal fallback ladder. An empty store deliberately leaves the inferred count for the equipment's own fallback. A `CSPF` axis fails the whole resolve closed (see below).
 - **Observability:** exact hits and routine in-range interpolation log at debug level only. Any of extrapolation, clamping, downsampling, curve fallback, or the CSPF bridge emits exactly one consolidated warning per axis naming what degraded.
 
 ### Mini-Split Speed Modes and Curve Fallbacks
@@ -83,7 +83,7 @@ A unit declared at one speed never queries the multispeed CSV on either axis. It
 
 ### ISO 16358-1 CSPF Cooling
 
-`AnnualCoolingEfficiency` with `Units="CSPF"` is accepted on cooling channels only (heating and backup channels reject it). Speed inference follows the equipment class: a room air conditioner is single-speed; a mini-split defaults to four speeds and honors an explicit `<CompressorType>`; a ducted central air conditioner or air-to-air heat pump rated only in `CSPF` must declare `<CompressorType>` and fails closed without one.
+`AnnualCoolingEfficiency` with `Units="CSPF"` is accepted on cooling channels only (heating and backup channels reject it). Speed inference follows the equipment class: a room air conditioner is always scalar, never enters the SEER/EER threshold inference, and rejects an explicit multi-speed declaration; a mini-split defaults to four speeds and honors an explicit `<CompressorType>`; a ducted central air conditioner or air-to-air heat pump rated only in `CSPF` must declare `<CompressorType>` and fails closed without one.
 
 A fixed-speed air-cooled unit converts analytically per ISO 16358-1:2013 Clause 6.4 (`crates/hares-physics/src/hvac_ratings.rs`): the seasonal load and energy are summed over the standard's 15-bin T1 temperature distribution (1,817 h, load line 20 C to 35 C, capacity/power ratios 1.077/0.914, cycling coefficient `C_D = 0.25`), which makes the ratio `alpha` between `CSPF` and the rated 35 C COP a constant of the bin distribution (`alpha = 1.0619019842759088`):
 

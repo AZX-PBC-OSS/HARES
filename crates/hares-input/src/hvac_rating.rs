@@ -220,8 +220,9 @@ impl HvacRating {
 pub enum RatingConversion {
     /// The stated metric is already the canonical metric.
     Direct,
-    /// A `*2` transition metric folded onto its legacy base by the RESNET
-    /// Addendum 71f ratio (`SEER2`, `HSPF2`, `EER2`).
+    /// A `*2` transition metric folded onto its legacy base by the applicable
+    /// RESNET table (`SEER2`/`HSPF2`: Addendum 71f; `EER2`: 301-2022 Addendum
+    /// C-2024).
     ResnetRegression,
     /// A `CEER` folded onto `EER` by the CEC linear factor.
     CeerLinear,
@@ -288,8 +289,9 @@ pub fn hspf2_to_hspf_factor(is_ductless: bool) -> f64 {
 
 /// Fold a stated rating onto the canonical base metric with its provenance.
 ///
-/// The `*2` transition metrics fold onto their legacy base by the RESNET
-/// Addendum 71f ratio, `CEER` folds onto `EER` by the CEC linear factor, and
+/// The `*2` transition metrics fold onto their legacy base by the applicable
+/// RESNET table (Addendum 71f for `SEER2`/`HSPF2`, 301-2022 Addendum C-2024 for
+/// `EER2`), `CEER` folds onto `EER` by the CEC linear factor, and
 /// `kW/ton` inverts exactly to `EER`. `Percent` is normalized to a fraction,
 /// and `CSPF` uses the fixed-speed ISO 16358-1 conversion. Every other metric
 /// passes through as [`RatingConversion::Direct`].

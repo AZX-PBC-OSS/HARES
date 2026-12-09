@@ -3340,7 +3340,13 @@ fn insert_efficiency_params(
     }
 
     for (key, value) in [
-        ("efficiency_seer", seer),
+        // SEER is not a Room AC rating. Keeping it out of the typed parameter
+        // channel prevents an inapplicable entry from driving speed inference
+        // or a multispeed lookup when a supported rating is present.
+        (
+            "efficiency_seer",
+            seer.filter(|_| equipment_name != "Room AC"),
+        ),
         ("efficiency_eer", eer),
         ("efficiency_hspf", hspf),
         ("efficiency_afue", afue),
@@ -3592,14 +3598,6 @@ fn apply_cspf_speed_fallback(
         .get("number_of_speeds")
         .and_then(Value::as_u64)
         .unwrap_or(1);
-    if equipment_name == "Room AC" && n_speeds != 1 {
-        return Err(HpxmlError::MissingRatedPointData {
-            system: format!("{system_kind} `{system_id}`"),
-            reason: "Room AC is scalar in HARES; a multi-speed CSPF stage table cannot be \
-                     applied to it"
-                .to_string(),
-        });
-    }
     if matches!(equipment_name, "GSHP Cooler" | "WSHP Cooler") && n_speeds == 1 {
         return Err(HpxmlError::MissingRatedPointData {
             system: format!("{system_kind} `{system_id}`"),
@@ -3613,10 +3611,6 @@ fn apply_cspf_speed_fallback(
     // An explicit <CompressorType>, or the caller's mini-split four-speed
     // default, already fixed the speed count and mode.
     if params.contains_key("number_of_speeds") {
-        return Ok(());
-    }
-    if equipment_name == "Room AC" {
-        set_speed_fallback(params, 1);
         return Ok(());
     }
     Err(HpxmlError::MissingField {
@@ -3636,6 +3630,27 @@ fn apply_default_hvac_speed_fallback(
     system_kind: &'static str,
     system_id: &str,
 ) -> std::result::Result<(), HpxmlError> {
+    // Room AC is scalar regardless of the rating kind. Reject a declared
+    // multi-speed unit before a native stage table can be resolved and then
+    // silently discarded by RoomAcConfig.
+    let declared_speeds = params
+        .get("number_of_speeds")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if equipment_name == "Room AC" && declared_speeds != 1 {
+        return Err(HpxmlError::MissingRatedPointData {
+            system: format!("{system_kind} `{system_id}`"),
+            reason: "Room AC is scalar in HARES; a multi-speed declaration or stage table \
+                     cannot be applied to it"
+                .to_string(),
+        });
+    }
+    if equipment_name == "Room AC" {
+        // A room AC never uses the central equipment's SEER/EER thresholds:
+        // its supported rating supplies an analytical EIR at one speed.
+        set_speed_fallback(params, 1);
+        return Ok(());
+    }
     // CSPF carries no SEER/EER-style threshold inference: its speed count is
     // fixed by the equipment class or must be declared explicitly. The check
     // runs before the declared-count shortcut so a fixed-speed ground- or
@@ -3647,10 +3662,8 @@ fn apply_default_hvac_speed_fallback(
         return Ok(());
     }
 
-    // Try SEER first, then EER as a fallback for EER-only systems (room ACs
-    // and some legacy central units).  EER is a valid primary efficiency metric
-    // per HPXML v4.x for room air conditioners; SEER requires multi-condition
-    // test data (AHRI 210/240) and may legitimately be absent.
+    // Try SEER first, then EER for EER-only central and heat-pump equipment.
+    // Room ACs have already been pinned to their scalar analytical path above.
     let efficiency = seer_from_params(params).or_else(|| eer_from_params(params));
     let Some(efficiency) = efficiency else {
         // HeatPumps may legitimately lack cooling efficiency when modelling
@@ -5741,6 +5754,40 @@ mod tests {
         }
     }
 
+    /// An inapplicable SEER entry must not drive a room AC's speed inference
+    /// or stage lookup when a supported EER rating is also present.
+    #[test]
+    fn room_ac_seer_does_not_drive_speed_or_stage_resolution() {
+        for seer_first in [false, true] {
+            let seer = "<AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>";
+            let eer = "<AnnualCoolingEfficiency><Units>EER</Units><Value>12.0</Value></AnnualCoolingEfficiency>";
+            let ratings = if seer_first {
+                format!("{seer}{eer}")
+            } else {
+                format!("{eer}{seer}")
+            };
+            let systems = cooling_systems(&format!(
+                "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>12000</CoolingCapacity>{ratings}"
+            ));
+            let (specs, warnings) =
+                resolve_systems_with_defaults_and_warnings(&systems, &repo_defaults())
+                    .expect("the supported EER rating resolves the room AC");
+
+            assert!(warnings.is_empty(), "seer_first={seer_first}: {warnings:?}");
+            let params = spec_params(&specs, "Room AC");
+            assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+            assert_eq!(params["cooling_efficiency_units"].as_str(), Some("EER"));
+            let cfg: RoomAcConfig = specs[0]
+                .typed_config
+                .as_ref()
+                .expect("typed config")
+                .typed()
+                .expect("RoomAcConfig");
+            assert!((cfg.eir - BTU_PER_HR_PER_W / 12.0).abs() < 1e-12);
+        }
+    }
+
     /// A ducted central air conditioner or air-to-air heat pump rated only in
     /// CSPF without a declared compressor type is refused: CSPF carries no
     /// speed inference for ducted equipment.
@@ -5983,27 +6030,61 @@ mod tests {
     }
 
     /// Room AC remains scalar even if custom defaults contain a multi-speed
-    /// CSPF family; accepting the rows would silently discard their stages.
+    /// family; accepting the rows would silently discard their stages.
     #[test]
-    fn cspf_multi_speed_room_ac_fails_closed_with_native_rows() {
+    fn multi_speed_room_ac_fails_closed_with_native_rows() {
+        for (kind, value) in [(HvacRatingKind::Cspf, 5.0), (HvacRatingKind::Eer, 12.0)] {
+            let store = DefaultsStore::from_multispeed_rows(vec![multispeed_row(
+                "Room AC",
+                kind,
+                value,
+                &[0.6, 1.0],
+            )]);
+            let systems = cooling_systems(&format!(
+                "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>12000</CoolingCapacity>\
+                 <CompressorType>two stage</CompressorType>\
+                 <AnnualCoolingEfficiency><Units>{}</Units><Value>{value}</Value></AnnualCoolingEfficiency>",
+                kind.unit_label()
+            ));
+            let err = resolve_systems_with_defaults_and_warnings(&systems, &store)
+                .expect_err("a multi-speed Room AC must fail closed");
+            assert!(
+                matches!(err, HpxmlError::MissingRatedPointData { .. }),
+                "{}: {err}",
+                kind.unit_label()
+            );
+        }
+    }
+
+    /// A high-EER Room AC remains scalar instead of entering the central
+    /// equipment's efficiency-threshold speed inference and native lookup.
+    #[test]
+    fn high_eer_room_ac_stays_scalar_without_a_stage_lookup() {
         let store = DefaultsStore::from_multispeed_rows(vec![multispeed_row(
             "Room AC",
-            HvacRatingKind::Cspf,
-            5.0,
+            HvacRatingKind::Eer,
+            20.0,
             &[0.6, 1.0],
         )]);
         let systems = cooling_systems(
             "<CoolingSystemType>room air conditioner</CoolingSystemType>\
              <CoolingCapacity>12000</CoolingCapacity>\
-             <CompressorType>two stage</CompressorType>\
-             <AnnualCoolingEfficiency><Units>CSPF</Units><Value>5.0</Value></AnnualCoolingEfficiency>",
+             <AnnualCoolingEfficiency><Units>EER</Units><Value>20.0</Value></AnnualCoolingEfficiency>",
         );
-        let err = resolve_systems_with_defaults_and_warnings(&systems, &store)
-            .expect_err("a multi-speed CSPF Room AC must fail closed");
-        assert!(
-            matches!(err, HpxmlError::MissingRatedPointData { .. }),
-            "{err}"
-        );
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(&systems, &store)
+            .expect("a high-EER Room AC resolves analytically at one speed");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let params = spec_params(&specs, "Room AC");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+        assert!(!params.contains_key("cooling_eir_stage_0"));
+        let cfg: RoomAcConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("RoomAcConfig");
+        assert!((cfg.eir - BTU_PER_HR_PER_W / 20.0).abs() < 1e-12);
     }
 
     /// A two-stage mini-split rated in CSPF has no native stage table and no

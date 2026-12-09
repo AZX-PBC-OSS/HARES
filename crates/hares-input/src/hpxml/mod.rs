@@ -184,9 +184,10 @@ pub enum HpxmlError {
     #[error(transparent)]
     MultipleConditionedZones(#[from] MultipleConditionedZones),
     /// A system's rated efficiency cannot supply the rated-point data the
-    /// model needs: an ISO 16358-1 `CSPF` cooling rating that is out of the
-    /// supported conversion scope, or a multi-speed `CSPF` unit with no
-    /// native stage table and no applicable ductless variable-speed bridge.
+    /// model needs: an ISO 16358-1 `CSPF` cooling rating outside the supported
+    /// conversion scope, a multi-speed `CSPF` unit with no native stage table
+    /// or applicable ductless variable-speed bridge, or a multi-speed stage
+    /// declaration for scalar Room AC equipment.
     ///
     /// Distinct from [`HpxmlError::MissingField`]: the field is present but
     /// no rated-point conversion applies to this equipment configuration.
