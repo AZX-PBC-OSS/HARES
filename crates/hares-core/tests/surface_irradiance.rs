@@ -407,8 +407,9 @@ fn one_blueprint_build_moves_the_forcing_counter_once() {
 /// The published irradiance is exact and ordered: a PV-free home's daylit
 /// steps publish one entry per registered surface, in the manager's own order,
 /// each entry bitwise the public per-surface Perez result. An omnidirectional
-/// surface is registered so the azimuth-averaged path is exercised through the
-/// same published order.
+/// surface and single-azimuth surfaces sharing the same tilt and azimuth bits
+/// (both raw and normalized) are registered together so deduplication must keep
+/// omnidirectional and directional evaluations distinct.
 #[test]
 fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
     let _counter_exclusive = COUNTER_EXCLUSIVITY
@@ -426,6 +427,26 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
             omni_directional: true,
         })
         .expect("the omnidirectional surface registers");
+    dwelling
+        .environment
+        .register_pv_surface(SurfaceGeometry {
+            surface_id: 900_002,
+            azimuth_deg: 180.0,
+            tilt_deg: 30.0,
+            area_m2: 1.0,
+            omni_directional: false,
+        })
+        .expect("the single-azimuth surface sharing exact tilt/azimuth bits registers");
+    dwelling
+        .environment
+        .register_pv_surface(SurfaceGeometry {
+            surface_id: 900_003,
+            azimuth_deg: 0.0,
+            tilt_deg: 30.0,
+            area_m2: 1.0,
+            omni_directional: false,
+        })
+        .expect("the north single-azimuth surface sharing normalized key bits registers");
     for step in 0..4 {
         dwelling.step().expect("the dwelling steps");
         let published = &dwelling.latest_env().weather.solar_irradiance;
@@ -435,6 +456,30 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
                 .any(|irr| irr.direct_w_m2 > 0.0 || irr.diffuse_w_m2 > 0.0),
             "step {step}: the midday run must publish nonzero irradiance, or the \
              bitwise parity is vacuous"
+        );
+        let omni = published
+            .iter()
+            .find(|irr| irr.surface_id == 900_001)
+            .expect("omnidirectional surface published");
+        let south_single = published
+            .iter()
+            .find(|irr| irr.surface_id == 900_002)
+            .expect("south single-azimuth surface published");
+        let north_single = published
+            .iter()
+            .find(|irr| irr.surface_id == 900_003)
+            .expect("north single-azimuth surface published");
+        assert_ne!(
+            omni.direct_w_m2.to_bits(),
+            south_single.direct_w_m2.to_bits(),
+            "step {step}: omnidirectional and south single-azimuth surfaces at identical \
+             (tilt, azimuth) must not collapse to the same direct irradiance"
+        );
+        assert_ne!(
+            omni.direct_w_m2.to_bits(),
+            north_single.direct_w_m2.to_bits(),
+            "step {step}: omnidirectional and zero-azimuth single-azimuth surfaces at identical \
+             tilt must not collapse to the same direct irradiance"
         );
         assert_published_irradiance_matches_legacy_surface_calls(
             &dwelling,

@@ -694,9 +694,14 @@ impl SolarProjectionPlan {
         let mut surface_to_orient = Vec::with_capacity(surfaces.len());
         for surface in surfaces {
             let sample_count = OMNI_AZIMUTH_SAMPLES;
+            let azimuth_bits = if surface.omni_directional {
+                0
+            } else {
+                surface.azimuth_deg.to_bits()
+            };
             let key = (
                 surface.tilt_deg.to_bits(),
-                surface.azimuth_deg.to_bits(),
+                azimuth_bits,
                 surface.omni_directional,
                 sample_count,
             );
@@ -2223,7 +2228,6 @@ fn build_forcing_table(
                 now,
                 day_of_year,
             );
-            let solar_zenith_deg = (90.0 - pos.altitude_deg).max(0.0);
             let mains_temp_c = water_mains_temperature_c(
                 mains_t_annual_avg_c,
                 mains_dt_annual_range_c,
@@ -2238,7 +2242,6 @@ fn build_forcing_table(
                 weather_row_idx,
                 solar_altitude_deg: pos.altitude_deg,
                 solar_azimuth_deg: pos.azimuth_deg,
-                solar_zenith_deg,
                 mains_temp_c,
                 #[cfg(feature = "observe")]
                 raw_day_of_year: now.ordinal(),

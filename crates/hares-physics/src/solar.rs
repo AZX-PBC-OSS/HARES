@@ -3143,7 +3143,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ASHRAE Tau model air mass exponent regression tests (T-0188 fix)
+    // ASHRAE Tau model air mass exponent regression tests
     // -----------------------------------------------------------------------
 
     /// ASHRAE HoF 2013 Ch.14 Eq.19-20: for default optical depths
@@ -3193,7 +3193,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Clear-sky irradiance for design-day autosizing (T-0119)
+    // Clear-sky irradiance for design-day autosizing
     // -----------------------------------------------------------------------
 
     /// At solar noon on July 21 at 40°N, clear-sky DNI should be in the range
