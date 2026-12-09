@@ -3467,9 +3467,8 @@ fn snapshot_to_py(
                     ed.set_item("name", &obs.name)?;
                     ed.set_item("equipment_type", &obs.equipment_type)?;
                     ed.set_item("end_use", obs.end_use.as_str())?;
-                    let telem: Vec<(&String, &f64)> = obs.telemetry.0.iter().collect();
                     let td = PyDict::new(py);
-                    for (k, v) in telem {
+                    for (k, v) in obs.telemetry.iter_all() {
                         td.set_item(k, v)?;
                     }
                     ed.set_item("telemetry", td)?;
@@ -5629,9 +5628,11 @@ mod blueprint_readback_tests {
     /// reports and the scene tables carry. Rust's `Debug` form
     /// (`EndUse("hvac_heating")`) is a developer rendering of the newtype,
     /// not an end-use name, and no consumer of the snapshot can read it.
+    /// Telemetry keeps every registered channel, including a withdrawn
+    /// channel's NaN marker, rather than silently dropping or filtering it.
     #[cfg(feature = "observe")]
     #[test]
-    fn the_observer_snapshot_renders_end_use_as_its_read_back_string() {
+    fn the_observer_snapshot_renders_equipment_read_back_fields() {
         use crate::py_dwelling::snapshot_to_py;
         use chrono::FixedOffset;
         use chrono::TimeZone;
@@ -5640,12 +5641,17 @@ mod blueprint_readback_tests {
         use hares_core::observer::PhaseSnapshots;
         use hares_core::observer::PortsCapture;
         use hares_core::observer::StepSnapshot;
-        use hares_types::EndUse;
+        use hares_types::{EndUse, Telemetry};
         use pyo3::types::PyAnyMethods;
         use pyo3::types::PyDict;
         use pyo3::types::PyDictMethods;
         use pyo3::types::PyList;
         use pyo3::types::PyListMethods;
+
+        let mut telemetry = Telemetry::new();
+        telemetry.insert("power_kw", 1.25);
+        telemetry.insert("withdrawn", 2.0);
+        telemetry.remove("withdrawn");
 
         let snapshot = StepSnapshot {
             step_index: 0,
@@ -5660,6 +5666,7 @@ mod blueprint_readback_tests {
                         name: "Heater".to_string(),
                         equipment_type: "Gas Furnace".to_string(),
                         end_use: EndUse::HVAC_HEATING,
+                        telemetry,
                         ..EquipmentObservation::default()
                     }],
                     ports: PortsCapture::default(),
@@ -5708,6 +5715,31 @@ mod blueprint_readback_tests {
                 EndUse::HVAC_HEATING.as_str(),
                 "the snapshot's end_use is the read-back string, not the Debug form"
             );
+
+            let telemetry = entries
+                .get_item(0)
+                .expect("the observation is listed")
+                .cast_into::<PyDict>()
+                .expect("an entry is a dict")
+                .get_item("telemetry")
+                .expect("get_item must not raise")
+                .expect("the entry carries telemetry")
+                .cast_into::<PyDict>()
+                .expect("telemetry is a dict");
+            let power_kw: f64 = telemetry
+                .get_item("power_kw")
+                .expect("get_item must not raise")
+                .expect("the finite channel is present")
+                .extract()
+                .expect("the channel is a float");
+            assert_eq!(power_kw, 1.25);
+            let withdrawn: f64 = telemetry
+                .get_item("withdrawn")
+                .expect("get_item must not raise")
+                .expect("the withdrawn channel keeps its NaN marker")
+                .extract()
+                .expect("the withdrawn channel is a float");
+            assert!(withdrawn.is_nan());
         });
     }
 

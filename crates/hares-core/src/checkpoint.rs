@@ -1149,6 +1149,35 @@ mod tests {
         assert_eq!(loaded.thermal.x[0].to_bits(), state.to_bits());
     }
 
+    /// A telemetry map postcard round-trips with every bit preserved,
+    /// including a withdrawn NaN slot and a non-finite latch. The checkpoint's
+    /// binary face (the Python binding's byte-level save/restore) must keep
+    /// both the registration timeline and the run-failure latch.
+    #[test]
+    fn telemetry_postcard_round_trips_withdrawn_and_non_finite() {
+        let mut telemetry = hares_types::Telemetry::new();
+        telemetry.insert("kept", 1.5);
+        telemetry.insert("withdrawn", 2.5);
+        telemetry.remove("withdrawn");
+        telemetry.insert("latch_key", f64::NAN);
+
+        let bytes = postcard::to_allocvec(&telemetry).expect("encode the telemetry");
+        let decoded: hares_types::Telemetry =
+            postcard::from_bytes(&bytes).expect("decode the telemetry");
+
+        assert_eq!(decoded.get("kept"), Some(1.5));
+        assert_eq!(decoded.get("withdrawn"), None);
+        assert!(
+            decoded.contains_key("withdrawn"),
+            "the withdrawn channel keeps its registration across the round trip"
+        );
+        let latch = decoded
+            .non_finite_latch()
+            .expect("the non-finite latch survives the round trip");
+        assert_eq!(latch.0, "latch_key");
+        assert!(latch.1.is_nan());
+    }
+
     /// A checkpoint written, read and written again is byte-identical:
     /// every section's floats read back with the bits they were written
     /// with (float_roundtrip parsing), so a resumed run holds the written

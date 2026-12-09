@@ -441,7 +441,7 @@ fn equipment_telemetry_populated_for_every_equipment_after_step() {
             .unwrap_or_else(|| panic!("missing equipment_telemetry entry for '{name}'"));
         let live = eq.telemetry();
         assert_eq!(
-            snapshot.0, live.0,
+            snapshot, live,
             "equipment_telemetry snapshot for '{name}' must mirror the equipment's live telemetry"
         );
     }
@@ -546,7 +546,7 @@ fn humidity_solver_telemetry_survives_step_retain() {
         .expect("HumiditySolver telemetry must be present");
 
     let alpha_key_prefix = hares_types::telemetry_keys::HUMIDITY_SEMI_IMPLICIT_ALPHA;
-    let has_alpha_keys = telem.0.keys().any(|k| k.starts_with(alpha_key_prefix));
+    let has_alpha_keys = telem.keys().any(|k| k.starts_with(alpha_key_prefix));
     assert!(
         has_alpha_keys,
         "HumiditySolver telemetry must contain per-zone alpha keys (prefix: {alpha_key_prefix})"

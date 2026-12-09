@@ -4235,17 +4235,16 @@ impl Dwelling {
             }
         }
 
-        // BTreeMaps keep actor and channel iteration deterministic; equipment
-        // `Telemetry` maps are HashMaps, so channels are re-collected rather
-        // than cloned.
+        // BTreeMaps keep actor and channel iteration deterministic; a
+        // `Telemetry`'s own registration order is insertion order, so its
+        // channels are re-collected into a sorted map rather than cloned.
         let mut actor_telemetry: std::collections::BTreeMap<
             String,
             std::collections::BTreeMap<String, f64>,
         > = std::collections::BTreeMap::new();
         let collect_channels = |tel: &hares_types::Telemetry| {
-            tel.0
-                .iter()
-                .map(|(k, &v)| (k.clone(), v))
+            tel.iter_all()
+                .map(|(k, v)| (k.to_string(), v))
                 .collect::<std::collections::BTreeMap<String, f64>>()
         };
 
@@ -4445,12 +4444,15 @@ impl Dwelling {
         if let Some(tel) = self.solver_feedback_actor.telemetry() {
             actor_channels.insert(
                 self.solver_feedback_actor.name().to_string(),
-                tel.0.keys().cloned().collect(),
+                tel.keys().map(str::to_string).collect(),
             );
         }
         for actor in &self.actors {
             if let Some(tel) = actor.telemetry() {
-                actor_channels.insert(actor.name().to_string(), tel.0.keys().cloned().collect());
+                actor_channels.insert(
+                    actor.name().to_string(),
+                    tel.keys().map(str::to_string).collect(),
+                );
             }
         }
         let surface = ObservationSurface {
@@ -7339,7 +7341,7 @@ destination = "memory"
             .iter()
             .filter_map(|actor| {
                 actor.telemetry().map(|tel| {
-                    let mut keys: Vec<String> = tel.0.keys().cloned().collect();
+                    let mut keys: Vec<String> = tel.keys().map(str::to_string).collect();
                     keys.sort();
                     (actor.name().to_string(), keys)
                 })
@@ -12109,7 +12111,7 @@ occupancy = 1.0
 
         for actor in &actors {
             if let Some(tel) = actor.telemetry() {
-                for (key, &value) in &tel.0 {
+                for (key, value) in tel.iter_all() {
                     let col_name = format!("actor:{}:{}", actor.name(), key);
                     if let Some(&idx) = column_index.get(&col_name) {
                         scratch[idx] = value;
@@ -12840,9 +12842,8 @@ master_seed = 0
                 .find(|eq| eq.descriptor().name == "ASHP Cooler")
                 .unwrap_or_else(|| panic!("the fixture home builds an ASHP cooler"))
                 .telemetry()
-                .0
                 .keys()
-                .cloned()
+                .map(str::to_string)
                 .collect();
             keys.sort_unstable();
             keys
@@ -16865,9 +16866,8 @@ destination = "memory"
             .and_then(|a| a.telemetry())
             .unwrap_or_else(|| panic!("{actor} is registered and publishes telemetry"));
         let mut entries: Vec<(String, u64)> = telemetry
-            .0
-            .iter()
-            .map(|(key, value)| (key.clone(), value.to_bits()))
+            .iter_all()
+            .map(|(key, value)| (key.to_string(), value.to_bits()))
             .collect();
         entries.sort();
         entries
@@ -21525,8 +21525,8 @@ occupancy = 1.0"#,
                 .equipment_telemetry
                 .get_mut(&victim)
                 .expect("the first step inserted the live equipment's entry");
-            entry.0.insert("rev_p1_stale_key".to_string(), 42.0);
-            entry.0.insert("defrost_cycle_state".to_string(), 999.0);
+            entry.insert("rev_p1_stale_key".to_string(), 42.0);
+            entry.insert("defrost_cycle_state".to_string(), 999.0);
         }
 
         dwelling.run_timestep(false).expect("step after injection");
@@ -21560,7 +21560,7 @@ occupancy = 1.0"#,
                 "the snapshot entry for {name} is not content-identical to a fresh snapshot"
             );
             assert!(
-                !entry.0.contains_key("rev_p1_stale_key"),
+                !entry.contains_key("rev_p1_stale_key"),
                 "a stale key survived the step in {name}'s entry"
             );
         }

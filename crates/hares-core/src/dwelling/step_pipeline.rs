@@ -1940,7 +1940,7 @@ impl StepPipeline {
                     slot.actor_telemetry_keys.push(Arc::clone(cached));
                     continue;
                 }
-                let mut keys: Vec<String> = tel.0.keys().cloned().collect();
+                let mut keys: Vec<String> = tel.keys().map(str::to_string).collect();
                 keys.sort();
                 let entry = Arc::new((actor.name().to_string(), keys));
                 if tel.is_sealed() {

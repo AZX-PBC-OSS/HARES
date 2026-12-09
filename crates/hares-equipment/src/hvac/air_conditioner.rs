@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 // The cooling core's SHR telemetry-key allocation accumulator, read by
-// the site's witness test only: the step's SHR write used
-// `Telemetry::insert` (whose `impl Into<String>` key builds a fresh
-// `String` every call, even when the map already holds the key), one
-// allocation per cooling step. The counting allocator is installed by
-// this crate's test build alone.
+// the site's witness test only: the step's SHR write goes through
+// `Telemetry::set_or_register`, which registers the key once (the owned
+// key's `String` is the registration's, paid once per run) and updates
+// in place after, so every cooling step after the first allocates
+// nothing. The counting allocator is installed by this crate's test
+// build alone.
 #[cfg(test)]
 thread_local! {
     static COOLING_SHR_TELEMETRY_SITE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3568,13 +3569,11 @@ mod tests {
     }
 
     /// The cooling core's SHR telemetry write, the witness for the
-    /// census's one-allocation-per-cooling-step site: the step's SHR
-    /// write went through `Telemetry::insert`, whose `impl
-    /// Into<String>` key builds a fresh `String` every call, even when
-    /// the map already holds the key (one allocation per cooling step,
-    /// every cooling step). RED at the parent, GREEN when the step
-    /// writes through the lazy `set_or_register`: the key registers at
-    /// the first cooling step (the contract's null-until-first-cooling
+    /// census's one-allocation-per-cooling-step site: a write that
+    /// built a fresh owned key on every cooling step would allocate
+    /// once per cooling step, every cooling step. The step writes
+    /// through the lazy `set_or_register`: the key registers at the
+    /// first cooling step (the contract's null-until-first-cooling
     /// timeline kept, so a never-cooled unit's output cell stays null)
     /// and updates in place after it, so every cooling step after the
     /// first is zero, and the end-of-step snapshot has no new key to
@@ -3866,10 +3865,9 @@ mod tests {
         twin.init(&cfg, &environment).unwrap();
         step_idle_windows(&mut twin, &mut ports);
 
-        let mut restored_keys: Vec<&str> =
-            restored.telemetry().0.keys().map(String::as_str).collect();
+        let mut restored_keys: Vec<&str> = restored.telemetry().keys().collect();
         restored_keys.sort_unstable();
-        let mut twin_keys: Vec<&str> = twin.telemetry().0.keys().map(String::as_str).collect();
+        let mut twin_keys: Vec<&str> = twin.telemetry().keys().collect();
         twin_keys.sort_unstable();
 
         assert!(
@@ -3938,10 +3936,9 @@ mod tests {
             Some(last_shr),
             "the restored cooled-then-idle unit keeps the last cooling value"
         );
-        let mut restored_keys: Vec<&str> =
-            restored.telemetry().0.keys().map(String::as_str).collect();
+        let mut restored_keys: Vec<&str> = restored.telemetry().keys().collect();
         restored_keys.sort_unstable();
-        let mut twin_keys: Vec<&str> = twin.telemetry().0.keys().map(String::as_str).collect();
+        let mut twin_keys: Vec<&str> = twin.telemetry().keys().collect();
         twin_keys.sort_unstable();
         assert_eq!(
             restored_keys, twin_keys,
@@ -4008,7 +4005,7 @@ mod tests {
              from the pre-restore run"
         );
         assert!(
-            !target.telemetry().0.keys().any(|key| key == tk::SHR),
+            !target.telemetry().contains_key(tk::SHR),
             "the restored key set must not carry the pre-restore shr key"
         );
         assert!(

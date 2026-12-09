@@ -260,7 +260,7 @@ impl StratifiedTank {
     /// Registers per-node temperature keys in the telemetry map (`tank_node_0_c`, etc.).
     pub fn register_node_telemetry(&self, telemetry: &mut hares_types::Telemetry) {
         for (key, &temp) in self.telemetry_keys.iter().zip(self.node_temps_c.iter()) {
-            telemetry.insert(key.as_str(), temp);
+            telemetry.insert(key.clone(), temp);
         }
         telemetry.insert(tk::SKIN_LOSS_W, self.last_skin_loss_w);
     }

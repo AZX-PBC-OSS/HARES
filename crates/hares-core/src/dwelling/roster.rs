@@ -1924,7 +1924,7 @@ impl Dwelling {
         }
         for actor in &self.actors {
             if let Some(tel) = actor.telemetry() {
-                covered.extend(tel.0.keys().map(String::as_str));
+                covered.extend(tel.keys());
             }
         }
         for &key in tk::OUTPUT_SCOPE_KEYS {

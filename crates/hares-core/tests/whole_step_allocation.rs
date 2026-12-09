@@ -56,21 +56,21 @@
 //!   water heater, a 360-step warm-in then the asserted window) pins
 //!   the gas water heater's steady state (the burner and pilot fire
 //!   every window step, zero each) and the minisplit's first cooling
-//!   step's SHR registration plus snapshot key copy (52 allocations,
-//!   with zero curve-index clamps because the resolved per-stage curves
-//!   keep the clamp from firing).
+//!   step's SHR registration, schema adoption and capacity-cache fill
+//!   (7 allocations, named in the test below; with zero curve-index
+//!   clamps because the resolved per-stage curves keep the clamp from
+//!   firing).
 //!
-//! The census (the profiling instrument at this commit, three runs per
-//! fixture, identical per run): consumer_shape_900s carries 315
-//! allocations over its 35,040-step year and 3 violating steps — step 0
-//! the maps' and buffers' first inserts (263), step 1 the snapshot
-//! maps' capacity settle (1), step 12,563 the first cooling step's SHR
-//! registration and the snapshot's copy of the new key (51) — and the
-//! three sum. der_pv_battery_ev_900s carries 441 over its 960 steps and
-//! 53 violating steps, the BMS's decision transitions and the EV
-//! driver's day events, one to two each. A deliberately introduced
-//! per-step allocation adds 96 to the January window and fails it (the
-//! mutation check).
+//! The census (the profiling instrument, three runs per fixture,
+//! identical per run): consumer_shape_900s carries 112 allocations over
+//! its 35,040-step year and 3 violating steps: step 0 the maps' and
+//! buffers' first inserts (104), step 1 the snapshot maps' capacity
+//! settle (2), step 12,272 the first cooling step's SHR registration and
+//! the snapshot's adoption of the new schema (6), and the three sum.
+//! der_pv_battery_ev_900s's violating steps are the BMS's decision
+//! transitions and the EV driver's day events, one to two each. A
+//! deliberately introduced per-step allocation adds 96 to the January
+//! window and fails it (the mutation check).
 //!
 //! The assertion runs in the default PR profile: each window is two to
 //! four days of its parity dwelling at 900 s, and the whole file is a
@@ -274,14 +274,25 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 }
 
 /// The June gas-water-heater window: after the warm-in (360 steps), the
-/// window's 96 steps allocate exactly 52: the first cooling step's SHR
-/// registration and the snapshot's copy of the new key (the resolved
-/// per-stage curves keep the curve-index clamp at zero, so no clamp-source
-/// record is written). The gas water heater fires every window step (the
-/// pilot's standby draw, the morning burner) and allocates exactly zero
-/// each: the heat-injection scratch is the equipment's persistent buffer.
-/// The remaining minisplit cooling steps (the SHR write's steady state)
-/// allocate exactly zero each.
+/// window's 96 steps allocate exactly 7, all on the first cooling step.
+/// The dense `Telemetry` storage makes that step's SHR registration and
+/// snapshot adoption explicit, with the resolved per-stage curves keeping
+/// the curve-index clamp at zero (so no clamp-source record is written):
+///
+/// 1. the lazily registered `shr` key's owned `String`;
+/// 2. `Arc::make_mut` cloning the snapshot-shared schema: the fresh `Arc`
+///    allocation plus the cloned `keys` and `entries` vectors;
+/// 3. the schema `keys` vector growing to hold the new key;
+/// 4. the snapshot adopting the new schema, its `values` vector growing by
+///    one;
+/// 5. the HVAC speed selections' config-frozen capacity-fraction cache
+///    filling at the first cooling selection.
+///
+/// The gas water heater fires every window step (the pilot's standby draw,
+/// the morning burner) and allocates exactly zero each: the heat-injection
+/// scratch is the equipment's persistent buffer. The remaining minisplit
+/// cooling steps (the SHR write's steady state and the now-filled capacity
+/// cache) allocate exactly zero each.
 #[test]
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
@@ -298,11 +309,13 @@ fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     );
     assert_eq!(
         after - before,
-        52,
+        7,
         "the June gas-water-heater window allocated {} times over the 96 \
-         steps after the 360-step warm-in: the named event is the first \
-         cooling step's SHR registration and snapshot key copy (with zero \
-         curve-index clamps); anything else moves this bound and must be named",
+         steps after the 360-step warm-in: the named events are the first \
+         cooling step's SHR registration (key string, schema clone, keys \
+         growth), the snapshot's schema adoption (values growth), and the \
+         capacity-fraction cache fill (with zero curve-index clamps); \
+         anything else moves this bound and must be named",
         after - before,
     );
 }

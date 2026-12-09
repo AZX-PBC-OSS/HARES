@@ -486,11 +486,11 @@ fn build_actor_column_map(
             let Some(tel) = telemetry else {
                 return Vec::new();
             };
-            let mut entries = Vec::with_capacity(tel.0.len());
-            for key in tel.0.keys() {
+            let mut entries = Vec::with_capacity(tel.len());
+            for key in tel.keys() {
                 let col_name = format!("actor:{actor_name}:{key}");
                 if let Some(&idx) = column_index.get(&col_name) {
-                    entries.push((key.clone(), idx));
+                    entries.push((key.to_string(), idx));
                 }
             }
             entries

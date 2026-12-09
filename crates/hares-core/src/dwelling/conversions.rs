@@ -871,21 +871,12 @@ pub(crate) fn apply_humidity_update_to_zones(
             hares_types::telemetry_keys::HUMIDITY_SEMI_IMPLICIT_ALPHA,
             zone_id.0
         );
-        // The same write the fresh-key insert made: a finite alpha
-        // updates the zone's slot in place (the key registers the first
-        // time the zone reports); a non-finite alpha goes through
-        // `Telemetry::insert` so its rejection (the latch, the error
-        // log, the map left untouched) is exactly the old path's.
-        if alpha.is_finite() {
-            match alpha_telemetry.0.get_mut(key_scratch.as_str()) {
-                Some(slot) => *slot = alpha,
-                None => {
-                    alpha_telemetry.0.insert(key_scratch.clone(), alpha);
-                }
-            }
-        } else {
-            alpha_telemetry.insert(key_scratch.clone(), alpha);
-        }
+        // A finite alpha updates the zone's slot in place (the key
+        // registers the first time the zone reports); a non-finite alpha
+        // goes through `Telemetry::insert` so its rejection (the latch,
+        // the error log, the map left untouched) is exactly the old
+        // path's. `set_or_register` is that pair of writes in one call.
+        alpha_telemetry.set_or_register(key_scratch.as_str(), alpha);
     }
 }
 
