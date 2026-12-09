@@ -130,6 +130,7 @@ fn tankless_schedule_sources_round_trip_and_init() {
 #[test]
 fn central_ac_airflow_and_duct_airflow_round_trip_without_collision() {
     let cfg = CentralAirConditionerConfig {
+        plf_cd: None,
         speed_control_mode: None,
         equipment_id: Some(7),
         zone_id: Some(1),

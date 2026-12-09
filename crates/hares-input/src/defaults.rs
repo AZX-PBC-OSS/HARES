@@ -54,7 +54,7 @@ pub use crate::hvac_rating::{
     DX_EXTRAPOLATED_COP_MAX, DX_EXTRAPOLATED_COP_MIN, HVAC_MULTISPEED_EXACT_TOL,
     HvacMultispeedParameters, HvacRating, HvacRatingKind, MultispeedMatch, MultispeedQuery,
     MultispeedResolveError, RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch,
-    canonicalize_rating,
+    canonicalize_cspf_ductless_vsd, canonicalize_rating,
 };
 use hares_types::parse_trimmed_f64;
 use serde::Deserialize;
@@ -605,6 +605,17 @@ impl DefaultsStore {
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// A store carrying only the supplied multi-speed rows, for resolver tests
+    /// that exercise stage-table resolution without a full defaults tree.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_multispeed_rows(rows: Vec<HvacMultispeedParameters>) -> Self {
+        let mut store = Self::default();
+        store.hvac_multispeed = Arc::new(rows);
+        store.hvac_multispeed_index = Arc::new(HvacMultispeedIndex::build(&store.hvac_multispeed));
+        store
     }
 
     /// Load all default parameters from the given directory tree.

@@ -1670,7 +1670,7 @@ fn high_eer_central_ac_without_seer_resolves_via_eer_not_zero_sentinel() {
 }
 
 #[test]
-fn cooling_system_missing_both_seer_and_eer_produces_error() {
+fn cooling_system_missing_efficiency_produces_error() {
     // A CoolingSystem with no efficiency data at all must be rejected with
     // HpxmlError::MissingField — silently substituting 0.0 (the old bug)
     // would produce a non-physical efficiency and wrong speed inference.
@@ -1694,9 +1694,10 @@ fn cooling_system_missing_both_seer_and_eer_produces_error() {
         &mut Vec::new(),
     );
 
+    let err = result.expect_err("a cooling system without efficiency data must be rejected");
     assert!(
-        result.is_err(),
-        "resolve_equipment must return Err when CoolingSystem has no SEER or EER data"
+        err.to_string().contains("CSPF"),
+        "the missing-efficiency guidance must include CSPF: {err}"
     );
 }
 

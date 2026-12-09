@@ -289,6 +289,7 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
         None
     } else {
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
             speed_control_mode: None,
             capacity_w: ac.capacity_w.unwrap(),
             eir,
@@ -492,6 +493,7 @@ pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
         None
     } else {
         let common = HeatPumpCommonConfig {
+            plf_cd: None,
             speed_control_mode: None,
             heating_capacity_w: hp.capacity_w,
             heating_eir: Some(heating_eir),
@@ -642,6 +644,7 @@ pub fn ashp_cooler_spec_from_py(hp: &PyASHPCooler) -> PyResult<EquipmentSpec> {
         None
     } else {
         let common = HeatPumpCommonConfig {
+            plf_cd: None,
             speed_control_mode: None,
             cooling_capacity_w: hp.capacity_w,
             cooling_eir: Some(cooling_eir),

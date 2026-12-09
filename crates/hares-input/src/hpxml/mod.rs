@@ -183,6 +183,21 @@ pub enum HpxmlError {
     },
     #[error(transparent)]
     MultipleConditionedZones(#[from] MultipleConditionedZones),
+    /// A system's rated efficiency cannot supply the rated-point data the
+    /// model needs: an ISO 16358-1 `CSPF` cooling rating that is out of the
+    /// supported conversion scope, or a multi-speed `CSPF` unit with no
+    /// native stage table and no applicable ductless variable-speed bridge.
+    ///
+    /// Distinct from [`HpxmlError::MissingField`]: the field is present but
+    /// no rated-point conversion applies to this equipment configuration.
+    #[error("HPXML {system} has no rated-point data: {reason}")]
+    MissingRatedPointData {
+        /// The system or equipment the rating belongs to.
+        system: String,
+        /// Human-readable explanation naming the rating and the supported
+        /// scope.
+        reason: String,
+    },
     /// Equipment configuration error propagated from hares-equipment.
     #[error(transparent)]
     Equipment(#[from] hares_types::HaresError),

@@ -3202,6 +3202,7 @@ mod tests {
         HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -3267,6 +3268,7 @@ mod tests {
         HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -5720,6 +5722,7 @@ mod tests {
     fn er_stages_validation_rejects_zero() {
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 er_stages: 0,
                 ..HeatPumpCommonConfig::default()
@@ -5737,6 +5740,7 @@ mod tests {
     fn er_stages_validation_rejects_five() {
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 er_stages: 5,
                 ..HeatPumpCommonConfig::default()
@@ -7394,6 +7398,7 @@ mod tests {
 
         let cfg = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -7431,6 +7436,7 @@ mod tests {
         use crate::config::EquipmentTypedConfig;
         let mut typed = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -9315,6 +9321,7 @@ mod tests {
             HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     charge_defect_ratio,
                     equipment_id: None,
@@ -9919,6 +9926,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
@@ -10140,6 +10148,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
@@ -10308,6 +10317,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
@@ -10413,6 +10423,7 @@ mod ideal_capacity_tests {
             crate::HeatPumpHeaterConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
@@ -10507,6 +10518,7 @@ mod ideal_capacity_tests {
         let mut typed = crate::HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: crate::HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -10855,6 +10867,7 @@ mod ideal_capacity_tests {
             "ASHP Heater".to_string(),
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(*capacities_w.last().unwrap_or(&8_000.0)),

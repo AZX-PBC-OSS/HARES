@@ -254,6 +254,7 @@ fn full_generator_config() -> GeneratorConfig {
 
 fn full_central_ac_config() -> CentralAirConditionerConfig {
     CentralAirConditionerConfig {
+        plf_cd: None,
         speed_control_mode: None,
         equipment_id: Some(1),
         zone_id: Some(1),

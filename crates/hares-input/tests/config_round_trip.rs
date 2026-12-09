@@ -147,6 +147,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
     let mut duct = sample_duct_config();
     duct.airflow_m3_s_per_w = None;
     CentralAirConditionerConfig {
+        plf_cd: None,
         speed_control_mode: None,
         equipment_id: Some(7),
         zone_id: Some(1),
@@ -194,6 +195,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
 
 fn sample_room_ac_config() -> RoomAcConfig {
     RoomAcConfig {
+        plf_cd: None,
         equipment_id: Some(8),
         zone_id: Some(1),
         capacity_w: 3_500.0,
@@ -228,6 +230,7 @@ fn sample_heat_pump_config() -> HeatPumpConfig {
     duct.airflow_m3_s_per_w = None;
     HeatPumpConfig {
         common: HeatPumpCommonConfig {
+            plf_cd: None,
             speed_control_mode: None,
             equipment_id: Some(9),
             zone_id: Some(1),
@@ -852,6 +855,28 @@ typed_config_tests!(
     RoomAcConfig,
     sample_room_ac_config
 );
+
+/// An explicit `plf_cd` round-trips, and an absent one is skipped so the
+/// serialized form is unchanged for configs that never set it.
+#[test]
+fn plf_cd_round_trips_and_is_omitted_when_absent() {
+    let mut central = sample_central_ac_config();
+    central.plf_cd = Some(0.25);
+    assert_round_trip(central.clone());
+    assert_toml_round_trip(central.clone());
+    assert_eq!(central.plf_cd, Some(0.25));
+
+    let absent = sample_central_ac_config();
+    let value = serde_json::to_value(&absent).unwrap();
+    assert!(
+        value.get("plf_cd").is_none(),
+        "an absent plf_cd must be omitted from the serialized form"
+    );
+
+    let mut room = sample_room_ac_config();
+    room.plf_cd = Some(0.25);
+    assert_round_trip(room);
+}
 
 #[test]
 fn round_trip_heat_pump_config() {

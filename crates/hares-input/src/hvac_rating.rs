@@ -16,6 +16,10 @@
 
 use std::borrow::Cow;
 
+use hares_physics::hvac_ratings::{
+    iso16358_fsd_cspf_to_eer_35, park_2020_ductless_vsd_cspf_to_seer_ip,
+};
+
 /// Tolerance within which a requested rating counts as an exact anchor hit.
 ///
 /// An exact hit returns the stored row by reference with no interpolation
@@ -286,8 +290,9 @@ pub fn hspf2_to_hspf_factor(is_ductless: bool) -> f64 {
 ///
 /// The `*2` transition metrics fold onto their legacy base by the RESNET
 /// Addendum 71f ratio, `CEER` folds onto `EER` by the CEC linear factor, and
-/// `kW/ton` inverts exactly to `EER`. `Percent` is normalized to a fraction.
-/// Every other metric passes through as [`RatingConversion::Direct`].
+/// `kW/ton` inverts exactly to `EER`. `Percent` is normalized to a fraction,
+/// and `CSPF` uses the fixed-speed ISO 16358-1 conversion. Every other metric
+/// passes through as [`RatingConversion::Direct`].
 #[must_use]
 pub fn canonicalize_rating(kind: HvacRatingKind, value: f64, is_ductless: bool) -> CanonicalRating {
     use HvacRatingKind::*;
@@ -348,10 +353,27 @@ pub fn canonicalize_rating(kind: HvacRatingKind, value: f64, is_ductless: bool) 
             conversion: RatingConversion::Direct,
         },
         Cspf => CanonicalRating {
-            kind: Cspf,
-            value,
-            conversion: RatingConversion::Direct,
+            kind: Eer,
+            value: iso16358_fsd_cspf_to_eer_35(value),
+            conversion: RatingConversion::Iso16358FixedSpeed,
         },
+    }
+}
+
+/// Canonicalize a ductless variable-speed `CSPF` rating through the Park et
+/// al. (2020) Table B1 alternative linear fit, producing the bridged U.S.
+/// `SEER` in Btu/Wh.
+///
+/// This is the scoped multi-speed bridge: the fixed-speed
+/// [`canonicalize_rating`] `CSPF` arm converts to a rated 35 C `EER`, whereas
+/// a variable-speed ductless mini-split maps to a `SEER` for the `SEER` stage
+/// family.
+#[must_use]
+pub fn canonicalize_cspf_ductless_vsd(cspf: f64) -> CanonicalRating {
+    CanonicalRating {
+        kind: HvacRatingKind::Seer,
+        value: park_2020_ductless_vsd_cspf_to_seer_ip(cspf),
+        conversion: RatingConversion::Park2020DuctlessVsd,
     }
 }
 
@@ -580,5 +602,27 @@ mod tests {
         assert!((percent_to_fraction(95.0) - 0.95).abs() < 1e-12);
         assert!((percent_to_fraction(0.95) - 0.95).abs() < 1e-12);
         assert!((percent_to_fraction(1.0) - 1.0).abs() < 1e-12);
+    }
+
+    /// A fixed-speed `CSPF` canonicalizes to the rated 35 C `EER` with the
+    /// ISO 16358-1 provenance.
+    #[test]
+    fn cspf_canonicalizes_to_rated_eer_with_iso_provenance() {
+        let canonical = canonicalize_rating(HvacRatingKind::Cspf, 5.0, false);
+        assert_eq!(canonical.kind, HvacRatingKind::Eer);
+        assert_eq!(canonical.conversion, RatingConversion::Iso16358FixedSpeed);
+        let expected = hares_physics::hvac_ratings::iso16358_fsd_cspf_to_eer_35(5.0);
+        assert!((canonical.value - expected).abs() < 1e-12);
+    }
+
+    /// The ductless variable-speed bridge canonicalizes to a `SEER` with the
+    /// Park et al. (2020) provenance.
+    #[test]
+    fn cspf_ductless_vsd_bridge_canonicalizes_to_seer() {
+        let canonical = canonicalize_cspf_ductless_vsd(5.0);
+        assert_eq!(canonical.kind, HvacRatingKind::Seer);
+        assert_eq!(canonical.conversion, RatingConversion::Park2020DuctlessVsd);
+        let expected = hares_physics::hvac_ratings::park_2020_ductless_vsd_cspf_to_seer_ip(5.0);
+        assert!((canonical.value - expected).abs() < 1e-12);
     }
 }

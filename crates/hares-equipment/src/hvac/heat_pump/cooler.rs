@@ -160,6 +160,7 @@ impl HpCooler {
                 .is_mini_split
                 .then(|| "mini-split".to_string()),
             startup_cd: None,
+            plf_cd: hp_cfg.common.plf_cd,
             biquadratic_x1_min: hp_cfg.common.biquadratic_x1_min,
             biquadratic_x1_max: hp_cfg.common.biquadratic_x1_max,
             biquadratic_x2_min: hp_cfg.common.biquadratic_x2_min,
@@ -490,6 +491,7 @@ impl GshpCooler {
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
+            plf_cd: hp_cfg.common.plf_cd,
             // GSHP: compressor is indoors on a ground loop; OAT lockout does not apply.
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -975,6 +977,7 @@ impl WshpCooler {
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
+            plf_cd: hp_cfg.common.plf_cd,
             // WSHP: compressor is indoors on a water loop; OAT lockout does not apply.
             min_oat_compressor_cooling_c: None,
             economizer: None,
@@ -1293,6 +1296,7 @@ mod tests {
             crate::HeatPumpCoolerConfig {
                 reject_unknown_keys: crate::RejectUnknownKeys,
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     equipment_id: None,
                     zone_id: Some(1),
@@ -1359,6 +1363,7 @@ mod tests {
     #[test]
     fn heat_pump_coolers_pass_zone_capacitance_to_the_inner_air_conditioner() {
         let hp_common = || crate::HeatPumpCommonConfig {
+            plf_cd: None,
             speed_control_mode: None,
             zone_id: Some(1),
             cooling_capacity_w: Some(8_000.0),
@@ -1721,6 +1726,7 @@ mod tests {
             "MSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(10_000.0),
@@ -1756,6 +1762,45 @@ mod tests {
             (top_stage_fan_w - FAN_POWER_W).abs() < 1e-6,
             "top-stage fan power = {top_stage_fan_w} W, expected the declared {FAN_POWER_W} W"
         );
+    }
+
+    /// A fixed-speed ISO 16358-1 CSPF cooler's explicit `plf_cd` reaches the
+    /// inner `AirConditioner` runtime through every heat-pump cooler mapping.
+    #[test]
+    fn heat_pump_coolers_honour_an_explicit_plf_cd() {
+        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let mut typed = base_config()
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .expect("HeatPumpCoolerConfig");
+            typed.common.plf_cd = Some(0.25);
+            typed.common.enter_water_temp_c = Some(20.0);
+            let cfg =
+                EquipmentConfig::from_typed("HP Cooler".to_string(), class.to_string(), typed)
+                    .unwrap();
+            let env = cooling_env(26.0, 30.0);
+            let cd = match class {
+                "ASHP Cooler" => {
+                    let mut eq = HpCooler::ashp_cooler(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    eq.inner.core.hvac.runtime.plf_cooling_degradation_coeff
+                }
+                "GSHP Cooler" => {
+                    let mut eq = GshpCooler::new(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    eq.inner.core.hvac.runtime.plf_cooling_degradation_coeff
+                }
+                "WSHP Cooler" => {
+                    let mut eq = WshpCooler::new(cfg.clone());
+                    eq.init(&cfg, &env).unwrap();
+                    eq.inner.core.hvac.runtime.plf_cooling_degradation_coeff
+                }
+                _ => unreachable!("the case list names every cooler wrapper"),
+            };
+            assert!(
+                (cd - 0.25).abs() < 1e-9,
+                "{class} must propagate plf_cd to the runtime, got {cd}"
+            );
+        }
     }
 
     /// Zone between heating and cooling setpoints -- deadband -- no electrical
@@ -2002,6 +2047,7 @@ mod tests {
                 "MSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
@@ -2103,6 +2149,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2130,6 +2177,7 @@ mod tests {
                     crate::HeatPumpCoolerConfig {
                         reject_unknown_keys: crate::RejectUnknownKeys,
                         common: crate::HeatPumpCommonConfig {
+                            plf_cd: None,
                             speed_control_mode: None,
                             zone_id: Some(1),
                             cooling_capacity_w: Some(8_000.0),
@@ -2165,6 +2213,7 @@ mod tests {
                 "WSHP Cooler".to_string(),
                 crate::HeatPumpCoolerConfig {
                     common: crate::HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         cooling_capacity_w: Some(8_000.0),
@@ -2205,6 +2254,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2244,6 +2294,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2293,6 +2344,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2312,6 +2364,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2405,6 +2458,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2465,6 +2519,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2503,6 +2558,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2560,6 +2616,7 @@ mod tests {
             "ASHP Cooler".to_string(),
             HeatPumpCoolerConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
@@ -2699,6 +2756,7 @@ mod tests {
             "GSHP Cooler".to_string(),
             crate::HeatPumpCoolerConfig {
                 common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),

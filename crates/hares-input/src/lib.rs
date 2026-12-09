@@ -62,7 +62,7 @@ pub use hvac_rating::{
     DX_EXTRAPOLATED_COP_MAX, DX_EXTRAPOLATED_COP_MIN, HVAC_MULTISPEED_EXACT_TOL,
     HvacMultispeedParameters, HvacRating, HvacRatingKind, MultispeedMatch, MultispeedQuery,
     MultispeedResolveError, RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch,
-    canonicalize_rating,
+    canonicalize_cspf_ductless_vsd, canonicalize_rating,
 };
 // Re-export canonical physical constants from hares-physics (preserving public API names).
 pub use forcing::{

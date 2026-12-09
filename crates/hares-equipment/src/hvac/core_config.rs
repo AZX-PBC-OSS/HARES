@@ -38,6 +38,22 @@ pub mod equipment_type_name {
     pub const IDEAL_HVAC: &str = "Ideal HVAC";
 }
 
+/// Validate an explicit `plf_cd` override is a finite fraction in `[0.0, 1.0]`.
+///
+/// `plf_cd` overrides only the PLF cycling degradation coefficient, never the
+/// Winkler startup ramp Cd; a value outside the fraction range is refused at
+/// config validation rather than silently clamped.
+pub(super) fn validate_plf_cd(config_name: &str, value: Option<f64>) -> crate::Result<()> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
+        return Err(hares_types::HaresError::Equipment(format!(
+            "{config_name}: plf_cd must be a finite fraction in [0.0, 1.0], got {v}"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the PLF cycling degradation coefficient (Cd) from config keys and
 /// equipment-type defaults. Precedence:
 ///   1. Explicit key: "cooling_cd" > "cd"

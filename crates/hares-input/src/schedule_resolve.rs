@@ -3655,6 +3655,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         ..HeatPumpCommonConfig::default()
@@ -3668,6 +3669,7 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
                         zone_id: Some(1),
@@ -4611,6 +4613,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig::default(),
@@ -4625,6 +4628,7 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
                         zone_id: Some(1),
@@ -4771,6 +4775,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
@@ -4789,6 +4794,7 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         equipment_id: None,
                         zone_id: Some(1),
@@ -4900,6 +4906,7 @@ mod tests {
             "ASHP Heater",
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     setpoint: HvacSetpointConfig::default(),
@@ -4942,6 +4949,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
@@ -4958,6 +4966,7 @@ mod tests {
                 "ASHP Cooler",
                 HeatPumpCoolerConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig::default(),
@@ -4992,6 +5001,7 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
@@ -5008,6 +5018,7 @@ mod tests {
                 "ASHP Cooler",
                 HeatPumpCoolerConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
                         speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
@@ -5041,6 +5052,7 @@ mod tests {
             "ASHP Heater",
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
                     speed_control_mode: None,
                     zone_id: Some(1),
                     setpoint: HvacSetpointConfig::default(),

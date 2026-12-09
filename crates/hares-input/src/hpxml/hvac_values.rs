@@ -456,7 +456,10 @@ fn channel_accepts(channel: EfficiencyChannel, metric: HvacRatingKind) -> bool {
     use HvacRatingKind::*;
     match channel {
         EfficiencyChannel::Cooling => {
-            matches!(metric, Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Cop)
+            matches!(
+                metric,
+                Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Cop | Cspf
+            )
         }
         EfficiencyChannel::Heating => {
             matches!(metric, Hspf | Hspf2 | Afue | Percent | Cop)
@@ -1008,17 +1011,51 @@ mod tests {
         assert!(err.to_string().contains("SEER3"), "{err}");
     }
 
-    /// CSPF is not a recognized HPXML efficiency metric here: it is rejected
-    /// at parse time rather than reaching the multi-speed lookup, so a CSPF
-    /// rating can never be silently matched against a SEER row.
+    /// CSPF is an ISO 16358-1:2013 cooling rating: it is accepted on the
+    /// cooling channel and rejected on the heating and backup channels, so a
+    /// heating-side CSPF can never reach the cooling resolution path.
     #[test]
-    fn cspf_efficiency_unit_is_rejected_at_parse_time() {
-        let err = extract(&cooling_system(
-            "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+    fn cspf_efficiency_unit_is_accepted_on_cooling_only() {
+        let systems = extract(&cooling_system(
+            "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>5.5</Value></AnnualCoolingEfficiency>",
         ))
-        .expect_err("CSPF must be rejected at parse time");
+        .expect("CSPF is a cooling rating");
+        let cspf = systems[0]
+            .rating(HvacRatingKind::Cspf)
+            .expect("the CSPF rating");
+        assert_eq!(cspf.value, 5.5);
+        assert_eq!(cspf.channel, EfficiencyChannel::Cooling);
+
+        for (label, xml) in [
+            (
+                "heating",
+                heating_system(
+                    "<AnnualHeatingEfficiency><Units>CSPF</Units><Value>5.5</Value></AnnualHeatingEfficiency>",
+                ),
+            ),
+            (
+                "backup",
+                heat_pump(
+                    "<BackupAnnualHeatingEfficiency><Units>CSPF</Units><Value>5.5</Value></BackupAnnualHeatingEfficiency>",
+                ),
+            ),
+        ] {
+            let result = extract(&xml);
+            assert!(
+                result.is_err(),
+                "CSPF must be rejected on the {label} channel"
+            );
+        }
+    }
+
+    /// A non-finite CSPF value is rejected at parse time.
+    #[test]
+    fn cspf_non_finite_value_is_rejected_at_parse_time() {
+        let err = extract(&cooling_system(
+            "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>NaN</Value></AnnualCoolingEfficiency>",
+        ))
+        .expect_err("a non-finite CSPF value must be rejected");
         assert!(matches!(err, HpxmlError::InvalidField { .. }), "{err}");
-        assert!(err.to_string().contains("CSPF"), "{err}");
     }
 
     #[test]

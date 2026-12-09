@@ -6,6 +6,7 @@ use tracing::warn;
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::validate_load_fraction;
+use super::core_config::validate_plf_cd;
 use super::core_config::validate_speed_control_consistency;
 use super::heat_pump::defrost::DefrostConfig;
 use super::heating_config::{DuctConfig, HvacSetpointConfig};
@@ -84,6 +85,14 @@ pub struct HeatPumpCommonConfig {
     pub is_mini_split: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shr: Option<f64>,
+    /// Explicit part-load-factor cycling degradation coefficient (PLF Cd).
+    ///
+    /// The heat-pump cooler maps this onto its `CentralAirConditionerConfig`,
+    /// so an ISO 16358-1 fixed-speed `CSPF` rating can carry `C_D = 0.25`
+    /// without disturbing the Winkler startup ramp Cd. Must be a finite
+    /// fraction in `[0.0, 1.0]` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plf_cd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +269,7 @@ impl Default for HeatPumpCommonConfig {
             speed_control_mode: None,
             is_mini_split: false,
             shr: None,
+            plf_cd: None,
             fan_power_w: None,
             fan_power_w_per_cfm: None,
             airflow_m3_s_per_w: None,
@@ -516,6 +526,15 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "shr",
                 hares_types::FieldMeta {
                     description: Some("the sensible heat ratio"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "plf_cd",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit part-load-factor cycling degradation coefficient",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1100,6 +1119,15 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 },
             ),
             (
+                "plf_cd",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit part-load-factor cycling degradation coefficient",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "fan_power_w",
                 hares_types::FieldMeta {
                     description: Some("the fan's rated power, watts"),
@@ -1554,6 +1582,7 @@ impl HeatPumpHeaterConfig {
                 "HeatPumpHeaterConfig: heating_shr must be in [0, 1], got {v}"
             )));
         }
+        validate_plf_cd("HeatPumpHeaterConfig", self.common.plf_cd)?;
         if !self.common.is_mini_split {
             let n_speeds = self.effective_number_of_speeds() as usize;
             if n_speeds >= 2 {
@@ -1854,6 +1883,7 @@ impl HeatPumpCoolerConfig {
                 "HeatPumpCoolerConfig: airflow_m3_s_per_w must be > 0".to_string(),
             ));
         }
+        validate_plf_cd("HeatPumpCoolerConfig", self.common.plf_cd)?;
 
         if self.common.is_mini_split
             && let Some(v) = self.common.min_compressor_fraction
@@ -1941,6 +1971,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(1),
                 zone_id: Some(1),
@@ -2011,6 +2042,7 @@ mod tests {
     fn heat_pump_cooler_effective_control_mode_tracks_typed_intent() {
         let mut cfg = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
@@ -2043,6 +2075,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(2),
                 zone_id: Some(1),
@@ -2098,6 +2131,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(16.0),
@@ -2152,6 +2186,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 heating_capacity_w: Some(-1.0),
                 ..HeatPumpCommonConfig::default()
@@ -2166,6 +2201,7 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(1),
                 zone_id: Some(1),
@@ -2230,6 +2266,7 @@ mod tests {
         let mut cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 equipment_id: Some(2),
                 zone_id: Some(1),
@@ -2350,6 +2387,7 @@ mod tests {
         let mut cfg_below = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
@@ -2376,6 +2414,35 @@ mod tests {
                 .contains("min_compressor_fraction must be in [0.1, 0.5]"),
             "cooler validation must reject min_compressor_fraction > 0.5; got: {err}",
         );
+    }
+
+    #[test]
+    fn heat_pump_validate_rejects_plf_cd_out_of_range() {
+        let mut cooler = HeatPumpCoolerConfig {
+            reject_unknown_keys: crate::RejectUnknownKeys,
+            common: HeatPumpCommonConfig {
+                cooling_capacity_w: Some(12_000.0),
+                cooling_eir: Some(0.25),
+                ..HeatPumpCommonConfig::default()
+            },
+            stage_shrs: None,
+            crankcase_heater_w: None,
+            crankcase_heater_threshold_c: None,
+            min_oat_cooling_c: 10.0,
+        };
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            cooler.common.plf_cd = Some(bad);
+            let err = cooler
+                .validate()
+                .expect_err("an invalid cooler plf_cd must be rejected");
+            assert!(err.to_string().contains("plf_cd"), "{err}");
+        }
+        cooler.common.plf_cd = Some(0.25);
+        cooler.validate().expect("a valid cooler plf_cd passes");
+
+        let mut heater = HeatPumpHeaterConfig::default();
+        heater.common.plf_cd = Some(1.5);
+        assert!(heater.validate().is_err());
     }
 
     #[test]
@@ -2424,6 +2491,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
@@ -2445,6 +2513,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
@@ -2466,6 +2535,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
@@ -2487,6 +2557,7 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
@@ -2508,6 +2579,7 @@ mod tests {
     fn heat_pump_effective_number_of_speeds_tracks_explicit_mini_split_ladder() {
         let mut heater = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 is_mini_split: true,
                 number_of_speeds: 1,
@@ -2540,6 +2612,7 @@ mod tests {
 
         let mut cooler = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
                 speed_control_mode: None,
                 is_mini_split: true,
                 stage_cooling_capacities_w: Some(vec![]),
