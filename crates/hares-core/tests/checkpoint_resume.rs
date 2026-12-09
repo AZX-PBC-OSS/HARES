@@ -197,16 +197,25 @@ fn continuous_and_resumed(
         interrupted.step().expect("the interrupted run steps");
     }
     let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
+    assert_eq!(checkpoint.format_version, 27, "checkpoint schema version");
     let file = checkpoint_path("resume");
     checkpoint.save(&file).expect("checkpoint writes");
 
     let mut resumed = dwelling();
     let loaded = hares_core::DwellingCheckpoint::load(&file).expect("checkpoint loads");
+    let rewritten_file = checkpoint_path("resume-rewrite");
+    loaded.save(&rewritten_file).expect("checkpoint rewrites");
+    assert!(
+        std::fs::read(&file).expect("the original checkpoint bytes read")
+            == std::fs::read(&rewritten_file).expect("the rewritten checkpoint bytes read"),
+        "the checkpoint round trip preserves every byte"
+    );
     resumed
         .load_checkpoint(loaded)
         .expect("the checkpoint restores");
     let resumed_result = resumed.simulate().expect("the resumed run completes");
     let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(&rewritten_file);
     (continuous_result, continuous, resumed_result, resumed)
 }
 

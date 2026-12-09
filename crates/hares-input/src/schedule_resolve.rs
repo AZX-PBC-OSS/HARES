@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
 use hares_equipment::{
@@ -29,8 +30,8 @@ use crate::defaults::DefaultsStore;
 use crate::draw_profile::normalize_draw_profile_at_mean;
 use crate::hpxml::{MICROWAVE_DEFAULT_ANNUAL_KWH, build_spec};
 use crate::schedule::{
-    ColumnAggregation, ScheduleFormatFamily, ScheduleTimeSeries, resolve_occupancy_column,
-    schedule_format_family,
+    ColumnAggregation, ScheduleColumn, ScheduleFormatFamily, ScheduleTimeSeries,
+    resolve_occupancy_column, schedule_format_family,
 };
 use crate::setpoint_source::SetpointSource;
 
@@ -743,7 +744,7 @@ pub fn inject_schedule_into_specs(
 pub fn inject_schedule_into_specs_with_pre_period(
     specs: &mut Vec<EquipmentSpec>,
     schedule: &mut ScheduleTimeSeries,
-    pre_period_columns: Option<&[Vec<f64>]>,
+    pre_period_columns: Option<&[ScheduleColumn]>,
     upsample_factor: u32,
     profiles: Option<&DefaultProfiles>,
     defaults: &DefaultsStore,
@@ -766,14 +767,16 @@ pub fn inject_schedule_into_specs_with_pre_period(
         && !csv_col_map.contains_key("lighting_basement")
         && let Some(&interior_idx) = csv_col_map.get("lighting_interior")
     {
-        let values = schedule.columns[interior_idx].clone();
+        // The copy shares the interior column's values by pointer: the two
+        // columns stay one allocation until one of them is detached.
+        let values = Arc::clone(&schedule.columns[interior_idx]);
         let aggregation = schedule
             .column_aggregations
             .get(interior_idx)
             .copied()
             .unwrap_or(ColumnAggregation::Mean);
         schedule
-            .add_column("lighting_basement", values, aggregation)
+            .add_column_shared("lighting_basement", values, aggregation)
             .map_err(|error| {
                 HaresError::Io(format!(
                     "copying lighting_interior to lighting_basement for Basement Lighting \
@@ -1109,7 +1112,7 @@ fn inject_setpoint_schedules(
     csv_col_map: &HashMap<String, usize>,
     schedule: &mut ScheduleTimeSeries,
     upsample_factor: u32,
-    pre_period_columns: Option<&[Vec<f64>]>,
+    pre_period_columns: Option<&[ScheduleColumn]>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HaresError> {
     // The mapping table accepts the column, and no code applies it: a
@@ -1427,7 +1430,7 @@ fn inject_water_heater_schedule_columns(
     csv_col_map: &HashMap<String, usize>,
     schedule: &mut ScheduleTimeSeries,
     upsample_factor: u32,
-    pre_period_columns: Option<&[Vec<f64>]>,
+    pre_period_columns: Option<&[ScheduleColumn]>,
 ) -> Result<(), HaresError> {
     let draw_col = first_present_column(csv_col_map, &["hot_water_fixtures"]);
     let mains_col = first_present_column(csv_col_map, &["hot_water_mains_temperature"]);
@@ -1893,7 +1896,7 @@ fn first_present_column(csv_col_map: &HashMap<String, usize>, names: &[&str]) ->
 /// computes), else the live column's own mean (no period ran, or the
 /// column was never zeroed and the two agree).
 fn column_mean(
-    pre_period_columns: Option<&[Vec<f64>]>,
+    pre_period_columns: Option<&[ScheduleColumn]>,
     col_idx: usize,
     live_column: &[f64],
     upsample_factor: u32,
@@ -1901,7 +1904,7 @@ fn column_mean(
     debug_assert!(upsample_factor >= 1, "the rows' expansion is at least 1");
     let column: &[f64] = pre_period_columns
         .and_then(|pre| pre.get(col_idx))
-        .map_or(live_column, |pre: &Vec<f64>| pre.as_slice());
+        .map_or(live_column, |pre: &ScheduleColumn| pre.as_slice());
     if column.is_empty() {
         return 0.0;
     }
@@ -1923,7 +1926,7 @@ fn inject_power_schedule(
     schedule: &mut ScheduleTimeSeries,
     upsample_factor: u32,
     profiles: &DefaultProfiles,
-    pre_period_columns: Option<&[Vec<f64>]>,
+    pre_period_columns: Option<&[ScheduleColumn]>,
 ) -> Result<(), HaresError> {
     // Skip if equipment already has power schedule source keys.
     if spec.parameters.keys().any(|k| {
@@ -2212,7 +2215,7 @@ fn generate_occupancy_timeseries(
 ) -> Vec<f64> {
     let n_steps = schedule.len();
     let mut values = Vec::with_capacity(n_steps);
-    for ts in &schedule.timestamps {
+    for ts in schedule.timestamps.iter() {
         let hour = ts.hour() as usize;
         let month = ts.month0() as usize;
         let is_weekend = ts.weekday().num_days_from_monday() >= 5;
@@ -2752,6 +2755,7 @@ pub(crate) fn schedule_column_schemas() -> (
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use super::{determine_max_w, inject_schedule_into_specs};
     use crate::defaults::DefaultsStore;
@@ -2833,7 +2837,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: Vec::new(),
             columns: Vec::new(),
             column_index: HashMap::new(),
@@ -2853,9 +2857,9 @@ mod tests {
         let mut column_index = HashMap::new();
         column_index.insert("lighting_interior".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["lighting_interior".to_string()],
-            columns: vec![values.to_vec()],
+            columns: vec![Arc::new(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
@@ -2884,12 +2888,15 @@ mod tests {
         column_index.insert(draw_col_name.to_string(), 0);
         column_index.insert("hot_water_mains_temperature".to_string(), 1);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec![
                 draw_col_name.to_string(),
                 "hot_water_mains_temperature".to_string(),
             ],
-            columns: vec![draw_values.to_vec(), mains_values.to_vec()],
+            columns: vec![
+                Arc::new(draw_values.to_vec()),
+                Arc::new(mains_values.to_vec()),
+            ],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![
@@ -2910,9 +2917,9 @@ mod tests {
         let mut column_index = HashMap::new();
         column_index.insert("dishwasher".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["dishwasher".to_string()],
-            columns: vec![values.to_vec()],
+            columns: vec![Arc::new(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
@@ -2940,12 +2947,15 @@ mod tests {
         column_index.insert("heating_setpoint".to_string(), 0);
         column_index.insert("cooling_setpoint".to_string(), 1);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec![
                 "heating_setpoint".to_string(),
                 "cooling_setpoint".to_string(),
             ],
-            columns: vec![heating_values.to_vec(), cooling_values.to_vec()],
+            columns: vec![
+                Arc::new(heating_values.to_vec()),
+                Arc::new(cooling_values.to_vec()),
+            ],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![
@@ -3015,7 +3025,7 @@ mod tests {
             .get("power_schedule_col")
             .and_then(Value::as_u64)
             .expect("power_schedule_col must be present") as usize;
-        schedule.columns[col_idx].clone()
+        (*schedule.columns[col_idx]).clone()
     }
 
     fn write_default_profile_csv(path: &std::path::Path) {
@@ -5300,7 +5310,7 @@ mod tests {
             .map(|i| start + Duration::hours(i as i64))
             .collect();
         let mut schedule = ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: Vec::new(),
             columns: Vec::new(),
             column_index: HashMap::new(),
@@ -5357,7 +5367,7 @@ mod tests {
             DateTime::parse_from_rfc3339("2025-06-01T00:00:00+00:00").expect("valid datetime");
         let timestamps: Vec<_> = (0..48).map(|i| start + Duration::hours(i as i64)).collect();
         let mut schedule = ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: Vec::new(),
             columns: Vec::new(),
             column_index: HashMap::new(),
@@ -5552,9 +5562,9 @@ mod tests {
         let mut column_index = HashMap::new();
         column_index.insert("occupants".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["occupants".to_string()],
-            columns: vec![values.to_vec()],
+            columns: vec![Arc::new(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::schedule::ColumnAggregation::Mean],
@@ -5577,9 +5587,9 @@ mod tests {
         column_index.insert("Occupancy (Persons)".to_string(), 1);
         column_index.insert("microwave".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["microwave".to_string(), "Occupancy (Persons)".to_string()],
-            columns: vec![values.to_vec(), vec![1.0; values.len()]],
+            columns: vec![Arc::new(values.to_vec()), Arc::new(vec![1.0; values.len()])],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 2],
@@ -5601,16 +5611,16 @@ mod tests {
         column_index.insert("plug_loads_other".to_string(), 1);
         column_index.insert("microwave".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec![
                 "microwave".to_string(),
                 "plug_loads_other".to_string(),
                 "occupants".to_string(),
             ],
             columns: vec![
-                values.to_vec(),
-                vec![0.04; values.len()],
-                vec![1.0; values.len()],
+                Arc::new(values.to_vec()),
+                Arc::new(vec![0.04; values.len()]),
+                Arc::new(vec![1.0; values.len()]),
             ],
             column_index,
             source_step_secs: 3600,
@@ -5958,16 +5968,16 @@ mod tests {
         column_index.insert("Occupancy (Persons)".to_string(), 2);
 
         let mut schedule = ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec![
                 "cooking_range".to_string(),
                 "microwave".to_string(),
                 "Occupancy (Persons)".to_string(),
             ],
             columns: vec![
-                vec![0.1, 0.5, 0.3, 0.1],
-                vec![0.0, 1.0, 0.5, 0.0],
-                vec![1.0, 1.0, 1.0, 1.0],
+                Arc::new(vec![0.1, 0.5, 0.3, 0.1]),
+                Arc::new(vec![0.0, 1.0, 0.5, 0.0]),
+                Arc::new(vec![1.0, 1.0, 1.0, 1.0]),
             ],
             column_index,
             source_step_secs: 3600,
@@ -6052,9 +6062,9 @@ mod tests {
         let mut column_index = HashMap::new();
         column_index.insert(name.to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec![name.to_string()],
-            columns: vec![values.to_vec()],
+            columns: vec![Arc::new(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
@@ -6127,6 +6137,13 @@ mod tests {
             schedule.columns[*basement_idx], schedule.columns[interior_idx],
             "copied lighting_basement column must match lighting_interior values"
         );
+        assert!(
+            Arc::ptr_eq(
+                &schedule.columns[*basement_idx],
+                &schedule.columns[interior_idx]
+            ),
+            "the basement copy shares the interior column's allocation"
+        );
         let basement = specs
             .iter()
             .find(|s| s.name == "Basement Lighting")
@@ -6176,12 +6193,15 @@ mod tests {
         column_index.insert("lighting_interior".to_string(), 0);
         column_index.insert("lighting_basement".to_string(), 1);
         let mut schedule = ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec![
                 "lighting_interior".to_string(),
                 "lighting_basement".to_string(),
             ],
-            columns: vec![vec![0.02, 0.01, 0.005], vec![0.9, 0.8, 0.7]],
+            columns: vec![
+                Arc::new(vec![0.02, 0.01, 0.005]),
+                Arc::new(vec![0.9, 0.8, 0.7]),
+            ],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![

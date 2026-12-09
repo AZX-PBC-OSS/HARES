@@ -461,6 +461,7 @@ pub(crate) fn aggregate_premise_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use hares_input::schedule::ScheduleTimestampOrigin;
@@ -628,9 +629,9 @@ mod tests {
 
     fn empty_schedule() -> ScheduleTimeSeries {
         ScheduleTimeSeries {
-            timestamps: Vec::new(),
+            timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![vec![1.0, 3.0]],
+            columns: vec![Arc::new(vec![1.0, 3.0])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1610,9 +1611,9 @@ mod tests {
     #[test]
     fn schedule_column_mean_clamps_and_averages() {
         let schedule = ScheduleTimeSeries {
-            timestamps: Vec::new(),
+            timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![vec![2.0, -1.0, 4.0]],
+            columns: vec![Arc::new(vec![2.0, -1.0, 4.0])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1633,9 +1634,9 @@ mod tests {
         // the equipment is then rostered with `mean_power_w: None`, which
         // is distinguishable from a real weight.
         let schedule = ScheduleTimeSeries {
-            timestamps: Vec::new(),
+            timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![vec![2.0, f64::NAN, 4.0]],
+            columns: vec![Arc::new(vec![2.0, f64::NAN, 4.0])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1655,9 +1656,9 @@ mod tests {
         // non-finite guard must reject it the same way.
         for bad in [f64::INFINITY, f64::NEG_INFINITY] {
             let schedule = ScheduleTimeSeries {
-                timestamps: Vec::new(),
+                timestamps: Arc::new(Vec::new()),
                 column_names: vec!["lighting".to_string()],
-                columns: vec![vec![2.0, bad, 4.0]],
+                columns: vec![Arc::new(vec![2.0, bad, 4.0])],
                 column_index: std::collections::HashMap::new(),
                 source_step_secs: 60,
                 column_aggregations: Vec::new(),
@@ -1676,9 +1677,9 @@ mod tests {
         // roster, nor contribute a clamped-to-zero weight.
         let lighting = hares_physics::zip::zip_defaults_for_class("Lighting").expect("row");
         let nan_schedule = ScheduleTimeSeries {
-            timestamps: Vec::new(),
+            timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![vec![1.0, f64::NAN]],
+            columns: vec![Arc::new(vec![1.0, f64::NAN])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1837,9 +1838,9 @@ mod tests {
     #[test]
     fn empty_column_has_no_mean() {
         let schedule = ScheduleTimeSeries {
-            timestamps: Vec::new(),
+            timestamps: Arc::new(Vec::new()),
             column_names: Vec::new(),
-            columns: vec![Vec::new()],
+            columns: vec![Arc::new(Vec::new())],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),

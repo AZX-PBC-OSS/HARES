@@ -33,7 +33,7 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset};
 /// Pass `start_time` with the intended local wall-clock time (see module docs).
 /// The `.hour()` component is used directly by schedule-based equipment.
 ///
-/// When `civil_tz` is set (requires `dst` feature), [`current_civil_time`](Self::current_civil_time)
+/// When `civil_tz` is set (requires `dst` feature), `current_civil_time()`
 /// provides DST-aware civil wall-clock time. The fixed-offset clock never adjusts
 /// for DST — its `.ordinal()` / `.hour()` may produce wrong calendar-field values
 /// during transitions. Use `current_civil_time()` for any calendar-sensitive computation.

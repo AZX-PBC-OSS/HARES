@@ -191,6 +191,45 @@ fn builds_share_parsed_inputs() {
     assert!(Arc::ptr_eq(&i1.defaults, &i2.defaults), "one defaults load");
 }
 
+/// Two dwellings built from one blueprint share the schedule table's
+/// timestamps and every untouched column by pointer: the per-dwelling
+/// build clones the series cheaply and only detaches a column a write
+/// touches. The fixture declares no unavailable periods, so the build's
+/// assembly leaves every original column shared.
+#[test]
+fn blueprint_dwellings_share_schedule_columns_and_timestamps() {
+    let blueprint = DwellingBlueprint::from_config(cz4a_config(start_at(), 3600))
+        .expect("the blueprint builds");
+    let d1 = blueprint.build().expect("the first build");
+    let d2 = blueprint.build().expect("the second build");
+    let shared = blueprint.resampled_schedule();
+    let s1 = d1.environment.schedule();
+    let s2 = d2.environment.schedule();
+
+    assert!(
+        Arc::ptr_eq(&s1.timestamps, &shared.timestamps),
+        "a build shares the blueprint's timestamps"
+    );
+    assert!(
+        Arc::ptr_eq(&s1.timestamps, &s2.timestamps),
+        "sibling dwellings share the timestamps"
+    );
+    assert!(
+        s1.columns.len() >= shared.columns.len(),
+        "the build keeps the blueprint's columns"
+    );
+    for (col, shared_col) in shared.columns.iter().enumerate() {
+        assert!(
+            Arc::ptr_eq(&s1.columns[col], shared_col),
+            "dwelling 1 shares column {col} with the blueprint"
+        );
+        assert!(
+            Arc::ptr_eq(&s1.columns[col], &s2.columns[col]),
+            "sibling dwellings share column {col}"
+        );
+    }
+}
+
 /// Blueprints from different HPXML documents, built over one shared
 /// weather handle and one shared schedule handle, hold the same weather
 /// `Arc` and the same resampled-series `Arc`, and each one's run is

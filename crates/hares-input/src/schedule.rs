@@ -3,11 +3,24 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDateTime, TimeZone, Timelike};
 use thiserror::Error;
 
 use crate::weather::WeatherMeta;
+
+/// One schedule column, shared behind an `Arc`.
+///
+/// A clone of the owning [`ScheduleTimeSeries`] shares every column by
+/// pointer; a writer detaches only the column it mutates
+/// ([`ScheduleTimeSeries::column_mut`] / `Arc::make_mut`), so read-only
+/// clones cost a pointer copy instead of a value copy.
+pub type ScheduleColumn = Arc<Vec<f64>>;
+
+/// A [`ScheduleTimeSeries`]'s row timestamps, shared behind an `Arc` for the
+/// same reason as [`ScheduleColumn`].
+pub type ScheduleTimestamps = Arc<Vec<DateTime<FixedOffset>>>;
 
 /// Error type for schedule CSV parsing and access operations.
 #[derive(Debug, Error)]
@@ -129,9 +142,9 @@ pub fn schedule_format_family(column_index: &HashMap<String, usize>) -> Schedule
 /// Column-major schedule time series.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleTimeSeries {
-    pub timestamps: Vec<DateTime<FixedOffset>>,
+    pub timestamps: ScheduleTimestamps,
     pub column_names: Vec<String>,
-    pub columns: Vec<Vec<f64>>, // outer index = column, inner index = timestep
+    pub columns: Vec<ScheduleColumn>, // outer index = column, inner index = timestep
     pub column_index: HashMap<String, usize>,
     pub source_step_secs: u32,
     /// Per-column aggregation strategy used when downsampling.
@@ -324,6 +337,21 @@ impl ScheduleTimeSeries {
         data: Vec<f64>,
         aggregation: ColumnAggregation,
     ) -> Result<(), ScheduleError> {
+        self.add_column_shared(name, Arc::new(data), aggregation)
+    }
+
+    /// Append a column that is already shared behind an `Arc`, without
+    /// copying its values. Used when a new column is a copy of an existing
+    /// one (the basement-lighting copy of `lighting_interior`): the two
+    /// columns share their values by pointer until one is detached.
+    ///
+    /// The data length must match `self.len()`.
+    pub fn add_column_shared(
+        &mut self,
+        name: &str,
+        data: ScheduleColumn,
+        aggregation: ColumnAggregation,
+    ) -> Result<(), ScheduleError> {
         if data.len() != self.timestamps.len() {
             return Err(ScheduleError::Coverage(format!(
                 "column '{}' has {} values but schedule has {} timesteps",
@@ -347,6 +375,13 @@ impl ScheduleTimeSeries {
         Ok(())
     }
 
+    /// A mutable view of one column, detaching it from any shared clones
+    /// (`Arc::make_mut`) on first use. `None` when the index is out of
+    /// range.
+    pub fn column_mut(&mut self, col_idx: usize) -> Option<&mut Vec<f64>> {
+        self.columns.get_mut(col_idx).map(Arc::make_mut)
+    }
+
     /// Append a derived column and return its column index.
     ///
     /// If `name` already exists with identical values and aggregation, the existing
@@ -368,7 +403,10 @@ impl ScheduleTimeSeries {
 
         let normalized = normalize_column_name(name);
         if let Some(&existing_idx) = self.column_index.get(&normalized)
-            && self.columns.get(existing_idx) == Some(&data)
+            && self
+                .columns
+                .get(existing_idx)
+                .is_some_and(|existing| existing.as_slice() == data.as_slice())
             && self.column_aggregations.get(existing_idx) == Some(&aggregation)
         {
             return Ok(existing_idx);
@@ -382,7 +420,7 @@ impl ScheduleTimeSeries {
         }
 
         let idx = self.columns.len();
-        self.columns.push(data);
+        self.columns.push(Arc::new(data));
         self.column_names.push(candidate.clone());
         self.column_index.insert(candidate, idx);
         self.column_aggregations.push(aggregation);
@@ -469,7 +507,7 @@ impl ScheduleTimeSeries {
             let step = Duration::seconds(i64::from(target_step_secs));
 
             let mut timestamps = Vec::with_capacity(self.timestamps.len() * repeat);
-            for &ts in &self.timestamps {
+            for &ts in self.timestamps.iter() {
                 for i in 0..repeat {
                     timestamps.push(ts + step * i as i32);
                 }
@@ -478,14 +516,14 @@ impl ScheduleTimeSeries {
             let mut columns = Vec::with_capacity(self.columns.len());
             for col in &self.columns {
                 let mut out = Vec::with_capacity(col.len() * repeat);
-                for &value in col {
+                for &value in col.iter() {
                     out.extend(std::iter::repeat_n(value, repeat));
                 }
-                columns.push(out);
+                columns.push(Arc::new(out));
             }
 
             Ok(ScheduleTimeSeries {
-                timestamps,
+                timestamps: Arc::new(timestamps),
                 column_names: self.column_names.clone(),
                 columns,
                 column_index: self.column_index.clone(),
@@ -538,11 +576,11 @@ impl ScheduleTimeSeries {
                         ColumnAggregation::Sum => chunk.iter().sum::<f64>(),
                     })
                     .collect();
-                columns.push(out);
+                columns.push(Arc::new(out));
             }
 
             Ok(ScheduleTimeSeries {
-                timestamps,
+                timestamps: Arc::new(timestamps),
                 column_names: self.column_names.clone(),
                 columns,
                 column_index: self.column_index.clone(),
@@ -801,9 +839,9 @@ pub(crate) fn parse_schedule_csv_str(
 
     let num_columns = data_column_names.len();
     let series = ScheduleTimeSeries {
-        timestamps,
+        timestamps: Arc::new(timestamps),
         column_names: data_column_names,
-        columns,
+        columns: columns.into_iter().map(Arc::new).collect(),
         column_index,
         source_step_secs,
         column_aggregations: vec![ColumnAggregation::Mean; num_columns],
@@ -1110,12 +1148,13 @@ fn ends_inside_quoted_field(raw: &str) -> bool {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use chrono::{DateTime, Duration, FixedOffset};
 
     use super::{
-        ColumnAggregation, ScheduleError, ScheduleTimeSeries, ScheduleTimestampOrigin,
-        parse_schedule_csv, parse_schedule_csv_str,
+        ColumnAggregation, ScheduleColumn, ScheduleError, ScheduleTimeSeries,
+        ScheduleTimestampOrigin, parse_schedule_csv, parse_schedule_csv_str,
     };
     use crate::weather::WeatherMeta;
 
@@ -1551,14 +1590,120 @@ mod tests {
     ) -> ScheduleTimeSeries {
         let n = timestamps.len();
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["load".to_string()],
-            columns: vec![vec![0.0; n]],
+            columns: vec![Arc::new(vec![0.0; n])],
             column_index: [("load".to_string(), 0usize)].into_iter().collect(),
             source_step_secs,
             column_aggregations: vec![ColumnAggregation::Mean],
             timestamp_origin,
         }
+    }
+
+    /// A clone shares every column and the timestamps by pointer; writing
+    /// one column detaches only that column, leaving the sibling's value
+    /// and every other column shared.
+    #[test]
+    fn a_write_detaches_only_the_touched_column() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        series
+            .add_column("second", vec![1.0, 2.0, 3.0, 4.0], ColumnAggregation::Mean)
+            .expect("the second column appends");
+
+        let sibling = series.clone();
+        assert!(
+            Arc::ptr_eq(&series.timestamps, &sibling.timestamps),
+            "the clone shares the timestamps"
+        );
+        for (col, (a, b)) in series.columns.iter().zip(&sibling.columns).enumerate() {
+            assert!(Arc::ptr_eq(a, b), "the clone shares column {col}");
+        }
+
+        series.column_mut(0).expect("column 0")[0] = 9.0;
+        assert!(
+            !Arc::ptr_eq(&series.columns[0], &sibling.columns[0]),
+            "the written column detached from the clone"
+        );
+        assert_eq!(
+            sibling.columns[0][0].to_bits(),
+            0.0_f64.to_bits(),
+            "the sibling keeps the original value"
+        );
+        assert!(
+            Arc::ptr_eq(&series.columns[1], &sibling.columns[1]),
+            "the untouched column stays shared"
+        );
+    }
+
+    /// `add_column_shared` reuses the source allocation, so the appended
+    /// column and its source are one allocation until one is detached.
+    #[test]
+    fn add_column_shared_reuses_the_source_allocation() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        let shared: ScheduleColumn = Arc::new(vec![1.0, 2.0, 3.0, 4.0]);
+        series
+            .add_column_shared("copy", Arc::clone(&shared), ColumnAggregation::Mean)
+            .expect("the shared column appends");
+        let idx = series.column_index["copy"];
+        assert!(
+            Arc::ptr_eq(&series.columns[idx], &shared),
+            "the appended column is the source allocation"
+        );
+    }
+
+    /// A derived append on one clone leaves a sibling clone untouched: the
+    /// derived column exists only on the appended clone, and the shared
+    /// originals stay one allocation.
+    #[test]
+    fn appending_a_derived_column_leaves_a_sibling_clone_untouched() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut first = explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        let second = first.clone();
+        let idx = first
+            .append_derived_column("derived", vec![1.0; 4], ColumnAggregation::Mean)
+            .expect("the derived column appends");
+        assert_eq!(idx, 1);
+        assert_eq!(first.columns.len(), 2);
+        assert_eq!(second.columns.len(), 1, "the sibling clone did not grow");
+        assert!(
+            Arc::ptr_eq(&first.columns[0], &second.columns[0]),
+            "the original column stays shared"
+        );
+        assert!(!second.column_index.contains_key("derived"));
+    }
+
+    #[test]
+    fn identical_derived_values_reuse_the_existing_column() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        let first = series
+            .append_derived_column("derived", vec![1.0, 2.0, 3.0, 4.0], ColumnAggregation::Mean)
+            .expect("the first derived column appends");
+        let existing = Arc::clone(&series.columns[first]);
+
+        let second = series
+            .append_derived_column("derived", vec![1.0, 2.0, 3.0, 4.0], ColumnAggregation::Mean)
+            .expect("identical content resolves to the existing column");
+
+        assert_eq!(second, first);
+        assert_eq!(series.columns.len(), 2, "no duplicate column is appended");
+        assert!(
+            Arc::ptr_eq(&series.columns[first], &existing),
+            "the existing allocation is reused"
+        );
     }
 
     #[test]
@@ -1837,7 +1982,7 @@ mod tests {
     #[test]
     fn coverage_warning_uses_the_half_open_span_of_a_materialized_upsample() {
         let start = parse_fixed("2021-01-01T00:30:00-07:00");
-        let rows: Vec<_> = (0..4).map(|i| start + Duration::hours(i)).collect();
+        let rows: Vec<_> = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
         let source = explicit_series(rows, 3600, ScheduleTimestampOrigin::ExplicitOffsetAware);
         let upsampled = source.resample(900).expect("a materialized upsample works");
         let end_exclusive = start + Duration::hours(4);

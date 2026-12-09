@@ -14,13 +14,15 @@
 //! (`HotWaterDishwasher` to `Dishwasher`, `HotWaterClothesWasher` to
 //! `ClothesWasher`) before the table is consulted.
 
+use std::sync::Arc;
+
 use chrono::{Datelike, Timelike};
 
 use crate::hpxml::HpxmlError;
 use crate::hpxml::building::XmlNode;
 use crate::hpxml::elements::*;
 use crate::hpxml::xml_helpers::{child_f64, child_text, element_id};
-use crate::schedule::ScheduleTimeSeries;
+use crate::schedule::{ScheduleColumn, ScheduleTimeSeries};
 use hares_types::{HaresError, UnavailablePeriodState};
 
 pub use hares_types::UnavailableKind;
@@ -376,10 +378,15 @@ fn describe_periods(periods: &[UnavailablePeriod]) -> String {
 /// these pre-period schedules and zeroes the columns after, so the caller
 /// hands the snapshot to `inject_schedule_into_specs_with_pre_period` and
 /// a period removes volume instead of spreading it over the remaining days.
+///
+/// The snapshot shares the schedule's columns by pointer; a column the
+/// periods zero detaches itself from the snapshot (`Arc::make_mut`) on its
+/// first flagged row, so untouched columns stay shared with the snapshot
+/// and with every other clone of the schedule.
 pub fn apply_unavailable_periods(
     schedule: &mut ScheduleTimeSeries,
     periods: &[UnavailablePeriod],
-) -> Result<Option<Vec<Vec<f64>>>, HaresError> {
+) -> Result<Option<Vec<ScheduleColumn>>, HaresError> {
     if periods.is_empty() {
         return Ok(None);
     }
@@ -420,16 +427,22 @@ pub fn apply_unavailable_periods(
         if kinds.is_empty() {
             continue;
         }
-        let mut touched = false;
-        for (i, flagged) in flags.iter().enumerate() {
+        // Detach the column from the shared snapshot only when a period
+        // actually zeroes a row: an untouched column keeps its pointer and
+        // its values are never copied.
+        let first_flagged = flags
+            .iter()
+            .position(|flagged| kinds.iter().any(|kind| kind_flagged(flagged, *kind)));
+        let Some(first_flagged) = first_flagged else {
+            continue;
+        };
+        let column = Arc::make_mut(&mut schedule.columns[col_idx]);
+        for (i, flagged) in flags.iter().enumerate().skip(first_flagged) {
             if kinds.iter().any(|kind| kind_flagged(flagged, *kind)) {
-                schedule.columns[col_idx][i] = 0.0;
-                touched = true;
+                column[i] = 0.0;
             }
         }
-        if touched {
-            zeroed.push(name);
-        }
+        zeroed.push(name);
     }
     tracing::debug!(
         columns = ?zeroed,

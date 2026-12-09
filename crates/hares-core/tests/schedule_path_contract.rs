@@ -100,7 +100,7 @@ fn generated_schedule_config(schedule_path: Option<PathBuf>) -> DwellingConfig {
 /// pattern of every value, so any change in content or ordering moves it.
 fn schedule_digest(schedule: &hares_input::ScheduleTimeSeries) -> String {
     let mut hasher = Sha256::new();
-    for ts in &schedule.timestamps {
+    for ts in schedule.timestamps.iter() {
         hasher.update(ts.timestamp().to_le_bytes());
     }
     for name in &schedule.column_names {
@@ -108,7 +108,7 @@ fn schedule_digest(schedule: &hares_input::ScheduleTimeSeries) -> String {
         hasher.update(name.as_bytes());
     }
     for column in &schedule.columns {
-        for value in column {
+        for value in column.iter() {
             hasher.update(value.to_bits().to_le_bytes());
         }
     }

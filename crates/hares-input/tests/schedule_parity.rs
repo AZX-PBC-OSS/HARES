@@ -6,6 +6,7 @@
 //! - OCHRE parity with hardcoded reference values (requires OCHRE Python to regenerate)
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration};
 use hares_input::{
@@ -37,11 +38,11 @@ fn make_hourly_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
     for (idx, (name, col)) in columns.iter().enumerate() {
         column_names.push((*name).to_string());
         column_index.insert((*name).to_string(), idx);
-        data.push(col.to_vec());
+        data.push(Arc::new(col.to_vec()));
     }
 
     ScheduleTimeSeries {
-        timestamps,
+        timestamps: Arc::new(timestamps),
         column_names,
         columns: data,
         column_index,
@@ -110,7 +111,7 @@ fn resolved_w_series(spec: &EquipmentSpec, schedule: &ScheduleTimeSeries) -> Vec
                 .get("power_schedule_col")
                 .and_then(Value::as_u64)
                 .expect("power_schedule_col should be present") as usize;
-            schedule.columns[col_idx].clone()
+            (*schedule.columns[col_idx]).clone()
         }
         "constant" => {
             let w = spec

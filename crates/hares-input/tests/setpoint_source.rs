@@ -26,6 +26,7 @@
 //! converts every value to Celsius at the parse.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use hares_input::defaults::DefaultsStore;
 use hares_input::{
@@ -162,7 +163,7 @@ fn schedule_column_wins_over_hpxml_and_warns() {
     let mut specs = fixture_specs();
     let mut schedule = schedule_with_appended_column(&dir, "heating_setpoint", 70.0);
     let col_idx = schedule.column_index["heating_setpoint"];
-    for value in &schedule.columns[col_idx] {
+    for value in schedule.columns[col_idx].iter() {
         assert_eq!(
             value.to_bits(),
             temperature_f_to_c(70.0).to_bits(),
@@ -238,7 +239,7 @@ fn sides_resolve_independently() {
     let mut specs = fixture_specs();
     let mut schedule = schedule_with_appended_column(&dir, "heating_setpoint", 70.0);
     let col_idx = schedule.column_index["heating_setpoint"];
-    for value in &schedule.columns[col_idx] {
+    for value in schedule.columns[col_idx].iter() {
         assert_eq!(
             value.to_bits(),
             temperature_f_to_c(70.0).to_bits(),
@@ -394,9 +395,9 @@ fn missing_setpoints_resolve_to_the_default_profile_source() {
     let start =
         chrono::DateTime::parse_from_rfc3339("2026-03-18T00:00:00+00:00").expect("valid timestamp");
     let mut schedule = ScheduleTimeSeries {
-        timestamps: vec![start],
+        timestamps: Arc::new(vec![start]),
         column_names: vec!["occupants".to_string()],
-        columns: vec![vec![1.0]],
+        columns: vec![Arc::new(vec![1.0])],
         column_index: [("occupants".to_string(), 0_usize)].into_iter().collect(),
         source_step_secs: 60,
         column_aggregations: vec![ColumnAggregation::Mean],
@@ -513,7 +514,7 @@ fn appended_column_values_are_the_injected_ones() {
     let dir = tempfile::tempdir().expect("temp dir");
     let schedule = schedule_with_appended_column(&dir, "heating_setpoint", 70.0);
     let idx = schedule.column_index["heating_setpoint"];
-    for value in &schedule.columns[idx] {
+    for value in schedule.columns[idx].iter() {
         assert_eq!(
             value.to_bits(),
             temperature_f_to_c(70.0).to_bits(),
