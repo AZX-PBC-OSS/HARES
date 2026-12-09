@@ -200,7 +200,7 @@ for chem in $CHEMISTRIES; do
     esac
 done
 
-if diff -ru "$REPO_ROOT/python/hares/defaults/ocv_tables" "$TMPDIR/ocv_tables"; then
+if diff -ru -I '^# PyBaMM version:' "$REPO_ROOT/python/hares/defaults/ocv_tables" "$TMPDIR/ocv_tables"; then
     echo "  [OK] python/hares/defaults/ocv_tables"
 else
     echo ""
