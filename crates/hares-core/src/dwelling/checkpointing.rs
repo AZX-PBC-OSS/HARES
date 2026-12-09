@@ -204,7 +204,13 @@ impl Dwelling {
             },
             step => step - 1,
         };
-        let restore_env = self.environment_with_checkpoint_zones(&cp, restore_step)?;
+        let use_initial_environment_zones =
+            cp.timestep_index == 0 && matches!(cp.health.warmup, WarmupOutcome::Disabled);
+        let restore_env = self.environment_with_checkpoint_zones(
+            &cp,
+            restore_step,
+            use_initial_environment_zones,
+        )?;
         self.load_component_states(&equipment_blobs, &actor_blobs, |dwelling| {
             dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream)
         })?;
@@ -341,7 +347,7 @@ impl Dwelling {
         // this snapshot before the first step. Recompute it at the segment's
         // start from the transferred zones, before mutating the dwelling, so
         // a failure still leaves the restore target unchanged.
-        let env = self.environment_with_checkpoint_zones(cp, 0)?;
+        let env = self.environment_with_checkpoint_zones(cp, 0, false)?;
         self.apply_building_state(cp)?;
         self.latest_env = env;
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
@@ -369,11 +375,14 @@ impl Dwelling {
     /// for a run-start checkpoint, so equipment joining immediately
     /// afterwards sees the restored time and weather as well as the restored
     /// zones. Computed on a clone so a failure leaves the dwelling's snapshot
-    /// unchanged.
+    /// unchanged. `use_initial_environment_zones` is true only for a full
+    /// no-warm-up step-0 restore, whose published unconditioned-zone defaults
+    /// predate the thermal solver's steady-state initialization.
     fn environment_with_checkpoint_zones(
         &mut self,
         cp: &DwellingCheckpoint,
         step: u64,
+        use_initial_environment_zones: bool,
     ) -> Result<EnvironmentState> {
         let mut clock = self.clock.clone();
         clock.current_step = step;
@@ -387,9 +396,27 @@ impl Dwelling {
         restored_thermal
             .restore_state(&cp.thermal)
             .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
-        for (zone_id, temp_c) in restored_thermal.zone_temperatures_c() {
-            if let Some(zone) = env.zones.iter_mut().find(|z| z.id == zone_id) {
-                zone.temperature_c = temp_c;
+        let thermal_temperatures = restored_thermal.zone_temperatures_c();
+        if use_initial_environment_zones {
+            // A no-warm-up step-0 checkpoint predates the first solver step.
+            // Its published unconditioned-zone defaults are not the thermal
+            // solver's steady-state initialization, so recover those defaults
+            // from assembly. The conditioned zone can be randomized from the
+            // donor's seed, so its temperature still comes from the checkpoint.
+            env.zones.clone_from(&self.initial_environment_zones);
+            for (index, zone) in env.zones.iter_mut().enumerate() {
+                if self.zone_is_conditioned.get(index).copied() == Some(true)
+                    && let Some(&(_, temp_c)) =
+                        thermal_temperatures.iter().find(|(id, _)| *id == zone.id)
+                {
+                    zone.temperature_c = temp_c;
+                }
+            }
+        } else {
+            for (zone_id, temp_c) in thermal_temperatures {
+                if let Some(zone) = env.zones.iter_mut().find(|z| z.id == zone_id) {
+                    zone.temperature_c = temp_c;
+                }
             }
         }
         let checkpoint_zones: HashMap<ZoneId, f64> = cp.humidity_states.iter().copied().collect();
@@ -402,6 +429,12 @@ impl Dwelling {
             })?;
         }
 
+        // The checkpoint carries the fluid solver's last-known temperatures,
+        // not the environment's last published domain update. Do not let an
+        // already-stepped restore target leak its later fluid payload into
+        // the resumed snapshot: the established fresh-target restore reads
+        // the slot as absent and reports that degradation on the next step.
+        env.domains.fluid.clear();
         self.environment
             .update_in_place_preserving_zones(&mut env, &clock)?;
         Ok(env)
@@ -563,16 +596,13 @@ impl Dwelling {
     }
 
     /// Applies the building physics part of a checkpoint that
-    /// [`Self::validate_building_state`] accepted.
+    /// [`Self::validate_building_state`] accepted. The caller's
+    /// `environment_with_checkpoint_zones` has already settled the published
+    /// zone temperatures; this restores the solvers and their humidity state.
     fn apply_building_state(&mut self, cp: &DwellingCheckpoint) -> Result<()> {
         self.thermal_solver
             .restore_state(&cp.thermal)
             .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
-        for (zone_id, temp_c) in self.thermal_solver.zone_temperatures_c() {
-            if let Some(zone) = self.latest_env.zones.iter_mut().find(|z| z.id == zone_id) {
-                zone.temperature_c = temp_c;
-            }
-        }
         let checkpoint_zones: HashMap<ZoneId, f64> = cp.humidity_states.iter().copied().collect();
         for zone in &mut self.latest_env.zones {
             let humidity = *checkpoint_zones.get(&zone.id).ok_or_else(|| {

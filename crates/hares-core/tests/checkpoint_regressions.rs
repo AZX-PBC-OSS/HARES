@@ -851,6 +851,78 @@ fn run_start_checkpoint_restores_the_initial_environment() {
     );
 }
 
+/// Without warm-up, a run-start checkpoint restores step 0 rather than the
+/// final replay day's environment. The target has already advanced and uses a
+/// different seed, so the case covers the donor's randomized conditioned start
+/// as well as its deterministic unconditioned-zone defaults and later weather.
+#[test]
+fn run_start_checkpoint_without_warmup_restores_step_zero_environment() {
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 0,
+    };
+    let config = resumable_dwelling_config(&case);
+    assert_eq!(
+        config.settings.sim_config.warmup,
+        hares_input::Warmup::Disabled
+    );
+
+    let mut donor = Dwelling::from_config(config.clone()).expect("build donor dwelling");
+    let checkpoint = donor.save_checkpoint().expect("save run-start checkpoint");
+    let mut target_config = config;
+    target_config.settings.sim_config.master_seed = 1;
+    let mut restored = Dwelling::from_config(target_config).expect("build restore target");
+    assert_ne!(
+        restored.latest_env().zones,
+        donor.latest_env().zones,
+        "the target's different seed must make its initial conditioned zone differ"
+    );
+    for _ in 0..5 {
+        restored.step().expect("target step before restore");
+    }
+
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore run-start checkpoint");
+
+    assert_eq!(
+        restored.latest_env().current_time,
+        donor.latest_env().current_time,
+        "the no-warm-up run-start checkpoint must restore step 0's timestamp"
+    );
+    assert_eq!(
+        format!("{:?}", restored.latest_env().weather),
+        format!("{:?}", donor.latest_env().weather),
+        "the no-warm-up run-start checkpoint must restore step 0's weather"
+    );
+    assert_zones_bitwise_equal(
+        &restored.latest_env().zones,
+        &donor.latest_env().zones,
+        "the no-warm-up run-start checkpoint must restore the published initial zones",
+    );
+
+    let expected = donor.step().expect("continuous first step");
+    let actual = restored.step().expect("restored first step");
+    assert_eq!(
+        actual, expected,
+        "the no-warm-up restored run's first observable step must match the continuous run"
+    );
+    assert_zones_bitwise_equal(
+        &restored.latest_env().zones,
+        &donor.latest_env().zones,
+        "the no-warm-up restored run's first step must match the continuous run",
+    );
+    assert_eq!(
+        format!("{:?}", restored.latest_env().weather),
+        format!("{:?}", donor.latest_env().weather),
+        "the no-warm-up restored run's first-step weather must match the continuous run"
+    );
+}
+
 /// A prior-segment restore publishes one coherent snapshot to the segment's
 /// post-build equipment initialization: scheduled-space air is recomputed
 /// from the transferred zones before that callback can add equipment.
@@ -1216,12 +1288,12 @@ fn assert_resume_equals_continuous(
 ///
 /// The scenario: a boiler home runs past the fluid domain's first publish
 /// (the boiler reads the published payload from the next step on), then
-/// checkpoints. A freshly built dwelling's fluid slot has published nothing,
-/// so the resumed run's first step reads an absent payload: the restored
-/// marker must make that absence a warned, counted degradation, not a silent
-/// one. Restoring `false` in place of the decoded marker fails this test:
-/// the resumed run would treat every absence as a pre-publish one and stay
-/// silent forever.
+/// checkpoints. A restored dwelling's fluid slot has no checkpoint payload to
+/// publish, whether its target was fresh or had already stepped, so the resumed
+/// run's first step reads an absent payload: the restored marker must make that
+/// absence a warned, counted degradation, not a silent one. Restoring `false`
+/// in place of the decoded marker fails this test: the resumed run would treat
+/// every absence as a pre-publish one and stay silent forever.
 #[test]
 fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
     let bldg_dir = repo_root().join("tests/fixtures/resstock/2025.1/bldg0000002");
@@ -1296,27 +1368,35 @@ fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
     );
     let checkpoint = dwelling_a.save_checkpoint().expect("save checkpoint");
 
-    let mut resumed = Dwelling::from_config(config).expect("build resumed dwelling");
-    resumed
-        .load_checkpoint(checkpoint)
-        .expect("load checkpoint");
+    for target_steps in [0, 3] {
+        let mut resumed = Dwelling::from_config(config.clone()).expect("build resumed dwelling");
+        for _ in 0..target_steps {
+            resumed.step().expect("step restore target");
+        }
+        resumed
+            .load_checkpoint(checkpoint.clone())
+            .expect("load checkpoint");
+        assert!(
+            resumed.latest_env().domains.fluid.get().is_none(),
+            "a target that ran {target_steps} steps must not retain its later fluid payload"
+        );
 
-    // The first post-restore step: the fresh environment's fluid slot has
-    // published nothing, the restored marker is true, so the absence warns
-    // and counts.
-    resumed.step().expect("first post-restore step");
+        // The first post-restore step: the restored marker is true, so the
+        // absent fluid payload warns and counts.
+        resumed.step().expect("first post-restore step");
 
-    let warnings = resumed.take_warnings();
-    assert!(
-        warnings.len() == 1
-            && warnings[0]
-                .message
-                .contains("the fluid domain published no payload"),
-        "the resumed run must warn on the starved payload exactly once: {warnings:?}"
-    );
-    assert_eq!(
-        resumed.health().fluid_payload_absences,
-        1,
-        "the resumed run must count the starved payload in the run's health"
-    );
+        let warnings = resumed.take_warnings();
+        assert!(
+            warnings.len() == 1
+                && warnings[0]
+                    .message
+                    .contains("the fluid domain published no payload"),
+            "the resumed run must warn on the starved payload exactly once: {warnings:?}"
+        );
+        assert_eq!(
+            resumed.health().fluid_payload_absences,
+            1,
+            "the resumed run must count the starved payload in the run's health"
+        );
+    }
 }
