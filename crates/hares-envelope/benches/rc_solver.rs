@@ -117,6 +117,36 @@ fn build_state_space(net: &RCNetwork, dt: f64) -> StateSpaceModel {
     StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping).expect("state-space model")
 }
 
+/// Two one-hot outputs over distinct states, so the model classifies as the
+/// guarded `DirectOneHotZeroD` fast path.
+fn build_multi_output_state_space(net: &RCNetwork, dt: f64) -> StateSpaceModel {
+    let (a_c, b_c, _) = net.build_matrices().expect("matrix assembly");
+    let n = a_c.nrows();
+    let mapping = OutputMapping {
+        output_count: 2,
+        node_to_output: vec![(0, n - 1, 1.0), (1, n - 2, 1.0)],
+        input_to_output: vec![],
+    };
+    StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping).expect("state-space model")
+}
+
+/// Two weighted outputs over the same states, plus a feedthrough term, so the
+/// model classifies as the dense `General` path. Benchmarked against
+/// `build_multi_output_state_space` to make both output paths measurable on
+/// the same shape.
+fn build_general_state_space(net: &RCNetwork, dt: f64) -> StateSpaceModel {
+    let (a_c, b_c, _) = net.build_matrices().expect("matrix assembly");
+    let n = a_c.nrows();
+    let mapping = OutputMapping {
+        output_count: 2,
+        // Row 0 mixes two nodes and row 1 carries a feedthrough term, so no
+        // row is one-hot and `D` is nonzero.
+        node_to_output: vec![(0, n - 1, 1.0), (0, n - 2, 0.5), (1, n - 3, 0.75)],
+        input_to_output: vec![(1, 0, 0.25)],
+    };
+    StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping).expect("general state-space model")
+}
+
 fn bench_state_space_step(c: &mut Criterion) {
     let dt = 60.0; // 1-minute timestep (SI: seconds)
     let net = build_6node_network();
@@ -238,6 +268,40 @@ fn bench_full_construction(c: &mut Criterion) {
     });
 }
 
+fn bench_state_space_output(c: &mut Criterion) {
+    // The per-step output path: the guarded one-hot copy and the dense
+    // general products, on the same network shape.
+    let dt = 60.0;
+    let net = build_6node_network();
+    let one_hot = build_multi_output_state_space(&net, dt);
+    let general = build_general_state_space(&net, dt);
+
+    let x = DVector::from_element(one_hot.state_dim(), 20.0);
+    let u = DVector::from_element(one_hot.input_dim(), 5.0);
+
+    let mut group = c.benchmark_group("state_space_output");
+
+    group.bench_function("one_hot_zero_d_6node", |b| {
+        let mut y = DVector::zeros(one_hot.output_dim());
+        let mut du = DVector::zeros(one_hot.output_dim());
+        b.iter(|| {
+            one_hot.output_into(black_box(&x), black_box(&u), &mut y, &mut du);
+            black_box((&y, &du));
+        });
+    });
+
+    group.bench_function("general_6node", |b| {
+        let mut y = DVector::zeros(general.output_dim());
+        let mut du = DVector::zeros(general.output_dim());
+        b.iter(|| {
+            general.output_into(black_box(&x), black_box(&u), &mut y, &mut du);
+            black_box((&y, &du));
+        });
+    });
+
+    group.finish();
+}
+
 fn bench_coupled_step_identity(c: &mut Criterion) {
     // Measures the O(n) closed-form identity-coupled step with 1–3 diagonal
     // coupling entries (typical infiltration coupling for residential models).
@@ -270,6 +334,7 @@ criterion_group!(
     bench_discretize,
     bench_rc_network_build_matrices,
     bench_full_construction,
+    bench_state_space_output,
     bench_coupled_step_identity,
 );
 criterion_main!(benches);
