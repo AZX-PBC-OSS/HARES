@@ -450,6 +450,380 @@ fn perez_bin(epsilon: f64) -> usize {
     7
 }
 
+/// Plane-of-array irradiance for one surface orientation, without the
+/// surface identity.
+///
+/// These are exactly the four components [`SurfaceIrradiance`] carries
+/// besides `surface_id`, so a caller that evaluates one orientation can
+/// scatter the result to every surface that shares it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawPoa {
+    /// Beam component on the tilted plane [W/m²].
+    pub direct_w_m2: f64,
+    /// Sky-diffuse component on the tilted plane [W/m²].
+    pub diffuse_w_m2: f64,
+    /// Ground-reflected component on the tilted plane [W/m²].
+    pub reflected_w_m2: f64,
+    /// Angle of incidence between the beam and the surface normal (rad).
+    pub angle_of_incidence_rad: f64,
+}
+
+/// The step's sun geometry, hoisted once per step and reused across every
+/// orientation's angle-of-incidence evaluation.
+///
+/// The sine and cosine are taken from `(90 - zenith).to_radians()`, the
+/// same expression [`angle_of_incidence`] evaluates, so hoisting them out
+/// of the per-surface loop cannot change a result.
+#[derive(Clone, Copy, Debug)]
+struct SunGeometry {
+    sin_alt: f64,
+    cos_alt: f64,
+    azimuth_deg: f64,
+}
+
+/// The isotropic (Liu & Jordan 1963) sky terms for one step.
+#[derive(Clone, Copy, Debug)]
+pub struct IsotropicSkyTerms {
+    ghi: f64,
+    dni: f64,
+    dhi: f64,
+    ground_albedo: f64,
+    sun: SunGeometry,
+}
+
+/// The Perez (1990) sky terms for one step.
+///
+/// Every field is step-invariant: the horizontal irradiance, the ground
+/// albedo, the sun geometry, and the Perez brightness coefficients `f1`
+/// and `f2` plus the clamped zenith cosine `b`. The tilt sine and cosine
+/// stay in [`PrecomputedOrientation`].
+#[derive(Clone, Copy, Debug)]
+pub struct PerezSkyTerms {
+    ghi: f64,
+    dni: f64,
+    dhi: f64,
+    ground_albedo: f64,
+    sun: SunGeometry,
+    f1: f64,
+    f2: f64,
+    b: f64,
+}
+
+/// A step's sky state, built once per step and evaluated against each
+/// precomputed orientation.
+///
+/// The closed enum makes an invalid sky state unrepresentable: a step is
+/// either night (the night predicate held), the isotropic fallback (`dhi`
+/// below the Perez minimum or the sun beyond the Perez zenith limit), or
+/// the Perez anisotropic model.
+#[derive(Clone, Copy, Debug)]
+pub enum PerezStepSky {
+    /// The night predicate held: no beam, diffuse, or global irradiance.
+    Night,
+    /// The isotropic (Liu & Jordan 1963) fallback.
+    Isotropic(IsotropicSkyTerms),
+    /// The Perez (1990) anisotropic sky model.
+    Perez(PerezSkyTerms),
+}
+
+/// An orientation with its tilt trigonometry hoisted and its nighttime
+/// result precomputed.
+///
+/// Build one per unique orientation and reuse it across steps: the tilt
+/// sine and cosine and the nighttime fold do not depend on the step's sky.
+#[derive(Clone, Copy, Debug)]
+pub struct PrecomputedOrientation {
+    cos_tilt: f64,
+    sin_tilt: f64,
+    sampling: OrientationSampling,
+    night: RawPoa,
+}
+
+/// How an orientation samples the sky model.
+#[derive(Clone, Copy, Debug)]
+enum OrientationSampling {
+    /// A surface with a known azimuth: evaluate once at `azimuth_deg`.
+    SingleAzimuth { azimuth_deg: f64 },
+    /// A surface with unknown azimuth: average over uniformly spaced
+    /// azimuths.
+    Omnidirectional { num_samples: usize },
+}
+
+impl PrecomputedOrientation {
+    /// A surface with a known azimuth.
+    #[must_use]
+    pub fn single_azimuth(tilt_deg: f64, azimuth_deg: f64) -> Self {
+        let tilt_rad = tilt_deg.to_radians();
+        Self {
+            cos_tilt: libm::cos(tilt_rad),
+            sin_tilt: libm::sin(tilt_rad),
+            sampling: OrientationSampling::SingleAzimuth { azimuth_deg },
+            night: RawPoa {
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: std::f64::consts::FRAC_PI_2,
+            },
+        }
+    }
+
+    /// A surface with unknown azimuth, averaged over `num_samples`
+    /// uniformly spaced azimuths (see [`OMNI_AZIMUTH_SAMPLES`]).
+    #[must_use]
+    pub fn omnidirectional(tilt_deg: f64, num_samples: usize) -> Self {
+        let tilt_rad = tilt_deg.to_radians();
+        Self {
+            cos_tilt: libm::cos(tilt_rad),
+            sin_tilt: libm::sin(tilt_rad),
+            sampling: OrientationSampling::Omnidirectional { num_samples },
+            night: RawPoa {
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: night_aoi_rad(num_samples),
+            },
+        }
+    }
+}
+
+/// The nighttime angle of incidence for an omnidirectional orientation:
+/// the sample fold's own accumulation of `FRAC_PI_2`, then its `inv_n`
+/// scale, reproduced exactly so sample counts other than 12 stay
+/// bit-identical.
+fn night_aoi_rad(num_samples: usize) -> f64 {
+    let n = num_samples.max(1);
+    let mut sum = 0.0_f64;
+    for _ in 0..n {
+        sum += std::f64::consts::FRAC_PI_2;
+    }
+    sum * (1.0 / (n as f64))
+}
+
+impl PerezStepSky {
+    /// Builds a step's sky state.
+    ///
+    /// `i0` is the extraterrestrial normal irradiance [W/m²], supplied by
+    /// the caller so a caller that caches it per day of year does not
+    /// re-evaluate [`extraterrestrial_irradiance`] per step. Pass
+    /// `extraterrestrial_irradiance(day_of_year)` when there is no cache.
+    ///
+    /// The branch order and expressions match the pre-hoist scalar path:
+    /// nighttime first, then the isotropic fallback, then the Perez terms.
+    #[must_use]
+    pub fn new(
+        sky: SkyIrradiance,
+        solar_zenith_deg: f64,
+        solar_azimuth_deg: f64,
+        ground_albedo: f64,
+        i0: f64,
+        elevation_m: f64,
+    ) -> Self {
+        let SkyIrradiance { ghi, dni, dhi } = sky;
+        if ghi <= 0.0 && dni <= 0.0 && dhi <= 0.0 {
+            return Self::Night;
+        }
+        let solar_alt_deg = 90.0 - solar_zenith_deg;
+        let sun = SunGeometry {
+            sin_alt: libm::sin(solar_alt_deg.to_radians()),
+            cos_alt: libm::cos(solar_alt_deg.to_radians()),
+            azimuth_deg: solar_azimuth_deg,
+        };
+        if dhi < PEREZ_MIN_DHI || solar_zenith_deg > PEREZ_ZENITH_LIMIT_DEG {
+            return Self::Isotropic(IsotropicSkyTerms {
+                ghi,
+                dni,
+                dhi,
+                ground_albedo,
+                sun,
+            });
+        }
+        let zenith_rad = solar_zenith_deg.to_radians();
+        let am = perez_airmass(solar_zenith_deg, elevation_m);
+        let zenith_rad_cubed = zenith_rad * zenith_rad * zenith_rad;
+        let epsilon = ((dhi + dni) / dhi + PEREZ_KAPPA * zenith_rad_cubed)
+            / (1.0 + PEREZ_KAPPA * zenith_rad_cubed);
+        let delta = dhi * am / i0;
+        let bin = perez_bin(epsilon);
+        let c = &PEREZ_COEFFICIENTS[bin];
+        let f1 = (c[0] + c[1] * delta + c[2] * zenith_rad).max(0.0);
+        let f2 = c[3] + c[4] * delta + c[5] * zenith_rad;
+        let b = libm::cos(zenith_rad).max(COS_85_DEG);
+        Self::Perez(PerezSkyTerms {
+            ghi,
+            dni,
+            dhi,
+            ground_albedo,
+            sun,
+            f1,
+            f2,
+            b,
+        })
+    }
+
+    /// Evaluates the step's sky against one precomputed orientation.
+    #[must_use]
+    pub fn evaluate(&self, orientation: &PrecomputedOrientation) -> RawPoa {
+        let factors = match self {
+            Self::Night => return orientation.night,
+            Self::Isotropic(terms) => terms.factors(orientation),
+            Self::Perez(terms) => terms.factors(orientation),
+        };
+        match orientation.sampling {
+            OrientationSampling::SingleAzimuth { azimuth_deg } => factors.sample(azimuth_deg),
+            OrientationSampling::Omnidirectional { num_samples } => {
+                average_samples(num_samples, |azimuth_deg| factors.sample(azimuth_deg))
+            }
+        }
+    }
+}
+
+impl IsotropicSkyTerms {
+    /// Reduces the step's isotropic sky to the orientation's tilt factors.
+    fn factors(&self, orientation: &PrecomputedOrientation) -> OrientationFactors {
+        let cos_tilt = orientation.cos_tilt;
+        OrientationFactors {
+            sun: self.sun,
+            cos_tilt,
+            sin_tilt: orientation.sin_tilt,
+            direct_dni: self.dni,
+            reflected: reflected_component(self.ghi, self.ground_albedo, cos_tilt),
+            model: DiffuseModel::Isotropic {
+                diffuse: (self.dhi * (1.0 + cos_tilt) * ISOTROPIC_VIEW_FACTOR).max(0.0),
+            },
+        }
+    }
+}
+
+impl PerezSkyTerms {
+    /// Reduces the step's Perez sky to the orientation's tilt factors.
+    fn factors(&self, orientation: &PrecomputedOrientation) -> OrientationFactors {
+        let cos_tilt = orientation.cos_tilt;
+        OrientationFactors {
+            sun: self.sun,
+            cos_tilt,
+            sin_tilt: orientation.sin_tilt,
+            direct_dni: self.dni,
+            reflected: reflected_component(self.ghi, self.ground_albedo, cos_tilt),
+            model: DiffuseModel::Perez {
+                dhi: self.dhi,
+                term_iso: (1.0 - self.f1) * (1.0 + cos_tilt) * ISOTROPIC_VIEW_FACTOR,
+                f1: self.f1,
+                b: self.b,
+                term_hz: self.f2 * orientation.sin_tilt,
+            },
+        }
+    }
+}
+
+/// The step's irradiance factors after the orientation's tilt is applied.
+///
+/// Computed once per (step, orientation) so the omnidirectional sample
+/// loop reuses the azimuth-invariant terms.
+#[derive(Clone, Copy)]
+struct OrientationFactors {
+    sun: SunGeometry,
+    cos_tilt: f64,
+    sin_tilt: f64,
+    direct_dni: f64,
+    reflected: f64,
+    model: DiffuseModel,
+}
+
+/// The azimuth-invariant diffuse coefficients of one step's sky model.
+#[derive(Clone, Copy)]
+enum DiffuseModel {
+    Isotropic {
+        diffuse: f64,
+    },
+    Perez {
+        dhi: f64,
+        term_iso: f64,
+        f1: f64,
+        b: f64,
+        term_hz: f64,
+    },
+}
+
+impl OrientationFactors {
+    /// One azimuth sample of the step's sky on this orientation.
+    fn sample(&self, azimuth_deg: f64) -> RawPoa {
+        let aoi_rad = self.angle_of_incidence_rad(azimuth_deg);
+        let cos_aoi = libm::cos(aoi_rad);
+        let diffuse = match self.model {
+            DiffuseModel::Isotropic { diffuse } => diffuse,
+            DiffuseModel::Perez {
+                dhi,
+                term_iso,
+                f1,
+                b,
+                term_hz,
+            } => {
+                let a = cos_aoi.max(0.0);
+                (dhi * (term_iso + f1 * a / b + term_hz)).max(0.0)
+            }
+        };
+        RawPoa {
+            direct_w_m2: (self.direct_dni * cos_aoi).max(0.0),
+            diffuse_w_m2: diffuse,
+            reflected_w_m2: self.reflected,
+            angle_of_incidence_rad: aoi_rad,
+        }
+    }
+
+    /// The angle of incidence [rad] at one azimuth, through the same
+    /// `.to_degrees().to_radians()` round trip [`angle_of_incidence`]
+    /// applies.
+    fn angle_of_incidence_rad(&self, azimuth_deg: f64) -> f64 {
+        let az_delta = (self.sun.azimuth_deg - azimuth_deg).to_radians();
+        let cos_aoi = (self.sun.sin_alt * self.cos_tilt
+            + self.sun.cos_alt * self.sin_tilt * libm::cos(az_delta))
+        .clamp(-1.0, 1.0);
+        libm::acos(cos_aoi).to_degrees().to_radians()
+    }
+}
+
+/// The ground-reflected component, clamped, for one orientation.
+fn reflected_component(ghi: f64, ground_albedo: f64, cos_tilt: f64) -> f64 {
+    (ghi * ground_albedo * (1.0 - cos_tilt) * ISOTROPIC_VIEW_FACTOR).max(0.0)
+}
+
+/// Averages one orientation's samples over `num_samples` uniformly spaced
+/// azimuths, preserving the exact accumulation order and final `inv_n`
+/// scaling of the pre-hoist omnidirectional path.
+fn average_samples(num_samples: usize, mut sample: impl FnMut(f64) -> RawPoa) -> RawPoa {
+    let n = num_samples.max(1);
+    let mut sum_direct = 0.0_f64;
+    let mut sum_diffuse = 0.0_f64;
+    let mut sum_reflected = 0.0_f64;
+    let mut sum_aoi = 0.0_f64;
+    for i in 0..n {
+        let azimuth_deg = (i as f64) * 360.0 / (n as f64);
+        let raw = sample(azimuth_deg);
+        sum_direct += raw.direct_w_m2;
+        sum_diffuse += raw.diffuse_w_m2;
+        sum_reflected += raw.reflected_w_m2;
+        sum_aoi += raw.angle_of_incidence_rad;
+    }
+    let inv_n = 1.0 / (n as f64);
+    RawPoa {
+        direct_w_m2: sum_direct * inv_n,
+        diffuse_w_m2: sum_diffuse * inv_n,
+        reflected_w_m2: sum_reflected * inv_n,
+        angle_of_incidence_rad: sum_aoi * inv_n,
+    }
+}
+
+/// Attaches a surface identity to a precomputed plane-of-array result.
+fn into_surface_irradiance(surface_id: u32, poa: RawPoa) -> SurfaceIrradiance {
+    SurfaceIrradiance {
+        surface_id,
+        direct_w_m2: poa.direct_w_m2,
+        diffuse_w_m2: poa.diffuse_w_m2,
+        reflected_w_m2: poa.reflected_w_m2,
+        angle_of_incidence_rad: poa.angle_of_incidence_rad,
+    }
+}
+
 /// Number of uniformly-spaced azimuth samples for omnidirectional
 /// irradiance averaging.  12 samples (every 30°) provides convergence
 /// within 0.5% of the analytical cos-weighted mean for direct beam on
@@ -465,10 +839,11 @@ pub const OMNI_AZIMUTH_SAMPLES: usize = 12;
 
 /// Omnidirectional Perez irradiance for surfaces with unknown azimuth.
 ///
-/// Samples the Perez tilted irradiance model at [`OMNI_AZIMUTH_SAMPLES`]
-/// uniformly-spaced azimuth angles (0°, 30°, …, 330°) and returns
-/// the arithmetic mean of all components. This avoids south-facing bias
-/// when a wall or roof has no known orientation in the HPXML input.
+/// Samples the Perez tilted irradiance model at `num_samples` uniformly
+/// spaced azimuth angles and returns the arithmetic mean of all components.
+/// The standard count is [`OMNI_AZIMUTH_SAMPLES`] (0°, 30°, …, 330°); a zero
+/// count is treated as one. Averaging avoids south-facing bias when a wall
+/// or roof has no known orientation in the HPXML input.
 ///
 /// For vertical walls the analytical cos-weighted mean of DNI is
 /// `DNI / π ≈ 0.318·DNI`; N=12 sampling converges within 0.5%.
@@ -488,39 +863,16 @@ pub fn omni_directional_irradiance(
     num_samples: usize,
     elevation_m: f64,
 ) -> SurfaceIrradiance {
-    let n = num_samples.max(1);
-    let mut sum_direct = 0.0_f64;
-    let mut sum_diffuse = 0.0_f64;
-    let mut sum_reflected = 0.0_f64;
-    let mut sum_aoi = 0.0_f64;
-
-    for i in 0..n {
-        let sample_azimuth = (i as f64) * 360.0 / (n as f64);
-        let irr = perez_tilted_irradiance(
-            surface_id,
-            sky,
-            sun,
-            SurfaceOrientation {
-                tilt_deg: surface_tilt_deg,
-                azimuth_deg: sample_azimuth,
-            },
-            ground_albedo,
-            elevation_m,
-        );
-        sum_direct += irr.direct_w_m2;
-        sum_diffuse += irr.diffuse_w_m2;
-        sum_reflected += irr.reflected_w_m2;
-        sum_aoi += irr.angle_of_incidence_rad;
-    }
-
-    let inv_n = 1.0 / (n as f64);
-    SurfaceIrradiance {
-        surface_id,
-        direct_w_m2: sum_direct * inv_n,
-        diffuse_w_m2: sum_diffuse * inv_n,
-        reflected_w_m2: sum_reflected * inv_n,
-        angle_of_incidence_rad: sum_aoi * inv_n,
-    }
+    let step = PerezStepSky::new(
+        sky,
+        sun.zenith_deg,
+        sun.azimuth_deg,
+        ground_albedo,
+        extraterrestrial_irradiance(sun.day_of_year),
+        elevation_m,
+    );
+    let orientation = PrecomputedOrientation::omnidirectional(surface_tilt_deg, num_samples);
+    into_surface_irradiance(surface_id, step.evaluate(&orientation))
 }
 
 /// Horizontal sky irradiance components [W/m²] for the tilted-irradiance
@@ -570,103 +922,23 @@ pub fn perez_tilted_irradiance(
     ground_albedo: f64,
     elevation_m: f64,
 ) -> SurfaceIrradiance {
-    let SkyIrradiance { ghi, dni, dhi } = sky;
-    let SunPosition {
-        zenith_deg: solar_zenith_deg,
-        azimuth_deg: solar_azimuth_deg,
-        day_of_year,
-    } = sun;
-    let SurfaceOrientation {
-        tilt_deg: surface_tilt_deg,
-        azimuth_deg: surface_azimuth_deg,
-    } = surface;
-    // Nighttime: all components zero
-    if ghi <= 0.0 && dni <= 0.0 && dhi <= 0.0 {
-        return SurfaceIrradiance {
-            surface_id,
-            direct_w_m2: 0.0,
-            diffuse_w_m2: 0.0,
-            reflected_w_m2: 0.0,
-            angle_of_incidence_rad: std::f64::consts::FRAC_PI_2,
-        };
-    }
-
-    let solar_alt_deg = 90.0 - solar_zenith_deg;
-    let aoi = angle_of_incidence(
-        surface_tilt_deg,
-        surface_azimuth_deg,
-        solar_alt_deg,
-        solar_azimuth_deg,
+    let step = PerezStepSky::new(
+        sky,
+        sun.zenith_deg,
+        sun.azimuth_deg,
+        ground_albedo,
+        extraterrestrial_irradiance(sun.day_of_year),
+        elevation_m,
     );
-
-    // Fall back to isotropic when Perez is undefined
-    if dhi < PEREZ_MIN_DHI || solar_zenith_deg > PEREZ_ZENITH_LIMIT_DEG {
-        return isotropic_tilted_irradiance(
-            surface_id,
-            ghi,
-            dni,
-            dhi,
-            aoi,
-            surface_tilt_deg,
-            ground_albedo,
-        );
-    }
-
-    let zenith_rad = solar_zenith_deg.to_radians();
-    let tilt_rad = surface_tilt_deg.to_radians();
-    let aoi_rad = aoi.to_radians();
-
-    // Extraterrestrial irradiance and airmass.
-    // Uses EnergyPlus SolarShading.cc:2718-2727 (AnisoSkyViewFactors)
-    // piecewise formula for Perez brightness coefficient — NOT Kasten-Young.
-    let i0 = extraterrestrial_irradiance(day_of_year);
-    let am = perez_airmass(solar_zenith_deg, elevation_m);
-
-    // Sky clearness epsilon
-    let zenith_rad_cubed = zenith_rad * zenith_rad * zenith_rad;
-    let epsilon = ((dhi + dni) / dhi + PEREZ_KAPPA * zenith_rad_cubed)
-        / (1.0 + PEREZ_KAPPA * zenith_rad_cubed);
-
-    // Sky brightness delta
-    let delta = dhi * am / i0;
-
-    // Perez coefficients
-    let bin = perez_bin(epsilon);
-    let c = &PEREZ_COEFFICIENTS[bin];
-    let f1 = (c[0] + c[1] * delta + c[2] * zenith_rad).max(0.0);
-    let f2 = c[3] + c[4] * delta + c[5] * zenith_rad;
-
-    // Geometric factors
-    let a = libm::cos(aoi_rad).max(0.0);
-    let b = libm::cos(zenith_rad).max(COS_85_DEG);
-
-    // Diffuse on tilted surface (Perez decomposition)
-    let diffuse = (dhi
-        * ((1.0 - f1) * (1.0 + libm::cos(tilt_rad)) * ISOTROPIC_VIEW_FACTOR
-            + f1 * a / b
-            + f2 * libm::sin(tilt_rad)))
-    .max(0.0);
-
-    // Direct on tilted surface
-    let direct = (dni * libm::cos(aoi_rad)).max(0.0);
-
-    // Ground-reflected (same as isotropic)
-    let reflected =
-        (ghi * ground_albedo * (1.0 - libm::cos(tilt_rad)) * ISOTROPIC_VIEW_FACTOR).max(0.0);
-
-    SurfaceIrradiance {
-        surface_id,
-        direct_w_m2: direct,
-        diffuse_w_m2: diffuse,
-        reflected_w_m2: reflected,
-        angle_of_incidence_rad: aoi_rad,
-    }
+    let orientation = PrecomputedOrientation::single_azimuth(surface.tilt_deg, surface.azimuth_deg);
+    into_surface_irradiance(surface_id, step.evaluate(&orientation))
 }
 
 /// Isotropic (Liu & Jordan 1963) diffuse sky model.
 ///
-/// Retained for fallback and testing. The primary Perez API is
-/// [`perez_tilted_irradiance`].
+/// The public isotropic entry point. [`perez_tilted_irradiance`] evaluates
+/// the same model through its hoisted isotropic fallback path, and this
+/// function is that path's reference implementation.
 pub fn isotropic_tilted_irradiance(
     surface_id: u32,
     ghi: f64,
@@ -3066,5 +3338,334 @@ mod tests {
                  1/U - r_int - r_ext = {r_glass_expected:.12e}, diff={diff:.3e}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hoisted terms-driven core: differential oracle
+    //
+    // The hoisted `PerezStepSky` / `PrecomputedOrientation` core must
+    // reproduce the pre-hoist scalar path bit for bit. The oracle below is
+    // that scalar path verbatim: it recomputes every step term per surface
+    // call with no hoisting, so any drift the hoist introduces shows as a
+    // `.to_bits()` difference on one of the four output fields.
+    // -----------------------------------------------------------------------
+
+    /// The pre-hoist scalar implementation of [`perez_tilted_irradiance`],
+    /// kept as the differential oracle.
+    fn legacy_perez_tilted_irradiance(
+        surface_id: u32,
+        sky: SkyIrradiance,
+        sun: SunPosition,
+        surface: SurfaceOrientation,
+        ground_albedo: f64,
+        elevation_m: f64,
+    ) -> SurfaceIrradiance {
+        let SkyIrradiance { ghi, dni, dhi } = sky;
+        let SunPosition {
+            zenith_deg: solar_zenith_deg,
+            azimuth_deg: solar_azimuth_deg,
+            day_of_year,
+        } = sun;
+        let SurfaceOrientation {
+            tilt_deg: surface_tilt_deg,
+            azimuth_deg: surface_azimuth_deg,
+        } = surface;
+        if ghi <= 0.0 && dni <= 0.0 && dhi <= 0.0 {
+            return SurfaceIrradiance {
+                surface_id,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: std::f64::consts::FRAC_PI_2,
+            };
+        }
+        let solar_alt_deg = 90.0 - solar_zenith_deg;
+        let aoi = angle_of_incidence(
+            surface_tilt_deg,
+            surface_azimuth_deg,
+            solar_alt_deg,
+            solar_azimuth_deg,
+        );
+        if dhi < PEREZ_MIN_DHI || solar_zenith_deg > PEREZ_ZENITH_LIMIT_DEG {
+            return isotropic_tilted_irradiance(
+                surface_id,
+                ghi,
+                dni,
+                dhi,
+                aoi,
+                surface_tilt_deg,
+                ground_albedo,
+            );
+        }
+        let zenith_rad = solar_zenith_deg.to_radians();
+        let tilt_rad = surface_tilt_deg.to_radians();
+        let aoi_rad = aoi.to_radians();
+        let i0 = extraterrestrial_irradiance(day_of_year);
+        let am = perez_airmass(solar_zenith_deg, elevation_m);
+        let zenith_rad_cubed = zenith_rad * zenith_rad * zenith_rad;
+        let epsilon = ((dhi + dni) / dhi + PEREZ_KAPPA * zenith_rad_cubed)
+            / (1.0 + PEREZ_KAPPA * zenith_rad_cubed);
+        let delta = dhi * am / i0;
+        let bin = perez_bin(epsilon);
+        let c = &PEREZ_COEFFICIENTS[bin];
+        let f1 = (c[0] + c[1] * delta + c[2] * zenith_rad).max(0.0);
+        let f2 = c[3] + c[4] * delta + c[5] * zenith_rad;
+        let a = libm::cos(aoi_rad).max(0.0);
+        let b = libm::cos(zenith_rad).max(COS_85_DEG);
+        let diffuse = (dhi
+            * ((1.0 - f1) * (1.0 + libm::cos(tilt_rad)) * ISOTROPIC_VIEW_FACTOR
+                + f1 * a / b
+                + f2 * libm::sin(tilt_rad)))
+        .max(0.0);
+        let direct = (dni * libm::cos(aoi_rad)).max(0.0);
+        let reflected =
+            (ghi * ground_albedo * (1.0 - libm::cos(tilt_rad)) * ISOTROPIC_VIEW_FACTOR).max(0.0);
+        SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: direct,
+            diffuse_w_m2: diffuse,
+            reflected_w_m2: reflected,
+            angle_of_incidence_rad: aoi_rad,
+        }
+    }
+
+    /// The pre-hoist scalar implementation of
+    /// [`omni_directional_irradiance`], kept as the differential oracle.
+    fn legacy_omni_directional_irradiance(
+        surface_id: u32,
+        sky: SkyIrradiance,
+        sun: SunPosition,
+        surface_tilt_deg: f64,
+        ground_albedo: f64,
+        num_samples: usize,
+        elevation_m: f64,
+    ) -> SurfaceIrradiance {
+        let n = num_samples.max(1);
+        let mut sum_direct = 0.0_f64;
+        let mut sum_diffuse = 0.0_f64;
+        let mut sum_reflected = 0.0_f64;
+        let mut sum_aoi = 0.0_f64;
+        for i in 0..n {
+            let sample_azimuth = (i as f64) * 360.0 / (n as f64);
+            let irr = legacy_perez_tilted_irradiance(
+                surface_id,
+                sky,
+                sun,
+                SurfaceOrientation {
+                    tilt_deg: surface_tilt_deg,
+                    azimuth_deg: sample_azimuth,
+                },
+                ground_albedo,
+                elevation_m,
+            );
+            sum_direct += irr.direct_w_m2;
+            sum_diffuse += irr.diffuse_w_m2;
+            sum_reflected += irr.reflected_w_m2;
+            sum_aoi += irr.angle_of_incidence_rad;
+        }
+        let inv_n = 1.0 / (n as f64);
+        SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: sum_direct * inv_n,
+            diffuse_w_m2: sum_diffuse * inv_n,
+            reflected_w_m2: sum_reflected * inv_n,
+            angle_of_incidence_rad: sum_aoi * inv_n,
+        }
+    }
+
+    #[track_caller]
+    fn assert_surface_bits_eq(
+        actual: &SurfaceIrradiance,
+        expected: &SurfaceIrradiance,
+        label: &str,
+    ) {
+        assert_eq!(
+            actual.surface_id, expected.surface_id,
+            "surface_id: {label}"
+        );
+        for (name, a, e) in [
+            ("direct", actual.direct_w_m2, expected.direct_w_m2),
+            ("diffuse", actual.diffuse_w_m2, expected.diffuse_w_m2),
+            ("reflected", actual.reflected_w_m2, expected.reflected_w_m2),
+            (
+                "aoi",
+                actual.angle_of_incidence_rad,
+                expected.angle_of_incidence_rad,
+            ),
+        ] {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{name}: {label} (actual={a}, expected={e})"
+            );
+        }
+    }
+
+    #[test]
+    fn terms_driven_core_honors_caller_supplied_i0() {
+        let sky = sky(500.0, 400.0, 100.0);
+        for day_of_year in [1, 80, 172, 355] {
+            let sun = sun(45.0, 180.0, day_of_year);
+            let step = PerezStepSky::new(
+                sky,
+                sun.zenith_deg,
+                sun.azimuth_deg,
+                0.2,
+                extraterrestrial_irradiance(day_of_year),
+                120.0,
+            );
+
+            let single = PrecomputedOrientation::single_azimuth(30.0, 90.0);
+            let actual = into_surface_irradiance(11, step.evaluate(&single));
+            let expected =
+                legacy_perez_tilted_irradiance(11, sky, sun, orient(30.0, 90.0), 0.2, 120.0);
+            assert_surface_bits_eq(&actual, &expected, "single azimuth with supplied i0");
+
+            let omni = PrecomputedOrientation::omnidirectional(90.0, 13);
+            let actual = into_surface_irradiance(11, step.evaluate(&omni));
+            let expected = legacy_omni_directional_irradiance(11, sky, sun, 90.0, 0.2, 13, 120.0);
+            assert_surface_bits_eq(&actual, &expected, "omnidirectional with supplied i0");
+        }
+    }
+
+    /// Sky inputs spanning night (including signed zero), the Perez minimum,
+    /// every epsilon bin, and non-finite values.
+    const DIFFERENTIAL_SKIES: &[(f64, f64, f64)] = &[
+        (0.0, 0.0, 0.0),
+        (-0.0, -0.0, -0.0),
+        (-0.0, 0.0, 0.0),
+        (0.0, -0.0, 0.0),
+        (0.0, 0.0, -0.0),
+        (500.0, 400.0, 1.0),
+        (500.0, 400.0, 0.5),
+        (0.0, 400.0, 0.0),
+        (-0.0, 400.0, 0.0),
+        (500.0, 0.0, 100.0),
+        (500.0, 10.0, 100.0),
+        (500.0, 30.0, 100.0),
+        (500.0, 50.0, 100.0),
+        (500.0, 80.0, 100.0),
+        (500.0, 150.0, 100.0),
+        (500.0, 300.0, 100.0),
+        (500.0, 600.0, 100.0),
+        (500.0, 1000.0, 100.0),
+        (f64::NAN, 400.0, 100.0),
+        (500.0, f64::NAN, 100.0),
+        (500.0, 400.0, f64::NAN),
+        (f64::INFINITY, 400.0, 100.0),
+        (500.0, f64::INFINITY, 100.0),
+        (500.0, 400.0, f64::INFINITY),
+        (f64::NEG_INFINITY, 400.0, 100.0),
+    ];
+
+    /// Sun inputs spanning the airmass branch boundary at 75 degrees, the
+    /// Perez zenith limit at 87 degrees, the isotropic fallback above it,
+    /// and non-finite angles.
+    const DIFFERENTIAL_SUNS: &[(f64, f64, u32)] = &[
+        (0.0, 0.0, 1),
+        (30.0, 180.0, 172),
+        (45.0, 180.0, 172),
+        (75.0, 180.0, 80),
+        (87.0, 180.0, 80),
+        (88.0, 180.0, 80),
+        (f64::NAN, 180.0, 172),
+        (30.0, f64::NAN, 172),
+    ];
+
+    /// Single-azimuth orientations spanning horizontal, tilted, vertical,
+    /// opposing azimuths, and non-finite angles.
+    const DIFFERENTIAL_ORIENTATIONS: &[(f64, f64)] = &[
+        (0.0, 0.0),
+        (30.0, 180.0),
+        (45.0, 90.0),
+        (90.0, 0.0),
+        (90.0, 180.0),
+        (90.0, 270.0),
+        (f64::NAN, 180.0),
+        (30.0, f64::NAN),
+    ];
+
+    /// Omnidirectional tilts, spanning the horizontal and vertical limits.
+    const DIFFERENTIAL_OMNI_TILTS: &[f64] = &[0.0, 30.0, 45.0, 90.0, 135.0, f64::NAN];
+
+    /// Sample counts including the night fold's non-12 cases.
+    const DIFFERENTIAL_OMNI_SAMPLES: &[usize] = &[0, 1, 2, 12, 13, 36];
+
+    #[test]
+    fn hoisted_single_azimuth_matches_legacy_scalar_oracle() {
+        for (s, &(ghi, dni, dhi)) in DIFFERENTIAL_SKIES.iter().enumerate() {
+            for (u, &(zenith, azimuth, doy)) in DIFFERENTIAL_SUNS.iter().enumerate() {
+                for (o, &(tilt, surf_az)) in DIFFERENTIAL_ORIENTATIONS.iter().enumerate() {
+                    let sky = sky(ghi, dni, dhi);
+                    let sun = sun(zenith, azimuth, doy);
+                    let surface = orient(tilt, surf_az);
+                    let actual = perez_tilted_irradiance(11, sky, sun, surface, 0.2, 120.0);
+                    let expected =
+                        legacy_perez_tilted_irradiance(11, sky, sun, surface, 0.2, 120.0);
+                    assert_surface_bits_eq(
+                        &actual,
+                        &expected,
+                        &format!("sky[{s}] sun[{u}] orient[{o}]"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hoisted_omnidirectional_matches_legacy_scalar_oracle() {
+        for (n_idx, &num_samples) in DIFFERENTIAL_OMNI_SAMPLES.iter().enumerate() {
+            for (s, &(ghi, dni, dhi)) in DIFFERENTIAL_SKIES.iter().enumerate() {
+                for (u, &(zenith, azimuth, doy)) in DIFFERENTIAL_SUNS.iter().enumerate() {
+                    for (t_idx, &tilt) in DIFFERENTIAL_OMNI_TILTS.iter().enumerate() {
+                        let sky = sky(ghi, dni, dhi);
+                        let sun = sun(zenith, azimuth, doy);
+                        let actual = omni_directional_irradiance(
+                            11,
+                            sky,
+                            sun,
+                            tilt,
+                            0.2,
+                            num_samples,
+                            120.0,
+                        );
+                        let expected = legacy_omni_directional_irradiance(
+                            11,
+                            sky,
+                            sun,
+                            tilt,
+                            0.2,
+                            num_samples,
+                            120.0,
+                        );
+                        assert_surface_bits_eq(
+                            &actual,
+                            &expected,
+                            &format!("n[{n_idx}]={num_samples} sky[{s}] sun[{u}] tilt[{t_idx}]"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn differential_matrix_covers_every_epsilon_bin() {
+        let dhi = 100.0;
+        let zenith_rad = 45.0_f64.to_radians();
+        let zenith_rad_cubed = zenith_rad * zenith_rad * zenith_rad;
+        let mut seen = [false; 8];
+        for &(_, dni, sky_dhi) in DIFFERENTIAL_SKIES {
+            if sky_dhi != dhi {
+                continue;
+            }
+            let epsilon = ((dhi + dni) / dhi + PEREZ_KAPPA * zenith_rad_cubed)
+                / (1.0 + PEREZ_KAPPA * zenith_rad_cubed);
+            seen[perez_bin(epsilon)] = true;
+        }
+        assert_eq!(
+            seen, [true; 8],
+            "differential matrix must exercise every Perez epsilon bin"
+        );
     }
 }
