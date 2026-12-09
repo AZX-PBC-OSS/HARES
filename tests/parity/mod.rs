@@ -1296,6 +1296,16 @@ fn dwelling_overrides(
     }
 }
 
+fn copy_kept_output(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::copy(src, dst).map(|_| ()).map_err(|err| {
+        format!(
+            "PARITY_KEEP_OUTPUT could not copy '{}' to '{}': {err}",
+            src.display(),
+            dst.display()
+        )
+    })
+}
+
 fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, String> {
     let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
         format!(
@@ -1409,11 +1419,13 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
 
     let checks = compare_metrics(&actual_columns, &reference_columns, &fixture.id);
 
-    // TEMP TRIAGE: keep the harness's HARES output for inspection.
+    // Keep the harness's HARES output for inspection and for the paired
+    // baseline-vs-candidate bitwise comparison. A failed copy must fail the
+    // run rather than log a path that was never written.
     if let Some(keep) = std::env::var_os("PARITY_KEEP_OUTPUT") {
         let dst = Path::new(&keep).join(format!("hares-{}.parquet", fixture.id));
         if let Some(src) = timeseries_path.as_deref().or(Some(csv_path.as_path())) {
-            let _ = fs::copy(src, &dst);
+            copy_kept_output(src, &dst)?;
             eprintln!("[parity] kept {}", dst.display());
         }
     }
@@ -1804,6 +1816,50 @@ fn count_mode_cycles(series: &[f64]) -> u64 {
 fn integrate_kw_series(series: &[f64]) -> f64 {
     const MINUTE_STEP_HOURS: f64 = 1.0 / 60.0;
     series.iter().sum::<f64>() * MINUTE_STEP_HOURS
+}
+
+#[cfg(test)]
+mod kept_output_tests {
+    use std::fs;
+
+    use super::copy_kept_output;
+
+    #[test]
+    fn missing_destination_directory_fails_with_both_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("actual.parquet");
+        let dst = dir.path().join("missing").join("kept.parquet");
+        fs::write(&src, b"parquet bytes").expect("source output");
+
+        let err = copy_kept_output(&src, &dst)
+            .expect_err("a missing destination directory must fail the capture");
+
+        assert!(
+            err.contains("PARITY_KEEP_OUTPUT could not copy"),
+            "the failure must identify the capture operation, got: {err}"
+        );
+        assert!(
+            err.contains(&src.display().to_string()) && err.contains(&dst.display().to_string()),
+            "the failure must name both paths, got: {err}"
+        );
+        assert!(
+            !dst.exists(),
+            "a failed capture must not leave a destination file"
+        );
+    }
+
+    #[test]
+    fn successful_capture_preserves_the_output_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("actual.parquet");
+        let dst = dir.path().join("kept.parquet");
+        let bytes = [0, 1, 2, 127, 128, 254, 255];
+        fs::write(&src, bytes).expect("source output");
+
+        copy_kept_output(&src, &dst).expect("the capture directory exists");
+
+        assert_eq!(fs::read(&dst).expect("kept output"), bytes);
+    }
 }
 
 #[cfg(test)]
