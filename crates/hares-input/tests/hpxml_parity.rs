@@ -187,6 +187,10 @@ fn init_equipment(spec: &hares_input::EquipmentSpec, env: &EnvironmentState) -> 
     init_config(&spec.name, cfg, env)
 }
 
+fn curve_coefficients(raw: Option<&str>, context: &str) -> Vec<f64> {
+    serde_json::from_str(raw.expect(context)).expect("curve coefficient list parses")
+}
+
 // ---------------------------------------------------------------------------
 // Test: CompressorType=variable speed → number_of_speeds=4
 //
@@ -790,7 +794,7 @@ fn cop_rated_gshp_heater_collapses_and_initializes() {
 
 /// A mini-split whose heater and cooler both miss their CSV efficiency kind
 /// keep their four-speed variable-speed fallbacks (no fabricated stage table)
-/// and initialize cleanly on both axes.
+/// and shipped MSHP curves, and initialize cleanly on both axes.
 #[test]
 fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
     let xml = minimal_xml(
@@ -813,7 +817,7 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
             warnings.iter().any(|warning| {
                 warning.source.as_ref() == "hpxml"
                     && warning.message.contains(equipment_name)
-                    && warning.message.contains("available efficiency kinds:")
+                    && warning.message.contains("available kinds:")
             }),
             "the public entry point returns the {equipment_name} miss: {warnings:?}"
         );
@@ -832,6 +836,17 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
         .expect("HeatPumpHeaterConfig");
     assert_eq!(heater.common.number_of_speeds, 4);
     assert_eq!(heater.common.stage_heating_capacities_w, None);
+    let heater_curves = curve_coefficients(
+        heater.common.capacity_biquadratic_coeffs.as_deref(),
+        "the degraded four-speed heater keeps its MSHP curves",
+    );
+    assert_eq!(heater_curves[0], 1.002928121);
+    let heater_plr = curve_coefficients(
+        heater.common.eir_plr_coefficients.as_deref(),
+        "the degraded four-speed heater keeps its per-stage PLR curves",
+    );
+    assert_eq!(heater_plr.len(), 12);
+    assert_eq!(heater_plr[..3], [-0.169542039, 1.167269914, 0.0]);
     init_equipment(heater_spec, &env);
 
     let cooler_spec = specs
@@ -846,7 +861,171 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
         .expect("HeatPumpCoolerConfig");
     assert_eq!(cooler.common.number_of_speeds, 4);
     assert_eq!(cooler.common.stage_cooling_capacities_w, None);
+    let cooler_curves = curve_coefficients(
+        cooler.common.capacity_biquadratic_coeffs.as_deref(),
+        "the degraded four-speed cooler keeps its MSHP curves",
+    );
+    assert_eq!(cooler_curves.len(), 24);
+    assert_eq!(
+        cooler_curves[..6],
+        [
+            1.008993522,
+            0.006512749,
+            0.0,
+            0.003917566,
+            -0.000222647,
+            0.0
+        ]
+    );
+    let cooler_plr = curve_coefficients(
+        cooler.common.eir_plr_coefficients.as_deref(),
+        "the degraded four-speed cooler keeps its per-stage PLR curves",
+    );
+    assert_eq!(cooler_plr.len(), 12);
+    assert_eq!(cooler_plr[..3], [0.100754583, -0.131544809, 1.030916234]);
     init_equipment(cooler_spec, &env);
+}
+
+/// Shipped single-, two-, and default four-speed mini-split tables and curves
+/// initialize and execute through the same resolver and registry production uses.
+#[test]
+fn mini_split_stage_counts_initialize_and_step_with_shipped_curves() {
+    for compressor in [Some("single stage"), Some("two stage"), None] {
+        let declaration = compressor
+            .map(|value| format!("<CompressorType>{value}</CompressorType>"))
+            .unwrap_or_default();
+        let xml = minimal_xml(&format!(
+            r#"<Systems><HVAC><HeatPump>
+                <HeatPumpType>mini-split</HeatPumpType>
+                {declaration}
+                <HeatingCapacity>24000</HeatingCapacity>
+                <CoolingCapacity>24000</CoolingCapacity>
+                <AnnualHeatingEfficiency><Units>HSPF</Units><Value>9.0</Value></AnnualHeatingEfficiency>
+                <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
+            </HeatPump></HVAC></Systems>"#
+        ));
+        let (specs, _) = resolve_with_defaults_and_warnings(&xml, &repo_defaults());
+
+        for name in ["MSHP Heater", "MSHP Cooler"] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .expect("the mini-split axis resolves");
+            let heating = name == "MSHP Heater";
+            let mut env = if heating {
+                make_env(15.0, -5.0)
+            } else {
+                make_env(28.0, 35.0)
+            };
+            let mut equipment = init_equipment(spec, &env);
+            let mut gain = 0.0;
+            // Six one-minute steps pass the two-speed dwell guard. Heating
+            // keeps moving away from its setpoint so time-based control can
+            // escalate; the other modes already request their top stage.
+            for step in 0..6 {
+                if heating {
+                    env.zones[0].temperature_c = 15.0 - 0.1 * step as f64;
+                }
+                equipment.update_control(&env);
+                let mut ports = PortSlots::from_declarations(equipment.ports());
+                equipment
+                    .step(&env, std::time::Duration::from_secs(60), &mut ports)
+                    .expect("the resolved mini-split axis steps");
+                gain = ports.thermal[0].sensible_gain_w;
+            }
+            assert!(
+                if heating { gain > 0.0 } else { gain < 0.0 },
+                "{compressor:?} {name} delivered an unexpected thermal gain of {gain}"
+            );
+            let expected_speed = match compressor {
+                Some("single stage") => 0.0,
+                Some("two stage") => 1.0,
+                None => 3.0,
+                _ => unreachable!("the table contains only the supported declarations"),
+            };
+            assert_eq!(
+                equipment.telemetry().get(tk::SPEED_INDEX),
+                Some(expected_speed),
+                "{compressor:?} {name} did not reach its declared top stage"
+            );
+        }
+    }
+}
+
+/// A declared two-stage mini-split whose efficiency is rated in a kind the
+/// defaults store lacks (a COP/EER mini-split) keeps its declared two stages
+/// on both axes, keeps the selected ASHP double-stage curves, and initializes.
+/// The heater builds its two-stage fallback ladder from the single rated
+/// capacity instead of failing the curve-count contract with one stage under a
+/// two-speed control mode.
+#[test]
+fn declared_two_stage_mini_split_kind_miss_initializes_both_axes() {
+    let xml = minimal_xml(
+        r#"<Systems><HVAC><HeatPump>
+            <HeatPumpType>mini-split</HeatPumpType>
+            <CompressorType>two stage</CompressorType>
+            <HeatingCapacity>24000</HeatingCapacity>
+            <CoolingCapacity>24000</CoolingCapacity>
+            <AnnualHeatingEfficiency><Units>COP</Units><Value>4.0</Value></AnnualHeatingEfficiency>
+            <AnnualCoolingEfficiency><Units>EER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+        </HeatPump></HVAC></Systems>"#,
+    );
+    let (specs, warnings) = resolve_with_defaults_and_warnings(&xml, &repo_defaults());
+    assert_eq!(
+        warnings.len(),
+        2,
+        "one public miss warning per axis: {warnings:?}"
+    );
+    let env = make_env(24.0, 32.0);
+
+    let heater_spec = specs
+        .iter()
+        .find(|s| s.name == "MSHP Heater")
+        .expect("MSHP Heater spec");
+    let heater: HeatPumpHeaterConfig = heater_spec
+        .typed_config
+        .as_ref()
+        .expect("the MSHP heater carries a typed config")
+        .typed()
+        .expect("HeatPumpHeaterConfig");
+    assert_eq!(heater.common.number_of_speeds, 2);
+    assert_eq!(heater.common.stage_heating_capacities_w, None);
+    let heater_curves = curve_coefficients(
+        heater.common.capacity_biquadratic_coeffs.as_deref(),
+        "the degraded heater keeps its ASHP double-stage curves",
+    );
+    assert_eq!(heater_curves[0], 0.84077409);
+    init_equipment(heater_spec, &env);
+
+    let cooler_spec = specs
+        .iter()
+        .find(|s| s.name == "MSHP Cooler")
+        .expect("MSHP Cooler spec");
+    let cooler: HeatPumpCoolerConfig = cooler_spec
+        .typed_config
+        .as_ref()
+        .expect("the MSHP cooler carries a typed config")
+        .typed()
+        .expect("HeatPumpCoolerConfig");
+    assert_eq!(cooler.common.number_of_speeds, 2);
+    let cooler_curves = curve_coefficients(
+        cooler.common.capacity_biquadratic_coeffs.as_deref(),
+        "the degraded cooler keeps its ASHP double-stage curves",
+    );
+    assert_eq!(cooler_curves[0], 1.658788);
+    init_equipment(cooler_spec, &env);
+
+    for (equipment_name, fallback) in [
+        ("MSHP Heater", "ASHP Heater Double_1..2"),
+        ("MSHP Cooler", "ASHP Cooler Double_1..2"),
+    ] {
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.message.contains(equipment_name) && warning.message.contains(fallback)
+            }),
+            "the {equipment_name} miss warning names its curve fallback: {warnings:?}"
+        );
+    }
 }
 
 /// An autosized COP-rated ground-source heat pump rebuilds after capacity

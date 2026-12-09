@@ -132,6 +132,8 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Air Conditioner" => typed_alias_config(
             class,
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_w: 8_000.0,
@@ -175,6 +177,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Room AC" => typed_alias_config(
             class,
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_w: 4_000.0,
@@ -222,6 +225,8 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 HeatPumpHeaterConfig {
                     reject_unknown_keys: RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         heating_capacity_w: Some(8_000.0),
                         heating_eir: Some(3.412_141_633 / 9.0),
                         backup_capacity_w: Some(5_000.0),
@@ -251,6 +256,8 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
             HeatPumpCoolerConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
+                    speed_control_mode: None,
                     heating_capacity_w: Some(8_000.0),
                     heating_eir: Some(3.412_141_633 / 9.0),
                     cooling_capacity_w: Some(8_000.0),

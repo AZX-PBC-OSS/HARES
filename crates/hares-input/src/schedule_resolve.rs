@@ -3655,6 +3655,8 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         ..HeatPumpCommonConfig::default()
                     },
@@ -3667,6 +3669,8 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         equipment_id: None,
                         zone_id: Some(1),
                         heating_capacity_w: None,
@@ -4609,6 +4613,8 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig::default(),
                         ..HeatPumpCommonConfig::default()
@@ -4622,6 +4628,8 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         equipment_id: None,
                         zone_id: Some(1),
                         heating_capacity_w: None,
@@ -4767,6 +4775,8 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
                             heating_setpoint_c: Some(22.0),
@@ -4784,6 +4794,8 @@ mod tests {
                 HeatPumpCoolerConfig {
                     reject_unknown_keys: hares_equipment::RejectUnknownKeys,
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         equipment_id: None,
                         zone_id: Some(1),
                         heating_capacity_w: None,
@@ -4894,6 +4906,8 @@ mod tests {
             "ASHP Heater",
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     setpoint: HvacSetpointConfig::default(),
                     ..HeatPumpCommonConfig::default()
@@ -4935,6 +4949,8 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
                             heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
@@ -4950,6 +4966,8 @@ mod tests {
                 "ASHP Cooler",
                 HeatPumpCoolerConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig::default(),
                         ..HeatPumpCommonConfig::default()
@@ -4983,6 +5001,8 @@ mod tests {
                 "ASHP Heater",
                 HeatPumpHeaterConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
                             heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
@@ -4998,6 +5018,8 @@ mod tests {
                 "ASHP Cooler",
                 HeatPumpCoolerConfig {
                     common: HeatPumpCommonConfig {
+                        plf_cd: None,
+                        speed_control_mode: None,
                         zone_id: Some(1),
                         setpoint: HvacSetpointConfig {
                             cooling_setpoint_source: Some(flat_profile_setpoint_source(26.0)),
@@ -5030,6 +5052,8 @@ mod tests {
             "ASHP Heater",
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     setpoint: HvacSetpointConfig::default(),
                     ..HeatPumpCommonConfig::default()

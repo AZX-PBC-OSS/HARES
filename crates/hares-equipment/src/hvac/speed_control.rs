@@ -23,6 +23,22 @@ pub enum SpeedControlMode {
     VariableSpeedIdeal,
 }
 
+impl SpeedControlMode {
+    /// The stage count this mode fixes, when it fixes one.
+    ///
+    /// `SingleSpeed` and the two-speed modes pin the stage table to exactly
+    /// one or two stages; the continuous modes accept any stage count the
+    /// equipment's own ladder establishes, so they report `None`.
+    #[must_use]
+    pub fn declared_stage_count(self) -> Option<u8> {
+        match self {
+            Self::SingleSpeed => Some(1),
+            Self::TwoSpeedSetpoint | Self::TwoSpeedTime | Self::TwoSpeedAlternating => Some(2),
+            Self::MultiSpeedInterpolated | Self::VariableSpeedIdeal => None,
+        }
+    }
+}
+
 /// Startup capacity ramp configuration (Winkler 2011 exponential model).
 ///
 /// The ramp multiplier follows:

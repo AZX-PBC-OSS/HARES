@@ -11,6 +11,7 @@ pub mod epw;
 pub mod forcing;
 pub mod hpxml;
 pub mod hpxml_schedule;
+pub mod hvac_rating;
 pub mod input;
 pub mod input_schema;
 pub mod inputs;
@@ -55,6 +56,13 @@ pub use epw::{
     DesignConditions, SkyTempModel, berdahl_martin_sky_emissivity, clark_allen_sky_emissivity,
     compute_sky_temp_c, monthly_day_counts, parse_epw, parse_epw_location_state,
     parse_epw_station_wmo, sky_temp_from_emissivity,
+};
+pub use hvac_rating::{
+    COMBUSTION_EXTRAPOLATED_EFF_MAX, COMBUSTION_EXTRAPOLATED_EFF_MIN, CanonicalRating,
+    DX_EXTRAPOLATED_COP_MAX, DX_EXTRAPOLATED_COP_MIN, HVAC_MULTISPEED_EXACT_TOL,
+    HvacMultispeedParameters, HvacRating, HvacRatingKind, MultispeedMatch, MultispeedQuery,
+    MultispeedResolveError, RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch,
+    canonicalize_cspf_ductless_vsd, canonicalize_rating,
 };
 // Re-export canonical physical constants from hares-physics (preserving public API names).
 pub use forcing::{

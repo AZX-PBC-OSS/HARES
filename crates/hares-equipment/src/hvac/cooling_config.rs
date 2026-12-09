@@ -34,6 +34,15 @@ pub struct CentralAirConditionerConfig {
     /// Number of compressor speeds (1, 2, or 4 for variable-speed).
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
+    /// The speed-control mode the input declared, when it stated one.
+    ///
+    /// `None` (the serde default) keeps the established derivation from
+    /// [`Self::number_of_speeds`] and the mini-split `system_type`. An
+    /// explicit value wins, so an HPXML `<CompressorType>` reaches the
+    /// equipment unchanged; it must agree with `number_of_speeds` and any
+    /// per-stage tables or [`Self::validate`] refuses the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_control_mode: Option<SpeedControlMode>,
     /// Per-stage cooling capacities (W), the unit's capacity ladder when
     /// present: the init builds the stage table from it and reads
     /// [`Self::capacity_w`] only as the fallback a no-table config takes.
@@ -86,6 +95,14 @@ pub struct CentralAirConditionerConfig {
     /// Startup capacity degradation coefficient (Cd).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_cd: Option<f64>,
+    /// Explicit part-load-factor cycling degradation coefficient (PLF Cd).
+    ///
+    /// Overrides only [`Self::derived_plf_cd`], so an ISO 16358-1 fixed-speed
+    /// `CSPF` rating can carry `C_D = 0.25` without disturbing the Winkler
+    /// startup ramp Cd in [`Self::startup_cd`]. Must be a finite fraction in
+    /// `[0.0, 1.0]` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plf_cd: Option<f64>,
     /// Biquadratic curve x1 (wet-bulb) lower bound (C).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub biquadratic_x1_min: Option<f64>,
@@ -158,6 +175,9 @@ impl EquipmentTypedConfig for CentralAirConditionerConfig {
 
 impl CentralAirConditionerConfig {
     pub fn cooling_speed_control_mode(&self) -> SpeedControlMode {
+        if let Some(mode) = self.speed_control_mode {
+            return mode;
+        }
         if self.system_type.as_deref() == Some("mini-split") {
             return SpeedControlMode::VariableSpeedIdeal;
         }
@@ -183,6 +203,9 @@ impl CentralAirConditionerConfig {
     }
 
     pub fn derived_plf_cd(&self) -> Option<f64> {
+        if let Some(plf_cd) = self.plf_cd {
+            return Some(plf_cd);
+        }
         match self.cooling_speed_control_mode() {
             SpeedControlMode::VariableSpeedIdeal => Some(0.0),
             SpeedControlMode::TwoSpeedSetpoint
@@ -216,6 +239,16 @@ impl CentralAirConditionerConfig {
                 self.number_of_speeds
             )));
         }
+        super::core_config::validate_speed_control_consistency(
+            "CentralAirConditionerConfig",
+            self.speed_control_mode,
+            self.number_of_speeds,
+            &[
+                ("stage_capacities_w", self.stage_capacities_w.as_deref()),
+                ("stage_eirs", self.stage_eirs.as_deref()),
+                ("stage_shrs", self.stage_shrs.as_deref()),
+            ],
+        )?;
         for (name, value) in [
             ("cooling_setpoint_c", self.setpoint.cooling_setpoint_c),
             ("heating_setpoint_c", self.setpoint.heating_setpoint_c),
@@ -235,6 +268,7 @@ impl CentralAirConditionerConfig {
                 )));
             }
         }
+        super::core_config::validate_plf_cd("CentralAirConditionerConfig", self.plf_cd)?;
         if let Some(v) = self.airflow_m3_s_per_w
             && v <= 0.0
         {
@@ -407,6 +441,14 @@ pub struct RoomAcConfig {
     /// Startup capacity degradation coefficient (Cd).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_cd: Option<f64>,
+    /// Explicit part-load-factor cycling degradation coefficient (PLF Cd).
+    ///
+    /// Overrides only [`Self::derived_plf_cd`], so an ISO 16358-1 fixed-speed
+    /// `CSPF` rating can carry `C_D = 0.25` without disturbing the Winkler
+    /// startup ramp Cd in [`Self::startup_cd`]. Must be a finite fraction in
+    /// `[0.0, 1.0]` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plf_cd: Option<f64>,
     /// Crankcase heater rated power (kW).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crankcase_heater_w: Option<f64>,
@@ -464,6 +506,7 @@ impl RoomAcConfig {
                 )));
             }
         }
+        super::core_config::validate_plf_cd("RoomAcConfig", self.plf_cd)?;
         if let Some(v) = self.airflow_m3_s_per_w
             && v <= 0.0
         {
@@ -520,6 +563,9 @@ impl RoomAcConfig {
     }
 
     pub fn derived_plf_cd(&self) -> Option<f64> {
+        if let Some(plf_cd) = self.plf_cd {
+            return Some(plf_cd);
+        }
         if !self.eir.is_finite() || self.eir <= 0.0 {
             return None;
         }
@@ -721,6 +767,13 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                 },
             ),
             (
+                "speed_control_mode",
+                hares_types::FieldMeta {
+                    description: Some("the explicit speed-control mode, when the input states one"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "stage_capacities_w",
                 hares_types::FieldMeta {
                     description: Some("the per-stage capacities, watts"),
@@ -823,6 +876,15 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                 "startup_cd",
                 hares_types::FieldMeta {
                     description: Some("the startup coefficient of performance degradation"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "plf_cd",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit part-load-factor cycling degradation coefficient",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1094,6 +1156,15 @@ impl hares_types::DescribeFields for RoomAcConfig {
                 },
             ),
             (
+                "plf_cd",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit part-load-factor cycling degradation coefficient",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "crankcase_heater_w",
                 hares_types::FieldMeta {
                     description: Some("the crankcase heater's power, watts"),
@@ -1235,6 +1306,8 @@ mod tests {
     #[test]
     fn central_ac_config_round_trips() {
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: Some(1),
             zone_id: Some(1),
             capacity_w: 12_000.0,
@@ -1311,6 +1384,8 @@ mod tests {
     #[test]
     fn central_ac_rejects_zero_capacity() {
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 0.0,
@@ -1355,6 +1430,8 @@ mod tests {
     #[test]
     fn central_ac_rejects_negative_seer() {
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1399,6 +1476,8 @@ mod tests {
     #[test]
     fn central_ac_rejects_unsupported_speed_count() {
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1443,6 +1522,8 @@ mod tests {
     #[test]
     fn central_ac_rejects_stage_length_mismatch() {
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1487,6 +1568,8 @@ mod tests {
     #[test]
     fn central_ac_typed_speed_mode_and_cd_follow_speed_count() {
         let mut cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 12_000.0,
@@ -1545,6 +1628,8 @@ mod tests {
     fn single_speed_ac_cd_derived_from_seer() {
         fn make_single_speed(eir: f64) -> CentralAirConditionerConfig {
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_w: 10_000.0,
@@ -1609,6 +1694,7 @@ mod tests {
     #[test]
     fn room_ac_config_round_trips() {
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: Some(2),
             zone_id: Some(1),
             capacity_w: 3_500.0,
@@ -1642,6 +1728,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_zero_eer() {
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 3_500.0,
@@ -1671,6 +1758,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_nan_capacity() {
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: f64::NAN,
@@ -1702,6 +1790,7 @@ mod tests {
         // SEER 14 → eir = BTU_PER_HR_PER_W / 14.0
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 3_500.0,
@@ -1733,6 +1822,7 @@ mod tests {
         // SEER 9 → eir = BTU_PER_HR_PER_W / 9.0
         let eir = BTU_PER_HR_PER_W / 9.0;
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 3_500.0,
@@ -1763,6 +1853,7 @@ mod tests {
     fn room_ac_explicit_startup_cd_overrides_derived() {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 3_500.0,
@@ -1792,6 +1883,7 @@ mod tests {
     #[test]
     fn room_ac_derived_cd_returns_none_for_invalid_eir() {
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 3_500.0,
@@ -1961,6 +2053,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_nan_startup_cd() {
         let cfg = RoomAcConfig {
+            plf_cd: None,
             startup_cd: Some(f64::NAN),
             equipment_id: None,
             zone_id: None,
@@ -1990,6 +2083,7 @@ mod tests {
     #[test]
     fn room_ac_rejects_negative_startup_cd() {
         let cfg = RoomAcConfig {
+            plf_cd: None,
             startup_cd: Some(-0.5),
             equipment_id: None,
             zone_id: None,
@@ -2020,6 +2114,8 @@ mod tests {
     fn central_ac_derived_plf_cd_ignores_explicit_startup_cd() {
         let eir = 3.412_141_633 / 10.0;
         let cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 10_000.0,
@@ -2068,6 +2164,7 @@ mod tests {
     fn room_ac_derived_plf_cd_ignores_explicit_startup_cd() {
         let eir = BTU_PER_HR_PER_W / 14.0;
         let cfg = RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: None,
             capacity_w: 3_500.0,
@@ -2095,6 +2192,61 @@ mod tests {
         assert_eq!(cfg.derived_plf_cd(), Some(0.07));
         // derived_cooling_startup_cd still returns the explicit override.
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.15));
+    }
+
+    /// An explicit `plf_cd` overrides the speed/SEER-derived cycling
+    /// coefficient without touching the Winkler startup ramp.
+    #[test]
+    fn explicit_plf_cd_overrides_the_derived_coefficient() {
+        let room: RoomAcConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 3_500.0,
+            "eir": 0.3,
+            "plf_cd": 0.25,
+        }))
+        .expect("minimal room AC config deserializes");
+        assert_eq!(room.derived_plf_cd(), Some(0.25));
+        // The startup ramp Cd still derives from the EIR (SEER 11.4 → 0.20).
+        assert_eq!(room.derived_cooling_startup_cd(), Some(0.20));
+
+        let central: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.34,
+            "number_of_speeds": 1,
+            "plf_cd": 0.25,
+        }))
+        .expect("minimal central AC config deserializes");
+        assert_eq!(central.derived_plf_cd(), Some(0.25));
+        assert_eq!(central.derived_cooling_startup_cd(), Some(0.20));
+        assert_eq!(central.startup_cd, None);
+    }
+
+    /// A `plf_cd` outside the fraction range (or non-finite) is refused at
+    /// validation rather than silently clamped.
+    #[test]
+    fn plf_cd_out_of_range_is_rejected() {
+        let mut central: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.34,
+        }))
+        .expect("minimal central AC config deserializes");
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            central.plf_cd = Some(bad);
+            let err = central
+                .validate()
+                .expect_err("an invalid plf_cd must be rejected");
+            assert!(err.to_string().contains("plf_cd"), "{err}");
+        }
+
+        let mut room: RoomAcConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 3_500.0,
+            "eir": 0.3,
+        }))
+        .expect("minimal room AC config deserializes");
+        room.plf_cd = Some(2.0);
+        let err = room
+            .validate()
+            .expect_err("an invalid room AC plf_cd must be rejected");
+        assert!(err.to_string().contains("plf_cd"), "{err}");
     }
 
     /// The load fraction controls metered output while zone delivery remains
@@ -2194,5 +2346,80 @@ mod tests {
                 "load fraction {good:?} must validate"
             );
         }
+    }
+
+    /// An explicit `speed_control_mode` round-trips, and an absent one
+    /// deserializes to `None` without appearing in the serialized form.
+    #[test]
+    fn speed_control_mode_round_trips_and_stays_absent_when_unset() {
+        let absent: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 4,
+        }))
+        .expect("a config without the field deserializes");
+        assert_eq!(absent.speed_control_mode, None);
+        let serialized = serde_json::to_value(&absent).expect("serializes");
+        assert!(
+            serialized.get("speed_control_mode").is_none(),
+            "an unset field must not be serialized: {serialized}"
+        );
+
+        let present: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 2,
+            "speed_control_mode": "TwoSpeedSetpoint",
+        }))
+        .expect("a config with the field deserializes");
+        assert_eq!(
+            present.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(
+            present.cooling_speed_control_mode(),
+            SpeedControlMode::TwoSpeedSetpoint,
+            "the explicit mode wins over the mini-split/system derivation"
+        );
+        let round_tripped: CentralAirConditionerConfig =
+            serde_json::from_value(serde_json::to_value(&present).expect("serializes"))
+                .expect("round-trips");
+        assert_eq!(round_tripped.speed_control_mode, present.speed_control_mode);
+    }
+
+    /// A `speed_control_mode` that contradicts the declared stage count or a
+    /// per-stage table is rejected fail-closed.
+    #[test]
+    fn validate_rejects_contradictory_speed_control_mode() {
+        let cfg: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 4,
+            "speed_control_mode": "SingleSpeed",
+        }))
+        .expect("deserializes");
+        let err = cfg
+            .validate()
+            .expect_err("SingleSpeed with four declared speeds must fail");
+        assert!(
+            err.to_string().contains("SingleSpeed") && err.to_string().contains("number_of_speeds"),
+            "the error must name the mode and the contradiction: {err}"
+        );
+
+        let cfg: CentralAirConditionerConfig = serde_json::from_value(serde_json::json!({
+            "capacity_w": 10_000.0,
+            "eir": 0.3,
+            "number_of_speeds": 2,
+            "speed_control_mode": "TwoSpeedSetpoint",
+            "stage_capacities_w": [5_000.0],
+        }))
+        .expect("deserializes");
+        let err = cfg
+            .validate()
+            .expect_err("a two-speed mode with a one-stage table must fail");
+        assert!(
+            err.to_string().contains("stage_capacities_w"),
+            "the error must name the offending table: {err}"
+        );
     }
 }

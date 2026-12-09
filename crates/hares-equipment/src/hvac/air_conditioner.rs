@@ -50,6 +50,7 @@ use super::coil_physics::{
     effective_shr_with_latent_degradation,
 };
 use super::default_curves::BiquadraticCurveSource;
+use super::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS;
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
 use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
@@ -869,7 +870,8 @@ impl CoolingCore {
                 );
             }
             self.rated_shr = cfg.shr.unwrap_or(default_shr).clamp(0.0, 1.0);
-            // PLF cycling degradation coefficient from SEER only.
+            // PLF cycling degradation coefficient from the explicit override
+            // or the SEER-equivalent rating.
             // EnergyPlus `StandardRatings.cc:177–180`: SEER2 Cd=0.20.
             // OCHRE `utils/equipment.py:470–500` `calc_c_d`: same threshold table.
             // NOT derived from `cfg.startup_cd` — startup ramp is a separate
@@ -881,8 +883,8 @@ impl CoolingCore {
                 tracing::debug!(
                     equipment_name = %config.name,
                     plf_cd,
-                    seer_bucket = if plf_cd < 0.11 { "SEER >= 13" } else { "SEER < 13" },
-                    "Room AC derived PLF cycling degradation coefficient from EIR"
+                    explicit_override = cfg.plf_cd.is_some(),
+                    "Room AC resolved PLF cycling degradation coefficient"
                 );
             }
             #[cfg(feature = "observe")]
@@ -916,6 +918,20 @@ impl CoolingCore {
 
             self.hvac.config.cooling_capacities_w = if let Some(stages) = &cfg.stage_capacities_w {
                 stages.clone()
+            } else if cfg.system_type.as_deref() == Some("mini-split") {
+                // Mirror `HeatPumpHeaterCore::init`: a mini-split whose rating
+                // kind has no stage-table match builds its cooling fallback
+                // ladder from the shipped `MSHP Cooler` ratios according to
+                // its declared speed-control mode.
+                let ratios = MSHP_COOLING_DEFAULT_STAGE_RATIOS;
+                match cfg.cooling_speed_control_mode().declared_stage_count() {
+                    Some(1) => vec![cfg.capacity_w],
+                    Some(2) => vec![
+                        cfg.capacity_w * ratios[0],
+                        cfg.capacity_w * ratios[ratios.len() - 1],
+                    ],
+                    _ => ratios.map(|ratio| cfg.capacity_w * ratio).to_vec(),
+                }
             } else {
                 vec![cfg.capacity_w]
             };
@@ -1024,7 +1040,8 @@ impl CoolingCore {
                 self.rated_shr = self.stage_shrs[self.stage_shrs.len() - 1].clamp(0.0, 1.0);
             }
 
-            // PLF cycling degradation coefficient from speed/SEER only.
+            // PLF cycling degradation coefficient from the explicit override
+            // or the speed/SEER-equivalent rating.
             // NOT derived from `cfg.startup_cd` — startup ramp is a separate
             // physical phenomenon (Winkler 2011) with its own opt-in Cd.
             self.hvac.runtime.plf_cooling_degradation_coeff = cfg
@@ -2688,6 +2705,8 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
         "AC".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 8_000.0,
@@ -2814,6 +2833,7 @@ mod tests {
             "AC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -3129,6 +3149,7 @@ mod tests {
             "room_ac_explicit".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -3152,6 +3173,34 @@ mod tests {
     }
 
     #[test]
+    fn room_ac_init_honours_an_explicit_plf_cd() {
+        // An explicit plf_cd (an ISO 16358-1 CSPF unit) overrides the
+        // SEER-derived cycling coefficient while leaving the startup ramp at
+        // its default. SEER 16 would otherwise derive 0.07.
+        let cfg = EquipmentConfig::from_typed(
+            "room_ac_iso_cspf".to_string(),
+            "Room AC".to_string(),
+            RoomAcConfig {
+                plf_cd: Some(0.25),
+                equipment_id: None,
+                zone_id: Some(1),
+                capacity_w: 3_500.0,
+                eir: BTU_PER_HR_PER_W / 16.0,
+                ..room_ac_defaults()
+            },
+        )
+        .unwrap();
+        let mut eq = RoomAC::new(cfg.clone());
+        eq.init(&cfg, &env(26.0, 0.009, 18.0, 30.0)).unwrap();
+        assert!((eq.core.hvac.runtime.plf_cooling_degradation_coeff - 0.25).abs() < 1e-9);
+        assert!(
+            eq.core.hvac.runtime.startup.c_d.abs() < 1e-9,
+            "an explicit plf_cd must not touch the startup ramp, got {}",
+            eq.core.hvac.runtime.startup.c_d
+        );
+    }
+
+    #[test]
     fn room_ac_init_uses_derived_cd_when_no_explicit() {
         // No explicit startup_cd → derived from SEER. SEER < 13 → PLF Cd = 0.20.
         // startup.c_d remains at DEFAULT_STARTUP_CD (0.0) — startup ramp is opt-in.
@@ -3160,6 +3209,7 @@ mod tests {
             "room_ac_derived".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -3193,6 +3243,7 @@ mod tests {
             "room_ac_fallback".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -3217,6 +3268,7 @@ mod tests {
 
     fn room_ac_defaults() -> RoomAcConfig {
         RoomAcConfig {
+            plf_cd: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 0.0,
@@ -5676,6 +5728,8 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -6271,6 +6325,7 @@ mod tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -6822,6 +6877,8 @@ mod tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 charge_defect_ratio,
                 equipment_id: None,
                 zone_id: Some(1),
@@ -6951,6 +7008,7 @@ mod tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -7223,6 +7281,8 @@ mod tests {
     /// Create and init an AirConditioner with a specific `min_oat_cooling_c` and speed mode.
     fn init_ac_with_lockout(min_oat_cooling_c: f64, n_speeds: u8) -> AirConditioner {
         let inner_cfg = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -8235,6 +8295,8 @@ mod dr_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -8852,6 +8914,8 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -8956,6 +9020,8 @@ mod crankcase_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -9451,6 +9517,7 @@ mod ideal_capacity_tests {
             "rac".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -9520,6 +9587,7 @@ mod ideal_capacity_tests {
             "rac_fine".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -9574,6 +9642,8 @@ mod ideal_capacity_tests {
             "ac_par".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -9624,6 +9694,7 @@ mod ideal_capacity_tests {
             "rac_par".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -9799,6 +9870,8 @@ mod defaults_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
@@ -10018,6 +10091,8 @@ mod defaults_tests {
             "AC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -10117,6 +10192,7 @@ mod defaults_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -10280,6 +10356,8 @@ mod speed_selection_parity_tests {
     /// cooling_capacities_w directly so both sides use the same stage values.
     fn make_cooling_core(capacities_w: Vec<f64>) -> CoolingCore {
         let typed = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: *capacities_w.last().unwrap_or(&10_000.0),
@@ -10432,6 +10510,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -10480,6 +10559,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -10531,6 +10611,7 @@ mod speed_selection_parity_tests {
             "RAC".to_string(),
             "Room AC".to_string(),
             RoomAcConfig {
+                plf_cd: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 3_500.0,
@@ -10565,6 +10646,8 @@ mod speed_selection_parity_tests {
             "CAC".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 8_000.0,
@@ -10642,6 +10725,8 @@ mod speed_selection_parity_tests {
         n_eir_curves: usize,
     ) -> EquipmentConfig {
         let typed = CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: *capacities_w.last().unwrap_or(&10_000.0),

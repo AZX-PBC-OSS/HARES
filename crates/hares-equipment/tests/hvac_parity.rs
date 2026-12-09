@@ -124,6 +124,8 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
             name.to_string(),
             class.to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: get("zone_id").map(|v| v as u16),
                 capacity_w: get("capacity_w").unwrap_or(10_000.0),
@@ -174,6 +176,8 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
             HeatPumpHeaterConfig {
                 reject_unknown_keys: RejectUnknownKeys,
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
+                    speed_control_mode: None,
                     equipment_id: None,
                     zone_id: get("zone_id").map(|v| v as u16),
                     heating_capacity_w: Some(8_000.0),
@@ -277,6 +281,8 @@ fn hp_cooler_cfg(
         HeatPumpCoolerConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: None,
@@ -1101,6 +1107,8 @@ fn two_speed_ac_config() -> EquipmentConfig {
         "two-speed-ac".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 8_000.0,
@@ -1988,6 +1996,8 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -2115,6 +2125,8 @@ fn defrost_probe_config(defrost: DefrostConfig) -> EquipmentConfig {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),

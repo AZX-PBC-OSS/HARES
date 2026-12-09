@@ -8,7 +8,7 @@ use hares_physics::units as conv;
 
 use super::building::{Building, Window, ZoneType, parse_xml_document};
 use super::elements::*;
-use super::hvac_values::EfficiencyMetric;
+use crate::hvac_rating::HvacRatingKind;
 use crate::schedule::{ScheduleTimeSeries, normalize_column_name};
 use crate::weather::{WeatherMeta, WeatherTimeSeries};
 
@@ -416,8 +416,8 @@ fn validate_hvac_scalars(report: &mut ValidationReport, building: &Building) {
         ));
     }
     for (metric, value) in [
-        (EfficiencyMetric::Seer2, building.seer2),
-        (EfficiencyMetric::Hspf2, building.hspf2),
+        (HvacRatingKind::Seer2, building.seer2),
+        (HvacRatingKind::Hspf2, building.hspf2),
     ] {
         if let Some(value) = value {
             validate_hvac_efficiency(report, "whole-building", "unknown", metric, value);
@@ -489,10 +489,10 @@ fn validate_hvac_efficiency(
     report: &mut ValidationReport,
     label: &str,
     id: &str,
-    metric: EfficiencyMetric,
+    metric: HvacRatingKind,
     value: f64,
 ) {
-    use super::hvac_values::EfficiencyMetric::*;
+    use crate::hvac_rating::HvacRatingKind::*;
     let field = metric.error_field();
     let unit = metric.unit_label();
     match metric {
@@ -521,7 +521,13 @@ fn validate_hvac_efficiency(
             reject_efficiency(report, field, label, id, unit, value, "(0, 1]");
         }
         Percent => validate_hvac_percent(report, label, id, value),
-        Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Hspf | Hspf2 | Afue | Cop => {}
+        // A fixed-speed ISO 16358-1 `CSPF` is a positive seasonal efficiency
+        // ratio (Wh/Wh); a non-positive or non-finite value has no physical
+        // meaning and is refused at the domain boundary.
+        Cspf if !(value.is_finite() && value > 0.0) => {
+            reject_efficiency(report, field, label, id, unit, value, "(0, inf)");
+        }
+        Seer | Seer2 | Eer | Eer2 | Ceer | KwPerTon | Hspf | Hspf2 | Afue | Cop | Cspf => {}
     }
 }
 
@@ -1550,6 +1556,7 @@ mod tests {
             (false, "HSPF", "HSPF", &["5", "8.5", "20"], &["4.9", "20.1"]),
             (false, "HSPF2", "HSPF2", &["6", "18", "20"], &["5", "20.1"]),
             (false, "COP", "COP", &["1", "3.5", "10"], &["0.9", "10.1"]),
+            (true, "CSPF", "CSPF", &["0.1", "5.5", "20"], &["0", "-1"]),
         ];
         for (cooling, units, field, accepted, rejected) in cases {
             for value in accepted {

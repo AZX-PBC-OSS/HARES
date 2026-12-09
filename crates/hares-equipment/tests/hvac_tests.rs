@@ -309,6 +309,8 @@ fn discrete_defrost_no_phantom_draw_when_compressor_off() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -519,6 +521,8 @@ fn ashp_heating_cop_above_unity() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -640,6 +644,8 @@ fn hvac_port_contributions_are_correct_sign() {
         "ac".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -1157,6 +1163,8 @@ fn ashp_sub_consumption_telemetry() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -1306,6 +1314,8 @@ fn ashp_defaults_match_reference() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -1403,6 +1413,8 @@ fn ashp_defaults_match_reference() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -1505,6 +1517,8 @@ fn mshp_defaults_match_reference() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -1646,6 +1660,8 @@ fn bang_bang_single_speed_cycles_within_deadband() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(RATED_W),
@@ -2077,6 +2093,8 @@ fn defrost_discrete_cycle_starts_in_accumulating() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2182,6 +2200,8 @@ fn defrost_discrete_cycle_transitions_to_defrosting() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2285,6 +2305,8 @@ fn defrost_discrete_cycle_returns_to_accumulating() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2380,6 +2402,8 @@ fn defrost_event_draw_exceeds_the_continuous_average_defrost_power() {
     let typed = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             heating_capacity_w: Some(10_000.0),
@@ -2517,6 +2541,8 @@ fn defrost_no_spurious_defrost_after_warm_hiatus() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2656,6 +2682,8 @@ fn heating_latent_always_zero_during_normal_heating() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -2749,6 +2777,8 @@ fn heating_latent_nonzero_during_defrost_with_sub1_shr() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2844,6 +2874,8 @@ fn heating_latent_zero_with_default_shr_during_defrost() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2923,6 +2955,8 @@ fn heating_latent_telemetry_key_present() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
@@ -3003,6 +3037,8 @@ fn heating_sensible_plus_latent_equals_total_thermal_output() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -3112,6 +3148,8 @@ fn defrost_accumulating_applies_continuous_multiplier() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -3240,6 +3278,8 @@ fn mshp_load_above_stage1_runs_continuously() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(RATED_W),
@@ -3429,6 +3469,8 @@ fn defrost_typed_config_propagates_to_heater_init() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -3582,6 +3624,8 @@ fn defrost_config_serde_round_trip() {
     let cfg = HeatPumpHeaterConfig {
         reject_unknown_keys: RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: Some(1),
             zone_id: Some(1),
             heating_capacity_w: Some(10_000.0),
@@ -3694,6 +3738,8 @@ fn update_mode_cooling_transition() {
         "ac_016".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 8_000.0,
@@ -3819,6 +3865,8 @@ fn ac_core_output_carries_cop() {
         "ac018".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -3945,6 +3993,8 @@ fn speed_staging_keys_present_in_telemetry() {
         "ac019".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -4039,6 +4089,8 @@ fn single_speed_duty_cycle_equals_part_load_ratio() {
         "ac019b".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -4120,6 +4172,8 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
         "ac020sched".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,
@@ -4481,6 +4535,8 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
         "ac".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: CAPACITY_W,
@@ -4550,6 +4606,8 @@ fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
             "ac".to_string(),
             "Air Conditioner".to_string(),
             CentralAirConditionerConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 capacity_w: 10_000.0,
@@ -4688,6 +4746,8 @@ fn mshp_binary_er_low_load_overshoot_stays_within_hysteresis() {
         HeatPumpHeaterConfig {
             reject_unknown_keys: RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(RATED_W),
@@ -4957,6 +5017,8 @@ fn configured_hysteresis_below_a_thermostat_band_is_rejected() {
             "ASHP Heater".to_string(),
             HeatPumpHeaterConfig {
                 common: HeatPumpCommonConfig {
+                    plf_cd: None,
+                    speed_control_mode: None,
                     zone_id: Some(1),
                     heating_capacity_w: Some(8_000.0),
                     heating_eir: Some(0.3),
@@ -5067,6 +5129,8 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
         "ASHP Heater".to_string(),
         HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 zone_id: Some(1),
                 heating_capacity_w: Some(8_000.0),
                 heating_eir: Some(0.3),
@@ -5081,6 +5145,8 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
         "ac_partial".to_string(),
         "Air Conditioner".to_string(),
         CentralAirConditionerConfig {
+            plf_cd: None,
+            speed_control_mode: None,
             equipment_id: None,
             zone_id: Some(1),
             capacity_w: 10_000.0,

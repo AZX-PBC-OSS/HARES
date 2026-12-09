@@ -4,6 +4,7 @@
 
 use serde_json::{Map, Value, json};
 
+use hares_equipment::hvac::SpeedControlMode;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig,
 };
@@ -24,53 +25,27 @@ use super::building::{
     parse_value_with_units,
 };
 use super::equipment::{EquipmentSpec, build_spec};
-use super::hvac_values::{
-    EfficiencyChannel, EfficiencyMetric, HvacEfficiency, HvacSystem, HvacSystemKind,
-};
+use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
 use super::xml_helpers::{child_f64, child_text, descendants_named, element_id};
 use hares_physics::constants::{
     BOILER_AUXILIARY_HOURS_PER_YEAR, BTU_PER_HR_PER_W, CFM_TO_M3_S, HOURS_PER_YEAR, KW_TO_W,
     W_PER_TON,
 };
+use hares_physics::hvac_ratings::{
+    ISO16358_FSD_CD, PARK_2020_MARKET_ENVELOPE_MAX_SEER_SI, PARK_2020_MARKET_ENVELOPE_MIN_SEER_SI,
+    park_2020_ductless_vsd_cspf_to_seer_si,
+};
 use hares_physics::units as conv;
 
 use super::elements::*;
 use crate::defaults::DefaultsStore;
+use crate::hvac_rating::{
+    CEER_TO_EER_FACTOR, HvacRatingKind, MultispeedMatch, MultispeedQuery, MultispeedResolveError,
+    RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch, canonicalize_cspf_ductless_vsd,
+    canonicalize_rating, percent_to_fraction,
+};
 use crate::schedule_resolve::validate_setpoint_profile;
-
-/// SEER2→SEER factor for ducted split/package systems.
-/// RESNET MINHERS Addendum 71f / ANSI/RESNET 301-2022:
-/// ducted SEER2/SEER ratio ≈ 0.95 (≈5% reduction).
-/// Ductless (mini-split): factor = 1.0 (SEER2 = SEER, no conversion needed).
-const SEER2_TO_SEER_FACTOR: f64 = 1.0 / 0.95;
-/// HSPF2→HSPF factor for ducted split/package systems.
-/// DOE 87 FR 74364 (Dec 2022) / AHRI 210/240-2023 / RESNET MINHERS Addendum 71f:
-/// ducted split-system heat pump HSPF2/HSPF ratio ≈ 0.85 (≈15% reduction).
-/// Distinct from SEER2→SEER (0.95). For ductless (mini-split) use
-/// HSPF2_TO_HSPF_FACTOR_DUCTLESS (1/0.90 ≈ 10% reduction).
-const HSPF2_TO_HSPF_FACTOR: f64 = 1.0 / 0.85;
-/// HSPF2→HSPF factor for ductless (mini-split) heat pumps.
-/// RESNET MINHERS Addendum 71f / ANSI/RESNET 301-2022:
-/// ductless/mini-split HSPF2/HSPF ratio ≈ 0.90 (≈10% reduction).
-/// The test-procedure change for ductless units is milder than for ducted
-/// units because ductless units have no external static pressure duct penalty.
-const HSPF2_TO_HSPF_FACTOR_DUCTLESS: f64 = 1.0 / 0.90;
-/// EER2→EER factor for central air conditioners and heat pumps.
-/// DOE 10 CFR Part 430 Appendix M1 (2023 revision) / AHRI 210/240-2023:
-/// EER2/EER ratio ≈ 0.96 (≈4% reduction). Per CEC conversion table:
-/// split-system AC: EER = EER2 × 1.043 (≈ 1/0.9588); packaged AC: EER = EER2 × 1.038.
-/// Using 1/0.96 as the central residential estimate — the exact factor varies by
-/// equipment type (split vs. packaged) and capacity bin, which HPXML cannot distinguish.
-/// Note: room ACs rated under 10 CFR Part 430 Appendix F use CEER, not EER2. An EER2
-/// value for a room AC in HPXML is likely a central-AC metric misapplied; the conversion
-/// is still applied rather than silently discarding the value.
-const EER2_TO_EER_FACTOR: f64 = 1.0 / 0.96;
-/// CEER to EER factor for room air conditioners.
-/// OpenStudio-HPXML converts a CEER rating to an EER rating as
-/// `EER = CEER * 1.01`. CEER folds standby and off-mode power into the
-/// rating, so the converted EER slightly overstates full-load efficiency.
-const CEER_TO_EER_FACTOR: f64 = 1.01;
 
 fn zone_id_from_params(params: &Map<String, Value>) -> Option<u16> {
     params
@@ -714,6 +689,29 @@ fn n_speeds_from_params(params: &Map<String, Value>) -> u8 {
         .unwrap_or(1) as u8
 }
 
+/// Map the resolver's `speed_control_mode` parameter onto the typed
+/// [`SpeedControlMode`].
+///
+/// The two-speed token is axis-specific: cooling stages by setpoint error,
+/// heating by elapsed time, matching the equipment layer's own conventions.
+/// An absent or unrecognized token yields `None`, leaving the typed config to
+/// derive its mode from the declared stage count.
+fn speed_control_mode_from_params(
+    params: &Map<String, Value>,
+    is_heating: bool,
+) -> Option<SpeedControlMode> {
+    match params.get("speed_control_mode").and_then(Value::as_str)? {
+        "single_speed" => Some(SpeedControlMode::SingleSpeed),
+        "two_speed" => Some(if is_heating {
+            SpeedControlMode::TwoSpeedTime
+        } else {
+            SpeedControlMode::TwoSpeedSetpoint
+        }),
+        "variable_speed" => Some(SpeedControlMode::VariableSpeedIdeal),
+        _ => None,
+    }
+}
+
 fn schedule_source_from_params(
     params: &Map<String, Value>,
     prefix: &str,
@@ -1284,7 +1282,7 @@ fn try_build_central_ac_config(
                 .and_then(Value::as_u64)
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "unknown".to_string()),
-            reason: "no SEER or EER (AnnualCoolingEfficiency) on the cooling system; \
+            reason: "no SEER, EER, or CSPF (AnnualCoolingEfficiency) on the cooling system; \
                      OS-HPXML v1.12.0 has no defaulting rule for a missing cooling \
                      efficiency (defaults.rb converts SEER to SEER2 only), so the \
                      system is rejected",
@@ -1335,6 +1333,8 @@ fn try_build_central_ac_config(
 
     let zone_id = zone_id_from_params(params);
     let cfg = CentralAirConditionerConfig {
+        plf_cd: params.get("plf_cd").and_then(Value::as_f64),
+        speed_control_mode: speed_control_mode_from_params(params, false),
         equipment_id: None,
         zone_id,
         capacity_w,
@@ -1435,22 +1435,22 @@ fn cooling_capacity_w_from_params(
 ///
 /// `HpxmlError::MissingField` naming `CoolingSystem/CoolingCapacity` when
 /// the cooling capacity is absent or `CoolingSystem/AnnualCoolingEfficiency`
-/// (EER or CEER) when the efficiency is absent, or a `from_typed` failure
+/// (EER, CEER, or CSPF) when the efficiency is absent, or a `from_typed` failure
 /// naming the equipment and the config type.
 fn try_build_room_ac_config(
     name: &str,
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = cooling_capacity_w_from_params(params, name, "Room AC")?;
-    // Room ACs are rated with EER or CEER, not SEER. SEER cannot be substituted
-    // because the test conditions and cycling correction factors differ; treating
-    // SEER as EER would overestimate efficiency by ~10–15%.
+    // Room ACs are rated with EER, CEER, or CSPF, not SEER. SEER cannot be
+    // substituted because the test conditions and cycling correction factors
+    // differ; treating SEER as EER would overestimate efficiency by ~10-15%.
     let eer = eer_from_params(params).ok_or_else(|| HpxmlError::MissingField {
         path: "CoolingSystem/AnnualCoolingEfficiency",
         system_kind: "Room AC",
         system_id: name.to_string(),
-        reason: "Room ACs are rated with EER or CEER, not SEER; provide \
-                 AnnualCoolingEfficiency with Units='EER' or 'CEER'",
+        reason: "Room ACs are rated with EER, CEER, or CSPF, not SEER; provide \
+                 AnnualCoolingEfficiency with Units='EER', 'CEER', or 'CSPF'",
     })?;
     let eir = BTU_PER_HR_PER_W / eer.max(1e-6);
 
@@ -1465,6 +1465,7 @@ fn try_build_room_ac_config(
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = RoomAcConfig {
+        plf_cd: params.get("plf_cd").and_then(Value::as_f64),
         equipment_id: None,
         zone_id,
         capacity_w,
@@ -1561,11 +1562,7 @@ fn try_build_heat_pump_heater_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
-    let n_speeds = if is_mini_split {
-        4
-    } else {
-        n_speeds_from_params(params)
-    };
+    let n_speeds = n_speeds_from_params(params);
     let heating_eir = hspf_from_params(params)
         .map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6))
         .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
@@ -1624,6 +1621,8 @@ fn try_build_heat_pump_heater_config(
     let cfg = HeatPumpHeaterConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            plf_cd: params.get("plf_cd").and_then(Value::as_f64),
+            speed_control_mode: speed_control_mode_from_params(params, true),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -1784,11 +1783,7 @@ fn try_build_heat_pump_cooler_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
-    let n_speeds = if is_mini_split {
-        4
-    } else {
-        n_speeds_from_params(params)
-    };
+    let n_speeds = n_speeds_from_params(params);
     let heating_eir = hspf_from_params(params)
         .map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6))
         .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
@@ -1866,6 +1861,8 @@ fn try_build_heat_pump_cooler_config(
     let cfg = HeatPumpCoolerConfig {
         reject_unknown_keys: hares_equipment::RejectUnknownKeys,
         common: HeatPumpCommonConfig {
+            plf_cd: params.get("plf_cd").and_then(Value::as_f64),
+            speed_control_mode: speed_control_mode_from_params(params, false),
             equipment_id: None,
             zone_id,
             heating_capacity_w,
@@ -2362,9 +2359,6 @@ pub(super) fn resolve_hvac(
             "zone_id".to_string(),
             json!(conditioned_zone_id(building, &name)?),
         );
-        if name == "Gas Furnace" {
-            apply_multispeed_furnace_parameters(&mut params, defaults, &name, warnings);
-        }
         let typed_config = match name.as_str() {
             "Gas Furnace" => match try_build_gas_furnace_config(&name, &params, &duct_params) {
                 Ok(config) => Some(config),
@@ -2491,19 +2485,29 @@ pub(super) fn resolve_hvac(
             warnings,
         )?;
         params.insert("system_type".to_string(), Value::String(system_type));
+        let compressor_type = child_text(cooling, &COMPRESSOR_TYPE);
         insert_mode_and_speed_metadata(
             &mut params,
-            child_text(cooling, &COMPRESSOR_TYPE).as_deref(),
+            compressor_type.as_deref(),
             "CoolingSystem",
             &name,
         )?;
+        // A mini-split with no CompressorType keeps the four-speed
+        // variable-speed mini-split model; an explicit CompressorType above
+        // already fixed the count and mode.
+        if name == "MSHP Cooler" && compressor_type.is_none() {
+            set_speed_fallback(&mut params, 4);
+        }
+        let system_id = system.id.as_deref().unwrap_or(&name);
         apply_default_hvac_speed_fallback(
             &mut params,
+            &name,
             "CoolingSystem/AnnualCoolingEfficiency",
             "CoolingSystem",
-            &name,
+            system_id,
         )?;
-        apply_multispeed_cooling_parameters(&mut params, defaults, &name, warnings);
+        apply_multispeed_cooling_parameters(&mut params, defaults, &name, system_id, warnings)?;
+        insert_cspf_plf_cd(&mut params);
         insert_startup_degradation(&mut params, &name, false);
 
         if let Some(shr) = child_f64(cooling, &SENSIBLE_HEAT_FRACTION) {
@@ -2751,25 +2755,27 @@ pub(super) fn resolve_hvac(
             );
         }
 
+        let compressor_type = child_text(heat_pump, &COMPRESSOR_TYPE);
         insert_mode_and_speed_metadata(
             &mut params,
-            child_text(heat_pump, &COMPRESSOR_TYPE).as_deref(),
+            compressor_type.as_deref(),
             "HeatPump",
             cooler_name,
         )?;
+        // A mini-split with no CompressorType keeps the four-speed
+        // variable-speed mini-split model; an explicit CompressorType above
+        // already fixed the count and mode.
+        if heat_pump_type == "mini-split" && compressor_type.is_none() {
+            set_speed_fallback(&mut params, 4);
+        }
+        let system_id = system.id.as_deref().unwrap_or(cooler_name);
         apply_default_hvac_speed_fallback(
             &mut params,
+            cooler_name,
             "HeatPump/AnnualCoolingEfficiency",
             "HeatPump",
-            cooler_name,
+            system_id,
         )?;
-        if heat_pump_type == "mini-split" {
-            params.insert("number_of_speeds".to_string(), json!(4));
-            params.insert(
-                "speed_control_mode".to_string(),
-                Value::String("variable_speed".to_string()),
-            );
-        }
 
         if let Some(shr) = child_f64(heat_pump, &COOLING_SENSIBLE_HEAT_FRACTION) {
             params.insert("shr".to_string(), json!(shr));
@@ -2819,8 +2825,21 @@ pub(super) fn resolve_hvac(
         let is_mini_split = heat_pump_type == "mini-split";
         let mut heater_params = params.clone();
         let mut cooler_params = params;
-        apply_multispeed_heating_parameters(&mut heater_params, defaults, heater_name, warnings);
-        apply_multispeed_cooling_parameters(&mut cooler_params, defaults, cooler_name, warnings);
+        apply_multispeed_heating_parameters(
+            &mut heater_params,
+            defaults,
+            heater_name,
+            system_id,
+            warnings,
+        )?;
+        apply_multispeed_cooling_parameters(
+            &mut cooler_params,
+            defaults,
+            cooler_name,
+            system_id,
+            warnings,
+        )?;
+        insert_cspf_plf_cd(&mut cooler_params);
         insert_startup_degradation(&mut heater_params, heater_name, true);
         insert_startup_degradation(&mut cooler_params, cooler_name, false);
 
@@ -3046,11 +3065,12 @@ fn canonical_hvac_cooling_name(
         "central air conditioner" => "Air Conditioner",
         "room air conditioner" => "Room AC",
         "packaged terminal air conditioner" => "Room AC",
-        // Mini-split cooling-only systems use the MSHP Cooler model (4-speed,
-        // variable-speed, SEER-based) — the same model used for mini-split
-        // HeatPumps.  Mapping to Room AC was incorrect: Room AC requires EER
-        // (not SEER) and is single-speed only.  OCHRE also maps mini-split to
-        // "MSHP Cooler" (vendors/OCHRE/ochre/utils/equipment.py:24).
+        // Mini-split cooling-only systems use the MSHP Cooler model (SEER-based;
+        // four-speed variable-speed by default, honoring an explicit
+        // CompressorType): the same model used for mini-split HeatPumps.
+        // Mapping to Room AC was incorrect: Room AC requires EER (not SEER) and
+        // is single-speed only. OCHRE also maps mini-split to "MSHP Cooler"
+        // (vendors/OCHRE/ochre/utils/equipment.py:24).
         "mini-split" => "MSHP Cooler",
         _ => {
             return Err(HpxmlError::Parse(
@@ -3204,7 +3224,7 @@ fn insert_efficiency_params(
     if equipment_name != "Room AC"
         && ratings
             .iter()
-            .any(|rating| rating.metric == EfficiencyMetric::Ceer)
+            .any(|rating| rating.metric == HvacRatingKind::Ceer)
     {
         return Err(HpxmlError::InvalidField {
             path: match system.kind {
@@ -3213,9 +3233,9 @@ fn insert_efficiency_params(
             },
             system_kind: system.kind.label(),
             system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
-            value_received: EfficiencyMetric::Ceer.unit_label().to_string(),
+            value_received: HvacRatingKind::Ceer.unit_label().to_string(),
             reason: "CEER applies only to room air conditioners; central and \
-                     mini-split equipment must state SEER, EER, kW/ton, or COP"
+                     mini-split equipment must state SEER, EER, kW/ton, COP, or CSPF"
                 .into(),
         });
     }
@@ -3236,15 +3256,31 @@ fn insert_efficiency_params(
     let mut afue = None;
     let mut cop_heating = None;
     let mut percent = None;
+    let mut cspf = None;
+    let mut cspf_eer35 = None;
     for rating in &ratings {
-        let value = convert_rating(rating.metric, rating.value, is_ductless);
+        let canonical = canonicalize_rating(rating.metric, rating.value, is_ductless);
+        // Record only the conversions that actually changed the metric, so
+        // the debug stream names the provenance of a `*2`/`CEER`/`kW/ton`
+        // fold rather than echoing every pass-through rating.
+        if canonical.conversion != RatingConversion::Direct {
+            tracing::debug!(
+                source_kind = rating.metric.as_str(),
+                canonical_kind = canonical.kind.as_str(),
+                conversion = ?canonical.conversion,
+                source_value = rating.value,
+                canonical_value = canonical.value,
+                "canonicalized HPXML efficiency rating"
+            );
+        }
+        let value = canonical.value;
         match rating.metric {
-            EfficiencyMetric::Seer => seer = Some(value),
-            EfficiencyMetric::Seer2 => seer2 = Some(value),
-            EfficiencyMetric::Eer => eer = Some(value),
-            EfficiencyMetric::Eer2 => eer2 = Some(value),
-            EfficiencyMetric::Ceer => ceer = Some(value * CEER_TO_EER_FACTOR),
-            EfficiencyMetric::KwPerTon => {
+            HvacRatingKind::Seer => seer = Some(value),
+            HvacRatingKind::Seer2 => seer2 = Some(value),
+            HvacRatingKind::Eer => eer = Some(value),
+            HvacRatingKind::Eer2 => eer2 = Some(value),
+            HvacRatingKind::Ceer => ceer = Some(value),
+            HvacRatingKind::KwPerTon => {
                 if !value.is_finite() || value <= 0.0 {
                     return Err(HpxmlError::InvalidField {
                         path: match system.kind {
@@ -3253,29 +3289,51 @@ fn insert_efficiency_params(
                         },
                         system_kind: system.kind.label(),
                         system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
-                        value_received: format!("{value} kW/ton"),
+                        value_received: format!("{} kW/ton", rating.value),
                         reason: "kW/ton efficiency must be finite and greater than 0".into(),
                     });
                 }
-                kw_per_ton = Some(12.0 / value);
+                kw_per_ton = Some(value);
             }
-            EfficiencyMetric::Hspf => hspf = Some(value),
-            EfficiencyMetric::Hspf2 => hspf2 = Some(value),
-            EfficiencyMetric::Afue => afue = Some(value),
-            EfficiencyMetric::Percent => percent = Some(value),
-            EfficiencyMetric::Cop => {
+            HvacRatingKind::Hspf => hspf = Some(value),
+            HvacRatingKind::Hspf2 => hspf2 = Some(value),
+            HvacRatingKind::Afue => afue = Some(value),
+            HvacRatingKind::Percent => percent = Some(value),
+            HvacRatingKind::Cop => {
                 if channel == EfficiencyChannel::Cooling {
                     cop_cooling = Some(value * BTU_PER_HR_PER_W);
                 } else {
                     cop_heating = Some(value);
                 }
             }
+            // A fixed-speed ISO 16358-1 `CSPF` rating converts analytically to
+            // a rated 35 C EER. The raw CSPF is retained as the primary
+            // cooling metric so the multi-speed path can query native `CSPF`
+            // rows; the converted EER feeds the analytical builders.
+            HvacRatingKind::Cspf => {
+                if !rating.value.is_finite() || rating.value <= 0.0 {
+                    return Err(HpxmlError::InvalidField {
+                        path: match system.kind {
+                            HvacSystemKind::HeatPump => "HeatPump/AnnualCoolingEfficiency",
+                            _ => "CoolingSystem/AnnualCoolingEfficiency",
+                        },
+                        system_kind: system.kind.label(),
+                        system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
+                        value_received: format!("{} CSPF", rating.value),
+                        reason: "CSPF must be finite and greater than 0".into(),
+                    });
+                }
+                cspf = Some(rating.value);
+                // `canonical.value` is the rated 35 C EER (Clause 6.4).
+                cspf_eer35 = Some(value);
+            }
         }
     }
     let seer = seer2.or(seer);
     let hspf = hspf2.or(hspf);
     let cop = cop_heating;
-    let mut eer = eer2.or(eer).or(kw_per_ton).or(cop_cooling);
+    let explicit_eer = eer2.or(eer);
+    let mut eer = explicit_eer.or(cspf_eer35).or(kw_per_ton).or(cop_cooling);
     if eer.is_none()
         && let Some(ceer_eer) = ceer
     {
@@ -3293,7 +3351,13 @@ fn insert_efficiency_params(
     }
 
     for (key, value) in [
-        ("efficiency_seer", seer),
+        // SEER is not a Room AC rating. Keeping it out of the typed parameter
+        // channel prevents an inapplicable entry from driving speed inference
+        // or a multispeed lookup when a supported rating is present.
+        (
+            "efficiency_seer",
+            seer.filter(|_| equipment_name != "Room AC"),
+        ),
         ("efficiency_eer", eer),
         ("efficiency_hspf", hspf),
         ("efficiency_afue", afue),
@@ -3304,31 +3368,54 @@ fn insert_efficiency_params(
         }
     }
 
-    // The generic channel carries the system's primary stated metric for the
+    // The generic channel carries the system's effective stated metric for the
     // ideal-HVAC heating input and the speed and startup-degradation fallbacks.
     // A standard `Annual*Efficiency` entry is primary; a legacy direct child is
-    // the fallback only when no standard entry exists on the axis.
+    // the fallback only when no standard entry exists on the axis. Cooling
+    // metrics then follow the builders' precedence, not document order. On
+    // equipment whose builder accepts SEER, a coexisting SEER or explicit EER
+    // wins over CSPF and cannot acquire the ISO fixed-speed PLF accidentally.
     let primary = ratings
         .iter()
         .find(|rating| !rating.is_legacy_direct)
         .or_else(|| ratings.first());
+    let primary = if channel == EfficiencyChannel::Cooling {
+        use HvacRatingKind::{Ceer, Cop, Cspf, Eer, Eer2, KwPerTon, Seer, Seer2};
+        [Seer2, Seer, Eer2, Eer, Cspf, KwPerTon, Cop, Ceer]
+            .into_iter()
+            .filter(|metric| {
+                // Room AC has no SEER-to-EER substitution. Its supported
+                // ratings must stay effective when an inapplicable SEER entry
+                // is also present, rather than letting SEER suppress CSPF's
+                // speed inference and ISO cycling coefficient.
+                equipment_name != "Room AC" || !matches!(metric, Seer | Seer2)
+            })
+            .find_map(|metric| ratings.iter().find(|rating| rating.metric == metric))
+            .or(primary)
+    } else {
+        primary
+    };
     if let Some(primary) = primary {
         let canonical = match primary.metric {
-            EfficiencyMetric::Seer | EfficiencyMetric::Seer2 => seer.map(|v| ("SEER", v)),
-            EfficiencyMetric::Eer
-            | EfficiencyMetric::Eer2
-            | EfficiencyMetric::KwPerTon
-            | EfficiencyMetric::Ceer => eer.map(|v| ("EER", v)),
-            EfficiencyMetric::Hspf | EfficiencyMetric::Hspf2 => hspf.map(|v| ("HSPF", v)),
-            EfficiencyMetric::Afue => afue.map(|v| ("AFUE", v)),
-            EfficiencyMetric::Percent => percent.map(|v| ("PERCENT", v)),
-            EfficiencyMetric::Cop => {
+            HvacRatingKind::Seer | HvacRatingKind::Seer2 => seer.map(|v| ("SEER", v)),
+            HvacRatingKind::Eer
+            | HvacRatingKind::Eer2
+            | HvacRatingKind::KwPerTon
+            | HvacRatingKind::Ceer => eer.map(|v| ("EER", v)),
+            HvacRatingKind::Hspf | HvacRatingKind::Hspf2 => hspf.map(|v| ("HSPF", v)),
+            HvacRatingKind::Afue => afue.map(|v| ("AFUE", v)),
+            HvacRatingKind::Percent => percent.map(|v| ("PERCENT", v)),
+            HvacRatingKind::Cop => {
                 if channel == EfficiencyChannel::Cooling {
                     eer.map(|v| ("EER", v))
                 } else {
                     cop.map(|v| ("COP", v))
                 }
             }
+            // A stated CSPF is the primary cooling metric: the generic slot
+            // carries the raw CSPF so the multi-speed path queries native
+            // `CSPF` rows rather than the converted EER.
+            HvacRatingKind::Cspf => cspf.map(|v| ("CSPF", v)),
         };
         if let Some((units, value)) = canonical {
             let (value_key, units_key) = if channel == EfficiencyChannel::Cooling {
@@ -3359,8 +3446,8 @@ fn insert_backup_eir(
         return Ok(());
     };
     let efficiency = match rating.metric {
-        EfficiencyMetric::Percent => percent_to_fraction(rating.value),
-        EfficiencyMetric::Afue | EfficiencyMetric::Cop => rating.value,
+        HvacRatingKind::Percent => percent_to_fraction(rating.value),
+        HvacRatingKind::Afue | HvacRatingKind::Cop => rating.value,
         // Unreachable through the reader's channel gate, which admits only
         // Percent, AFUE, and COP on the backup channel.
         _ => {
@@ -3384,59 +3471,6 @@ fn insert_backup_eir(
     }
     params.insert("backup_eir".to_string(), json!(1.0 / efficiency));
     Ok(())
-}
-
-/// The `*2` transition and `Percent` conversion of one rating, keeping the
-/// metric for the caller's axis routing.
-fn convert_rating(metric: EfficiencyMetric, value: f64, is_ductless: bool) -> f64 {
-    normalize_efficiency_units(metric.unit_label(), value, is_ductless).1
-}
-
-fn seer2_to_seer_factor(is_ductless: bool) -> f64 {
-    if is_ductless {
-        1.0
-    } else {
-        SEER2_TO_SEER_FACTOR
-    }
-}
-
-fn hspf2_to_hspf_factor(is_ductless: bool) -> f64 {
-    if is_ductless {
-        HSPF2_TO_HSPF_FACTOR_DUCTLESS
-    } else {
-        HSPF2_TO_HSPF_FACTOR
-    }
-}
-
-fn percent_to_fraction(value: f64) -> f64 {
-    if value > 1.0 { value / 100.0 } else { value }
-}
-
-fn normalize_efficiency_units(units: &str, value: f64, is_ductless: bool) -> (String, f64) {
-    match units.trim().to_ascii_uppercase().as_str() {
-        // Ductless/mini-split units: the AHRI 210/240-2023 test-procedure change
-        // primarily affects external static pressure in ducted systems. Ductless
-        // SEER2 = SEER (factor 1.0) per RESNET MINHERS Addendum 71f.
-        "SEER2" => (
-            "SEER".to_string(),
-            value * seer2_to_seer_factor(is_ductless),
-        ),
-        // Ductless HSPF2→HSPF ratio ≈ 0.90 (≈10% reduction) per MINHERS Addendum 71f,
-        // milder than the ducted 0.85 because ductless units have no external static
-        // pressure duct penalty.
-        "HSPF2" => (
-            "HSPF".to_string(),
-            value * hspf2_to_hspf_factor(is_ductless),
-        ),
-        "EER2" => ("EER".to_string(), value * EER2_TO_EER_FACTOR),
-        // PERCENT values in HPXML are conventionally fractions (0–1), but some
-        // sources supply percent-out-of-100 form. Normalize to fraction 0–1 by
-        // dividing values > 1.0 by 100. Values ≤ 1.0 (including exactly 1.0)
-        // are already in fraction form — 1.0 is unambiguous (100% = 1.0).
-        "PERCENT" => ("PERCENT".to_string(), percent_to_fraction(value)),
-        "SEER" | "EER" | "HSPF" | "AFUE" | "COP" => (units.trim().to_ascii_uppercase(), value),
-        other => (other.to_string(), value),
-    }
 }
 
 /// HPXML v4.x §8.4 CompressorType enumeration values.
@@ -3539,20 +3573,114 @@ fn insert_mode_and_speed_metadata(
     Ok(())
 }
 
+/// The raw cooling `CSPF` rating when it is the system's primary cooling
+/// metric. The generic `cooling_efficiency` slot carries the CSPF value with
+/// `cooling_efficiency_units = "CSPF"`.
+fn cspf_from_params(params: &Map<String, Value>) -> Option<f64> {
+    let units = params
+        .get("cooling_efficiency_units")
+        .and_then(Value::as_str)?;
+    if units.eq_ignore_ascii_case("CSPF") {
+        params.get("cooling_efficiency").and_then(Value::as_f64)
+    } else {
+        None
+    }
+}
+
+/// Infer the speed count for a cooling system rated only in `CSPF`.
+///
+/// ISO 16358-1:2013 is an air-cooled rating: a room air conditioner is a
+/// single fixed-capacity unit and a ducted central air conditioner or
+/// air-to-air heat pump must declare `<CompressorType>` because `CSPF` alone
+/// does not distinguish its staging. A ductless mini-split without a declared
+/// compressor type already keeps its four-speed variable-speed default, and
+/// an explicit `<CompressorType>` fixes the count before this runs. Fixed-speed
+/// ground-source and water-source heat pumps are outside the standard's
+/// analytical conversion scope (ISO 5151, ISO 13253, ISO 15042). A declared
+/// multi-speed unit continues to the native-table resolver, which accepts
+/// equipment-specific CSPF rows and refuses a miss.
+fn apply_cspf_speed_fallback(
+    params: &mut Map<String, Value>,
+    equipment_name: &str,
+    system_kind: &'static str,
+    system_id: &str,
+) -> Result<(), HpxmlError> {
+    let n_speeds = params
+        .get("number_of_speeds")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if matches!(equipment_name, "GSHP Cooler" | "WSHP Cooler") && n_speeds == 1 {
+        let source_label = if equipment_name == "GSHP Cooler" {
+            "ground-source"
+        } else {
+            "water-source"
+        };
+        return Err(HpxmlError::MissingRatedPointData {
+            system: format!("{system_kind} `{system_id}`"),
+            reason: format!(
+                "CSPF is an ISO 16358-1:2013 air-cooled rating; a fixed-speed \
+                 {source_label} heat pump is outside its analytical conversion \
+                 scope (ISO 5151, ISO 13253, ISO 15042) and has no CSPF-to-EER \
+                 rated-point conversion"
+            ),
+        });
+    }
+    // An explicit <CompressorType>, or the caller's mini-split four-speed
+    // default, already fixed the speed count and mode.
+    if params.contains_key("number_of_speeds") {
+        return Ok(());
+    }
+    Err(HpxmlError::MissingField {
+        path: "CompressorType",
+        system_kind,
+        system_id: system_id.to_string(),
+        reason: "a ducted central air conditioner or air-to-air heat pump rated \
+                 only in CSPF must declare <CompressorType>; CSPF has no speed \
+                 inference for ducted equipment",
+    })
+}
+
 fn apply_default_hvac_speed_fallback(
     params: &mut Map<String, Value>,
+    equipment_name: &str,
     path: &'static str,
     system_kind: &'static str,
     system_id: &str,
 ) -> std::result::Result<(), HpxmlError> {
+    // Room AC is scalar regardless of the rating kind. Reject a declared
+    // multi-speed unit before a native stage table can be resolved and then
+    // silently discarded by RoomAcConfig.
+    let declared_speeds = params
+        .get("number_of_speeds")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if equipment_name == "Room AC" && declared_speeds != 1 {
+        return Err(HpxmlError::MissingRatedPointData {
+            system: format!("{system_kind} `{system_id}`"),
+            reason: "Room AC is scalar in HARES; a multi-speed declaration or stage table \
+                     cannot be applied to it"
+                .to_string(),
+        });
+    }
+    if equipment_name == "Room AC" {
+        // A room AC never uses the central equipment's SEER/EER thresholds:
+        // its supported rating supplies an analytical EIR at one speed.
+        set_speed_fallback(params, 1);
+        return Ok(());
+    }
+    // CSPF carries no SEER/EER-style threshold inference: its speed count is
+    // fixed by the equipment class or must be declared explicitly. The check
+    // runs before the declared-count shortcut so a fixed-speed ground- or
+    // water-source unit cannot slip through the analytical conversion.
+    if cspf_from_params(params).is_some() {
+        return apply_cspf_speed_fallback(params, equipment_name, system_kind, system_id);
+    }
     if params.contains_key("number_of_speeds") {
         return Ok(());
     }
 
-    // Try SEER first, then EER as a fallback for EER-only systems (room ACs
-    // and some legacy central units).  EER is a valid primary efficiency metric
-    // per HPXML v4.x for room air conditioners; SEER requires multi-condition
-    // test data (AHRI 210/240) and may legitimately be absent.
+    // Try SEER first, then EER for EER-only central and heat-pump equipment.
+    // Room ACs have already been pinned to their scalar analytical path above.
     let efficiency = seer_from_params(params).or_else(|| eer_from_params(params));
     let Some(efficiency) = efficiency else {
         // HeatPumps may legitimately lack cooling efficiency when modelling
@@ -3566,7 +3694,7 @@ fn apply_default_hvac_speed_fallback(
             tracing::warn!(
                 system_kind,
                 system_id,
-                "HeatPump has no CompressorType and no SEER/EER cooling efficiency; \
+                "HeatPump has no CompressorType and no SEER, EER, or CSPF cooling efficiency; \
                  defaulting to single-speed (1)"
             );
             set_speed_fallback(params, 1);
@@ -3576,8 +3704,9 @@ fn apply_default_hvac_speed_fallback(
             path,
             system_kind,
             system_id: system_id.to_string(),
-            reason: "SEER or EER cooling efficiency is required to infer equipment speed; \
-                 provide AnnualCoolingEfficiency with Units='SEER' or 'EER'",
+            reason: "cooling efficiency is required to infer equipment speed; provide \
+                 AnnualCoolingEfficiency with Units='SEER', 'EER', or 'CSPF' \
+                 (ducted CSPF equipment also requires CompressorType)",
         });
     };
 
@@ -3670,7 +3799,10 @@ fn insert_startup_degradation(
         .and_then(Value::as_u64)
         .unwrap_or(1) as usize;
 
-    // Get efficiency in IP units (HSPF for heating, SEER for cooling).
+    // Get efficiency in IP units (HSPF for heating, SEER for cooling). A
+    // `CSPF`-rated cooler has no SEER; its Clause 6.4 rated EER (carried in
+    // `efficiency_eer`) is the closest Btu/Wh proxy for the SEER-calibrated
+    // threshold, so the raw dimensionless `CSPF` never enters it.
     let efficiency_ip = if is_heating {
         params
             .get("efficiency_hspf")
@@ -3680,6 +3812,7 @@ fn insert_startup_degradation(
         params
             .get("efficiency_seer")
             .and_then(Value::as_f64)
+            .or_else(|| params.get("efficiency_eer").and_then(Value::as_f64))
             .or_else(|| params.get("cooling_efficiency").and_then(Value::as_f64))
             .unwrap_or(13.0)
     };
@@ -3688,79 +3821,136 @@ fn insert_startup_degradation(
     params.insert("startup_cd".to_string(), json!(c_d));
 }
 
-/// Report a same-kind multi-speed miss to both the run's warning log and
-/// `tracing`, naming the efficiency kinds the CSV carries for this equipment
-/// and speed count.
+/// Insert the ISO 16358-1:2013 Clause 6.4.4 cycling degradation coefficient
+/// (`C_D = 0.25`) for a fixed-speed air-cooled unit rated in `CSPF`.
+///
+/// The coefficient applies only to the fixed-capacity seasonal calculation; a
+/// multi-speed unit resolves its stage tables instead and keeps the
+/// speed-mode-derived PLF. The Winkler startup ramp Cd (`startup_cd`) is
+/// untouched, so the two cycling coefficients stay independent.
+fn insert_cspf_plf_cd(params: &mut Map<String, Value>) {
+    if cspf_from_params(params).is_none() {
+        return;
+    }
+    let n_speeds = params
+        .get("number_of_speeds")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as usize;
+    if n_speeds == 1 {
+        params.insert("plf_cd".to_string(), json!(ISO16358_FSD_CD));
+    }
+}
+
+/// Report a multi-speed defaults resolution failure to both the run's warning
+/// log and `tracing`, including the store's structured error.
 ///
 /// A miss is refused rather than substituted across kinds: matching an EER
 /// rating against SEER rows or a COP rating against HSPF rows would fabricate
 /// stage tables from incompatible physics. The caller decides whether the
 /// axis collapses to one speed (non-mini-split equipment and furnaces) or
-/// keeps its existing variable-speed fallback (mini-splits).
-fn warn_multispeed_kind_miss(
-    defaults: &DefaultsStore,
+/// keeps its declared mini-split fallback.
+fn warn_multispeed_resolve_miss(
     equipment_name: &str,
     n_speeds: usize,
-    requested_kind: &str,
-    requested_value: f64,
+    kind: HvacRatingKind,
+    value: f64,
+    error: &MultispeedResolveError,
+    curve_fallback: Option<&str>,
     warnings: &mut Vec<Warning>,
 ) {
-    let available = defaults.hvac_multispeed_available_kinds(equipment_name, n_speeds);
-    let available_text = if available.is_empty() {
-        "none".to_string()
-    } else {
-        available.join(", ")
-    };
-    let message = format!(
-        "equipment '{equipment_name}' with {n_speeds} speeds requests \
-         {requested_kind} {requested_value}, but the multi-speed defaults CSV \
-         carries no {requested_kind} row for it; available efficiency kinds: \
-         {available_text}"
+    let mut message = format!(
+        "equipment '{equipment_name}' with {n_speeds} speeds requests {} {value}, \
+         but multi-speed defaults resolution failed: {error}",
+        kind.as_str(),
     );
+    if let Some(fallback) = curve_fallback {
+        message.push_str(&format!("; using curve fallback '{fallback}'"));
+    }
     tracing::warn!(
         equipment = %equipment_name,
         n_speeds,
-        requested_kind = %requested_kind,
-        requested_value,
-        available_kinds = %available_text,
+        requested_kind = kind.as_str(),
+        requested_value = value,
+        error = %error,
+        curve_fallback = ?curve_fallback,
         "{message}"
     );
     warnings.push(Warning::new("hpxml", message));
 }
 
-/// Surface a nearest-row multi-speed defaults substitution as a structured
-/// warning.
+/// Report one multi-speed resolution: a `tracing::debug!` only when the
+/// resolution was exact or a routine in-range interpolation, and exactly one
+/// consolidated `Warning` plus `tracing::warn!` when any degradation fired
+/// (extrapolation, clamping, downsampling, a curve fallback, or the scoped
+/// Park et al. (2020) bridge carried in `bridge_note`).
 ///
-/// `DefaultsStore::hvac_multispeed_parameters` returns the nearest row for the
-/// requested kind and speed count; this helper reports a row whose efficiency
-/// differs from the requested value by more than the exactness tolerance. The
-/// kind always matches the request: the caller refuses a same-kind miss before
-/// reaching here.
-fn warn_if_multispeed_substituted(
-    warnings: &mut Vec<Warning>,
+/// `airflow_mismatch` is carried as a structured field on both records; it is
+/// a diagnostic detail of an in-range interpolation, not a degradation that
+/// warrants a warning on its own.
+fn report_multispeed_resolution(
     equipment_name: &str,
-    n_speeds: usize,
-    requested_kind: &str,
-    requested_value: f64,
-    matched: &crate::defaults::HvacMultispeedParameters,
+    axis: &str,
+    kind: HvacRatingKind,
+    value: f64,
+    match_kind: &MultispeedMatch,
+    bridge_note: Option<&str>,
+    warnings: &mut Vec<Warning>,
 ) {
-    let matched_kind = &matched.efficiency_kind;
-    let matched_value = matched.efficiency_value;
-    if (matched_value - requested_value).abs() <= 1e-6 {
+    let mut degradations: Vec<String> = Vec::new();
+    if let Some(note) = bridge_note {
+        degradations.push(note.to_string());
+    }
+    if let RatingMatch::Extrapolated { anchor, clamped } = &match_kind.rating {
+        degradations.push(format!(
+            "extrapolated from the {} {} anchor",
+            anchor.kind.as_str(),
+            anchor.value
+        ));
+        if *clamped {
+            degradations.push("clamped to the physical efficiency bounds".to_string());
+        }
+    }
+    if let SpeedMatch::Downsampled {
+        source_speeds,
+        indices,
+        source_top_capacity_ratio,
+    } = &match_kind.speed
+    {
+        degradations.push(format!(
+            "downsampled {source_speeds} stored stages to {} at indices {indices:?} \
+             (source top capacity ratio {source_top_capacity_ratio})",
+            indices.len()
+        ));
+    }
+    if let Some(fallback) = &match_kind.curve_fallback {
+        degradations.push(format!("using curve fallback '{fallback}'"));
+    }
+
+    if degradations.is_empty() {
+        tracing::debug!(
+            equipment = %equipment_name,
+            axis,
+            requested_kind = kind.as_str(),
+            requested_value = value,
+            rating = ?match_kind.rating,
+            airflow_mismatch = match_kind.airflow_mismatch,
+            "resolved multi-speed defaults"
+        );
         return;
     }
+
     let message = format!(
-        "equipment '{equipment_name}' with {n_speeds} speeds uses nearest-row \
-         multi-speed defaults: requested {requested_kind} {requested_value}, \
-         matched {matched_kind} {matched_value}"
+        "equipment '{equipment_name}' {axis} axis resolved {} {value} with degraded \
+         multi-speed defaults: {}",
+        kind.as_str(),
+        degradations.join("; "),
     );
     tracing::warn!(
         equipment = %equipment_name,
-        n_speeds,
-        requested_kind = %requested_kind,
-        requested_value,
-        matched_kind = %matched_kind,
-        matched_value,
+        axis,
+        requested_kind = kind.as_str(),
+        requested_value = value,
+        airflow_mismatch = match_kind.airflow_mismatch,
         "{message}"
     );
     warnings.push(Warning::new("hpxml", message));
@@ -3770,82 +3960,20 @@ fn apply_multispeed_cooling_parameters(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
     equipment_name: &str,
+    system_id: &str,
     warnings: &mut Vec<Warning>,
-) {
-    apply_multispeed_parameters(params, defaults, equipment_name, false, warnings);
+) -> Result<(), HpxmlError> {
+    apply_multispeed_parameters(params, defaults, equipment_name, system_id, false, warnings)
 }
 
 fn apply_multispeed_heating_parameters(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
     equipment_name: &str,
+    system_id: &str,
     warnings: &mut Vec<Warning>,
-) {
-    apply_multispeed_parameters(params, defaults, equipment_name, true, warnings);
-}
-
-fn apply_multispeed_furnace_parameters(
-    params: &mut Map<String, Value>,
-    defaults: &DefaultsStore,
-    equipment_name: &str,
-    warnings: &mut Vec<Warning>,
-) {
-    let n_speeds = params
-        .get("number_of_speeds")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as usize;
-    if n_speeds <= 1 {
-        return;
-    }
-    let Some(afue) = params.get("efficiency_afue").and_then(Value::as_f64) else {
-        return;
-    };
-    let Some(multispeed) =
-        defaults.hvac_multispeed_parameters(equipment_name, "AFUE", n_speeds, afue * 100.0)
-    else {
-        // A furnace has no variable-speed fallback table: on a same-kind miss
-        // collapse to one speed so a downstream builder cannot see a
-        // multi-speed count without stage data, but only when the store
-        // actually carries multi-speed data.
-        warn_multispeed_kind_miss(
-            defaults,
-            equipment_name,
-            n_speeds,
-            "AFUE",
-            afue * 100.0,
-            warnings,
-        );
-        if defaults.hvac_multispeed_has_data() {
-            set_speed_fallback(params, 1);
-        }
-        return;
-    };
-    warn_if_multispeed_substituted(
-        warnings,
-        equipment_name,
-        n_speeds,
-        "AFUE",
-        afue * 100.0,
-        multispeed,
-    );
-    let rated_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
-    let stage_count = multispeed
-        .capacity_ratios
-        .len()
-        .min(multispeed.cops.len())
-        .min(n_speeds);
-    for i in 0..stage_count {
-        let ratio = multispeed.capacity_ratios[i];
-        params.insert(format!("heating_capacity_ratio_stage_{i}"), json!(ratio));
-        let cop = multispeed.cops[i].max(1e-6);
-        params.insert(format!("heating_eir_stage_{i}"), json!(1.0 / cop));
-        if let Some(rated_capacity_w) = rated_capacity_w {
-            params.insert(
-                format!("heating_capacity_w_stage_{i}"),
-                json!(rated_capacity_w * ratio),
-            );
-        }
-    }
+) -> Result<(), HpxmlError> {
+    apply_multispeed_parameters(params, defaults, equipment_name, system_id, true, warnings)
 }
 
 /// SEER-dependent SHR scaling for MSHP Cooler equipment.
@@ -3935,27 +4063,138 @@ fn scale_mshp_cooler_capacity_ratios_for_seer(seer: f64, caps: &[f64]) -> Vec<f6
         .collect()
 }
 
-/// OCHRE MinisplitHVAC 10-to-4 speed remap: when the defaults CSV provides
-/// exactly 10 entries and the equipment needs 4 speeds, subsample at
-/// indices [1, 3, 5, 9] (0-indexed).  Applied to capacity_ratios, COPs,
-/// and SHRs identically.
-fn remap_minisplit_stages(
-    capacity_ratios: &[f64],
-    cops: &[f64],
-    shrs: &[f64],
+/// The outcome of resolving a multi-speed `CSPF` cooling axis.
+enum CspfResolution<'a> {
+    /// The store carried native `CSPF` rows for the equipment.
+    Native(ResolvedMultispeed<'a>),
+    /// The native lookup missed and the scoped Park et al. (2020) Table B1
+    /// bridge resolved a 4-speed ductless `MSHP Cooler` from its `SEER` rows.
+    ParkBridge {
+        resolved: ResolvedMultispeed<'a>,
+        /// The bridged U.S. `SEER` in Btu/Wh, fed to the gated SEER transform.
+        seer_ip: f64,
+        /// The consolidated warning note naming the citation, screening
+        /// caveat, and native-CSV override.
+        note: String,
+    },
+}
+
+/// Resolve a multi-speed `CSPF` cooling axis.
+///
+/// Native `CSPF` rows win. Only a `NoFamily` miss may fall through; malformed
+/// native brackets fail with their own cause. On a miss, only a 4-speed
+/// ductless `MSHP Cooler` may bridge through the Park et al. (2020) Table B1
+/// alternative linear fit
+/// (`SEER_SI = 1.039 * CSPF - 0.088`), and only when the bridged U.S. `SEER`
+/// lies inside the Table 4 market envelope and the `SEER` family resolves as
+/// a declared 4-speed table. Every other multi-speed `CSPF` configuration
+/// fails closed.
+fn resolve_cspf_multispeed<'a>(
+    defaults: &'a DefaultsStore,
+    equipment_name: &str,
+    system_id: &str,
     n_speeds: usize,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    const REMAP_INDICES: [usize; 4] = [1, 3, 5, 9];
-    if n_speeds == 4 && capacity_ratios.len() == 10 {
-        let pick = |src: &[f64]| -> Vec<f64> {
-            REMAP_INDICES
-                .iter()
-                .filter_map(|&i| src.get(i).copied())
-                .collect()
-        };
-        (pick(capacity_ratios), pick(cops), pick(shrs))
-    } else {
-        (capacity_ratios.to_vec(), cops.to_vec(), shrs.to_vec())
+    cspf: f64,
+) -> Result<CspfResolution<'a>, HpxmlError> {
+    let system_label = format!("{equipment_name} `{system_id}`");
+    match defaults.resolve_hvac_multispeed(MultispeedQuery {
+        equipment_name,
+        kind: HvacRatingKind::Cspf,
+        value: cspf,
+        speeds: n_speeds,
+    }) {
+        Ok(resolved) => return Ok(CspfResolution::Native(resolved)),
+        Err(MultispeedResolveError::NoFamily { .. }) => {}
+        Err(error) => {
+            return Err(HpxmlError::MissingRatedPointData {
+                system: system_label,
+                reason: format!(
+                    "native CSPF stage-table resolution failed for a {n_speeds}-speed \
+                     {equipment_name} rating: {error}"
+                ),
+            });
+        }
+    }
+
+    if equipment_name != "MSHP Cooler" || n_speeds != 4 {
+        return Err(cspf_missing_rated_point_data(
+            equipment_name,
+            system_id,
+            n_speeds,
+        ));
+    }
+    let seer_si = park_2020_ductless_vsd_cspf_to_seer_si(cspf);
+    if !(PARK_2020_MARKET_ENVELOPE_MIN_SEER_SI..=PARK_2020_MARKET_ENVELOPE_MAX_SEER_SI)
+        .contains(&seer_si)
+    {
+        return Err(HpxmlError::MissingRatedPointData {
+            system: system_label,
+            reason: format!(
+                "CSPF {cspf} bridges to a U.S. SEER of {seer_si} Wh/Wh, outside the Park et al. \
+                 (2020) Table 4 market envelope [{PARK_2020_MARKET_ENVELOPE_MIN_SEER_SI}, \
+                 {PARK_2020_MARKET_ENVELOPE_MAX_SEER_SI}] Wh/Wh; no rated-point conversion \
+                 applies"
+            ),
+        });
+    }
+    let canonical = canonicalize_cspf_ductless_vsd(cspf);
+    let seer_ip = canonical.value;
+    tracing::debug!(
+        source_kind = HvacRatingKind::Cspf.as_str(),
+        canonical_kind = canonical.kind.as_str(),
+        conversion = ?canonical.conversion,
+        source_value = cspf,
+        canonical_value = canonical.value,
+        "bridged ductless variable-speed CSPF rating"
+    );
+    match defaults.resolve_hvac_multispeed(MultispeedQuery {
+        equipment_name,
+        kind: HvacRatingKind::Seer,
+        value: seer_ip,
+        speeds: n_speeds,
+    }) {
+        Ok(resolved) if matches!(&resolved.match_kind.speed, SpeedMatch::Declared) => {
+            Ok(CspfResolution::ParkBridge {
+                resolved,
+                seer_ip,
+                note: format!(
+                    "bridged ISO 16358-1 CSPF {cspf} to U.S. SEER {seer_ip} Btu/Wh via the Park \
+                     et al. (2020) Table B1 alternative linear fit \
+                     (SEER_SI = 1.039 * CSPF - 0.088, R^2 = 1.000); the fit is a \
+                     market-screening approximation, not a primary-source rating conversion; \
+                     supply native CSPF rows in custom defaults to override"
+                ),
+            })
+        }
+        Ok(_) => Err(cspf_missing_rated_point_data(
+            equipment_name,
+            system_id,
+            n_speeds,
+        )),
+        Err(error) => Err(HpxmlError::MissingRatedPointData {
+            system: system_label,
+            reason: format!(
+                "SEER stage-table resolution failed after the Park bridge for a \
+                 {n_speeds}-speed {equipment_name} CSPF rating: {error}"
+            ),
+        }),
+    }
+}
+
+/// The fail-closed error for a multi-speed `CSPF` configuration with no native
+/// stage table and no applicable ductless variable-speed bridge.
+fn cspf_missing_rated_point_data(
+    equipment_name: &str,
+    system_id: &str,
+    n_speeds: usize,
+) -> HpxmlError {
+    HpxmlError::MissingRatedPointData {
+        system: format!("{equipment_name} `{system_id}`"),
+        reason: format!(
+            "a {n_speeds}-speed CSPF cooling rating has no native stage table and no \
+             applicable ductless variable-speed bridge; only a 4-speed ductless MSHP \
+             Cooler in the Park et al. (2020) Table 4 market envelope converts"
+        ),
     }
 }
 
@@ -3963,19 +4202,42 @@ fn apply_multispeed_parameters(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
     equipment_name: &str,
+    system_id: &str,
     is_heating: bool,
     warnings: &mut Vec<Warning>,
-) {
+) -> Result<(), HpxmlError> {
     let n_speeds = params
         .get("number_of_speeds")
         .and_then(Value::as_u64)
         .unwrap_or(1) as usize;
 
-    if n_speeds <= 1 {
-        return;
-    }
-
     let is_mshp = matches!(equipment_name, "MSHP Heater" | "MSHP Cooler");
+    // The equipment's own shipped curve family, or the mini-split fallback
+    // family when that family carries no variant for the stage count.
+    let own_curve_set = if is_heating {
+        defaults.hvac_heating_curves(equipment_name)
+    } else {
+        defaults.hvac_cooling_curves(equipment_name)
+    };
+    let (curve_set, curve_fallback) =
+        minisplit_curve_selection(defaults, equipment_name, n_speeds, own_curve_set);
+
+    if n_speeds <= 1 {
+        // Single-speed resolution stays analytical (no CSV stage COP lookup),
+        // but a mini-split still attaches its single-stage curve family so the
+        // biquadratic/PLF/flow-fraction correction is not the identity. A
+        // fallback family (a mini-split cooler borrowing the ASHP Single_1
+        // curve) is reported once, naming the substitution.
+        if is_mshp {
+            if let Some(set) = curve_set {
+                emit_axis_curves(params, set, n_speeds);
+            }
+            if let Some(fallback) = curve_fallback {
+                warn_curve_fallback(equipment_name, is_heating, fallback, warnings);
+            }
+        }
+        return Ok(());
+    }
 
     let (
         primary_eff_key,
@@ -3984,26 +4246,23 @@ fn apply_multispeed_parameters(
         stage_cap_prefix,
         stage_eir_prefix,
         stage_ratio_prefix,
-        curves,
     ) = if is_heating {
         (
             "efficiency_hspf",
-            "HSPF",
+            HvacRatingKind::Hspf,
             "heating_capacity_w",
             "heating_capacity_w_stage",
             "heating_eir_stage",
             "heating_capacity_ratio_stage",
-            defaults.hvac_heating_curves(equipment_name),
         )
     } else {
         (
             "efficiency_seer",
-            "SEER",
+            HvacRatingKind::Seer,
             "cooling_capacity_w",
             "cooling_capacity_w_stage",
             "cooling_eir_stage",
             "cooling_capacity_ratio_stage",
-            defaults.hvac_cooling_curves(equipment_name),
         )
     };
 
@@ -4014,10 +4273,10 @@ fn apply_multispeed_parameters(
     // HPXML Ground-source heat pumps commonly use COP for heating and
     // EER for cooling rather than HSPF/SEER; the generic efficiency field
     // carries the value while the companion _units field names the kind.
-    let efficiency_key_and_kind: Option<(&str, String, f64)> = params
+    let efficiency_key_and_kind: Option<(&str, HvacRatingKind, f64)> = params
         .get(primary_eff_key)
         .and_then(Value::as_f64)
-        .map(|v| (primary_eff_key, primary_eff_kind.to_string(), v))
+        .map(|v| (primary_eff_key, primary_eff_kind, v))
         .or_else(|| {
             let generic_key = if is_heating {
                 "heating_efficiency"
@@ -4030,80 +4289,130 @@ fn apply_multispeed_parameters(
                 "cooling_efficiency_units"
             };
             let value = params.get(generic_key).and_then(Value::as_f64)?;
-            let units = params
+            let kind = params
                 .get(units_key)
                 .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_uppercase())
-                .unwrap_or_else(|| primary_eff_kind.to_string());
-            Some((generic_key, units, value))
+                .and_then(HvacRatingKind::from_label)
+                .unwrap_or(primary_eff_kind);
+            Some((generic_key, kind, value))
         });
 
     let Some((_eff_key_used, eff_kind_used, efficiency_value)) = efficiency_key_and_kind else {
+        if is_mshp && let Some(set) = curve_set {
+            emit_axis_curves(params, set, n_speeds);
+        }
         let eff_label = if is_heating { "heating" } else { "cooling" };
-        warnings.push(Warning::new(
-            "hpxml",
-            format!(
-                "equipment '{equipment_name}' has {n_speeds} speeds but no {eff_label} \
-                 efficiency found; cannot apply per-stage data"
-            ),
-        ));
-        return;
+        let mut message = format!(
+            "equipment '{equipment_name}' has {n_speeds} speeds but no {eff_label} \
+             efficiency found; cannot apply per-stage data"
+        );
+        if let Some(fallback) = curve_fallback {
+            message.push_str(&format!("; using curve fallback '{fallback}'"));
+        }
+        tracing::warn!(
+            equipment = %equipment_name,
+            axis = eff_label,
+            curve_fallback = ?curve_fallback,
+            "{message}"
+        );
+        warnings.push(Warning::new("hpxml", message));
+        return Ok(());
     };
 
-    // Query only the requested efficiency kind. A miss is refused rather than
-    // substituted across kinds (COP is never matched against HSPF rows, EER
-    // never against SEER rows), because the units are not interchangeable and
-    // the substitution would fabricate stages from incompatible physics.
-    let Some(multispeed) = defaults.hvac_multispeed_parameters(
-        equipment_name,
-        &eff_kind_used,
-        n_speeds,
-        efficiency_value,
-    ) else {
-        warn_multispeed_kind_miss(
+    let axis = if is_heating { "heating" } else { "cooling" };
+
+    // A CSPF cooling axis resolves native `CSPF` rows first, then the scoped
+    // Park et al. (2020) ductless variable-speed bridge, and otherwise fails
+    // closed. The bridge rewrites the effective kind/value to the SEER lookup
+    // it performed so the legacy MSHP SEER transform below stays gated on a
+    // declared SEER match.
+    let mut eff_kind_used = eff_kind_used;
+    let mut efficiency_value = efficiency_value;
+    let mut bridge_note: Option<String> = None;
+    let mut resolved = if eff_kind_used == HvacRatingKind::Cspf {
+        match resolve_cspf_multispeed(
             defaults,
             equipment_name,
+            system_id,
             n_speeds,
-            &eff_kind_used,
             efficiency_value,
-            warnings,
-        );
-        // A mini-split keeps its existing per-axis variable-speed fallback
-        // (the heater's 4-stage default table, the cooler's 1-capacity
-        // variable-speed path). Everything else collapses this axis to one
-        // speed so a builder never sees a multi-speed count without stages,
-        // but only when the store actually carries multi-speed data: the
-        // synthetic empty store leaves the HPXML-derived speed standing.
-        if !is_mshp && defaults.hvac_multispeed_has_data() {
-            set_speed_fallback(params, 1);
+        )? {
+            CspfResolution::Native(resolved) => resolved,
+            CspfResolution::ParkBridge {
+                resolved,
+                seer_ip,
+                note,
+            } => {
+                eff_kind_used = HvacRatingKind::Seer;
+                efficiency_value = seer_ip;
+                bridge_note = Some(note);
+                resolved
+            }
         }
-        return;
+    } else {
+        // Query only the requested efficiency kind. A miss is refused rather
+        // than substituted across kinds (COP is never matched against HSPF
+        // rows, EER never against SEER rows), because the units are not
+        // interchangeable and the substitution would fabricate stages from
+        // incompatible physics.
+        match defaults.resolve_hvac_multispeed(MultispeedQuery {
+            equipment_name,
+            kind: eff_kind_used,
+            value: efficiency_value,
+            speeds: n_speeds,
+        }) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if is_mshp && let Some(set) = curve_set {
+                    emit_axis_curves(params, set, n_speeds);
+                }
+                warn_multispeed_resolve_miss(
+                    equipment_name,
+                    n_speeds,
+                    eff_kind_used,
+                    efficiency_value,
+                    &error,
+                    curve_fallback,
+                    warnings,
+                );
+                // A mini-split keeps its declared fallback: fixed two-stage
+                // modes build endpoint ladders and continuous modes build
+                // four-stage default ladders on both axes. Everything else
+                // collapses this axis to one speed so a builder never sees a
+                // multi-speed count without stages, but only when the store
+                // actually carries multi-speed data: the synthetic empty store
+                // leaves the HPXML-derived speed standing.
+                if !is_mshp && defaults.hvac_multispeed_has_data() {
+                    set_speed_fallback(params, 1);
+                }
+                return Ok(());
+            }
+        }
     };
-    warn_if_multispeed_substituted(
-        warnings,
+    // The store resolves stage tables, not curves: the mini-split curve
+    // fallback is a resolver decision, so it rides the match the consolidated
+    // warning formatter reads.
+    resolved.match_kind.curve_fallback = curve_fallback.map(str::to_string);
+    report_multispeed_resolution(
         equipment_name,
-        n_speeds,
-        &eff_kind_used,
+        axis,
+        eff_kind_used,
         efficiency_value,
-        multispeed,
+        &resolved.match_kind,
+        bridge_note.as_deref(),
+        warnings,
     );
 
-    let (capacity_ratios, cops, shrs) = if is_mshp {
-        remap_minisplit_stages(
-            &multispeed.capacity_ratios,
-            &multispeed.cops,
-            &multispeed.shrs,
-            n_speeds,
-        )
-    } else {
-        (
-            multispeed.capacity_ratios.clone(),
-            multispeed.cops.clone(),
-            multispeed.shrs.clone(),
-        )
-    };
+    let capacity_ratios = resolved.row.capacity_ratios.clone();
+    let cops = resolved.row.cops.clone();
+    let shrs = resolved.row.shrs.clone();
 
-    // MSHP Cooler: apply SEER-dependent SHR and capacity ratio scaling.
+    // MSHP Cooler: apply SEER-dependent SHR and capacity ratio scaling, but
+    // only when the lookup was a declared SEER match. A downsampled lookup
+    // already selected its stages from a different tier's table and must not
+    // be rescaled; an interpolated or extrapolated declared-speed lookup
+    // still receives the SEER scaling.
+    //
     // The defaults CSV contains identical SHR/capacity-ratio values across
     // all SEER tiers for MSHP Cooler rows because the data originated from
     // a single reference unit.  This scaling model adjusts SHR profiles and
@@ -4111,7 +4420,11 @@ fn apply_multispeed_parameters(
     // coil size, compressor modulation range, and latent/sensible split.
     // Reference: ASHRAE HoF 2021 Ch.4 §4.2-4.4, Ch.18 §18.3.3;
     // EnergyPlus ERM 26.1, 'Variable Speed DX Cooling Coil'.
-    let (capacity_ratios, shrs) = if is_mshp && !is_heating {
+    let mshp_declared_seer = is_mshp
+        && !is_heating
+        && eff_kind_used == HvacRatingKind::Seer
+        && matches!(resolved.match_kind.speed, SpeedMatch::Declared);
+    let (capacity_ratios, shrs) = if mshp_declared_seer {
         let scaled_caps =
             scale_mshp_cooler_capacity_ratios_for_seer(efficiency_value, &capacity_ratios);
         let scaled_shrs = scale_mshp_cooler_shrs_for_seer(efficiency_value, &shrs);
@@ -4122,7 +4435,7 @@ fn apply_multispeed_parameters(
 
     let stage_count = capacity_ratios.len().min(cops.len()).min(n_speeds);
     if stage_count == 0 {
-        return;
+        return Ok(());
     }
 
     // The capacity-independent per-stage data is emitted even when the rated
@@ -4152,92 +4465,157 @@ fn apply_multispeed_parameters(
     // as the conversion factor for SEER/EER to COP. Checked as a unit test
     // over the shipped multispeed CSV (`top_speed_cop_not_far_below_seer_derivation`).
 
-    if let Some(curve_set) = curves {
-        if let Some(coeff_text) = serialize_stage_plr_coefficients(curve_set, n_speeds) {
-            params.insert(
-                "eir_plr_coefficients".to_string(),
-                Value::String(coeff_text),
-            );
-        }
-        let all_pairs = select_all_curve_pairs(curve_set, n_speeds);
-        if let Some(primary) = all_pairs.last() {
-            // Emit per-stage biquadratic coefficients as a flat list.
-            // The equipment loader splits on 6-element chunks to get per-stage curves.
-            // Index 0 in the list = lowest speed stage.
-            let cap_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.cap_coeffs.iter().copied())
-                .collect();
-            let eir_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.eir_coeffs.iter().copied())
-                .collect();
-            params.insert(
-                "capacity_biquadratic_coeffs".to_string(),
-                Value::String(format!("{cap_flat:?}")),
-            );
-            params.insert(
-                "eir_biquadratic_coeffs".to_string(),
-                Value::String(format!("{eir_flat:?}")),
-            );
-            params.insert("biquadratic_x1_min".to_string(), json!(primary.x1_bounds.0));
-            params.insert("biquadratic_x1_max".to_string(), json!(primary.x1_bounds.1));
-            params.insert("biquadratic_x2_min".to_string(), json!(primary.x2_bounds.0));
-            params.insert("biquadratic_x2_max".to_string(), json!(primary.x2_bounds.1));
-            if let Some((ff_min, ff_max)) = primary.ff_bounds {
-                params.insert("ff_min".to_string(), json!(ff_min));
-                params.insert("ff_max".to_string(), json!(ff_max));
-            }
-            // PLF bounds span the stages: the lowest stage floor and the
-            // highest stage ceiling describe the unit's cycling range.
-            let plf_bounds: Vec<(f64, f64)> =
-                all_pairs.iter().filter_map(|p| p.plf_bounds).collect();
-            if plf_bounds.len() == all_pairs.len() {
-                let plf_min = plf_bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
-                let plf_max = plf_bounds
-                    .iter()
-                    .map(|b| b.1)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                params.insert("plf_min".to_string(), json!(plf_min));
-                params.insert("plf_max".to_string(), json!(plf_max));
-            }
-            // The flow-fraction curves are per-stage: a 1-entry list would
-            // broadcast, but the shipped curve sets carry a distinct quadratic
-            // per stage, so serialize every stage's triple in speed order.
-            let cap_ff_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.cap_ff.iter().copied())
-                .collect();
-            let eir_ff_flat: Vec<f64> = all_pairs
-                .iter()
-                .flat_map(|p| p.eir_ff.iter().copied())
-                .collect();
-            params.insert(
-                "cap_ff_coeffs".to_string(),
-                Value::String(format!("{cap_ff_flat:?}")),
-            );
-            params.insert(
-                "eir_ff_coeffs".to_string(),
-                Value::String(format!("{eir_ff_flat:?}")),
-            );
-        }
+    if let Some(curve_set) = curve_set {
+        emit_axis_curves(params, curve_set, n_speeds);
+    }
+    Ok(())
+}
+
+/// The curve family one axis draws its per-stage variants from, plus the
+/// operator-facing name of the fallback family when the equipment's own
+/// shipped family carries no variant for the stage count.
+///
+/// A 4-speed mini-split draws from its own `MSHP Cooler`/`MSHP Heater` family.
+/// A 2-speed mini-split borrows the ASHP `Double_1..2` curves, and a 1-speed
+/// mini-split cooler borrows `ASHP Cooler` `Single_1`; a 1-speed mini-split
+/// heater keeps `MSHP Heater` `Single_1`. Every other equipment keeps its own
+/// family with no fallback.
+fn minisplit_curve_selection<'a>(
+    defaults: &'a DefaultsStore,
+    equipment_name: &str,
+    n_speeds: usize,
+    own: Option<&'a crate::defaults::HvacCurveSet>,
+) -> (
+    Option<&'a crate::defaults::HvacCurveSet>,
+    Option<&'static str>,
+) {
+    match (equipment_name, n_speeds) {
+        ("MSHP Cooler", 1) => (
+            defaults.hvac_cooling_curves("ASHP Cooler"),
+            Some("ASHP Cooler Single_1"),
+        ),
+        ("MSHP Cooler", 2) => (
+            defaults.hvac_cooling_curves("ASHP Cooler"),
+            Some("ASHP Cooler Double_1..2"),
+        ),
+        ("MSHP Heater", 2) => (
+            defaults.hvac_heating_curves("ASHP Heater"),
+            Some("ASHP Heater Double_1..2"),
+        ),
+        _ => (own, None),
     }
 }
 
-fn serialize_stage_plr_coefficients(
+/// Report the one curve-family substitution a mini-split axis made when its
+/// own shipped family carried no variant for the stage count.
+fn warn_curve_fallback(
+    equipment_name: &str,
+    is_heating: bool,
+    fallback: &str,
+    warnings: &mut Vec<Warning>,
+) {
+    let axis = if is_heating { "heating" } else { "cooling" };
+    let message = format!(
+        "equipment '{equipment_name}' {axis} axis resolved analytically at one speed with \
+         degraded multi-speed defaults: using curve fallback '{fallback}'"
+    );
+    tracing::warn!(
+        equipment = %equipment_name,
+        axis,
+        curve_fallback = fallback,
+        "{message}"
+    );
+    warnings.push(Warning::new("hpxml", message));
+}
+
+/// Emit one axis's per-stage biquadratic capacity/EIR curves, the PLR
+/// quadratic, the flow-fraction quadratics, and the curve operating bounds.
+///
+/// The per-stage biquadratic coefficients go out as a flat list the equipment
+/// loader splits on 6-element chunks; index 0 is the lowest speed stage. The
+/// PLF bounds span the stages: the lowest stage floor and the highest stage
+/// ceiling describe the unit's cycling range.
+fn emit_axis_curves(
+    params: &mut Map<String, Value>,
     curve_set: &crate::defaults::HvacCurveSet,
     n_speeds: usize,
-) -> Option<String> {
+) {
     let variants = select_variants_for_speed_count(curve_set, n_speeds);
-    if variants.is_empty() {
-        return None;
+    emit_axis_curve_variants(params, &variants);
+}
+
+fn emit_axis_curve_variants(
+    params: &mut Map<String, Value>,
+    variants: &[&crate::defaults::HvacCurveVariant],
+) {
+    if !variants.is_empty() {
+        let coeffs: Vec<String> = variants
+            .iter()
+            .flat_map(|v| v.eir_plr.iter())
+            .map(|x| x.to_string())
+            .collect();
+        params.insert(
+            "eir_plr_coefficients".to_string(),
+            Value::String(format!("[{}]", coeffs.join(", "))),
+        );
     }
-    let coeffs: Vec<String> = variants
+    let all_pairs = curve_pairs(variants);
+    let Some(primary) = all_pairs.last() else {
+        return;
+    };
+    let cap_flat: Vec<f64> = all_pairs
         .iter()
-        .flat_map(|v| v.eir_plr.iter())
-        .map(|x| x.to_string())
+        .flat_map(|p| p.cap_coeffs.iter().copied())
         .collect();
-    Some(format!("[{}]", coeffs.join(", ")))
+    let eir_flat: Vec<f64> = all_pairs
+        .iter()
+        .flat_map(|p| p.eir_coeffs.iter().copied())
+        .collect();
+    params.insert(
+        "capacity_biquadratic_coeffs".to_string(),
+        Value::String(format!("{cap_flat:?}")),
+    );
+    params.insert(
+        "eir_biquadratic_coeffs".to_string(),
+        Value::String(format!("{eir_flat:?}")),
+    );
+    params.insert("biquadratic_x1_min".to_string(), json!(primary.x1_bounds.0));
+    params.insert("biquadratic_x1_max".to_string(), json!(primary.x1_bounds.1));
+    params.insert("biquadratic_x2_min".to_string(), json!(primary.x2_bounds.0));
+    params.insert("biquadratic_x2_max".to_string(), json!(primary.x2_bounds.1));
+    if let Some((ff_min, ff_max)) = primary.ff_bounds {
+        params.insert("ff_min".to_string(), json!(ff_min));
+        params.insert("ff_max".to_string(), json!(ff_max));
+    }
+    let plf_bounds: Vec<(f64, f64)> = all_pairs.iter().filter_map(|p| p.plf_bounds).collect();
+    if plf_bounds.len() == all_pairs.len() {
+        let plf_min = plf_bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
+        let plf_max = plf_bounds
+            .iter()
+            .map(|b| b.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        params.insert("plf_min".to_string(), json!(plf_min));
+        params.insert("plf_max".to_string(), json!(plf_max));
+    }
+    // The flow-fraction curves are per-stage: a 1-entry list would broadcast,
+    // but the shipped curve sets carry a distinct quadratic per stage, so
+    // serialize every stage's triple in speed order.
+    let cap_ff_flat: Vec<f64> = all_pairs
+        .iter()
+        .flat_map(|p| p.cap_ff.iter().copied())
+        .collect();
+    let eir_ff_flat: Vec<f64> = all_pairs
+        .iter()
+        .flat_map(|p| p.eir_ff.iter().copied())
+        .collect();
+    params.insert(
+        "cap_ff_coeffs".to_string(),
+        Value::String(format!("{cap_ff_flat:?}")),
+    );
+    params.insert(
+        "eir_ff_coeffs".to_string(),
+        Value::String(format!("{eir_ff_flat:?}")),
+    );
 }
 
 struct PrimaryCurvePair {
@@ -4262,11 +4640,15 @@ fn select_primary_curve_pair(
 }
 
 /// Return all matched curve variants in speed order (lowest speed first).
+#[cfg(test)]
 fn select_all_curve_pairs(
     curve_set: &crate::defaults::HvacCurveSet,
     n_speeds: usize,
 ) -> Vec<PrimaryCurvePair> {
-    let variants = select_variants_for_speed_count(curve_set, n_speeds);
+    curve_pairs(&select_variants_for_speed_count(curve_set, n_speeds))
+}
+
+fn curve_pairs(variants: &[&crate::defaults::HvacCurveVariant]) -> Vec<PrimaryCurvePair> {
     variants
         .iter()
         .map(|v| PrimaryCurvePair {
@@ -4544,9 +4926,11 @@ mod tests {
             &mut params,
             &DefaultsStore::empty(),
             "MSHP Heater",
+            "HeatPump1",
             true,
             &mut warnings,
-        );
+        )
+        .expect("multi-speed resolution");
 
         assert_eq!(
             warnings.len(),
@@ -4560,11 +4944,11 @@ mod tests {
         );
     }
 
-    /// Same-kind matches within the exactness tolerance are silent on both
-    /// warning channels. A nearest-row substitution warns once, naming the
-    /// equipment, speed count and both values on both channels.
+    /// Exact anchor hits and in-range interpolation are silent on the warning
+    /// channel: both resolve without a `Warning` (the resolution is reported at
+    /// debug level only).
     #[test]
-    fn multispeed_nearest_row_substitution_warns_once() {
+    fn multispeed_in_range_resolution_is_silent() {
         let defaults = repo_defaults();
 
         let resolve_cooling = |equipment_name: &str, n_speeds: usize, seer: f64| {
@@ -4578,110 +4962,191 @@ mod tests {
                     &mut params,
                     &defaults,
                     equipment_name,
+                    "CoolingSystem1",
                     false,
                     &mut warnings,
-                );
+                )
+                .expect("multi-speed resolution");
             });
             (warnings, logs)
         };
 
-        for (equipment_name, n_speeds, requested_seer) in
-            [("Air Conditioner", 2, 16.0), ("MSHP Cooler", 4, 13.0)]
-        {
-            for seer in [requested_seer, requested_seer + 0.5e-6] {
-                let (warnings, logs) = resolve_cooling(equipment_name, n_speeds, seer);
-                assert!(
-                    warnings.is_empty(),
-                    "{equipment_name} SEER {seer} is within tolerance, got {warnings:?}"
-                );
-                assert!(
-                    logs.is_empty(),
-                    "{equipment_name} SEER {seer} must not log a warning: {logs}"
-                );
-            }
-        }
-
-        // The 16.0 and 17.0 SEER rows both select 16.0 for these requests.
-        for requested_seer in [16.0 + 2e-6, 16.5] {
-            let (warnings, logs) = resolve_cooling("Air Conditioner", 2, requested_seer);
-
-            assert_eq!(
-                warnings.len(),
-                1,
-                "SEER {requested_seer} is outside tolerance, got {warnings:?}"
-            );
-            assert_eq!(warnings[0].source, "hpxml".into());
-            let message = &warnings[0].message;
-            let requested_value = requested_seer.to_string();
-            for fragment in [
-                "Air Conditioner",
-                "2 speeds",
-                requested_value.as_str(),
-                "matched SEER 16",
-            ] {
-                assert!(
-                    message.contains(fragment),
-                    "the warning must name '{fragment}': {message}"
-                );
-            }
+        // An exact anchor hit, a near-anchor hit, and an in-range
+        // interpolation all resolve silently.
+        for (equipment_name, n_speeds, seer) in [
+            ("Air Conditioner", 2, 16.0),
+            ("Air Conditioner", 2, 16.0 + 2e-6),
+            ("Air Conditioner", 2, 16.5),
+            ("MSHP Cooler", 4, 13.0),
+        ] {
+            let (warnings, logs) = resolve_cooling(equipment_name, n_speeds, seer);
             assert!(
-                logs.contains("WARN") && logs.contains(message),
-                "the same substitution must reach tracing: {logs}"
+                warnings.is_empty(),
+                "{equipment_name} SEER {seer} must resolve silently, got {warnings:?}"
+            );
+            assert!(
+                logs.is_empty(),
+                "{equipment_name} SEER {seer} must not log a warning: {logs}"
             );
         }
     }
 
-    /// A multi-speed gas furnace whose AFUE falls between the 80 and 90 CSV
-    /// rows takes the nearest row and warns once, naming the equipment, the
-    /// speed count and both AFUE values; matches within tolerance stay silent.
+    /// An out-of-range or downsampled multi-speed resolution emits exactly one
+    /// consolidated warning per axis, naming the degradation on both channels.
     #[test]
-    fn multispeed_furnace_off_row_afue_warns_once() {
+    fn degraded_multispeed_resolution_warns_once_per_axis() {
         let defaults = repo_defaults();
 
-        let params_for = |afue: f64| {
+        let resolve = |equipment_name: &str, n_speeds: usize, seer: f64| {
             let mut params = Map::new();
-            params.insert("number_of_speeds".to_string(), json!(2));
-            params.insert("efficiency_afue".to_string(), json!(afue));
-            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
-            params
+            params.insert("number_of_speeds".to_string(), json!(n_speeds));
+            params.insert("efficiency_seer".to_string(), json!(seer));
+            params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+            let mut warnings: Vec<Warning> = Vec::new();
+            let logs = crate::hpxml::test_support::captured_warnings(|| {
+                apply_multispeed_parameters(
+                    &mut params,
+                    &defaults,
+                    equipment_name,
+                    "CoolingSystem1",
+                    false,
+                    &mut warnings,
+                )
+                .expect("multi-speed resolution");
+            });
+            (warnings, logs)
         };
 
-        for afue in [0.90, 0.90 + 0.5e-8] {
-            let mut silent: Vec<Warning> = Vec::new();
-            apply_multispeed_furnace_parameters(
-                &mut params_for(afue),
-                &defaults,
-                "Gas Furnace",
-                &mut silent,
+        for (equipment_name, n_speeds, seer, degradations) in [
+            ("ASHP Cooler", 4, 100.0, &["extrapolated", "clamped"][..]),
+            ("MSHP Cooler", 2, 20.0, &["downsampled"][..]),
+        ] {
+            let (warnings, logs) = resolve(equipment_name, n_speeds, seer);
+            assert_eq!(warnings.len(), 1, "{equipment_name}: {warnings:?}");
+            assert_eq!(warnings[0].source, "hpxml".into());
+            for degradation in degradations {
+                assert!(
+                    warnings[0].message.contains(degradation),
+                    "the warning must name {degradation}: {}",
+                    warnings[0].message
+                );
+            }
+            assert_eq!(
+                logs.lines().count(),
+                1,
+                "{equipment_name} must emit one tracing warning: {logs}"
             );
             assert!(
-                silent.is_empty(),
-                "AFUE {afue} is within the exactness tolerance, got {silent:?}"
+                logs.contains("WARN") && logs.contains(&warnings[0].message),
+                "the structured warning must reach tracing: {logs}"
             );
         }
+    }
 
-        // CSV rows sit at 80 and 90 AFUE, so 85 takes the nearest row.
-        let mut warnings: Vec<Warning> = Vec::new();
-        apply_multispeed_furnace_parameters(
-            &mut params_for(0.85),
-            &defaults,
-            "Gas Furnace",
+    #[test]
+    fn downsampled_mshp_cooler_preserves_the_selected_stage_table() {
+        let mut params = Map::new();
+        params.insert("number_of_speeds".to_string(), json!(2));
+        params.insert("efficiency_seer".to_string(), json!(20.0));
+        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+        let mut warnings = Vec::new();
+
+        apply_multispeed_parameters(
+            &mut params,
+            &repo_defaults(),
+            "MSHP Cooler",
+            "CoolingSystem1",
+            false,
             &mut warnings,
-        );
+        )
+        .expect("multi-speed resolution");
 
-        assert_eq!(
-            warnings.len(),
-            1,
-            "one warning for the nearest-row substitution, got {warnings:?}"
-        );
-        assert_eq!(warnings[0].source, "hpxml".into());
-        let message = &warnings[0].message;
-        for fragment in ["Gas Furnace", "2 speeds", "85", "80"] {
-            assert!(
-                message.contains(fragment),
-                "the warning must name '{fragment}': {message}"
-            );
+        assert_eq!(params["cooling_capacity_ratio_stage_0"], json!(0.48889));
+        assert_eq!(params["cooling_capacity_ratio_stage_1"], json!(1.2));
+        assert_eq!(params["shr_0"], json!(0.86256));
+        assert_eq!(params["shr_1"], json!(0.70255));
+        assert_eq!(warnings.len(), 1, "downsampling is reported: {warnings:?}");
+    }
+
+    #[test]
+    fn declared_mshp_interpolation_still_applies_seer_scaling() {
+        let mut params = Map::new();
+        params.insert("number_of_speeds".to_string(), json!(4));
+        params.insert("efficiency_seer".to_string(), json!(15.0));
+        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+        let mut warnings = Vec::new();
+
+        apply_multispeed_parameters(
+            &mut params,
+            &repo_defaults(),
+            "MSHP Cooler",
+            "CoolingSystem1",
+            false,
+            &mut warnings,
+        )
+        .expect("multi-speed resolution");
+
+        let source_caps = [0.48889, 0.66667, 0.84444, 1.2];
+        let source_shrs = [
+            0.86256,
+            0.7987,
+            (2.0 / 3.0) * 0.75709 + (1.0 / 3.0) * 0.76,
+            (2.0 / 3.0) * 0.70255 + (1.0 / 3.0) * 0.7,
+        ];
+        let expected_caps = scale_mshp_cooler_capacity_ratios_for_seer(15.0, &source_caps);
+        let expected_shrs = scale_mshp_cooler_shrs_for_seer(15.0, &source_shrs);
+        for stage in 0..4 {
+            let actual_cap = params[&format!("cooling_capacity_ratio_stage_{stage}")]
+                .as_f64()
+                .expect("stage capacity ratio");
+            assert!((actual_cap - expected_caps[stage]).abs() < 1e-12);
+            let actual_shr = params[&format!("shr_{stage}")].as_f64().expect("stage SHR");
+            assert!((actual_shr - expected_shrs[stage]).abs() < 1e-12);
         }
+        assert!(
+            warnings.is_empty(),
+            "declared in-range interpolation stays silent: {warnings:?}"
+        );
+    }
+
+    /// A gas furnace parsed from HPXML resolves analytically at one speed
+    /// using its fractional AFUE directly, with no multi-speed stage table.
+    #[test]
+    fn hpxml_gas_furnace_resolves_analytically_at_one_speed() {
+        let defaults = repo_defaults();
+        let systems = r#"<HVAC><HVACPlant>
+            <HeatingSystem>
+              <SystemIdentifier id="Furnace1"/>
+              <HeatingSystemType><Furnace/></HeatingSystemType>
+              <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+              <HeatingCapacity>60000</HeatingCapacity>
+              <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.85</Value></AnnualHeatingEfficiency>
+            </HeatingSystem>
+        </HVACPlant></HVAC>"#;
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(systems, &defaults)
+            .expect("the HPXML gas furnace resolves");
+        assert!(
+            warnings.is_empty(),
+            "analytical gas furnace resolution must not warn, got {warnings:?}"
+        );
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Gas Furnace")
+            .expect("Gas Furnace spec");
+        let cfg: GasFurnaceConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("GasFurnaceConfig");
+        assert_eq!(cfg.number_of_speeds, 1);
+        assert!(
+            (cfg.afue - 0.85).abs() < 1e-12,
+            "the furnace must retain its fractional AFUE directly, got {}",
+            cfg.afue
+        );
+        assert_eq!(cfg.stage_heating_capacities_w, None);
+        assert_eq!(cfg.stage_heating_eirs, None);
     }
 
     /// A ground-source heat pump rated in heating COP and cooling EER: the
@@ -4885,8 +5350,10 @@ mod tests {
                 &mut params,
                 &defaults,
                 "Air Conditioner",
+                "CoolingSystem1",
                 &mut warnings,
-            );
+            )
+            .expect("multi-speed resolution");
         });
 
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -4956,8 +5423,10 @@ mod tests {
                 "heating_capacity_ratio_stage",
             ),
             (
+                // 19.0 EER2 canonicalizes to 20.0 EER (1/0.95), the exact
+                // GSHP Cooler 2-speed anchor.
                 "EER2 on GSHP cooler",
-                gshp(hspf10.clone(), rating("EER2", 19.2, "Cooling")),
+                gshp(hspf10.clone(), rating("EER2", 19.0, "Cooling")),
                 "GSHP Cooler",
                 "cooling_capacity_ratio_stage",
             ),
@@ -5009,8 +5478,10 @@ mod tests {
             &mut params,
             &DefaultsStore::empty(),
             "Air Conditioner",
+            "CoolingSystem1",
             &mut warnings,
-        );
+        )
+        .expect("multi-speed resolution");
 
         assert_eq!(
             warnings.len(),
@@ -5051,99 +5522,879 @@ mod tests {
         assert_eq!(cooler.common.number_of_speeds, 1);
     }
 
-    /// A direct unit call with an efficiency kind the CSV never carries
-    /// (CSPF) misses strictly, names the available kinds, and collapses the
-    /// non-mini-split axis. HPXML parsing rejects CSPF before this point.
+    /// A multi-speed CSPF unit with no native stage table and no applicable
+    /// ductless bridge fails closed rather than warning and collapsing: a
+    /// fabricated single-speed axis would silently discard the ISO 16358-1
+    /// rating.
     #[test]
-    fn cspf_unit_call_warns_and_collapses_without_a_csv_row() {
+    fn cspf_multispeed_without_a_native_row_fails_closed() {
         let defaults = repo_defaults();
-        let mut params = Map::new();
-        params.insert("number_of_speeds".to_string(), json!(2));
-        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
-        params.insert("cooling_efficiency".to_string(), json!(16.0));
-        params.insert("cooling_efficiency_units".to_string(), json!("CSPF"));
+        for equipment_name in ["Air Conditioner", "ASHP Cooler"] {
+            let mut params = Map::new();
+            params.insert("number_of_speeds".to_string(), json!(2));
+            params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+            params.insert("cooling_efficiency".to_string(), json!(16.0));
+            params.insert("cooling_efficiency_units".to_string(), json!("CSPF"));
 
+            let mut warnings: Vec<Warning> = Vec::new();
+            let err = match apply_multispeed_cooling_parameters(
+                &mut params,
+                &defaults,
+                equipment_name,
+                "CoolingSystem1",
+                &mut warnings,
+            ) {
+                Ok(()) => panic!("a two-speed {equipment_name} CSPF unit must fail closed"),
+                Err(err) => err,
+            };
+            match err {
+                HpxmlError::MissingRatedPointData { system, reason } => {
+                    assert_eq!(system, format!("{equipment_name} `CoolingSystem1`"));
+                    assert!(reason.contains("2-speed"), "{reason}");
+                    assert!(reason.contains("CSPF"), "{reason}");
+                }
+                other => panic!("expected MissingRatedPointData, got {other}"),
+            }
+            assert!(
+                warnings.is_empty(),
+                "a fail-closed refusal is an error, not a warning: {warnings:?}"
+            );
+            assert!(
+                !params.contains_key("cooling_capacity_w_stage_0"),
+                "no stage data may be fabricated"
+            );
+        }
+    }
+
+    /// Replace a heat-pump template's cooling `SEER` rating with `CSPF`.
+    fn cspf_cooling(systems: String, cspf: f64) -> String {
+        systems.replace(
+            "<AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+            &format!(
+                "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>{cspf}</Value></AnnualCoolingEfficiency>"
+            ),
+        )
+    }
+
+    /// A fixed-speed room air conditioner rated in CSPF resolves analytically:
+    /// the ISO 16358-1 Clause 6.4 conversion gives `EIR = alpha / CSPF`, and
+    /// the Clause 6.4.4 cycling coefficient rides `plf_cd` without touching the
+    /// Winkler startup ramp.
+    #[test]
+    fn cspf_fixed_speed_room_ac_resolves_analytically_with_iso_plf_cd() {
+        let cspf = 5.5_f64;
+        let systems = cooling_systems(&format!(
+            "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+             <CoolingCapacity>12000</CoolingCapacity>\
+             <AnnualCoolingEfficiency><Units>CSPF</Units><Value>{cspf}</Value></AnnualCoolingEfficiency>"
+        ));
+        let (specs, warnings) =
+            resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                .expect("the CSPF room AC resolves");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let params = spec_params(&specs, "Room AC");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+        assert_eq!(params["cooling_efficiency_units"].as_str(), Some("CSPF"));
+        assert_eq!(params["cooling_efficiency"].as_f64(), Some(cspf));
+        assert_eq!(params["plf_cd"].as_f64(), Some(ISO16358_FSD_CD));
+
+        let cfg: RoomAcConfig = specs
+            .iter()
+            .find(|spec| spec.name == "Room AC")
+            .and_then(|spec| spec.typed_config.as_ref())
+            .expect("the room AC spec carries a typed config")
+            .typed()
+            .expect("RoomAcConfig");
+        assert_eq!(cfg.plf_cd, Some(ISO16358_FSD_CD));
+        assert_eq!(cfg.derived_plf_cd(), Some(ISO16358_FSD_CD));
+        let expected_eir = hares_physics::hvac_ratings::iso16358_fsd_cspf_to_eir_35(cspf);
+        assert!(
+            (cfg.eir - expected_eir).abs() < 1e-12,
+            "EIR {} must equal alpha / CSPF {expected_eir}",
+            cfg.eir
+        );
+        // The ISO cycling coefficient and the Winkler startup ramp are
+        // independent: only `plf_cd` carries 0.25.
+        assert_ne!(cfg.startup_cd, Some(ISO16358_FSD_CD));
+    }
+
+    /// A coexisting SEER or explicit EER remains the effective rating regardless
+    /// of document order; CSPF must not attach its fixed-speed PLF to it.
+    #[test]
+    fn cspf_does_not_override_preferred_cooling_ratings() {
+        for (units, value) in [("SEER", 16.0), ("EER", 12.0)] {
+            for preferred_first in [false, true] {
+                let cspf = "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>5.5</Value></AnnualCoolingEfficiency>";
+                let preferred = format!(
+                    "<AnnualCoolingEfficiency><Units>{units}</Units><Value>{value}</Value></AnnualCoolingEfficiency>"
+                );
+                let ratings = if preferred_first {
+                    format!("{preferred}{cspf}")
+                } else {
+                    format!("{cspf}{preferred}")
+                };
+                let systems = cooling_systems(&format!(
+                    "<CoolingSystemType>central air conditioner</CoolingSystemType>\
+                     <CoolingCapacity>36000</CoolingCapacity>\
+                     <CompressorType>single stage</CompressorType>{ratings}"
+                ));
+                let (specs, warnings) =
+                    resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                        .expect("a system with preferred SEER or EER resolves");
+                assert!(warnings.is_empty(), "{warnings:?}");
+                let params = spec_params(&specs, "Air Conditioner");
+                assert_eq!(
+                    params["cooling_efficiency_units"].as_str(),
+                    Some(units),
+                    "preferred_first={preferred_first}"
+                );
+                assert_eq!(params.get("plf_cd").and_then(Value::as_f64), None);
+                let cfg: CentralAirConditionerConfig = specs[0]
+                    .typed_config
+                    .as_ref()
+                    .expect("typed config")
+                    .typed()
+                    .expect("CentralAirConditionerConfig");
+                assert_eq!(cfg.plf_cd, None);
+                assert!((cfg.eir - BTU_PER_HR_PER_W / value).abs() < 1e-12);
+            }
+        }
+    }
+
+    /// A room AC cannot substitute SEER for its supported ratings. When CSPF
+    /// supplies the EIR alongside an inapplicable SEER entry, the CSPF remains
+    /// the effective rating and retains its ISO cycling coefficient.
+    #[test]
+    fn cspf_room_ac_keeps_iso_plf_when_seer_is_also_present() {
+        let cspf = 5.5_f64;
+        for cspf_first in [false, true] {
+            let seer = "<AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>";
+            let cspf_rating = format!(
+                "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>{cspf}</Value></AnnualCoolingEfficiency>"
+            );
+            let ratings = if cspf_first {
+                format!("{cspf_rating}{seer}")
+            } else {
+                format!("{seer}{cspf_rating}")
+            };
+            let systems = cooling_systems(&format!(
+                "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>12000</CoolingCapacity>{ratings}"
+            ));
+            let (specs, warnings) =
+                resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                    .expect("the supported CSPF rating resolves the room AC");
+            assert!(warnings.is_empty(), "cspf_first={cspf_first}: {warnings:?}");
+
+            let params = spec_params(&specs, "Room AC");
+            assert_eq!(params["cooling_efficiency_units"].as_str(), Some("CSPF"));
+            let cfg: RoomAcConfig = specs[0]
+                .typed_config
+                .as_ref()
+                .expect("typed config")
+                .typed()
+                .expect("RoomAcConfig");
+            let expected_eir = hares_physics::hvac_ratings::iso16358_fsd_cspf_to_eir_35(cspf);
+            assert!((cfg.eir - expected_eir).abs() < 1e-12);
+            assert_eq!(
+                cfg.plf_cd,
+                Some(ISO16358_FSD_CD),
+                "the CSPF-backed EIR must retain ISO C_D when SEER is also present"
+            );
+        }
+    }
+
+    /// An inapplicable SEER entry must not drive a room AC's speed inference
+    /// or stage lookup when a supported EER rating is also present.
+    #[test]
+    fn room_ac_seer_does_not_drive_speed_or_stage_resolution() {
+        for seer_first in [false, true] {
+            let seer = "<AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>";
+            let eer = "<AnnualCoolingEfficiency><Units>EER</Units><Value>12.0</Value></AnnualCoolingEfficiency>";
+            let ratings = if seer_first {
+                format!("{seer}{eer}")
+            } else {
+                format!("{eer}{seer}")
+            };
+            let systems = cooling_systems(&format!(
+                "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>12000</CoolingCapacity>{ratings}"
+            ));
+            let (specs, warnings) =
+                resolve_systems_with_defaults_and_warnings(&systems, &repo_defaults())
+                    .expect("the supported EER rating resolves the room AC");
+
+            assert!(warnings.is_empty(), "seer_first={seer_first}: {warnings:?}");
+            let params = spec_params(&specs, "Room AC");
+            assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+            assert_eq!(params["cooling_efficiency_units"].as_str(), Some("EER"));
+            let cfg: RoomAcConfig = specs[0]
+                .typed_config
+                .as_ref()
+                .expect("typed config")
+                .typed()
+                .expect("RoomAcConfig");
+            assert!((cfg.eir - BTU_PER_HR_PER_W / 12.0).abs() < 1e-12);
+        }
+    }
+
+    /// A ducted central air conditioner or air-to-air heat pump rated only in
+    /// CSPF without a declared compressor type is refused: CSPF carries no
+    /// speed inference for ducted equipment.
+    #[test]
+    fn cspf_ducted_systems_without_compressor_type_fail_closed() {
+        let central = cspf_cooling(
+            cooling_systems(
+                "<CoolingSystemType>central air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>36000</CoolingCapacity>\
+                 <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+            ),
+            5.0,
+        );
+        for systems in [
+            central,
+            cspf_cooling(heat_pump_of_type("air-to-air", ""), 5.0),
+        ] {
+            let err = resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                .expect_err("a ducted CSPF unit without CompressorType must fail closed");
+            assert!(
+                matches!(
+                    &err,
+                    HpxmlError::MissingField {
+                        path: "CompressorType",
+                        ..
+                    }
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    /// Fixed-speed air-cooled CSPF units on every supported air-cooled class
+    /// resolve analytically with `plf_cd = 0.25`.
+    #[test]
+    fn cspf_fixed_speed_ducted_ac_and_heat_pump_coolers_resolve_analytically() {
+        let cspf = 6.0_f64;
+        let expected_eir = hares_physics::hvac_ratings::iso16358_fsd_cspf_to_eir_35(cspf);
+
+        let ac_systems = cspf_cooling(
+            cooling_systems(
+                "<CoolingSystemType>central air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>36000</CoolingCapacity>\
+                 <CompressorType>single stage</CompressorType>\
+                 <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+            ),
+            cspf,
+        );
+        let (ac_specs, ac_warnings) =
+            resolve_systems_with_defaults_and_warnings(&ac_systems, &DefaultsStore::empty())
+                .expect("the single-stage CSPF central AC resolves");
+        assert!(ac_warnings.is_empty(), "{ac_warnings:?}");
+        let ac: CentralAirConditionerConfig = ac_specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("CentralAirConditionerConfig");
+        assert_eq!(ac.plf_cd, Some(ISO16358_FSD_CD));
+        assert_eq!(ac.derived_plf_cd(), Some(ISO16358_FSD_CD));
+        assert!((ac.eir - expected_eir).abs() < 1e-12);
+        // The Winkler startup ramp Cd uses the Clause 6.4 rated EER (>= 13),
+        // not the raw dimensionless CSPF (which would land in the low bucket).
+        assert_eq!(ac.startup_cd, Some(0.07));
+
+        for (heat_pump_type, cooler_name) in
+            [("air-to-air", "ASHP Cooler"), ("mini-split", "MSHP Cooler")]
+        {
+            let systems = cspf_cooling(
+                heat_pump_of_type(
+                    heat_pump_type,
+                    "<CompressorType>single stage</CompressorType>",
+                ),
+                cspf,
+            );
+            let (specs, warnings) =
+                resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                    .unwrap_or_else(|err| panic!("the single-stage {cooler_name} resolves: {err}"));
+            // A one-speed MSHP cooler borrows the ASHP `Single_1` curve and
+            // reports the substitution once; an ASHP cooler keeps its own
+            // single-stage family silently.
+            if cooler_name == "MSHP Cooler" {
+                assert_eq!(warnings.len(), 1, "{cooler_name}: {warnings:?}");
+                assert!(
+                    warnings[0].message.contains("ASHP Cooler Single_1"),
+                    "{cooler_name}: {}",
+                    warnings[0].message
+                );
+            } else {
+                assert!(warnings.is_empty(), "{cooler_name}: {warnings:?}");
+            }
+            let cooler = heat_pump_cooler_config(&specs, cooler_name);
+            assert_eq!(cooler.common.number_of_speeds, 1);
+            assert_eq!(cooler.common.plf_cd, Some(ISO16358_FSD_CD));
+            let eir = cooler.common.cooling_eir.expect("cooling EIR");
+            assert!(
+                (eir - expected_eir).abs() < 1e-12,
+                "{cooler_name} EIR {eir}"
+            );
+        }
+    }
+
+    /// Ground-source and water-source heat pumps are outside the ISO 16358-1
+    /// air-cooled scope: a CSPF cooler rating fails closed even when a
+    /// compressor type is declared.
+    #[test]
+    fn cspf_ground_and_water_source_heat_pumps_fail_closed() {
+        for (heat_pump_type, cooler_name) in [
+            ("ground-to-air", "GSHP Cooler"),
+            ("water-to-air", "WSHP Cooler"),
+        ] {
+            for extra in [
+                "",
+                "<CompressorType>single stage</CompressorType>",
+                "<CompressorType>two stage</CompressorType>",
+            ] {
+                let systems = cspf_cooling(heat_pump_of_type(heat_pump_type, extra), 5.0);
+                let err =
+                    resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                        .expect_err("an out-of-scope CSPF heat pump must fail closed");
+                assert!(
+                    matches!(err, HpxmlError::MissingRatedPointData { .. }),
+                    "{cooler_name}: {err}"
+                );
+            }
+        }
+    }
+
+    /// A four-speed ductless mini-split cooler bridges through the scoped Park
+    /// et al. (2020) Table B1 fit inside the market envelope, emitting exactly
+    /// one consolidated warning and feeding the bridged U.S. SEER to the gated
+    /// MSHP SEER transform.
+    #[test]
+    fn cspf_four_speed_mini_split_bridges_park_inside_the_envelope() {
+        let cspf = 6.0_f64;
+        let systems = cspf_cooling(heat_pump_of_type("mini-split", ""), cspf);
+        let defaults = repo_defaults();
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(&systems, &defaults)
+            .expect("the four-speed CSPF mini-split bridges");
+
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one consolidated warning: {warnings:?}"
+        );
+        let message = &warnings[0].message;
+        for fragment in ["Park", "Table B1", "market-screening", "native CSPF"] {
+            assert!(
+                message.contains(fragment),
+                "the warning must name '{fragment}': {message}"
+            );
+        }
+        for sigmoid_only_statistic in ["p < 0.001", "SE = 0.066"] {
+            assert!(
+                !message.contains(sigmoid_only_statistic),
+                "the linear bridge must not claim '{sigmoid_only_statistic}': {message}"
+            );
+        }
+
+        let cooler = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cooler.common.number_of_speeds, 4);
+        assert_eq!(
+            cooler.common.plf_cd, None,
+            "a variable-speed bridge keeps the speed-mode PLF"
+        );
+        let stage_caps = cooler
+            .common
+            .stage_cooling_capacities_w
+            .as_ref()
+            .expect("the bridged 4-speed stage table");
+        let stage_shrs = cooler.stage_shrs.as_ref().expect("the bridged stage SHRs");
+        assert_eq!(stage_caps.len(), 4);
+        assert_eq!(stage_shrs.len(), 4);
+
+        // Derive every stage from the bridged Btu/Wh SEER. Checking only the
+        // top capacity would also pass if the transform received raw CSPF.
+        let seer_ip = canonicalize_cspf_ductless_vsd(cspf).value;
+        let seer_row = defaults
+            .resolve_hvac_multispeed(MultispeedQuery {
+                equipment_name: "MSHP Cooler",
+                kind: HvacRatingKind::Seer,
+                value: seer_ip,
+                speeds: 4,
+            })
+            .expect("the SEER family used by the bridge");
+        let expected_caps =
+            scale_mshp_cooler_capacity_ratios_for_seer(seer_ip, &seer_row.row.capacity_ratios);
+        let expected_shrs = scale_mshp_cooler_shrs_for_seer(seer_ip, &seer_row.row.shrs);
+        let rated_capacity_w = conv::power_btu_h_to_w(36_000.0);
+        for stage in 0..4 {
+            assert!(
+                (stage_caps[stage] - rated_capacity_w * expected_caps[stage]).abs() < 1e-6,
+                "stage {stage} capacity must use bridged SEER {seer_ip}, got {}",
+                stage_caps[stage]
+            );
+            assert!(
+                (stage_shrs[stage] - expected_shrs[stage]).abs() < 1e-12,
+                "stage {stage} SHR must use bridged SEER {seer_ip}, got {}",
+                stage_shrs[stage]
+            );
+        }
+    }
+
+    /// A bridged U.S. SEER outside the Park et al. (2020) Table 4 market
+    /// envelope fails closed rather than fabricating a stage table.
+    #[test]
+    fn cspf_four_speed_mini_split_outside_the_envelope_fails_closed() {
+        let systems = cspf_cooling(heat_pump_of_type("mini-split", ""), 20.0);
+        let err = resolve_systems_with_defaults_and_warnings(&systems, &repo_defaults())
+            .expect_err("an out-of-envelope CSPF mini-split must fail closed");
+        assert!(
+            matches!(err, HpxmlError::MissingRatedPointData { .. }),
+            "{err}"
+        );
+    }
+
+    /// The Table 4 market envelope is inclusive at both ends. Values whose
+    /// bridged SEER is exactly 4.10 or 12.31 Wh/Wh remain eligible.
+    #[test]
+    fn cspf_park_bridge_accepts_both_market_envelope_boundaries() {
+        for (cspf, expected_seer_si) in [
+            (4.030_798_845_043_311, PARK_2020_MARKET_ENVELOPE_MIN_SEER_SI),
+            (
+                11.932_627_526_467_758,
+                PARK_2020_MARKET_ENVELOPE_MAX_SEER_SI,
+            ),
+        ] {
+            assert_eq!(
+                park_2020_ductless_vsd_cspf_to_seer_si(cspf),
+                expected_seer_si
+            );
+            assert!(
+                matches!(
+                    resolve_cspf_multispeed(
+                        &repo_defaults(),
+                        "MSHP Cooler",
+                        "CoolingSystem1",
+                        4,
+                        cspf
+                    ),
+                    Ok(CspfResolution::ParkBridge { .. })
+                ),
+                "CSPF {cspf} at the {expected_seer_si} Wh/Wh boundary must bridge"
+            );
+        }
+    }
+
+    /// Room AC remains scalar even if custom defaults contain a multi-speed
+    /// family; accepting the rows would silently discard their stages.
+    #[test]
+    fn multi_speed_room_ac_fails_closed_with_native_rows() {
+        for (kind, value) in [(HvacRatingKind::Cspf, 5.0), (HvacRatingKind::Eer, 12.0)] {
+            let store = DefaultsStore::from_multispeed_rows(vec![multispeed_row(
+                "Room AC",
+                kind,
+                value,
+                &[0.6, 1.0],
+            )]);
+            let systems = cooling_systems(&format!(
+                "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>12000</CoolingCapacity>\
+                 <CompressorType>two stage</CompressorType>\
+                 <AnnualCoolingEfficiency><Units>{}</Units><Value>{value}</Value></AnnualCoolingEfficiency>",
+                kind.unit_label()
+            ));
+            let err = resolve_systems_with_defaults_and_warnings(&systems, &store)
+                .expect_err("a multi-speed Room AC must fail closed");
+            assert!(
+                matches!(err, HpxmlError::MissingRatedPointData { .. }),
+                "{}: {err}",
+                kind.unit_label()
+            );
+        }
+    }
+
+    /// A high-EER Room AC remains scalar instead of entering the central
+    /// equipment's efficiency-threshold speed inference and native lookup.
+    #[test]
+    fn high_eer_room_ac_stays_scalar_without_a_stage_lookup() {
+        let store = DefaultsStore::from_multispeed_rows(vec![multispeed_row(
+            "Room AC",
+            HvacRatingKind::Eer,
+            20.0,
+            &[0.6, 1.0],
+        )]);
+        let systems = cooling_systems(
+            "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+             <CoolingCapacity>12000</CoolingCapacity>\
+             <AnnualCoolingEfficiency><Units>EER</Units><Value>20.0</Value></AnnualCoolingEfficiency>",
+        );
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(&systems, &store)
+            .expect("a high-EER Room AC resolves analytically at one speed");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let params = spec_params(&specs, "Room AC");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+        assert!(!params.contains_key("cooling_eir_stage_0"));
+        let cfg: RoomAcConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("RoomAcConfig");
+        assert!((cfg.eir - BTU_PER_HR_PER_W / 20.0).abs() < 1e-12);
+    }
+
+    /// A two-stage mini-split rated in CSPF has no native stage table and no
+    /// applicable bridge: it fails closed.
+    #[test]
+    fn cspf_two_speed_mini_split_without_native_rows_fails_closed() {
+        let systems = cspf_cooling(
+            heat_pump_of_type("mini-split", "<CompressorType>two stage</CompressorType>"),
+            5.0,
+        );
+        let err = resolve_systems_with_defaults_and_warnings(&systems, &repo_defaults())
+            .expect_err("a two-stage CSPF mini-split must fail closed");
+        assert!(
+            matches!(err, HpxmlError::MissingRatedPointData { .. }),
+            "{err}"
+        );
+    }
+
+    fn multispeed_row(
+        equipment_name: &str,
+        kind: HvacRatingKind,
+        value: f64,
+        capacity_ratios: &[f64],
+    ) -> crate::defaults::HvacMultispeedParameters {
+        let speeds = capacity_ratios.len();
+        crate::defaults::HvacMultispeedParameters {
+            hvac_name: equipment_name.to_string(),
+            efficiency_kind: kind,
+            efficiency_value: value,
+            number_of_speeds: speeds,
+            capacity_ratios: capacity_ratios.to_vec(),
+            airflow_ratios: vec![1.0; speeds],
+            cops: vec![5.0; speeds],
+            shrs: vec![0.8; speeds],
+        }
+    }
+
+    /// Native multi-speed CSPF tables are the supported path for equipment
+    /// outside the analytical air-cooled fixed-speed conversion. The early
+    /// speed/scope gate must not reject these rows before the store sees them.
+    #[test]
+    fn cspf_native_multispeed_rows_resolve_for_ground_and_water_source_coolers() {
+        for (heat_pump_type, cooler_name) in [
+            ("ground-to-air", "GSHP Cooler"),
+            ("water-to-air", "WSHP Cooler"),
+        ] {
+            let store = DefaultsStore::from_multispeed_rows(vec![multispeed_row(
+                cooler_name,
+                HvacRatingKind::Cspf,
+                5.0,
+                &[0.6, 1.0],
+            )]);
+            let systems = cspf_cooling(
+                heat_pump_of_type(heat_pump_type, "<CompressorType>two stage</CompressorType>"),
+                5.0,
+            );
+            let (specs, warnings) = resolve_systems_with_defaults_and_warnings(&systems, &store)
+                .unwrap_or_else(|err| {
+                    panic!("native two-stage {cooler_name} CSPF rows must resolve: {err}")
+                });
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| warning.message.contains(cooler_name)),
+                "the native cooling lookup must not warn: {warnings:?}"
+            );
+            let cooler = heat_pump_cooler_config(&specs, cooler_name);
+            assert_eq!(cooler.common.number_of_speeds, 2);
+            assert_eq!(cooler.common.plf_cd, None);
+            assert_eq!(
+                cooler.common.stage_cooling_eirs.as_deref(),
+                Some(&[0.2, 0.2][..])
+            );
+        }
+    }
+
+    /// A malformed native CSPF interpolation is a data error, not a lookup
+    /// miss. Falling through to the SEER bridge would hide the broken custom
+    /// table and silently simulate a different rating.
+    #[test]
+    fn incompatible_native_cspf_brackets_do_not_fall_back_to_seer() {
+        let cspf = 5.5;
+        let seer_ip = canonicalize_cspf_ductless_vsd(cspf).value;
+        let store = DefaultsStore::from_multispeed_rows(vec![
+            multispeed_row(
+                "MSHP Cooler",
+                HvacRatingKind::Cspf,
+                5.0,
+                &[0.4, 0.6, 0.8, 1.2],
+            ),
+            multispeed_row(
+                "MSHP Cooler",
+                HvacRatingKind::Cspf,
+                6.0,
+                &[0.5, 0.7, 0.9, 1.2],
+            ),
+            multispeed_row(
+                "MSHP Cooler",
+                HvacRatingKind::Seer,
+                seer_ip,
+                &[0.4, 0.6, 0.8, 1.2],
+            ),
+        ]);
+        let mut params = Map::new();
+        params.insert("number_of_speeds".to_string(), json!(4));
+        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+        params.insert("cooling_efficiency".to_string(), json!(cspf));
+        params.insert("cooling_efficiency_units".to_string(), json!("CSPF"));
+        let mut warnings = Vec::new();
+
+        let err = apply_multispeed_cooling_parameters(
+            &mut params,
+            &store,
+            "MSHP Cooler",
+            "CoolingSystem1",
+            &mut warnings,
+        )
+        .expect_err("incompatible native CSPF brackets must fail closed");
+        assert!(
+            matches!(
+                &err,
+                HpxmlError::MissingRatedPointData { reason, .. }
+                    if reason.contains("interpolation brackets")
+            ),
+            "the error must retain the native table failure: {err}"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!params.contains_key("cooling_capacity_ratio_stage_0"));
+    }
+
+    /// A malformed SEER family reached by the Park bridge retains the bracket
+    /// failure instead of collapsing it into a generic unsupported-rating error.
+    #[test]
+    fn incompatible_park_seer_brackets_retain_the_native_failure() {
+        let store = DefaultsStore::from_multispeed_rows(vec![
+            multispeed_row(
+                "MSHP Cooler",
+                HvacRatingKind::Seer,
+                15.0,
+                &[0.4, 0.6, 0.8, 1.2],
+            ),
+            multispeed_row(
+                "MSHP Cooler",
+                HvacRatingKind::Seer,
+                20.0,
+                &[0.5, 0.7, 0.9, 1.2],
+            ),
+        ]);
+        let err = match resolve_cspf_multispeed(&store, "MSHP Cooler", "CoolingSystem1", 4, 5.5) {
+            Ok(_) => panic!("incompatible SEER brackets must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                &err,
+                HpxmlError::MissingRatedPointData { reason, .. }
+                    if reason.contains("interpolation brackets")
+            ),
+            "the error must retain the SEER table failure: {err}"
+        );
+    }
+
+    /// Native `CSPF` rows resolve silently and are emitted verbatim: the MSHP
+    /// SEER SHR/capacity scaling is gated on a declared `SEER` match and must
+    /// not touch a `CSPF` lookup.
+    #[test]
+    fn cspf_native_multispeed_rows_resolve_silently_without_seer_scaling() {
+        use crate::defaults::HvacMultispeedParameters;
+        let caps = [0.48889, 0.66667, 0.84444, 1.2];
+        let shrs = [0.86256, 0.7987, 0.76, 0.70255];
+        let cops = [5.0, 4.6, 4.2, 3.8];
+        let store = DefaultsStore::from_multispeed_rows(vec![HvacMultispeedParameters {
+            hvac_name: "MSHP Cooler".to_string(),
+            efficiency_kind: HvacRatingKind::Cspf,
+            efficiency_value: 5.0,
+            number_of_speeds: 4,
+            capacity_ratios: caps.to_vec(),
+            airflow_ratios: vec![1.0; 4],
+            cops: cops.to_vec(),
+            shrs: shrs.to_vec(),
+        }]);
+
+        let mut params = Map::new();
+        params.insert("number_of_speeds".to_string(), json!(4));
+        params.insert("cooling_capacity_w".to_string(), json!(10_000.0));
+        params.insert("cooling_efficiency".to_string(), json!(5.0));
+        params.insert("cooling_efficiency_units".to_string(), json!("CSPF"));
         let mut warnings: Vec<Warning> = Vec::new();
         apply_multispeed_cooling_parameters(
             &mut params,
-            &defaults,
-            "Air Conditioner",
+            &store,
+            "MSHP Cooler",
+            "CoolingSystem1",
             &mut warnings,
+        )
+        .expect("native CSPF rows resolve");
+        assert!(
+            warnings.is_empty(),
+            "native CSPF rows are silent: {warnings:?}"
+        );
+        for stage in 0..4 {
+            let cap = params[&format!("cooling_capacity_ratio_stage_{stage}")]
+                .as_f64()
+                .expect("stage capacity ratio");
+            assert!(
+                (cap - caps[stage]).abs() < 1e-12,
+                "stage {stage} capacity must be emitted verbatim, got {cap}"
+            );
+            let shr = params[&format!("shr_{stage}")].as_f64().expect("stage SHR");
+            assert!(
+                (shr - shrs[stage]).abs() < 1e-12,
+                "stage {stage} SHR must not be SEER-scaled, got {shr}"
+            );
+            let eir = params[&format!("cooling_eir_stage_{stage}")]
+                .as_f64()
+                .expect("stage EIR");
+            assert!((eir - 1.0 / cops[stage]).abs() < 1e-12);
+        }
+    }
+
+    fn assert_cspf_autosize_rebuild_matches_direct(
+        systems: &str,
+        defaults: &DefaultsStore,
+        equipment_name: &str,
+        capacity_element: &str,
+    ) {
+        let (direct_specs, _) = resolve_systems_with_defaults_and_warnings(systems, defaults)
+            .unwrap_or_else(|err| panic!("sized {equipment_name} must resolve: {err}"));
+        let direct = direct_specs
+            .iter()
+            .find(|spec| spec.name == equipment_name)
+            .expect("the direct cooler spec");
+        let direct_typed = direct
+            .typed_config
+            .clone()
+            .expect("the sized config is typed");
+        let capacity_w = direct.parameters["cooling_capacity_w"]
+            .as_f64()
+            .expect("the direct capacity");
+
+        let autosized_systems = systems.replace(capacity_element, "");
+        let (autosized_specs, _) =
+            resolve_systems_with_defaults_and_warnings(&autosized_systems, defaults)
+                .unwrap_or_else(|err| panic!("autosized {equipment_name} must resolve: {err}"));
+        let mut params = spec_params(&autosized_specs, equipment_name).clone();
+        assert!(
+            params.contains_key("autosize_cooling"),
+            "{equipment_name} must defer its missing capacity"
+        );
+        params.insert("cooling_capacity_w".to_string(), json!(capacity_w));
+
+        let rebuilt = rebuild_hvac_typed_config(equipment_name, &params, &DuctDseParams::default())
+            .unwrap_or_else(|err| panic!("{equipment_name} must rebuild: {err}"));
+        assert_eq!(
+            rebuilt, direct_typed,
+            "{equipment_name} changed across the autosize rebuild"
+        );
+    }
+
+    /// Every supported fixed-speed CSPF cooler reproduces its complete typed
+    /// config, including `plf_cd`, when autosizing supplies the capacity and
+    /// the post-autosize rebuild runs.
+    #[test]
+    fn cspf_fixed_speed_configs_survive_the_autosize_rebuild() {
+        let cspf = 5.5_f64;
+        let room = cooling_systems(&format!(
+            "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+             <CoolingCapacity>12000</CoolingCapacity>\
+             <AnnualCoolingEfficiency><Units>CSPF</Units><Value>{cspf}</Value></AnnualCoolingEfficiency>"
+        ));
+        let central = cspf_cooling(
+            cooling_systems(
+                "<CoolingSystemType>central air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>36000</CoolingCapacity>\
+                 <CompressorType>single stage</CompressorType>\
+                 <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+            ),
+            cspf,
+        );
+        let cases = [
+            (room, "Room AC", "<CoolingCapacity>12000</CoolingCapacity>"),
+            (
+                central,
+                "Air Conditioner",
+                "<CoolingCapacity>36000</CoolingCapacity>",
+            ),
+            (
+                cspf_cooling(
+                    heat_pump_of_type(
+                        "air-to-air",
+                        "<CompressorType>single stage</CompressorType>",
+                    ),
+                    cspf,
+                ),
+                "ASHP Cooler",
+                "<CoolingCapacity>36000.0</CoolingCapacity>",
+            ),
+            (
+                cspf_cooling(
+                    heat_pump_of_type(
+                        "mini-split",
+                        "<CompressorType>single stage</CompressorType>",
+                    ),
+                    cspf,
+                ),
+                "MSHP Cooler",
+                "<CoolingCapacity>36000.0</CoolingCapacity>",
+            ),
+        ];
+
+        for (systems, equipment_name, capacity_element) in cases {
+            assert_cspf_autosize_rebuild_matches_direct(
+                &systems,
+                &DefaultsStore::empty(),
+                equipment_name,
+                capacity_element,
+            );
+        }
+    }
+
+    /// Native and Park-bridged multi-speed CSPF paths both retain their
+    /// resolved stage tables when the capacity arrives only at the rebuild.
+    #[test]
+    fn cspf_multispeed_stage_tables_survive_the_autosize_rebuild() {
+        let native_store = DefaultsStore::from_multispeed_rows(vec![multispeed_row(
+            "Air Conditioner",
+            HvacRatingKind::Cspf,
+            5.0,
+            &[0.6, 1.0],
+        )]);
+        let native = cspf_cooling(
+            cooling_systems(
+                "<CoolingSystemType>central air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>36000</CoolingCapacity>\
+                 <CompressorType>two stage</CompressorType>\
+                 <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>",
+            ),
+            5.0,
+        );
+        assert_cspf_autosize_rebuild_matches_direct(
+            &native,
+            &native_store,
+            "Air Conditioner",
+            "<CoolingCapacity>36000</CoolingCapacity>",
         );
 
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let message = &warnings[0].message;
-        for fragment in ["Air Conditioner", "2 speeds", "CSPF", "16", "SEER"] {
-            assert!(
-                message.contains(fragment),
-                "the warning must name '{fragment}': {message}"
-            );
-        }
-        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
-        assert!(!params.contains_key("cooling_capacity_w_stage_0"));
-    }
-
-    /// A multi-speed gas furnace whose requested speed count has no AFUE row
-    /// is refused: one structured warning names the available kinds for that
-    /// speed count and the axis collapses to one speed with no stage data.
-    #[test]
-    fn multispeed_furnace_kind_miss_warns_and_collapses() {
-        let defaults = repo_defaults();
-        let mut params = Map::new();
-        params.insert("number_of_speeds".to_string(), json!(4));
-        params.insert("efficiency_afue".to_string(), json!(0.90));
-        params.insert("heating_capacity_w".to_string(), json!(10_000.0));
-
-        let mut warnings: Vec<Warning> = Vec::new();
-        apply_multispeed_furnace_parameters(&mut params, &defaults, "Gas Furnace", &mut warnings);
-
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0].source, "hpxml".into());
-        let message = &warnings[0].message;
-        for fragment in [
-            "Gas Furnace",
-            "4 speeds",
-            "AFUE",
-            "90",
-            "available efficiency kinds: none",
-        ] {
-            assert!(
-                message.contains(fragment),
-                "the warning must name '{fragment}': {message}"
-            );
-        }
-        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
-        assert!(!params.contains_key("heating_capacity_ratio_stage_0"));
-        assert!(!params.contains_key("heating_eir_stage_0"));
-    }
-
-    /// An autosized multi-speed furnace with a same-kind miss collapses to one
-    /// speed before sizing; the rebuild after capacity injection yields a
-    /// single-speed GasFurnaceConfig with no stage table.
-    #[test]
-    fn autosized_multispeed_furnace_kind_miss_rebuilds_single_speed() {
-        let defaults = repo_defaults();
-        let mut params = Map::new();
-        params.insert("number_of_speeds".to_string(), json!(4));
-        params.insert("efficiency_afue".to_string(), json!(0.90));
-
-        let mut warnings: Vec<Warning> = Vec::new();
-        apply_multispeed_furnace_parameters(&mut params, &defaults, "Gas Furnace", &mut warnings);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
-
-        params.insert("heating_capacity_w".to_string(), json!(10_000.0));
-        params.insert("zone_id".to_string(), json!(1));
-        let rebuilt = rebuild_hvac_typed_config("Gas Furnace", &params, &DuctDseParams::default())
-            .expect("the autosized furnace rebuilds");
-        let furnace: GasFurnaceConfig = rebuilt.typed().expect("GasFurnaceConfig");
-        assert_eq!(furnace.number_of_speeds, 1);
-        assert_eq!(furnace.stage_heating_capacities_w, None);
-
-        use hares_equipment::Equipment;
-        let mut eq = hares_equipment::hvac::furnace::GasFurnace::new(rebuilt.clone());
-        eq.init(&rebuilt, &make_env())
-            .expect("the single-speed furnace initializes cleanly");
+        let bridged = cspf_cooling(heat_pump_of_type("mini-split", ""), 6.0);
+        assert_cspf_autosize_rebuild_matches_direct(
+            &bridged,
+            &repo_defaults(),
+            "MSHP Cooler",
+            "<CoolingCapacity>36000.0</CoolingCapacity>",
+        );
     }
 
     /// A mini-split heater rated in COP has no MSHP Heater row (the CSV
@@ -5458,48 +6709,6 @@ mod tests {
                 "the fully autosized {name} must match both up-front stage tables bit-for-bit"
             );
         }
-    }
-
-    /// An autosized two-speed gas furnace's post-autosize rebuild reproduces
-    /// the up-front stage table and EIRs bit-for-bit.
-    #[test]
-    fn autosized_two_speed_furnace_rebuild_matches_the_rated_resolve() {
-        let defaults = repo_defaults();
-        let build = |rated_capacity_w: Option<f64>| {
-            let mut params = Map::new();
-            params.insert("number_of_speeds".to_string(), json!(2));
-            params.insert("efficiency_afue".to_string(), json!(0.90));
-            if let Some(rated) = rated_capacity_w {
-                params.insert("heating_capacity_w".to_string(), json!(rated));
-            }
-            let mut warnings: Vec<Warning> = Vec::new();
-            apply_multispeed_furnace_parameters(
-                &mut params,
-                &defaults,
-                "Gas Furnace",
-                &mut warnings,
-            );
-            params
-        };
-
-        let rated = try_build_gas_furnace_config(
-            "Gas Furnace",
-            &build(Some(10_000.0)),
-            &DuctDseParams::default(),
-        )
-        .expect("the rated furnace builds");
-
-        let mut autosized_params = build(None);
-        autosized_params.insert("heating_capacity_w".to_string(), json!(10_000.0));
-        let rebuilt =
-            rebuild_hvac_typed_config("Gas Furnace", &autosized_params, &DuctDseParams::default())
-                .expect("the autosized furnace rebuilds");
-
-        assert_eq!(
-            typed_data(&rebuilt),
-            typed_data(&rated),
-            "the furnace rebuild must match the up-front resolve bit-for-bit"
-        );
     }
 
     use super::super::building::{DuctSystem, DuctType, Site, XmlNode, Zone};
@@ -6918,23 +8127,49 @@ mod tests {
     }
 
     #[test]
-    fn heat_pump_cooler_builder_forces_four_speeds_for_minisplit() {
-        let mut params = Map::new();
-        params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
-        params.insert("efficiency_seer".to_string(), json!(18.0));
-        params.insert("number_of_speeds".to_string(), json!(1));
-        let ec = try_build_heat_pump_cooler_config(
-            "MSHP Cooler",
-            &params,
-            &DuctDseParams::default(),
-            true,
-        )
-        .expect("MSHP cooler typed config should be built");
+    fn heat_pump_cooler_builder_honors_declared_minisplit_speeds() {
+        let build = |n_speeds: u64, mode: Option<&str>| {
+            let mut params = Map::new();
+            params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
+            params.insert("efficiency_seer".to_string(), json!(18.0));
+            params.insert("number_of_speeds".to_string(), json!(n_speeds));
+            if let Some(mode) = mode {
+                params.insert("speed_control_mode".to_string(), json!(mode));
+            }
+            let ec = try_build_heat_pump_cooler_config(
+                "MSHP Cooler",
+                &params,
+                &DuctDseParams::default(),
+                true,
+            )
+            .expect("MSHP cooler typed config should be built");
+            use hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig;
+            ec.typed::<HeatPumpCoolerConfig>()
+                .expect("typed cooler config")
+        };
 
-        use hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig;
-        let cfg: HeatPumpCoolerConfig = ec.typed().expect("typed cooler config");
-        assert!(cfg.common.is_mini_split);
-        assert_eq!(cfg.common.number_of_speeds, 4);
+        let two = build(2, Some("two_speed"));
+        assert!(two.common.is_mini_split);
+        assert_eq!(two.common.number_of_speeds, 2);
+        assert_eq!(
+            two.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(two.effective_number_of_speeds(), 2);
+
+        let single = build(1, Some("single_speed"));
+        assert_eq!(single.common.number_of_speeds, 1);
+        assert_eq!(
+            single.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(single.effective_number_of_speeds(), 1);
+
+        // No declared mode: the mini-split keeps its four-speed default.
+        let variable = build(4, None);
+        assert_eq!(variable.common.number_of_speeds, 4);
+        assert_eq!(variable.common.speed_control_mode, None);
+        assert_eq!(variable.effective_number_of_speeds(), 4);
     }
 
     #[test]
@@ -7949,66 +9184,6 @@ mod tests {
     }
 
     #[test]
-    fn gas_furnace_multispeed_csv_stage_capacities_and_eirs_are_applied() {
-        let defaults = repo_defaults();
-
-        // CSV row: Gas Furnace, 90 AFUE, 2 speeds → capacity ratios [0.65, 1.0], COPs [0.88, 0.90]
-        let rated_capacity_w = 10_000.0_f64;
-        let afue = 0.90_f64;
-        let mut params = Map::new();
-        params.insert("efficiency_afue".to_string(), json!(afue));
-        params.insert("heating_capacity_w".to_string(), json!(rated_capacity_w));
-        params.insert("number_of_speeds".to_string(), json!(2u64));
-
-        let mut warnings: Vec<Warning> = Vec::new();
-        apply_multispeed_furnace_parameters(&mut params, &defaults, "Gas Furnace", &mut warnings);
-        assert!(
-            warnings.is_empty(),
-            "an exact AFUE match must stay silent, got {warnings:?}"
-        );
-
-        let ec = try_build_gas_furnace_config("Gas Furnace", &params, &DuctDseParams::default())
-            .expect("must not error for 2-speed gas furnace");
-
-        use hares_equipment::hvac::heating_config::GasFurnaceConfig;
-        let cfg: GasFurnaceConfig = ec.typed().expect("must deserialize to GasFurnaceConfig");
-
-        let stage_caps = cfg
-            .stage_heating_capacities_w
-            .expect("2-speed furnace must have stage_heating_capacities_w");
-        let stage_eirs = cfg
-            .stage_heating_eirs
-            .expect("2-speed furnace must have stage_heating_eirs");
-
-        assert_eq!(stage_caps.len(), 2, "must have exactly 2 stage capacities");
-        assert_eq!(stage_eirs.len(), 2, "must have exactly 2 stage EIRs");
-
-        // Stage 0: ratio 0.65 → 6500 W; EIR = 1/0.88
-        assert!(
-            (stage_caps[0] - rated_capacity_w * 0.65).abs() < 1.0,
-            "low stage capacity must be capacity×0.65, got {}",
-            stage_caps[0]
-        );
-        assert!(
-            (stage_eirs[0] - 1.0 / 0.88).abs() < 1e-6,
-            "low stage EIR must be 1/0.88, got {}",
-            stage_eirs[0]
-        );
-
-        // Stage 1: ratio 1.0 → 10 000 W; EIR = 1/0.90
-        assert!(
-            (stage_caps[1] - rated_capacity_w * 1.0).abs() < 1.0,
-            "high stage capacity must equal rated capacity, got {}",
-            stage_caps[1]
-        );
-        assert!(
-            (stage_eirs[1] - 1.0 / 0.90).abs() < 1e-6,
-            "high stage EIR must be 1/0.90, got {}",
-            stage_eirs[1]
-        );
-    }
-
-    #[test]
     fn electric_auxiliary_energy_kwh_per_year_converts_to_watts() {
         let xml = r#"
             <HPXML>
@@ -8107,53 +9282,17 @@ mod tests {
         );
     }
 
-    // ---- minisplit 10-to-4 stage remap ----
-
-    #[test]
-    fn remap_minisplit_stages_subsamples_10_to_4() {
-        let ratios: Vec<f64> = (0..10).map(|i| (i + 1) as f64 * 0.1).collect();
-        let cops: Vec<f64> = (0..10).map(|i| 2.0 + i as f64 * 0.5).collect();
-        let shrs: Vec<f64> = (0..10).map(|i| 0.70 + i as f64 * 0.01).collect();
-
-        let (r, c, s) = remap_minisplit_stages(&ratios, &cops, &shrs, 4);
-
-        assert_eq!(r, vec![ratios[1], ratios[3], ratios[5], ratios[9]]);
-        assert_eq!(c, vec![cops[1], cops[3], cops[5], cops[9]]);
-        assert_eq!(s, vec![shrs[1], shrs[3], shrs[5], shrs[9]]);
-    }
-
-    #[test]
-    fn remap_minisplit_stages_passthrough_when_not_10() {
-        let ratios = vec![0.5, 0.75, 1.0, 1.2];
-        let cops = vec![3.0, 3.5, 4.0, 4.5];
-        let shrs = vec![0.78, 0.76, 0.74, 0.72];
-
-        let (r, c, s) = remap_minisplit_stages(&ratios, &cops, &shrs, 4);
-        assert_eq!(r, ratios);
-        assert_eq!(c, cops);
-        assert_eq!(s, shrs);
-    }
-
-    #[test]
-    fn remap_minisplit_stages_passthrough_when_not_4_speeds() {
-        let ratios: Vec<f64> = (0..10).map(|i| (i + 1) as f64 * 0.1).collect();
-        let cops: Vec<f64> = (0..10).map(|i| 2.0 + i as f64 * 0.5).collect();
-        let shrs: Vec<f64> = (0..10).map(|i| 0.70 + i as f64 * 0.01).collect();
-
-        let (r, c, s) = remap_minisplit_stages(&ratios, &cops, &shrs, 2);
-        assert_eq!(r, ratios);
-        assert_eq!(c, cops);
-        assert_eq!(s, shrs);
-    }
-
     // ---- MSHP resolver-level speed forcing ----
 
     #[test]
-    fn mshp_heater_forces_four_speeds_with_no_compressor_type() {
+    fn mshp_heater_defaults_to_four_speeds_with_no_compressor_type() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(10_000.0));
         params.insert("efficiency_hspf".to_string(), json!(9.0));
-        // No CompressorType → n_speeds from defaults should be 1, but MSHP forces 4.
+        // No CompressorType and no explicit speed metadata: the mini-split
+        // model defaults to four variable-speed stages.
+        params.insert("number_of_speeds".to_string(), json!(4));
+        params.insert("speed_control_mode".to_string(), json!("variable_speed"));
         let ec = try_build_heat_pump_heater_config(
             "MSHP Heater",
             &params,
@@ -8166,15 +9305,19 @@ mod tests {
         let cfg: HeatPumpHeaterConfig = ec.typed().expect("typed heater config");
         assert!(cfg.common.is_mini_split);
         assert_eq!(cfg.common.number_of_speeds, 4);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::VariableSpeedIdeal)
+        );
     }
 
     #[test]
-    fn mshp_heater_forces_four_speeds_even_with_single_stage_compressor_type() {
+    fn mshp_heater_honors_single_stage_compressor_type() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(10_000.0));
         params.insert("efficiency_hspf".to_string(), json!(9.0));
         params.insert("number_of_speeds".to_string(), json!(1));
-        // Even if CompressorType says single_stage → MSHP still forces 4.
+        params.insert("speed_control_mode".to_string(), json!("single_speed"));
         let ec = try_build_heat_pump_heater_config(
             "MSHP Heater",
             &params,
@@ -8186,7 +9329,12 @@ mod tests {
         use hares_equipment::hvac::heat_pump_config::HeatPumpHeaterConfig;
         let cfg: HeatPumpHeaterConfig = ec.typed().expect("typed heater config");
         assert!(cfg.common.is_mini_split);
-        assert_eq!(cfg.common.number_of_speeds, 4);
+        assert_eq!(cfg.common.number_of_speeds, 1);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 1);
     }
 
     // ---- HeatPump FractionHeatLoadServed / FractionCoolLoadServed ----
@@ -8420,6 +9568,366 @@ mod tests {
                <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>
                {fraction_element}"#
         ))
+    }
+
+    /// A cooling-only mini-split carrying an optional `<CompressorType>`.
+    fn mini_split_cooling_of(compressor_type: Option<&str>) -> String {
+        let compressor = compressor_type
+            .map(|ct| format!("<CompressorType>{ct}</CompressorType>"))
+            .unwrap_or_default();
+        cooling_systems(&format!(
+            r#"<CoolingSystemType>mini-split</CoolingSystemType>
+               <CoolingSystemFuel>electricity</CoolingSystemFuel>
+               <CoolingCapacity>12000.0</CoolingCapacity>
+               {compressor}
+               <AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>"#
+        ))
+    }
+
+    fn curve_coefficients(params: &Map<String, Value>) -> Vec<f64> {
+        let raw = params["capacity_biquadratic_coeffs"]
+            .as_str()
+            .expect("the axis attached a capacity curve");
+        serde_json::from_str(raw).expect("the capacity curve list parses")
+    }
+
+    /// A cooling-only mini-split that omits `<CompressorType>` keeps the
+    /// four-speed variable-speed model with its own `Variable_1..4` curves and
+    /// no degraded-path warning.
+    #[test]
+    fn cooling_only_mini_split_without_compressor_type_stays_four_speed_variable() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &mini_split_cooling_of(None),
+            &repo_defaults(),
+        )
+        .expect("a cooling-only mini-split resolves");
+        assert!(warnings.is_empty(), "no degraded path: {warnings:?}");
+
+        let params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(4));
+        assert_eq!(
+            params["speed_control_mode"].as_str(),
+            Some("variable_speed")
+        );
+        assert!(
+            params.contains_key("cooling_capacity_ratio_stage_3"),
+            "the four-stage ladder is populated"
+        );
+        // MSHP Cooler.csv Variable_1..4: the first capacity curve's leading
+        // coefficient is 1.008993522, not the ASHP fallback's 1.55736.
+        assert_eq!(curve_coefficients(params)[0], 1.008993522);
+
+        let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cfg.common.number_of_speeds, 4);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::VariableSpeedIdeal)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 4);
+        assert_eq!(
+            cfg.cooling_speed_control_mode(),
+            SpeedControlMode::VariableSpeedIdeal
+        );
+    }
+
+    /// A two-stage cooling-only mini-split downsamples `4 -> 2`, preserves the
+    /// `1.2` top-capacity ratio, attaches the ASHP `Double_1..2` fallback
+    /// curves, and reports both the downsampling and the fallback in one
+    /// consolidated warning.
+    #[test]
+    fn cooling_only_mini_split_two_stage_downsamples_with_ashp_double_curves() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &mini_split_cooling_of(Some("two stage")),
+            &repo_defaults(),
+        )
+        .expect("a two-stage cooling-only mini-split resolves");
+        assert_eq!(warnings.len(), 1, "one consolidated warning: {warnings:?}");
+        let message = &warnings[0].message;
+        assert!(message.contains("downsampled"), "{message}");
+        assert!(message.contains("ASHP Cooler Double_1..2"), "{message}");
+
+        let params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(2));
+        assert_eq!(params["speed_control_mode"].as_str(), Some("two_speed"));
+        assert_eq!(params["cooling_capacity_ratio_stage_0"], json!(0.48889));
+        assert_eq!(params["cooling_capacity_ratio_stage_1"], json!(1.2));
+        // ASHP Cooler.csv Double_1: leading capacity coefficient 1.658788.
+        assert_eq!(curve_coefficients(params)[0], 1.658788);
+
+        let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cfg.common.number_of_speeds, 2);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 2);
+        assert_eq!(
+            cfg.cooling_speed_control_mode(),
+            SpeedControlMode::TwoSpeedSetpoint
+        );
+        assert_eq!(
+            cfg.common.stage_cooling_capacities_w.as_ref().map(Vec::len),
+            Some(2)
+        );
+    }
+
+    /// A single-stage cooling-only mini-split stays analytical (no CSV stage
+    /// COP lookup), attaches the `ASHP Cooler` `Single_1` fallback curve, and
+    /// reports that substitution once.
+    #[test]
+    fn cooling_only_mini_split_single_stage_stays_analytical_with_ashp_single_curve() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &mini_split_cooling_of(Some("single stage")),
+            &repo_defaults(),
+        )
+        .expect("a single-stage cooling-only mini-split resolves");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one curve-fallback warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].message.contains("ASHP Cooler Single_1"),
+            "{}",
+            warnings[0].message
+        );
+
+        let params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(params["number_of_speeds"].as_u64(), Some(1));
+        assert_eq!(params["speed_control_mode"].as_str(), Some("single_speed"));
+        assert!(
+            !params.contains_key("cooling_capacity_ratio_stage_0"),
+            "the analytical single-speed path emits no CSV stage ratios"
+        );
+        // ASHP Cooler.csv Single_1: leading capacity coefficient 1.55736.
+        assert_eq!(curve_coefficients(params)[0], 1.55736);
+
+        let cfg = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cfg.common.number_of_speeds, 1);
+        assert_eq!(
+            cfg.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(cfg.effective_number_of_speeds(), 1);
+        assert_eq!(
+            cfg.cooling_speed_control_mode(),
+            SpeedControlMode::SingleSpeed
+        );
+        assert_eq!(cfg.common.stage_cooling_capacities_w, None);
+        assert!(
+            (cfg.common.cooling_eir.expect("analytical EIR") - BTU_PER_HR_PER_W / 16.0).abs()
+                < 1e-12
+        );
+    }
+
+    /// A two-stage mini-split heat pump runs both axes at two speeds with
+    /// genuine two-speed control modes and the ASHP `Double_1..2` fallback
+    /// curves, reporting one consolidated warning per axis.
+    #[test]
+    fn mini_split_heat_pump_two_stage_runs_both_axes_at_two_speeds() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &heat_pump_of_type("mini-split", "<CompressorType>two stage</CompressorType>"),
+            &repo_defaults(),
+        )
+        .expect("a two-stage mini-split heat pump resolves");
+        assert_eq!(warnings.len(), 2, "one per axis: {warnings:?}");
+
+        let heater_params = spec_params(&specs, "MSHP Heater");
+        assert_eq!(heater_params["number_of_speeds"].as_u64(), Some(2));
+        assert_eq!(heater_params["heating_capacity_ratio_stage_0"], json!(0.4));
+        assert_eq!(heater_params["heating_capacity_ratio_stage_1"], json!(1.2));
+        assert_eq!(curve_coefficients(heater_params)[0], 0.84077409);
+
+        let cooler_params = spec_params(&specs, "MSHP Cooler");
+        assert_eq!(cooler_params["number_of_speeds"].as_u64(), Some(2));
+        assert_eq!(
+            cooler_params["cooling_capacity_ratio_stage_0"],
+            json!(0.48889)
+        );
+        assert_eq!(cooler_params["cooling_capacity_ratio_stage_1"], json!(1.2));
+        assert_eq!(curve_coefficients(cooler_params)[0], 1.658788);
+
+        let heater = heat_pump_heater_config(&specs);
+        assert_eq!(heater.common.number_of_speeds, 2);
+        assert_eq!(
+            heater.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedTime)
+        );
+        assert_eq!(heater.effective_number_of_speeds(), 2);
+
+        let cooler = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cooler.common.number_of_speeds, 2);
+        assert_eq!(
+            cooler.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+        assert_eq!(cooler.effective_number_of_speeds(), 2);
+    }
+
+    /// A mini-split heat pump that omits `<CompressorType>` keeps the
+    /// four-speed variable-speed model on both axes with no degraded-path
+    /// warning.
+    #[test]
+    fn mini_split_heat_pump_without_compressor_type_stays_four_speed_variable() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &heat_pump_of_type("mini-split", ""),
+            &repo_defaults(),
+        )
+        .expect("a mini-split heat pump resolves");
+        assert!(warnings.is_empty(), "no degraded path: {warnings:?}");
+
+        for name in ["MSHP Heater", "MSHP Cooler"] {
+            let params = spec_params(&specs, name);
+            assert_eq!(params["number_of_speeds"].as_u64(), Some(4), "{name}");
+            assert_eq!(
+                params["speed_control_mode"].as_str(),
+                Some("variable_speed"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            heat_pump_heater_config(&specs).effective_number_of_speeds(),
+            4
+        );
+        assert_eq!(
+            heat_pump_cooler_config(&specs, "MSHP Cooler").effective_number_of_speeds(),
+            4
+        );
+    }
+
+    /// A single-stage mini-split heat pump runs both axes at one speed. The
+    /// heater keeps its own `MSHP Heater` `Single_1` curve with no fallback
+    /// warning; only the cooler borrows `ASHP Cooler` `Single_1` and reports it.
+    #[test]
+    fn mini_split_heat_pump_single_stage_runs_both_axes_at_one_speed() {
+        let (specs, warnings) = resolve_systems_with_defaults_and_warnings(
+            &heat_pump_of_type(
+                "mini-split",
+                "<CompressorType>single stage</CompressorType>",
+            ),
+            &repo_defaults(),
+        )
+        .expect("a single-stage mini-split heat pump resolves");
+        assert_eq!(warnings.len(), 1, "only the cooler fallback: {warnings:?}");
+        assert!(
+            warnings[0].message.contains("ASHP Cooler Single_1"),
+            "{}",
+            warnings[0].message
+        );
+
+        let heater_params = spec_params(&specs, "MSHP Heater");
+        assert_eq!(heater_params["number_of_speeds"].as_u64(), Some(1));
+        assert!(
+            !heater_params.contains_key("heating_capacity_ratio_stage_0"),
+            "the heater stays analytical"
+        );
+        // MSHP Heater.csv Single_1: leading capacity coefficient 1.002928121.
+        assert_eq!(curve_coefficients(heater_params)[0], 1.002928121);
+
+        let heater = heat_pump_heater_config(&specs);
+        assert_eq!(heater.common.number_of_speeds, 1);
+        assert_eq!(
+            heater.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(heater.effective_number_of_speeds(), 1);
+        assert_eq!(heater.common.stage_heating_capacities_w, None);
+
+        let cooler = heat_pump_cooler_config(&specs, "MSHP Cooler");
+        assert_eq!(cooler.common.number_of_speeds, 1);
+        assert_eq!(
+            cooler.common.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(cooler.effective_number_of_speeds(), 1);
+    }
+
+    /// The post-autosize rebuild reproduces the direct resolution's stage
+    /// tables, control modes, and curves bit for bit across 1-, 2-, and
+    /// 4-speed cooling-only mini-splits.
+    #[test]
+    fn autosized_mini_split_rebuild_reproduces_stage_tables_modes_and_curves() {
+        for compressor in [Some("single stage"), Some("two stage"), None] {
+            let direct = resolve_systems_with_defaults_and_warnings(
+                &mini_split_cooling_of(compressor),
+                &repo_defaults(),
+            )
+            .expect("the sized mini-split resolves");
+            let direct_cfg = heat_pump_cooler_config(&direct.0, "MSHP Cooler");
+            let direct_params = spec_params(&direct.0, "MSHP Cooler");
+
+            // Autosize: drop the capacity so the typed config is deferred.
+            let autosized_xml = mini_split_cooling_of(compressor)
+                .replace("<CoolingCapacity>12000.0</CoolingCapacity>", "");
+            let (autosized, _) =
+                resolve_systems_with_defaults_and_warnings(&autosized_xml, &repo_defaults())
+                    .expect("the autosized mini-split resolves");
+            let autosized_params = spec_params(&autosized, "MSHP Cooler");
+            assert!(
+                autosized_params.contains_key("autosize_cooling"),
+                "the capacity is deferred to autosizing"
+            );
+
+            // The rebuild takes the same params plus the sized capacity.
+            let mut rebuilt_params = autosized_params.clone();
+            let rated_capacity_w = direct_params["cooling_capacity_w"]
+                .as_f64()
+                .expect("the sized capacity");
+            rebuilt_params.insert("cooling_capacity_w".to_string(), json!(rated_capacity_w));
+            let rebuilt = rebuild_hvac_typed_config(
+                "MSHP Cooler",
+                &rebuilt_params,
+                &DuctDseParams::default(),
+            )
+            .expect("the autosized mini-split rebuilds");
+            let rebuilt_cfg: HeatPumpCoolerConfig = rebuilt.typed().expect("typed cooler config");
+
+            assert_eq!(
+                rebuilt_cfg, direct_cfg,
+                "{compressor:?}: the rebuild must reproduce the direct typed config"
+            );
+        }
+    }
+
+    /// The post-autosize rebuild reproduces the direct resolution's heater
+    /// stage table, control mode, and curves for single-, two-, and default
+    /// four-speed mini-split heat pumps.
+    #[test]
+    fn autosized_mini_split_heat_pump_heater_rebuild_matches_direct_resolution() {
+        for compressor in [Some("single stage"), Some("two stage"), None] {
+            let declaration = compressor
+                .map(|value| format!("<CompressorType>{value}</CompressorType>"))
+                .unwrap_or_default();
+            let direct = resolve_systems_with_defaults_and_warnings(
+                &heat_pump_of_type("mini-split", &declaration),
+                &repo_defaults(),
+            )
+            .expect("the sized mini-split heat pump resolves");
+            let direct_heater = heat_pump_heater_config(&direct.0);
+            let direct_params = spec_params(&direct.0, "MSHP Heater");
+
+            let autosized_xml = heat_pump_of_type("mini-split", &declaration)
+                .replace("<HeatingCapacity>36000.0</HeatingCapacity>", "");
+            let (autosized, _) =
+                resolve_systems_with_defaults_and_warnings(&autosized_xml, &repo_defaults())
+                    .expect("the autosized mini-split heat pump resolves");
+            let mut rebuilt_params = spec_params(&autosized, "MSHP Heater").clone();
+            let rated_capacity_w = direct_params["heating_capacity_w"]
+                .as_f64()
+                .expect("the sized capacity");
+            rebuilt_params.insert("heating_capacity_w".to_string(), json!(rated_capacity_w));
+            let rebuilt = rebuild_hvac_typed_config(
+                "MSHP Heater",
+                &rebuilt_params,
+                &DuctDseParams::default(),
+            )
+            .expect("the autosized heater rebuilds");
+            let rebuilt_cfg: HeatPumpHeaterConfig = rebuilt.typed().expect("typed heater config");
+            assert_eq!(
+                rebuilt_cfg, direct_heater,
+                "{compressor:?}: the rebuild must reproduce the direct heater config"
+            );
+        }
     }
 
     /// A cooling-only mini-split carries `FractionCoolLoadServed` through to
@@ -9011,14 +10519,18 @@ mod tests {
     // ratio is 0.95 (≈5% reduction). Using 0.95 for HSPF2 overstates COP by ~10%.
     #[test]
     fn hspf2_to_hspf_factor_is_one_over_0_85() {
-        // normalize_efficiency_units("HSPF2", 9.0, false) must return ("HSPF", 9.0 / 0.85).
-        let (units, hspf) = normalize_efficiency_units("HSPF2", 9.0, false);
-        assert_eq!(units, "HSPF", "unit label must be HSPF after conversion");
+        let canonical = canonicalize_rating(HvacRatingKind::Hspf2, 9.0, false);
+        assert_eq!(
+            canonical.kind.unit_label(),
+            "HSPF",
+            "unit label must be HSPF after conversion"
+        );
 
         let expected = 9.0_f64 / 0.85;
         assert!(
-            (hspf - expected).abs() < expected * 0.001,
-            "HSPF2=9.0 must convert to HSPF≈{expected:.4}, got {hspf:.4}"
+            (canonical.value - expected).abs() < expected * 0.001,
+            "HSPF2=9.0 must convert to HSPF≈{expected:.4}, got {}",
+            canonical.value
         );
     }
 
@@ -9027,7 +10539,7 @@ mod tests {
     #[test]
     fn hspf2_conversion_eir_matches_correct_factor() {
         let hspf2 = 9.0_f64;
-        let (_, hspf) = normalize_efficiency_units("HSPF2", hspf2, false);
+        let hspf = canonicalize_rating(HvacRatingKind::Hspf2, hspf2, false).value;
 
         // EIR = BTU_PER_WH / HSPF  (3.412 Btu/Wh)
         const BTU_PER_WH: f64 = 3.412_141_633;
@@ -9050,43 +10562,63 @@ mod tests {
     // the HSPF2→HSPF correction. The two conversion factors are distinct (0.85 vs. 0.95).
     #[test]
     fn seer2_to_seer_factor_is_one_over_0_95() {
-        let (units, seer) = normalize_efficiency_units("SEER2", 14.0, false);
-        assert_eq!(units, "SEER");
+        let canonical = canonicalize_rating(HvacRatingKind::Seer2, 14.0, false);
+        assert_eq!(canonical.kind.unit_label(), "SEER");
         let expected = 14.0_f64 / 0.95;
         assert!(
-            (seer - expected).abs() < expected * 0.001,
-            "SEER2=14.0 must convert to SEER≈{expected:.4}, got {seer:.4}"
+            (canonical.value - expected).abs() < expected * 0.001,
+            "SEER2=14.0 must convert to SEER≈{expected:.4}, got {}",
+            canonical.value
         );
     }
 
-    // EER2 must be converted to EER using EER2_TO_EER_FACTOR (1/0.96).
-    // DOE 10 CFR Part 430 Appendix M1 (2023) / AHRI 210/240-2023: EER2/EER ratio ≈ 0.96
-    // (≈4% reduction). CEC conversion table: split-system EER = EER2 × 1.043, packaged
-    // EER = EER2 × 1.038. 1/0.96 is the central residential estimate.
+    // EER2 must be converted to EER by the RESNET 301-2022 Addendum C-2024
+    // factor: 1/0.95 for ducted split/packaged systems.
     #[test]
-    fn eer2_is_converted_to_eer_with_correct_factor() {
-        let (units, eer) = normalize_efficiency_units("EER2", 10.0, false);
-        assert_eq!(units, "EER", "EER2 must normalize to label 'EER'");
+    fn eer2_ducted_is_converted_to_eer_with_resnet_301_2022_factor() {
+        let canonical = canonicalize_rating(HvacRatingKind::Eer2, 10.0, false);
+        assert_eq!(
+            canonical.kind.unit_label(),
+            "EER",
+            "EER2 must normalize to label 'EER'"
+        );
+        assert_eq!(canonical.conversion, RatingConversion::ResnetRegression);
 
-        let expected = 10.0_f64 / 0.96;
+        let expected = 10.0_f64 / 0.95;
         assert!(
-            (eer - expected).abs() < expected * 0.001,
-            "EER2=10.0 must convert to EER≈{expected:.4} (factor 1/0.96), got {eer:.4}"
+            (canonical.value - expected).abs() < expected * 0.001,
+            "EER2=10.0 must convert to EER≈{expected:.4} (factor 1/0.95), got {}",
+            canonical.value
         );
         assert!(
-            eer > 10.0,
+            canonical.value > 10.0,
             "EER2=10.0 must yield EER > 10.0 since EER2 < EER for same unit"
         );
     }
 
-    // Plain EER must pass through normalize_efficiency_units unchanged — no conversion applied.
+    // A ductless system's EER2 equals its EER: RESNET 301-2022 Addendum
+    // C-2024 Table 4.4.4.1(1) gives a ratio of 1.00 for ductless equipment.
+    #[test]
+    fn eer2_ductless_passes_through_unchanged() {
+        let canonical = canonicalize_rating(HvacRatingKind::Eer2, 10.0, true);
+        assert_eq!(canonical.kind.unit_label(), "EER");
+        assert!(
+            (canonical.value - 10.0).abs() < 1e-12,
+            "ductless EER2=10.0 must equal EER=10.0, got {}",
+            canonical.value
+        );
+    }
+
+    // Plain EER must pass through canonicalization unchanged: no conversion applied.
     #[test]
     fn eer_passthrough_unchanged() {
-        let (units, eer) = normalize_efficiency_units("EER", 10.0, false);
-        assert_eq!(units, "EER");
+        let canonical = canonicalize_rating(HvacRatingKind::Eer, 10.0, false);
+        assert_eq!(canonical.kind.unit_label(), "EER");
+        assert_eq!(canonical.conversion, RatingConversion::Direct);
         assert!(
-            (eer - 10.0).abs() < 1e-9,
-            "EER=10.0 must pass through unchanged, got {eer}"
+            (canonical.value - 10.0).abs() < 1e-9,
+            "EER=10.0 must pass through unchanged, got {}",
+            canonical.value
         );
     }
 
@@ -9095,25 +10627,31 @@ mod tests {
     // duct penalty, so the test-procedure impact is milder than for ducted units (0.85).
     #[test]
     fn hspf2_to_hspf_factor_is_one_over_0_90_for_ductless() {
-        // normalize_efficiency_units("HSPF2", 9.0, true) must return ("HSPF", 9.0 / 0.90).
-        let (units, hspf) = normalize_efficiency_units("HSPF2", 9.0, true);
-        assert_eq!(units, "HSPF", "unit label must be HSPF after conversion");
+        let canonical = canonicalize_rating(HvacRatingKind::Hspf2, 9.0, true);
+        assert_eq!(
+            canonical.kind.unit_label(),
+            "HSPF",
+            "unit label must be HSPF after conversion"
+        );
 
         let expected = 9.0_f64 / 0.90;
         assert!(
-            (hspf - expected).abs() < expected * 0.001,
-            "HSPF2=9.0 ductless must convert to HSPF≈{expected:.4} (1/0.90), got {hspf:.4}"
+            (canonical.value - expected).abs() < expected * 0.001,
+            "HSPF2=9.0 ductless must convert to HSPF≈{expected:.4} (1/0.90), got {}",
+            canonical.value
         );
         // Ductless HSPF (10.0 = 9.0/0.90) must be GREATER than the wrong
         // SEER2 factor (1/0.95 → 9.47) and LESS than the ducted HSPF2 factor
         // (1/0.85 → 10.59), proving the conversion uses the ductless factor.
         assert!(
-            hspf > 9.0 / 0.95,
-            "ductless HSPF2 must NOT use the SEER2 factor 1/0.95, got {hspf}"
+            canonical.value > 9.0 / 0.95,
+            "ductless HSPF2 must NOT use the SEER2 factor 1/0.95, got {}",
+            canonical.value
         );
         assert!(
-            hspf < 9.0 / 0.85,
-            "ductless HSPF2 must NOT use the ducted factor 1/0.85, got {hspf}"
+            canonical.value < 9.0 / 0.85,
+            "ductless HSPF2 must NOT use the ducted factor 1/0.85, got {}",
+            canonical.value
         );
     }
 
@@ -9122,18 +10660,24 @@ mod tests {
     // does not affect ductless units, so SEER2 = SEER for mini-splits.
     #[test]
     fn seer2_to_seer_factor_is_one_for_ductless() {
-        let (units, seer) = normalize_efficiency_units("SEER2", 14.0, true);
-        assert_eq!(units, "SEER", "unit label must be SEER after conversion");
+        let canonical = canonicalize_rating(HvacRatingKind::Seer2, 14.0, true);
+        assert_eq!(
+            canonical.kind.unit_label(),
+            "SEER",
+            "unit label must be SEER after conversion"
+        );
         // SEER2 = SEER for ductless (factor 1.0), so value unchanged.
         assert!(
-            (seer - 14.0).abs() < 1e-9,
-            "SEER2=14.0 ductless must equal SEER=14.0 (factor 1.0), got {seer}"
+            (canonical.value - 14.0).abs() < 1e-9,
+            "SEER2=14.0 ductless must equal SEER=14.0 (factor 1.0), got {}",
+            canonical.value
         );
         // Must NOT equal the ducted conversion (14.0 / 0.95 ≈ 14.74).
         let ducted = 14.0_f64 / 0.95;
         assert!(
-            (seer - ducted).abs() > 0.5,
-            "SEER2=14.0 ductless must NOT equal ducted conversion {ducted:.2}, got {seer}"
+            (canonical.value - ducted).abs() > 0.5,
+            "SEER2=14.0 ductless must NOT equal ducted conversion {ducted:.2}, got {}",
+            canonical.value
         );
     }
 
@@ -9142,7 +10686,7 @@ mod tests {
     #[test]
     fn hspf2_ductless_eir_matches_correct_factor() {
         let hspf2 = 9.0_f64;
-        let (_, hspf) = normalize_efficiency_units("HSPF2", hspf2, true);
+        let hspf = canonicalize_rating(HvacRatingKind::Hspf2, hspf2, true).value;
 
         const BTU_PER_WH: f64 = 3.412_141_633;
         let eir = BTU_PER_WH / hspf;
@@ -9170,14 +10714,16 @@ mod tests {
     // <Units>Percent</Units> should normalize to 0.95 (fraction form).
     #[test]
     fn percent_value_above_one_divided_by_100() {
-        let (units, value) = normalize_efficiency_units("Percent", 95.0, false);
+        let canonical = canonicalize_rating(HvacRatingKind::Percent, 95.0, false);
         assert_eq!(
-            units, "PERCENT",
-            "unit label must be PERCENT after normalization"
+            canonical.kind.unit_label(),
+            "Percent",
+            "unit label must be Percent after normalization"
         );
         assert!(
-            (value - 0.95).abs() < 1e-9,
-            "95% must normalize to 0.95 fraction, got {value}"
+            (canonical.value - 0.95).abs() < 1e-9,
+            "95% must normalize to 0.95 fraction, got {}",
+            canonical.value
         );
     }
 
@@ -9185,11 +10731,12 @@ mod tests {
     // 1.0 means 100% efficient, 0.95 means 95% efficient — value passes through.
     #[test]
     fn percent_value_at_one_passes_through() {
-        let (units, value) = normalize_efficiency_units("Percent", 1.0, false);
-        assert_eq!(units, "PERCENT");
+        let canonical = canonicalize_rating(HvacRatingKind::Percent, 1.0, false);
+        assert_eq!(canonical.kind.unit_label(), "Percent");
         assert!(
-            (value - 1.0).abs() < 1e-9,
-            "1.0 fraction must pass through unchanged, got {value}"
+            (canonical.value - 1.0).abs() < 1e-9,
+            "1.0 fraction must pass through unchanged, got {}",
+            canonical.value
         );
     }
 
@@ -9197,11 +10744,12 @@ mod tests {
     // without modification — no false-positive reinterpretation.
     #[test]
     fn percent_value_below_one_passes_through() {
-        let (units, value) = normalize_efficiency_units("Percent", 0.95, false);
-        assert_eq!(units, "PERCENT");
+        let canonical = canonicalize_rating(HvacRatingKind::Percent, 0.95, false);
+        assert_eq!(canonical.kind.unit_label(), "Percent");
         assert!(
-            (value - 0.95).abs() < 1e-9,
-            "0.95 fraction must pass through unchanged, got {value}"
+            (canonical.value - 0.95).abs() < 1e-9,
+            "0.95 fraction must pass through unchanged, got {}",
+            canonical.value
         );
     }
 
@@ -9211,11 +10759,12 @@ mod tests {
     // fraction form and represents 99% efficiency.
     #[test]
     fn percent_value_near_zero_passes_through() {
-        let (units, value) = normalize_efficiency_units("Percent", 0.01, false);
-        assert_eq!(units, "PERCENT");
+        let canonical = canonicalize_rating(HvacRatingKind::Percent, 0.01, false);
+        assert_eq!(canonical.kind.unit_label(), "Percent");
         assert!(
-            (value - 0.01).abs() < 1e-9,
-            "0.01 fraction must pass through unchanged, got {value}"
+            (canonical.value - 0.01).abs() < 1e-9,
+            "0.01 fraction must pass through unchanged, got {}",
+            canonical.value
         );
     }
 
@@ -9385,10 +10934,14 @@ mod tests {
             ("zone_id".to_string(), json!(2u16)),
         ]);
         let err = try_build_central_ac_config("Air Conditioner", &ac_params, &duct_params)
-            .expect_err("an Air Conditioner without SEER or EER is a MissingField");
+            .expect_err("an Air Conditioner without an efficiency rating is a MissingField");
         assert!(
             matches!(&err, HpxmlError::MissingField { path, .. } if *path == "CoolingSystem/AnnualCoolingEfficiency"),
             "expected MissingField naming the efficiency element, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("CSPF"),
+            "the missing-efficiency guidance must include CSPF: {err}"
         );
 
         let room_params = Map::from_iter([
@@ -9396,10 +10949,14 @@ mod tests {
             ("zone_id".to_string(), json!(3u16)),
         ]);
         let err = try_build_room_ac_config("Room AC", &room_params)
-            .expect_err("a Room AC without EER is a MissingField");
+            .expect_err("a Room AC without an efficiency rating is a MissingField");
         assert!(
             matches!(&err, HpxmlError::MissingField { path, .. } if *path == "CoolingSystem/AnnualCoolingEfficiency"),
             "expected MissingField naming the efficiency element, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("CSPF"),
+            "the room-AC efficiency guidance must include CSPF: {err}"
         );
 
         let furnace_params = Map::from_iter([
@@ -10021,13 +11578,12 @@ mod tests {
     }
 
     /// An explicit `EER` or `EER2` on a room AC takes precedence over
-    /// `CEER`, and the conversion warning is not emitted.
+    /// `CEER`, and the conversion warning is not emitted. A room AC is
+    /// ductless, so an `EER2` rating equals its `EER` (the ductless 10.0
+    /// witness for the RESNET 301-2022 conversion).
     #[test]
     fn room_ac_ceer_prefers_explicit_eer_family() {
-        for (units, value, expected_eer) in [
-            ("EER", 10.5, 10.5),
-            ("EER2", 10.0, 10.0 * EER2_TO_EER_FACTOR),
-        ] {
+        for (units, value, expected_eer) in [("EER", 10.5, 10.5), ("EER2", 10.0, 10.0)] {
             let systems = cooling_systems(&format!(
                 r#"<CoolingSystemType>room air conditioner</CoolingSystemType>
                    <CoolingCapacity>12000</CoolingCapacity>
@@ -10062,6 +11618,10 @@ mod tests {
         );
         let err = resolve_systems(&systems).expect_err("CEER on a central AC must be rejected");
         assert!(matches!(err, HpxmlError::InvalidField { .. }), "got: {err}");
+        assert!(
+            err.to_string().contains("CSPF"),
+            "the supported-rating guidance must include CSPF: {err}"
+        );
     }
 
     /// `kW/ton` converts to EER as `EER = 12 / value`.

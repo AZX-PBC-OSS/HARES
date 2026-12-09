@@ -38,6 +38,22 @@ pub mod equipment_type_name {
     pub const IDEAL_HVAC: &str = "Ideal HVAC";
 }
 
+/// Validate an explicit `plf_cd` override is a finite fraction in `[0.0, 1.0]`.
+///
+/// `plf_cd` overrides only the PLF cycling degradation coefficient, never the
+/// Winkler startup ramp Cd; a value outside the fraction range is refused at
+/// config validation rather than silently clamped.
+pub(super) fn validate_plf_cd(config_name: &str, value: Option<f64>) -> crate::Result<()> {
+    if let Some(v) = value
+        && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+    {
+        return Err(hares_types::HaresError::Equipment(format!(
+            "{config_name}: plf_cd must be a finite fraction in [0.0, 1.0], got {v}"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the PLF cycling degradation coefficient (Cd) from config keys and
 /// equipment-type defaults. Precedence:
 ///   1. Explicit key: "cooling_cd" > "cd"
@@ -189,7 +205,8 @@ pub(super) fn curve_text<'a>(config: &'a EquipmentConfig, key: &str) -> Option<&
 /// rather than the declared variable-speed count, is the curve-count contract
 /// when a non-empty table is present. Empty stage arrays are ignored so they
 /// fall through to the owning validator instead of reporting zero speeds early.
-/// Mini-split heaters expand an absent or single-entry table to four stages,
+/// Mini-split heaters expand an absent or single-entry table to their explicit
+/// fixed stage count, or to four stages when no fixed mode is declared,
 /// matching `HeatPumpHeaterCore::init`.
 pub(super) fn configured_curve_stage_count(
     config: &EquipmentConfig,
@@ -219,13 +236,19 @@ pub(super) fn configured_curve_stage_count(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if is_mini_split {
+        // A mini-split defaults to four stages, but an explicit one- or
+        // two-stage declaration keeps its declared count so the curve count
+        // matches the ladder the equipment will build. The declaration is the
+        // typed `speed_control_mode`; a legacy config that leaves it absent
+        // keeps the four-stage mini-split default.
+        let declared = typed_declared_speed_count(config);
         if equipment_type.is_heating() {
             match explicit_len {
                 Some(len) if len >= 2 => len,
-                _ => 4,
+                _ => declared.unwrap_or(4),
             }
         } else {
-            explicit_len.unwrap_or(4)
+            explicit_len.or(declared).unwrap_or(4)
         }
     } else {
         explicit_len.unwrap_or(fallback)
@@ -316,6 +339,55 @@ pub(crate) const LOAD_FRACTION_BOUNDS: Option<hares_types::Bounds> = Some(hares_
     min_exclusive: false,
     max_exclusive: false,
 });
+
+/// Fail-closed validation that an explicit `speed_control_mode` agrees with
+/// the declared stage count and any per-stage tables.
+///
+/// A mode that fixes the stage count ([`SpeedControlMode::SingleSpeed`] and
+/// the two-speed modes) must match `number_of_speeds` and every present
+/// stage table; a contradiction would otherwise let the equipment select a
+/// control mode its own stage ladder cannot execute. The continuous modes
+/// impose no stage-count contract beyond the equipment's own ladder.
+pub(super) fn validate_speed_control_consistency(
+    owner: &str,
+    mode: Option<SpeedControlMode>,
+    number_of_speeds: u8,
+    stage_tables: &[(&str, Option<&[f64]>)],
+) -> crate::Result<()> {
+    let Some(expected) = mode.and_then(SpeedControlMode::declared_stage_count) else {
+        return Ok(());
+    };
+    if number_of_speeds != expected {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: speed_control_mode {mode:?} fixes {expected} speed stage(s) \
+             but number_of_speeds is {number_of_speeds}"
+        )));
+    }
+    for (field, table) in stage_tables {
+        if let Some(table) = table
+            && table.len() != expected as usize
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: speed_control_mode {mode:?} fixes {expected} speed stage(s) \
+                 but {field} has {}",
+                table.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The stage count an explicit typed `speed_control_mode` fixes, when it fixes
+/// one.
+///
+/// `None` when the field is absent or names a continuous mode; a legacy config
+/// that leaves it absent keeps its equipment's own default. The one- and
+/// two-speed modes pin the stage ladder and must agree with it.
+pub(super) fn typed_declared_speed_count(config: &EquipmentConfig) -> Option<usize> {
+    let value = typed_value(config, "speed_control_mode")?;
+    let mode: SpeedControlMode = serde_json::from_value(value.clone()).ok()?;
+    mode.declared_stage_count().map(|n| n as usize)
+}
 
 pub(super) fn parse_speed_control_mode(
     config: &EquipmentConfig,

@@ -9,6 +9,7 @@ pub mod borehole;
 pub mod constants;
 pub mod film_coefficients;
 pub mod ground;
+pub mod hvac_ratings;
 pub mod infiltration;
 pub mod psychrometrics;
 pub mod pump;
@@ -22,6 +23,7 @@ pub mod zip;
 pub mod test_utils;
 
 pub use constants::*;
+pub use hvac_ratings::*;
 
 /// Verify that a specific heat value is physically plausible for building
 /// materials (100–3000 J/(kg·K)).  Values outside this range indicate either

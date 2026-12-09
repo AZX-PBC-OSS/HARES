@@ -6,6 +6,8 @@ use tracing::warn;
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::validate_load_fraction;
+use super::core_config::validate_plf_cd;
+use super::core_config::validate_speed_control_consistency;
 use super::heat_pump::defrost::DefrostConfig;
 use super::heating_config::{DuctConfig, HvacSetpointConfig};
 
@@ -68,10 +70,29 @@ pub struct HeatPumpCommonConfig {
     pub fraction_cooling_load_served: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
+    /// The speed-control mode the input declared, when it stated one.
+    ///
+    /// `None` (the serde default) keeps the established derivation from
+    /// [`Self::number_of_speeds`] and [`Self::is_mini_split`]. Mini-split
+    /// equipment and heat-pump coolers honor an explicit value, so their HPXML
+    /// `<CompressorType>` reaches the equipment unchanged; non-mini-split
+    /// heaters retain their established count-derived control. Fixed-stage
+    /// modes must agree with `number_of_speeds` and every per-stage table or
+    /// the owning config's `validate` refuses the config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_control_mode: Option<SpeedControlMode>,
     #[serde(default)]
     pub is_mini_split: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shr: Option<f64>,
+    /// Explicit part-load-factor cycling degradation coefficient (PLF Cd).
+    ///
+    /// The heat-pump cooler maps this onto its `CentralAirConditionerConfig`,
+    /// so an ISO 16358-1 fixed-speed `CSPF` rating can carry `C_D = 0.25`
+    /// without disturbing the Winkler startup ramp Cd. Must be a finite
+    /// fraction in `[0.0, 1.0]` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plf_cd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,8 +266,10 @@ impl Default for HeatPumpCommonConfig {
             stage_cooling_eirs: None,
             fraction_cooling_load_served: None,
             number_of_speeds: 1,
+            speed_control_mode: None,
             is_mini_split: false,
             shr: None,
+            plf_cd: None,
             fan_power_w: None,
             fan_power_w_per_cfm: None,
             airflow_m3_s_per_w: None,
@@ -293,8 +316,10 @@ impl Default for HeatPumpCommonConfig {
 
 /// Typed configuration for heat-pump heaters (ASHP and MSHP heating side).
 ///
-/// For mini-splits, `number_of_speeds` is forced to 4 in the equipment init path,
-/// not in this struct -- the struct records user intent; the equipment enforces the rule.
+/// A mini-split with no explicit `speed_control_mode` defaults to four
+/// variable-speed stages in the equipment init path, not in this struct: the
+/// struct records user intent, and an explicit one- or two-stage mode keeps
+/// its declared ladder.
 ///
 /// `deny_unknown_fields` cannot sit on a flattened struct, so the trailing
 /// flattened `reject_unknown_keys` catcher rejects the keys no real field
@@ -484,6 +509,13 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 },
             ),
             (
+                "speed_control_mode",
+                hares_types::FieldMeta {
+                    description: Some("the explicit speed-control mode, when the input states one"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "is_mini_split",
                 hares_types::FieldMeta {
                     description: Some("whether the unit is a ductless mini-split"),
@@ -494,6 +526,15 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                 "shr",
                 hares_types::FieldMeta {
                     description: Some("the sensible heat ratio"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "plf_cd",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit part-load-factor cycling degradation coefficient",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1057,6 +1098,13 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 },
             ),
             (
+                "speed_control_mode",
+                hares_types::FieldMeta {
+                    description: Some("the explicit speed-control mode, when the input states one"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "is_mini_split",
                 hares_types::FieldMeta {
                     description: Some("whether the unit is a ductless mini-split"),
@@ -1067,6 +1115,15 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                 "shr",
                 hares_types::FieldMeta {
                     description: Some("the sensible heat ratio"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "plf_cd",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the explicit part-load-factor cycling degradation coefficient",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1402,8 +1459,16 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
 impl HeatPumpHeaterConfig {
     /// Returns the explicit mini-split ladder's length when it has two or more
     /// stages, the generated four-speed count for other mini-splits, and the
-    /// declared count for other heat pumps.
+    /// declared count for other heat pumps. An explicit `speed_control_mode`
+    /// that fixes the stage count wins over the mini-split four-speed default.
     pub fn effective_number_of_speeds(&self) -> u8 {
+        if let Some(n) = self
+            .common
+            .speed_control_mode
+            .and_then(SpeedControlMode::declared_stage_count)
+        {
+            return n;
+        }
         if self.common.is_mini_split {
             match self.common.stage_heating_capacities_w.as_deref() {
                 Some(stages) if stages.len() >= 2 => stages.len().min(u8::MAX as usize) as u8,
@@ -1517,6 +1582,7 @@ impl HeatPumpHeaterConfig {
                 "HeatPumpHeaterConfig: heating_shr must be in [0, 1], got {v}"
             )));
         }
+        validate_plf_cd("HeatPumpHeaterConfig", self.common.plf_cd)?;
         if !self.common.is_mini_split {
             let n_speeds = self.effective_number_of_speeds() as usize;
             if n_speeds >= 2 {
@@ -1540,6 +1606,21 @@ impl HeatPumpHeaterConfig {
                 }
             }
         }
+        validate_speed_control_consistency(
+            "HeatPumpHeaterConfig",
+            self.common.speed_control_mode,
+            self.common.number_of_speeds,
+            &[
+                (
+                    "stage_heating_capacities_w",
+                    self.common.stage_heating_capacities_w.as_deref(),
+                ),
+                (
+                    "stage_heating_eirs",
+                    self.common.stage_heating_eirs.as_deref(),
+                ),
+            ],
+        )?;
         if self.common.is_mini_split
             && let Some(v) = self.common.min_compressor_fraction
             && (!v.is_finite() || !(0.1..=0.5).contains(&v))
@@ -1656,8 +1737,16 @@ impl Default for HeatPumpCoolerConfig {
 impl HeatPumpCoolerConfig {
     /// Returns the explicit mini-split ladder's length when present and
     /// non-empty, the generated four-speed count otherwise, and the declared
-    /// count for other heat pumps.
+    /// count for other heat pumps. An explicit `speed_control_mode` that fixes
+    /// the stage count wins over the mini-split four-speed default.
     pub fn effective_number_of_speeds(&self) -> u8 {
+        if let Some(n) = self
+            .common
+            .speed_control_mode
+            .and_then(SpeedControlMode::declared_stage_count)
+        {
+            return n;
+        }
         if self.common.is_mini_split {
             self.common
                 .stage_cooling_capacities_w
@@ -1672,8 +1761,12 @@ impl HeatPumpCoolerConfig {
 
     /// Cooling-side control mode derived from the typed config.
     ///
-    /// Mini-split coolers are modeled as continuously variable-speed equipment.
+    /// An explicit `speed_control_mode` wins; otherwise mini-split coolers are
+    /// modeled as continuously variable-speed equipment.
     pub fn cooling_speed_control_mode(&self) -> SpeedControlMode {
+        if let Some(mode) = self.common.speed_control_mode {
+            return mode;
+        }
         if self.common.is_mini_split {
             return SpeedControlMode::VariableSpeedIdeal;
         }
@@ -1790,6 +1883,7 @@ impl HeatPumpCoolerConfig {
                 "HeatPumpCoolerConfig: airflow_m3_s_per_w must be > 0".to_string(),
             ));
         }
+        validate_plf_cd("HeatPumpCoolerConfig", self.common.plf_cd)?;
 
         if self.common.is_mini_split
             && let Some(v) = self.common.min_compressor_fraction
@@ -1799,6 +1893,22 @@ impl HeatPumpCoolerConfig {
                 "HeatPumpCoolerConfig: min_compressor_fraction must be in [0.1, 0.5], got {v}"
             )));
         }
+        validate_speed_control_consistency(
+            "HeatPumpCoolerConfig",
+            self.common.speed_control_mode,
+            self.common.number_of_speeds,
+            &[
+                (
+                    "stage_cooling_capacities_w",
+                    self.common.stage_cooling_capacities_w.as_deref(),
+                ),
+                (
+                    "stage_cooling_eirs",
+                    self.common.stage_cooling_eirs.as_deref(),
+                ),
+                ("stage_shrs", self.stage_shrs.as_deref()),
+            ],
+        )?;
         if let Some(v) = self.common.eir_part_load_benefit {
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                 return Err(HaresError::Equipment(format!(
@@ -1861,6 +1971,8 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: Some(1),
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -1930,6 +2042,8 @@ mod tests {
     fn heat_pump_cooler_effective_control_mode_tracks_typed_intent() {
         let mut cfg = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 number_of_speeds: 2,
@@ -1961,6 +2075,8 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: Some(2),
                 zone_id: Some(1),
                 heating_capacity_w: Some(9_000.0),
@@ -2015,6 +2131,8 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(16.0),
                 is_mini_split: true,
@@ -2068,6 +2186,8 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 heating_capacity_w: Some(-1.0),
                 ..HeatPumpCommonConfig::default()
             },
@@ -2081,6 +2201,8 @@ mod tests {
         let cfg = HeatPumpHeaterConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: Some(1),
                 zone_id: Some(1),
                 heating_capacity_w: Some(10_000.0),
@@ -2144,6 +2266,8 @@ mod tests {
         let mut cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 equipment_id: Some(2),
                 zone_id: Some(1),
                 heating_capacity_w: Some(9_000.0),
@@ -2263,6 +2387,8 @@ mod tests {
         let mut cfg_below = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 is_mini_split: true,
@@ -2288,6 +2414,35 @@ mod tests {
                 .contains("min_compressor_fraction must be in [0.1, 0.5]"),
             "cooler validation must reject min_compressor_fraction > 0.5; got: {err}",
         );
+    }
+
+    #[test]
+    fn heat_pump_validate_rejects_plf_cd_out_of_range() {
+        let mut cooler = HeatPumpCoolerConfig {
+            reject_unknown_keys: crate::RejectUnknownKeys,
+            common: HeatPumpCommonConfig {
+                cooling_capacity_w: Some(12_000.0),
+                cooling_eir: Some(0.25),
+                ..HeatPumpCommonConfig::default()
+            },
+            stage_shrs: None,
+            crankcase_heater_w: None,
+            crankcase_heater_threshold_c: None,
+            min_oat_cooling_c: 10.0,
+        };
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            cooler.common.plf_cd = Some(bad);
+            let err = cooler
+                .validate()
+                .expect_err("an invalid cooler plf_cd must be rejected");
+            assert!(err.to_string().contains("plf_cd"), "{err}");
+        }
+        cooler.common.plf_cd = Some(0.25);
+        cooler.validate().expect("a valid cooler plf_cd passes");
+
+        let mut heater = HeatPumpHeaterConfig::default();
+        heater.common.plf_cd = Some(1.5);
+        assert!(heater.validate().is_err());
     }
 
     #[test]
@@ -2336,6 +2491,8 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 number_of_speeds: 3,
@@ -2356,6 +2513,8 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 number_of_speeds: 2,
@@ -2376,6 +2535,8 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 number_of_speeds: 4,
@@ -2396,6 +2557,8 @@ mod tests {
         let cfg = HeatPumpCoolerConfig {
             reject_unknown_keys: crate::RejectUnknownKeys,
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 cooling_capacity_w: Some(12_000.0),
                 cooling_eir: Some(0.25),
                 number_of_speeds: 3,
@@ -2416,6 +2579,8 @@ mod tests {
     fn heat_pump_effective_number_of_speeds_tracks_explicit_mini_split_ladder() {
         let mut heater = HeatPumpHeaterConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 is_mini_split: true,
                 number_of_speeds: 1,
                 ..HeatPumpCommonConfig::default()
@@ -2447,6 +2612,8 @@ mod tests {
 
         let mut cooler = HeatPumpCoolerConfig {
             common: HeatPumpCommonConfig {
+                plf_cd: None,
+                speed_control_mode: None,
                 is_mini_split: true,
                 stage_cooling_capacities_w: Some(vec![]),
                 ..HeatPumpCommonConfig::default()
@@ -2565,5 +2732,84 @@ mod tests {
                 "cooler load fraction {good:?} must validate"
             );
         }
+    }
+
+    /// The explicit speed-control mode round-trips, and an absent one stays
+    /// absent in the serialized form on both heat-pump configs.
+    #[test]
+    fn heat_pump_speed_control_mode_round_trips_and_stays_absent_when_unset() {
+        let mut cooler = HeatPumpCoolerConfig::default();
+        assert_eq!(cooler.common.speed_control_mode, None);
+        let serialized = serde_json::to_value(&cooler).expect("serializes");
+        assert!(
+            serialized.get("speed_control_mode").is_none(),
+            "an unset field must not be serialized: {serialized}"
+        );
+
+        cooler.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+        let round_tripped: HeatPumpCoolerConfig =
+            serde_json::from_value(serde_json::to_value(&cooler).expect("serializes"))
+                .expect("round-trips");
+        assert_eq!(
+            round_tripped.common.speed_control_mode,
+            Some(SpeedControlMode::TwoSpeedSetpoint)
+        );
+    }
+
+    /// A heat-pump `speed_control_mode` that contradicts the declared stage
+    /// count or a per-stage table is rejected fail-closed.
+    #[test]
+    fn heat_pump_validate_rejects_contradictory_speed_control_mode() {
+        let mut cooler = HeatPumpCoolerConfig::default();
+        cooler.common.number_of_speeds = 4;
+        cooler.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+        let err = cooler
+            .validate()
+            .expect_err("TwoSpeedSetpoint with four speeds must fail");
+        assert!(
+            err.to_string().contains("number_of_speeds"),
+            "the error must name the contradiction: {err}"
+        );
+
+        let mut heater = HeatPumpHeaterConfig::default();
+        heater.common.number_of_speeds = 2;
+        heater.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedTime);
+        heater.common.stage_heating_capacities_w = Some(vec![5_000.0]);
+        let err = heater
+            .validate()
+            .expect_err("a two-speed mode with a one-stage table must fail");
+        assert!(
+            err.to_string().contains("stage_heating_capacities_w"),
+            "the error must name the offending table: {err}"
+        );
+    }
+
+    /// Per-stage EIR tables participate in the same explicit-mode contract as
+    /// capacity and SHR tables on both heat-pump axes.
+    #[test]
+    fn heat_pump_validate_rejects_eir_tables_contradicting_speed_control_mode() {
+        let mut heater = HeatPumpHeaterConfig::default();
+        heater.common.number_of_speeds = 1;
+        heater.common.speed_control_mode = Some(SpeedControlMode::SingleSpeed);
+        heater.common.stage_heating_eirs = Some(vec![0.3, 0.25]);
+        let err = heater
+            .validate()
+            .expect_err("single-speed heating with two EIR stages must fail validation");
+        assert!(
+            err.to_string().contains("stage_heating_eirs"),
+            "the error must name the offending table: {err}"
+        );
+
+        let mut cooler = HeatPumpCoolerConfig::default();
+        cooler.common.number_of_speeds = 2;
+        cooler.common.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+        cooler.common.stage_cooling_eirs = Some(vec![0.3]);
+        let err = cooler
+            .validate()
+            .expect_err("two-speed cooling with one EIR stage must fail validation");
+        assert!(
+            err.to_string().contains("stage_cooling_eirs"),
+            "the error must name the offending table: {err}"
+        );
     }
 }
