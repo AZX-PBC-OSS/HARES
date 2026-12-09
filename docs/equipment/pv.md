@@ -136,6 +136,18 @@ config).
 | `obstruction` | `azimuth_deg` in `[0, 360)`, `elevation_deg` in `[0, 90]`, `width_deg` in `[0, 360]`, optional `sky_view_factor` / `ground_view_factor` | The beam is blocked while the sun is within `width_deg` / 2 of the center azimuth (a total `width_deg` span) and below `elevation_deg`. |
 | `horizon` | `points` (non-empty, strictly ascending `(azimuth_deg, elevation_deg)`), optional `sky_view_factor` / `ground_view_factor` | The beam is blocked while the sun is below the interpolated horizon line (wrapping north). A single point is a constant horizon. |
 
+Horizon points may be Python lists or tuples:
+
+```python
+PV(
+    "Roof PV",
+    capacity_w=6000.0,
+    tilt=26.0,
+    azimuth=180.0,
+    shading={"model": "horizon", "points": [(90.0, 20.0), (180.0, 30.0)]},
+)
+```
+
 ### Beam, sky diffuse and ground-reflected separation
 
 The geometric variants separate the three irradiance components instead of
@@ -217,7 +229,7 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 **Control precedence** (highest first):
 
-1. `q_setpoint_var` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`) — absolute override
+1. `q_setpoint_var` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`) - absolute override
 2. PowerFactorSetpoint-updated `power_factor` — clears the `q_setpoint` override (`None`), future steps use updated pf
 3. Baseline `PvConfig.power_factor` (default 1.0) — `Q = -|P_gen| · tan(acos(pf))` (generating PV at pf < 1 supplies vars to the bus, making bus Q negative)
 
@@ -236,7 +248,7 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 ## Port Interactions
 
-- **Electrical**: `active_power_w = -final_p_w` (generation = negative), `reactive_power_var = final_q_var` (signed, un-negated — matches CoreOutput and telemetry)
+- **Electrical**: `active_power_w = -final_p_w` (generation = negative), `reactive_power_var = final_q_var` (signed, un-negated - matches CoreOutput and telemetry)
 - No thermal or fuel ports
 
 ## Telemetry
@@ -261,12 +273,18 @@ PV supports full reactive control with unified sign convention per [power-factor
 a `target_w` within `[min_w, max_w]`. `min_w` defaults to `0.0`, so
 sub-2,000 W microinverter and balcony systems are sized directly (for
 example 400/600/800 W targets at 200 W panels give exactly 2/3/4 panels). A
-roof that fits zero panels fails with `InsufficientRoof` rather than
-returning a zero-panel result. Inverter or main-panel limits that make
-`min_w` unattainable fail rather than returning a smaller or zero-panel
-system, and reversed, negative, or non-finite target bounds fail with
-`InvalidSizingBounds` before any clamping. Non-finite or non-positive
-`inverter_ac_w` and `max_dc_ac_ratio` values are likewise rejected before sizing.
+roof that fits zero panels fails (the internal Rust variant is
+`InsufficientRoof`) rather than returning a zero-panel result. Whole-panel
+rounding never exceeds `max_w`, so a `[min_w, max_w]` window containing no
+whole-panel multiple fails. Inverter or main-panel limits that make `min_w`
+unattainable fail rather than returning a smaller or zero-panel system, and
+reversed, negative, or non-finite target bounds fail (`InvalidSizingBounds`)
+before any clamping. Non-finite or non-positive `inverter_ac_w` and
+`max_dc_ac_ratio` values are likewise rejected before sizing.
+
+In Python all of these failures raise `ValueError`; the Rust variant names
+above (`InsufficientRoof`, `InvalidSizingBounds`) are internal detail and are
+not surfaced to callers.
 
 ## Grid Outage Behaviour
 

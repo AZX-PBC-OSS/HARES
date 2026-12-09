@@ -1315,3 +1315,48 @@ class TestPvShadingComposition:
         # The derived Dozier-Frew sky view additionally attenuates the diffuse
         # component, while every shaded array still produces above zero.
         assert 0.0 < horizon_default < horizon_full_view < unshaded
+
+    def test_horizon_shading_accepts_tuple_points_and_rejects_invalid_elements(self):
+        from hares import PV
+
+        pv = PV(
+            "PV Tuple Horizon",
+            capacity_w=400.0,
+            tilt=30.0,
+            azimuth=180.0,
+            shading={"model": "horizon", "points": [(90.0, 20.0), (180.0, 30.0)]},
+        )
+        assert pv.shading == {
+            "model": "horizon",
+            "points": [[90.0, 20.0], [180.0, 30.0]],
+        }
+
+        pv_nested_tuples = PV(
+            "PV Nested Tuple Horizon",
+            capacity_w=400.0,
+            tilt=30.0,
+            azimuth=180.0,
+            shading={"model": "horizon", "points": ((180.0, 30.0),)},
+        )
+        assert pv_nested_tuples.shading == {
+            "model": "horizon",
+            "points": [[180.0, 30.0]],
+        }
+
+        with pytest.raises(ValueError, match="non-finite"):
+            PV(
+                "PV Invalid Non-Finite Tuple Element",
+                capacity_w=400.0,
+                tilt=30.0,
+                azimuth=180.0,
+                shading={"model": "horizon", "points": [(180.0, float("nan"))]},
+            )
+
+        with pytest.raises(ValueError, match="cannot convert Python object"):
+            PV(
+                "PV Invalid Unsupported Tuple Element",
+                capacity_w=400.0,
+                tilt=30.0,
+                azimuth=180.0,
+                shading={"model": "horizon", "points": [(180.0, object())]},
+            )

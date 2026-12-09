@@ -172,6 +172,14 @@ class TestPvSizing:
         # Should be close to 4000 W (rounded up to next panel).
         assert 3500.0 <= result.capacity_w <= 5000.0
 
+    def test_sizing_respects_max_w_ceiling(self, dwelling_summer_24h):
+        result = dwelling_summer_24h.estimate_pv_capacity(
+            target_w=6000.0, max_w=6000.0
+        )
+
+        assert result.num_panels == 13
+        assert result.capacity_w == pytest.approx(5720.0)
+
     def test_sizing_clamps_to_roof(self, dwelling_summer_24h):
         result = dwelling_summer_24h.estimate_pv_capacity(target_w=20000.0)
         assert result.capacity_w <= result.max_roof_capacity_w + 100.0
@@ -281,9 +289,7 @@ class TestSub2000wSizing:
         # 0 panels / 0 W under the default min_w of 0.0.
         usable = self._usable(area_m2=0.05)
         assert usable.max_panels == 0
-        with pytest.raises(
-            ValueError, match=r"roof capacity 0\.0 W below minimum 0\.0 W"
-        ):
+        with pytest.raises(ValueError, match=r"no PV panels fit"):
             hares.size_pv_system(usable, target_w=400.0)
 
     def test_invalid_bounds_raise_valueerror_without_panic(self):
@@ -550,6 +556,49 @@ class TestStandaloneSizePvSystem:
         assert result.capacity_w > 0
         assert result.num_panels > 0
         assert result.collector_area_m2 > 0
+
+    def test_max_w_is_a_hard_ceiling(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        result = hares.size_pv_system(usable, target_w=6000.0, max_w=6000.0)
+
+        assert result.num_panels == 13
+        assert result.capacity_w == pytest.approx(5720.0)
+
+    def test_infeasible_whole_panel_window_raises_valueerror(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"available PV capacity 440\.0 W .* below minimum 500\.0 W",
+        ):
+            hares.size_pv_system(
+                usable, target_w=600.0, min_w=500.0, max_w=800.0
+            )
+
+    def test_zero_backfeed_headroom_reports_unattainable_minimum(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"available PV capacity 0\.0 W .* below minimum 3000\.0 W",
+        ):
+            hares.size_pv_system(
+                usable,
+                target_w=6000.0,
+                min_w=3000.0,
+                main_panel_ampacity=125,
+                main_breaker_ampacity=150,
+            )
 
     def test_insufficient_roof_raises_valueerror(self):
         plane = hares.RoofPlane(area_m2=5.0, tilt_deg=26.0, azimuth_deg=180.0)

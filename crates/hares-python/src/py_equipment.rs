@@ -715,7 +715,7 @@ impl PyPv {
         })
     }
 
-    /// The resolved shading configuration as the dict it was built from,
+    /// The configured shading configuration as the dict it was built from,
     /// or `None` when unshaded.
     #[getter]
     fn shading(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {

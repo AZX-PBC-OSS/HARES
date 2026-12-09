@@ -862,9 +862,9 @@ mod tests {
             &roof,
             RoofShape::Gable,
             PvSizingTargets {
-                target_w: 5.0,
-                min_w: 2.0,
-                max_w: 14.0,
+                target_w: 5000.0,
+                min_w: 2000.0,
+                max_w: 14000.0,
             },
             PvRoofSiting {
                 wall_azimuths: &[],
@@ -890,9 +890,9 @@ mod tests {
             &roof,
             RoofShape::Gable,
             PvSizingTargets {
-                target_w: 5.0,
-                min_w: 2.0,
-                max_w: 14.0,
+                target_w: 5000.0,
+                min_w: 2000.0,
+                max_w: 14000.0,
             },
             PvRoofSiting {
                 wall_azimuths: &[],
@@ -1338,7 +1338,7 @@ mod tests {
         )
         .expect("compute should succeed");
         let result = size_pv_system(
-            &usable, 6.0, 2.0, 14.0, None, None, None, None, None, None, None,
+            &usable, 6000.0, 2000.0, 14000.0, None, None, None, None, None, None, None,
         )
         .expect("size_pv_system should succeed");
         assert!(result.capacity_w() > 0.0);
@@ -1372,7 +1372,7 @@ mod tests {
         // No ampacity provided: the electrical-code check is skipped and
         // the result says so.
         let without = size_pv_system(
-            &usable, 6.0, 2.0, 14.0, None, None, None, None, None, None, None,
+            &usable, 6000.0, 2000.0, 14000.0, None, None, None, None, None, None, None,
         )
         .expect("size_pv_system should succeed");
         assert!(without.main_panel_ampacity_missing());
@@ -1380,9 +1380,9 @@ mod tests {
         // Ampacity provided: the check runs and the flag clears.
         let with = size_pv_system(
             &usable,
-            6.0,
-            2.0,
-            14.0,
+            6000.0,
+            2000.0,
+            14000.0,
             None,
             None,
             None,
@@ -1419,7 +1419,7 @@ mod tests {
         )
         .expect("compute should succeed");
         let result = size_pv_system(
-            &usable, 10.0, 10.0, 14.0, None, None, None, None, None, None, None,
+            &usable, 10000.0, 10000.0, 14000.0, None, None, None, None, None, None, None,
         );
         assert!(result.is_err());
     }
