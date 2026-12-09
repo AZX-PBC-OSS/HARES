@@ -787,6 +787,17 @@ fn batch_step_impl(
             n_fields,
         )));
     }
+    if obs_buffer.dimensions() > 1 && obs_buffer.shape() != [dwellings.len(), n_fields] {
+        return Err(PyValueError::new_err(format!(
+            "the observation buffer's shape is {:?} for {} environments of {} fields: \
+             expected [{}, {}]",
+            obs_buffer.shape(),
+            dwellings.len(),
+            n_fields,
+            dwellings.len(),
+            n_fields,
+        )));
+    }
     assert_contiguous_f64(&obs_buffer)?;
 
     // The plan compiles only after every buffer and plan-list check passed,
@@ -1088,7 +1099,7 @@ pub fn batch_step_py(
 /// Python-exposed batched step entrypoint taking a precompiled
 /// [`PyActionPlan`].
 ///
-/// Identical result contract to [`batch_step`] (the same rows, observations
+/// Identical result contract to `batch_step` (the same rows, observations
 /// and info), but the action layout, signal mapping and bounds are compiled
 /// once, target order is deterministic, and the whole step runs with two lock
 /// acquisitions per environment (a read-only validation phase, then one
@@ -1108,7 +1119,7 @@ pub fn batch_step_py(
 /// preconditions.
 ///
 /// `actions`, `plans` and `obs_out` follow `batch_step` exactly. `plan` must
-/// be an [`ActionPlan`] compiled from the same layout the caller steps.
+/// be an `ActionPlan` compiled from the same layout the caller steps.
 #[pyfunction(name = "batch_step_with_plan")]
 #[pyo3(signature = (dwellings, actions, plans, plan, obs_out, include_step_dict = false))]
 pub fn batch_step_with_plan_py(
@@ -1151,6 +1162,11 @@ pub fn clip_action_py(
             action.len(),
             action_layout.len(),
         )));
+    }
+    // No columns is no caller input, exactly as in the batch entrypoints:
+    // recording a zero clamp would otherwise mark the run as externally driven.
+    if action.is_empty() {
+        return Ok(action);
     }
     let action_bounds =
         resolve_action_bounds(dwelling, &action_layout).map_err(PyValueError::new_err)?;
@@ -1505,13 +1521,20 @@ mod tests {
 
     /// A stepable base.xml dwelling for the batch health tests.
     fn base_dwelling(py: Python<'_>) -> Py<PyDwelling> {
+        base_dwelling_with_duration(py, 600)
+    }
+
+    /// The same base.xml dwelling over a caller's episode length: the
+    /// allocation measurement's longer episode keeps every hand-run call a
+    /// real step rather than the run-end failure path.
+    fn base_dwelling_with_duration(py: Python<'_>, duration_s: i64) -> Py<PyDwelling> {
         use std::path::PathBuf;
 
         let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         root.push("../..");
         let sim_config = crate::py_config::PySimulationConfig::new(
             "2019-01-01T00:00:00",
-            crate::py_config::WholeSeconds(600),
+            crate::py_config::WholeSeconds(duration_s),
             crate::py_config::WholeSeconds(60),
             None,
             false,
@@ -2521,10 +2544,12 @@ mod tests {
     /// counting allocator is this crate's test-build global allocator, which
     /// the profiling feature's dev-dependency allocator displaces):
     /// the counting allocator's per-call allocation delta for whole
-    /// `batch_step` calls at 1 and 8 environments, 20 calls each after 10
-    /// warm ones, with the step dict asked for and with it not. The count is
-    /// the calling thread's own: the parallel
-    /// section's worker-thread allocations are not in it, so the 8-environment
+    /// `batch_step` and `batch_step_with_plan` calls at 1 and 8 environments,
+    /// 20 calls each after 10 warm ones, with the step dict asked for and
+    /// with it not. The two entrypoints run over their own freshly built
+    /// fleet so both start at step 0; the episode is long enough that every
+    /// call is a real step. The count is the calling thread's own: the
+    /// parallel section's worker-thread allocations are not in it, so the
     /// figure covers the GIL-held conversion section, and the per-environment
     /// observation read's own count is pinned exactly by hares-core's
     /// `observe_into_allocates_nothing_after_the_first_step`.
@@ -2543,56 +2568,86 @@ mod tests {
             let bounds_pair = vec![(-50.0, 80.0)];
 
             for n_envs in [1usize, 8] {
-                let dwellings: Vec<Py<PyDwelling>> =
-                    (0..n_envs).map(|_| base_dwelling(py)).collect();
-                let plans: Vec<Py<PyObservationPlan>> = dwellings
-                    .iter()
-                    .map(|dwelling| {
-                        let plan = dwelling
-                            .bind(py)
-                            .borrow()
-                            .observation_plan(vec!["total_power_w".to_string()])
-                            .expect("the plan builds");
-                        Py::new(py, plan).expect("the plan wraps")
-                    })
-                    .collect();
-                let buffer = numpy::PyArray2::<f64>::zeros(py, (n_envs, 1), false);
-                let actions = actions_array(py, &vec![&[21.0][..]; n_envs]);
-
-                for include_step_dict in [false, true] {
-                    let mut deltas: Vec<u64> = Vec::new();
-                    for call in 0..30 {
-                        let before = thread_allocations().expect("the counting allocator");
-                        batch_step_py(
-                            py,
-                            dwellings
-                                .iter()
-                                .map(|dwelling| dwelling.clone_ref(py))
-                                .collect(),
-                            Some(actions.bind(py)),
-                            plans.iter().map(|plan| plan.clone_ref(py)).collect(),
+                for path in ["batch_step", "batch_step_with_plan"] {
+                    // 120 steps: the two 30-call loops stay real steps.
+                    let dwellings: Vec<Py<PyDwelling>> = (0..n_envs)
+                        .map(|_| base_dwelling_with_duration(py, 7_200))
+                        .collect();
+                    let plans: Vec<Py<PyObservationPlan>> = dwellings
+                        .iter()
+                        .map(|dwelling| {
+                            let plan = dwelling
+                                .bind(py)
+                                .borrow()
+                                .observation_plan(vec!["total_power_w".to_string()])
+                                .expect("the plan builds");
+                            Py::new(py, plan).expect("the plan wraps")
+                        })
+                        .collect();
+                    let buffer = numpy::PyArray2::<f64>::zeros(py, (n_envs, 1), false);
+                    let actions = actions_array(py, &vec![&[21.0][..]; n_envs]);
+                    let plan = Py::new(
+                        py,
+                        PyActionPlan::new(
                             layout.clone(),
                             signal_types.clone(),
                             bounds_pair.clone(),
-                            buffer.as_any(),
-                            include_step_dict,
                         )
-                        .expect("the batch step runs");
-                        let after = thread_allocations().expect("the counting allocator");
-                        if call >= 10 {
-                            deltas.push(after - before);
+                        .expect("the action plan compiles"),
+                    )
+                    .expect("the plan wraps");
+
+                    for include_step_dict in [false, true] {
+                        let mut deltas: Vec<u64> = Vec::new();
+                        for call in 0..30 {
+                            let before = thread_allocations().expect("the counting allocator");
+                            if path == "batch_step" {
+                                batch_step_py(
+                                    py,
+                                    dwellings
+                                        .iter()
+                                        .map(|dwelling| dwelling.clone_ref(py))
+                                        .collect(),
+                                    Some(actions.bind(py)),
+                                    plans.iter().map(|plan| plan.clone_ref(py)).collect(),
+                                    layout.clone(),
+                                    signal_types.clone(),
+                                    bounds_pair.clone(),
+                                    buffer.as_any(),
+                                    include_step_dict,
+                                )
+                                .expect("the legacy batch step runs");
+                            } else {
+                                batch_step_with_plan_py(
+                                    py,
+                                    dwellings
+                                        .iter()
+                                        .map(|dwelling| dwelling.clone_ref(py))
+                                        .collect(),
+                                    Some(actions.bind(py)),
+                                    plans.iter().map(|plan| plan.clone_ref(py)).collect(),
+                                    plan.bind(py).borrow(),
+                                    buffer.as_any(),
+                                    include_step_dict,
+                                )
+                                .expect("the planned batch step runs");
+                            }
+                            let after = thread_allocations().expect("the counting allocator");
+                            if call >= 10 {
+                                deltas.push(after - before);
+                            }
                         }
+                        deltas.sort_unstable();
+                        let median = deltas[deltas.len() / 2];
+                        println!(
+                            "{path} n_envs={n_envs} include_step_dict={include_step_dict}: \
+                             per-call calling-thread allocations \
+                             median {median}, min {}, max {} over {} calls",
+                            deltas[0],
+                            deltas[deltas.len() - 1],
+                            deltas.len()
+                        );
                     }
-                    deltas.sort_unstable();
-                    let median = deltas[deltas.len() / 2];
-                    println!(
-                        "batch_step n_envs={n_envs} include_step_dict={include_step_dict}: \
-                         per-call calling-thread allocations \
-                         median {median}, min {}, max {} over {} calls",
-                        deltas[0],
-                        deltas[deltas.len() - 1],
-                        deltas.len()
-                    );
                 }
             }
         });

@@ -1159,6 +1159,7 @@ dependencies = [
  "arrow",
  "chrono",
  "chrono-tz",
+ "criterion",
  "frame_golden",
  "hares-control",
  "hares-core",

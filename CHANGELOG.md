@@ -45,6 +45,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   instead of raising out of `step()`: the row contract the two native
   paths already published.
 
+- Changed: `clip_action` with an empty action and layout is a true no-op:
+  it no longer records external input or by itself makes the finished run
+  non-replayable. This keeps no-action single and vector gym steps aligned
+  with both native batch entrypoints.
+
 - Removed: the `hares_core::environment::SurfaceIrradianceTable` type,
   `EnvironmentManager::shared_surface_irradiance()`, and the unused
   `hares_input::forcing::ForcingRow::solar_zenith_deg` field from the Rust

@@ -51,6 +51,18 @@ pub fn full_scale_requested() -> bool {
 }
 
 pub fn write_schedule_csv(path: &PathBuf) {
+    write_schedule_csv_pattern(path, 1, 0);
+}
+
+/// A full year of 15-minute rows at `variant`'s rotation: the annual fleet
+/// benchmark's coverage. A 1-day file wraps cyclically past its span, and
+/// the wrap's warning degrades every home, so an annual run needs a schedule
+/// that spans the year.
+pub fn write_annual_schedule_csv(path: &PathBuf, variant: usize) {
+    write_schedule_csv_pattern(path, 365, variant);
+}
+
+fn write_schedule_csv_pattern(path: &PathBuf, days: usize, variant: usize) {
     // The canonical schedule column names the resolver's mapping table
     // reads: every event appliance the HPXML fixture declares needs its
     // own fraction column (the constant-window fallback for a missing
@@ -59,20 +71,21 @@ pub fn write_schedule_csv(path: &PathBuf) {
     // The shipped defaults directory supplies the lighting and plug-load
     // profiles the file omits.
     //
-    // One full day at 15 min: the 24 h bench runs are covered without a
-    // coverage warning, while the longer multi-day runs (48 h, 30 d, 365 d)
-    // wrap cyclically past the day with their expected coverage warning.
+    // One full day at 15 min covers the 24 h bench runs without a coverage
+    // warning. Existing longer benchmarks keep their cyclic one-day fixture;
+    // the annual fleet mode asks for 365 days so its fold does not degrade.
+    const HEADER: &str = "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
+         hot_water_clothes_washer,hot_water_dishwasher";
     const PATTERN: [&str; 4] = [
         "0.10,0.0,0.0,0.0,0.1,0.0",
         "0.20,0.5,0.0,0.0,0.2,0.0",
         "0.15,0.5,0.3,0.0,0.15,0.3",
         "0.12,0.0,0.0,0.6,0.12,0.0",
     ];
-    let rows = day_schedule_csv::day_schedule_csv(
-        "Time,clothes_washer,clothes_dryer,dishwasher,cooking_range,\
-         hot_water_clothes_washer,hot_water_dishwasher",
-        &PATTERN,
-    );
+    let rotated: Vec<&str> = (0..PATTERN.len())
+        .map(|row| PATTERN[(row + variant) % PATTERN.len()])
+        .collect();
+    let rows = day_schedule_csv::schedule_csv(days, HEADER, &rotated);
     fs::write(path, rows).expect("failed to write schedule fixture");
 }
 

@@ -3141,6 +3141,26 @@ def test_the_three_step_paths_step_bitwise_alike(monkeypatch: pytest.MonkeyPatch
     )
 
 
+def test_python_no_action_step_preserves_replayability(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """A zero-width action batch is no caller input, so the pure-Python
+    path leaves the finished run exportable exactly as the native paths do."""
+    import hares.rl.vec_env as vec_module
+
+    monkeypatch.setattr(vec_module, "rust_batch_step", None)
+    env = VecDwellingGymEnv(
+        dwellings=[_make_dwelling(seed=0)],
+        observation_fields=_OBS_FIELDS,
+        action_space_config={},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.step(np.zeros((1, 0), dtype=np.float64))
+
+    env.envs[0].finish().export_replay(str(tmp_path))
+
+
 def test_step_paths_report_a_failed_dwelling_the_same_way(
     monkeypatch: pytest.MonkeyPatch,
 ):

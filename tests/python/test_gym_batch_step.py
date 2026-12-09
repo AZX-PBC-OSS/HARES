@@ -734,6 +734,42 @@ def test_batch_step_with_plan_no_action_forms_match_legacy(empty_action_buffer):
     assert planned_dwelling.telemetry().timestep_index == 1
 
 
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_refuses_an_observation_buffer_with_the_wrong_shape(use_plan):
+    """A contiguous buffer with the right element count but the wrong matrix
+    shape is not an environment-by-field observation buffer."""
+    from hares._hares import batch_step, batch_step_with_plan
+
+    dwellings = [make_dwelling(duration_s=600) for _ in range(2)]
+    buffer = (
+        memoryview(_zero_buffer(2, len(_OBS_FIELDS)))
+        .cast("B")
+        .cast("d", shape=[1, 2 * len(_OBS_FIELDS)])
+    )
+    before = buffer.tobytes()
+    args = (
+        dwellings,
+        array("d", [21.0, 21.0]),
+        [_plan(dwelling) for dwelling in dwellings],
+    )
+
+    with pytest.raises(ValueError, match="observation buffer.*shape"):
+        if use_plan:
+            batch_step_with_plan(*args, _heating_plan(), buffer, False)
+        else:
+            batch_step(
+                *args,
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                buffer,
+                False,
+            )
+
+    assert buffer.tobytes() == before
+    assert all(dwelling.telemetry().timestep_index == 0 for dwelling in args[0])
+
+
 def test_empty_action_and_observation_buffers_are_supported():
     """Zero-width buffers are valid buffer-protocol inputs, including an
     empty observation plan, without constructing a raw slice from a null buffer pointer."""

@@ -536,7 +536,7 @@ impl PyActionPlan {
     /// removed action key, an unknown signal type, a `deadband_c` column with
     /// no setpoint, or a malformed bounds pair raises `ValueError`.
     #[new]
-    fn new(
+    pub fn new(
         action_layout: Vec<(String, String)>,
         signal_type_by_equipment: HashMap<String, String>,
         action_bounds: Vec<(f64, f64)>,

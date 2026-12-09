@@ -41,6 +41,21 @@ mod py_weather;
 mod py_weather_resample;
 mod utils;
 
+/// The RL batch-step benchmark's in-process entry points. The extension's
+/// Rust types stay private to this crate, and a bench target is a separate
+/// crate, so the `rl_batch_step` bench reaches the same `pub fn`s the
+/// extension registers through this `doc(hidden)` facade rather than an
+/// installed extension module (whose build interpreter need not match the
+/// one the bench links).
+#[doc(hidden)]
+pub mod bench_api {
+    pub use crate::py_action_plan::PyActionPlan;
+    pub use crate::py_config::{PySimulationConfig, PyWarmupArg, WholeSeconds};
+    pub use crate::py_dwelling::PyDwelling;
+    pub use crate::py_gym::{PyObservationPlan, batch_step_py, batch_step_with_plan_py};
+    pub use crate::py_inputs::PyParsedWeather;
+}
+
 use py_actor::{
     PyActor, PyDRLevel, PyDispatchRequest, PyMode, PyOutputVariable, PyPriority, PySignal,
 };
