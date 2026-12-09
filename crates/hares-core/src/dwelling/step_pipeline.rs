@@ -1576,21 +1576,6 @@ impl StepPipeline {
             humidity_alpha_before,
             SnapshotAllocSite::HumidityAlphaRebuild,
         );
-        if let Some((key, value)) = d
-            .latest_env
-            .equipment_telemetry
-            .get(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
-            .and_then(hares_types::Telemetry::non_finite_latch)
-        {
-            return Err(HaresError::NanDetected {
-                step_index: d.clock.current_step(),
-                zone_id: None,
-                value_name: format!(
-                    "telemetry key '{key}' on '{}' (rejected value {value})",
-                    hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
-                ),
-            });
-        }
 
         // BMS PV staleness diagnostic: after the electrical solver runs at
         // Step 4 and the timestep is ≥ 5 min, compare the PV generation used
@@ -1867,6 +1852,25 @@ impl StepPipeline {
                     tolerance: 0.0,
                 });
             }
+        }
+
+        // Humidity solver telemetry finiteness: checked after zone_temperature_nan
+        // so a NaN zone temperature reports its primary root cause first while any
+        // non-finite humidity alpha still fails closed at the step boundary.
+        if let Some((key, value)) = d
+            .latest_env
+            .equipment_telemetry
+            .get(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
+            .and_then(hares_types::Telemetry::non_finite_latch)
+        {
+            return Err(HaresError::NanDetected {
+                step_index: d.clock.current_step(),
+                zone_id: None,
+                value_name: format!(
+                    "telemetry key '{key}' on '{}' (rejected value {value})",
+                    hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
+                ),
+            });
         }
 
         d.check_step_invariants(self.dt)?;
