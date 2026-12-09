@@ -519,16 +519,16 @@ fn priority_inversion_safety_wins_over_later_low_priority_signal() {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 5: HumiditySolver telemetry survives the equipment_telemetry retain.
+// HumiditySolver telemetry survives the step boundary.
 //
 // `apply_humidity_update_to_zones` writes the per-zone semi-implicit alpha
-// under a synthetic "HumiditySolver" key. The `retain` that keeps only
-// registered equipment names previously evicted this entry, making the alpha
-// unobservable. The retain now exempts "HumiditySolver".
+// under a synthetic "HumiditySolver" key. The roster and checkpoint snapshot
+// filters exempt that key (it belongs to no equipment instance), so the alpha
+// stays observable across steps.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn humidity_solver_telemetry_survives_step_retain() {
+fn humidity_solver_telemetry_survives_the_step() {
     let mut dwelling = build_dwelling("blocker5");
 
     dwelling.step().expect("step must succeed");

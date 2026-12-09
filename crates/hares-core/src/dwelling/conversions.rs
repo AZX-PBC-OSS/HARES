@@ -36,7 +36,9 @@ use hares_envelope::{
 };
 use hares_equipment::{ConfigPayload, EquipmentConfig, config::ConfigValue};
 use hares_input::{Building, DefaultsStore, EnvelopeScales};
-use hares_types::{DomainUpdate, EnvironmentState, ExecutionStage, HaresError, ZoneId};
+use hares_types::{
+    DomainUpdate, EnvironmentState, ExecutionStage, HaresError, TelemetrySlotCache, ZoneId,
+};
 use serde_json::{Map, Value};
 
 use super::Result;
@@ -818,10 +820,46 @@ pub(crate) fn apply_thermal_update_to_zones(env: &mut EnvironmentState, update: 
     }
 }
 
+/// Per-zone slot caches for the humidity solver's semi-implicit alpha
+/// telemetry, aligned with the environment's zone list.
+///
+/// The zone id rides with each cache so a reordered or replaced zone list
+/// (a checkpoint restore, a rebuilt environment) resets the cache instead
+/// of writing the slot of the zone that used to occupy the position. The
+/// vector is reused across steps, so the steady state formats no key and
+/// hashes nothing.
+#[derive(Debug, Default)]
+pub(crate) struct ZoneAlphaTelemetryCaches {
+    entries: Vec<(ZoneId, TelemetrySlotCache)>,
+}
+
+impl ZoneAlphaTelemetryCaches {
+    /// Aligns the cache list with `zone_count` zones: truncating a shortened
+    /// list and appending fresh (generation-0) caches for new zones. A fresh
+    /// cache never matches a live schema, so it refreshes on its first use.
+    fn sync(&mut self, zone_count: usize) {
+        self.entries.truncate(zone_count);
+        self.entries
+            .resize_with(zone_count, || (ZoneId(0), TelemetrySlotCache::default()));
+    }
+
+    /// The cache for the zone at `index`, reset when a different zone now
+    /// occupies the position.
+    fn entry(&mut self, index: usize, zone_id: ZoneId) -> &mut TelemetrySlotCache {
+        let entry = &mut self.entries[index];
+        if entry.0 != zone_id {
+            entry.0 = zone_id;
+            entry.1 = TelemetrySlotCache::default();
+        }
+        &mut entry.1
+    }
+}
+
 pub(crate) fn apply_humidity_update_to_zones(
     env: &mut EnvironmentState,
     update: &DomainUpdate,
     key_scratch: &mut String,
+    alpha_caches: &mut ZoneAlphaTelemetryCaches,
 ) {
     let Some(payload) = &update.custom_payload else {
         return;
@@ -843,6 +881,7 @@ pub(crate) fn apply_humidity_update_to_zones(
             hares_types::Telemetry::default(),
         );
     }
+    alpha_caches.sync(env.zones.len());
     let alpha_telemetry = env
         .equipment_telemetry
         .get_mut(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
@@ -860,24 +899,45 @@ pub(crate) fn apply_humidity_update_to_zones(
             continue;
         }
         let zone_id = ZoneId(zone_raw as u16);
-        if let Some(zone) = env.zones.iter_mut().find(|z| z.id == zone_id) {
-            zone.humidity_ratio = humidity_ratio;
+        let zone_index = env.zones.iter_mut().position(|z| z.id == zone_id);
+        if let Some(index) = zone_index {
+            env.zones[index].humidity_ratio = humidity_ratio;
         }
-        use std::fmt::Write as _;
-        key_scratch.clear();
-        let _ = write!(
-            key_scratch,
-            "{}_zone_{}",
-            hares_types::telemetry_keys::HUMIDITY_SEMI_IMPLICIT_ALPHA,
-            zone_id.0
-        );
-        // A finite alpha updates the zone's slot in place (the key
-        // registers the first time the zone reports); a non-finite alpha
-        // goes through `Telemetry::insert` so its rejection (the latch,
-        // the error log, the map left untouched) is exactly the old
-        // path's. `set_or_register` is that pair of writes in one call.
-        alpha_telemetry.set_or_register(key_scratch.as_str(), alpha);
+        // A steady-state finite alpha resolves its slot from the aligned
+        // cache with no key formatting and no hashing. A miss (first write
+        // for a zone), a stale cache (a schema change), or a non-finite
+        // alpha formats the key and routes through `set_cached`, whose
+        // registration, latching, and logging are exactly `set_or_register`'s.
+        match zone_index {
+            Some(index) => {
+                let cache = alpha_caches.entry(index, zone_id);
+                if !alpha_telemetry.try_set_cached(cache, alpha) {
+                    write_alpha_key(key_scratch, zone_id);
+                    alpha_telemetry.set_cached(cache, key_scratch.as_str(), alpha);
+                }
+            }
+            None => {
+                // No environment zone carries the id: the payload still
+                // publishes the alpha, so the write falls back to the
+                // formatted key with no cache to align to.
+                write_alpha_key(key_scratch, zone_id);
+                alpha_telemetry.set_or_register(key_scratch.as_str(), alpha);
+            }
+        }
     }
+}
+
+/// Builds `humidity_semi_implicit_alpha_zone_N` in the caller's reused
+/// scratch.
+fn write_alpha_key(key_scratch: &mut String, zone_id: ZoneId) {
+    use std::fmt::Write as _;
+    key_scratch.clear();
+    let _ = write!(
+        key_scratch,
+        "{}_zone_{}",
+        hares_types::telemetry_keys::HUMIDITY_SEMI_IMPLICIT_ALPHA,
+        zone_id.0
+    );
 }
 
 pub(crate) fn equipment_config_from_spec(
@@ -4261,15 +4321,14 @@ mod tests {
         let zone_id: u16 = 1;
         let alpha = 0.333;
         let mut env = env_with_humidity_zone(zone_id, 0.008);
-        let update = hares_types::DomainUpdate {
-            domain_id: hares_types::HUMIDITY,
-            zone_temperatures_c: vec![(hares_types::ZoneId(zone_id), 22.0)],
-            // 5-float per-zone humidity payload: [zone_id, w_new, alpha,
-            // condensation_mass_kg, condensation_occurred_flag]
-            custom_payload: Some(vec![f64::from(zone_id), 0.009, alpha, 0.0, 0.0]),
-        };
+        let update = humidity_update(&[(zone_id, alpha)]);
 
-        super::apply_humidity_update_to_zones(&mut env, &update, &mut String::new());
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &update,
+            &mut String::new(),
+            &mut super::ZoneAlphaTelemetryCaches::default(),
+        );
 
         assert_eq!(
             env.zones[0].humidity_ratio, 0.009,
@@ -4297,15 +4356,14 @@ mod tests {
     fn humidity_update_emits_zero_alpha_when_no_infiltration() {
         let zone_id: u16 = 1;
         let mut env = env_with_humidity_zone(zone_id, 0.008);
-        let update = hares_types::DomainUpdate {
-            domain_id: hares_types::HUMIDITY,
-            zone_temperatures_c: vec![(hares_types::ZoneId(zone_id), 22.0)],
-            // 5-float per-zone humidity payload: [zone_id, w_new, alpha,
-            // condensation_mass_kg, condensation_occurred_flag]
-            custom_payload: Some(vec![f64::from(zone_id), 0.009, 0.0, 0.0, 0.0]),
-        };
+        let update = humidity_update(&[(zone_id, 0.0)]);
 
-        super::apply_humidity_update_to_zones(&mut env, &update, &mut String::new());
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &update,
+            &mut String::new(),
+            &mut super::ZoneAlphaTelemetryCaches::default(),
+        );
 
         let telem = env
             .equipment_telemetry
@@ -4337,15 +4395,14 @@ mod tests {
         );
 
         let alpha = 0.5;
-        let update = hares_types::DomainUpdate {
-            domain_id: hares_types::HUMIDITY,
-            zone_temperatures_c: vec![(hares_types::ZoneId(zone_id), 22.0)],
-            // 5-float per-zone humidity payload: [zone_id, w_new, alpha,
-            // condensation_mass_kg, condensation_occurred_flag]
-            custom_payload: Some(vec![f64::from(zone_id), 0.009, alpha, 0.0, 0.0]),
-        };
+        let update = humidity_update(&[(zone_id, alpha)]);
 
-        super::apply_humidity_update_to_zones(&mut env, &update, &mut String::new());
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &update,
+            &mut String::new(),
+            &mut super::ZoneAlphaTelemetryCaches::default(),
+        );
 
         let telem = env
             .equipment_telemetry
@@ -4357,6 +4414,178 @@ mod tests {
         assert!(
             (updated_alpha - alpha).abs() < 1e-12,
             "alpha should be updated from 0.1 to {alpha}, got {updated_alpha}"
+        );
+    }
+
+    fn alpha_key(zone_id: u16) -> String {
+        format!(
+            "{}_zone_{zone_id}",
+            hares_types::telemetry_keys::HUMIDITY_SEMI_IMPLICIT_ALPHA
+        )
+    }
+
+    /// A humidity payload with one 5-float chunk per `(zone_id, alpha)`.
+    fn humidity_update(zone_alphas: &[(u16, f64)]) -> hares_types::DomainUpdate {
+        let mut payload =
+            Vec::with_capacity(zone_alphas.len() * hares_envelope::HUMIDITY_PAYLOAD_STRIDE);
+        for &(zone_id, alpha) in zone_alphas {
+            // [zone_id, w_new, alpha, condensation_mass_kg,
+            // condensation_occurred_flag]
+            payload.extend_from_slice(&[f64::from(zone_id), 0.009, alpha, 0.0, 0.0]);
+        }
+        hares_types::DomainUpdate {
+            domain_id: hares_types::HUMIDITY,
+            zone_temperatures_c: Vec::new(),
+            custom_payload: Some(payload),
+        }
+    }
+
+    fn alpha_telemetry(env: &hares_types::EnvironmentState) -> &hares_types::Telemetry {
+        env.equipment_telemetry
+            .get(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
+            .expect("the humidity solver telemetry entry exists")
+    }
+
+    /// The steady-state write resolves its slot from the aligned cache: the
+    /// second update lands under the zone's key without reformatting that
+    /// key into the caller's scratch.
+    #[test]
+    fn humidity_alpha_steady_state_reuses_cache_without_formatting() {
+        let zone_id: u16 = 1;
+        let mut env = env_with_humidity_zone(zone_id, 0.008);
+        let mut caches = super::ZoneAlphaTelemetryCaches::default();
+        let key = alpha_key(zone_id);
+        let mut key_scratch = String::new();
+
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(zone_id, 0.25)]),
+            &mut key_scratch,
+            &mut caches,
+        );
+        assert_eq!(alpha_telemetry(&env).get(&key), Some(0.25));
+
+        key_scratch.replace_range(.., "a cache hit must leave this scratch untouched");
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(zone_id, 0.5)]),
+            &mut key_scratch,
+            &mut caches,
+        );
+        assert_eq!(alpha_telemetry(&env).get(&key), Some(0.5));
+        assert_eq!(key_scratch, "a cache hit must leave this scratch untouched");
+    }
+
+    /// A structural change to the alpha map (a withdrawn channel plus an
+    /// unrelated registration) invalidates the caches by generation; the
+    /// next update refreshes them, re-registering the withdrawn channel.
+    #[test]
+    fn humidity_alpha_cache_refreshes_after_a_schema_change() {
+        let zone_id: u16 = 1;
+        let mut env = env_with_humidity_zone(zone_id, 0.008);
+        let mut caches = super::ZoneAlphaTelemetryCaches::default();
+        let key = alpha_key(zone_id);
+
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(zone_id, 0.25)]),
+            &mut String::new(),
+            &mut caches,
+        );
+
+        let telem = env
+            .equipment_telemetry
+            .get_mut(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
+            .expect("the alpha map exists after the first update");
+        telem.unregister(&key);
+        telem.insert("unrelated_channel", 1.0);
+
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(zone_id, 0.75)]),
+            &mut String::new(),
+            &mut caches,
+        );
+
+        let telem = alpha_telemetry(&env);
+        assert_eq!(
+            telem.get(&key),
+            Some(0.75),
+            "the refreshed cache writes the right slot"
+        );
+        assert_eq!(telem.get("unrelated_channel"), Some(1.0));
+    }
+
+    /// The per-zone caches are keyed by zone id, so a reordered zone list
+    /// (a checkpoint restore) cannot write one zone's alpha into another
+    /// zone's slot.
+    #[test]
+    fn humidity_alpha_cache_tracks_a_reordered_zone_list() {
+        let mut env = env_with_humidity_zone(1, 0.008);
+        let second_zone = hares_types::ZoneState {
+            id: hares_types::ZoneId(2),
+            ..env.zones[0].clone()
+        };
+        env.zones.push(second_zone);
+        let mut caches = super::ZoneAlphaTelemetryCaches::default();
+
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(1, 0.1), (2, 0.2)]),
+            &mut String::new(),
+            &mut caches,
+        );
+        assert_eq!(alpha_telemetry(&env).get(&alpha_key(1)), Some(0.1));
+        assert_eq!(alpha_telemetry(&env).get(&alpha_key(2)), Some(0.2));
+
+        // The zone list is rebuilt in a different order, as a checkpoint
+        // restore can. The caches must follow the ids, not the positions.
+        env.zones.swap(0, 1);
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(1, 0.3), (2, 0.4)]),
+            &mut String::new(),
+            &mut caches,
+        );
+        assert_eq!(alpha_telemetry(&env).get(&alpha_key(1)), Some(0.3));
+        assert_eq!(alpha_telemetry(&env).get(&alpha_key(2)), Some(0.4));
+    }
+
+    /// A non-finite alpha is rejected and latched exactly as the previous
+    /// `set_or_register` path rejected it: the map keeps the previous value
+    /// and the first bad write is the latch.
+    #[test]
+    fn humidity_alpha_non_finite_value_latches_and_leaves_the_map_untouched() {
+        let zone_id: u16 = 1;
+        let mut env = env_with_humidity_zone(zone_id, 0.008);
+        let mut caches = super::ZoneAlphaTelemetryCaches::default();
+        let key = alpha_key(zone_id);
+
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(zone_id, 0.4)]),
+            &mut String::new(),
+            &mut caches,
+        );
+        super::apply_humidity_update_to_zones(
+            &mut env,
+            &humidity_update(&[(zone_id, f64::NAN)]),
+            &mut String::new(),
+            &mut caches,
+        );
+
+        let telem = alpha_telemetry(&env);
+        assert_eq!(
+            telem.get(&key),
+            Some(0.4),
+            "the rejected write leaves the previous value"
+        );
+        assert_eq!(
+            telem
+                .non_finite_latch()
+                .map(|(latched, _)| latched.as_str()),
+            Some(key.as_str()),
+            "the first non-finite write is latched under its key"
         );
     }
 

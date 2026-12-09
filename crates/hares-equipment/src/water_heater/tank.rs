@@ -5,7 +5,7 @@ use std::{f64::consts::PI, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, load_versioned, try_save_versioned};
-use hares_types::{EquipmentId, HaresError, telemetry_keys as tk};
+use hares_types::{EquipmentId, HaresError, TelemetrySlotCache, telemetry_keys as tk};
 
 use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
 
@@ -111,6 +111,14 @@ pub struct StratifiedTank {
     last_skin_loss_w: f64,
     /// Pre-computed telemetry key strings: `["tank_node_0_c", "tank_node_1_c", ...]`.
     telemetry_keys: Vec<String>,
+    /// Per-node slot caches for [`Self::update_node_telemetry`], parallel to
+    /// `node_temps_c`/`telemetry_keys`: the steady-state write resolves its
+    /// dense slot with no key hashing. A schema change (a checkpoint-restore
+    /// rebuild, an `unregister`) invalidates them by generation, and the
+    /// fallback re-registers through the key.
+    node_telemetry_caches: Vec<TelemetrySlotCache>,
+    /// The `skin_loss_w` slot cache, refreshed the same way.
+    skin_loss_telemetry_cache: TelemetrySlotCache,
     // Scratch buffers reused each step to avoid per-step heap allocations.
     scratch_old_temps: Vec<f64>,
     scratch_delta_energy: Vec<f64>,
@@ -203,6 +211,8 @@ impl StratifiedTank {
             ua_per_node,
             last_skin_loss_w: 0.0,
             telemetry_keys: (0..config.n_nodes).map(tk::tank_node_key).collect(),
+            node_telemetry_caches: vec![TelemetrySlotCache::default(); config.n_nodes],
+            skin_loss_telemetry_cache: TelemetrySlotCache::default(),
             scratch_old_temps: vec![0.0; config.n_nodes],
             scratch_delta_energy: vec![0.0; config.n_nodes],
             scratch_new_temps: vec![0.0; config.n_nodes],
@@ -265,12 +275,31 @@ impl StratifiedTank {
         telemetry.insert(tk::SKIN_LOSS_W, self.last_skin_loss_w);
     }
 
-    /// Updates per-node temperature values in the telemetry map. Zero allocations.
-    pub fn update_node_telemetry(&self, telemetry: &mut hares_types::Telemetry) {
-        for (key, &temp) in self.telemetry_keys.iter().zip(self.node_temps_c.iter()) {
-            telemetry.set(key, temp);
+    /// Updates per-node temperature values in the telemetry map. Steady-state updates
+    /// perform no allocations; a cache miss or rejected value uses the keyed fallback.
+    ///
+    /// The steady-state write resolves each key's dense slot from the
+    /// per-node caches, so it hashes nothing; a stale cache (a structural
+    /// change to the map) or an absent key falls back through the key,
+    /// which re-registers it.
+    pub fn update_node_telemetry(&mut self, telemetry: &mut hares_types::Telemetry) {
+        for (idx, (&temp, cache)) in self
+            .node_temps_c
+            .iter()
+            .zip(self.node_telemetry_caches.iter_mut())
+            .enumerate()
+        {
+            if !telemetry.try_set_cached(cache, temp) {
+                telemetry.set_cached(cache, &self.telemetry_keys[idx], temp);
+            }
         }
-        telemetry.set(tk::SKIN_LOSS_W, self.last_skin_loss_w);
+        if !telemetry.try_set_cached(&self.skin_loss_telemetry_cache, self.last_skin_loss_w) {
+            telemetry.set_cached(
+                &mut self.skin_loss_telemetry_cache,
+                tk::SKIN_LOSS_W,
+                self.last_skin_loss_w,
+            );
+        }
     }
 
     pub fn node_volumes_m3(&self) -> &[f64] {
@@ -986,6 +1015,7 @@ mod tests {
 
     use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
     use hares_physics::water_density_kg_m3;
+    use hares_types::telemetry_keys as tk;
 
     use super::{StratifiedTank, StratifiedTankConfig, TemperedDrawInputs};
 
@@ -2761,5 +2791,98 @@ mod tests {
             "the oversized draw records its truncation"
         );
         assert_eq!(census.total(), 1, "no other site fires in this probe");
+    }
+
+    /// `update_node_telemetry` writes every node's temperature and the skin
+    /// loss, on both its cold (unpopulated cache) and warm (steady-state)
+    /// paths.
+    #[test]
+    fn node_telemetry_updates_registered_keys_cold_and_warm() {
+        let mut tank = test_tank(3, 50.0);
+        let mut telemetry = hares_types::Telemetry::with_capacity(tank.telemetry_key_count());
+        tank.register_node_telemetry(&mut telemetry);
+        assert_eq!(telemetry.len(), tank.telemetry_key_count());
+
+        // Cold cache: the first update resolves every slot and writes.
+        tank.update_node_telemetry(&mut telemetry);
+        for (idx, expected) in [50.0, 50.0, 50.0].iter().enumerate() {
+            assert_eq!(
+                telemetry.get(&tk::tank_node_key(idx)),
+                Some(*expected),
+                "node {idx} after the cold update"
+            );
+        }
+
+        // Warm cache: the steady-state update writes the new temperatures.
+        tank.node_temps_mut().copy_from_slice(&[55.0, 52.0, 48.0]);
+        tank.update_node_telemetry(&mut telemetry);
+        for (idx, expected) in [55.0, 52.0, 48.0].iter().enumerate() {
+            assert_eq!(
+                telemetry.get(&tk::tank_node_key(idx)),
+                Some(*expected),
+                "node {idx} after the warm update"
+            );
+        }
+        assert_eq!(telemetry.get(tk::SKIN_LOSS_W), Some(tank.skin_loss_w()));
+    }
+
+    /// A structural change to the telemetry map (a withdrawn channel, an
+    /// unrelated registration) invalidates the slot caches by schema
+    /// generation; the next update refreshes them and writes the right
+    /// slots, re-registering a withdrawn channel.
+    #[test]
+    fn node_telemetry_refreshes_caches_after_a_schema_change() {
+        let mut tank = test_tank(2, 50.0);
+        let mut telemetry = hares_types::Telemetry::new();
+        tank.register_node_telemetry(&mut telemetry);
+        tank.update_node_telemetry(&mut telemetry);
+
+        telemetry.unregister(tk::SKIN_LOSS_W);
+        telemetry.insert("unrelated_channel", 1.0);
+
+        tank.node_temps_mut().copy_from_slice(&[60.0, 45.0]);
+        tank.update_node_telemetry(&mut telemetry);
+
+        for (idx, expected) in [60.0, 45.0].iter().enumerate() {
+            assert_eq!(
+                telemetry.get(&tk::tank_node_key(idx)),
+                Some(*expected),
+                "node {idx} after the schema change"
+            );
+        }
+        assert_eq!(
+            telemetry.get(tk::SKIN_LOSS_W),
+            Some(tank.skin_loss_w()),
+            "the withdrawn skin-loss channel is re-registered by the update"
+        );
+        assert_eq!(telemetry.get("unrelated_channel"), Some(1.0));
+    }
+
+    /// A non-finite node temperature is rejected and latched exactly as
+    /// `Telemetry::set` rejects it: the previous value stands and the first
+    /// bad write is the latch.
+    #[test]
+    fn node_telemetry_rejects_a_non_finite_node_temperature() {
+        let mut tank = test_tank(2, 50.0);
+        let mut telemetry = hares_types::Telemetry::new();
+        tank.register_node_telemetry(&mut telemetry);
+        tank.update_node_telemetry(&mut telemetry);
+
+        tank.node_temps_mut()[0] = f64::NAN;
+        tank.update_node_telemetry(&mut telemetry);
+
+        let key = tk::tank_node_key(0);
+        assert_eq!(
+            telemetry.get(&key),
+            Some(50.0),
+            "the rejected write leaves the previous value"
+        );
+        assert_eq!(
+            telemetry
+                .non_finite_latch()
+                .map(|(latched, _)| latched.as_str()),
+            Some(key.as_str()),
+            "the first non-finite write is latched under its key"
+        );
     }
 }

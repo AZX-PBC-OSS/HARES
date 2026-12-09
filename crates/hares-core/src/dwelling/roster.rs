@@ -53,8 +53,9 @@ use super::{
 pub(super) struct RosterCaches {
     /// Equipment indices in stage-rank order.
     pub(super) equipment_execution_order: Vec<usize>,
-    /// Equipment ids in equipment-vector order, for the start-of-step
-    /// `equipment_core` presence check.
+    /// Equipment ids in equipment-vector order: the start-of-step
+    /// `equipment_core` presence check and the per-step snapshot's
+    /// positional id lookup both read it.
     pub(super) equipment_ids: Vec<EquipmentId>,
     /// For each thermal port accumulator (in `ports.thermal` order), the
     /// indices of the HVAC heating or cooling equipment assigned to that
@@ -157,9 +158,6 @@ struct FreshOutputCaches {
 /// roster, installed verbatim by [`Dwelling::install_roster_caches`].
 struct RosterPlan {
     equipment_id_by_name: HashMap<String, EquipmentId>,
-    /// The live equipment ids as a set: the per-step snapshot's retain
-    /// reads it directly, instead of rebuilding the set every step.
-    active_equipment_ids: HashSet<EquipmentId>,
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
     pre_step: Option<PreStepRosterCaches>,
@@ -1187,6 +1185,12 @@ impl Dwelling {
         let old = std::mem::replace(&mut self.equipment[pos], new_equipment);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
+        // Name-based filtering cannot distinguish replacement-in-kind from
+        // the evicted equipment, and an explicitly reused id is already
+        // present in the core map. Refresh both snapshots from the
+        // replacement now rather than exposing its predecessor until the
+        // next step.
+        self.snapshot_equipment_entry(pos);
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(old)
     }
@@ -1520,7 +1524,6 @@ impl Dwelling {
 
         Ok(RosterPlan {
             equipment_id_by_name,
-            active_equipment_ids: equipment.iter().map(|eq| eq.descriptor().id).collect(),
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
             ambient_locations,
             pre_step,
@@ -1780,7 +1783,6 @@ impl Dwelling {
         // arrive mid-run keep the buffer's capacity warm.
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;
-        self.active_equipment_ids = plan.active_equipment_ids;
         // Every actor's equipment binding goes stale on any identity change
         // (a replacement receives a new never-reused id, and an actor
         // registered before its equipment existed had no binding), and a
@@ -1821,7 +1823,10 @@ impl Dwelling {
         // equipment leaves it, and joining equipment is seeded with its own
         // current core output (identical to what the end-of-step snapshot
         // will write) so actors reading it are not blind for the joining
-        // step.
+        // step. This is the only path that filters the maps mid-run (the
+        // step path no longer repeats it), so it also reserves the live
+        // roster's capacity: the per-step snapshot's inserts then never
+        // rehash.
         let live_ids = &self.roster.equipment_ids;
         self.latest_env
             .equipment_core
@@ -1830,6 +1835,10 @@ impl Dwelling {
         self.latest_env.equipment_telemetry.retain(|name, _| {
             name == tk::HUMIDITY_SOLVER_TELEMETRY_KEY || live_names.contains_key(name)
         });
+        self.latest_env.equipment_core.reserve(self.equipment.len());
+        self.latest_env
+            .equipment_telemetry
+            .reserve(self.equipment.len() + 1);
         self.latest_env
             .equipment_core
             .extend(plan.joining_core_outputs);

@@ -16,7 +16,7 @@ use hares_equipment::config::ConfigValue;
 use hares_equipment::ev::Ev;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{Equipment, EquipmentConfig};
-use hares_types::EndUse;
+use hares_types::{EndUse, EquipmentId};
 
 /// Write a minimal synthetic-TOML dwelling (no equipment, just envelope).
 fn write_minimal_toml(path: &Path) {
@@ -286,6 +286,85 @@ fn equipment_core_keys_match_after_checkpoint_restore() {
     assert_eq!(
         pre_save_core_keys, post_restore_core_keys,
         "equipment_core keys must survive checkpoint round-trip unchanged"
+    );
+}
+
+/// A checkpoint carrying foreign equipment entries must not leak them into
+/// the restored dwelling's snapshot: `load_checkpoint` filters the restored
+/// maps to the live roster, so no actor reads a foreign equipment's output
+/// after a restore.
+#[test]
+fn load_checkpoint_evicts_foreign_equipment_snapshot_entries() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml_path, mut dwelling_a) = build_dwelling_with_base_load(dir.path());
+    for _ in 0..3 {
+        dwelling_a.step().expect("step in dwelling A");
+    }
+    let mut checkpoint = dwelling_a
+        .save_checkpoint()
+        .expect("save checkpoint from A");
+
+    // A foreign name and a foreign id, as a hand-edited or foreign-built
+    // checkpoint could carry.
+    checkpoint.env_equipment_telemetry.insert(
+        "ForeignEquipment".to_string(),
+        hares_types::Telemetry::new(),
+    );
+    let foreign_id = EquipmentId(u32::MAX);
+    checkpoint
+        .env_equipment_core
+        .insert(foreign_id, hares_types::CoreOutput::default());
+
+    let (_toml_path_b, mut dwelling_b) = build_dwelling_with_base_load(dir.path());
+    dwelling_b
+        .load_checkpoint(checkpoint)
+        .expect("load checkpoint into B");
+
+    let env = dwelling_b.latest_env();
+    assert!(
+        !env.equipment_telemetry.contains_key("ForeignEquipment"),
+        "the checkpoint's foreign telemetry entry must be evicted on restore"
+    );
+    assert!(
+        !env.equipment_core.contains_key(&foreign_id),
+        "the checkpoint's foreign core entry must be evicted on restore"
+    );
+    // The live roster's own entries survive the filter.
+    assert!(
+        env.equipment_telemetry.contains_key("BaseLoad"),
+        "the live equipment's telemetry entry must survive the restore filter"
+    );
+    assert!(
+        !env.equipment_core.is_empty(),
+        "the live equipment's core entries must survive the restore filter"
+    );
+}
+
+/// Restoring an earlier checkpoint into the same dwelling must invalidate
+/// humidity-alpha slots warmed by the later steps. The first restored step
+/// registers and writes the same telemetry as an uninterrupted first step.
+#[test]
+fn checkpoint_restore_refreshes_warm_humidity_alpha_caches() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_toml_path, mut restored) = build_dwelling_with_base_load(dir.path());
+    let checkpoint = restored.save_checkpoint().expect("save initial state");
+    for _ in 0..2 {
+        restored.step().expect("warm the alpha caches");
+    }
+
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore the initial state over warm caches");
+    restored.step().expect("first restored step");
+
+    let (_reference_toml, mut reference) = build_dwelling_with_base_load(dir.path());
+    reference.step().expect("reference first step");
+    let solver_key = hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY;
+    let restored_telemetry = &restored.latest_env().equipment_telemetry[solver_key];
+    let reference_telemetry = &reference.latest_env().equipment_telemetry[solver_key];
+    assert_eq!(
+        restored_telemetry, reference_telemetry,
+        "the warm pre-restore cache must not misaddress the restored alpha schema"
     );
 }
 
