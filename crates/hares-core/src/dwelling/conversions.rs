@@ -30,7 +30,10 @@ use chrono::{DateTime, Duration, FixedOffset};
 use hares_envelope::longwave_radiation::{
     EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW,
 };
-use hares_envelope::{BoundaryInput, ExteriorTarget, LayerInput, ZoneInput};
+use hares_envelope::{
+    BoundaryInput, ExteriorTarget, HUMIDITY_PAYLOAD_ALPHA_OFFSET, HUMIDITY_PAYLOAD_STRIDE,
+    HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, LayerInput, ZoneInput,
+};
 use hares_equipment::{ConfigPayload, EquipmentConfig, config::ConfigValue};
 use hares_input::{Building, DefaultsStore, EnvelopeScales};
 use hares_types::{DomainUpdate, EnvironmentState, ExecutionStage, HaresError, ZoneId};
@@ -844,15 +847,14 @@ pub(crate) fn apply_humidity_update_to_zones(
         .equipment_telemetry
         .get_mut(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
         .expect("the alpha telemetry entry was just seeded when absent");
-    for chunk in payload.as_chunks::<7>().0 {
-        let zone_raw = chunk[0];
-        let humidity_ratio = chunk[1];
-        // chunk[2] and chunk[3] are relative_humidity and wet_bulb_c — no longer
-        // stored in ZoneState; they are derived from humidity_ratio + temperature_c
-        // on every read via zone_relative_humidity / zone_wet_bulb_c.
-        let alpha = chunk[4];
-        // chunk[5] = condensation_mass_kg, chunk[6] = condensation_occurred_flag
-        // — consumed by the invariant checker and observer, not needed here.
+    for chunk in payload.as_chunks::<HUMIDITY_PAYLOAD_STRIDE>().0 {
+        let zone_raw = chunk[HUMIDITY_PAYLOAD_ZONE_ID_OFFSET];
+        let humidity_ratio = chunk[HUMIDITY_PAYLOAD_W_NEW_OFFSET];
+        let alpha = chunk[HUMIDITY_PAYLOAD_ALPHA_OFFSET];
+        // The condensation mass and flag slots complete the canonical record;
+        // the moisture invariant reads the solver's committed condensation
+        // state directly rather than these slots. Relative humidity and
+        // wet-bulb are derived on read from the committed humidity ratio.
 
         if !zone_raw.is_finite() || zone_raw < 0.0 || zone_raw > f64::from(u16::MAX) {
             continue;
@@ -4271,13 +4273,17 @@ mod tests {
         let update = hares_types::DomainUpdate {
             domain_id: hares_types::HUMIDITY,
             zone_temperatures_c: vec![(hares_types::ZoneId(zone_id), 22.0)],
-            // 7-float per-zone humidity payload: [zone_id, w_new, rh, wet_bulb_c,
-            // alpha, condensation_mass_kg, condensation_occurred_flag]
-            custom_payload: Some(vec![f64::from(zone_id), 0.009, 0.50, 19.0, alpha, 0.0, 0.0]),
+            // 5-float per-zone humidity payload: [zone_id, w_new, alpha,
+            // condensation_mass_kg, condensation_occurred_flag]
+            custom_payload: Some(vec![f64::from(zone_id), 0.009, alpha, 0.0, 0.0]),
         };
 
         super::apply_humidity_update_to_zones(&mut env, &update, &mut String::new());
 
+        assert_eq!(
+            env.zones[0].humidity_ratio, 0.009,
+            "the payload's humidity ratio must reach the addressed zone"
+        );
         let telem = env
             .equipment_telemetry
             .get(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
@@ -4303,9 +4309,9 @@ mod tests {
         let update = hares_types::DomainUpdate {
             domain_id: hares_types::HUMIDITY,
             zone_temperatures_c: vec![(hares_types::ZoneId(zone_id), 22.0)],
-            // 7-float per-zone humidity payload: [zone_id, w_new, rh, wet_bulb_c,
-            // alpha, condensation_mass_kg, condensation_occurred_flag]
-            custom_payload: Some(vec![f64::from(zone_id), 0.009, 0.50, 19.0, 0.0, 0.0, 0.0]),
+            // 5-float per-zone humidity payload: [zone_id, w_new, alpha,
+            // condensation_mass_kg, condensation_occurred_flag]
+            custom_payload: Some(vec![f64::from(zone_id), 0.009, 0.0, 0.0, 0.0]),
         };
 
         super::apply_humidity_update_to_zones(&mut env, &update, &mut String::new());
@@ -4343,9 +4349,9 @@ mod tests {
         let update = hares_types::DomainUpdate {
             domain_id: hares_types::HUMIDITY,
             zone_temperatures_c: vec![(hares_types::ZoneId(zone_id), 22.0)],
-            // 7-float per-zone humidity payload: [zone_id, w_new, rh, wet_bulb_c,
-            // alpha, condensation_mass_kg, condensation_occurred_flag]
-            custom_payload: Some(vec![f64::from(zone_id), 0.009, 0.50, 19.0, alpha, 0.0, 0.0]),
+            // 5-float per-zone humidity payload: [zone_id, w_new, alpha,
+            // condensation_mass_kg, condensation_occurred_flag]
+            custom_payload: Some(vec![f64::from(zone_id), 0.009, alpha, 0.0, 0.0]),
         };
 
         super::apply_humidity_update_to_zones(&mut env, &update, &mut String::new());
