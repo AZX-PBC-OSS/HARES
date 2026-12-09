@@ -388,65 +388,16 @@ impl Dwelling {
                  configures {dwelling_names:?}"
             )));
         }
-        // The row streams must fit this dwelling's recorders.
+        // The row streams must fit this dwelling's recorders. The recorder
+        // owns the complete check, including schema nullability, so this
+        // pre-mutation gate cannot drift from the restore it fronts.
         for (section, recorder) in cp.reports.iter().zip(&self.recorders) {
-            let width = recorder.schema().fields().len().saturating_sub(1);
-            let rows = section.rows.timestamps.len();
-            if section.rows.chunk_size != recorder.chunk_size() {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' was written with chunk size {}, \
-                     this run uses {}",
-                    section.name,
-                    section.rows.chunk_size,
-                    recorder.chunk_size()
-                )));
-            }
-            if section.rows.values.len() != rows * width {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' carries {} values for {} rows of \
-                     {} columns",
-                    section.name,
-                    section.rows.values.len(),
-                    rows,
-                    width
-                )));
-            }
-            if section.rows.valid.len() != rows * width {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' carries {} validity entries for {} \
-                     rows of {} columns",
-                    section.name,
-                    section.rows.valid.len(),
-                    rows,
-                    width
-                )));
-            }
-            if section.rows.buffered_rows > rows {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' buffers {} rows beyond its {}",
-                    section.name, section.rows.buffered_rows, rows
-                )));
-            }
-            if section.rows.buffered_rows >= recorder.chunk_size() {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' buffered tail ({}) is not smaller \
-                     than the chunk size ({})",
-                    section.name,
-                    section.rows.buffered_rows,
-                    recorder.chunk_size()
-                )));
-            }
-            // The batch count must agree with the flushed shape the rows
-            // rebuild: the restore would refuse it, and here is before
-            // anything changed.
-            let expected_batches = section.rows.expected_batches(recorder.chunk_size());
-            if section.rows.batches_built != expected_batches {
-                return Err(HaresError::Io(format!(
-                    "checkpoint restore: report '{}' names {} built batches but its \
-                     rows rebuild {expected_batches}",
-                    section.name, section.rows.batches_built
-                )));
-            }
+            recorder.validate_rows(&section.rows).map_err(|err| {
+                HaresError::Io(format!(
+                    "checkpoint restore: report '{}': {err}",
+                    section.name
+                ))
+            })?;
         }
         // The metrics section's presence must match the request, and its
         // plan must resolve the same slots the fresh calculator's does;

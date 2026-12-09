@@ -827,8 +827,21 @@ fn invalid_report_rows_are_rejected_before_restoring_state() {
         overfull.reports[0].rows.expected_batches(2),
         "the bad tail must pass the independent batch-count check"
     );
-    let mut wrong_validity = valid;
+    let mut wrong_validity = valid.clone();
     assert!(wrong_validity.reports[0].rows.valid.pop().is_some());
+
+    let non_nullable_column = donor
+        .flushed_batches()
+        .first()
+        .expect("the checkpoint has a flushed batch")
+        .schema()
+        .fields()
+        .iter()
+        .skip(1)
+        .position(|field| !field.is_nullable())
+        .expect("the report has a non-nullable value column");
+    let mut null_in_required = valid;
+    null_in_required.reports[0].rows.valid[non_nullable_column] = false;
 
     let mut offered = Dwelling::from_config(config.clone()).expect("build offered dwelling");
     let mut untouched = Dwelling::from_config(config).expect("build untouched dwelling");
@@ -839,6 +852,7 @@ fn invalid_report_rows_are_rejected_before_restoring_state() {
     for (bad, expected_error) in [
         (overfull, "not smaller than the chunk size"),
         (wrong_validity, "validity entries"),
+        (null_in_required, "non-nullable"),
     ] {
         let err = offered
             .load_checkpoint(bad)

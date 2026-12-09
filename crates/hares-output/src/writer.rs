@@ -206,23 +206,18 @@ impl StreamingRecorder {
         }
     }
 
-    /// Restores the recorder's row stream from its checkpoint section:
-    /// the flushed batches rebuild from the rows (the flushes ran at the
-    /// chunk boundaries, the section's buffered tail marks the boundary),
-    /// and the counters take the snapshot's. The attached callback, if
-    /// any, sees none of the restored rows: the run that wrote the
-    /// checkpoint delivered them from its own recorder; the restored
-    /// counters keep the resumed run's deliveries continuing the
-    /// original's index.
+    /// Validates a row stream against this recorder without changing either
+    /// side. The dwelling's checkpoint gate and the recorder's own restore
+    /// share this check so every rejection happens before any state changes.
     ///
     /// # Errors
     ///
     /// [`OutputError::Snapshot`] when the section does not fit this
-    /// recorder: a chunk size off this recorder's, a values width off the
-    /// schema's column count, a buffered tail beyond the rows or not
-    /// smaller than the chunk size, or a batch count that disagrees with
-    /// the flushed shape.
-    pub fn restore_rows(&mut self, snapshot: &ReportRowsSnapshot) -> Result<(), OutputError> {
+    /// recorder: a chunk size off this recorder's, a values or validity
+    /// width off the schema's column count, a buffered tail beyond the rows
+    /// or not smaller than the chunk size, a batch count that disagrees
+    /// with the flushed shape, or a null in a non-nullable column.
+    pub fn validate_rows(&self, snapshot: &ReportRowsSnapshot) -> Result<(), OutputError> {
         if snapshot.chunk_size != self.chunk_size {
             return Err(OutputError::Snapshot(format!(
                 "the report was written with chunk size {}, this run uses {}",
@@ -270,6 +265,40 @@ impl StreamingRecorder {
                 snapshot.batches_built, expected_batches
             )));
         }
+        for (column, field) in self.schema.fields().iter().skip(1).enumerate() {
+            if rows > 0
+                && !field.is_nullable()
+                && snapshot.valid[column..]
+                    .iter()
+                    .step_by(width)
+                    .any(|&valid| !valid)
+            {
+                return Err(OutputError::Snapshot(format!(
+                    "column '{}' is declared non-nullable but contains null values",
+                    field.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the recorder's row stream from its checkpoint section:
+    /// the flushed batches rebuild from the rows (the flushes ran at the
+    /// chunk boundaries, the section's buffered tail marks the boundary),
+    /// and the counters take the snapshot's. The attached callback, if
+    /// any, sees none of the restored rows: the run that wrote the
+    /// checkpoint delivered them from its own recorder; the restored
+    /// counters keep the resumed run's deliveries continuing the
+    /// original's index.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError::Snapshot`] when [`Self::validate_rows`] rejects the
+    /// section. Validation finishes before any recorder state changes.
+    pub fn restore_rows(&mut self, snapshot: &ReportRowsSnapshot) -> Result<(), OutputError> {
+        self.validate_rows(snapshot)?;
+        let width = self.value_bufs.len();
+        let rows = snapshot.timestamps.len();
         let flushed = rows - snapshot.buffered_rows;
 
         let row_at = |r: usize| -> (i64, &[f64], &[bool]) {
@@ -1557,6 +1586,57 @@ mod tests {
     /// resumed batches' shapes would differ from the writing run's, and
     /// the refusal must name the chunk sizes, not blame the rows.
     #[test]
+    fn restore_rows_accepts_an_empty_non_nullable_report() {
+        let schema = Schema::new(vec![
+            Field::new(
+                "Time",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("required", DataType::Float64, false),
+            Field::new("also_required", DataType::Float64, false),
+        ]);
+        let mut recorder = memory_recorder(&schema, 2);
+        let empty = recorder.rows_snapshot();
+        recorder
+            .restore_rows(&empty)
+            .expect("an empty report has no null cells, even with required columns");
+        assert_eq!(recorder.rows_snapshot(), empty);
+    }
+
+    #[test]
+    fn restore_rows_rejects_nulls_in_non_nullable_columns_without_mutating() {
+        let schema = Schema::new(vec![
+            Field::new(
+                "Time",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("required", DataType::Float64, false),
+        ]);
+        let mut recorder = memory_recorder(&schema, 2);
+        recorder.push_row_all_valid(0, &[1.0]).unwrap();
+        recorder.push_row_all_valid(1, &[2.0]).unwrap();
+        recorder.push_row_all_valid(2, &[3.0]).unwrap();
+        let before = recorder.rows_snapshot();
+        let mut invalid = before.clone();
+        invalid.valid[0] = false;
+
+        let err = recorder
+            .restore_rows(&invalid)
+            .expect_err("a null in a non-nullable column is refused");
+        assert!(
+            err.to_string().contains("non-nullable"),
+            "the error names the schema violation: {err}"
+        );
+        assert_eq!(
+            recorder.rows_snapshot(),
+            before,
+            "the rejected restore leaves every retained and buffered row untouched"
+        );
+    }
+
+    #[test]
     fn recorder_rows_snapshot_refuses_a_foreign_chunk_size_by_name() {
         let schema = test_schema();
         let mut original = memory_recorder(&schema, 4);
@@ -1896,6 +1976,7 @@ mod tests {
     fn push_row_bits_rejects_a_wrong_word_count_without_mutating() {
         let schema = test_schema();
         let mut recorder = memory_recorder(&schema, 10);
+        let before = recorder.rows_snapshot();
         let err = recorder
             .push_row_bits(0, &[1.0, 2.0], &[0b11, 0b00])
             .expect_err("two words for a two-column row is refused");
@@ -1910,16 +1991,16 @@ mod tests {
             "got: {err:?}"
         );
         assert_eq!(
-            recorder.buffered_rows(),
-            0,
-            "the rejected row was not buffered"
+            recorder.rows_snapshot(),
+            before,
+            "the rejected row leaves every buffered value and validity bit untouched"
         );
-        assert_eq!(recorder.total_rows(), 0, "the rejected row was not counted");
         recorder
             .push_row_bits(0, &[1.0, 2.0], &[0b11])
             .expect("a correct row still records");
         assert_eq!(recorder.buffered_rows(), 1);
 
+        let before = recorder.rows_snapshot();
         let err = recorder
             .push_row_bits(1, &[3.0, 4.0], &[])
             .expect_err("too few words are also refused");
@@ -1930,8 +2011,11 @@ mod tests {
                 got: 0
             }
         ));
-        assert_eq!(recorder.buffered_rows(), 1);
-        assert_eq!(recorder.total_rows(), 1);
+        assert_eq!(
+            recorder.rows_snapshot(),
+            before,
+            "the rejected row leaves the existing buffered row untouched"
+        );
     }
 
     /// A wrong validity slice length is refused by name before any
@@ -1940,6 +2024,8 @@ mod tests {
     fn push_row_rejects_a_wrong_validity_length_without_mutating() {
         let schema = test_schema();
         let mut recorder = memory_recorder(&schema, 10);
+        recorder.push_row(0, &[1.0, 2.0], &[true, false]).unwrap();
+        let before = recorder.rows_snapshot();
         let err = recorder
             .push_row(0, &[1.0, 2.0], &[true])
             .expect_err("one validity entry for a two-column row is refused");
@@ -1953,7 +2039,11 @@ mod tests {
             ),
             "got: {err:?}"
         );
-        assert_eq!(recorder.total_rows(), 0);
+        assert_eq!(
+            recorder.rows_snapshot(),
+            before,
+            "the rejected row leaves the existing buffered row untouched"
+        );
     }
 
     /// A null cell's physical payload is a deterministic 0.0, never the
