@@ -3,6 +3,8 @@
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 
+use super::shading::{PvShadingConfig, ResolvedShading};
+
 /// PV array mounting type matching SAM's `array_type` parameter.
 ///
 /// SAM PVWatts v8 (`cmod_pvwattsv5.cpp:195-197`) selects the nominal
@@ -93,7 +95,7 @@ impl ModuleType {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PvArray {
     pub tilt_deg: f64,
     pub azimuth_deg: f64,
@@ -103,6 +105,9 @@ pub struct PvArray {
     pub array_type: ArrayType,
     pub surface_id: Option<u32>,
     pub sam_lut_path: Option<String>,
+    /// The shading resolved once at initialisation from the array's spec or
+    /// the system-level fallback. Immutable runtime configuration.
+    pub shading: ResolvedShading,
 }
 
 impl PvArray {
@@ -165,6 +170,11 @@ pub struct PvArraySpec {
     pub sam_lut_path: Option<String>,
     #[serde(default)]
     pub attached_boundary_id: Option<u32>,
+    /// This array's shading override. Absent inherits the system-level
+    /// [`PvConfig::shading`](super::config::PvConfig::shading); an explicit
+    /// `model: "none"` opts this array out of the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading: Option<PvShadingConfig>,
 }
 
 impl PvArraySpec {
@@ -190,6 +200,9 @@ impl PvArraySpec {
             return Err(HaresError::Equipment(
                 "PvArraySpec azimuth_deg must be finite and within [0, 360]".to_string(),
             ));
+        }
+        if let Some(shading) = &self.shading {
+            shading.validate()?;
         }
         Ok(())
     }
@@ -254,6 +267,7 @@ pub fn surface_id_for_orientation(
 mod tests {
     use super::ArrayType;
     use super::ModuleType;
+    use super::ResolvedShading;
 
     #[test]
     fn module_type_parsing_is_case_insensitive_and_accepts_aliases() {
@@ -328,6 +342,7 @@ mod tests {
             array_type: None,
             sam_lut_path: None,
             attached_boundary_id: None,
+            shading: None,
         }
     }
 
@@ -419,6 +434,7 @@ mod tests {
             array_type: ArrayType::OpenRack,
             surface_id: None,
             sam_lut_path: None,
+            shading: ResolvedShading::default(),
         }
     }
 

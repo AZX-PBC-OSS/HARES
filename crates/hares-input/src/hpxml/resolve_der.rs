@@ -151,6 +151,7 @@ pub(super) fn resolve_pv(
             surface_resolution_deg: None,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         };

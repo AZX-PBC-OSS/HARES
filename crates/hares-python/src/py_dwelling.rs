@@ -575,11 +575,12 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         array_type: None,
         system_losses_fraction: None,
         inverter_efficiency: None,
-        inverter_capacity_w: None,
+        inverter_capacity_w: pv.inverter_capacity_w,
         power_factor: None,
         surface_resolution_deg: None,
         sam_lut_path: pv.sam_lut_path.clone(),
         soiling,
+        shading: pv.shading.clone(),
         arrays: None,
         der_1547: pv.der_1547.clone(),
     };
@@ -2435,9 +2436,9 @@ impl PyDwelling {
     /// see all viable placements.
     ///
     /// Args:
-    ///     target_kw: Desired PV capacity in kW.
-    ///     min_kw: Minimum acceptable capacity (default 2.0).
-    ///     max_kw: Maximum capacity limit (default 14.0).
+    ///     target_w: Desired PV capacity in W.
+    ///     min_w: Minimum acceptable capacity (default 0.0).
+    ///     max_w: Maximum capacity limit (default 14000.0).
     ///     diffuse_fraction: Optional annual-average DHI/GHI ratio (Kd) for
     ///         weather-aware scoring. If ``None``, uses the NREL PVWatts
     ///         empirical model. Compute with ``hares.compute_annual_diffuse_fraction()``.
@@ -2447,11 +2448,11 @@ impl PyDwelling {
     ///         falls back to the compile-time default (2.1 m²).
     ///     system_losses: Optional system losses fraction override (0–1).
     ///         When ``None``, falls back to the compile-time default (0.14).
-    ///     inverter_kw_ac: Optional inverter AC power rating (kW). When
+    ///     inverter_ac_w: Optional inverter AC power rating (W). When
     ///         ``Some``, must be paired with ``max_dc_ac_ratio`` to apply
     ///         an inverter-side DC capacity clamp (max DC = AC × ratio).
     ///     max_dc_ac_ratio: Optional maximum DC/AC oversizing ratio. When
-    ///         ``Some``, must be paired with ``inverter_kw_ac`` to apply
+    ///         ``Some``, must be paired with ``inverter_ac_w`` to apply
     ///         the inverter DC-capacity clamp. Typical residential values
     ///         are 1.1–1.3 (NREL SAM default = 1.2).
     ///     main_panel_ampacity: Optional main electrical panel ampacity (amps).
@@ -2467,7 +2468,7 @@ impl PyDwelling {
     ///         ``Some``, the provided shape is used directly and inference
     ///         is skipped. When ``None`` (default), roof shape is inferred
     ///         from building metadata.
-    #[pyo3(signature = (*, target_w, min_w=2000.0, max_w=14000.0,
+    #[pyo3(signature = (*, target_w, min_w=0.0, max_w=14000.0,
         diffuse_fraction=None, panel_watts=None, panel_area_m2=None,
         system_losses=None, inverter_ac_w=None, max_dc_ac_ratio=None,
         main_panel_ampacity=None, main_breaker_ampacity=None, roof_shape=None))]
@@ -3632,7 +3633,7 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone, Timelike};
     use hares_equipment::pv::surface_id_for_orientation;
-    use hares_equipment::{EquipmentRegistry, PvConfig};
+    use hares_equipment::{EquipmentRegistry, PvConfig, PvShadingConfig};
     use hares_types::{
         EnvironmentState, GridState, PortSlots, SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
     };
@@ -4067,11 +4068,40 @@ mod tests {
             azimuth: 180.0,
             sam_lut_path: Some("/tmp/example.parquet".to_string()),
             soiling: None,
+            inverter_capacity_w: None,
+            shading: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let typed: PvConfig = config.typed().expect("typed PvConfig");
         assert_eq!(typed.sam_lut_path.as_deref(), Some("/tmp/example.parquet"));
+    }
+
+    #[test]
+    fn pypv_shading_and_inverter_capacity_round_trip_into_typed_config() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shading = PvShadingConfig::Horizon {
+            points: vec![(180.0, 30.0)],
+            sky_view_factor: None,
+            ground_view_factor: None,
+        };
+        let pv = PyPv {
+            name: "PV Shaded".to_string(),
+            capacity_w: 400.0,
+            tilt: 90.0,
+            azimuth: 180.0,
+            sam_lut_path: None,
+            soiling: None,
+            inverter_capacity_w: Some(800.0),
+            shading: Some(shading.clone()),
+            der_1547: None,
+        };
+        let config = pv_config_from_py(&pv).expect("PV config");
+        let typed: PvConfig = config.typed().expect("typed PvConfig");
+        assert_eq!(typed.inverter_capacity_w, Some(800.0));
+        assert_eq!(typed.shading.as_ref(), Some(&shading));
     }
 
     #[test]
@@ -4086,6 +4116,8 @@ mod tests {
             azimuth: 180.0,
             sam_lut_path: None,
             soiling: None,
+            inverter_capacity_w: None,
+            shading: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
@@ -4115,6 +4147,8 @@ mod tests {
                 azimuth: 180.0,
                 sam_lut_path: Some(bad_lut_path.display().to_string()),
                 soiling: None,
+                inverter_capacity_w: None,
+                shading: None,
                 der_1547: None,
             };
             let config = pv_config_from_py(&pv).expect("PV config");

@@ -13,6 +13,33 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: `PV` accepts `inverter_capacity_w` (the inverter's AC rating in W)
+  and a typed `shading` dict, and exposes both as read-only properties. The
+  shading dict is validated at construction, so an unknown shading key or `model`
+  or an out-of-range parameter raises `ValueError`. `horizon` `points` accept
+  Python `tuple` pairs as well as lists. Geometric shading
+  (`obstruction`, `horizon`) blocks the direct beam while still admitting
+  sky-diffuse and ground-reflected irradiance, and the capacity-weighted
+  `shading_factor` telemetry reports the applied fraction.
+
+- Changed: `hares.size_pv_system` and `Dwelling.estimate_pv_capacity`
+  default `min_w` to `0.0`, so sub-2,000 W microinverter and balcony systems
+  are sized directly; a roof that fits zero panels now fails instead of
+  returning a zero-panel result. Whole-panel rounding respects `max_w` as a
+  hard ceiling, so a `[min_w, max_w]` window containing no whole-panel
+  multiple fails. Inverter or electrical limits that make the
+  requested `min_w` unattainable also fail instead of returning a smaller system.
+  Non-finite or non-positive `inverter_ac_w` and `max_dc_ac_ratio` values are
+  rejected instead of being silently ignored.
+
+- Changed: a PV system's DC-to-AC ratio (its total array capacity over
+  `inverter_capacity_w`) is accepted in `[0.25, 2.5]` instead of `[0.8, 2.0]`,
+  covering AC-oversized microinverter starter arrays and DIN VDE V
+  0126-95:2025-12 plug-in solar systems; a ratio outside that window still
+  fails the build, and a ratio inside it but outside the typical band
+  `[0.8, 2.0]` now reports one warning through `Dwelling.take_warnings()`
+  instead of a log line only.
+
 - Changed: an explicitly timestamped schedule CSV (a `timestamp` or `time`
   column, either explicit origin) addresses its rows by the elapsed seconds from
   its own first timestamp instead of counting from Jan 1, so a mid-year

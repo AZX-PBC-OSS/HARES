@@ -148,7 +148,8 @@ class TestPvCandidates:
         candidates = dwelling_summer_24h.pv_candidates()
         r = repr(candidates[0])
         assert "PvCandidate" in r
-        assert "kW" in r
+        assert " W" in r
+        assert "kW" not in r
 
     def test_all_north_facing_raises_valueerror(self, dwelling_all_north):
         """All-north roofs should raise ValueError instead of returning empty list."""
@@ -171,13 +172,22 @@ class TestPvSizing:
         # Should be close to 4000 W (rounded up to next panel).
         assert 3500.0 <= result.capacity_w <= 5000.0
 
+    def test_sizing_respects_max_w_ceiling(self, dwelling_summer_24h):
+        result = dwelling_summer_24h.estimate_pv_capacity(
+            target_w=6000.0, max_w=6000.0
+        )
+
+        assert result.num_panels == 13
+        assert result.capacity_w == pytest.approx(5720.0)
+
     def test_sizing_clamps_to_roof(self, dwelling_summer_24h):
         result = dwelling_summer_24h.estimate_pv_capacity(target_w=20000.0)
         assert result.capacity_w <= result.max_roof_capacity_w + 100.0
 
     def test_sizing_errors_below_minimum(self, dwelling_summer_24h):
+        # min_w within valid bounds but above the roof's capacity.
         with pytest.raises(ValueError, match="below minimum"):
-            dwelling_summer_24h.estimate_pv_capacity(target_w=500.0, min_w=100000.0)
+            dwelling_summer_24h.estimate_pv_capacity(target_w=13000.0, min_w=13000.0)
 
     def test_sizing_panel_count(self, dwelling_summer_24h):
         result = dwelling_summer_24h.estimate_pv_capacity(target_w=6000.0)
@@ -204,6 +214,125 @@ class TestPvSizing:
         assert default.panel_watts != custom.panel_watts
         assert default.panel_watts == 440
         assert custom.panel_watts == 300
+
+
+class TestSub2000wSizing:
+    """Sub-2,000 W sizing for balcony / microinverter systems plus bound guards."""
+
+    @staticmethod
+    def _usable(area_m2: float = 100.0):
+        plane = hares.RoofPlane(area_m2=area_m2, tilt_deg=26.0, azimuth_deg=180.0)
+        return hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+    def test_estimate_pv_capacity_sizes_sub_2000w_targets(self, dwelling_summer_24h):
+        # 200 W panels and the default min_w of 0.0 size 400/600/800 W to
+        # exactly 2/3/4 panels.
+        for target_w, expected_panels in [(400.0, 2), (600.0, 3), (800.0, 4)]:
+            result = dwelling_summer_24h.estimate_pv_capacity(
+                target_w=target_w, panel_watts=200, panel_area_m2=1.6
+            )
+            assert result.num_panels == expected_panels
+            assert result.capacity_w == pytest.approx(target_w)
+
+    def test_estimate_pv_capacity_accepts_all_sizing_kwargs(
+        self, dwelling_summer_24h
+    ):
+        # Every sizing kwarg is accepted and exercised end to end.
+        result = dwelling_summer_24h.estimate_pv_capacity(
+            target_w=400.0,
+            min_w=0.0,
+            max_w=14000.0,
+            diffuse_fraction=0.18,
+            panel_watts=200,
+            panel_area_m2=1.6,
+            system_losses=0.14,
+            inverter_ac_w=800.0,
+            max_dc_ac_ratio=1.2,
+            main_panel_ampacity=100,
+            main_breaker_ampacity=100,
+            roof_shape=hares.RoofShape.Gable,
+        )
+        assert result.num_panels == 2
+        assert result.capacity_w == pytest.approx(400.0)
+        assert "elec_constraint=ok, max_ac=4800.0 W" in repr(result)
+        assert "kW" not in repr(result)
+
+    def test_size_pv_system_sizes_sub_2000w_targets(self):
+        # A small roof whose max capacity is under 2,000 W still sizes
+        # 400/600/800 W targets when at least one panel fits.
+        plane = hares.RoofPlane(area_m2=20.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane],
+            roof_shape=hares.RoofShape.Gable,
+            latitude=40.0,
+            panel_watts=200,
+            panel_area_m2=1.6,
+        )
+        assert usable.max_capacity_w < 2000.0
+        for target_w, expected_panels in [(400.0, 2), (600.0, 3), (800.0, 4)]:
+            result = hares.size_pv_system(
+                usable, target_w=target_w, panel_watts=200, panel_area_m2=1.6
+            )
+            assert result.num_panels == expected_panels
+            assert result.capacity_w == pytest.approx(target_w)
+
+    def test_estimate_pv_capacity_invalid_bounds_raise(self, dwelling_summer_24h):
+        with pytest.raises(ValueError, match="invalid PV sizing bounds"):
+            dwelling_summer_24h.estimate_pv_capacity(
+                target_w=400.0, min_w=1000.0, max_w=500.0
+            )
+
+    def test_zero_panel_roof_with_default_floor_raises(self):
+        # A roof that fits zero panels must fail, never silently return
+        # 0 panels / 0 W under the default min_w of 0.0.
+        usable = self._usable(area_m2=0.05)
+        assert usable.max_panels == 0
+        with pytest.raises(ValueError, match=r"no PV panels fit"):
+            hares.size_pv_system(usable, target_w=400.0)
+
+    def test_invalid_bounds_raise_valueerror_without_panic(self):
+        usable = self._usable()
+        cases = [
+            (400.0, 1000.0, 500.0),
+            (400.0, float("nan"), 14000.0),
+            (400.0, 0.0, float("inf")),
+            (400.0, -1.0, 14000.0),
+            (0.0, 0.0, 14000.0),
+            (-400.0, 0.0, 14000.0),
+            (float("nan"), 0.0, 14000.0),
+            (400.0, 0.0, 0.0),
+        ]
+        for target_w, min_w, max_w in cases:
+            with pytest.raises(ValueError, match="invalid PV sizing bounds"):
+                hares.size_pv_system(
+                    usable, target_w=target_w, min_w=min_w, max_w=max_w
+                )
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("inverter_ac_w", float("nan")),
+            ("inverter_ac_w", float("inf")),
+            ("max_dc_ac_ratio", float("nan")),
+            ("max_dc_ac_ratio", float("inf")),
+        ],
+        ids=["inverter-nan", "inverter-infinite", "ratio-nan", "ratio-infinite"],
+    )
+    def test_non_finite_electrical_parameters_raise_valueerror(self, field, value):
+        usable = self._usable()
+        with pytest.raises(ValueError, match=field):
+            hares.size_pv_system(usable, target_w=400.0, **{field: value})
+
+    def test_repr_labels_report_watts(self):
+        usable = self._usable()
+        assert "kW" not in repr(usable)
+        assert " W" in repr(usable)
+
+        result = hares.size_pv_system(usable, target_w=6000.0)
+        assert "kW" not in repr(result)
+        assert " W" in repr(result)
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +557,49 @@ class TestStandaloneSizePvSystem:
         assert result.num_panels > 0
         assert result.collector_area_m2 > 0
 
+    def test_max_w_is_a_hard_ceiling(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        result = hares.size_pv_system(usable, target_w=6000.0, max_w=6000.0)
+
+        assert result.num_panels == 13
+        assert result.capacity_w == pytest.approx(5720.0)
+
+    def test_infeasible_whole_panel_window_raises_valueerror(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"available PV capacity 440\.0 W .* below minimum 500\.0 W",
+        ):
+            hares.size_pv_system(
+                usable, target_w=600.0, min_w=500.0, max_w=800.0
+            )
+
+    def test_zero_backfeed_headroom_reports_unattainable_minimum(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=r"available PV capacity 0\.0 W .* below minimum 3000\.0 W",
+        ):
+            hares.size_pv_system(
+                usable,
+                target_w=6000.0,
+                min_w=3000.0,
+                main_panel_ampacity=125,
+                main_breaker_ampacity=150,
+            )
+
     def test_insufficient_roof_raises_valueerror(self):
         plane = hares.RoofPlane(area_m2=5.0, tilt_deg=26.0, azimuth_deg=180.0)
         usable = hares.compute_usable_area(
@@ -446,6 +618,67 @@ class TestStandaloneSizePvSystem:
             usable, target_w=8000.0, inverter_ac_w=5000.0, max_dc_ac_ratio=1.2
         )
         assert with_inv.capacity_w <= no_inv.capacity_w
+
+    def test_inverter_limit_below_minimum_raises(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(ValueError, match="below minimum"):
+            hares.size_pv_system(
+                usable,
+                target_w=8000.0,
+                min_w=7000.0,
+                inverter_ac_w=4000.0,
+                max_dc_ac_ratio=1.2,
+            )
+
+    def test_main_panel_limit_below_minimum_raises(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(ValueError, match="below minimum"):
+            hares.size_pv_system(
+                usable,
+                target_w=8000.0,
+                min_w=7000.0,
+                main_panel_ampacity=100,
+            )
+
+    def test_panel_rounding_can_meet_minimum_after_an_electrical_limit(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        result = hares.size_pv_system(
+            usable,
+            target_w=8000.0,
+            min_w=5600.0,
+            main_panel_ampacity=100,
+        )
+
+        # The continuous limit is about 5581 W, but sizing rounds up to whole
+        # panels. Thirteen 440 W panels satisfy the 5600 W minimum.
+        assert result.num_panels == 13
+        assert result.capacity_w == pytest.approx(5720.0)
+
+    def test_zero_inverter_capacity_does_not_return_zero_panel_success(self):
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+        with pytest.raises(ValueError, match="finite and positive"):
+            hares.size_pv_system(
+                usable,
+                target_w=400.0,
+                inverter_ac_w=0.0,
+                max_dc_ac_ratio=1.2,
+            )
 
     def test_nec_100a_panel_clamps_to_backfeed_limit(self):
         """100 A main panel → ~4.8 kW AC backfeed limit → system clamped."""
@@ -480,7 +713,7 @@ class TestStandaloneSizePvSystem:
         )
 
     def test_nec_result_exposes_electrical_constraint_fields(self):
-        """PvSizingResult exposes max_backfeed_amps, max_ac_kw, and
+        """PvSizingResult exposes max_backfeed_amps, max_ac_w, and
         electrical_constraint_binding."""
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
         usable = hares.compute_usable_area(
@@ -492,6 +725,8 @@ class TestStandaloneSizePvSystem:
         assert result.max_backfeed_amps == 20.0
         assert result.max_ac_w == 4800.0
         assert result.electrical_constraint_binding is True
+        assert "elec_constraint=bind, max_ac=4800.0 W" in repr(result)
+        assert "kW" not in repr(result)
 
     def test_no_ampacity_fields_are_none(self):
         """Without main_panel_ampacity, electrical fields are None and

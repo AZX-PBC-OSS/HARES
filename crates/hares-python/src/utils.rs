@@ -6,7 +6,7 @@ use hares_input::EquipmentSpec;
 use hares_types::{DayFilter, FuelType, PriceSignal};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyTuple};
 use serde_json::{Map, Value, json};
 
 /// The `SimulationConfig` field names: a keyword spelling one of these,
@@ -176,6 +176,17 @@ pub(crate) fn python_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if let Ok(list) = obj.cast::<PyList>() {
         let items: Vec<Value> = list
+            .iter()
+            .map(|item| python_to_json_value(&item))
+            .collect::<PyResult<_>>()?;
+        return Ok(Value::Array(items));
+    }
+    // Python tuples convert like lists (matching `json.dumps`), so idiomatic
+    // pair sequences such as `(azimuth_deg, elevation_deg)` cross the
+    // boundary. Matching `PyList`/`PyTuple` explicitly rather than
+    // `PySequence` keeps raw byte-like objects failing closed here.
+    if let Ok(tuple) = obj.cast::<PyTuple>() {
+        let items: Vec<Value> = tuple
             .iter()
             .map(|item| python_to_json_value(&item))
             .collect::<PyResult<_>>()?;

@@ -212,8 +212,8 @@ impl From<Vec<f64>> for ConfigValue {
 ///
 /// Single source of truth for the name-matching contract used by every
 /// strict string parser at the typed-config boundary (`parse_charging_level`,
-/// `ModuleType::from_str`, `ArrayType::from_str`, water-heater mode parsers,
-/// `parse_shading_config`) so their accepted-spelling rules cannot drift.
+/// `ModuleType::from_str`, `ArrayType::from_str`, water-heater mode parsers)
+/// so their accepted-spelling rules cannot drift.
 pub(crate) fn normalize_config_name(s: &str) -> String {
     s.trim()
         .chars()

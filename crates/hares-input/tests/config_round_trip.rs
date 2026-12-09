@@ -15,7 +15,7 @@ use hares_equipment::water_heater::wh_config::{
 };
 use hares_equipment::{
     BatteryConfig, DefrostConfig, DuctConfig, EquipmentConfig, EquipmentRegistry,
-    EquipmentTypedConfig, EvConfig, GeneratorConfig, HvacSetpointConfig, PvConfig,
+    EquipmentTypedConfig, EvConfig, GeneratorConfig, HvacSetpointConfig, PvConfig, PvShadingConfig,
     VentilationConfig,
 };
 use hares_types::{
@@ -567,6 +567,11 @@ fn sample_pv_config() -> PvConfig {
         surface_resolution_deg: Some(5.0),
         sam_lut_path: None,
         soiling: None,
+        shading: Some(PvShadingConfig::Horizon {
+            points: vec![(150.0, 20.0), (210.0, 35.0)],
+            sky_view_factor: None,
+            ground_view_factor: None,
+        }),
         arrays: None,
         der_1547: None,
     }

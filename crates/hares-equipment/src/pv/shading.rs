@@ -1,484 +1,949 @@
-//! PV shading models for residential near-shading scenarios.
+//! Typed PV shading configuration and the tilted-plane sky-diffuse view
+//! ratio.
 //!
-//! Configurable models for geometric shading from building features (dormers,
-//! chimneys), trees, and neighboring buildings. Not a full ray-tracer (that's
-//! SAM's domain) -- these are practical models for common residential scenarios.
+//! A [`PvShadingConfig`] is resolved once per array at initialisation into a
+//! [`ResolvedShading`], which separates the direct beam from the isotropic
+//! sky diffuse and the ground-reflected components. The sky-diffuse
+//! reduction is the tilted-plane view factor of Dozier & Frew (1990),
+//! Eq. (7b) (also Liu & Jordan 1960), the same isotropic ratio EnergyPlus
+//! computes in `SolarShading.cc::SkyDifSolarShading` and SAM PVWatts v7
+//! applies in `cmod_pvwattsv7.cpp:921-927`. The aggregate Perez diffuse
+//! HARES receives is scaled by this single ratio, matching SAM's
+//! approximation rather than splitting circumsolar and horizon-brightening
+//! components (out of scope here).
 
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 
-/// Shading model applied per-array to reduce effective irradiance.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub enum ShadingModel {
-    /// No shading applied (default). Identical to pre-shading behavior.
-    #[default]
-    None,
-    /// Constant annual shading loss (e.g., 0.1 = 10% loss year-round).
-    FixedLoss { annual_fraction: f64 },
-    /// Per-month shading fractions [Jan..Dec]. Each in [0, 1] where 0 = no shade, 1 = full shade.
-    MonthlyLoss { fractions: [f64; 12] },
-    /// Single horizon obstruction defined by azimuth center, elevation, and angular width.
-    /// Blocks direct beam when solar position falls within the obstruction cone.
-    ObstructionAngle {
+/// The number of midpoint quadrature steps used to integrate the tilted-plane
+/// sky view factor: one step per degree. The analytic reference pins resolve
+/// to well within their stated tolerances at this resolution.
+const SKY_VIEW_QUADRATURE_STEPS: usize = 360;
+
+const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
+const HALF_PI: f64 = std::f64::consts::FRAC_PI_2;
+
+/// Typed shading configuration for a PV array.
+///
+/// The internally tagged `model` key selects the variant. View factors are
+/// carried only by the geometric variants ([`Self::Obstruction`] and
+/// [`Self::Horizon`]), so `none`, `fixed` and `monthly` stay unambiguous.
+/// `deny_unknown_fields` makes an unrecognised key a configuration error
+/// rather than a silently ignored one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "model", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PvShadingConfig {
+    /// No shading applied (default). Identical to the unshaded behavior.
+    None {},
+    /// A constant annual shading loss. `annual_fraction` is the shaded
+    /// fraction in [0, 1] applied uniformly to beam, diffuse and ground.
+    Fixed { annual_fraction: f64 },
+    /// Per-month shading fractions `[Jan..Dec]`, each the shaded fraction in
+    /// [0, 1] applied uniformly to beam, diffuse and ground.
+    Monthly { fractions: [f64; 12] },
+    /// A single obstruction defined by azimuth center, elevation and angular
+    /// width. The sun's beam is blocked while it sits within the width and
+    /// below the elevation.
+    Obstruction {
+        azimuth_deg: f64,
+        elevation_deg: f64,
+        width_deg: f64,
+        /// Explicit isotropic sky-diffuse view factor in [0, 1]. Absent
+        /// derives it from the geometry with [`tilted_sky_view_ratio`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sky_view_factor: Option<f64>,
+        /// Explicit ground-reflected view factor in [0, 1]. Absent means
+        /// the full ground hemisphere (1.0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ground_view_factor: Option<f64>,
+    },
+    /// An arbitrary horizon profile as strictly ascending
+    /// `(azimuth_deg, elevation_deg)` points. The sun's beam is blocked while
+    /// it sits below the linearly interpolated horizon line.
+    Horizon {
+        points: Vec<(f64, f64)>,
+        /// Explicit isotropic sky-diffuse view factor in [0, 1]. Absent
+        /// derives it from the geometry with [`tilted_sky_view_ratio`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sky_view_factor: Option<f64>,
+        /// Explicit ground-reflected view factor in [0, 1]. Absent means
+        /// the full ground hemisphere (1.0).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ground_view_factor: Option<f64>,
+    },
+}
+
+impl Default for PvShadingConfig {
+    fn default() -> Self {
+        Self::None {}
+    }
+}
+
+impl PvShadingConfig {
+    /// Validate the configuration, failing closed on any out-of-range or
+    /// non-finite value rather than silently clamping.
+    pub fn validate(&self) -> Result<(), HaresError> {
+        match self {
+            Self::None {} => Ok(()),
+            Self::Fixed { annual_fraction } => {
+                validate_fraction("annual_fraction", *annual_fraction)
+            }
+            Self::Monthly { fractions } => {
+                for (month, fraction) in fractions.iter().enumerate() {
+                    validate_fraction(&format!("fractions[{month}]"), *fraction)?;
+                }
+                Ok(())
+            }
+            Self::Obstruction {
+                azimuth_deg,
+                elevation_deg,
+                width_deg,
+                sky_view_factor,
+                ground_view_factor,
+            } => {
+                validate_azimuth("azimuth_deg", *azimuth_deg)?;
+                validate_elevation("elevation_deg", *elevation_deg)?;
+                if !width_deg.is_finite() || !(0.0..=360.0).contains(width_deg) {
+                    return Err(HaresError::Equipment(format!(
+                        "PV shading width_deg must be finite and within [0, 360], got {width_deg}"
+                    )));
+                }
+                validate_optional_view_factor("sky_view_factor", sky_view_factor)?;
+                validate_optional_view_factor("ground_view_factor", ground_view_factor)?;
+                Ok(())
+            }
+            Self::Horizon {
+                points,
+                sky_view_factor,
+                ground_view_factor,
+            } => {
+                if points.is_empty() {
+                    return Err(HaresError::Equipment(
+                        "PV horizon shading points must not be empty".to_string(),
+                    ));
+                }
+                let mut previous_azimuth: Option<f64> = None;
+                for (index, (azimuth_deg, elevation_deg)) in points.iter().enumerate() {
+                    validate_azimuth(&format!("points[{index}].azimuth_deg"), *azimuth_deg)?;
+                    validate_elevation(&format!("points[{index}].elevation_deg"), *elevation_deg)?;
+                    if let Some(previous) = previous_azimuth
+                        && *azimuth_deg <= previous
+                    {
+                        return Err(HaresError::Equipment(format!(
+                            "PV horizon shading points must have strictly ascending azimuths, \
+                             got {azimuth_deg} after {previous}"
+                        )));
+                    }
+                    previous_azimuth = Some(*azimuth_deg);
+                }
+                validate_optional_view_factor("sky_view_factor", sky_view_factor)?;
+                validate_optional_view_factor("ground_view_factor", ground_view_factor)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolve the configuration against an array's tilt and azimuth,
+    /// precomputing the step-independent diffuse and ground view factors.
+    pub fn resolve(
+        &self,
+        array_tilt_deg: f64,
+        array_azimuth_deg: f64,
+    ) -> Result<ResolvedShading, HaresError> {
+        self.validate()?;
+        let (kind, diffuse_factor, ground_factor) = match self {
+            Self::None {} => (ResolvedKind::None, 1.0, 1.0),
+            Self::Fixed { annual_fraction } => (
+                ResolvedKind::Uniform {
+                    factor: 1.0 - annual_fraction,
+                },
+                1.0,
+                1.0,
+            ),
+            Self::Monthly { fractions } => {
+                let mut factors = [1.0_f64; 12];
+                for (factor, fraction) in factors.iter_mut().zip(fractions) {
+                    *factor = 1.0 - fraction;
+                }
+                (ResolvedKind::Monthly { factors }, 1.0, 1.0)
+            }
+            Self::Obstruction {
+                azimuth_deg,
+                elevation_deg,
+                width_deg,
+                sky_view_factor,
+                ground_view_factor,
+            } => resolve_geometric(
+                HorizonGeometry::Obstruction {
+                    azimuth_deg: *azimuth_deg,
+                    elevation_deg: *elevation_deg,
+                    width_deg: *width_deg,
+                },
+                array_tilt_deg,
+                array_azimuth_deg,
+                *sky_view_factor,
+                *ground_view_factor,
+            ),
+            Self::Horizon {
+                points,
+                sky_view_factor,
+                ground_view_factor,
+            } => resolve_geometric(
+                HorizonGeometry::Horizon {
+                    points: points.clone(),
+                },
+                array_tilt_deg,
+                array_azimuth_deg,
+                *sky_view_factor,
+                *ground_view_factor,
+            ),
+        };
+        Ok(ResolvedShading {
+            kind,
+            diffuse_factor,
+            ground_factor,
+        })
+    }
+}
+
+/// Resolve a geometric shading model: derive the isotropic sky view factor
+/// from the geometry when no explicit override is supplied.
+fn resolve_geometric(
+    horizon: HorizonGeometry,
+    array_tilt_deg: f64,
+    array_azimuth_deg: f64,
+    sky_view_factor: Option<f64>,
+    ground_view_factor: Option<f64>,
+) -> (ResolvedKind, f64, f64) {
+    let diffuse_factor = sky_view_factor.unwrap_or_else(|| {
+        // A zero-width obstruction has no sky area and must not occupy the
+        // quadrature cell whose midpoint happens to equal its azimuth.
+        if matches!(
+            &horizon,
+            HorizonGeometry::Obstruction { width_deg, .. } if *width_deg == 0.0
+        ) {
+            1.0
+        } else {
+            tilted_sky_view_ratio(array_tilt_deg, array_azimuth_deg, |azimuth| {
+                horizon.elevation_deg(azimuth)
+            })
+        }
+    });
+    (
+        ResolvedKind::Geometric { horizon },
+        diffuse_factor,
+        ground_view_factor.unwrap_or(1.0),
+    )
+}
+
+fn validate_fraction(field: &str, value: f64) -> Result<(), HaresError> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(HaresError::Equipment(format!(
+            "PV shading {field} must be finite and within [0, 1], got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_azimuth(field: &str, value: f64) -> Result<(), HaresError> {
+    if !value.is_finite() || !(0.0..360.0).contains(&value) {
+        return Err(HaresError::Equipment(format!(
+            "PV shading {field} must be finite and within [0, 360), got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_elevation(field: &str, value: f64) -> Result<(), HaresError> {
+    if !value.is_finite() || !(0.0..=90.0).contains(&value) {
+        return Err(HaresError::Equipment(format!(
+            "PV shading {field} must be finite and within [0, 90], got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_view_factor(field: &str, value: &Option<f64>) -> Result<(), HaresError> {
+    if let Some(value) = value {
+        validate_fraction(field, *value)?;
+    }
+    Ok(())
+}
+
+/// The geometric horizon a resolved shading model presents.
+#[derive(Clone, Debug, PartialEq)]
+enum HorizonGeometry {
+    Obstruction {
         azimuth_deg: f64,
         elevation_deg: f64,
         width_deg: f64,
     },
-    /// Arbitrary horizon profile as sorted (azimuth_deg, elevation_deg) pairs.
-    /// Sun positions below the interpolated horizon line are fully shaded (beam blocked).
-    /// Diffuse sky dome reduction is not modeled (second-order for residential near-shading).
-    HorizonProfile { points: Vec<(f64, f64)> },
+    Horizon {
+        points: Vec<(f64, f64)>,
+    },
 }
 
-impl ShadingModel {
-    /// Compute the shading factor for the current solar position.
-    ///
-    /// Returns a value in [0, 1] where 1.0 = no shading, 0.0 = fully shaded.
-    /// Applied multiplicatively to effective irradiance.
-    ///
-    /// `solar_altitude_deg`: sun elevation above horizon [0-90].
-    /// `solar_azimuth_deg`: sun compass bearing [0-360].
-    /// `month`: 1-indexed month [1-12].
+impl HorizonGeometry {
+    /// The horizon elevation (degrees) this geometry presents at an azimuth.
+    fn elevation_deg(&self, azimuth_deg: f64) -> f64 {
+        match self {
+            Self::Obstruction {
+                azimuth_deg: center_deg,
+                elevation_deg,
+                width_deg,
+            } => {
+                if angular_distance(azimuth_deg, *center_deg) <= width_deg / 2.0 {
+                    *elevation_deg
+                } else {
+                    0.0
+                }
+            }
+            Self::Horizon { points } => interpolate_horizon(azimuth_deg, points),
+        }
+    }
+
+    /// Whether the sun's beam is blocked. Below the horizon the sun produces
+    /// no beam regardless, so a sub-horizon position is reported unblocked.
+    fn blocks(&self, solar_altitude_deg: f64, solar_azimuth_deg: f64) -> bool {
+        solar_altitude_deg > 0.0 && solar_altitude_deg < self.elevation_deg(solar_azimuth_deg)
+    }
+}
+
+/// The shading model resolved for one array: the step-independent diffuse
+/// and ground view factors are precomputed so the per-step
+/// [`ResolvedShading::factors`] is allocation-free.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedShading {
+    kind: ResolvedKind,
+    diffuse_factor: f64,
+    ground_factor: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ResolvedKind {
+    None,
+    Uniform { factor: f64 },
+    Monthly { factors: [f64; 12] },
+    Geometric { horizon: HorizonGeometry },
+}
+
+impl Default for ResolvedShading {
+    fn default() -> Self {
+        Self {
+            kind: ResolvedKind::None,
+            diffuse_factor: 1.0,
+            ground_factor: 1.0,
+        }
+    }
+}
+
+impl ResolvedShading {
+    /// The per-component shading factors at a solar position and month.
+    /// Allocation-free and `Copy`.
     #[must_use]
-    pub fn shading_factor(
+    pub fn factors(
         &self,
         solar_altitude_deg: f64,
         solar_azimuth_deg: f64,
         month: u32,
-    ) -> f64 {
-        match self {
-            Self::None => 1.0,
-            Self::FixedLoss { annual_fraction } => (1.0 - annual_fraction).clamp(0.0, 1.0),
-            Self::MonthlyLoss { fractions } => {
-                let idx = (month.saturating_sub(1) as usize).min(11);
-                (1.0 - fractions[idx]).clamp(0.0, 1.0)
+    ) -> ShadingFactors {
+        match &self.kind {
+            ResolvedKind::None => ShadingFactors::UNSHADED,
+            ResolvedKind::Uniform { factor } => ShadingFactors {
+                beam: *factor,
+                diffuse: *factor,
+                reflected: *factor,
+            },
+            ResolvedKind::Monthly { factors } => {
+                let index = (month.saturating_sub(1) as usize).min(11);
+                let factor = factors[index];
+                ShadingFactors {
+                    beam: factor,
+                    diffuse: factor,
+                    reflected: factor,
+                }
             }
-            Self::ObstructionAngle {
-                azimuth_deg,
-                elevation_deg,
-                width_deg,
-            } => obstruction_factor(
-                solar_altitude_deg,
-                solar_azimuth_deg,
-                *azimuth_deg,
-                *elevation_deg,
-                *width_deg,
-            ),
-            Self::HorizonProfile { points } => {
-                horizon_profile_factor(solar_altitude_deg, solar_azimuth_deg, points)
+            ResolvedKind::Geometric { horizon } => {
+                let beam = if horizon.blocks(solar_altitude_deg, solar_azimuth_deg) {
+                    0.0
+                } else {
+                    1.0
+                };
+                ShadingFactors {
+                    beam,
+                    diffuse: self.diffuse_factor,
+                    reflected: self.ground_factor,
+                }
             }
         }
     }
 }
 
-/// Shading from a single obstruction defined by center azimuth, elevation, and width.
-///
-/// If the sun's azimuth is within ±width/2 of the obstruction azimuth AND the
-/// sun's altitude is below the obstruction elevation, beam is fully blocked.
-fn obstruction_factor(
-    solar_alt_deg: f64,
-    solar_az_deg: f64,
-    obs_az_deg: f64,
-    obs_elev_deg: f64,
-    obs_width_deg: f64,
-) -> f64 {
-    if solar_alt_deg <= 0.0 {
-        return 1.0; // sun below horizon, no production anyway
+/// The per-component shading factors: the fraction of direct beam, sky
+/// diffuse and ground-reflected irradiance that reaches the array.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadingFactors {
+    pub beam: f64,
+    pub diffuse: f64,
+    pub reflected: f64,
+}
+
+impl ShadingFactors {
+    /// The unshaded factors.
+    pub const UNSHADED: Self = Self {
+        beam: 1.0,
+        diffuse: 1.0,
+        reflected: 1.0,
+    };
+
+    /// Whether every component is unshaded.
+    #[must_use]
+    pub fn is_unshaded(self) -> bool {
+        self == Self::UNSHADED
     }
-    let half_width = obs_width_deg / 2.0;
-    let az_diff = angular_distance(solar_az_deg, obs_az_deg);
-    if az_diff <= half_width && solar_alt_deg < obs_elev_deg {
-        0.0 // beam fully blocked by obstruction
-    } else {
-        1.0
+
+    /// The single factor when every component shares one (the lumped
+    /// `Fixed`/`Monthly` and unshaded cases), else `None`.
+    #[must_use]
+    pub fn uniform(self) -> Option<f64> {
+        (self.beam == self.diffuse && self.diffuse == self.reflected).then_some(self.beam)
+    }
+
+    /// The POA-weighted fraction of unshaded irradiance that reaches the
+    /// array, for scaling a single aggregate DC/AC value (the SAM LUT path
+    /// and the `tk::SHADING_FACTOR` telemetry).
+    ///
+    /// Uniform factors (unshaded, `Fixed`, `Monthly`) return their scalar
+    /// directly, so those paths keep their bitwise scalar-multiplier
+    /// behavior instead of drifting through the weighted division. A
+    /// non-positive unshaded POA (night) returns 1.0 rather than dividing
+    /// by zero.
+    #[must_use]
+    pub fn effective_poa_factor(
+        self,
+        direct_w_m2: f64,
+        diffuse_w_m2: f64,
+        reflected_w_m2: f64,
+    ) -> f64 {
+        let unshaded_poa = direct_w_m2 + diffuse_w_m2 + reflected_w_m2;
+        if unshaded_poa <= 0.0 {
+            return 1.0;
+        }
+        if let Some(factor) = self.uniform() {
+            return factor;
+        }
+        ((self.beam * direct_w_m2 + self.diffuse * diffuse_w_m2 + self.reflected * reflected_w_m2)
+            / unshaded_poa)
+            .clamp(0.0, 1.0)
     }
 }
 
-/// Shading from an arbitrary horizon profile.
+/// The tilted-plane isotropic sky-diffuse shading ratio `R_iso` (Dozier &
+/// Frew 1990, Eq. 7b): the fraction of the unobstructed tilted-plane sky view
+/// that remains above the horizon.
 ///
-/// The profile is a sorted list of (azimuth, elevation) pairs defining the
-/// horizon line. The sun is shaded if its altitude is below the interpolated
-/// horizon elevation at its azimuth.
-fn horizon_profile_factor(solar_alt_deg: f64, solar_az_deg: f64, points: &[(f64, f64)]) -> f64 {
-    if points.is_empty() || solar_alt_deg <= 0.0 {
+/// `horizon_elevation_deg` returns the horizon elevation (degrees above
+/// horizontal, in `[0, 90]`) at a given azimuth (degrees, in `[0, 360)`).
+/// The integral is evaluated by midpoint quadrature at one step per degree,
+/// once per array at initialisation.
+#[must_use]
+pub fn tilted_sky_view_ratio<F>(tilt_deg: f64, azimuth_deg: f64, horizon_elevation_deg: F) -> f64
+where
+    F: Fn(f64) -> f64,
+{
+    sky_view_factor(
+        tilt_deg,
+        azimuth_deg,
+        SKY_VIEW_QUADRATURE_STEPS,
+        horizon_elevation_deg,
+    )
+}
+
+/// The `R_iso` quadrature at an explicit step count, so the resolution's
+/// convergence is testable.
+fn sky_view_factor<F>(
+    tilt_deg: f64,
+    azimuth_deg: f64,
+    steps: usize,
+    horizon_elevation_deg: F,
+) -> f64
+where
+    F: Fn(f64) -> f64,
+{
+    let beta = tilt_deg * DEG_TO_RAD;
+    let gamma = azimuth_deg * DEG_TO_RAD;
+    let cos_beta = beta.cos();
+    let sin_beta = beta.sin();
+    let tan_beta = beta.tan();
+    let step_deg = 360.0 / steps as f64;
+    let mut sum = 0.0;
+    for step in 0..steps {
+        let phi_deg = (step as f64 + 0.5) * step_deg;
+        let phi = phi_deg * DEG_TO_RAD;
+        let cos_delta = (phi - gamma).cos();
+        // A vertical array's own plane rises to the zenith on its back side;
+        // guard tan(90 deg) explicitly rather than evaluating the overflow.
+        let alpha_self = if tilt_deg >= 90.0 && cos_delta < 0.0 {
+            HALF_PI
+        } else {
+            (-tan_beta * cos_delta).atan().max(0.0)
+        };
+        let alpha = (horizon_elevation_deg(phi_deg) * DEG_TO_RAD).max(alpha_self);
+        let sin_alpha = alpha.sin();
+        let cos_alpha = alpha.cos();
+        sum += cos_beta * cos_alpha * cos_alpha
+            + sin_beta * cos_delta * (HALF_PI - alpha - sin_alpha * cos_alpha);
+    }
+    let view_factor = sum / steps as f64;
+    let unobstructed = (1.0 + cos_beta) / 2.0;
+    if unobstructed <= 0.0 {
         return 1.0;
     }
-    let horizon_elev = interpolate_horizon(solar_az_deg, points);
-    if solar_alt_deg < horizon_elev {
-        0.0 // sun below horizon profile
-    } else {
-        1.0
-    }
+    (view_factor / unobstructed).clamp(0.0, 1.0)
 }
 
-/// Linear interpolation of horizon elevation at a given azimuth.
-///
-/// Wraps around 360° if the profile doesn't cover the full circle.
+/// Linear interpolation of a horizon profile's elevation at an azimuth,
+/// wrapping between the last and first points when the profile does not
+/// cover the full circle. A single point is a constant horizon.
 fn interpolate_horizon(azimuth_deg: f64, points: &[(f64, f64)]) -> f64 {
     if points.len() == 1 {
         return points[0].1;
     }
-    let az = azimuth_deg.rem_euclid(360.0);
-
-    // Find bracketing points
-    for i in 0..points.len() - 1 {
-        let (az0, el0) = points[i];
-        let (az1, el1) = points[i + 1];
-        if az >= az0 && az <= az1 {
+    let azimuth = azimuth_deg.rem_euclid(360.0);
+    for window in points.windows(2) {
+        let (az0, el0) = window[0];
+        let (az1, el1) = window[1];
+        if azimuth >= az0 && azimuth <= az1 {
             let span = az1 - az0;
             if span.abs() < f64::EPSILON {
                 return el0;
             }
-            let frac = (az - az0) / span;
-            return el0 + frac * (el1 - el0);
+            let fraction = (azimuth - az0) / span;
+            return el0 + fraction * (el1 - el0);
         }
     }
-
-    // Wrap-around: interpolate between last and first point
     let (az_last, el_last) = points[points.len() - 1];
     let (az_first, el_first) = points[0];
     let span = (az_first + 360.0) - az_last;
     if span.abs() < f64::EPSILON {
         return el_last;
     }
-    let effective_az = if az >= az_last { az } else { az + 360.0 };
-    let frac = (effective_az - az_last) / span;
-    el_last + frac * (el_first - el_last)
+    let effective_azimuth = if azimuth >= az_last {
+        azimuth
+    } else {
+        azimuth + 360.0
+    };
+    let fraction = (effective_azimuth - az_last) / span;
+    el_last + fraction * (el_first - el_last)
 }
 
-/// Angular distance between two azimuths in [0, 180].
+/// Angular distance between two azimuths in `[0, 180]`.
 fn angular_distance(a: f64, b: f64) -> f64 {
     let diff = (a - b).rem_euclid(360.0);
     diff.min(360.0 - diff)
-}
-
-/// Parse a `ShadingModel` from equipment config keys.
-///
-/// Expected config keys:
-/// - `shading_model`: "none", "fixed", "monthly", "obstruction", "horizon"
-///   (case/whitespace/underscore-insensitive; the CamelCase variant names
-///   `FixedLoss`, `MonthlyLoss`, `ObstructionAngle`, `HorizonProfile` are
-///   accepted aliases). An unrecognised model name is a configuration
-///   error — silently running unshaded would skew every PV output.
-/// - `shading_annual_fraction`: for FixedLoss
-/// - `shading_monthly_fractions`: [f64; 12] for MonthlyLoss
-/// - `shading_obstruction_azimuth_deg`, `_elevation_deg`, `_width_deg`: for ObstructionAngle
-/// - `shading_horizon_points`: flat [az0, el0, az1, el1, ...] for HorizonProfile
-pub fn parse_shading_config(config: &crate::EquipmentConfig) -> Result<ShadingModel, HaresError> {
-    let model_name = config.get_str("shading_model").unwrap_or("none");
-    match crate::config::normalize_config_name(model_name).as_str() {
-        "none" => Ok(ShadingModel::None),
-        "fixed" | "fixedloss" => {
-            let frac = config.get_f64("shading_annual_fraction").unwrap_or(0.0);
-            Ok(ShadingModel::FixedLoss {
-                annual_fraction: frac.clamp(0.0, 1.0),
-            })
-        }
-        "monthly" | "monthlyloss" => {
-            let raw = config
-                .get_f64_array("shading_monthly_fractions")
-                .unwrap_or_default();
-            let mut fractions = [0.0_f64; 12];
-            for (i, f) in fractions.iter_mut().enumerate() {
-                *f = raw.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            }
-            Ok(ShadingModel::MonthlyLoss { fractions })
-        }
-        "obstruction" | "obstructionangle" => {
-            let az = config
-                .get_f64("shading_obstruction_azimuth_deg")
-                .unwrap_or(0.0);
-            let el = config
-                .get_f64("shading_obstruction_elevation_deg")
-                .unwrap_or(30.0);
-            let w = config
-                .get_f64("shading_obstruction_width_deg")
-                .unwrap_or(60.0);
-            Ok(ShadingModel::ObstructionAngle {
-                azimuth_deg: az.rem_euclid(360.0),
-                elevation_deg: el.clamp(0.0, 90.0),
-                width_deg: w.clamp(0.0, 180.0),
-            })
-        }
-        "horizon" | "horizonprofile" => {
-            let raw = config
-                .get_f64_array("shading_horizon_points")
-                .unwrap_or_default();
-            if !raw.len().is_multiple_of(2) {
-                tracing::warn!(
-                    "shading_horizon_points has odd length {}; trailing value ignored",
-                    raw.len()
-                );
-            }
-            let mut points: Vec<(f64, f64)> = raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .filter(|c| c[0].is_finite() && c[1].is_finite())
-                .map(|c| (c[0].rem_euclid(360.0), c[1].clamp(0.0, 90.0)))
-                .collect();
-            points.sort_by(|a, b| {
-                a.0.partial_cmp(&b.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            });
-            Ok(ShadingModel::HorizonProfile { points })
-        }
-        unrecognised => Err(HaresError::Equipment(format!(
-            "Unrecognised shading_model '{model_name}'. Normalised to '{unrecognised}', but expected one of: \
-             none, fixed, monthly, obstruction, horizon (case/whitespace/underscore-insensitive)"
-        ))),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn none_returns_one() {
-        let m = ShadingModel::None;
-        assert_eq!(m.shading_factor(45.0, 180.0, 6), 1.0);
-    }
-
-    #[test]
-    fn fixed_loss_reduces_by_fraction() {
-        let m = ShadingModel::FixedLoss {
-            annual_fraction: 0.1,
-        };
-        let f = m.shading_factor(45.0, 180.0, 6);
-        assert!((f - 0.9).abs() < 1e-10);
-    }
-
-    #[test]
-    fn monthly_loss_uses_correct_month() {
-        let mut fractions = [0.0; 12];
-        fractions[0] = 0.5; // January = 50% shaded
-        fractions[6] = 0.1; // July = 10% shaded
-        let m = ShadingModel::MonthlyLoss { fractions };
-
-        assert!((m.shading_factor(45.0, 180.0, 1) - 0.5).abs() < 1e-10); // Jan
-        assert!((m.shading_factor(45.0, 180.0, 7) - 0.9).abs() < 1e-10); // Jul
-        assert!((m.shading_factor(45.0, 180.0, 3) - 1.0).abs() < 1e-10); // Mar (0% shade)
-    }
-
-    #[test]
-    fn obstruction_blocks_when_sun_behind() {
-        let m = ShadingModel::ObstructionAngle {
-            azimuth_deg: 90.0, // east
-            elevation_deg: 20.0,
-            width_deg: 60.0,
-        };
-        // Sun in the east at low altitude -- blocked
-        assert_eq!(m.shading_factor(10.0, 90.0, 6), 0.0);
-        // Sun in the east but high altitude -- not blocked
-        assert_eq!(m.shading_factor(30.0, 90.0, 6), 1.0);
-        // Sun in the south -- not blocked (outside width)
-        assert_eq!(m.shading_factor(10.0, 180.0, 6), 1.0);
-    }
-
-    #[test]
-    fn obstruction_east_blocks_morning_not_afternoon() {
-        let m = ShadingModel::ObstructionAngle {
-            azimuth_deg: 90.0,
-            elevation_deg: 25.0,
-            width_deg: 40.0,
-        };
-        // Morning sun (east, low) -- blocked
-        assert_eq!(m.shading_factor(15.0, 85.0, 6), 0.0);
-        // Afternoon sun (west) -- not blocked
-        assert_eq!(m.shading_factor(15.0, 270.0, 6), 1.0);
-    }
-
-    #[test]
-    fn horizon_profile_interpolates() {
-        let m = ShadingModel::HorizonProfile {
-            points: vec![(0.0, 10.0), (90.0, 20.0), (180.0, 5.0), (270.0, 15.0)],
-        };
-        // At azimuth 45° (between 0° and 90°), horizon ≈ 15°
-        // Sun at 10° altitude → blocked
-        assert_eq!(m.shading_factor(10.0, 45.0, 6), 0.0);
-        // Sun at 20° altitude → not blocked
-        assert_eq!(m.shading_factor(20.0, 45.0, 6), 1.0);
-    }
-
-    #[test]
-    fn horizon_profile_empty_returns_one() {
-        let m = ShadingModel::HorizonProfile { points: vec![] };
-        assert_eq!(m.shading_factor(10.0, 90.0, 6), 1.0);
-    }
-
-    #[test]
-    fn angular_distance_wraps() {
-        assert!((angular_distance(350.0, 10.0) - 20.0).abs() < 1e-10);
-        assert!((angular_distance(10.0, 350.0) - 20.0).abs() < 1e-10);
-        assert!((angular_distance(0.0, 180.0) - 180.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn fixed_loss_clamps_to_valid_range() {
-        let over = ShadingModel::FixedLoss {
-            annual_fraction: 1.5,
-        };
-        assert_eq!(over.shading_factor(45.0, 180.0, 6), 0.0);
-
-        let under = ShadingModel::FixedLoss {
-            annual_fraction: -0.5,
-        };
-        assert_eq!(under.shading_factor(45.0, 180.0, 6), 1.0);
-    }
-
-    #[test]
-    fn horizon_profile_wrap_around_interpolates() {
-        // Profile ends at 350° and starts at 10° -- azimuth 0° wraps between them.
-        let m = ShadingModel::HorizonProfile {
-            points: vec![(10.0, 20.0), (180.0, 5.0), (350.0, 10.0)],
-        };
-        // At azimuth 0°, interpolate between 350°(10°) and 10°(20°):
-        // span = (10 + 360) - 350 = 20, frac = (360 - 350) / 20 = 0.5
-        // expected elevation = 10 + 0.5 * (20 - 10) = 15°
-        // Sun at 10° altitude → below 15° horizon → blocked
-        assert_eq!(m.shading_factor(10.0, 0.0, 6), 0.0);
-        // Sun at 20° altitude → above 15° horizon → not blocked
-        assert_eq!(m.shading_factor(20.0, 0.0, 6), 1.0);
-    }
-
-    #[test]
-    fn config_parsing_fixed_loss() {
-        let mut raw = std::collections::HashMap::new();
-        raw.insert("shading_model".to_string(), "fixed".into());
-        raw.insert("shading_annual_fraction".to_string(), 0.15.into());
-        let cfg = crate::EquipmentConfig::raw("PV".to_string(), "PV".to_string(), raw);
-        let model = parse_shading_config(&cfg).unwrap();
-        assert!((model.shading_factor(45.0, 180.0, 6) - 0.85).abs() < 1e-10);
-    }
-
-    #[test]
-    fn config_parsing_monthly_loss() {
-        let mut raw = std::collections::HashMap::new();
-        raw.insert("shading_model".to_string(), "monthly".into());
-        raw.insert(
-            "shading_monthly_fractions".to_string(),
-            crate::config::ConfigValue::FloatArray(vec![
-                0.5, 0.4, 0.3, 0.2, 0.1, 0.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5,
-            ]),
-        );
-        let cfg = crate::EquipmentConfig::raw("PV".to_string(), "PV".to_string(), raw);
-        let model = parse_shading_config(&cfg).unwrap();
-        assert!((model.shading_factor(45.0, 180.0, 1) - 0.5).abs() < 1e-10); // Jan: 50% shade
-        assert!((model.shading_factor(45.0, 180.0, 6) - 1.0).abs() < 1e-10); // Jun: 0% shade
-    }
-
-    #[test]
-    fn config_parsing_obstruction() {
-        let mut raw = std::collections::HashMap::new();
-        raw.insert("shading_model".to_string(), "obstruction".into());
-        raw.insert("shading_obstruction_azimuth_deg".to_string(), 90.0.into());
-        raw.insert("shading_obstruction_elevation_deg".to_string(), 25.0.into());
-        raw.insert("shading_obstruction_width_deg".to_string(), 40.0.into());
-        let cfg = crate::EquipmentConfig::raw("PV".to_string(), "PV".to_string(), raw);
-        let model = parse_shading_config(&cfg).unwrap();
-        // Sun at east (90°), low altitude (10°) → blocked
-        assert_eq!(model.shading_factor(10.0, 90.0, 6), 0.0);
-        // Sun at south (180°) → not blocked
-        assert_eq!(model.shading_factor(10.0, 180.0, 6), 1.0);
-    }
-
-    #[test]
-    fn config_parsing_none_default() {
-        let raw = std::collections::HashMap::new();
-        let cfg = crate::EquipmentConfig::raw("PV".to_string(), "PV".to_string(), raw);
-        let model = parse_shading_config(&cfg).unwrap();
-        assert_eq!(model.shading_factor(45.0, 180.0, 6), 1.0);
-    }
-
-    #[test]
-    fn config_parsing_horizon_profile() {
-        let mut raw = std::collections::HashMap::new();
-        raw.insert("shading_model".to_string(), "horizon".into());
-        raw.insert(
-            "shading_horizon_points".to_string(),
-            crate::config::ConfigValue::FloatArray(vec![90.0, 20.0, 180.0, 10.0, 270.0, 15.0]),
-        );
-        let cfg = crate::EquipmentConfig::raw("PV".to_string(), "PV".to_string(), raw);
-        let model = parse_shading_config(&cfg).unwrap();
-        // Sun at east (90°), altitude 15° → below 20° horizon → blocked
-        assert_eq!(model.shading_factor(15.0, 90.0, 6), 0.0);
-        // Sun at east (90°), altitude 25° → above 20° horizon → not blocked
-        assert_eq!(model.shading_factor(25.0, 90.0, 6), 1.0);
-    }
-
-    #[test]
-    fn config_parsing_rejects_unknown_model() {
-        // An unrecognised shading model is a configuration error, not
-        // silently "unshaded": the model scales every PV output.
-        let mut raw = std::collections::HashMap::new();
-        raw.insert("shading_model".to_string(), "dormer".into());
-        let cfg = crate::EquipmentConfig::raw("PV".to_string(), "PV".to_string(), raw);
-        let err = parse_shading_config(&cfg).expect_err("unknown model must be rejected");
+    fn approx(a: f64, b: f64, tolerance: f64) {
         assert!(
-            format!("{err:?}").contains("shading_model"),
-            "error must name the offending key, got {err:?}"
+            (a - b).abs() < tolerance,
+            "left={a}, right={b}, tolerance={tolerance}"
+        );
+    }
+
+    fn obstruction(azimuth_deg: f64, elevation_deg: f64, width_deg: f64) -> PvShadingConfig {
+        PvShadingConfig::Obstruction {
+            azimuth_deg,
+            elevation_deg,
+            width_deg,
+            sky_view_factor: None,
+            ground_view_factor: None,
+        }
+    }
+
+    fn horizon(points: Vec<(f64, f64)>) -> PvShadingConfig {
+        PvShadingConfig::Horizon {
+            points,
+            sky_view_factor: None,
+            ground_view_factor: None,
+        }
+    }
+
+    #[test]
+    fn unshaded_resolves_to_unity_factors() {
+        let resolved = PvShadingConfig::None {}.resolve(30.0, 180.0).unwrap();
+        assert_eq!(resolved.factors(45.0, 180.0, 6), ShadingFactors::UNSHADED);
+    }
+
+    #[test]
+    fn fixed_fraction_is_subtracted_from_unity() {
+        let resolved = PvShadingConfig::Fixed {
+            annual_fraction: 0.15,
+        }
+        .resolve(30.0, 180.0)
+        .unwrap();
+        assert_eq!(
+            resolved.factors(45.0, 180.0, 6),
+            ShadingFactors {
+                beam: 0.85,
+                diffuse: 0.85,
+                reflected: 0.85,
+            }
         );
     }
 
     #[test]
-    fn monthly_loss_clamps_out_of_range_months() {
-        let mut fractions = [0.1; 12];
-        fractions[0] = 0.5; // Jan
-        fractions[11] = 0.3; // Dec
-        let m = ShadingModel::MonthlyLoss { fractions };
-        // month=0 (invalid) saturates to index 0 (January)
-        assert!((m.shading_factor(45.0, 180.0, 0) - 0.5).abs() < 1e-10);
-        // month=13 (invalid) clamps to index 11 (December)
-        assert!((m.shading_factor(45.0, 180.0, 13) - 0.7).abs() < 1e-10);
+    fn monthly_fraction_uses_the_current_month() {
+        let mut fractions = [0.0_f64; 12];
+        fractions[0] = 0.5; // January
+        fractions[6] = 0.1; // July
+        let resolved = PvShadingConfig::Monthly { fractions }
+            .resolve(30.0, 180.0)
+            .unwrap();
+        assert_eq!(resolved.factors(45.0, 180.0, 1).beam, 0.5);
+        assert_eq!(resolved.factors(45.0, 180.0, 7).beam, 0.9);
+        assert_eq!(resolved.factors(45.0, 180.0, 3).beam, 1.0);
     }
 
     #[test]
-    fn horizon_profile_single_point_returns_constant() {
-        let m = ShadingModel::HorizonProfile {
-            points: vec![(0.0, 15.0)],
-        };
-        // Below 15° → blocked
-        assert_eq!(m.shading_factor(10.0, 90.0, 6), 0.0);
-        // Above 15° → not blocked
-        assert_eq!(m.shading_factor(20.0, 90.0, 6), 1.0);
+    fn obstruction_blocks_the_beam_only_below_its_elevation() {
+        let resolved = obstruction(90.0, 20.0, 60.0).resolve(30.0, 180.0).unwrap();
+        // Sun in the east at low altitude: beam blocked, diffuse and ground
+        // reduced by the geometry's view factors.
+        let blocked = resolved.factors(10.0, 90.0, 6);
+        assert_eq!(blocked.beam, 0.0);
+        assert!(blocked.diffuse > 0.0 && blocked.diffuse < 1.0);
+        assert_eq!(blocked.reflected, 1.0);
+        // Sun in the east but above the obstruction: beam passes.
+        assert_eq!(resolved.factors(30.0, 90.0, 6).beam, 1.0);
+        // Sun in the south, outside the width: beam passes.
+        assert_eq!(resolved.factors(10.0, 180.0, 6).beam, 1.0);
     }
 
     #[test]
-    fn horizon_profile_two_points_interpolates() {
-        let m = ShadingModel::HorizonProfile {
-            points: vec![(0.0, 10.0), (180.0, 30.0)],
-        };
-        // At azimuth 90° (midpoint), horizon ≈ 20°
-        assert_eq!(m.shading_factor(15.0, 90.0, 6), 0.0); // below
-        assert_eq!(m.shading_factor(25.0, 90.0, 6), 1.0); // above
+    fn obstruction_below_the_horizon_does_not_report_a_blocked_beam() {
+        let resolved = obstruction(90.0, 20.0, 60.0).resolve(30.0, 180.0).unwrap();
+        // The sun produces no beam below the horizon, so the factor stays
+        // unblocked rather than pinning the shading telemetry to zero.
+        assert_eq!(resolved.factors(-1.0, 90.0, 6).beam, 1.0);
     }
 
     #[test]
-    fn obstruction_exact_boundary_altitude() {
-        let m = ShadingModel::ObstructionAngle {
-            azimuth_deg: 90.0,
-            elevation_deg: 20.0,
-            width_deg: 60.0,
-        };
-        // Altitude exactly at elevation → still blocked (< check means equal is not blocked)
-        assert_eq!(m.shading_factor(20.0, 90.0, 6), 1.0);
-        // Just below → blocked
-        assert_eq!(m.shading_factor(19.9, 90.0, 6), 0.0);
+    fn zero_width_obstruction_leaves_the_sky_view_unobstructed() {
+        let resolved = obstruction(0.5, 30.0, 0.0).resolve(0.0, 180.0).unwrap();
+        assert_eq!(resolved.factors(10.0, 0.5, 6).beam, 0.0);
+        assert_eq!(resolved.factors(45.0, 180.0, 6).diffuse, 1.0);
     }
 
     #[test]
-    fn obstruction_exact_boundary_azimuth() {
-        let m = ShadingModel::ObstructionAngle {
-            azimuth_deg: 90.0,
-            elevation_deg: 20.0,
-            width_deg: 60.0,
+    fn obstruction_width_wraps_across_north() {
+        let resolved = obstruction(350.0, 20.0, 40.0).resolve(30.0, 0.0).unwrap();
+        assert_eq!(resolved.factors(10.0, 0.0, 6).beam, 0.0);
+        assert_eq!(resolved.factors(10.0, 180.0, 6).beam, 1.0);
+    }
+
+    #[test]
+    fn horizon_blocks_the_beam_below_the_interpolated_line() {
+        let resolved = horizon(vec![(0.0, 10.0), (90.0, 20.0), (180.0, 5.0), (270.0, 15.0)])
+            .resolve(30.0, 180.0)
+            .unwrap();
+        // At azimuth 45 the horizon is 15; a 10 degree sun is blocked.
+        assert_eq!(resolved.factors(10.0, 45.0, 6).beam, 0.0);
+        assert_eq!(resolved.factors(20.0, 45.0, 6).beam, 1.0);
+    }
+
+    #[test]
+    fn horizon_single_point_is_a_constant_horizon() {
+        let resolved = horizon(vec![(180.0, 30.0)]).resolve(90.0, 180.0).unwrap();
+        assert_eq!(resolved.factors(10.0, 0.0, 6).beam, 0.0);
+        assert_eq!(resolved.factors(40.0, 90.0, 6).beam, 1.0);
+    }
+
+    #[test]
+    fn horizon_interpolates_across_north() {
+        let resolved = horizon(vec![(10.0, 20.0), (180.0, 5.0), (350.0, 10.0)])
+            .resolve(30.0, 180.0)
+            .unwrap();
+        // North is midway between the 350 degree, 10 degree point and the
+        // 10 degree, 20 degree point, so the horizon elevation is 15 degrees.
+        assert_eq!(resolved.factors(14.0, 0.0, 6).beam, 0.0);
+        assert_eq!(resolved.factors(16.0, 0.0, 6).beam, 1.0);
+    }
+
+    #[test]
+    fn explicit_sky_view_factor_overrides_the_geometric_ratio() {
+        let resolved = PvShadingConfig::Horizon {
+            points: vec![(180.0, 30.0)],
+            sky_view_factor: Some(0.6),
+            ground_view_factor: Some(0.4),
+        }
+        .resolve(90.0, 180.0)
+        .unwrap();
+        let factors = resolved.factors(10.0, 180.0, 6);
+        assert_eq!(factors.diffuse, 0.6);
+        assert_eq!(factors.reflected, 0.4);
+    }
+
+    #[test]
+    fn uniform_factors_keep_the_exact_scalar() {
+        // The POA-weighted division must not run for lumped factors: the
+        // returned factor is bitwise `1.0 - fraction`.
+        let factor = 1.0 - 0.15_f64;
+        let factors = ShadingFactors {
+            beam: factor,
+            diffuse: factor,
+            reflected: factor,
         };
-        // Azimuth exactly at half_width boundary (60°/2 = 30° from center)
-        // angular_distance(60, 90) = 30 = half_width → blocked (<=)
-        assert_eq!(m.shading_factor(10.0, 60.0, 6), 0.0);
-        // Just outside → not blocked
-        assert_eq!(m.shading_factor(10.0, 59.0, 6), 1.0);
+        let effective = factors.effective_poa_factor(123.456, 789.012, 3.0);
+        assert_eq!(effective.to_bits(), factor.to_bits());
+    }
+
+    #[test]
+    fn effective_poa_factor_is_one_when_unshaded_or_dark() {
+        assert_eq!(
+            ShadingFactors::UNSHADED.effective_poa_factor(500.0, 100.0, 20.0),
+            1.0
+        );
+        // Night: no unshaded POA, so no division by zero.
+        let factors = ShadingFactors {
+            beam: 0.0,
+            diffuse: 0.5,
+            reflected: 1.0,
+        };
+        assert_eq!(factors.effective_poa_factor(0.0, 0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn effective_poa_factor_weights_each_component() {
+        let factors = ShadingFactors {
+            beam: 0.0,
+            diffuse: 0.5,
+            reflected: 1.0,
+        };
+        // (0*600 + 0.5*200 + 1*200) / 1000 = 0.3
+        approx(
+            factors.effective_poa_factor(600.0, 200.0, 200.0),
+            0.3,
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn tilted_sky_view_ratio_is_unity_when_unobstructed() {
+        for tilt in [0.0, 15.0, 30.0, 45.0, 90.0] {
+            let ratio = tilted_sky_view_ratio(tilt, 180.0, |_| 0.0);
+            approx(ratio, 1.0, 1e-12);
+        }
+    }
+
+    #[test]
+    fn tilted_sky_view_ratio_of_a_horizontal_plane_under_a_uniform_30_degree_horizon() {
+        // A horizontal plane sees cos^2(30) = 0.75 of the sky.
+        let ratio = tilted_sky_view_ratio(0.0, 180.0, |_| 30.0);
+        approx(ratio, 0.750, 1e-6);
+    }
+
+    #[test]
+    fn tilted_sky_view_ratio_of_a_south_roof_behind_a_north_obstruction_is_unity() {
+        // A 30 degree south roof's own plane already rises to 30 degrees on
+        // its north side, above the 25 degree obstruction, so the sky view is
+        // unchanged.
+        let ratio = tilted_sky_view_ratio(30.0, 180.0, |azimuth| {
+            if angular_distance(azimuth, 0.0) <= 30.0 {
+                25.0
+            } else {
+                0.0
+            }
+        });
+        approx(ratio, 1.0, 1e-9);
+    }
+
+    #[test]
+    fn tilted_sky_view_ratio_of_a_vertical_south_balcony_facing_a_30_degree_obstruction() {
+        // Vertical array (beta = 90) facing south, a 30 degree obstruction
+        // over [90, 270]: R_iso = (2/pi) * (pi/3 - sqrt(3)/4) = 0.3910022.
+        let ratio = tilted_sky_view_ratio(90.0, 180.0, |azimuth| {
+            if (90.0..=270.0).contains(&azimuth) {
+                30.0
+            } else {
+                0.0
+            }
+        });
+        let expected =
+            (2.0 / std::f64::consts::PI) * (std::f64::consts::PI / 3.0 - 3.0_f64.sqrt() / 4.0);
+        approx(ratio, expected, 1e-3);
+        approx(ratio, 0.3910022, 1e-3);
+    }
+
+    #[test]
+    fn tilted_sky_view_ratio_converges_across_quadrature_resolutions() {
+        let horizon = |azimuth: f64| {
+            if (90.0..=270.0).contains(&azimuth) {
+                30.0
+            } else {
+                0.0
+            }
+        };
+        let coarse = sky_view_factor(90.0, 180.0, 360, horizon);
+        let medium = sky_view_factor(90.0, 180.0, 720, horizon);
+        let fine = sky_view_factor(90.0, 180.0, 1440, horizon);
+        // Each doubling of the step count reduces the quadrature error, so
+        // the successive differences shrink toward the analytic value.
+        assert!(
+            (coarse - medium).abs() < 1e-4,
+            "coarse={coarse} medium={medium}"
+        );
+        assert!((medium - fine).abs() < 1e-5, "medium={medium} fine={fine}");
+    }
+
+    // -- Validation --
+
+    #[test]
+    fn fixed_fraction_out_of_range_is_rejected() {
+        for fraction in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let err = PvShadingConfig::Fixed {
+                annual_fraction: fraction,
+            }
+            .validate()
+            .expect_err("out-of-range fraction must be rejected");
+            assert!(err.to_string().contains("annual_fraction"), "{err}");
+        }
+    }
+
+    #[test]
+    fn monthly_fraction_out_of_range_is_rejected() {
+        let mut fractions = [0.0_f64; 12];
+        fractions[5] = 1.5;
+        let err = PvShadingConfig::Monthly { fractions }
+            .validate()
+            .expect_err("out-of-range monthly fraction must be rejected");
+        assert!(err.to_string().contains("fractions[5]"), "{err}");
+    }
+
+    #[test]
+    fn obstruction_out_of_range_fields_are_rejected() {
+        for config in [
+            obstruction(-1.0, 20.0, 60.0),
+            obstruction(360.0, 20.0, 60.0),
+            obstruction(90.0, -1.0, 60.0),
+            obstruction(90.0, 91.0, 60.0),
+            obstruction(90.0, 20.0, -1.0),
+            obstruction(90.0, 20.0, 361.0),
+        ] {
+            assert!(config.validate().is_err(), "{config:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn obstruction_view_factors_out_of_range_are_rejected() {
+        for factor in [-0.1, 1.1, f64::NAN] {
+            let config = PvShadingConfig::Obstruction {
+                azimuth_deg: 90.0,
+                elevation_deg: 20.0,
+                width_deg: 60.0,
+                sky_view_factor: Some(factor),
+                ground_view_factor: None,
+            };
+            assert!(config.validate().is_err(), "{config:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn horizon_empty_points_are_rejected() {
+        assert!(horizon(vec![]).validate().is_err());
+    }
+
+    #[test]
+    fn horizon_unsorted_or_duplicate_azimuths_are_rejected() {
+        assert!(
+            horizon(vec![(90.0, 10.0), (45.0, 20.0)])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            horizon(vec![(90.0, 10.0), (90.0, 20.0)])
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn horizon_out_of_range_points_are_rejected() {
+        assert!(horizon(vec![(400.0, 10.0)]).validate().is_err());
+        assert!(horizon(vec![(90.0, 91.0)]).validate().is_err());
+        assert!(horizon(vec![(f64::NAN, 10.0)]).validate().is_err());
+    }
+
+    #[test]
+    fn horizon_single_point_is_valid() {
+        assert!(horizon(vec![(180.0, 30.0)]).validate().is_ok());
+    }
+
+    // -- Serde --
+
+    #[test]
+    fn all_five_variants_deserialize_and_round_trip() {
+        let configs = [
+            PvShadingConfig::None {},
+            PvShadingConfig::Fixed {
+                annual_fraction: 0.15,
+            },
+            PvShadingConfig::Monthly {
+                fractions: [0.1; 12],
+            },
+            obstruction(90.0, 20.0, 60.0),
+            horizon(vec![(150.0, 20.0), (210.0, 35.0)]),
+        ];
+        for config in configs {
+            let value = serde_json::to_value(&config).unwrap();
+            let recovered: PvShadingConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(recovered, config);
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_across_every_variant() {
+        let payloads = [
+            serde_json::json!({"model": "none", "extra": 1}),
+            serde_json::json!({"model": "fixed", "annual_fraction": 0.1, "extra": 1}),
+            serde_json::json!({"model": "monthly", "fractions": vec![0.0; 12], "extra": 1}),
+            serde_json::json!({
+                "model": "obstruction",
+                "azimuth_deg": 90.0,
+                "elevation_deg": 20.0,
+                "width_deg": 60.0,
+                "extra": 1
+            }),
+            serde_json::json!({
+                "model": "horizon",
+                "points": [[150.0, 20.0]],
+                "extra": 1
+            }),
+        ];
+        for payload in payloads {
+            let result: Result<PvShadingConfig, _> = serde_json::from_value(payload.clone());
+            assert!(
+                result.is_err(),
+                "an unknown field must be rejected: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrecognised_model_is_rejected() {
+        let result: Result<PvShadingConfig, _> =
+            serde_json::from_value(serde_json::json!({"model": "dormer"}));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn monthly_requires_exactly_twelve_fractions() {
+        let result: Result<PvShadingConfig, _> = serde_json::from_value(
+            serde_json::json!({"model": "monthly", "fractions": vec![0.0; 11]}),
+        );
+        assert!(result.is_err());
     }
 }

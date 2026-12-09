@@ -41,6 +41,8 @@ deserialization error (there is no `array_count` / `array_0_*` dialect).
   `arrays` is present and non-empty, the top-level `capacity_w` must equal the
   sum of the per-array capacities, and the other top-level singular array
   fields are ignored in favour of the per-array specs.
+- The optional `shading` block configures typed shading at the system level;
+  each `PvArraySpec` may override it (see [Shading](#shading)).
 - Each array's (tilt, azimuth) quantized to a `surface_id` for irradiance lookup
 - Module types: Standard (gamma=-0.0047/C), Premium (-0.0035), ThinFilm (-0.0020)
 
@@ -73,6 +75,25 @@ T_cell = T_amb + (E_POA / 800) * (NOCT - 20) * (9.5 / (5.7 + 3.8 * wind_speed))
 
 ## DC Power Calculation
 
+**Sizing window**: `PvConfig::validate` accepts DC-to-AC ratios in
+`[PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_MAX]` = `[0.25, 2.5]`, spanning
+AC-oversized microinverter starter arrays (e.g. 400 W DC / 800 W AC) through
+DIN VDE V 0126-95:2025-12 plug-in solar systems (2,000 Wp / 800 VA = 2.50);
+ratios outside fail closed. A ratio inside the window but in `[0.25, 0.8)`
+or `(2.0, 2.5]` (outside the typical band `[PV_DC_AC_RATIO_WARN_LOW,
+PV_DC_AC_RATIO_WARN_HIGH]` = `[0.8, 2.0]`) produces one structured init
+warning (drained through `Dwelling::take_warnings`); the typical band itself
+is silent. Multi-array systems are judged on the summed array capacity.
+
+**PVWatts shading allowance**: the PVWatts system-loss default (0.14)
+includes a 3% static shading allowance alongside its 2% soiling component.
+HARES subtracts the static soiling component when the Kimber model is active
+(see [Soiling Model](#soiling-model-kimber)) but deliberately does not
+subtract the 3% shading allowance when a `shading` block is configured:
+doing so would make a configured shading model reduce losses for low loss
+fractions, breaking monotonicity. A configured shading model is therefore
+additional to whatever `system_losses_fraction` already carries.
+
 **PVWatts model** (no LUT), in W:
 ```
 dc_w = capacity_w * (irradiance / 1000) * max(0, 1 + gamma * (T_cell - 25))
@@ -80,9 +101,9 @@ dc_w *= (1 - system_losses_fraction)
 ```
 
 **SAM LUT model** (`pv/lut.rs`):
-- 6-axis Parquet lookup table: (month, hour, GHI, DNI, DHI, temp_c) -> ac_kw
-- 6D trilinear interpolation across 64 corners with fallback to nearest-neighbor
-- Soiling applied as post-LUT derating
+- 6-axis Parquet lookup table: (solar_zenith_deg, solar_azimuth_deg, GHI, DNI, DHI, temp_c) -> ac_kw
+- 6D multilinear interpolation across 64 corners with fallback to nearest-neighbor
+- Soiling and the effective POA shading ratio applied as a DC-side derating after LUT interpolation
 
 ## Soiling Model (Kimber)
 
@@ -93,6 +114,69 @@ dc_w *= (1 - system_losses_fraction)
 - Grace period: 14 days post-rain where panel stays clean
 - Maximum soiling cap: 30%
 - Output: `soiling_ratio = 1 - soiling_loss`
+
+## Shading
+
+**Source**: `crates/hares-equipment/src/pv/shading.rs`
+
+Shading is configured with a typed `shading` block on `PvConfig`
+(system-level fallback) or on each `PvArraySpec` (per-array override). A
+per-array `shading` with `model: "none"` explicitly opts that array out of
+the system-level fallback, so one array can stay unshaded while the rest
+inherit the system model. Every variant is internally tagged by `model` and
+validated at the boundary: an unknown key or an out-of-range value fails
+(`ValueError` from `PV(...)` in Python, an equipment error from a typed
+config).
+
+| `model` | Fields | Effect |
+|---------|--------|--------|
+| `none` | none | Unshaded. Identical to omitting `shading`. |
+| `fixed` | `annual_fraction` in `[0, 1]` | One scalar loss applied to beam, sky diffuse and ground-reflected irradiance. |
+| `monthly` | `fractions` (exactly 12, each in `[0, 1]`, Jan through Dec) | One scalar loss per month, applied to all three components. |
+| `obstruction` | `azimuth_deg` in `[0, 360)`, `elevation_deg` in `[0, 90]`, `width_deg` in `[0, 360]`, optional `sky_view_factor` / `ground_view_factor` | The beam is blocked while the sun is within `width_deg` / 2 of the center azimuth (a total `width_deg` span) and below `elevation_deg`. |
+| `horizon` | `points` (non-empty, strictly ascending `(azimuth_deg, elevation_deg)`), optional `sky_view_factor` / `ground_view_factor` | The beam is blocked while the sun is below the interpolated horizon line (wrapping north). A single point is a constant horizon. |
+
+Horizon points may be Python lists or tuples:
+
+```python
+PV(
+    "Roof PV",
+    capacity_w=6000.0,
+    tilt=26.0,
+    azimuth=180.0,
+    shading={"model": "horizon", "points": [(90.0, 20.0), (180.0, 30.0)]},
+)
+```
+
+### Beam, sky diffuse and ground-reflected separation
+
+The geometric variants separate the three irradiance components instead of
+scaling their sum:
+
+- **Direct beam** is multiplied by `1.0` or `0.0`: the sun is either blocked
+  or not. A sub-horizon sun produces no beam, so a negative altitude is not
+  reported as blocked.
+- **Sky diffuse** is multiplied by the tilted-plane isotropic view ratio
+  `R_iso` (Dozier & Frew 1990, Eq. (7b), also Liu & Jordan 1960), computed
+  once per array at initialisation by 360-point midpoint quadrature over the
+  horizon. `R_iso` is the fraction of the unobstructed tilted-plane sky view
+  that remains above the horizon; a horizontal plane under a uniform 30 deg
+  horizon gives `cos^2(30 deg) = 0.75`. HARES scales its aggregate Perez
+  diffuse by this single isotropic ratio, matching SAM PVWatts v7
+  (`cmod_pvwattsv7.cpp:921-927`) rather than splitting the circumsolar and
+  horizon-brightening components.
+- **Ground-reflected** is multiplied by the ground view factor (default
+  `1.0`, the full ground hemisphere).
+
+`sky_view_factor` and `ground_view_factor` override the derived values (each
+in `[0, 1]`); an explicit `sky_view_factor` skips the quadrature. `fixed`
+and `monthly` keep the lumped scalar fast path: all three components scale by
+the same `1 - fraction`.
+
+The per-array POA-weighted effective ratio scales the SAM LUT DC output and
+is reported as the capacity-weighted `shading_factor` telemetry (see
+[Telemetry](#telemetry)). Unshaded arrays keep the pre-shading expression
+bitwise identical.
 
 ## Inverter Priority Modes
 
@@ -131,7 +215,7 @@ request unchanged), the modes disagree:
 | Signal | Effect |
 |--------|--------|
 | `PowerLimit` | Caps AC output: `p_out = min(p, limit)` |
-| `PowerSetpoint` | Treats `active_power_kw` as upper limit; optional Q setpoint |
+| `PowerSetpoint` | Treats `active_power_w` as upper limit; optional Q setpoint |
 | `CurtailmentPercent` | Fractional curtailment: `p *= (1 - fraction)` |
 | `ReactiveSetpoint` | Sets Q directly (bypasses PF calculation) |
 | `PowerFactorSetpoint` | Computes Q from P: `Q = P * tan(acos(pf))` |
@@ -145,7 +229,7 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 **Control precedence** (highest first):
 
-1. `q_setpoint_kvar` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_kvar`) — absolute override
+1. `q_setpoint_var` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`) - absolute override
 2. PowerFactorSetpoint-updated `power_factor` — clears the `q_setpoint` override (`None`), future steps use updated pf
 3. Baseline `PvConfig.power_factor` (default 1.0) — `Q = -|P_gen| · tan(acos(pf))` (generating PV at pf < 1 supplies vars to the bus, making bus Q negative)
 
@@ -157,14 +241,14 @@ PV supports full reactive control with unified sign convention per [power-factor
 
 | Signal | Effect |
 |--------|--------|
-| `ReactiveSetpoint { kvar }` | Sets Q directly, bypasses PF calculation. Positive = absorbing |
-| `PowerFactorSetpoint { power_factor }` | Updates `self.power_factor`, clears `q_setpoint_kvar` (`None`). Produces `Q = -\|P_gen\| · tan(acos(pf))` |
-| `PowerSetpoint.reactive_power_kvar` | Sets `q_setpoint_kvar` as absolute override |
+| `ReactiveSetpoint { var }` | Sets Q directly, bypasses PF calculation. Positive = absorbing |
+| `PowerFactorSetpoint { power_factor }` | Updates `self.power_factor`, clears `q_setpoint_var` (`None`). Produces `Q = -\|P_gen\| · tan(acos(pf))` |
+| `PowerSetpoint.reactive_power_var` | Sets `q_setpoint_var` as absolute override |
 | `InverterPriorityMode` | Switches Watt/Var/Constant PF priority |
 
 ## Port Interactions
 
-- **Electrical**: `active_power_kw = -final_p_kw` (generation = negative), `reactive_power_kvar = final_q_kvar` (signed, un-negated — matches CoreOutput and telemetry)
+- **Electrical**: `active_power_w = -final_p_w` (generation = negative), `reactive_power_var = final_q_var` (signed, un-negated - matches CoreOutput and telemetry)
 - No thermal or fuel ports
 
 ## Telemetry
@@ -179,6 +263,28 @@ PV supports full reactive control with unified sign convention per [power-factor
 | `curtailment_kw` | Power curtailed by PowerLimit |
 | `inverter_clipping_kw` | Power lost to inverter AC capacity |
 | `soiling_ratio` | Kimber model output (1.0 = clean) |
+| `shading_factor` | Capacity-weighted mean of the per-array POA-weighted effective shading fraction (1.0 = unshaded) |
+
+## Python Sizing
+
+**Source**: `crates/hares-physics/src/pv_sizing.rs`, `crates/hares-python/src/py_pv_sizing.rs`
+
+`hares.size_pv_system` and `Dwelling.estimate_pv_capacity` size a system to
+a `target_w` within `[min_w, max_w]`. `min_w` defaults to `0.0`, so
+sub-2,000 W microinverter and balcony systems are sized directly (for
+example 400/600/800 W targets at 200 W panels give exactly 2/3/4 panels). A
+roof that fits zero panels fails (the internal Rust variant is
+`InsufficientRoof`) rather than returning a zero-panel result. Whole-panel
+rounding never exceeds `max_w`, so a `[min_w, max_w]` window containing no
+whole-panel multiple fails. Inverter or main-panel limits that make `min_w`
+unattainable fail rather than returning a smaller or zero-panel system, and
+reversed, negative, or non-finite target bounds fail (`InvalidSizingBounds`)
+before any clamping. Non-finite or non-positive `inverter_ac_w` and
+`max_dc_ac_ratio` values are likewise rejected before sizing.
+
+In Python all of these failures raise `ValueError`; the Rust variant names
+above (`InsufficientRoof`, `InvalidSizingBounds`) are internal detail and are
+not surfaced to callers.
 
 ## Grid Outage Behaviour
 

@@ -4,6 +4,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::EquipmentTypedConfig;
 use crate::pv::array_config::PvArraySpec;
+use crate::pv::shading::PvShadingConfig;
+
+/// Hard lower bound on the PV DC-to-AC ratio. Covers AC-oversized
+/// microinverter starter arrays (e.g. 400 W DC / 800 W AC = 0.50).
+pub const PV_DC_AC_RATIO_MIN: f64 = 0.25;
+
+/// Hard upper bound on the PV DC-to-AC ratio. Covers DIN VDE V
+/// 0126-95:2025-12 plug-in solar systems (2,000 Wp / 800 VA = 2.50).
+pub const PV_DC_AC_RATIO_MAX: f64 = 2.5;
+
+/// Typical-band lower edge: ratios below it are valid but warn at init
+/// (the inverter is oversized relative to DC capacity).
+pub const PV_DC_AC_RATIO_WARN_LOW: f64 = 0.8;
+
+/// Typical-band upper edge: ratios above it are valid but warn at init
+/// (clipping may occur during high-irradiance conditions). Typical
+/// residential ratios sit in 1.0 to 1.5 (NREL SAM documentation;
+/// EnergyPlus PVWatts v8 default = 1.1, PVWatts.cc:88).
+pub const PV_DC_AC_RATIO_WARN_HIGH: f64 = 2.0;
 
 /// Typed configuration for a photovoltaic system.
 ///
@@ -74,6 +93,12 @@ pub struct PvConfig {
     /// to prevent double-counting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soiling: Option<crate::pv::soiling::SoilingConfig>,
+
+    /// System-level shading, applied to every array that does not carry its
+    /// own `shading` block. A per-array `shading` with `model: "none"`
+    /// explicitly opts that array out of the system-level fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading: Option<PvShadingConfig>,
 
     /// Per-array configuration for multi-array systems.
     ///
@@ -186,6 +211,10 @@ impl PvConfig {
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
 
+        if let Some(shading) = &self.shading {
+            shading.validate()?;
+        }
+
         // Validate per-array specs when multi-array config is present.
         let total_capacity_w = if let Some(ref arrays) = self.arrays {
             if arrays.is_empty() {
@@ -259,13 +288,15 @@ impl PvConfig {
             ));
         }
         if let Some(inv_cap) = self.inverter_capacity_w {
-            // Typical residential DC-to-AC ratios: 1.0–1.5 (NREL SAM documentation;
-            // EnergyPlus PVWatts v8 default = 1.1, PVWatts.cc:88). [0.8, 2.0] is a
-            // generous acceptance window that rejects clearly pathological configs.
+            // Fail closed outside the published window, which spans
+            // AC-oversized microinverter starter arrays through DIN VDE V
+            // 0126-95:2025-12 plug-in solar systems. Ratios inside the window
+            // but outside the typical band warn at init instead of rejecting.
             let dc_ac_ratio = total_capacity_w / inv_cap;
-            if !(0.8..=2.0).contains(&dc_ac_ratio) {
+            if !(PV_DC_AC_RATIO_MIN..=PV_DC_AC_RATIO_MAX).contains(&dc_ac_ratio) {
                 return Err(HaresError::Equipment(format!(
-                    "PV DC-to-AC ratio {dc_ac_ratio:.2} is outside reasonable range [0.8, 2.0]"
+                    "PV DC-to-AC ratio {dc_ac_ratio:.2} is outside accepted range \
+                     [{PV_DC_AC_RATIO_MIN}, {PV_DC_AC_RATIO_MAX}]"
                 )));
             }
         }
@@ -276,7 +307,7 @@ impl PvConfig {
 /// The the PV system's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for PvConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -395,6 +426,16 @@ impl hares_types::DescribeFields for PvConfig {
                 },
             ),
             (
+                "shading",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the shading configuration: system-level fallback for \
+                         every array, overridable per array",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "arrays",
                 hares_types::FieldMeta {
                     description: Some("the array's sub-arrays"),
@@ -415,7 +456,14 @@ impl hares_types::DescribeFields for PvConfig {
                     ..Default::default()
                 },
             ),
-        ])
+        ]);
+        // `shading` is an `Option<PvShadingConfig>` whose null default probes
+        // as `Number`; the schema must publish the object the override merge
+        // accepts.
+        if let Some(schema) = schemas.iter_mut().find(|schema| schema.name == "shading") {
+            schema.value_type = hares_types::ValueType::Object;
+        }
+        schemas
     }
 }
 #[cfg(test)]
@@ -442,6 +490,7 @@ mod tests {
             surface_resolution_deg: None,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         }
@@ -457,6 +506,7 @@ mod tests {
             array_type: None,
             sam_lut_path: None,
             attached_boundary_id: None,
+            shading: None,
         }
     }
 
@@ -617,7 +667,7 @@ mod tests {
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 10.0;
         cfg.inverter_capacity_w = Some(0.4);
-        // ratio = 25.0, well above the 2.0 upper bound
+        // ratio = 25.0, well above the 2.5 upper bound
         assert!(cfg.validate().is_err());
     }
 
@@ -626,7 +676,7 @@ mod tests {
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 1.0;
         cfg.inverter_capacity_w = Some(100.0);
-        // ratio = 0.01, well below the 0.8 lower bound
+        // ratio = 0.01, well below the 0.25 lower bound
         assert!(cfg.validate().is_err());
     }
 
@@ -635,37 +685,82 @@ mod tests {
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 5.0;
         cfg.inverter_capacity_w = Some(4.0);
-        // ratio = 1.25, within [0.8, 2.0]
+        // ratio = 1.25, within the accepted window and the typical band
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn balcony_microinverter_dc_ac_ratios_validate() {
+        for (dc_w, ac_w) in [(400.0, 600.0), (400.0, 800.0), (600.0, 800.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.tilt_deg = Some(90.0);
+            cfg.azimuth_deg = Some(180.0);
+            cfg.inverter_capacity_w = Some(ac_w);
+            if let Err(err) = cfg.validate() {
+                panic!("{dc_w} W DC / {ac_w} W AC rejected: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn pv_config_validate_accepts_ratio_window_boundaries() {
+        for (dc_w, ac_w) in [(0.25, 1.0), (2.5, 1.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.inverter_capacity_w = Some(ac_w);
+            assert!(cfg.validate().is_ok(), "ratio {dc_w} must be accepted");
+        }
+    }
+
+    #[test]
+    fn pv_config_validate_rejects_ratios_just_outside_the_window() {
+        for (dc_w, ac_w) in [(0.24, 1.0), (2.51, 1.0)] {
+            let mut cfg = minimal_pv_config();
+            cfg.capacity_w = dc_w;
+            cfg.inverter_capacity_w = Some(ac_w);
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("DC-to-AC ratio"),
+                "ratio {dc_w} must be rejected naming the DC-to-AC window: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_array_dc_ac_ratio_window_boundaries_use_total_capacity() {
+        // Total DC = 2.0, inverter = 8.0 gives ratio 0.25; total DC = 2.0,
+        // inverter = 0.8 gives ratio 2.5. Both sit on the window boundaries
+        // and must be judged on the summed array capacity.
+        for (ac_w, top_level_w, expected) in [
+            (8.0, 1.9995, true),
+            (0.8, 2.0005, true),
+            (8.1, 2.0, false),
+            (0.79, 2.0, false),
+        ] {
+            let mut cfg = minimal_pv_config();
+            // The accepted capacity mismatch would put the top-level ratio
+            // outside the window at both accepted boundaries. Only the
+            // summed array capacity lands exactly on 0.25 and 2.5.
+            cfg.capacity_w = top_level_w;
+            cfg.inverter_capacity_w = Some(ac_w);
+            cfg.arrays = Some(vec![array(1.0, None, None), array(1.0, None, None)]);
+            assert_eq!(
+                cfg.validate().is_ok(),
+                expected,
+                "total 2.0 DC / {ac_w} AC boundary outcome"
+            );
+        }
     }
 
     // --- Multi-array config tests ---
 
     #[test]
     fn multi_array_config_validates_all_array_specs() {
-        use crate::pv::array_config::PvArraySpec;
         let cfg = PvConfig {
             arrays: Some(vec![
-                PvArraySpec {
-                    capacity_w: 3.0,
-                    tilt_deg: Some(30.0),
-                    azimuth_deg: Some(180.0),
-                    module_type: None,
-                    noct_c: None,
-                    array_type: None,
-                    sam_lut_path: None,
-                    attached_boundary_id: None,
-                },
-                PvArraySpec {
-                    capacity_w: 2.0,
-                    tilt_deg: Some(20.0),
-                    azimuth_deg: Some(90.0),
-                    module_type: None,
-                    noct_c: None,
-                    array_type: None,
-                    sam_lut_path: None,
-                    attached_boundary_id: None,
-                },
+                array(3.0, Some(30.0), Some(180.0)),
+                array(2.0, Some(20.0), Some(90.0)),
             ]),
             ..minimal_pv_config()
         };
@@ -681,81 +776,28 @@ mod tests {
 
     #[test]
     fn multi_array_config_rejects_invalid_child_spec() {
-        use crate::pv::array_config::PvArraySpec;
         let mut cfg = minimal_pv_config();
-        cfg.arrays = Some(vec![PvArraySpec {
-            capacity_w: 0.0,
-            tilt_deg: None,
-            azimuth_deg: None,
-            module_type: None,
-            noct_c: None,
-            array_type: None,
-            sam_lut_path: None,
-            attached_boundary_id: None,
-        }]);
+        cfg.arrays = Some(vec![array(0.0, None, None)]);
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("array[0]"));
     }
 
     #[test]
     fn multi_array_dc_ac_ratio_uses_total_capacity() {
-        use crate::pv::array_config::PvArraySpec;
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 6.0;
         cfg.inverter_capacity_w = Some(4.0);
-        cfg.arrays = Some(vec![
-            PvArraySpec {
-                capacity_w: 3.0,
-                tilt_deg: None,
-                azimuth_deg: None,
-                module_type: None,
-                noct_c: None,
-                array_type: None,
-                sam_lut_path: None,
-                attached_boundary_id: None,
-            },
-            PvArraySpec {
-                capacity_w: 3.0,
-                tilt_deg: None,
-                azimuth_deg: None,
-                module_type: None,
-                noct_c: None,
-                array_type: None,
-                sam_lut_path: None,
-                attached_boundary_id: None,
-            },
-        ]);
-        // Total DC = 6.0 kW, inverter = 4.0 kW → ratio = 1.5, within [0.8, 2.0]
+        cfg.arrays = Some(vec![array(3.0, None, None), array(3.0, None, None)]);
+        // Total DC = 6.0 kW, inverter = 4.0 kW → ratio = 1.5, inside the
+        // accepted window and the typical band
         assert!(cfg.validate().is_ok());
     }
 
     #[test]
     fn multi_array_rejects_capacity_mismatch() {
-        use crate::pv::array_config::PvArraySpec;
         let mut cfg = minimal_pv_config();
         cfg.capacity_w = 10.0;
-        cfg.arrays = Some(vec![
-            PvArraySpec {
-                capacity_w: 3.0,
-                tilt_deg: None,
-                azimuth_deg: None,
-                module_type: None,
-                noct_c: None,
-                array_type: None,
-                sam_lut_path: None,
-                attached_boundary_id: None,
-            },
-            PvArraySpec {
-                capacity_w: 2.0,
-                tilt_deg: None,
-                azimuth_deg: None,
-                module_type: None,
-                noct_c: None,
-                array_type: None,
-                sam_lut_path: None,
-                attached_boundary_id: None,
-            },
-        ]);
+        cfg.arrays = Some(vec![array(3.0, None, None), array(2.0, None, None)]);
         // capacity_w = 10.0 but arrays sum to 5.0 → must be rejected
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -766,29 +808,18 @@ mod tests {
 
     #[test]
     fn multi_array_round_trips_via_equipment_config() {
-        use crate::pv::array_config::PvArraySpec;
         let cfg = PvConfig {
             capacity_w: 6.0,
             arrays: Some(vec![
                 PvArraySpec {
-                    capacity_w: 4.0,
-                    tilt_deg: Some(30.0),
-                    azimuth_deg: Some(180.0),
                     module_type: Some("standard".to_string()),
                     noct_c: Some(47.0),
-                    array_type: None,
-                    sam_lut_path: None,
-                    attached_boundary_id: None,
+                    ..array(4.0, Some(30.0), Some(180.0))
                 },
                 PvArraySpec {
-                    capacity_w: 2.0,
-                    tilt_deg: Some(20.0),
-                    azimuth_deg: Some(90.0),
                     module_type: Some("premium".to_string()),
                     noct_c: Some(45.0),
-                    array_type: None,
-                    sam_lut_path: None,
-                    attached_boundary_id: None,
+                    ..array(2.0, Some(20.0), Some(90.0))
                 },
             ]),
             ..minimal_pv_config()
@@ -804,5 +835,81 @@ mod tests {
         assert_eq!(arrays[1].capacity_w, 2.0);
         assert_eq!(arrays[0].tilt_deg, Some(30.0));
         assert_eq!(arrays[1].tilt_deg, Some(20.0));
+    }
+
+    // --- Typed shading config ---
+
+    #[test]
+    fn typed_pv_config_can_express_shading() {
+        let json = serde_json::json!({
+            "capacity_w": 400.0,
+            "tilt_deg": 90.0,
+            "azimuth_deg": 180.0,
+            "shading": {
+                "model": "horizon",
+                "points": [[150.0, 20.0], [210.0, 35.0]]
+            }
+        });
+
+        let cfg: PvConfig =
+            serde_json::from_value(json).expect("typed PV config must accept a shading block");
+        let round_tripped = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(round_tripped["shading"]["model"], "horizon");
+    }
+
+    #[test]
+    fn pv_config_validate_rejects_invalid_shading() {
+        let mut cfg = minimal_pv_config();
+        cfg.shading = Some(crate::pv::shading::PvShadingConfig::Fixed {
+            annual_fraction: 1.5,
+        });
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn pv_array_spec_validate_rejects_invalid_shading() {
+        let mut spec = array(3.0, Some(30.0), Some(180.0));
+        spec.shading = Some(crate::pv::shading::PvShadingConfig::Horizon {
+            points: vec![],
+            sky_view_factor: None,
+            ground_view_factor: None,
+        });
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn pv_config_with_shading_round_trips_via_equipment_config() {
+        let mut cfg = minimal_pv_config();
+        cfg.shading = Some(crate::pv::shading::PvShadingConfig::Obstruction {
+            azimuth_deg: 90.0,
+            elevation_deg: 25.0,
+            width_deg: 40.0,
+            sky_view_factor: Some(0.9),
+            ground_view_factor: None,
+        });
+        let ec = EquipmentConfig::from_typed("test_pv_shading".to_string(), "PV".to_string(), cfg)
+            .unwrap();
+        let recovered: PvConfig = ec.typed().unwrap();
+        assert_eq!(
+            recovered.shading,
+            Some(crate::pv::shading::PvShadingConfig::Obstruction {
+                azimuth_deg: 90.0,
+                elevation_deg: 25.0,
+                width_deg: 40.0,
+                sky_view_factor: Some(0.9),
+                ground_view_factor: None,
+            })
+        );
+    }
+
+    #[test]
+    fn pv_config_fields_publish_shading_as_an_object() {
+        use hares_types::{DescribeFields, ValueType};
+        let fields = PvConfig::fields();
+        let shading = fields
+            .iter()
+            .find(|field| field.name == "shading")
+            .expect("the schema must publish the shading field");
+        assert_eq!(shading.value_type, ValueType::Object);
     }
 }

@@ -121,6 +121,72 @@ fn pv_capacity_kw_override_changes_generation() {
 }
 
 #[test]
+fn pv_dc_ac_ratio_warning_reaches_the_dwelling_drain_and_resolved_model() {
+    // The override gives both PV systems a 3 kW inverter. The 4 kW system
+    // stays inside the typical band; the 1.5 kW system reaches ratio 0.50
+    // and must produce the only ratio warning.
+    let mut dwelling = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV": {"inverter_capacity_w": 3000.0}})),
+        10,
+    ))
+    .expect("the dwelling must build");
+
+    let snapshot: Vec<_> = dwelling
+        .resolved_model()
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("DC/AC ratio"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        snapshot.len(),
+        1,
+        "the resolved model must carry exactly one ratio warning: {snapshot:?}"
+    );
+    assert_eq!(snapshot[0].source.as_ref(), "PV #2");
+    assert_eq!(snapshot[0].step_index, None);
+    assert!(snapshot[0].message.contains("0.50"));
+
+    let drained: Vec<_> = dwelling
+        .take_warnings()
+        .into_iter()
+        .filter(|warning| warning.message.contains("DC/AC ratio"))
+        .collect();
+    assert_eq!(
+        drained.len(),
+        1,
+        "the dwelling drain must carry exactly one ratio warning: {drained:?}"
+    );
+    assert_eq!(drained[0], snapshot[0]);
+}
+
+#[test]
+fn pv_shading_override_reduces_generation_through_the_dwelling() {
+    let baseline = net_electric_for(None, "base-pv.xml", 4);
+    let shaded = net_electric_for(
+        Some(json!({"PV": {"shading": {"model": "fixed", "annual_fraction": 0.5}}})),
+        "base-pv.xml",
+        4,
+    );
+
+    assert!(
+        baseline != shaded,
+        "a typed shading override must reach the stepped PV generation; \
+         baseline {baseline:?} vs shaded {shaded:?}"
+    );
+    // Net electric power is load minus generation, so less PV generation
+    // raises it across the run.
+    let baseline_total: f64 = baseline.iter().sum();
+    let shaded_total: f64 = shaded.iter().sum();
+    assert!(
+        shaded_total > baseline_total,
+        "shading must reduce PV generation and raise net electric power; \
+         baseline total {baseline_total} vs shaded total {shaded_total}"
+    );
+}
+
+#[test]
 fn pv_orientation_override_builds_and_changes_generation() {
     let baseline = net_electric_for(None, "base-pv.xml", 4);
     let mut dwelling = Dwelling::from_config(config(
@@ -644,6 +710,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             surface_resolution_deg: None,
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         };

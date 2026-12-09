@@ -18,8 +18,12 @@ pub mod shading;
 pub mod soiling;
 
 pub use array_config::{ArrayType, ModuleType, PvArray, PvArraySpec, surface_id_for_orientation};
-pub use config::{PvConfig, PvOrientation};
+pub use config::{
+    PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH, PV_DC_AC_RATIO_WARN_LOW,
+    PvConfig, PvOrientation,
+};
 use lut::{InterpolationMethod, PvLut};
+pub use shading::{PvShadingConfig, ResolvedShading, ShadingFactors, tilted_sky_view_ratio};
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -161,6 +165,9 @@ struct ArrayStepOutput {
     ac_power_w: f64,
     irradiance_w_m2: f64,
     cell_temp_c: f64,
+    /// The POA-weighted effective shading fraction for this array's step,
+    /// aggregated into the capacity-weighted `tk::SHADING_FACTOR` telemetry.
+    effective_shading: f64,
     interp_method: Option<InterpolationMethod>,
     #[cfg(any(test, feature = "observe"))]
     dc_power_kw_before_losses: f64,
@@ -179,7 +186,6 @@ struct PvCheckpoint {
     power_factor: f64,
     soiling_config: Option<soiling::SoilingConfig>,
     soiling_state: Option<soiling::SoilingState>,
-    shading_model: shading::ShadingModel,
     /// v3: whether an explicit Q override is active (distinct from `q_setpoint_var == Some(0.0)`).
     q_setpoint_active: bool,
     /// v4: source of the active Q override (0 = none, 1 = ReactiveSetpoint,
@@ -260,7 +266,6 @@ pub struct PV {
     last_ac_power_w: f64,
     soiling_config: Option<soiling::SoilingConfig>,
     soiling_state: Option<soiling::SoilingState>,
-    shading_model: shading::ShadingModel,
     /// The inverter's IEEE 1547 controller, `Some` when the config carries
     /// a `der_1547` block. Its state rides the checkpoint.
     der1547: Option<Der1547Controller>,
@@ -278,7 +283,7 @@ impl PV {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
         let id = constructor_equipment_id(&config);
-        let (arrays, mut init_error) = if config.is_typed() {
+        let (arrays, init_error) = if config.is_typed() {
             (vec![], None)
         } else {
             (
@@ -287,16 +292,6 @@ impl PV {
                     "PV requires typed config; raw config is unsupported".to_string(),
                 )),
             )
-        };
-        // A deferred shading parse error must not mask (nor be masked by)
-        // the raw-unsupported error; the raw-unsupported error is the more
-        // fundamental cause, so it wins.
-        let shading_model = match shading::parse_shading_config(&config) {
-            Ok(model) => model,
-            Err(err) => {
-                init_error = init_error.or(Some(err));
-                shading::ShadingModel::None
-            }
         };
 
         let descriptor = EquipmentDescriptor {
@@ -365,7 +360,6 @@ impl PV {
             last_ac_power_w: 0.0,
             soiling_config: None,
             soiling_state: None,
-            shading_model,
             der1547: None,
             der1547_unconfigured_excursions: 0,
             der1547_unconfigured_warned: false,
@@ -417,14 +411,33 @@ impl PV {
         irr: &SurfaceIrradiance,
         array: &PvArray,
         soiling_ratio: f64,
-        shading_factor: f64,
+        factors: ShadingFactors,
     ) -> ArrayStepOutput {
         // Soiling and shading reduce effective irradiance reaching the cells.
         // Applied before cell temperature and power calculations so that a
         // shaded/soiled panel also runs cooler (less absorbed irradiance as heat).
-        let irradiance_w_m2 = (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2).max(0.0)
-            * soiling_ratio
-            * shading_factor;
+        //
+        // Unshaded arrays keep the exact pre-shading expression (zero ULP
+        // drift, preserving bitwise golden parity). Lumped Fixed/Monthly
+        // arrays scale the summed POA by their scalar factor directly rather
+        // than through the POA-weighted division, preserving their bitwise
+        // fast path. Geometric variants scale each component by its own
+        // view factor.
+        let irradiance_w_m2 = if factors.is_unshaded() {
+            (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2).max(0.0) * soiling_ratio
+        } else if let Some(factor) = factors.uniform() {
+            (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2).max(0.0)
+                * soiling_ratio
+                * factor
+        } else {
+            (irr.direct_w_m2 * factors.beam
+                + irr.diffuse_w_m2 * factors.diffuse
+                + irr.reflected_w_m2 * factors.reflected)
+                .max(0.0)
+                * soiling_ratio
+        };
+        let effective_shading =
+            factors.effective_poa_factor(irr.direct_w_m2, irr.diffuse_w_m2, irr.reflected_w_m2);
         let ambient_temp_c = env.weather.outdoor_temp_c;
 
         if let Some(lut) = array
@@ -486,8 +499,11 @@ impl PV {
                 raw_lut_ac_w / self.inverter_efficiency.max(1e-9)
             };
 
-            // T-0422: Apply soiling and shading as DC-side derating.
-            let dc_soiled = dc_no_losses * soiling_ratio * shading_factor;
+            // Apply soiling and the effective POA shading as DC-side
+            // derating. Fixed/Monthly return their exact scalar factor from
+            // `effective_poa_factor`, geometric variants the POA-weighted
+            // ratio.
+            let dc_soiled = dc_no_losses * soiling_ratio * effective_shading;
 
             let (dc_power_w, ac_power_w) = if sam_inv_eff > 0.0 && sam_inv_eff <= 1.0 {
                 let dc_power_w = dc_soiled * (1.0 - self.effective_system_losses_fraction);
@@ -528,17 +544,17 @@ impl PV {
                 );
             }
 
-            // T-0422: dc_power_w is already computed from dc_no_losses *
-            // soiling_ratio * shading_factor * (1 - effective_system_losses_fraction)
-            // at lines 415-428. For the current scalar-only LUT metadata format
+            // dc_power_w is already computed from dc_no_losses *
+            // soiling_ratio * effective_shading * (1 - effective_system_losses_fraction)
+            // above. For the current scalar-only LUT metadata format
             // this is algebraically equivalent to the pre-fix AC-side
             // multiplication; no runtime invariant check is currently
             // constructible that can distinguish DC-side from AC-side soiling
-            // placement (see T-0422 Known Limitations). The invariant check
-            // previously inserted here was removed because it was vacuous:
-            // dc_power_w ≤ dc_no_losses * soiling_ratio by construction
+            // placement. The invariant check previously inserted here was
+            // removed because it was vacuous:
+            // dc_power_w <= dc_no_losses * soiling_ratio by construction
             // regardless of which side of the inverter division soiling was
-            // applied on, due to shading_factor ∈ [0,1] and losses ∈ [0,1]
+            // applied on, due to effective_shading in [0,1] and losses in [0,1]
             // (algebraic identity, not a check of soiling placement).
 
             // dc_power_kw_before_losses: the DC recovered from the LUT AC
@@ -552,6 +568,7 @@ impl PV {
                 ac_power_w,
                 irradiance_w_m2,
                 cell_temp_c,
+                effective_shading,
                 interp_method: Some(interp_method),
                 #[cfg(any(test, feature = "observe"))]
                 dc_power_kw_before_losses: dc_soiled,
@@ -580,6 +597,7 @@ impl PV {
             ac_power_w,
             irradiance_w_m2,
             cell_temp_c,
+            effective_shading,
             interp_method: None,
             #[cfg(any(test, feature = "observe"))]
             dc_power_kw_before_losses: dc_before_losses,
@@ -700,6 +718,7 @@ impl PV {
                     array_type: c.array_type.clone(),
                     sam_lut_path: c.sam_lut_path.clone(),
                     attached_boundary_id: c.attached_boundary_id,
+                    shading: None,
                 }];
                 &single_array[..]
             }
@@ -721,6 +740,15 @@ impl PV {
                     .map(ArrayType::from_str)
                     .transpose()?
                     .unwrap_or(ArrayType::OpenRack);
+                // Per-array override wins; otherwise the system-level
+                // fallback; otherwise unshaded.
+                let shading = spec
+                    .shading
+                    .as_ref()
+                    .or(c.shading.as_ref())
+                    .map(|config| config.resolve(orientation.tilt_deg, orientation.azimuth_deg))
+                    .transpose()?
+                    .unwrap_or_default();
                 let array = PvArray {
                     tilt_deg: orientation.tilt_deg,
                     azimuth_deg: orientation.azimuth_deg,
@@ -730,6 +758,7 @@ impl PV {
                     array_type,
                     surface_id: Some(orientation.surface_id),
                     sam_lut_path: spec.sam_lut_path.clone(),
+                    shading,
                 };
                 array.validate()?;
                 Ok(array)
@@ -876,16 +905,24 @@ impl PV {
             dc_ac_ratio = format_args!("{dc_ac_ratio:.2}"),
             "PV DC/AC ratio",
         );
-        if dc_ac_ratio < 1.0 {
-            tracing::warn!(
-                dc_ac_ratio = format_args!("{dc_ac_ratio:.2}"),
-                "PV inverter oversized relative to DC capacity; DC/AC ratio < 1.0",
-            );
-        } else if dc_ac_ratio > 1.5 {
-            tracing::warn!(
-                dc_ac_ratio = format_args!("{dc_ac_ratio:.2}"),
-                "PV DC/AC ratio > 1.5; aggressive clipping may occur during high-irradiance conditions",
-            );
+        // One structured init warning when the ratio sits inside the accepted
+        // window but outside the typical band; callers receive it through the
+        // drain_warnings channel (Dwelling::take_warnings /
+        // ResolvedModel::warnings). Ratios outside the accepted window are
+        // rejected by PvConfig::validate before init runs.
+        if dc_ac_ratio < PV_DC_AC_RATIO_WARN_LOW || dc_ac_ratio > PV_DC_AC_RATIO_WARN_HIGH {
+            let concern = if dc_ac_ratio < PV_DC_AC_RATIO_WARN_LOW {
+                "the inverter is oversized relative to DC capacity"
+            } else {
+                "aggressive clipping may occur during high-irradiance conditions"
+            };
+            self.warnings.push(Warning::new(
+                self.descriptor.name.as_str(),
+                format!(
+                    "PV DC/AC ratio {dc_ac_ratio:.2} is outside the typical band \
+                     [{PV_DC_AC_RATIO_WARN_LOW}, {PV_DC_AC_RATIO_WARN_HIGH}]: {concern}."
+                ),
+            ));
         }
 
         // Observer capture: record array breakdown and inverter sizing.
@@ -1094,12 +1131,9 @@ impl Equipment for PV {
             }
         }
 
-        // Compute shading factor from current solar position.
-        let shading_factor = self.shading_model.shading_factor(
-            env.weather.solar_altitude_deg,
-            env.weather.solar_azimuth_deg,
-            env.current_time.month(),
-        );
+        // The month and solar position drive every array's shading; each
+        // array resolves its own factors inside the loop below.
+        let month = env.current_time.month();
 
         // T-0108 invariant: when soiling is active, verify the soiling ratio
         // is plausible (in [0, 1], a typed error in every build). Combined
@@ -1119,6 +1153,7 @@ impl Equipment for PV {
         let mut total_irradiance_weighted = 0.0;
         let mut total_cell_temp_weighted = 0.0;
         let mut total_capacity_w = 0.0;
+        let mut total_shading_weighted = 0.0;
         let mut lut_nn_fallback = false;
         #[cfg(feature = "observe")]
         let (mut any_lut_path, mut total_dc_before_losses) = (false, 0.0);
@@ -1141,7 +1176,12 @@ impl Equipment for PV {
                     ))
                 })?;
 
-            let output = self.step_one_array(env, irr, array, soiling_ratio, shading_factor);
+            let factors = array.shading.factors(
+                env.weather.solar_altitude_deg,
+                env.weather.solar_azimuth_deg,
+                month,
+            );
+            let output = self.step_one_array(env, irr, array, soiling_ratio, factors);
             if output.interp_method == Some(InterpolationMethod::NearestNeighbor) {
                 lut_nn_fallback = true;
             }
@@ -1156,6 +1196,7 @@ impl Equipment for PV {
             total_ac_power_w += output.ac_power_w;
             total_irradiance_weighted += output.irradiance_w_m2 * array.capacity_w;
             total_cell_temp_weighted += output.cell_temp_c * array.capacity_w;
+            total_shading_weighted += output.effective_shading * array.capacity_w;
             total_capacity_w += array.capacity_w;
         }
 
@@ -1391,7 +1432,12 @@ impl Equipment for PV {
         self.telemetry
             .set(tk::INVERTER_CLIPPING_KW, inverter_clipping_w);
         self.telemetry.set(tk::SOILING_RATIO, soiling_ratio);
-        self.telemetry.set(tk::SHADING_FACTOR, shading_factor);
+        let mean_shading_factor = if total_capacity_w > 0.0 {
+            total_shading_weighted / total_capacity_w
+        } else {
+            1.0
+        };
+        self.telemetry.set(tk::SHADING_FACTOR, mean_shading_factor);
         self.telemetry.set(tk::Q_SOURCE, q_source);
         self.telemetry
             .set(tk::PV_LUT_INTERP_METHOD, f64::from(lut_nn_fallback));
@@ -1464,7 +1510,10 @@ impl Equipment for PV {
         //     trip latch, enter-service accumulation, frequency-droop
         //     latch) and the unconfigured layer's excursion counter and
         //     warn latch.
-        5
+        // v6: dropped the static shading model; shading is immutable init
+        //     configuration resolved per array, like the array list and the
+        //     1547 settings.
+        6
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -1477,7 +1526,6 @@ impl Equipment for PV {
                 power_factor: self.power_factor,
                 soiling_config: self.soiling_config.clone(),
                 soiling_state: self.soiling_state.clone(),
-                shading_model: self.shading_model.clone(),
                 q_setpoint_active: self.q_setpoint_active,
                 q_setpoint_source: self.q_setpoint_source,
                 der1547_state: self
@@ -1513,7 +1561,6 @@ impl Equipment for PV {
         self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
         self.soiling_config = decoded.soiling_config;
         self.soiling_state = decoded.soiling_state;
-        self.shading_model = decoded.shading_model;
         self.q_setpoint_active = decoded.q_setpoint_active;
         // Restore the source unconditionally, mirroring every other field:
         // load_state runs on already-live, already-stepped equipment
@@ -1722,7 +1769,7 @@ fn telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::ratio(
             tk::SHADING_FACTOR,
-            "PV shading factor (1.0 = unshaded, 0.0 = fully shaded)",
+            "Capacity-weighted POA shading factor (1.0 = unshaded, 0.0 = fully shaded)",
         ),
         TelemetryField::code_code(
             tk::PV_LUT_INTERP_METHOD,
@@ -1810,8 +1857,9 @@ mod tests {
         ArrayType, DEFAULT_GAMMA_PER_C, DEFAULT_INVERTER_EFFICIENCY, DEFAULT_NOCT_C,
         DEFAULT_POWER_FACTOR, DEFAULT_SYSTEM_LOSSES_FRACTION, Equipment, EquipmentConfig,
         ModuleType, NOCT_REFERENCE_IRRADIANCE_W_M2, NOCT_REFERENCE_TEMP_C, PV,
-        PVWATTS_SOILING_COMPONENT, PvArray, PvArraySpec, PvConfig, ResolvedZip,
-        cell_temperature_noct_wind, surface_id_for_orientation,
+        PVWATTS_SOILING_COMPONENT, PvArray, PvArraySpec, PvConfig, PvShadingConfig,
+        ResolvedShading, ResolvedZip, ShadingFactors, cell_temperature_noct_wind,
+        surface_id_for_orientation,
     };
     use crate::der1547::Der1547Settings;
 
@@ -1889,6 +1937,7 @@ mod tests {
             surface_resolution_deg: Some(5.0),
             sam_lut_path: None,
             soiling: None,
+            shading: None,
             arrays: None,
             der_1547: None,
         }
@@ -2861,6 +2910,7 @@ mod tests {
                         array_type: None,
                         sam_lut_path: None,
                         attached_boundary_id: None,
+                        shading: None,
                     },
                     PvArraySpec {
                         capacity_w: 2000.0,
@@ -2871,6 +2921,7 @@ mod tests {
                         array_type: None,
                         sam_lut_path: None,
                         attached_boundary_id: None,
+                        shading: None,
                     },
                 ]),
                 ..base_pv_typed_config()
@@ -2935,6 +2986,7 @@ mod tests {
                     array_type: None,
                     sam_lut_path: None,
                     attached_boundary_id: None,
+                    shading: None,
                 }]),
                 ..base_pv_typed_config()
             },
@@ -3143,6 +3195,7 @@ mod tests {
                 surface_resolution_deg: Some(5.0),
                 sam_lut_path: None,
                 soiling: None,
+                shading: None,
                 arrays: None,
                 der_1547: None,
             },
@@ -4012,6 +4065,182 @@ mod tests {
         );
     }
 
+    // --- DC/AC ratio init warnings ---
+
+    /// Builds and initializes a single- (or multi-) array PV with the given
+    /// DC capacity and inverter sizing, returning the drained init-warning
+    /// messages.
+    fn pv_init_warnings(
+        dc_w: f64,
+        inverter_capacity_w: Option<f64>,
+        arrays: Option<Vec<PvArraySpec>>,
+    ) -> Vec<String> {
+        let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let mut typed = base_pv_typed_config();
+        typed.capacity_w = dc_w;
+        typed.inverter_capacity_w = inverter_capacity_w;
+        typed.arrays = arrays;
+        let cfg = EquipmentConfig::from_typed("PV".to_string(), "PV".to_string(), typed).unwrap();
+        let env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            }],
+            20.0,
+        );
+        let mut pv = PV::new(cfg.clone());
+        pv.init(&cfg, &env).unwrap();
+        let mut drained = Vec::new();
+        pv.drain_warnings(&mut drained);
+        drained.into_iter().map(|w| w.message).collect()
+    }
+
+    fn microinverter_array(capacity_w: f64) -> PvArraySpec {
+        PvArraySpec {
+            capacity_w,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            module_type: None,
+            noct_c: Some(DEFAULT_NOCT_C),
+            array_type: None,
+            sam_lut_path: None,
+            attached_boundary_id: None,
+            shading: None,
+        }
+    }
+
+    #[test]
+    fn init_warns_once_for_ratios_below_the_typical_dc_ac_band() {
+        for (dc_w, ac_w, ratio) in [
+            (250.0, 1000.0, "0.25"),
+            (400.0, 800.0, "0.50"),
+            (400.0, 600.0, "0.67"),
+            (600.0, 800.0, "0.75"),
+        ] {
+            let warnings = pv_init_warnings(dc_w, Some(ac_w), None);
+            assert_eq!(
+                warnings.len(),
+                1,
+                "{dc_w} W DC / {ac_w} W AC must warn exactly once: {warnings:?}"
+            );
+            assert!(
+                warnings[0].contains(ratio),
+                "the warning must name the ratio: {}",
+                warnings[0]
+            );
+            assert!(
+                warnings[0].contains("oversized"),
+                "a ratio below the band must name the oversized-inverter concern: {}",
+                warnings[0]
+            );
+        }
+    }
+
+    #[test]
+    fn init_warns_once_at_the_din_vde_plugin_ceiling_ratio() {
+        // DIN VDE V 0126-95:2025-12 plug-in solar: 2,000 Wp / 800 VA.
+        let warnings = pv_init_warnings(2000.0, Some(800.0), None);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the 2.50 ceiling must warn exactly once: {warnings:?}"
+        );
+        assert!(warnings[0].contains("2.50"), "warning: {}", warnings[0]);
+        assert!(
+            warnings[0].contains("clipping"),
+            "a ratio above the band must name the clipping concern: {}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn init_warns_once_for_multi_array_total_dc_outside_the_typical_band() {
+        // Total DC = 600 W over two arrays against an 800 W inverter: 0.75.
+        let warnings = pv_init_warnings(
+            600.0,
+            Some(800.0),
+            Some(vec![microinverter_array(400.0), microinverter_array(200.0)]),
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the multi-array total ratio must warn exactly once: {warnings:?}"
+        );
+        assert!(warnings[0].contains("0.75"), "warning: {}", warnings[0]);
+    }
+
+    #[test]
+    fn init_emits_no_dc_ac_warning_within_the_typical_band() {
+        for (dc_w, ac_w) in [
+            (4000.0, 5000.0),
+            (5000.0, 5000.0),
+            (7500.0, 5000.0),
+            (10000.0, 5000.0),
+        ] {
+            let warnings = pv_init_warnings(dc_w, Some(ac_w), None);
+            assert!(
+                warnings.is_empty(),
+                "ratio {} sits in the typical band and must not warn: {warnings:?}",
+                dc_w / ac_w
+            );
+        }
+        // The summed arrays are exactly at the lower typical-band edge.
+        // The tolerated top-level mismatch sits just below it, so using that
+        // field instead of the array sum would emit a spurious warning.
+        let warnings = pv_init_warnings(
+            599.9995,
+            Some(750.0),
+            Some(vec![microinverter_array(400.0), microinverter_array(200.0)]),
+        );
+        assert!(
+            warnings.is_empty(),
+            "the multi-array 600 W / 750 W ratio must not warn: {warnings:?}"
+        );
+
+        // Omitted inverter_capacity_w defaults to the DC capacity (ratio 1.0).
+        let warnings = pv_init_warnings(5000.0, None, None);
+        assert!(
+            warnings.is_empty(),
+            "the 1:1 inverter default must not warn: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn window_edge_ratios_step_within_the_inverter_ceiling() {
+        // The window's edges are newly buildable, so their runtime half needs
+        // covering too: the 5 kW base array at full sun gives DC ~4.27 kW, so
+        // a 2 kW inverter is ratio 2.50 (clipping binds) and a 20 kW inverter
+        // is ratio 0.25 (nothing clips). Equipment telemetry is SI watts;
+        // `report.rs` converts to the channel's declared unit at write time.
+        for inv_cap_w in [2000.0, 20_000.0] {
+            let (mut pv, env) = make_inverter_pv(inv_cap_w);
+            let mut ports = PortSlots::default();
+            pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            let dc_w = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+            let ac_w = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+            let clipped_w = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+            assert!(
+                ac_w.is_finite() && ac_w >= 0.0 && ac_w <= inv_cap_w + 1e-6,
+                "a {inv_cap_w} W inverter must cap AC at its ceiling, got {ac_w} W"
+            );
+            assert!(
+                dc_w.is_finite() && clipped_w.is_finite() && clipped_w >= 0.0,
+                "a {inv_cap_w} W inverter: dc {dc_w} W, clipping {clipped_w} W"
+            );
+            // The clipped case accounts for the whole difference; the
+            // oversized case clips nothing and passes DC through.
+            let expected_ac = dc_w.min(inv_cap_w);
+            assert!(
+                (ac_w - expected_ac).abs() < 1e-6
+                    && (clipped_w - (dc_w - expected_ac)).abs() < 1e-6,
+                "a {inv_cap_w} W inverter: dc {dc_w} W, ac {ac_w} W, clipping {clipped_w} W"
+            );
+        }
+    }
+
     // --- Inverter model tests ---
 
     fn make_inverter_pv(inv_cap_w: f64) -> (PV, EnvironmentState) {
@@ -4309,7 +4538,7 @@ mod tests {
         cfg.system_losses_fraction = Some(0.0);
         // Large enough that neither active clipping nor the kVA limit binds
         // (S needed at pf 0.9 is ~5.6 kVA), small enough that the DC-to-AC
-        // ratio (5.0 / 6.0 ≈ 0.83) stays inside the validated [0.8, 2.0].
+        // ratio (5.0 / 6.0 ≈ 0.83) stays inside the accepted window.
         cfg.inverter_capacity_w = Some(6000.0);
         cfg.power_factor = Some(0.9);
         let cfg =
@@ -4701,31 +4930,70 @@ mod tests {
         );
     }
 
-    /// Verify that shading_model is properly saved and restored in checkpoints.
+    /// Shading is immutable init configuration: a shaded PV restored from a
+    /// v6 checkpoint after being reconstructed from the same typed config
+    /// keeps its shaded stepping, and the checkpoint carries no shading
+    /// state of its own.
     #[test]
-    fn checkpoint_round_trip_preserves_shading_model() {
-        use super::shading::ShadingModel;
-        let mut pv = PV::new(config_single());
-        pv.shading_model = ShadingModel::FixedLoss {
-            annual_fraction: 0.15,
-        };
+    fn checkpoint_round_trip_preserves_shaded_stepping() {
+        let mut cfg = base_pv_typed_config();
+        cfg.shading = Some(PvShadingConfig::Fixed {
+            annual_fraction: 0.5,
+        });
+        let config =
+            EquipmentConfig::from_typed("PV Shaded".to_string(), "PV".to_string(), cfg).unwrap();
+        let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 1_000.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            }],
+            25.0,
+        );
+
+        let mut pv = PV::new(config.clone());
+        pv.init(&config, &env).unwrap();
+        let mut ports = PortSlots::default();
+        pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        let expected_dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap_or(0.0);
 
         let state = pv.save_state().unwrap();
-        let mut restored = PV::new(config_single());
+        let mut restored = PV::new(config.clone());
+        restored.init(&config, &env).unwrap();
         restored.load_state(&state).unwrap();
+        let mut ports = PortSlots::default();
+        restored
+            .step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap();
 
-        match restored.shading_model {
-            ShadingModel::FixedLoss { annual_fraction } => {
-                approx_eq(annual_fraction, 0.15);
-            }
-            _ => panic!(
-                "expected FixedLoss shading model, got {:?}",
-                restored.shading_model
-            ),
-        }
+        assert_eq!(
+            restored
+                .telemetry()
+                .get(tk::DC_POWER_KW)
+                .unwrap_or(0.0)
+                .to_bits(),
+            expected_dc.to_bits(),
+            "a restored shaded PV must keep its shaded stepping"
+        );
+        approx_eq(
+            restored.telemetry().get(tk::SHADING_FACTOR).unwrap_or(0.0),
+            0.5,
+        );
+    }
 
-        // Verify state bytes are identical after round-trip
-        assert_eq!(state, restored.save_state().unwrap());
+    #[test]
+    fn checkpoint_version_is_six_and_v5_blobs_are_refused() {
+        assert_eq!(PV::checkpoint_version(), 6);
+        let mut pv = PV::new(config_single());
+        let mut blob = pv.save_state().expect("the state saves");
+        blob[..4].copy_from_slice(&5u32.to_le_bytes());
+        let err = pv.load_state(&blob).expect_err("a v5 blob is refused");
+        let msg = err.to_string();
+        assert!(msg.contains("blob=5"), "{msg}");
+        assert!(msg.contains("expected=6"), "{msg}");
     }
 
     /// Verify that shading_factor telemetry is present and reflects the model.
@@ -4752,6 +5020,9 @@ mod tests {
                 tilt_deg: Some(30.0),
                 azimuth_deg: Some(180.0),
                 surface_resolution_deg: Some(5.0),
+                shading: Some(PvShadingConfig::Fixed {
+                    annual_fraction: 0.20,
+                }),
                 ..base_pv_typed_config()
             },
         )
@@ -4759,9 +5030,6 @@ mod tests {
 
         let mut pv = PV::new(cfg.clone());
         pv.init(&cfg, &env).unwrap();
-        pv.shading_model = super::shading::ShadingModel::FixedLoss {
-            annual_fraction: 0.20,
-        };
 
         let mut ports = PortSlots::default();
         pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
@@ -5211,6 +5479,7 @@ mod tests {
             array_type: ArrayType::OpenRack,
             surface_id: Some(1),
             sam_lut_path: None,
+            shading: ResolvedShading::default(),
         };
 
         // At STC: irradiance=1000, temp=25, wind=1.0, losses=0, inv_eff=1.0
@@ -5809,7 +6078,8 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_a = pv_a.step_one_array(&env, irr_a, &pv_a.arrays[0], 1.0, 1.0);
+        let out_a =
+            pv_a.step_one_array(&env, irr_a, &pv_a.arrays[0], 1.0, ShadingFactors::UNSHADED);
         let dc_a = out_a.dc_power_w;
 
         // PV B: soiling active, system_losses = 0.14, effective = 0.12
@@ -5827,7 +6097,8 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_b = pv_b.step_one_array(&env, irr_b, &pv_b.arrays[0], 0.97, 1.0);
+        let out_b =
+            pv_b.step_one_array(&env, irr_b, &pv_b.arrays[0], 0.97, ShadingFactors::UNSHADED);
         let dc_b = out_b.dc_power_w;
 
         // Both should produce DC within a 2% relative tolerance: the layered
@@ -6020,8 +6291,13 @@ mod tests {
 
         // 10% soiling (ratio = 0.90), no shading.
         let soil_ratio = 0.90;
-        let shade_factor = 1.0;
-        let output = pv.step_one_array(&env, irr, &pv.arrays[0], soil_ratio, shade_factor);
+        let output = pv.step_one_array(
+            &env,
+            irr,
+            &pv.arrays[0],
+            soil_ratio,
+            ShadingFactors::UNSHADED,
+        );
 
         assert!(output.lut_path_active, "must use LUT path");
         let dc = output.dc_power_w;
@@ -6035,7 +6311,7 @@ mod tests {
         // T-0086 correction: dc_no_losses = ac_lut / 0.96 / 0.86.
         // dc_soiled = dc_no_losses * 0.90 * 1.0, dc_power_w = dc_soiled (losses=0).
         let dc_no_losses = ac_lut / sam_inv_eff / (1.0 - sam_losses);
-        let expected_dc = dc_no_losses * soil_ratio * shade_factor;
+        let expected_dc = dc_no_losses * soil_ratio;
         approx_eq(dc, expected_dc);
 
         // invariant: dc_power_w reflects DC-side soiling.
@@ -6082,7 +6358,6 @@ mod tests {
         let sam_inv_eff = 0.96;
         let ambient_c = 25.0;
         let soil_ratio = 0.85;
-        let shade_factor = 1.0;
 
         // --- Non-LUT (PVWatts) path ---
         let mut pv_no_lut_cfg = base_pv_typed_config();
@@ -6118,8 +6393,13 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_no_lut =
-            pv_no_lut.step_one_array(&env, irr, &pv_no_lut.arrays[0], soil_ratio, shade_factor);
+        let out_no_lut = pv_no_lut.step_one_array(
+            &env,
+            irr,
+            &pv_no_lut.arrays[0],
+            soil_ratio,
+            ShadingFactors::UNSHADED,
+        );
         let ac_no_lut = out_no_lut.ac_power_w;
         let dc_no_lut = out_no_lut.dc_power_w;
 
@@ -6184,7 +6464,7 @@ mod tests {
             irr_lut,
             &pv_lut.arrays[0],
             soil_ratio,
-            shade_factor,
+            ShadingFactors::UNSHADED,
         );
         let ac_lut_path = out_lut.ac_power_w;
         let dc_lut_path = out_lut.dc_power_w;
@@ -6315,5 +6595,473 @@ mod tests {
     fn dbg_inv() {
         let _r = make_inverter_pv(4000.0);
         eprintln!("DBG ok");
+    }
+
+    // -- Typed shading runtime behavior. --
+
+    /// A horizon obstruction below the configured elevation blocks the direct
+    /// beam without zeroing the sky-diffuse and ground-reflected irradiance.
+    #[test]
+    fn horizon_shading_blocks_beam_without_zeroing_diffuse() {
+        let sid = surface_id_for_orientation(90.0, 180.0, 5.0).unwrap();
+        let surface = |direct_w_m2: f64| SurfaceIrradiance {
+            surface_id: sid,
+            direct_w_m2,
+            diffuse_w_m2: 120.0,
+            reflected_w_m2: 40.0,
+            angle_of_incidence_rad: 1.4,
+        };
+        let shading = PvShadingConfig::Horizon {
+            points: vec![(180.0, 30.0)],
+            sky_view_factor: None,
+            ground_view_factor: None,
+        };
+        let shaded_config = EquipmentConfig::from_typed(
+            "PV Vertical Shaded".to_string(),
+            "PV".to_string(),
+            PvConfig {
+                capacity_w: 400.0,
+                tilt_deg: Some(90.0),
+                azimuth_deg: Some(180.0),
+                shading: Some(shading.clone()),
+                ..base_pv_typed_config()
+            },
+        )
+        .unwrap();
+        let unshaded_config = EquipmentConfig::from_typed(
+            "PV Vertical Unshaded".to_string(),
+            "PV".to_string(),
+            PvConfig {
+                capacity_w: 400.0,
+                tilt_deg: Some(90.0),
+                azimuth_deg: Some(180.0),
+                ..base_pv_typed_config()
+            },
+        )
+        .unwrap();
+
+        // The sun sits below the 30 degree horizon at azimuth 180.
+        let sun_below_horizon = |direct_w_m2: f64| {
+            let mut env = env_with_surfaces(vec![surface(direct_w_m2)], 20.0);
+            env.weather.solar_altitude_deg = 10.0;
+            env.weather.solar_azimuth_deg = 180.0;
+            env
+        };
+        let step_ac = |config: &EquipmentConfig, env: &EnvironmentState| {
+            let mut pv = PV::new(config.clone());
+            pv.init(config, env).unwrap();
+            let mut ports = PortSlots::default();
+            pv.step(env, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                pv.telemetry().get(tk::AC_POWER_KW).unwrap_or(0.0),
+                pv.telemetry().get(tk::IRRADIANCE_W_M2).unwrap_or(0.0),
+            )
+        };
+
+        let env = sun_below_horizon(500.0);
+        let (shaded_ac, shaded_irradiance) = step_ac(&shaded_config, &env);
+        let (unshaded_ac, _) = step_ac(&unshaded_config, &env);
+        let (zero_direct_ac, zero_direct_irradiance) =
+            step_ac(&shaded_config, &sun_below_horizon(0.0));
+
+        assert!(
+            shaded_ac > 0.0,
+            "diffuse plus ground-reflected irradiance must still yield power"
+        );
+        assert!(
+            shaded_ac < unshaded_ac,
+            "a blocked beam must lower output against the unshaded control"
+        );
+        // The blocked beam contributes exactly nothing: the same shaded array
+        // with zero direct irradiance produces identical irradiance and power.
+        assert_eq!(
+            shaded_irradiance.to_bits(),
+            zero_direct_irradiance.to_bits(),
+            "a blocked beam must contribute exactly zero irradiance"
+        );
+        approx_eq(shaded_ac, zero_direct_ac);
+    }
+
+    #[test]
+    fn geometric_view_factor_overrides_scale_their_own_components() {
+        let sid = surface_id_for_orientation(90.0, 180.0, 5.0).unwrap();
+        let mut env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 500.0,
+                diffuse_w_m2: 120.0,
+                reflected_w_m2: 40.0,
+                angle_of_incidence_rad: 1.4,
+            }],
+            20.0,
+        );
+        env.weather.solar_altitude_deg = 10.0;
+        env.weather.solar_azimuth_deg = 180.0;
+        let cfg = EquipmentConfig::from_typed(
+            "PV View Factors".to_string(),
+            "PV".to_string(),
+            PvConfig {
+                capacity_w: 400.0,
+                tilt_deg: Some(90.0),
+                azimuth_deg: Some(180.0),
+                shading: Some(PvShadingConfig::Horizon {
+                    points: vec![(180.0, 30.0)],
+                    sky_view_factor: Some(0.5),
+                    ground_view_factor: Some(0.25),
+                }),
+                ..base_pv_typed_config()
+            },
+        )
+        .unwrap();
+        let mut pv = PV::new(cfg.clone());
+        pv.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots::default();
+        pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        assert_eq!(
+            pv.telemetry().get(tk::IRRADIANCE_W_M2),
+            Some(120.0 * 0.5 + 40.0 * 0.25),
+            "the blocked beam contributes nothing and each view factor scales only its component"
+        );
+        assert!(pv.telemetry().get(tk::AC_POWER_KW).unwrap_or(0.0) > 0.0);
+    }
+
+    /// Lumped `Fixed`/`Monthly` shading on the non-LUT PVWatts path matches
+    /// direct scalar multiplication by `1.0 - fraction`, with no POA-weighted
+    /// division drift.
+    #[test]
+    fn lumped_shading_matches_direct_scalar_scaling_on_the_non_lut_path() {
+        let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let fraction = 0.15;
+        let (direct_w_m2, diffuse_w_m2, reflected_w_m2) = (700.0, 130.0, 40.0);
+        let env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2,
+                diffuse_w_m2,
+                reflected_w_m2,
+                angle_of_incidence_rad: 0.0,
+            }],
+            25.0,
+        );
+
+        for shading in [
+            PvShadingConfig::Fixed {
+                annual_fraction: fraction,
+            },
+            PvShadingConfig::Monthly {
+                fractions: [fraction; 12],
+            },
+        ] {
+            let cfg = EquipmentConfig::from_typed(
+                "PV NonLUT Lumped Shading".to_string(),
+                "PV".to_string(),
+                PvConfig {
+                    shading: Some(shading.clone()),
+                    ..base_pv_typed_config()
+                },
+            )
+            .unwrap();
+            let mut pv = PV::new(cfg.clone());
+            pv.init(&cfg, &env).unwrap();
+            let mut ports = PortSlots::default();
+            pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+            // The irradiance is the summed POA times exactly `1.0 - fraction`.
+            let expected_irradiance =
+                (direct_w_m2 + diffuse_w_m2 + reflected_w_m2).max(0.0) * 1.0 * (1.0 - fraction);
+            let (expected_dc, expected_ac) = super::compute_direct_power(
+                &pv.arrays[0],
+                expected_irradiance,
+                env.weather.outdoor_temp_c,
+                env.weather.wind_speed_m_s,
+                pv.effective_system_losses_fraction,
+                pv.inverter_efficiency,
+            );
+            assert_eq!(
+                pv.telemetry()
+                    .get(tk::IRRADIANCE_W_M2)
+                    .unwrap_or(0.0)
+                    .to_bits(),
+                expected_irradiance.to_bits(),
+                "{shading:?} must scale the summed POA by the exact scalar factor"
+            );
+            assert_eq!(
+                pv.telemetry().get(tk::DC_POWER_KW).unwrap_or(0.0).to_bits(),
+                expected_dc.to_bits(),
+                "{shading:?} must produce the directly scaled DC power"
+            );
+            assert_eq!(
+                pv.telemetry().get(tk::AC_POWER_KW).unwrap_or(0.0).to_bits(),
+                expected_ac.to_bits(),
+                "{shading:?} must produce the directly scaled AC power"
+            );
+        }
+    }
+
+    /// Lumped `Fixed`/`Monthly` shading scales the SAM LUT's recovered DC by
+    /// the exact scalar factor, with no POA-weighted division drift.
+    #[test]
+    fn lumped_shading_scales_sam_lut_dc_by_the_exact_scalar_factor() {
+        let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let fraction = 0.15;
+        let sam_inv_eff = 0.96;
+        let sam_losses = 0.14;
+        let (_dir, path) = temp_lut_path("pv_lut_lumped_shading", "parquet");
+        write_pv_lut_parquet_with_meta(&path, 3.0, sam_inv_eff, sam_losses);
+
+        for shading in [
+            PvShadingConfig::Fixed {
+                annual_fraction: fraction,
+            },
+            PvShadingConfig::Monthly {
+                fractions: [fraction; 12],
+            },
+        ] {
+            let mut env = env_with_surfaces(
+                vec![SurfaceIrradiance {
+                    surface_id: sid,
+                    direct_w_m2: 900.0,
+                    diffuse_w_m2: 100.0,
+                    reflected_w_m2: 20.0,
+                    angle_of_incidence_rad: 0.0,
+                }],
+                25.0,
+            );
+            env.weather.solar_altitude_deg = 60.0;
+            env.weather.solar_azimuth_deg = 180.0;
+
+            let cfg = EquipmentConfig::from_typed(
+                "PV LUT Lumped Shading".to_string(),
+                "PV".to_string(),
+                PvConfig {
+                    sam_lut_path: Some(path.to_string_lossy().into_owned()),
+                    shading: Some(shading.clone()),
+                    ..base_pv_typed_config()
+                },
+            )
+            .unwrap();
+            let mut pv = PV::new(cfg.clone());
+            pv.init(&cfg, &env).unwrap();
+            let mut ports = PortSlots::default();
+            pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap_or(0.0);
+
+            let lut = pv.luts_by_surface.get(&sid).expect("the LUT loads");
+            let (raw_lut_ac_w, _) = lut.interpolate(30.0, 180.0, 0.0, 0.0, 0.0, 25.0);
+            let dc_no_losses = raw_lut_ac_w.max(0.0) / sam_inv_eff / (1.0 - sam_losses).max(1e-9);
+            // The recovered DC is scaled by exactly `1.0 - fraction`, never a
+            // POA-weighted ratio.
+            let expected_dc =
+                dc_no_losses * 1.0 * (1.0 - fraction) * (1.0 - pv.effective_system_losses_fraction);
+            assert_eq!(
+                dc.to_bits(),
+                expected_dc.to_bits(),
+                "{shading:?} must scale the recovered SAM LUT DC by the exact scalar factor"
+            );
+        }
+    }
+
+    /// Geometric shading (`Obstruction` and `Horizon`) scales the SAM LUT's
+    /// recovered DC by `soiling_ratio * effective_poa_factor`.
+    #[test]
+    fn geometric_shading_scales_sam_lut_dc_by_effective_poa() {
+        let sid = surface_id_for_orientation(90.0, 180.0, 5.0).unwrap();
+        let sam_inv_eff = 0.96;
+        let sam_losses = 0.14;
+        let (_dir, path) = temp_lut_path("pv_lut_geometric_shading", "parquet");
+        write_pv_lut_parquet_with_meta(&path, 3.0, sam_inv_eff, sam_losses);
+
+        for shading in [
+            PvShadingConfig::Obstruction {
+                azimuth_deg: 180.0,
+                elevation_deg: 30.0,
+                width_deg: 180.0,
+                sky_view_factor: None,
+                ground_view_factor: None,
+            },
+            PvShadingConfig::Horizon {
+                points: vec![(180.0, 30.0)],
+                sky_view_factor: None,
+                ground_view_factor: None,
+            },
+        ] {
+            let mut env = env_with_surfaces(
+                vec![SurfaceIrradiance {
+                    surface_id: sid,
+                    direct_w_m2: 900.0,
+                    diffuse_w_m2: 100.0,
+                    reflected_w_m2: 20.0,
+                    angle_of_incidence_rad: 0.0,
+                }],
+                25.0,
+            );
+            env.weather.solar_altitude_deg = 10.0;
+            env.weather.solar_azimuth_deg = 180.0;
+
+            let cfg = EquipmentConfig::from_typed(
+                "PV LUT Geometric Shading".to_string(),
+                "PV".to_string(),
+                PvConfig {
+                    capacity_w: 400.0,
+                    tilt_deg: Some(90.0),
+                    azimuth_deg: Some(180.0),
+                    sam_lut_path: Some(path.to_string_lossy().into_owned()),
+                    shading: Some(shading.clone()),
+                    ..base_pv_typed_config()
+                },
+            )
+            .unwrap();
+            let mut pv = PV::new(cfg.clone());
+            pv.init(&cfg, &env).unwrap();
+            let mut ports = PortSlots::default();
+            pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap_or(0.0);
+
+            let factors = pv.arrays[0].shading.factors(10.0, 180.0, 6);
+            let effective = factors.effective_poa_factor(900.0, 100.0, 20.0);
+            let lut = pv.luts_by_surface.get(&sid).expect("the LUT loads");
+            let (raw_lut_ac_w, _) = lut.interpolate(30.0, 180.0, 0.0, 0.0, 0.0, 25.0);
+            let dc_no_losses = raw_lut_ac_w.max(0.0) / sam_inv_eff / (1.0 - sam_losses).max(1e-9);
+            let expected_dc =
+                dc_no_losses * 1.0 * effective * (1.0 - pv.effective_system_losses_fraction);
+            assert_eq!(
+                dc.to_bits(),
+                expected_dc.to_bits(),
+                "{shading:?} must scale the recovered SAM LUT DC by the effective POA factor"
+            );
+        }
+    }
+
+    /// Multi-array shading: a per-array override wins, an absent block
+    /// inherits the system-level fallback, and an explicit `model: none`
+    /// opts out. `tk::SHADING_FACTOR` is the capacity-weighted mean.
+    #[test]
+    fn multi_array_shading_inherits_and_honors_opt_out() {
+        let sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 700.0,
+                diffuse_w_m2: 100.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            }],
+            25.0,
+        );
+        let array_spec = |capacity_w: f64, shading: Option<PvShadingConfig>| PvArraySpec {
+            capacity_w,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            module_type: None,
+            noct_c: Some(DEFAULT_NOCT_C),
+            array_type: None,
+            sam_lut_path: None,
+            attached_boundary_id: None,
+            shading,
+        };
+        let build = |array0: Option<PvShadingConfig>,
+                     array1: Option<PvShadingConfig>,
+                     system: Option<PvShadingConfig>| {
+            EquipmentConfig::from_typed(
+                "PV Multi Shading".to_string(),
+                "PV".to_string(),
+                PvConfig {
+                    capacity_w: 4000.0,
+                    arrays: Some(vec![array_spec(3000.0, array0), array_spec(1000.0, array1)]),
+                    shading: system,
+                    ..base_pv_typed_config()
+                },
+            )
+            .unwrap()
+        };
+        let shaded_step = |config: &EquipmentConfig| {
+            let mut pv = PV::new(config.clone());
+            pv.init(config, &env).unwrap();
+            let mut ports = PortSlots::default();
+            pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                pv.telemetry().get(tk::SHADING_FACTOR).unwrap_or(0.0),
+                pv.telemetry().get(tk::AC_POWER_KW).unwrap_or(0.0),
+            )
+        };
+
+        let half = || {
+            Some(PvShadingConfig::Fixed {
+                annual_fraction: 0.5,
+            })
+        };
+        let opt_out = || Some(PvShadingConfig::None {});
+
+        // array0 inherits 0.5, array1 opts out: (3000*0.5 + 1000*1.0) / 4000.
+        let (mixed, mixed_ac) = shaded_step(&build(None, opt_out(), half()));
+        approx_eq(mixed, 0.625);
+        // Both arrays inherit 0.5.
+        let (all_shaded, all_shaded_ac) = shaded_step(&build(None, None, half()));
+        approx_eq(all_shaded, 0.5);
+        // No system fallback, array1 opts out: both unshaded.
+        let (unshaded, unshaded_ac) = shaded_step(&build(None, opt_out(), None));
+        approx_eq(unshaded, 1.0);
+        // array0 overrides to 0.2, array1 inherits 0.5:
+        // (3000*0.8 + 1000*0.5) / 4000.
+        let (overridden, overridden_ac) = shaded_step(&build(
+            Some(PvShadingConfig::Fixed {
+                annual_fraction: 0.2,
+            }),
+            None,
+            half(),
+        ));
+        approx_eq(overridden, 0.725);
+
+        assert!(unshaded > overridden && overridden > mixed && mixed > all_shaded);
+        // The capacity-weighted factor tracks the stepped generation.
+        assert!(
+            unshaded_ac > overridden_ac && overridden_ac > mixed_ac && mixed_ac > all_shaded_ac
+        );
+    }
+
+    /// `PV::step` performs zero heap allocations with geometric shading
+    /// active. The crate's test build installs the workspace counting
+    /// allocator, so the delta between two reads is the exact allocation
+    /// count of the steps between them.
+    #[test]
+    fn stepping_a_shaded_pv_allocates_nothing() {
+        let sid = surface_id_for_orientation(90.0, 180.0, 5.0).unwrap();
+        let env = env_with_surfaces(
+            vec![SurfaceIrradiance {
+                surface_id: sid,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 120.0,
+                reflected_w_m2: 40.0,
+                angle_of_incidence_rad: 1.4,
+            }],
+            20.0,
+        );
+        let cfg = EquipmentConfig::from_typed(
+            "PV Alloc".to_string(),
+            "PV".to_string(),
+            PvConfig {
+                capacity_w: 400.0,
+                tilt_deg: Some(90.0),
+                azimuth_deg: Some(180.0),
+                shading: Some(PvShadingConfig::Horizon {
+                    points: vec![(180.0, 30.0)],
+                    sky_view_factor: None,
+                    ground_view_factor: None,
+                }),
+                ..base_pv_typed_config()
+            },
+        )
+        .unwrap();
+        let mut pv = PV::new(cfg.clone());
+        pv.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots::default();
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test build installs the counting allocator");
+        pv.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test build installs the counting allocator");
+        assert_eq!(after, before, "PV::step must not allocate");
     }
 }

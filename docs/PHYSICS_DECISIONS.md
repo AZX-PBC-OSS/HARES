@@ -1918,16 +1918,18 @@ the operator bounds only (the temperature capability and the LUT are
 invisible to them), so the caller re-clamps the layered reference with
 `clamp_power`, the same function that bounds the model's own target.
 
-The checkpoint answer: the PV, Battery and EV formats move to v5, v4 and
+The checkpoint answer: the PV, Battery and EV formats moved to v5, v4 and
 v10 with the layer's state added, so a pre-1547 save (v4, v3, v9) is
 refused with the typed version-mismatch error rather than migrated or
 re-derived; a save taken mid-disturbance restores the exact 1547 state,
 the accumulator's window position included, into the controller the
-configuration built before the load. Only the layer's own state rides
-the checkpoint: the availability and floor inputs are per-step caller
-values (stateless), so nothing of a capability cap is carried, and a
-restored step recomposes them from its own weather, dispatch and limits
-as the live twin does.
+configuration built before the load. PV is now v6: shading is immutable
+typed configuration resolved during initialization, not checkpointed
+state, and v5 blobs are rejected by the same version gate. Only the
+layer's own state rides the checkpoint: the availability and floor inputs
+are per-step caller values (stateless), so nothing of a capability cap is
+carried, and a restored step recomposes them from its own weather,
+dispatch and limits as the live twin does.
 
 The layer's scope per DER class: the PV's inverter is governed at every
 step (a de-energized bus is the extreme under-voltage: the trip it

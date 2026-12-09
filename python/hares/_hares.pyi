@@ -1378,6 +1378,10 @@ class PV:
     def sam_lut_path(self) -> str | None: ...
     @property
     def soiling(self) -> PvSoilingConfig | None: ...
+    @property
+    def inverter_capacity_w(self) -> float | None: ...
+    @property
+    def shading(self) -> dict[str, Any] | None: ...
     def __init__(
         self,
         name: str,
@@ -1387,6 +1391,8 @@ class PV:
         azimuth: float,
         sam_lut_path: str | None = ...,
         soiling: PvSoilingConfig | None = ...,
+        inverter_capacity_w: float | None = None,
+        shading: dict[str, Any] | None = None,
         der_1547: dict[str, Any] | None = ...,
     ) -> None: ...
     def __repr__(self) -> str: ...
@@ -2418,7 +2424,7 @@ def size_pv_system(
     usable: UsableRoofArea,
     *,
     target_w: float,
-    min_w: float = 2000.0,
+    min_w: float = 0.0,
     max_w: float = 14000.0,
     system_losses: float | None = None,
     panel_watts: int | None = None,
@@ -3688,10 +3694,17 @@ class Dwelling:
         self,
         *,
         target_w: float,
-        min_w: float = ...,
+        min_w: float = 0.0,
         max_w: float = ...,
+        diffuse_fraction: float | None = ...,
+        panel_watts: int | None = ...,
+        panel_area_m2: float | None = ...,
+        system_losses: float | None = ...,
+        inverter_ac_w: float | None = ...,
+        max_dc_ac_ratio: float | None = ...,
         main_panel_ampacity: int | None = ...,
         main_breaker_ampacity: int | None = ...,
+        roof_shape: RoofShape | None = ...,
     ) -> PvSizingResult: ...
     def set_electric_tariff(
         self,
