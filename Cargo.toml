@@ -90,6 +90,7 @@ numpy = "0.30"
 # from_bytes_crc, which need nothing beyond `alloc` + `use-crc`.
 postcard = { version = "1", default-features = false, features = ["alloc", "use-crc"] }
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
+rustc-hash = "2"
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 sha2 = "0.11"

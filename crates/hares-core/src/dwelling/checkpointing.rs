@@ -135,7 +135,7 @@ impl Dwelling {
             },
             warnings: self.warnings.snapshot(),
         };
-        checkpoint.validate_telemetry_for_json()?;
+        checkpoint.validate_for_json()?;
         Ok(checkpoint)
     }
 
@@ -285,11 +285,14 @@ impl Dwelling {
     /// `DwellingBlueprint::build()` and already initialized via
     /// `Equipment::init()`. The tariff evaluator's state is not restored
     /// either (the clock resets to step 0; the segment attaches its own
-    /// tariff as assembly does). The checkpoint is validated before anything
-    /// changes, so on error the dwelling is left as it was. The segment
-    /// re-runs its steps from the start, so a finished run's recorded
-    /// result is cleared with the rest of the run's state: the segment's
-    /// own `finish()` finalises the re-run.
+    /// tariff as assembly does). The checkpoint and recorder lifecycle
+    /// constraints are validated before anything changes, so on error the
+    /// dwelling is left as it was. The segment re-runs its steps from the
+    /// start, so a finished or started run's recorded result, `Memory`
+    /// recorders, and metrics accumulator are reset cleanly for the rerun
+    /// (already-started or published file/callback recorders fail closed
+    /// without mutating dwelling state): the segment's own `finish()`
+    /// finalises the re-run.
     ///
     /// Refused on a run that ended part way through a step: its equipment
     /// is half-stepped and this restore keeps it (`load_checkpoint` resumes
@@ -307,10 +310,36 @@ impl Dwelling {
             )));
         }
         self.validate_building_state(cp)?;
+        for (recorder, spec) in self.recorders.iter().zip(self.reports.iter()) {
+            recorder.validate_reset_for_rerun().map_err(|err| {
+                HaresError::Io(format!(
+                    "restore_building_state: report '{}': {err}",
+                    spec.name
+                ))
+            })?;
+        }
+        let fresh_metrics = if self.sim_config.metrics
+            && (self.run_result.is_some() || self.clock.current_step() > 0)
+        {
+            self.build_metrics_calculator(&self.roster.union_schema, &self.roster.catalogue)?
+        } else {
+            None
+        };
         self.apply_building_state(cp)?;
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
         self.snapshot_equipment_state();
+        for (recorder, spec) in self.recorders.iter_mut().zip(self.reports.iter()) {
+            recorder.reset_for_rerun().map_err(|err| {
+                HaresError::Io(format!(
+                    "restore_building_state: report '{}': {err}",
+                    spec.name
+                ))
+            })?;
+        }
+        if let Some(calculator) = fresh_metrics {
+            self.metrics_calculator = Some(calculator);
+        }
         self.run_result = None;
         self.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);
         Ok(())

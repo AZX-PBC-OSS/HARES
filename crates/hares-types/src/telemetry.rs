@@ -3,10 +3,12 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use hashbrown::HashTable;
+use rustc_hash::FxHasher;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeTupleStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -164,26 +166,11 @@ impl TelemetrySlotCache {
     }
 }
 
-/// FxHash64 of the key's bytes, finalised by SplitMix64.
-///
-/// The accumulator is the standard FxHash multiply-rotate-xor over 64-bit
-/// words; SplitMix64 avalanches it so the low bits used for the table index
-/// depend on every input byte. The hash is deterministic across runs (no
-/// per-process seed).
+/// Deterministic FxHash of the key's bytes via `rustc_hash::FxHasher`.
 fn hash_key(key: &str) -> u64 {
-    const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-    let mut hash: u64 = 0;
-    for chunk in key.as_bytes().chunks(8) {
-        let mut word = 0u64;
-        for (byte_index, &byte) in chunk.iter().enumerate() {
-            word |= u64::from(byte) << (8 * byte_index);
-        }
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
-    }
-    let mut z = hash.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+    let mut hasher = FxHasher::default();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl TelemetrySchema {

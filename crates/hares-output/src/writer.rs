@@ -69,6 +69,13 @@ pub enum OutputError {
     /// the rows, or the batch count disagrees with the flushed shape.
     #[error("report rows snapshot: {0}")]
     Snapshot(String),
+    /// A non-memory recorder that already recorded rows, opened a backend, or
+    /// closed/published cannot be reset for a rerun.
+    #[error(
+        "cannot reset {destination} for rerun: the recorder has already started or published \
+         output; build a fresh dwelling or use a memory report to rerun"
+    )]
+    CannotReset { destination: String },
 }
 
 /// Whether a `hard_link` failure means this filesystem cannot complete a
@@ -218,6 +225,11 @@ impl StreamingRecorder {
     /// or not smaller than the chunk size, a batch count that disagrees
     /// with the flushed shape, or a null in a non-nullable column.
     pub fn validate_rows(&self, snapshot: &ReportRowsSnapshot) -> Result<(), OutputError> {
+        if !self.is_memory() {
+            return Err(OutputError::Snapshot(
+                "cannot restore rows into a non-memory recorder".to_string(),
+            ));
+        }
         if snapshot.chunk_size != self.chunk_size {
             return Err(OutputError::Snapshot(format!(
                 "the report was written with chunk size {}, this run uses {}",
@@ -350,8 +362,84 @@ impl StreamingRecorder {
             self.append_row(timestamp, values, RowValidity::Slice(valid))?;
         }
         self.batches_built = snapshot.batches_built;
-        self.closed = false;
+        self.reopen_memory();
         Ok(())
+    }
+
+    /// Validates whether this recorder can be reset for a fresh rerun without
+    /// changing any recorder state.
+    ///
+    /// A `Memory` recorder can always be reset. A file-backed (`Parquet`/`Csv`)
+    /// or `Callback` recorder is accepted only while still unused (unclosed,
+    /// unpublished, zero rows recorded, and no open backend); once started or
+    /// closed, resetting it would discard streamed output or reopen a published
+    /// destination.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError::CannotReset`] when a non-memory recorder has already
+    /// recorded rows, opened a backend, closed, or published.
+    pub fn validate_reset_for_rerun(&self) -> Result<(), OutputError> {
+        if !self.is_memory()
+            && (self.closed || self.published || self.total_rows > 0 || self.backend.is_some())
+        {
+            return Err(OutputError::CannotReset {
+                destination: match &self.destination {
+                    Destination::Parquet { path, .. } | Destination::Csv { path, .. } => {
+                        format!("file '{}'", path.display())
+                    }
+                    Destination::Callback => "callback destination".to_string(),
+                    Destination::Memory => unreachable!("checked !self.is_memory() above"),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// Resets a recorder for a fresh rerun, clearing retained batches and
+    /// buffered rows and reopening a closed `Memory` recorder with buffers
+    /// pre-sized to `chunk_size`.
+    ///
+    /// An already-unused recorder (including a fresh file or callback recorder
+    /// before any rows are recorded) is left untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError::CannotReset`] when [`Self::validate_reset_for_rerun`]
+    /// refuses the reset. Validation finishes before any state changes.
+    pub fn reset_for_rerun(&mut self) -> Result<(), OutputError> {
+        self.validate_reset_for_rerun()?;
+        if !self.is_memory() {
+            return Ok(());
+        }
+        if self.total_rows == 0
+            && self.flushed_batches.is_empty()
+            && !self.closed
+            && !self.published
+            && self.timestamp_buf.is_empty()
+        {
+            return Ok(());
+        }
+        self.flushed_batches.clear();
+        self.timestamp_buf = Vec::with_capacity(self.chunk_size);
+        for buf in &mut self.value_bufs {
+            *buf = Vec::with_capacity(self.chunk_size);
+        }
+        for builder in &mut self.null_builders {
+            *builder = NullBufferBuilder::new(self.chunk_size);
+        }
+        self.total_rows = 0;
+        self.batches_built = 0;
+        self.reopen_memory();
+        Ok(())
+    }
+
+    /// Reopens a `Memory` recorder after close so subsequent pushes flush into
+    /// batches again. Callers must enforce `self.is_memory()` first.
+    fn reopen_memory(&mut self) {
+        debug_assert!(self.is_memory(), "only Memory recorders can be reopened");
+        self.closed = false;
+        self.published = false;
     }
 }
 
@@ -397,7 +485,8 @@ pub struct StreamingRecorder {
     /// Whether the recorder's outputs are published (the final flush and
     /// close has run). After this, rows pushed post-close remain buffered and
     /// no further batches are built, written to file, or delivered to the
-    /// callback until `restore_rows` reopens the recorder.
+    /// callback until `restore_rows` or `reset_for_rerun` reopens a `Memory`
+    /// recorder.
     closed: bool,
 }
 
@@ -2335,6 +2424,120 @@ mod tests {
                 (2_000, vec![5.0f64.to_bits(), 6.0f64.to_bits()]),
                 (3_000, vec![7.0f64.to_bits(), 8.0f64.to_bits()]),
             ]
+        );
+    }
+
+    /// Resetting a closed `Memory` recorder clears stale batches and counts,
+    /// re-sizes buffers to `chunk_size`, and lets a rerun flush only its own
+    /// rows cleanly.
+    #[test]
+    fn reset_for_rerun_reopens_closed_memory_recorder_with_fresh_buffers() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 2);
+        recorder.push_row(0, &[1.0, 2.0], &[true, true]).unwrap();
+        recorder
+            .push_row(1_000, &[3.0, 4.0], &[true, true])
+            .unwrap();
+        recorder
+            .push_row(2_000, &[5.0, 6.0], &[true, true])
+            .unwrap();
+        recorder.flush_and_close().unwrap();
+        assert_eq!(recorder.total_rows(), 3);
+        assert_eq!(recorder.batches_built(), 2);
+        assert_eq!(recorder.flushed_batches().len(), 2);
+
+        recorder.reset_for_rerun().expect("memory recorder resets");
+        assert_eq!(recorder.total_rows(), 0);
+        assert_eq!(recorder.buffered_rows(), 0);
+        assert_eq!(recorder.batches_built(), 0);
+        assert!(recorder.flushed_batches().is_empty());
+        assert_eq!(recorder.timestamp_buf.capacity(), 2);
+        assert!(recorder.value_bufs.iter().all(|buf| buf.capacity() == 2));
+
+        recorder
+            .push_row(10_000, &[7.0, 8.0], &[true, true])
+            .unwrap();
+        recorder
+            .push_row(11_000, &[9.0, 10.0], &[true, true])
+            .unwrap();
+        recorder
+            .push_row(12_000, &[11.0, 12.0], &[true, true])
+            .unwrap();
+        recorder.flush_and_close().unwrap();
+
+        assert_eq!(recorder.total_rows(), 3);
+        assert_eq!(recorder.batches_built(), 2);
+        assert_eq!(recorder.flushed_batches().len(), 2);
+        assert_eq!(
+            rows_of(recorder.flushed_batches()),
+            vec![
+                (10_000, vec![7.0f64.to_bits(), 8.0f64.to_bits()]),
+                (11_000, vec![9.0f64.to_bits(), 10.0f64.to_bits()]),
+                (12_000, vec![11.0f64.to_bits(), 12.0f64.to_bits()]),
+            ]
+        );
+    }
+
+    /// Unused file-backed recorders accept `reset_for_rerun` (prior-segment
+    /// restore before step 0), while started or closed file-backed recorders
+    /// fail closed without mutating state.
+    #[test]
+    fn reset_for_rerun_accepts_unused_file_recorder_and_refuses_started_or_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.parquet");
+        let mut recorder = recorder_at(test_schema(), &path, 2);
+
+        // Fresh, unused file recorder passes validation and stays ready.
+        recorder
+            .reset_for_rerun()
+            .expect("unused file recorder accepts reset");
+
+        // Once a row is recorded, reset fails closed before any mutation.
+        recorder.push_row(0, &[1.0, 2.0], &[true, true]).unwrap();
+        let err = recorder
+            .reset_for_rerun()
+            .expect_err("started file recorder must reject reset");
+        assert!(
+            matches!(err, OutputError::CannotReset { .. }),
+            "expected CannotReset, got: {err:?}"
+        );
+        assert_eq!(recorder.total_rows(), 1);
+        assert_eq!(recorder.buffered_rows(), 1);
+
+        // After flush_and_close, reset still fails closed and leaves published output intact.
+        recorder.flush_and_close().unwrap();
+        let bytes_before = std::fs::read(&path).unwrap();
+        let err = recorder
+            .reset_for_rerun()
+            .expect_err("closed file recorder must reject reset");
+        assert!(
+            matches!(err, OutputError::CannotReset { .. }),
+            "expected CannotReset, got: {err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+    }
+
+    /// `restore_rows` refuses a file-backed recorder so closed file outputs
+    /// cannot be reopened by direct calls either.
+    #[test]
+    fn restore_rows_refuses_non_memory_recorder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("out.parquet");
+        let mut recorder = recorder_at(test_schema(), &path, 2);
+        let empty = ReportRowsSnapshot {
+            timestamps: vec![],
+            values: vec![],
+            valid: vec![],
+            buffered_rows: 0,
+            batches_built: 0,
+            chunk_size: 2,
+        };
+        let err = recorder
+            .restore_rows(&empty)
+            .expect_err("file recorder must reject restore_rows");
+        assert!(
+            matches!(err, OutputError::Snapshot(_)),
+            "expected Snapshot error, got: {err:?}"
         );
     }
 }

@@ -329,16 +329,30 @@ pub struct ElectricalCheckpoint {
 }
 
 impl DwellingCheckpoint {
-    /// Validates that every `env_equipment_telemetry` entry can round-trip
-    /// through JSON without turning non-finite floats into unreadable `null`
-    /// fields.
+    /// Validates the actor-facing snapshot and top-level electrical fields that
+    /// can carry non-finite floats before JSON serialization:
+    /// `env_equipment_telemetry` (channels and non-finite latches),
+    /// `env_equipment_core` (flows, state, and performance floats), and
+    /// `electrical` (`net_active_w`, `net_reactive_var`, `island_unserved_w`,
+    /// `island_excess_w`).
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
-    /// non-finite floats as `null` while `Telemetry`'s deserializer requires
-    /// finite `f64` values. Failing closed here prevents `save`,
-    /// `to_json_bytes`, and `Dwelling::save_checkpoint` from ever emitting an
-    /// unreadable checkpoint.
-    pub fn validate_telemetry_for_json(&self) -> Result<(), HaresError> {
+    /// non-finite floats as `null`, which fails strict `f64` deserialization on
+    /// reload. Other nested checkpoint sections (`thermal`, `humidity_states`,
+    /// `fluid_states`, `prior_electrical_summary`, `metrics`, `reports`,
+    /// `billing_summaries`, `health`) rely on their step-time finite invariants
+    /// and restore-time validators rather than being walked here.
+    pub fn validate_for_json(&self) -> Result<(), HaresError> {
+        let check_finite = |section: &str, value: f64| -> Result<(), HaresError> {
+            if !value.is_finite() {
+                return Err(HaresError::InvalidState(format!(
+                    "checkpoint {section} has non-finite value {value}: \
+                     JSON checkpoints require finite floats"
+                )));
+            }
+            Ok(())
+        };
+
         for (owner, telemetry) in &self.env_equipment_telemetry {
             if let Some((key, value)) = telemetry.non_finite_latch() {
                 return Err(HaresError::InvalidState(format!(
@@ -355,13 +369,55 @@ impl DwellingCheckpoint {
                 }
             }
         }
+
+        for (id, core) in &self.env_equipment_core {
+            let fields: [(&str, Option<f64>); 10] = [
+                (
+                    "flows.electric_w",
+                    core.flows.electric_w.map(|power| power.signed_w()),
+                ),
+                ("flows.reactive_power_var", core.flows.reactive_power_var),
+                ("flows.fuel_w", core.flows.fuel_w.map(|f| f.consumption_w)),
+                ("flows.thermal_output_w", core.flows.thermal_output_w),
+                ("flows.sensible_cooling_w", core.flows.sensible_cooling_w),
+                ("flows.latent_cooling_w", core.flows.latent_cooling_w),
+                ("state.soc", core.state.soc.map(|soc| soc.get())),
+                ("state.setpoint_c", core.state.setpoint_c),
+                ("performance.cop", core.performance.cop),
+                ("performance.main_power_w", core.performance.main_power_w),
+            ];
+            for (field, value) in fields {
+                if let Some(value) = value
+                    && !value.is_finite()
+                {
+                    return Err(HaresError::InvalidState(format!(
+                        "checkpoint core output for {id:?} has non-finite field '{field}' \
+                         (value {value}): JSON checkpoints require finite floats"
+                    )));
+                }
+            }
+        }
+
+        check_finite("electrical.net_active_w", self.electrical.net_active_w)?;
+        check_finite(
+            "electrical.net_reactive_var",
+            self.electrical.net_reactive_var,
+        )?;
+        check_finite(
+            "electrical.island_unserved_w",
+            self.electrical.island_unserved_w,
+        )?;
+        check_finite(
+            "electrical.island_excess_w",
+            self.electrical.island_excess_w,
+        )?;
         Ok(())
     }
 
-    /// Validates JSON-incompatible telemetry and serializes the checkpoint to
-    /// JSON bytes.
+    /// Validates the JSON-checked checkpoint sections (see
+    /// [`Self::validate_for_json`]) and serializes the checkpoint to JSON bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, HaresError> {
-        self.validate_telemetry_for_json()?;
+        self.validate_for_json()?;
         serde_json::to_vec(self)
             .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))
     }
@@ -1469,6 +1525,63 @@ occupancy = 0.0
         assert!(
             msg.contains("WithdrawingUnit") && msg.contains("withdrawn_channel"),
             "save_checkpoint error must name owner and key, got: {msg}"
+        );
+    }
+
+    /// Non-finite floats in `electrical` and `env_equipment_core` fail closed
+    /// on `to_json_bytes` and `save`, naming the offending section/field and
+    /// leaving no file behind.
+    #[test]
+    fn json_checkpoint_rejects_non_finite_electrical_and_core_outputs() {
+        // Case 1: non-finite electrical summary field.
+        let mut bad_electrical = populated_checkpoint();
+        bad_electrical.electrical.net_active_w = f64::NAN;
+        let err = bad_electrical
+            .to_json_bytes()
+            .expect_err("non-finite electrical field must fail JSON serialization");
+        assert!(
+            err.to_string().contains("electrical.net_active_w"),
+            "error must name electrical field, got: {err}"
+        );
+        let (dir, path) = checkpoint_path();
+        bad_electrical
+            .save(&path)
+            .expect_err("non-finite electrical field must fail save");
+        assert!(
+            !path.exists()
+                && std::fs::read_dir(dir.path())
+                    .expect("read tempdir")
+                    .next()
+                    .is_none(),
+            "failed save must not leave any checkpoint or temp file behind"
+        );
+
+        // Case 2: non-finite env_equipment_core field.
+        let mut bad_core = populated_checkpoint();
+        let mut core = hares_types::CoreOutput::default();
+        core.flows.thermal_output_w = Some(f64::INFINITY);
+        bad_core
+            .env_equipment_core
+            .insert(hares_types::EquipmentId(42), core);
+        let err = bad_core
+            .to_json_bytes()
+            .expect_err("non-finite core output field must fail JSON serialization");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("42") && msg.contains("flows.thermal_output_w"),
+            "error must name equipment id and field, got: {msg}"
+        );
+        let (dir, path) = checkpoint_path();
+        bad_core
+            .save(&path)
+            .expect_err("non-finite core output field must fail save");
+        assert!(
+            !path.exists()
+                && std::fs::read_dir(dir.path())
+                    .expect("read tempdir")
+                    .next()
+                    .is_none(),
+            "failed save must not leave any checkpoint or temp file behind"
         );
     }
 

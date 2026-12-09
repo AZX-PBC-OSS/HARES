@@ -1722,32 +1722,7 @@ impl Dwelling {
         // (the run's numbers are either computed or the run is refused);
         // a run without the request builds no plan and no accumulator and
         // pays nothing.
-        let metrics_calculator = if self.sim_config.metrics {
-            let available: Vec<String> = union_schema
-                .fields()
-                .iter()
-                .skip(1)
-                .map(|f| f.name().clone())
-                .collect();
-            let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {
-                HaresError::InvalidState(format!("metrics calculator time resolution: {err}"))
-            })?;
-            let plan = hares_output::MetricsInputPlan::build(
-                &available,
-                &self.sim_config,
-                catalogue.equipment_end_uses(),
-            )
-            .map_err(|err| {
-                HaresError::InvalidState(format!("metrics calculator init failed: {err}"))
-            })?;
-            Some(
-                MetricsCalculator::new(plan, time_res_secs, &self.sim_config).map_err(|err| {
-                    HaresError::InvalidState(format!("metrics calculator init failed: {err}"))
-                })?,
-            )
-        } else {
-            None
-        };
+        let metrics_calculator = self.build_metrics_calculator(&union_schema, catalogue)?;
         // An attached batch callback survives the rebuild: the dwelling
         // holds the attachment and hands a clone to the named report's
         // fresh recorder (the recorders are in `reports` order).
@@ -1769,6 +1744,40 @@ impl Dwelling {
             expected_columns,
             metrics_calculator,
         })))
+    }
+
+    /// Builds a fresh metrics accumulator against `union_schema` and
+    /// `catalogue` when the run requested metrics, or `None` when it did not.
+    pub(super) fn build_metrics_calculator(
+        &self,
+        union_schema: &Schema,
+        catalogue: &Catalogue,
+    ) -> Result<Option<MetricsCalculator>> {
+        if !self.sim_config.metrics {
+            return Ok(None);
+        }
+        let available: Vec<String> = union_schema
+            .fields()
+            .iter()
+            .skip(1)
+            .map(|f| f.name().clone())
+            .collect();
+        let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {
+            HaresError::InvalidState(format!("metrics calculator time resolution: {err}"))
+        })?;
+        let plan = hares_output::MetricsInputPlan::build(
+            &available,
+            &self.sim_config,
+            catalogue.equipment_end_uses(),
+        )
+        .map_err(|err| {
+            HaresError::InvalidState(format!("metrics calculator init failed: {err}"))
+        })?;
+        Ok(Some(
+            MetricsCalculator::new(plan, time_res_secs, &self.sim_config).map_err(|err| {
+                HaresError::InvalidState(format!("metrics calculator init failed: {err}"))
+            })?,
+        ))
     }
 
     /// Installs a plan computed by [`Self::plan_roster_caches`]. Every

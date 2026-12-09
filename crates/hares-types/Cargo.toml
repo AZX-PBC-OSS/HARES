@@ -27,6 +27,7 @@ tracing = { workspace = true }
 uom = { workspace = true }
 libm = { workspace = true }
 hashbrown = { workspace = true }
+rustc-hash = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
