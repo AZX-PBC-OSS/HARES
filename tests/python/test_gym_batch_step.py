@@ -130,23 +130,44 @@ def test_clip_action_refuses_a_non_finite_action():
         clip_action(dwelling, [float("inf")], [("Gas Furnace", "heat_c")])
 
 
-def test_batch_step_refusal_reaches_no_dwelling():
-    """A refused action in the second dwelling leaves the first untouched:
-    its out-of-range setpoint is never queued, so its next step rejects
-    nothing."""
-    from hares._hares import batch_step
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_refusal_reaches_no_dwelling(use_plan):
+    """A non-finite action in the second dwelling refuses either batch path
+    before the valid first dwelling is controlled, stepped, or observed."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
 
     first, second = make_dwelling(duration_s=600), make_dwelling(duration_s=600)
+    layout = [("Gas Furnace", "cool_c")]
+    signal_types = {"Gas Furnace": "ThermalSetpoint"}
+    buffer = array("d", [41.0]) * (2 * len(_OBS_FIELDS))
+    before = bytes(buffer)
+    args = (
+        [first, second],
+        array("d", [70.0, float("nan")]),
+        [_plan(first), _plan(second)],
+    )
+
     with pytest.raises(ValueError, match="not finite"):
-        batch_step(
-            [first, second],
-            array("d", [70.0, float("nan")]),
-            [_plan(first), _plan(second)],
-            [("Gas Furnace", "cool_c")],
-            {"Gas Furnace": "ThermalSetpoint"},
-            _SETPOINT_BOUNDS,
-            _zero_buffer(2, len(_OBS_FIELDS)),
-        )
+        if use_plan:
+            batch_step_with_plan(
+                *args,
+                ActionPlan(layout, signal_types, _SETPOINT_BOUNDS),
+                buffer,
+                False,
+            )
+        else:
+            batch_step(
+                *args,
+                layout,
+                signal_types,
+                _SETPOINT_BOUNDS,
+                buffer,
+                False,
+            )
+
+    assert bytes(buffer) == before
+    assert first.telemetry().timestep_index == 0
+    assert second.telemetry().timestep_index == 0
     first.step()
     assert not any("control apply failed" in w for w in first.take_warnings())
 

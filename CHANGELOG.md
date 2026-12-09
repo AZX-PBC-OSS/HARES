@@ -50,6 +50,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   non-replayable. This keeps no-action single and vector gym steps aligned
   with both native batch entrypoints.
 
+- Changed: an extreme negative HPXML site UTC offset is refused as an input
+  error instead of overflowing the offset-range check and panicking.
+
 - Removed: the `hares_core::environment::SurfaceIrradianceTable` type,
   `EnvironmentManager::shared_surface_irradiance()`, and the unused
   `hares_input::forcing::ForcingRow::solar_zenith_deg` field from the Rust

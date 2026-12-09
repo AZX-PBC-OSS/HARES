@@ -654,7 +654,7 @@ impl DwellingBlueprintBuilder {
 pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresError> {
     let offset_secs = offset_hours * 3600.0;
     let secs = offset_secs.round() as i32;
-    if !offset_secs.is_finite() || secs.abs() >= 86_400 {
+    if !offset_secs.is_finite() || secs.unsigned_abs() >= 86_400 {
         return Err(HaresError::Dwelling(format!(
             "site UTC offset {offset_hours} h is not a finite offset within \
              ±24 h; the site's offset is a physical input and no UTC \
