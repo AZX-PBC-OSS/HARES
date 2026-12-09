@@ -1242,7 +1242,7 @@ mod tests {
     }
 
     /// Without accounting for condensation mass, a clamped step that would
-    /// otherwise balance fails the invariant — this is the bug T-0180 fixes.
+    /// otherwise balance fails the invariant.
     #[test]
     fn moisture_balance_fails_when_condensation_not_accounted() {
         let h_fg = 2_501_000.0;

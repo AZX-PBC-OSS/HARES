@@ -94,13 +94,11 @@ pub(super) const OCHRE_12NODE_CONDENSER_WEIGHTS: [f64; 12] = [
 /// weights and total heat, reusing the caller's buffer so a steady-state step
 /// allocates nothing.
 ///
-/// Weights need not be pre-normalized; `weight_sum` is their sum, precomputed
-/// by the owner alongside the weights. If the weight sum is not positive the
+/// Weights need not be pre-normalized. If the weight sum is not positive the
 /// heat is concentrated at the bottom (last) node.
 pub(super) fn fill_heat_injections(
     scratch: &mut Vec<(usize, f64)>,
     weights: &[f64],
-    weight_sum: f64,
     q_w: f64,
     n_nodes: usize,
 ) {
@@ -108,6 +106,7 @@ pub(super) fn fill_heat_injections(
     if q_w == 0.0 {
         return;
     }
+    let weight_sum: f64 = weights.iter().sum();
     if weight_sum <= 0.0 {
         scratch.push((n_nodes.saturating_sub(1), q_w));
         return;

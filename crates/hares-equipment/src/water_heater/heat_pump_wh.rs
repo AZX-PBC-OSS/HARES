@@ -110,9 +110,6 @@ pub struct HeatPumpWH {
     /// Fractional weights for distributing condenser heat across tank nodes.
     /// Must sum to a positive value; weights are normalized before use.
     condenser_node_weights: Vec<f64>,
-    /// The condenser weights' sum: the per-step heat injection's normalizing
-    /// divisor, derived with them by `condenser_layout`.
-    condenser_weight_sum: f64,
     /// The step's heat injections, built in this persistent scratch (cleared,
     /// refilled): the condenser's per-node shares are known up front, so the
     /// buffer allocates once and the step's steady state pays nothing.
@@ -265,8 +262,7 @@ impl HeatPumpWH {
             .unwrap_or(n_nodes / 2)
             .min(n_nodes - 1);
 
-        let (condenser_node_weights, condenser_weight_sum, heat_injections_scratch) =
-            condenser_layout(n_nodes);
+        let (condenser_node_weights, heat_injections_scratch) = condenser_layout(n_nodes);
 
         let tank = StratifiedTank::new(StratifiedTankConfig {
             n_nodes,
@@ -314,7 +310,6 @@ impl HeatPumpWH {
             thermostat_upper_node: 0,
             condenser_node,
             condenser_node_weights,
-            condenser_weight_sum,
             heat_injections_scratch,
             setpoint_c: DEFAULT_SETPOINT_C,
             deadband_c: DEFAULT_DEADBAND_C,
@@ -454,11 +449,7 @@ impl HeatPumpWH {
         self.thermostat_node = n_nodes.saturating_sub(1);
         self.thermostat_upper_node = 0;
         self.condenser_node = if n_nodes > 1 { n_nodes / 2 } else { 0 };
-        (
-            self.condenser_node_weights,
-            self.condenser_weight_sum,
-            self.heat_injections_scratch,
-        ) = condenser_layout(n_nodes);
+        (self.condenser_node_weights, self.heat_injections_scratch) = condenser_layout(n_nodes);
 
         self.setpoint_c = c.setpoint_c.unwrap_or(DEFAULT_SETPOINT_C);
         self.deadband_c = c.deadband_c.unwrap_or(DEFAULT_DEADBAND_C);
@@ -1078,12 +1069,12 @@ impl Equipment for HeatPumpWH {
         // The step's heat injections, built in the equipment's persistent
         // scratch (cleared, refilled): the condenser's per-node shares are
         // known up front, so the buffer allocates once and the step's steady
-        // state pays nothing. The divisor is the weights' precomputed sum, so
-        // the division order (and therefore the physics) is unchanged.
+        // state pays nothing. Each node's share divides by the weights' sum
+        // inline, keeping the division order (and therefore the physics)
+        // unchanged.
         fill_heat_injections(
             &mut self.heat_injections_scratch,
             &self.condenser_node_weights,
-            self.condenser_weight_sum,
             q_tank_delivered_w,
             self.tank.n_nodes(),
         );
@@ -1713,14 +1704,14 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
     fields
 }
 
-/// The condenser layout for an `n_nodes` tank: the distribution weights,
-/// their sum (the per-step injection's divisor, derived with them so the
-/// pair cannot drift apart), and a scratch sized to the injection bound (at
-/// most one entry per tank node).
-fn condenser_layout(n_nodes: usize) -> (Vec<f64>, f64, Vec<(usize, f64)>) {
-    let weights = default_condenser_weights(n_nodes);
-    let weight_sum = weights.iter().sum();
-    (weights, weight_sum, Vec::with_capacity(n_nodes))
+/// The condenser layout for an `n_nodes` tank: the distribution weights and
+/// a scratch buffer sized to the injection bound (at most one entry per tank
+/// node).
+fn condenser_layout(n_nodes: usize) -> (Vec<f64>, Vec<(usize, f64)>) {
+    (
+        default_condenser_weights(n_nodes),
+        Vec::with_capacity(n_nodes),
+    )
 }
 
 #[cfg(test)]
@@ -2462,7 +2453,7 @@ mod tests {
         let q_w = 1_234.567;
         let mut scratch = Vec::with_capacity(weights.len());
 
-        fill_heat_injections(&mut scratch, &weights, weight_sum, q_w, 6);
+        fill_heat_injections(&mut scratch, &weights, q_w, 6);
         assert_eq!(scratch.len(), 3, "only the weighted nodes receive heat");
         for &(node, q) in &scratch {
             let expected = q_w * weights[node] / weight_sum;
@@ -2473,16 +2464,16 @@ mod tests {
             );
         }
 
-        for non_positive_sum in [0.0, -1.0] {
-            fill_heat_injections(&mut scratch, &weights, non_positive_sum, 1_500.0, 6);
+        for non_positive_weights in [[0.0; 6].as_slice(), &[-1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[]] {
+            fill_heat_injections(&mut scratch, non_positive_weights, 1_500.0, 6);
             assert_eq!(
                 scratch,
                 vec![(5, 1_500.0)],
-                "weight sum {non_positive_sum} must fall back to the bottom node"
+                "non-positive weights {non_positive_weights:?} must fall back to the bottom node"
             );
         }
 
-        fill_heat_injections(&mut scratch, &weights, weight_sum, q_w, 3);
+        fill_heat_injections(&mut scratch, &weights, q_w, 3);
         assert_eq!(scratch.len(), 1, "out-of-tank weights must be filtered");
         assert_eq!(scratch[0].0, 2);
         assert_eq!(
@@ -2491,7 +2482,7 @@ mod tests {
             "the remaining in-tank share must retain its exact arithmetic"
         );
 
-        fill_heat_injections(&mut scratch, &weights, weight_sum, 0.0, 6);
+        fill_heat_injections(&mut scratch, &weights, 0.0, 6);
         assert!(
             scratch.is_empty(),
             "zero heat after an active step must clear stale injections"
@@ -2531,10 +2522,10 @@ mod tests {
         }
     }
 
-    /// The runtime-derived scratch (`heat_injections_scratch`,
-    /// `condenser_weight_sum`) lives outside `HpwhState` v5: a checkpoint
-    /// saves and restores byte-identically, and the restored unit steps on
-    /// with bit-identical physics and allocation-free steps.
+    /// The runtime-derived scratch (`heat_injections_scratch`) lives outside
+    /// `HpwhState` v5: a checkpoint saves and restores byte-identically, and
+    /// the restored unit steps on with bit-identical physics and
+    /// allocation-free steps.
     #[test]
     fn checkpoint_round_trips_byte_identically_and_steps_remain_allocation_free() {
         // A v5 blob from before the runtime scratch was introduced pins the

@@ -2013,7 +2013,7 @@ mod tests {
         );
     }
 
-    // ── Condensation mass tracking tests (T-0180) ─────────────────────────
+    // Condensation mass tracking tests
 
     /// When latent gain drives w_raw above saturation, the solver clamps w_new
     /// to w_sat and records the condensed mass.

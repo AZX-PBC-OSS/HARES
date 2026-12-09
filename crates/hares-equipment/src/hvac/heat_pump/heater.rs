@@ -1529,7 +1529,7 @@ impl HeatPumpHeaterCore {
             )?;
         }
 
-        let step = self.compute_step(env, dt_s, inlet_wb_c)?;
+        let step = self.compute_step(env, dt_s, inlet_wb_c, discrete_cycle)?;
 
         if step.thermal_output_w > 0.0 {
             let sensible_gain_w = step.thermal_output_w - step.latent_gain_w;
@@ -1875,6 +1875,7 @@ impl HeatPumpHeaterCore {
         env: &EnvironmentState,
         dt_s: f64,
         inlet_wb_c: Option<f64>,
+        discrete_cycle: bool,
     ) -> crate::Result<HeaterStep> {
         let dt_min = dt_s / 60.0;
         let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
@@ -2079,8 +2080,6 @@ impl HeatPumpHeaterCore {
         // compressor is off, but the multipliers only apply during actual
         // compressor operation, otherwise the equipment reports phantom
         // draw while commanded off.
-        let discrete_cycle = self.defrost_config.defrost_discrete_cycle
-            && self.defrost_cycle_tracker.resolves_event_at(dt_s);
         let is_discrete_defrosting =
             discrete_cycle && self.defrost_cycle_tracker.is_defrosting() && hp_on;
 

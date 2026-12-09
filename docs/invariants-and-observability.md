@@ -129,7 +129,7 @@ HaresError::NanDetected {
 ```rust
 HaresError::Equipment(
     "port/core electrical consistency violation for '<name>': <detail> \
-     (port deltas this step: load <W> W, generation <W> W, reactive <kvar> kvar)"
+     (port deltas this step: load <W> W, generation <W> W, reactive <var> VAR)"
 )
 ```
 
