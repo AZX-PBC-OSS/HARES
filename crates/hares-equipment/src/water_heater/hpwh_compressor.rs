@@ -90,28 +90,34 @@ pub(super) const OCHRE_12NODE_CONDENSER_WEIGHTS: [f64; 12] = [
     0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 5.0,
 ];
 
-/// Build a `(node, power_w)` injection list from condenser weights and total heat.
+/// Fill `scratch` with the `(node, power_w)` injection list from condenser
+/// weights and total heat, reusing the caller's buffer so a steady-state step
+/// allocates nothing.
 ///
-/// Weights need not be pre-normalized; they are normalized internally. If the
-/// weight sum is zero the heat is concentrated at the bottom (last) node.
-pub(super) fn build_heat_injections(
+/// Weights need not be pre-normalized. If the weight sum is not positive the
+/// heat is concentrated at the bottom (last) node.
+pub(super) fn fill_heat_injections(
+    scratch: &mut Vec<(usize, f64)>,
     weights: &[f64],
     q_w: f64,
     n_nodes: usize,
-) -> Vec<(usize, f64)> {
+) {
+    scratch.clear();
     if q_w == 0.0 {
-        return vec![];
+        return;
     }
     let weight_sum: f64 = weights.iter().sum();
     if weight_sum <= 0.0 {
-        return vec![(n_nodes.saturating_sub(1), q_w)];
+        scratch.push((n_nodes.saturating_sub(1), q_w));
+        return;
     }
-    weights
-        .iter()
-        .enumerate()
-        .filter(|&(node, &w)| w > 0.0 && node < n_nodes)
-        .map(|(node, &w)| (node, q_w * w / weight_sum))
-        .collect()
+    scratch.extend(
+        weights
+            .iter()
+            .enumerate()
+            .filter(|&(node, &w)| w > 0.0 && node < n_nodes)
+            .map(|(node, &w)| (node, q_w * w / weight_sum)),
+    );
 }
 
 /// Default condenser heat distribution weights for a tank with `n_nodes` nodes.

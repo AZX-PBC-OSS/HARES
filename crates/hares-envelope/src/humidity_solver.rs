@@ -5,12 +5,30 @@ use std::time::Duration;
 
 use hares_physics::air_properties::moist_air_density_kg_m3;
 use hares_physics::constants::{KJ_TO_J, LATENT_HEAT_VAPORISATION_0C_KJ_KG};
-use hares_physics::psychrometrics::{
-    humidity_ratio_from_tdp, relative_humidity, wet_bulb_from_humidity_ratio,
-};
+use hares_physics::psychrometrics::humidity_ratio_from_tdp;
 use hares_types::{
     DomainId, DomainSolver, DomainUpdate, EnvironmentState, HUMIDITY, HaresError, PortSlots, ZoneId,
 };
+
+/// Number of `f64` values each zone contributes to the humidity domain's
+/// [`DomainUpdate::custom_payload`].
+///
+/// The producer ([`HumiditySolver::resolve`]) and the consumer
+/// (`hares_core::dwelling::conversions::apply_humidity_update_to_zones`)
+/// share this stride and the offsets below so the wire layout cannot drift
+/// between them.
+pub const HUMIDITY_PAYLOAD_STRIDE: usize = 5;
+/// Offset of the zone id within a zone's payload record.
+pub const HUMIDITY_PAYLOAD_ZONE_ID_OFFSET: usize = 0;
+/// Offset of the committed humidity ratio [kg/kg] within a zone's payload record.
+pub const HUMIDITY_PAYLOAD_W_NEW_OFFSET: usize = 1;
+/// Offset of the semi-implicit infiltration coupling coefficient within a
+/// zone's payload record (0.0 when there is no infiltration coupling).
+pub const HUMIDITY_PAYLOAD_ALPHA_OFFSET: usize = 2;
+/// Offset of the per-step condensation mass in kg within a zone's payload record.
+pub const HUMIDITY_PAYLOAD_CONDENSATION_MASS_KG_OFFSET: usize = 3;
+/// Offset of the condensation-occurred flag (1.0/0.0) within a zone's payload record.
+pub const HUMIDITY_PAYLOAD_CONDENSATION_FLAG_OFFSET: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct HumiditySolverConfig {
@@ -182,6 +200,11 @@ impl DomainSolver for HumiditySolver {
         out.zone_temperatures_c.clear();
         let payload = out.custom_payload.get_or_insert_with(Vec::new);
         payload.clear();
+        // Pre-size for this step's records while retaining the buffer's
+        // capacity across steps: `clear` keeps the capacity and `reserve` is
+        // a no-op once it is large enough, so the steady state allocates
+        // nothing here.
+        payload.reserve(env.zones.len() * HUMIDITY_PAYLOAD_STRIDE);
 
         for zone in &env.zones {
             let zone_id = zone.id;
@@ -359,23 +382,18 @@ impl DomainSolver for HumiditySolver {
             };
             self.condensation_kg.insert(zone_id, condensation_mass_kg);
 
-            let rh = relative_humidity(t_zone_c, w_new, p_pa);
-            let wet_bulb_c = wet_bulb_from_humidity_ratio(t_zone_c, w_new, p_pa);
-
             out.zone_temperatures_c.push((zone_id, t_zone_c));
-            // Humidity custom_payload format: [zone_id, w_new, rh, wet_bulb_c, alpha,
-            // condensation_mass_kg, condensation_occurred_flag]
-            // (7 floats per zone).
-            // alpha is the semi-implicit infiltration coupling coefficient (0.0 when no infiltration).
-            payload.extend_from_slice(&[
-                f64::from(zone_id.0),
-                w_new,
-                rh,
-                wet_bulb_c,
-                alpha,
-                condensation_mass_kg,
-                condensation_occurred_flag,
-            ]);
+            // Canonical humidity custom_payload record, one per zone. Relative
+            // humidity and wet-bulb are derived on read from the committed
+            // humidity ratio (via `zone_relative_humidity` / `zone_wet_bulb_c`),
+            // so they are not carried on the wire.
+            let mut record = [0.0_f64; HUMIDITY_PAYLOAD_STRIDE];
+            record[HUMIDITY_PAYLOAD_ZONE_ID_OFFSET] = f64::from(zone_id.0);
+            record[HUMIDITY_PAYLOAD_W_NEW_OFFSET] = w_new;
+            record[HUMIDITY_PAYLOAD_ALPHA_OFFSET] = alpha;
+            record[HUMIDITY_PAYLOAD_CONDENSATION_MASS_KG_OFFSET] = condensation_mass_kg;
+            record[HUMIDITY_PAYLOAD_CONDENSATION_FLAG_OFFSET] = condensation_occurred_flag;
+            payload.extend_from_slice(&record);
         }
         out.zone_temperatures_c.sort_by_key(|(zone_id, _)| *zone_id);
         Ok(())
@@ -419,7 +437,12 @@ mod tests {
         ZoneId, ZoneState,
     };
 
-    use crate::humidity_solver::{HumiditySolver, HumiditySolverConfig, humidity_ratio_increment};
+    use crate::humidity_solver::{
+        HUMIDITY_PAYLOAD_ALPHA_OFFSET, HUMIDITY_PAYLOAD_CONDENSATION_FLAG_OFFSET,
+        HUMIDITY_PAYLOAD_CONDENSATION_MASS_KG_OFFSET, HUMIDITY_PAYLOAD_STRIDE,
+        HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, HumiditySolver,
+        HumiditySolverConfig, humidity_ratio_increment,
+    };
 
     fn env_with_zone(temp_c: f64, humidity_ratio: f64) -> EnvironmentState {
         EnvironmentState {
@@ -527,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_humidity_round_trip_is_consistent() {
+    fn humidity_payload_layout_matches_committed_zone_state() {
         let mut env = env_with_zone(24.0, 0.009);
         env.domains.thermal.set_from(&DomainUpdate {
             domain_id: THERMAL,
@@ -548,10 +571,146 @@ mod tests {
             .resolve_new(&ports, &env, Duration::from_secs(60))
             .unwrap();
         let payload = update.custom_payload.unwrap();
-        let w = payload[1];
-        let rh = payload[2];
-        let rh_round_trip = relative_humidity(23.0, w, env.weather.pressure_pa());
-        assert!((rh - rh_round_trip).abs() <= 0.001);
+
+        let zone_id = ZoneId(1);
+        let w_new = solver.humidity_ratio(zone_id);
+        // This step has no infiltration coupling or condensation. Compare the
+        // complete record positionally so the public five-float wire contract
+        // cannot drift together with the constants used to produce it.
+        assert_eq!(
+            payload,
+            vec![
+                f64::from(zone_id.0),
+                w_new,
+                0.0,
+                solver.condensation_mass_kg(zone_id),
+                0.0,
+            ]
+        );
+
+        // Relative humidity is no longer carried on the wire: consumers
+        // derive it from the committed humidity ratio, so the derivation must
+        // respond to the moisture this step added. The humidity ratio rose
+        // from the zone's initial 0.009, so the derived relative humidity at
+        // the fixed zone temperature must rise with it and stay in range.
+        let derived_rh = relative_humidity(23.0, w_new, env.weather.pressure_pa());
+        let rh_before = relative_humidity(23.0, 0.009, env.weather.pressure_pa());
+        assert!(
+            (0.0..=1.0).contains(&derived_rh),
+            "derived relative humidity {derived_rh} out of range"
+        );
+        assert!(
+            derived_rh > rh_before,
+            "derived relative humidity {derived_rh} must exceed the pre-step {rh_before}"
+        );
+    }
+
+    #[test]
+    fn humidity_payload_carries_active_infiltration_and_condensation() {
+        let zone_id = ZoneId(1);
+        let w_initial = 0.008;
+        let w_outdoor = 0.012;
+        let m_dot_inf_kg_s = 0.05;
+        let dt_s = 60.0;
+        let mut env = env_with_zone(20.0, w_initial);
+        env.domains.thermal.set_from(&DomainUpdate {
+            domain_id: THERMAL,
+            zone_temperatures_c: vec![(zone_id, 20.0)],
+            custom_payload: Some(vec![
+                f64::from(zone_id.0),
+                1.0e9,
+                m_dot_inf_kg_s,
+                w_outdoor,
+                0.0,
+            ]),
+        });
+        let config = HumiditySolverConfig::default();
+        let mut solver = HumiditySolver::new(config.clone(), &env);
+
+        let update = solver
+            .resolve_new(
+                &PortSlots::default(),
+                &env,
+                Duration::from_secs(dt_s as u64),
+            )
+            .unwrap();
+        let payload = update.custom_payload.unwrap();
+
+        let rho_air = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            20.0,
+            w_initial,
+        );
+        let expected_alpha = m_dot_inf_kg_s * dt_s
+            / (rho_air * env.zones[0].volume_m3 * config.moisture_buffering_multiplier);
+        assert!(expected_alpha > 0.0);
+        assert_eq!(payload[HUMIDITY_PAYLOAD_ALPHA_OFFSET], expected_alpha);
+
+        let condensation = solver.condensation_mass_kg(zone_id);
+        assert!(condensation > 0.0, "the large latent gain must condense");
+        assert_eq!(
+            payload[HUMIDITY_PAYLOAD_CONDENSATION_MASS_KG_OFFSET],
+            condensation
+        );
+        assert_eq!(payload[HUMIDITY_PAYLOAD_CONDENSATION_FLAG_OFFSET], 1.0);
+    }
+
+    #[test]
+    fn humidity_payload_records_each_zone_at_the_shared_stride() {
+        let w_init = 0.008_f64;
+        let env = env_with_two_zones(200.0, 200.0, w_init, w_init);
+        let mut solver = HumiditySolver::new(
+            HumiditySolverConfig {
+                moisture_buffering_multiplier: 1.0,
+                ..HumiditySolverConfig::default()
+            },
+            &env,
+        );
+        let ports = PortSlots {
+            thermal: vec![
+                ThermalAccumulator {
+                    zone: ZoneId(1),
+                    sensible_gain_w: 0.0,
+                    latent_gain_w: 300.0,
+                    ..ThermalAccumulator::new(ZoneId(1))
+                },
+                ThermalAccumulator {
+                    zone: ZoneId(2),
+                    sensible_gain_w: 0.0,
+                    latent_gain_w: 700.0,
+                    ..ThermalAccumulator::new(ZoneId(2))
+                },
+            ],
+            ..Default::default()
+        };
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(60))
+            .unwrap();
+        let payload = update.custom_payload.unwrap();
+
+        let (records, trailing) = payload.as_chunks::<HUMIDITY_PAYLOAD_STRIDE>();
+        assert!(trailing.is_empty(), "no trailing bytes");
+        assert_eq!(records.len(), 2, "one record per zone");
+        let record_for = |zone_id: ZoneId| {
+            records
+                .iter()
+                .find(|record| record[HUMIDITY_PAYLOAD_ZONE_ID_OFFSET] == f64::from(zone_id.0))
+                .copied()
+                .unwrap_or_else(|| panic!("zone {} record must be present", zone_id.0))
+        };
+        for zone_id in [ZoneId(1), ZoneId(2)] {
+            assert_eq!(
+                record_for(zone_id)[HUMIDITY_PAYLOAD_W_NEW_OFFSET],
+                solver.humidity_ratio(zone_id)
+            );
+        }
+        // The 700 W zone gains more moisture than the 300 W zone, so the two
+        // records must not be transposed.
+        assert!(
+            record_for(ZoneId(2))[HUMIDITY_PAYLOAD_W_NEW_OFFSET]
+                > record_for(ZoneId(1))[HUMIDITY_PAYLOAD_W_NEW_OFFSET],
+            "each zone's own humidity ratio must land in its own record"
+        );
     }
 
     #[test]
@@ -602,46 +761,52 @@ mod tests {
     }
 
     /// The clamp census counts the zone humidity ratio's saturation
-    /// hold: latent gains that drive the zone humidity ratio outside
-    /// [0, w_sat] are held there, and the firing is recorded. The probe
-    /// drives the hold's lower bound (a latent sink that pulls the zone
-    /// below zero), where the census total stays isolated: the hold's
-    /// supersaturated bound co-fires the psychrometric RH conversion's
-    /// own counted hold at the clamped boundary, the same physical event
-    /// at both surfaces. A firing that went uncounted fails the probe.
+    /// hold: a latent gain that drives the zone humidity ratio above
+    /// saturation is held at `w_sat`, and the firing is recorded. On the
+    /// same supersaturated step no relative-humidity clamp fires, since
+    /// relative humidity is derived on read from the committed ratio
+    /// rather than computed during `resolve`.
     #[cfg(feature = "observe")]
     #[test]
     fn clamp_census_counts_the_zone_humidity_saturation() {
         use hares_types::clamp_census::{self, ClampSite};
 
         // Drain whatever an earlier test left on this thread's tally:
-        // the probe asserts its own firing.
+        // the assertion covers its own firing.
         let _ = clamp_census::take();
 
         let env = env_with_zone(20.0, 0.008);
         let mut solver = HumiditySolver::new(HumiditySolverConfig::default(), &env);
-        let ports_lo = PortSlots {
+        let ports_hi = PortSlots {
             thermal: vec![ThermalAccumulator {
                 zone: ZoneId(1),
                 sensible_gain_w: 0.0,
-                latent_gain_w: -1.0e9,
+                latent_gain_w: 1.0e9,
                 ..ThermalAccumulator::new(ZoneId(1))
             }],
             ..Default::default()
         };
-        let _ = solver.resolve_new(&ports_lo, &env, Duration::from_secs(60));
-        assert!(
-            solver.humidity_ratio(ZoneId(1)) >= 0.0,
-            "the hold kept the zone humidity ratio at its lower bound"
+        let _ = solver.resolve_new(&ports_hi, &env, Duration::from_secs(60));
+        let w_sat =
+            hares_physics::psychrometrics::humidity_ratio_from_tdp(20.0, env.weather.pressure_pa());
+        assert_eq!(
+            solver.humidity_ratio(ZoneId(1)),
+            w_sat,
+            "the hold kept the zone humidity ratio at saturation"
         );
 
         let census = clamp_census::take();
         assert_eq!(
             census.count(ClampSite::ZoneHumiditySaturation),
             1,
-            "the below-zero zone humidity ratio records its hold"
+            "the supersaturated zone humidity ratio records its hold"
         );
-        assert_eq!(census.total(), 1, "no other site fires in this probe");
+        assert_eq!(
+            census.count(ClampSite::RelativeHumidity),
+            0,
+            "no relative-humidity clamp may fire during resolve"
+        );
+        assert_eq!(census.total(), 1, "no other site fires in this step");
     }
 
     /// Regression: latent heat was inconsistent between modules (2450 vs 2501 kJ/kg).
@@ -1848,7 +2013,7 @@ mod tests {
         );
     }
 
-    // ── Condensation mass tracking tests (T-0180) ─────────────────────────
+    // Condensation mass tracking tests
 
     /// When latent gain drives w_raw above saturation, the solver clamps w_new
     /// to w_sat and records the condensed mass.

@@ -21,14 +21,14 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 
 pub use super::hpwh_compressor::ElementHpControlMode;
 use super::hpwh_compressor::{
-    self, DEFAULT_BACKUP_EFFICIENCY, DEFAULT_BACKUP_ELEMENT_POWER_W,
-    DEFAULT_BACKUP_ENABLE_OFFSET_C, DEFAULT_CAPACITY_CURVE, DEFAULT_COMPRESSOR_POWER_W,
-    DEFAULT_COP_CURVE, DEFAULT_DEADBAND_C, DEFAULT_FAN_POWER_W, DEFAULT_LOST_HEAT_FRACTION,
-    DEFAULT_LOW_POWER_CAPACITY_CURVE, DEFAULT_LOW_POWER_COP_CURVE,
-    DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C, DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C,
-    DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_ON_TIME_S,
-    DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR, DEFAULT_TANK_TEMP_BOUNDS_C,
-    DEFAULT_ZONE_TEMP_BOUNDS_C,
+    DEFAULT_BACKUP_EFFICIENCY, DEFAULT_BACKUP_ELEMENT_POWER_W, DEFAULT_BACKUP_ENABLE_OFFSET_C,
+    DEFAULT_CAPACITY_CURVE, DEFAULT_COMPRESSOR_POWER_W, DEFAULT_COP_CURVE, DEFAULT_DEADBAND_C,
+    DEFAULT_FAN_POWER_W, DEFAULT_LOST_HEAT_FRACTION, DEFAULT_LOW_POWER_CAPACITY_CURVE,
+    DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
+    DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C,
+    DEFAULT_MIN_ON_TIME_S, DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR,
+    DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, default_condenser_weights,
+    fill_heat_injections,
 };
 use super::siting::{self, Siting};
 use super::tank::{StratifiedTank, StratifiedTankConfig, TemperedDrawConfig, TemperedDrawInputs};
@@ -110,6 +110,10 @@ pub struct HeatPumpWH {
     /// Fractional weights for distributing condenser heat across tank nodes.
     /// Must sum to a positive value; weights are normalized before use.
     condenser_node_weights: Vec<f64>,
+    /// The step's heat injections, built in this persistent scratch (cleared,
+    /// refilled): the condenser's per-node shares are known up front, so the
+    /// buffer allocates once and the step's steady state pays nothing.
+    heat_injections_scratch: Vec<(usize, f64)>,
     /// The tank setpoint; a control sets it at once (this type has no
     /// setpoint ramp).
     setpoint_c: f64,
@@ -258,6 +262,8 @@ impl HeatPumpWH {
             .unwrap_or(n_nodes / 2)
             .min(n_nodes - 1);
 
+        let (condenser_node_weights, heat_injections_scratch) = condenser_layout(n_nodes);
+
         let tank = StratifiedTank::new(StratifiedTankConfig {
             n_nodes,
             height_m: DEFAULT_TANK_HEIGHT_M,
@@ -303,7 +309,8 @@ impl HeatPumpWH {
             thermostat_node,
             thermostat_upper_node: 0,
             condenser_node,
-            condenser_node_weights: default_condenser_weights(n_nodes),
+            condenser_node_weights,
+            heat_injections_scratch,
             setpoint_c: DEFAULT_SETPOINT_C,
             deadband_c: DEFAULT_DEADBAND_C,
             configured_setpoint_c: DEFAULT_SETPOINT_C,
@@ -442,7 +449,7 @@ impl HeatPumpWH {
         self.thermostat_node = n_nodes.saturating_sub(1);
         self.thermostat_upper_node = 0;
         self.condenser_node = if n_nodes > 1 { n_nodes / 2 } else { 0 };
-        self.condenser_node_weights = default_condenser_weights(n_nodes);
+        (self.condenser_node_weights, self.heat_injections_scratch) = condenser_layout(n_nodes);
 
         self.setpoint_c = c.setpoint_c.unwrap_or(DEFAULT_SETPOINT_C);
         self.deadband_c = c.deadband_c.unwrap_or(DEFAULT_DEADBAND_C);
@@ -1059,7 +1066,14 @@ impl Equipment for HeatPumpWH {
         let delivered_er_w = backup_power_w * self.backup_efficiency;
         let q_tank_delivered_w = delivered_hp_w + delivered_er_w;
 
-        let heat_injections = build_heat_injections(
+        // The step's heat injections, built in the equipment's persistent
+        // scratch (cleared, refilled): the condenser's per-node shares are
+        // known up front, so the buffer allocates once and the step's steady
+        // state pays nothing. Each node's share divides by the weights' sum
+        // inline, keeping the division order (and therefore the physics)
+        // unchanged.
+        fill_heat_injections(
+            &mut self.heat_injections_scratch,
             &self.condenser_node_weights,
             q_tank_delivered_w,
             self.tank.n_nodes(),
@@ -1084,10 +1098,14 @@ impl Equipment for HeatPumpWH {
             hot_draw_temp_c,
             setpoint_temp_c: self.setpoint_c,
         };
-        let tempered_flow_m3_s =
-            self.draw_flow_rate_kg_s / water_density_kg_m3(self.tank.node_temps()[0]);
-        let hot_flow_m3_s =
-            appliance_draw_kg_s.unwrap_or(0.0) / water_density_kg_m3(self.tank.node_temps()[0]);
+        // Pre-step top-node density, evaluated once for both pre-step flow
+        // conversions. The post-step conversion below keeps its own call:
+        // step_tempered changes the top node's temperature, and the two
+        // densities must stay bit-identical to the pre-hoist physics
+        // (including NaN propagation from a NaN tank).
+        let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
+        let tempered_flow_m3_s = self.draw_flow_rate_kg_s / rho_top_pre;
+        let hot_flow_m3_s = appliance_draw_kg_s.unwrap_or(0.0) / rho_top_pre;
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
                 ambient_temp_c: inlet.dry_bulb_c,
@@ -1095,7 +1113,7 @@ impl Equipment for HeatPumpWH {
                 hot_flow_m3_s,
                 mains_temp_c: self.mains_temp_c,
             },
-            &heat_injections,
+            &self.heat_injections_scratch,
             tmv,
             dt,
         )?;
@@ -1686,12 +1704,14 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
     fields
 }
 
-fn build_heat_injections(weights: &[f64], q_w: f64, n_nodes: usize) -> Vec<(usize, f64)> {
-    hpwh_compressor::build_heat_injections(weights, q_w, n_nodes)
-}
-
-fn default_condenser_weights(n_nodes: usize) -> Vec<f64> {
-    hpwh_compressor::default_condenser_weights(n_nodes)
+/// The condenser layout for an `n_nodes` tank: the distribution weights and
+/// a scratch buffer sized to the injection bound (at most one entry per tank
+/// node).
+fn condenser_layout(n_nodes: usize) -> (Vec<f64>, Vec<(usize, f64)>) {
+    (
+        default_condenser_weights(n_nodes),
+        Vec::with_capacity(n_nodes),
+    )
 }
 
 #[cfg(test)]
@@ -1704,13 +1724,13 @@ mod tests {
         ZoneState, telemetry_keys as tk,
     };
 
-    use super::hpwh_compressor::{
+    use super::{HeatPumpWH, weighted_average_tank_temp};
+    use crate::water_heater::hpwh_compressor::{
         DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_LOW_POWER_CAPACITY_CURVE,
         DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
         DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_RATED_COP,
-        DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C,
+        DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, fill_heat_injections,
     };
-    use super::{HeatPumpWH, weighted_average_tank_temp};
     use crate::{Equipment, EquipmentConfig, EquipmentTypedConfig, HeatPumpWaterHeaterConfig};
 
     fn env(zone_temp_c: f64) -> EnvironmentState {
@@ -2418,6 +2438,184 @@ mod tests {
             pre_save.to_bits(),
             post_load.to_bits(),
             "REACTIVE_POWER_KVAR must be bit-identical after save/load round-trip"
+        );
+    }
+
+    /// The heat-injection fill's edge contracts, unchanged from the
+    /// vector-returning builder it replaced: zero heat yields an empty
+    /// scratch, a non-positive weight sum concentrates all heat at the
+    /// bottom node, out-of-tank weights are filtered, and each share divides
+    /// by the weight sum (the exact expression the physics parity requires).
+    #[test]
+    fn heat_injection_fill_preserves_empty_zero_and_bottom_node_fallbacks() {
+        let weights = [0.0, 0.0, 1.0, 2.0, 0.0, 4.0];
+        let weight_sum: f64 = weights.iter().sum();
+        let q_w = 1_234.567;
+        let mut scratch = Vec::with_capacity(weights.len());
+
+        fill_heat_injections(&mut scratch, &weights, q_w, 6);
+        assert_eq!(scratch.len(), 3, "only the weighted nodes receive heat");
+        for &(node, q) in &scratch {
+            let expected = q_w * weights[node] / weight_sum;
+            assert_eq!(
+                q.to_bits(),
+                expected.to_bits(),
+                "node {node}'s share must divide by the weight sum in place"
+            );
+        }
+
+        for non_positive_weights in [[0.0; 6].as_slice(), &[-1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[]] {
+            fill_heat_injections(&mut scratch, non_positive_weights, 1_500.0, 6);
+            assert_eq!(
+                scratch,
+                vec![(5, 1_500.0)],
+                "non-positive weights {non_positive_weights:?} must fall back to the bottom node"
+            );
+        }
+
+        fill_heat_injections(&mut scratch, &weights, q_w, 3);
+        assert_eq!(scratch.len(), 1, "out-of-tank weights must be filtered");
+        assert_eq!(scratch[0].0, 2);
+        assert_eq!(
+            scratch[0].1.to_bits(),
+            (q_w * weights[2] / weight_sum).to_bits(),
+            "the remaining in-tank share must retain its exact arithmetic"
+        );
+
+        fill_heat_injections(&mut scratch, &weights, 0.0, 6);
+        assert!(
+            scratch.is_empty(),
+            "zero heat after an active step must clear stale injections"
+        );
+    }
+
+    /// Initialization preallocates the heat-injection scratch, so every active
+    /// step, including the first, allocates nothing across the complete step.
+    #[test]
+    fn hpwh_active_steps_are_allocation_free() {
+        for tank_nodes in [1, 6, 12] {
+            let mut typed = base_typed_config();
+            typed.tank_nodes = Some(tank_nodes);
+            let config = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(config.clone());
+            let e = env(21.0);
+            eq.init(&config, &e).unwrap();
+
+            let mut p = ports();
+            for step in 0..4 {
+                let before = hares_types::alloc_count::thread_allocations()
+                    .expect("the unit-test allocator is installed");
+                eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+                let after = hares_types::alloc_count::thread_allocations()
+                    .expect("the unit-test allocator is installed");
+                assert_eq!(
+                    after,
+                    before,
+                    "the {tank_nodes}-node active step {step} allocated {} times",
+                    after.saturating_sub(before)
+                );
+                assert!(
+                    eq.compressor_on,
+                    "the {tank_nodes}-node fixture must actively heat"
+                );
+            }
+        }
+    }
+
+    /// The runtime-derived scratch (`heat_injections_scratch`) lives outside
+    /// `HpwhState` v5: a checkpoint saves and restores byte-identically, and
+    /// the restored unit steps on with bit-identical physics and
+    /// allocation-free steps.
+    #[test]
+    fn checkpoint_round_trips_byte_identically_and_steps_remain_allocation_free() {
+        // A v5 blob from before the runtime scratch was introduced pins the
+        // persisted wire format. A deliberate schema change requires a new
+        // checkpoint version rather than an update to this fixture.
+        const V5_AFTER_ONE_ACTIVE_STEP: &[u8] = &[
+            5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 74, 64, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0,
+            240, 63, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 57, 1, 0, 0, 0, 6,
+            54, 80, 75, 82, 66, 19, 68, 64, 54, 80, 75, 82, 66, 19, 68, 64, 54, 80, 75, 82, 66, 19,
+            68, 64, 54, 80, 75, 82, 66, 19, 68, 64, 76, 135, 103, 211, 160, 255, 67, 64, 71, 165,
+            165, 184, 103, 255, 67, 64, 248, 116, 177, 234, 231, 188, 137, 163, 173, 12, 68, 64,
+            127, 240, 165, 118, 28, 118, 1, 64, 152, 227, 168, 201, 235, 226, 241, 63, 158, 93,
+            123, 3, 215, 76, 132, 64, 1, 158, 93, 123, 3, 215, 76, 132, 64, 5, 198, 168, 171, 205,
+            89, 100, 64, 158, 93, 123, 3, 215, 52, 131, 64, 0, 0, 0, 0, 0, 0, 0, 0, 206, 119, 40,
+            157, 1, 183, 134, 64, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 78, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 154, 63, 226, 116,
+        ];
+
+        let config = config();
+        let e = env(21.0);
+
+        let mut eq = HeatPumpWH::new(config.clone());
+        eq.init(&config, &e).unwrap();
+        let mut p_warm = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p_warm).unwrap();
+        let checkpoint = eq.save_state().unwrap();
+        assert_eq!(
+            checkpoint.as_slice(),
+            V5_AFTER_ONE_ACTIVE_STEP,
+            "the checkpoint must match the pinned v5 bytes: a schema change needs a \
+             checkpoint version bump, a physics change a deliberate re-pin"
+        );
+
+        let mut restored = HeatPumpWH::new(config.clone());
+        restored.init(&config, &e).unwrap();
+        restored.load_state(&checkpoint).unwrap();
+        assert_eq!(
+            restored.save_state().unwrap(),
+            checkpoint,
+            "a loaded checkpoint must re-save byte-identically (no schema drift)"
+        );
+
+        // Both units now take an identical step: the restored one must match
+        // the original bit for bit, with no allocation in either complete step.
+        // Fresh port slots on both sides: the comparison must see only the
+        // step's own contribution, not the warm-up step's residue.
+        let mut p = ports();
+        let mut p_restored = ports();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        restored
+            .step(&e, Duration::from_secs(60), &mut p_restored)
+            .unwrap();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
+        assert_eq!(
+            after,
+            before,
+            "the original and restored steps allocated {} times",
+            after.saturating_sub(before)
+        );
+
+        for (node, (original, restored)) in eq
+            .tank
+            .node_temps()
+            .iter()
+            .zip(restored.tank.node_temps())
+            .enumerate()
+        {
+            assert_eq!(
+                original.to_bits(),
+                restored.to_bits(),
+                "tank node {node} must be bit-identical after the checkpoint round-trip"
+            );
+        }
+        assert_eq!(eq.telemetry().len(), restored.telemetry().len());
+        for (key, original) in eq.telemetry().iter() {
+            let restored = restored.telemetry().get(key).expect("telemetry restored");
+            assert_eq!(
+                original.to_bits(),
+                restored.to_bits(),
+                "{key} must be bit-identical after the checkpoint round-trip"
+            );
+        }
+        assert_eq!(
+            p.electrical.load_power_w.to_bits(),
+            p_restored.electrical.load_power_w.to_bits(),
+            "the stepped electrical draw must be bit-identical after the round-trip"
         );
     }
 

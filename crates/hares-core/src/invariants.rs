@@ -98,7 +98,7 @@ impl InvariantChecker {
     /// Verifies reactive power balance across the bus.
     ///
     /// The check asserts:
-    /// `|Q_solver − Q_ports| < max(0.001, 1e-6 · gross_reactive_flux)` (kvar)
+    /// `|Q_solver − Q_ports| < max(0.001, 1e-6 · gross_reactive_flux)` (var)
     ///
     /// Unlike active power, reactive power is accumulated as one signed sum
     /// (no load/gen split).  The gross reactive flux is therefore
@@ -140,7 +140,7 @@ impl InvariantChecker {
     /// Verifies electrical power balance across the bus.
     ///
     /// The check asserts:
-    /// `|P_grid + Σ P_equipment_ports| < max(0.001, 1e-6 · Σ|P_i|)` (kW)
+    /// `|P_grid + Σ P_equipment_ports| < max(0.001, 1e-6 · Σ|P_i|)` (W)
     pub fn check_electrical(
         &self,
         p_grid: f64,
@@ -170,7 +170,7 @@ impl InvariantChecker {
         // Use gross flux (sum of absolute values of all terms on the bus)
         // for relative tolerance — a balanced system with large opposed fluxes
         // still has floating-point accumulation error proportional to gross
-        // magnitude. Floor of 0.001 kW (1 W) for near-zero systems.
+        // magnitude. Floor of 0.001 W (1 mW) for near-zero systems.
         let gross_flux: f64 = p_grid.abs() + p_equipment_ports.iter().map(|p| p.abs()).sum::<f64>();
         let tolerance = f64::max(0.001, 1e-6 * gross_flux);
         if residual >= tolerance {
@@ -748,14 +748,14 @@ mod tests {
 
     #[test]
     fn electrical_balance_passes_when_balanced() {
-        // Grid supplies 3 kW, equipment draws 3 kW → net = 0.
+        // Grid supplies 3 W, equipment draws 3 W → net = 0.
         let result = checker().check_electrical(3.0, &[-3.0]);
         assert!(result.is_ok());
     }
 
     #[test]
     fn electrical_balance_fails_when_imbalanced() {
-        // Grid 3 kW, equipment 2 kW → residual = 1 kW > 0.001 kW.
+        // Grid 3 W, equipment 2 W → residual = 1 W > 0.001 W.
         let result = checker().check_electrical(3.0, &[-2.0]);
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -769,7 +769,7 @@ mod tests {
     fn electrical_balance_passes_with_zip_adjusted_port_load() {
         // IEEE residential ZIP: Z=0.2, I=0.2, P=0.6 at V=0.95 pu.
         // scale = 0.2·0.95² + 0.2·0.95 + 0.6 = 0.2·0.9025 + 0.19 + 0.6 = 0.9705
-        // p_load = 10 kW, p_gen = 0 kW.
+        // p_load = 10 W, p_gen = 0 W.
         let scale = 0.2_f64 * 0.95_f64.powi(2) + 0.2 * 0.95 + 0.6;
         let p_load = 10.0_f64;
         let p_gen = 0.0_f64;
@@ -779,7 +779,7 @@ mod tests {
         let result = checker().check_electrical(p_grid, &[-port_net]);
         assert!(
             result.is_ok(),
-            "ZIP-adjusted comparison should pass; residual should be < 0.001 kW"
+            "ZIP-adjusted comparison should pass; residual should be < 0.001 W"
         );
     }
 
@@ -801,46 +801,46 @@ mod tests {
 
     #[test]
     fn electrical_balance_tolerance_scales_with_system_size() {
-        // 10,000 kW system: gross_flux ≈ 20,000 kW → tolerance ≈ max(0.001, 1e-6*20000) = 0.02 kW.
-        // A 0.010 kW residual is under tolerance and should pass.
+        // 10,000 W system: gross_flux ≈ 20,000 W → tolerance ≈ max(0.001, 1e-6*20000) = 0.02 W.
+        // A 0.010 W residual is under tolerance and should pass.
         let p_grid = 10000.0;
         let p_equipment = -9999.99; // residual = |10000 - 9999.99| = 0.01
         let result = checker().check_electrical(p_grid, &[p_equipment]);
         assert!(
             result.is_ok(),
-            "0.01 kW residual should pass for 10,000 kW system (tolerance ≈ 0.02 kW)"
+            "0.01 W residual should pass for 10,000 W system (tolerance ≈ 0.02 W)"
         );
     }
 
     #[test]
     fn electrical_balance_fails_when_residual_exceeds_scaled_tolerance() {
-        // Same 10,000 kW system: tolerance ≈ 0.02 kW. 0.03 kW residual exceeds it.
+        // Same 10,000 W system: tolerance ≈ 0.02 W. 0.03 W residual exceeds it.
         let p_grid = 10000.0;
         let p_equipment = -9999.97; // residual = |10000 - 9999.97| = 0.03
         let result = checker().check_electrical(p_grid, &[p_equipment]);
         assert!(
             result.is_err(),
-            "0.03 kW residual should fail for 10,000 kW system (tolerance ≈ 0.02 kW)"
+            "0.03 W residual should fail for 10,000 W system (tolerance ≈ 0.02 W)"
         );
     }
 
     #[test]
     fn electrical_balance_catches_small_residual_on_tiny_system() {
-        // 0.05 kW system: gross_flux ≈ 0.1 kW → tolerance = floor = 0.001 kW.
-        // 0.002 kW residual > 0.001 kW floor → must fail.
+        // 0.05 W system: gross_flux ≈ 0.1 W → tolerance = floor = 0.001 W.
+        // 0.002 W residual > 0.001 W floor → must fail.
         let p_grid = 0.052;
         let p_equipment = -0.05; // residual = |0.052 - 0.05| = 0.002
         let result = checker().check_electrical(p_grid, &[p_equipment]);
         assert!(
             result.is_err(),
-            "0.002 kW residual should fail for 0.05 kW system (tolerance floor = 0.001 kW)"
+            "0.002 W residual should fail for 0.05 W system (tolerance floor = 0.001 W)"
         );
     }
 
     #[test]
     fn electrical_balance_floor_tolerance_works_near_zero() {
-        // Near-zero system: gross_flux small → tolerance = floor = 0.001 kW.
-        // Residual of 0.0005 kW is under floor and should pass.
+        // Near-zero system: gross_flux small → tolerance = floor = 0.001 W.
+        // Residual of 0.0005 W is under floor and should pass.
         let result = checker().check_electrical(0.0, &[0.0005]);
         assert!(result.is_ok());
     }
@@ -873,8 +873,8 @@ mod tests {
 
     #[test]
     fn reactive_balance_fails_with_solver_negative_ports_positive() {
-        // Divergent signs: solver says -3 kvar (supplying), ports say +3 kvar
-        // (absorbing).  Residual = 6 kvar > tolerance.
+        // Divergent signs: solver says -3 var (supplying), ports say +3 var
+        // (absorbing).  Residual = 6 var > tolerance.
         let result = checker().check_reactive(-3.0, 3.0);
         assert!(result.is_err());
         let err = result.unwrap_err();
@@ -886,32 +886,32 @@ mod tests {
 
     #[test]
     fn reactive_balance_tolerance_scales_with_system_size() {
-        // 10,000 kvar system: gross_flux = 10000 → tol ≈ max(0.001, 1e-6*10000) = 0.01 kvar.
-        // 0.005 kvar residual < 0.01 → passes.
+        // 10,000 var system: gross_flux = 10000 → tol ≈ max(0.001, 1e-6*10000) = 0.01 var.
+        // 0.005 var residual < 0.01 → passes.
         let result = checker().check_reactive(10000.0, 9999.995);
         assert!(
             result.is_ok(),
-            "0.005 kvar residual should pass for 10,000 kvar system (tolerance ≈ 0.01 kvar)"
+            "0.005 var residual should pass for 10,000 var system (tolerance ≈ 0.01 var)"
         );
     }
 
     #[test]
     fn reactive_balance_fails_when_residual_exceeds_scaled_tolerance() {
-        // Same 10,000 kvar system → tol ≈ 0.01 kvar. 0.02 kvar residual exceeds it.
+        // Same 10,000 var system → tol ≈ 0.01 var. 0.02 var residual exceeds it.
         let result = checker().check_reactive(10000.0, 9999.98);
         assert!(
             result.is_err(),
-            "0.02 kvar residual should fail for 10,000 kvar system (tolerance ≈ 0.01 kvar)"
+            "0.02 var residual should fail for 10,000 var system (tolerance ≈ 0.01 var)"
         );
     }
 
     #[test]
     fn reactive_balance_catches_small_residual_on_tiny_system() {
-        // 0.05 kvar system: tolerance floor = 0.001 kvar. 0.002 > floor → fail.
+        // 0.05 var system: tolerance floor = 0.001 var. 0.002 > floor → fail.
         let result = checker().check_reactive(0.052, 0.05);
         assert!(
             result.is_err(),
-            "0.002 kvar residual should fail for 0.05 kvar system (tolerance floor = 0.001 kvar)"
+            "0.002 var residual should fail for 0.05 var system (tolerance floor = 0.001 var)"
         );
     }
 
@@ -1242,7 +1242,7 @@ mod tests {
     }
 
     /// Without accounting for condensation mass, a clamped step that would
-    /// otherwise balance fails the invariant — this is the bug T-0180 fixes.
+    /// otherwise balance fails the invariant.
     #[test]
     fn moisture_balance_fails_when_condensation_not_accounted() {
         let h_fg = 2_501_000.0;
@@ -1659,7 +1659,7 @@ mod tests {
             42,
             &[
                 ("q_sum", None, f64::NAN),
-                ("net_kw", None, 1.5),
+                ("net_w", None, 1.5),
                 ("delta_m_water", None, 0.001),
             ],
         );
@@ -1681,7 +1681,7 @@ mod tests {
             7,
             &[
                 ("q_sum", None, 1000.0),
-                ("net_kw", None, 1.5),
+                ("net_w", None, 1.5),
                 ("delta_m_water", Some(ZoneId(1)), 0.001),
             ],
         );
@@ -1691,12 +1691,12 @@ mod tests {
     /// Infinity is non-finite and is caught by the same guard.
     #[test]
     fn nan_screen_catches_infinity() {
-        let result = checker().check_nan_screen(1, &[("net_kw", None, f64::INFINITY)]);
+        let result = checker().check_nan_screen(1, &[("net_w", None, f64::INFINITY)]);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(
             &err,
-            HaresError::NanDetected { value_name, .. } if value_name == "net_kw"
+            HaresError::NanDetected { value_name, .. } if value_name == "net_w"
         ));
     }
 

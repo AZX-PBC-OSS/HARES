@@ -27,7 +27,12 @@ pub use electrical_solver::{
     ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError, SolverZipCoefficients,
 };
 pub use fluid_solver::{FluidSolver, FluidSolverConfig};
-pub use humidity_solver::{HumiditySolver, HumiditySolverConfig};
+pub use humidity_solver::{
+    HUMIDITY_PAYLOAD_ALPHA_OFFSET, HUMIDITY_PAYLOAD_CONDENSATION_FLAG_OFFSET,
+    HUMIDITY_PAYLOAD_CONDENSATION_MASS_KG_OFFSET, HUMIDITY_PAYLOAD_STRIDE,
+    HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, HumiditySolver,
+    HumiditySolverConfig,
+};
 pub use longwave_radiation::{
     EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW, ExteriorSurface,
     INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorSurface, SOLAR_ABSORPTANCE_DEFAULT,

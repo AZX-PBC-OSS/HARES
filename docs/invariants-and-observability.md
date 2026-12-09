@@ -31,14 +31,14 @@ currently wired into `Dwelling::check_step_invariants`.
 | Check                     | Equation                                            | Tolerance                          | Fatal? | Wired? |
 |---------------------------|-----------------------------------------------------|------------------------------------|--------|--------|
 | `thermal_balance`         | \|Σ (B_d·u contributions) − Σ C_i·ΔT_i/dt + Σ (A_d−I)·x contributions\| < tol | max(1.0, 1e-6 × gross_flux) | Yes    | Yes    |
-| `electrical_balance`      | \|P_grid + Σ P_equipment\| < tol                    | max(0.001, 1e-6 × gross_flux) kW  | Yes    | Yes    |
+| `electrical_balance`      | \|P_grid + Σ P_equipment\| < tol                    | max(0.001, 1e-6 × gross_flux) W   | Yes    | Yes    |
 | `moisture_balance`        | \|Δm_water − Σ(Q_latent·dt / h_fg)\| < tol         | max(5e-4, 1e-4 × gross_moisture_mass_kg) | Yes    | Yes    |
 | `moisture_sorption`       | \|independent_physical_kg − actual_delta_kg\| < tol | max(1.0, 5.0 × gross_moisture_mass_kg) | Yes    | Yes    |
 | `zone_temperature_bounds` | T_conditioned ∈ [−50, 80] °C, finite               | —                                  | Yes    | Yes    |
 | `unconditioned_zone_temperature_bounds` | T_unconditioned ∈ [−50, 120] °C, finite | —                                  | Yes    | Yes    |
 | `tank_temperature_bounds` | T_tank ∈ [0, 100] °C, finite                       | —                                  | Yes    | Yes    |
 | `soc_bounds`              | SoC ∈ [0, 1], accumulated error < 0.001            | —                                  | No     | Yes (warn-only) |
-| `reactive_balance`        | \|Q_solver − Q_ports\| < tol                         | max(0.001, 1e-6 × max(\|Q_solver\|, \|Q_ports\|)) kvar | Yes    | Yes    |
+| `reactive_balance`        | \|Q_solver − Q_ports\| < tol                         | max(0.001, 1e-6 × max(\|Q_solver\|, \|Q_ports\|)) var | Yes    | Yes    |
 
 **Thermal tolerance** uses gross flux (sum of absolute values of all gain terms)
 for the relative component, not net sum — a balanced system with large opposed
@@ -84,8 +84,8 @@ These fire every timestep after solver resolution but before port zeroing:
 | `zone_temperature_bounds`           | `InvariantViolation`      | Conditioned zone temps within [−50, 80] °C; unconditioned within [−50, 120] °C |
 | `electrical_net_finite`             | `InvariantViolation`      | `electrical_solver.net_active_w()` and `electrical_solver.net_reactive_var()` are finite (always-on; fires in all builds) |
 | `zone_temperature_nan`              | `InvariantViolation`      | All zone temperatures are finite — NaN propagates silently through output recording and control (always-on; fires in all builds) |
-| `electrical_balance`                | `InvariantViolation`      | Solver net matches port accumulation: \|solver + ports\| < max(0.001, 1e-6 × gross_flux) kW |
-| `reactive_balance`                  | `InvariantViolation`      | Solver reactive net matches port accumulation: \|q_solver − q_ports\| < max(0.001, 1e-6 × gross_reactive_flux) kvar |
+| `electrical_balance`                | `InvariantViolation`      | Solver net matches port accumulation: \|solver + ports\| < max(0.001, 1e-6 × gross_flux) W |
+| `reactive_balance`                  | `InvariantViolation`      | Solver reactive net matches port accumulation: \|q_solver − q_ports\| < max(0.001, 1e-6 × gross_reactive_flux) var |
 | `thermal_balance`                   | `InvariantViolation`      | Full-system energy conservation: external (B_d·u) + coupling (h) = stored (C·ΔT/dt) + envelope conduction ((A_d−I)·x) |
 | `humidity_payload_finite`           | `InvariantViolation`      | Every value in humidity domain payload is finite               |
 | `moisture_balance`                  | `InvariantViolation`      | Moisture mass conservation: independently-tracked sources/sinks match solver output |
@@ -129,7 +129,7 @@ HaresError::NanDetected {
 ```rust
 HaresError::Equipment(
     "port/core electrical consistency violation for '<name>': <detail> \
-     (port deltas this step: load <W> W, generation <W> W, reactive <kvar> kvar)"
+     (port deltas this step: load <W> W, generation <W> W, reactive <var> VAR)"
 )
 ```
 

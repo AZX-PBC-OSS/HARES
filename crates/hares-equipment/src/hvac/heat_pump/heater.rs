@@ -324,7 +324,7 @@ impl HeaterControl {
 struct HeaterStep {
     thermal_output_w: f64,
     electric_w: f64,
-    /// Compressor-only electric power [kW], excluding fan, ER backup, and pan heater.
+    /// Compressor-only electric power [W], excluding fan, ER backup, and pan heater.
     /// Used for COP per AHRI/SEER convention.
     compressor_w: f64,
     fan_w: f64,
@@ -1456,15 +1456,38 @@ impl HeatPumpHeaterCore {
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
         let dt_s = dt.as_secs_f64();
 
-        // Pre-compute defrost conditions for FSM advance. evaluate_defrost is
-        // pure and uses only current weather + config, so we can call it here.
         let hp_on_control_pre = matches!(
             self.operating_mode,
             OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
         );
-        let defrost_conditions = if hp_on_control_pre {
+        // The inlet wet-bulb is a nested bisection, so compute it at most once
+        // per step and only when the defrost model actually reads it. The
+        // pre-step FSM check and compute_step share this one value; only their
+        // DefrostResults differ, because their capacity and runtime inputs do.
+        let inlet_wb_c = if hp_on_control_pre
+            && self
+                .defrost_config
+                .uses_inlet_wet_bulb(env.weather.outdoor_temp_c)
+        {
             let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
-            let pressure_pa = env.weather.pressure_pa();
+            Some(hares_physics::psychrometrics::zone_wet_bulb_c(
+                zone,
+                env.weather.pressure_pa(),
+            ))
+        } else {
+            None
+        };
+
+        // The discrete defrost FSM resolves its event only at steps at or
+        // below the cycle duration; a longer step cannot, and the continuous
+        // model owns the multipliers there, so the pre-step evaluation is
+        // skipped entirely.
+        let discrete_cycle = self.defrost_config.defrost_discrete_cycle
+            && self.defrost_cycle_tracker.resolves_event_at(dt_s);
+
+        // Pre-compute defrost conditions for FSM advance. evaluate_defrost is
+        // pure and uses only current weather + config, so we can call it here.
+        let defrost_conditions = if discrete_cycle && hp_on_control_pre {
             let max_capacity_w = self
                 .hvac
                 .config
@@ -1472,20 +1495,19 @@ impl HeatPumpHeaterCore {
                 .last()
                 .copied()
                 .unwrap_or(0.0);
-            let current_cap = max_capacity_w;
             let rtf = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
             let defrost = evaluate_defrost(
                 &self.defrost_config,
                 DefrostInputs {
                     outdoor_db_c: env.weather.outdoor_temp_c,
                     outdoor_humidity_ratio: env.weather.outdoor_humidity_ratio,
-                    pressure_pa,
-                    inlet_wb_c: hares_physics::psychrometrics::zone_wet_bulb_c(zone, pressure_pa),
+                    pressure_pa: env.weather.pressure_pa(),
+                    inlet_wb_c,
                     rated_capacity_w: max_capacity_w,
-                    current_capacity_w: current_cap,
+                    current_capacity_w: max_capacity_w,
                     runtime_fraction: rtf,
                 },
-            );
+            )?;
             (defrost.active, defrost.time_fraction)
         } else {
             (false, 0.0)
@@ -1498,9 +1520,7 @@ impl HeatPumpHeaterCore {
         // a step longer than the event cannot, and the continuous model owns
         // the multipliers there). With the continuous model the tracker stays
         // dormant and evaluate_defrost owns the multipliers.
-        if self.defrost_config.defrost_discrete_cycle
-            && self.defrost_cycle_tracker.resolves_event_at(dt_s)
-        {
+        if discrete_cycle {
             self.defrost_cycle_tracker.advance(
                 dt_s,
                 defrost_conditions.1,
@@ -1509,7 +1529,7 @@ impl HeatPumpHeaterCore {
             )?;
         }
 
-        let step = self.compute_step(env, dt_s)?;
+        let step = self.compute_step(env, dt_s, inlet_wb_c, discrete_cycle)?;
 
         if step.thermal_output_w > 0.0 {
             let sensible_gain_w = step.thermal_output_w - step.latent_gain_w;
@@ -1556,7 +1576,7 @@ impl HeatPumpHeaterCore {
         // Record borehole heat exchange for transient ground model.
         // Heating mode: heat is extracted FROM the ground (negative Q in
         // Eskilson's convention). Q_ground = -(thermal_output - compressor_power).
-        // Note: thermal_output_w is in W, compressor_w is in kW.
+        // Note: thermal_output_w and compressor_w are both in W.
         let borehole_heat_w = -(step.thermal_output_w - (step.compressor_w));
         self.source_temp
             .record_source_heat_rate(borehole_heat_w, dt_s);
@@ -1850,7 +1870,13 @@ impl HeatPumpHeaterCore {
         Ok(())
     }
 
-    fn compute_step(&mut self, env: &EnvironmentState, dt_s: f64) -> crate::Result<HeaterStep> {
+    fn compute_step(
+        &mut self,
+        env: &EnvironmentState,
+        dt_s: f64,
+        inlet_wb_c: Option<f64>,
+        discrete_cycle: bool,
+    ) -> crate::Result<HeaterStep> {
         let dt_min = dt_s / 60.0;
         let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
         let pressure_pa = env.weather.pressure_pa();
@@ -2054,8 +2080,6 @@ impl HeatPumpHeaterCore {
         // compressor is off, but the multipliers only apply during actual
         // compressor operation, otherwise the equipment reports phantom
         // draw while commanded off.
-        let discrete_cycle = self.defrost_config.defrost_discrete_cycle
-            && self.defrost_cycle_tracker.resolves_event_at(dt_s);
         let is_discrete_defrosting =
             discrete_cycle && self.defrost_cycle_tracker.is_defrosting() && hp_on;
 
@@ -2076,12 +2100,12 @@ impl HeatPumpHeaterCore {
                     outdoor_db_c: env.weather.outdoor_temp_c,
                     outdoor_humidity_ratio: env.weather.outdoor_humidity_ratio,
                     pressure_pa,
-                    inlet_wb_c: hares_physics::psychrometrics::zone_wet_bulb_c(zone, pressure_pa),
+                    inlet_wb_c,
                     rated_capacity_w: max_capacity_w,
                     current_capacity_w: hp_capacity_w,
                     runtime_fraction: plr,
                 },
-            )
+            )?
         } else {
             DefrostResult::inactive()
         };
@@ -3142,7 +3166,8 @@ mod tests {
         telemetry_keys as tk,
     };
 
-    use super::super::constants::MSHP_DEFAULT_STAGE_RATIOS;
+    use super::super::constants::{DEFROST_CAPACITY_MULTIPLIER_BASE, MSHP_DEFAULT_STAGE_RATIOS};
+    use super::super::defrost::{DefrostInputs, DefrostResult, DefrostStrategy, evaluate_defrost};
     use super::{ASHPHeater, GshpHeater, MinisplitHeater, SpeedControlMode, WshpHeater};
     use crate::hvac::ThermostatMode;
     use crate::hvac::heating_config::HvacSetpointConfig;
@@ -4269,6 +4294,387 @@ mod tests {
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
         assert_eq!(eq.telemetry().get(tk::DEFROST_ACTIVE), Some(0.0));
+    }
+
+    /// Defrost, applied-power, and FSM telemetry from one `ASHPHeater` step.
+    struct DefrostStepOutput {
+        active: f64,
+        time_fraction: f64,
+        extra_power_w: f64,
+        q_w: f64,
+        capacity_multiplier: f64,
+        part_load_ratio: f64,
+        electric_w: f64,
+        hp_capacity_w: f64,
+        cycle_state: f64,
+        accumulated_frost_s: f64,
+        elapsed_s: f64,
+    }
+
+    impl DefrostStepOutput {
+        fn from_telemetry(tel: &hares_types::Telemetry) -> Self {
+            Self {
+                active: tel.get(tk::DEFROST_ACTIVE).unwrap_or(0.0),
+                time_fraction: tel.get(tk::DEFROST_TIME_FRACTION).unwrap_or(0.0),
+                extra_power_w: tel.get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0),
+                q_w: tel.get(tk::DEFROST_Q_W).unwrap_or(0.0),
+                capacity_multiplier: tel.get(tk::DEFROST_CAPACITY_MULTIPLIER).unwrap_or(0.0),
+                part_load_ratio: tel.get(tk::PART_LOAD_RATIO).unwrap_or(0.0),
+                electric_w: tel.get(tk::ELECTRIC_KW).unwrap_or(0.0),
+                hp_capacity_w: tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0),
+                cycle_state: tel.get(tk::DEFROST_CYCLE_STATE).unwrap_or(0.0),
+                accumulated_frost_s: tel.get(tk::DEFROST_ACCUMULATED_FROST_S).unwrap_or(0.0),
+                elapsed_s: tel.get(tk::DEFROST_ELAPSED_S).unwrap_or(0.0),
+            }
+        }
+
+        fn bits(&self) -> [u64; 11] {
+            [
+                self.active.to_bits(),
+                self.time_fraction.to_bits(),
+                self.q_w.to_bits(),
+                self.capacity_multiplier.to_bits(),
+                self.extra_power_w.to_bits(),
+                self.electric_w.to_bits(),
+                self.hp_capacity_w.to_bits(),
+                self.cycle_state.to_bits(),
+                self.accumulated_frost_s.to_bits(),
+                self.elapsed_s.to_bits(),
+                self.part_load_ratio.to_bits(),
+            ]
+        }
+    }
+
+    fn defrost_step_output(
+        cfg: &EquipmentConfig,
+        environment: &EnvironmentState,
+        dt: Duration,
+    ) -> DefrostStepOutput {
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.init(cfg, environment).unwrap();
+        eq.update_control(environment);
+        eq.step(environment, dt, &mut ports).unwrap();
+        DefrostStepOutput::from_telemetry(eq.telemetry())
+    }
+
+    /// The direct defrost model over the same inputs the production step hands
+    /// it, so a parity assertion compares the wiring rather than re-deriving
+    /// the multipliers.
+    fn direct_defrost_reference(
+        defrost: &DefrostConfig,
+        environment: &EnvironmentState,
+        inlet_wb_c: f64,
+        rated_capacity_w: f64,
+        current_capacity_w: f64,
+        runtime_fraction: f64,
+    ) -> DefrostResult {
+        evaluate_defrost(
+            defrost,
+            DefrostInputs {
+                outdoor_db_c: environment.weather.outdoor_temp_c,
+                outdoor_humidity_ratio: environment.weather.outdoor_humidity_ratio,
+                pressure_pa: environment.weather.pressure_pa(),
+                inlet_wb_c: Some(inlet_wb_c),
+                rated_capacity_w,
+                current_capacity_w,
+                runtime_fraction,
+            },
+        )
+        .expect("the direct reference supplies every required defrost input")
+    }
+
+    fn timed_reverse_cycle_eir_defrost_config() -> DefrostConfig {
+        DefrostConfig {
+            control: DefrostControl::Timed,
+            strategy: DefrostStrategy::ReverseCycle,
+            defrost_time_fraction: 0.05,
+            max_oat_defrost_c: 4.4445,
+            defrost_eir_coeffs: Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            ..DefrostConfig::on_demand(1.0, 0.0)
+        }
+    }
+
+    /// The `Timed + ReverseCycle + EIR` production path must hand the defrost
+    /// model exactly what a direct `evaluate_defrost` call sees: the zone
+    /// wet-bulb computed lazily once per step, the rated capacity, and the
+    /// runtime fraction. Each case's output is compared bit-for-bit against
+    /// that direct reference at both the fine (60 s) and coarse (900 s)
+    /// timesteps, and against the pre-optimization implementation's stepped
+    /// output bits. The coarse step has no discrete event to resolve, so it
+    /// applies the continuous model verbatim; the fine step's Accumulating
+    /// phase carries no average defrost power and uses the model's own capacity
+    /// multiplier for Timed or the bare frost derate for OnDemand.
+    #[test]
+    fn defrost_output_matches_the_direct_model_at_fine_and_coarse_steps() {
+        let timed = timed_reverse_cycle_eir_defrost_config();
+        let on_demand = DefrostConfig::on_demand(1.0, 0.0);
+        // (label, defrost config, discrete-Accumulating capacity multiplier,
+        // reference bits at 60 s and 900 s)
+        let cases = [
+            (
+                "Timed + ReverseCycle + EIR",
+                timed,
+                None,
+                [
+                    [
+                        0x3ff0_0000_0000_0000,
+                        0x3fa9_9999_9999_999a,
+                        0x4048_0b0f_255a_da55,
+                        0x3fe0_3a92_50e9_1978,
+                        0x0000_0000_0000_0000,
+                        0x40a2_04a2_6210_caf3,
+                        0x40af_5239_8971_da55,
+                        0x0000_0000_0000_0000,
+                        0x4008_0000_0000_0000,
+                        0x0000_0000_0000_0000,
+                        0x3ff0_0000_0000_0000,
+                    ],
+                    [
+                        0x3ff0_0000_0000_0000,
+                        0x3fa9_9999_9999_999a,
+                        0x4048_0b0f_255a_da55,
+                        0x3fe0_3a92_50e9_1978,
+                        0x40b7_e7fa_dcfc_a371,
+                        0x40c0_7526_0702_8475,
+                        0x40af_5239_8971_da55,
+                        0x0000_0000_0000_0000,
+                        0x0000_0000_0000_0000,
+                        0x0000_0000_0000_0000,
+                        0x3ff0_0000_0000_0000,
+                    ],
+                ],
+            ),
+            (
+                "OnDemand",
+                on_demand,
+                Some(DEFROST_CAPACITY_MULTIPLIER_BASE),
+                [
+                    [
+                        0x3ff0_0000_0000_0000,
+                        0x3fca_5373_f11c_5267,
+                        0x4068_b99c_212c_222e,
+                        0x3fec_0000_0000_0000,
+                        0x0000_0000_0000_0000,
+                        0x40a8_c1e8_f83f_bd59,
+                        0x40ba_9233_1ef6_9eef,
+                        0x0000_0000_0000_0000,
+                        0x4028_ae3c_b20a_8d41,
+                        0x0000_0000_0000_0000,
+                        0x3ff0_0000_0000_0000,
+                    ],
+                    [
+                        0x3ff0_0000_0000_0000,
+                        0x3fca_5373_f11c_5267,
+                        0x4068_b99c_212c_222e,
+                        0x3fe6_3dbe_a341_cdf9,
+                        0x4064_b862_ca88_9838,
+                        0x40aa_0d6f_24e8_46dd,
+                        0x40b4_f27f_4a64_e214,
+                        0x0000_0000_0000_0000,
+                        0x0000_0000_0000_0000,
+                        0x0000_0000_0000_0000,
+                        0x3ff0_0000_0000_0000,
+                    ],
+                ],
+            ),
+        ];
+        let environment = env(20.0, -5.0, 0.005);
+        let inlet_wb_c = hares_physics::psychrometrics::zone_wet_bulb_c(
+            &environment.zones[0],
+            environment.weather.pressure_pa(),
+        );
+        // `heating_capacity_w: Some(8_000.0)`: the last ladder stage is the
+        // rated capacity `compute_step` passes to the defrost model.
+        let rated_capacity_w = 8_000.0;
+
+        for (label, defrost, discrete_multiplier, reference_steps) in cases {
+            let cfg = heater_config_with(move |typed| typed.defrost = defrost);
+            for ((dt, discrete_accumulating), expected_bits) in [
+                (Duration::from_secs(60), true),
+                (Duration::from_secs(900), false),
+            ]
+            .into_iter()
+            .zip(reference_steps)
+            {
+                let out = defrost_step_output(&cfg, &environment, dt);
+                // With identity curves and the default capacity fraction, the
+                // pre-defrost capacity the model sees is rated * part-load ratio.
+                let current_capacity_w = rated_capacity_w * out.part_load_ratio;
+                let reference = direct_defrost_reference(
+                    &defrost,
+                    &environment,
+                    inlet_wb_c,
+                    rated_capacity_w,
+                    current_capacity_w,
+                    out.part_load_ratio,
+                );
+
+                assert_eq!(
+                    out.active.to_bits(),
+                    1.0_f64.to_bits(),
+                    "{label}: defrost must be active at -5 C OAT (dt={dt:?})"
+                );
+                assert_eq!(
+                    out.time_fraction.to_bits(),
+                    reference.time_fraction.to_bits(),
+                    "{label}: time fraction must match the direct model (dt={dt:?})"
+                );
+                assert_eq!(
+                    out.q_w.to_bits(),
+                    reference.q_defrost_w.to_bits(),
+                    "{label}: q_defrost must match the direct model (dt={dt:?})"
+                );
+                let expected_capacity_multiplier = if discrete_accumulating {
+                    discrete_multiplier.unwrap_or(reference.capacity_multiplier)
+                } else {
+                    reference.capacity_multiplier
+                };
+                assert_eq!(
+                    out.capacity_multiplier.to_bits(),
+                    expected_capacity_multiplier.to_bits(),
+                    "{label}: capacity multiplier must match the documented model (dt={dt:?})"
+                );
+                let expected_extra_power_w = if discrete_accumulating {
+                    0.0
+                } else {
+                    reference.extra_power_w
+                };
+                assert_eq!(
+                    out.extra_power_w.to_bits(),
+                    expected_extra_power_w.to_bits(),
+                    "{label}: defrost power must match the documented model (dt={dt:?})"
+                );
+
+                // Pin the complete stepped result to the pre-optimization
+                // implementation, including the applied heat and power and
+                // the FSM's visible state. The direct-model assertions above
+                // alone would not catch a shared numerical change.
+                assert_eq!(
+                    out.bits(),
+                    expected_bits,
+                    "{label}: the optimization must preserve the reference step bit-for-bit \
+                     (dt={dt:?})"
+                );
+            }
+        }
+    }
+
+    /// The first fine-step Timed + ReverseCycle + EIR event must retain the
+    /// reference transition timing and event output. This reaches the
+    /// Defrosting branch, where the shared wet-bulb affects the concentrated
+    /// event power; the Accumulating cases above carry no average event draw.
+    #[test]
+    fn timed_reverse_cycle_eir_event_matches_reference_bit_for_bit() {
+        let cfg = heater_config_with(|typed| {
+            typed.defrost = timed_reverse_cycle_eir_defrost_config();
+        });
+        let environment = env(20.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.init(&cfg, &environment).unwrap();
+
+        let mut event = None;
+        for step in 0..200 {
+            ports.zero();
+            eq.update_control(&environment);
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            if eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0) {
+                event = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            event,
+            Some(66),
+            "the first defrost event must begin on the reference step"
+        );
+
+        let actual_bits = DefrostStepOutput::from_telemetry(eq.telemetry()).bits();
+        let expected_bits = [
+            0x3ff0_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+            0x0000_0000_0000_0000,
+            0x0000_0000_0000_0000,
+            0x40fd_e1f9_943b_cc4d,
+            0x40fd_f423_30d6_4af3,
+            0x0000_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+            0x4069_2000_0000_0000,
+            0x0000_0000_0000_0000,
+            0x3ff0_0000_0000_0000,
+        ];
+        assert_eq!(
+            actual_bits, expected_bits,
+            "the wet-bulb optimization must preserve the reference defrost event bit-for-bit"
+        );
+    }
+
+    /// At a step longer than the discrete cycle duration the event cannot be
+    /// resolved, so the FSM stays dormant: no pre-step evaluation and no
+    /// `advance`. Many coarse steps in frost-favouring weather must leave the
+    /// tracker untouched while the continuous model keeps the penalty active.
+    #[test]
+    fn coarse_step_keeps_the_discrete_defrost_fsm_dormant() {
+        let cfg = heater_config();
+        let environment = env(18.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.init(&cfg, &environment).unwrap();
+        for _ in 0..3 {
+            eq.update_control(&environment);
+            eq.step(&environment, Duration::from_secs(900), &mut ports)
+                .unwrap();
+            ports.zero();
+        }
+        assert_eq!(
+            eq.telemetry().get(tk::DEFROST_CYCLE_STATE),
+            Some(0.0),
+            "the FSM must stay in Accumulating at a step it cannot resolve"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::DEFROST_ACCUMULATED_FROST_S),
+            Some(0.0),
+            "a dormant FSM must not accumulate frost"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::DEFROST_ACTIVE),
+            Some(1.0),
+            "the continuous model still applies the defrost penalty at coarse steps"
+        );
+    }
+
+    /// The `Timed + ReverseCycle + EIR` path reads the zone wet-bulb: a wetter
+    /// zone must raise the EIR-curve defrost power, and both runs must complete
+    /// (the lazily computed value satisfies the curve rather than tripping the
+    /// fail-closed path). The coarse step is used because the fine step's
+    /// discrete Accumulating phase carries no average defrost power to compare.
+    #[test]
+    fn timed_reverse_cycle_eir_reads_the_zone_wet_bulb() {
+        let cfg = heater_config_with(|typed| {
+            typed.defrost = timed_reverse_cycle_eir_defrost_config();
+        });
+        let dry = env(20.0, -5.0, 0.005);
+        let mut humid = env(20.0, -5.0, 0.005);
+        humid.zones[0].humidity_ratio = 0.013;
+
+        let dry_power = defrost_step_output(&cfg, &dry, Duration::from_secs(900)).extra_power_w;
+        let humid_power = defrost_step_output(&cfg, &humid, Duration::from_secs(900)).extra_power_w;
+        assert!(
+            humid_power > dry_power,
+            "a wetter zone must raise the EIR-curve defrost power: \
+             dry={dry_power}, humid={humid_power}"
+        );
     }
 
     /// Reactive-power contract for the ASHP heater: per-component Q
