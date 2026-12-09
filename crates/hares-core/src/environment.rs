@@ -465,18 +465,24 @@ impl StepWeatherEvaluator {
         let step = usize::try_from(step)
             .map_err(|_| HaresError::InvalidState("the step counter exceeds usize".to_string()))?;
         let weather_len = self.weather.len();
-        // The read the step's start reaches, addressed by the calendar
-        // date of `now` (the local standard time; daylight saving shifts
-        // schedules, not weather). Never a running index.
-        let weather_idx = if weather_len == 0 {
-            0
-        } else {
-            self.row_at(now.naive_local())?
+        // The step's forcing row, when the step's time is the row the table
+        // holds. A hit carries the resampled weather row it was built from,
+        // so the step reads its weather in O(1) instead of re-running the
+        // calendar-date addressing; a miss (a divergent clock time base, a
+        // step past the horizon, or `FORCE_PER_STEP_FORCING`) falls back to
+        // the per-step addressing, whose time base is the clock's own.
+        let row = self.forcing_row(now, step);
+        let weather_idx = match row {
+            Some(row) => row.weather_row_idx as usize,
+            None if weather_len == 0 => 0,
+            None => self.row_at(now.naive_local())?,
         };
         // The calendar mapping's audit trail: at each day boundary where
         // a wrap or leap-day rule applies, the mapping and the day type,
-        // at debug.
-        {
+        // at debug. Guarded so the date arithmetic (the midnight
+        // `pred_opt` included) runs only when a debug subscriber is
+        // interested, and compiles away under `release_max_level_info`.
+        if tracing::enabled!(tracing::Level::DEBUG) {
             let t = now.naive_local();
             if t.hour() == 0 && t.minute() == 0 && t.second() == 0 {
                 let date = t.date();
@@ -515,7 +521,6 @@ impl StepWeatherEvaluator {
         // is not the construction's (a direct-construction caller stepping
         // its own clock, or a step past the horizon) reads the per-step
         // computation, whose time base is the clock's own.
-        let row = self.forcing_row(now, step);
         let (
             outdoor_humidity_ratio,
             outdoor_wet_bulb_c,
@@ -916,7 +921,6 @@ pub struct EnvironmentManager {
     unavailable_flags: Vec<UnavailablePeriodState>,
     // Pre-allocated buffers reused each step to avoid per-step allocations.
     solar_irradiance_buf: Vec<SurfaceIrradiance>,
-    schedule_values_buf: Vec<f64>,
     /// The per-step weather evaluation: the resampled series, the resolved
     /// metadata (the site's values), the start offset, the mains constants
     /// and the forcing table. The environment update and
@@ -1204,7 +1208,6 @@ impl EnvironmentManager {
         )?;
 
         let num_surfaces = surfaces.len();
-        let num_schedule_cols = schedule.columns.len();
         let base_grid = GridState {
             voltage_pu: options.grid.voltage_pu,
             frequency_hz: options.grid.frequency_hz,
@@ -1239,7 +1242,6 @@ impl EnvironmentManager {
             pv_surface_ids: Vec::new(),
             pv_roof_coverage,
             solar_irradiance_buf: Vec::with_capacity(num_surfaces),
-            schedule_values_buf: Vec::with_capacity(num_schedule_cols),
             weather_evaluator,
             solar_projection_plan,
             cached_i0: None,
@@ -1684,14 +1686,18 @@ impl EnvironmentManager {
     /// The conditioned zone's air this step, for the placements that read
     /// it. A missing or non-finite zone state is a broken invariant, not a
     /// value to substitute.
-    fn conditioned_air(&self, clock: &SimClock) -> Result<MoistAir, HaresError> {
+    fn conditioned_air(
+        &self,
+        zones: &[ZoneState],
+        clock: &SimClock,
+    ) -> Result<MoistAir, HaresError> {
         let zone_id = self.conditioned_zone.ok_or_else(|| {
             HaresError::InvalidState(
                 "scheduled-space air needs the conditioned zone, but the building has none"
                     .to_string(),
             )
         })?;
-        let zone = self.zones.iter().find(|z| z.id == zone_id).ok_or_else(|| {
+        let zone = zones.iter().find(|z| z.id == zone_id).ok_or_else(|| {
             HaresError::InvalidState(format!(
                 "conditioned zone {} is missing from the environment's zone state",
                 zone_id.0
@@ -1717,6 +1723,7 @@ impl EnvironmentManager {
 
     fn ambient_other_space_air(
         &self,
+        zones: &[ZoneState],
         clock: &SimClock,
         outdoor_temp_c: f64,
         outdoor_humidity_ratio: f64,
@@ -1735,7 +1742,7 @@ impl EnvironmentManager {
             .iter()
             .any(|location| location.needs_conditioned_zone())
         {
-            Some(self.conditioned_air(clock)?)
+            Some(self.conditioned_air(zones, clock)?)
         } else {
             None
         };
@@ -1793,13 +1800,50 @@ impl EnvironmentManager {
         }
     }
 
-    /// Update `state` in-place for the current clock step.
+    /// Update `state` in-place for the current clock step, overwriting
+    /// `state.zones` with the manager's own zone buffer.
     ///
     /// Reads zone temperatures from the internal buffer (populated by a prior
     /// [`Self::feed_zones`] call or the previous [`Self::update`] call). All heap-allocated
     /// fields inside `state` are cleared and refilled, reusing existing
-    /// capacity and eliminating per-step allocations on the hot path.
+    /// capacity and eliminating per-step allocations on the hot path. The
+    /// dwelling step pipeline uses [`Self::update_in_place_preserving_zones`]
+    /// instead, keeping the live zone state in `state` itself.
     pub fn update_in_place(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+    ) -> Result<(), HaresError> {
+        state.zones.clear();
+        state.zones.extend_from_slice(&self.zones);
+        self.update_in_place_inner(state, clock)
+    }
+
+    /// Update `state` in-place for the current clock step, keeping the zone
+    /// state the caller already holds in `state.zones`.
+    ///
+    /// Use this when the caller owns the live zone state in `state` itself
+    /// (the dwelling step pipeline): the step neither copies zones out and
+    /// back nor reads a stale internal buffer, and the scheduled-space air is
+    /// computed from the caller's own zones. `state.zones` is seeded from the
+    /// manager's internal buffer only when it is empty, so a caller that
+    /// builds the state from scratch still gets zones.
+    pub fn update_in_place_preserving_zones(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+    ) -> Result<(), HaresError> {
+        if state.zones.is_empty() {
+            state.zones.extend_from_slice(&self.zones);
+        }
+        self.update_in_place_inner(state, clock)
+    }
+
+    /// The shared step body of [`Self::update_in_place`] and
+    /// [`Self::update_in_place_preserving_zones`]: everything after the zone
+    /// buffer is settled. The scheduled-space air reads `state.zones`, the
+    /// caller's live zones on either path.
+    fn update_in_place_inner(
         &mut self,
         state: &mut EnvironmentState,
         clock: &SimClock,
@@ -1915,23 +1959,12 @@ impl EnvironmentManager {
             &mut self.solar_irradiance_buf,
         );
 
-        // Step 3: schedule values (reuse self.schedule_values_buf). An
-        // upsampled table holds its source-resolution rows: the per-step
-        // row divides by the expansion once, and every column reads the
-        // held row -- the zero-order hold the materialised rows carried.
-        let held_row = schedule_idx / self.schedule_upsample_factor as usize;
-        self.schedule_values_buf.clear();
-        self.schedule_values_buf
-            .extend(self.schedule.columns.iter().map(|col| col[held_row]));
-
-        // Step 4: zones -- written from self.zones (already updated by feed_zones or update).
-        state.zones.clear();
-        state.zones.extend_from_slice(&self.zones);
-
-        // Step 4b: air of the scheduled-space placements equipment occupies,
+        // Step 3: air of the scheduled-space placements equipment occupies,
         // once per step (see `ambient_air`). Outdoor air enters every
         // placement and every envelope boundary, so a non-finite outdoor
-        // dry-bulb fails the step instead of hiding behind a floor.
+        // dry-bulb fails the step instead of hiding behind a floor. The
+        // conditioned-zone blend reads `state.zones`, the caller's live
+        // zones on either update path.
         if !outdoor_temp_c.is_finite() {
             return Err(HaresError::NanDetected {
                 step_index: clock.current_step(),
@@ -1939,14 +1972,16 @@ impl EnvironmentManager {
                 value_name: "outdoor dry-bulb".to_string(),
             });
         }
-        state.ambient_other_space_c = self.ambient_other_space_air(
+        let ambient_other_space_c = self.ambient_other_space_air(
+            &state.zones,
             clock,
             outdoor_temp_c,
             outdoor_humidity_ratio,
             pressure_pa,
         )?;
+        state.ambient_other_space_c = ambient_other_space_c;
 
-        // Step 5: grid defaults / overrides. A runtime override replaces
+        // Step 4: grid defaults / overrides. A runtime override replaces
         // the voltage and instantaneous frequency only; the declared
         // nominal frequency is always stamped from `base_grid`, so a
         // disturbance can never overwrite the service's nominal.
@@ -1958,7 +1993,7 @@ impl EnvironmentManager {
             None => self.base_grid.clone(),
         };
 
-        // Step 6: domain slots -- the schedule and mains payloads are
+        // Step 5: domain slots -- the schedule and mains payloads are
         // written in place into their slots' retained vectors, so a
         // steady-state step allocates nothing here.
 
@@ -1969,9 +2004,16 @@ impl EnvironmentManager {
         let alloc_before = hares_types::alloc_count::thread_allocations();
         state.domains.clear_step();
 
+        // The schedule payload is written straight from the columns into the
+        // slot's retained vector: an upsampled table holds its
+        // source-resolution rows, so the per-step row divides by the
+        // expansion once and every column reads the held row, the zero-order
+        // hold the materialised rows carried. The direct write needs no
+        // intermediate buffer and allocates nothing in steady state.
+        let held_row = schedule_idx / self.schedule_upsample_factor as usize;
         let schedule_payload = state.domains.schedule.payload_mut();
         schedule_payload.clear();
-        schedule_payload.extend_from_slice(&self.schedule_values_buf);
+        schedule_payload.extend(self.schedule.columns.iter().map(|col| col[held_row]));
 
         let mains_payload = state.domains.mains_water.payload_mut();
         mains_payload.clear();
@@ -1998,7 +2040,7 @@ impl EnvironmentManager {
             self.slot_write_allocations += after.saturating_sub(before);
         }
 
-        // Step 7: weather scalar fields, the evaluator's own evaluation.
+        // Step 6: weather scalar fields, the evaluator's own evaluation.
         state.weather.outdoor_temp_c = weather.outdoor_temp_c;
         state.weather.outdoor_humidity_ratio = weather.outdoor_humidity_ratio;
         state.weather.outdoor_wet_bulb_c = weather.outdoor_wet_bulb_c;
@@ -2152,6 +2194,15 @@ fn build_forcing_table(
                 }
                 RecordLayout::Downsample { ratio } => record / ratio,
             };
+            // The row index is stored as `u32` for the forcing row's padding
+            // hole. Fail closed if the resampled series exceeds that
+            // representation rather than truncating the index and reading a
+            // different weather row.
+            let weather_row_idx = u32::try_from(weather_idx).map_err(|_| {
+                HaresError::InvalidState(format!(
+                    "the weather row index {weather_idx} exceeds the u32 range the forcing row stores"
+                ))
+            })?;
             let outdoor_temp_c = weather.get(WeatherField::DryBulbC, weather_idx);
             let dew_point_c = weather.get(WeatherField::DewPointC, weather_idx);
             let pressure_kpa = weather.get(WeatherField::PressureKpa, weather_idx);
@@ -2184,6 +2235,7 @@ fn build_forcing_table(
                 wet_bulb_c: outdoor_wet_bulb_c,
                 enthalpy_j_kg: outdoor_enthalpy_j_kg,
                 day_of_year,
+                weather_row_idx,
                 solar_altitude_deg: pos.altitude_deg,
                 solar_azimuth_deg: pos.azimuth_deg,
                 solar_zenith_deg,
@@ -2824,6 +2876,266 @@ mod tests {
             !StdArc::ptr_eq(&tables[0], &tables[1]),
             "two grids differing only in weather_year hold different tables"
         );
+    }
+
+    /// The forcing row's `weather_row_idx` is exactly the row the per-step
+    /// calendar-date addressing resolves: the table stores what
+    /// `WeatherAddressing::record_at` plus the record layout produce for each
+    /// step. The cases span a typical leap-year skip, a weather wrap, a
+    /// leap-year file, and an actual-year file, and the synthetic series'
+    /// wind-speed column names its own row, so a step that read any other
+    /// row would publish the wrong wind speed.
+    #[test]
+    fn forcing_weather_row_idx_matches_the_calendar_addressing() {
+        let synthetic = [
+            (
+                "typical leap-year skip",
+                row_indexed_weather(365),
+                utc_offset().with_ymd_and_hms(2024, 2, 27, 0, 0, 0).unwrap(),
+            ),
+            (
+                "typical weather wrap",
+                row_indexed_weather(365),
+                utc_offset()
+                    .with_ymd_and_hms(2023, 12, 30, 0, 0, 0)
+                    .unwrap(),
+            ),
+            (
+                "leap-year file",
+                row_indexed_weather(366),
+                utc_offset().with_ymd_and_hms(2024, 2, 27, 0, 0, 0).unwrap(),
+            ),
+        ];
+        for (name, weather, start) in synthetic {
+            let manager = EnvironmentManager::new_with_options(
+                weather,
+                hourly_schedule(120),
+                &building(Some(21.0)),
+                StdDuration::from_secs(3600),
+                start,
+                EnvironmentInitOptions {
+                    horizon_steps: Some(120),
+                    ..EnvironmentInitOptions::default()
+                },
+            )
+            .expect("manager");
+            assert_weather_row_idx_parity(&manager, name);
+        }
+
+        // An actual-year file: the stored index must equal the hash-addressed
+        // record the per-step path resolves, never a typical-calendar one.
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let handle = ParsedWeather::parse(&hares_input::WeatherInput::Path(
+            repo.join("tests/fixtures/weather/G0600770_restamped_2020.csv"),
+        ))
+        .expect("the weather parses");
+        let start = FixedOffset::west_opt(6 * 3600)
+            .expect("offset")
+            .with_ymd_and_hms(2020, 6, 1, 0, 0, 0)
+            .single()
+            .expect("start");
+        let manager = EnvironmentManager::new_shared(
+            &handle,
+            hourly_schedule(48),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            &SiteLocation {
+                latitude_deg: 43.0,
+                longitude_deg: -89.0,
+                elevation_m: 300.0,
+                utc_offset_h: -6.0,
+                latitude_source: hares_input::FieldSource::WeatherFile,
+                longitude_source: hares_input::FieldSource::WeatherFile,
+                elevation_source: hares_input::FieldSource::WeatherFile,
+                utc_offset_source: hares_input::FieldSource::WeatherFile,
+            },
+            EnvironmentInitOptions {
+                weather_year: WeatherYear::Actual,
+                horizon_steps: Some(48),
+                ..EnvironmentInitOptions::default()
+            },
+        )
+        .expect("the manager builds over the actual 2020 file");
+        assert_weather_row_idx_parity(&manager, "actual-year file");
+    }
+
+    /// Asserts every forcing row's `weather_row_idx` equals the row the
+    /// per-step calendar-date addressing resolves, and that the evaluated
+    /// step reads the wind speed of that stored row.
+    fn assert_weather_row_idx_parity(manager: &EnvironmentManager, context: &str) {
+        let eval = &manager.weather_evaluator;
+        let table = manager.forcing_table().expect("the table built");
+        assert!(!table.is_empty(), "{context}: the table holds rows");
+        for step in 0..table.len() {
+            let now = eval.time_at(step as u64);
+            let row = table.row(step);
+            assert!(
+                eval.forcing_row(now, step).is_some(),
+                "{context}: step {step} must be a forcing hit so the stored row index is exercised"
+            );
+            let expected = eval
+                .row_at(now.naive_local())
+                .expect("the step is addressable");
+            assert_eq!(
+                row.weather_row_idx as usize, expected,
+                "{context}: step {step} stored row index disagrees with the calendar addressing"
+            );
+            let weather = eval.evaluate(now, step as u64).expect("evaluate");
+            let stored_wind = eval
+                .weather
+                .get(WeatherField::WindSpeedMS, row.weather_row_idx as usize);
+            assert_eq!(
+                weather.wind_speed_m_s.to_bits(),
+                stored_wind.to_bits(),
+                "{context}: step {step} read weather row {} instead of the stored row",
+                weather.wind_speed_m_s
+            );
+        }
+    }
+
+    /// A forcing miss recomputes every weather channel from the caller's
+    /// clock, both past the table's horizon and when its time base diverges.
+    /// The independent oracle is the same evaluator with no table, so a hit
+    /// that incorrectly reuses the stored row fails by comparison.
+    #[test]
+    fn forcing_misses_use_the_clocks_own_calendar_addressing() {
+        let start = utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
+        let manager = EnvironmentManager::new_with_options(
+            row_indexed_weather(365),
+            hourly_schedule(120),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            EnvironmentInitOptions {
+                horizon_steps: Some(2),
+                ..EnvironmentInitOptions::default()
+            },
+        )
+        .expect("manager");
+        let evaluator = &manager.weather_evaluator;
+        let mut per_step = evaluator.clone();
+        per_step.forcing = None;
+
+        for (name, step, now) in [
+            ("past the forcing horizon", 2, evaluator.time_at(2)),
+            (
+                "a divergent clock time base",
+                1,
+                evaluator.time_at(1) + Duration::hours(1),
+            ),
+        ] {
+            assert!(
+                evaluator.forcing_row(now, step).is_none(),
+                "{name}: the case must miss the forcing table"
+            );
+            let actual = evaluator.evaluate(now, step as u64).expect("evaluate");
+            let expected = per_step.evaluate(now, step as u64).expect("per-step");
+            assert_step_weather_bits_equal(&actual, &expected, name);
+        }
+    }
+
+    /// Compares every evaluated weather field by value bits, including the
+    /// observe-only diagnostics when that feature is active.
+    fn assert_step_weather_bits_equal(actual: &StepWeather, expected: &StepWeather, context: &str) {
+        for (name, actual, expected) in [
+            (
+                "outdoor_temp_c",
+                actual.outdoor_temp_c,
+                expected.outdoor_temp_c,
+            ),
+            (
+                "outdoor_humidity_ratio",
+                actual.outdoor_humidity_ratio,
+                expected.outdoor_humidity_ratio,
+            ),
+            (
+                "outdoor_wet_bulb_c",
+                actual.outdoor_wet_bulb_c,
+                expected.outdoor_wet_bulb_c,
+            ),
+            (
+                "outdoor_enthalpy_j_kg",
+                actual.outdoor_enthalpy_j_kg,
+                expected.outdoor_enthalpy_j_kg,
+            ),
+            (
+                "wind_speed_m_s",
+                actual.wind_speed_m_s,
+                expected.wind_speed_m_s,
+            ),
+            ("wind_dir_deg", actual.wind_dir_deg, expected.wind_dir_deg),
+            (
+                "ground_temp_c",
+                actual.ground_temp_c,
+                expected.ground_temp_c,
+            ),
+            ("sky_temp_c", actual.sky_temp_c, expected.sky_temp_c),
+            ("pressure_kpa", actual.pressure_kpa, expected.pressure_kpa),
+            ("ghi_w_m2", actual.ghi_w_m2, expected.ghi_w_m2),
+            ("dni_w_m2", actual.dni_w_m2, expected.dni_w_m2),
+            ("dhi_w_m2", actual.dhi_w_m2, expected.dhi_w_m2),
+            ("rainfall_m", actual.rainfall_m, expected.rainfall_m),
+            (
+                "ground_albedo",
+                actual.ground_albedo,
+                expected.ground_albedo,
+            ),
+            ("mains_temp_c", actual.mains_temp_c, expected.mains_temp_c),
+            (
+                "ground_t_mean_c",
+                actual.ground_t_mean_c,
+                expected.ground_t_mean_c,
+            ),
+            (
+                "ground_t_amplitude_c",
+                actual.ground_t_amplitude_c,
+                expected.ground_t_amplitude_c,
+            ),
+            (
+                "ground_phase_day",
+                actual.ground_phase_day,
+                expected.ground_phase_day,
+            ),
+            (
+                "solar_altitude_deg",
+                actual.solar_position.altitude_deg,
+                expected.solar_position.altitude_deg,
+            ),
+            (
+                "solar_azimuth_deg",
+                actual.solar_position.azimuth_deg,
+                expected.solar_position.azimuth_deg,
+            ),
+        ] {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{context}: {name} differs"
+            );
+        }
+        assert_eq!(actual.day_of_year, expected.day_of_year, "{context}: day");
+        #[cfg(feature = "observe")]
+        {
+            assert_eq!(actual.raw_day_of_year, expected.raw_day_of_year);
+            assert_eq!(actual.utc_day_of_year, expected.utc_day_of_year);
+            assert_eq!(
+                actual.raw_mains_temp_f.to_bits(),
+                expected.raw_mains_temp_f.to_bits()
+            );
+        }
+    }
+
+    /// A synthetic hourly series of `days` days whose wind-speed column
+    /// names its own row, so a step's published wind speed reports which
+    /// weather row the evaluator read. The dry bulb stays physical (the
+    /// mains model reads it), so the row identity rides a column no
+    /// derivation consumes.
+    fn row_indexed_weather(days: usize) -> WeatherTimeSeries {
+        let mut series = daily_weather(days);
+        let n = series.wind_speed_m_s.len();
+        series.wind_speed_m_s = (0..n).map(|i| i as f64).collect();
+        series
     }
 
     fn utc_offset() -> FixedOffset {
@@ -5076,11 +5388,163 @@ mod tests {
         }
     }
 
+    /// `update_in_place_preserving_zones` writes exactly what the
+    /// `feed_zones` + `update_in_place` pair writes for the same zones and
+    /// step: the preserved zones are the fed ones, and the scheduled-space
+    /// air reads them either way. The conditioned-zone temperature evolves
+    /// across the steps, so the blend's dependence on the live zones is
+    /// exercised rather than a constant.
+    #[test]
+    fn preserving_zones_matches_the_feed_and_update_pair() {
+        let start = ts(0);
+        let mut env = EnvironmentManager::new(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .unwrap();
+        env.set_ambient_locations([
+            AmbientLocation::OtherHeatedSpace,
+            AmbientLocation::OtherHousingUnit,
+        ])
+        .expect("the building has a conditioned zone");
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+        let base = env.update(&clock, &[]).unwrap();
+
+        for step in 0..4 {
+            let zones = conditioned_zone_state(20.0 + step as f64 * 1.5);
+
+            let mut fed = base.clone();
+            env.feed_zones(&zones);
+            env.update_in_place(&mut fed, &clock).unwrap();
+
+            let mut preserved = base.clone();
+            preserved.zones = zones.clone();
+            env.update_in_place_preserving_zones(&mut preserved, &clock)
+                .unwrap();
+
+            assert_eq!(fed, preserved, "step {step}: the two update paths diverge");
+            assert_ambient_air_bits_equal(
+                &fed.ambient_other_space_c,
+                &preserved.ambient_other_space_c,
+                step,
+            );
+        }
+    }
+
+    /// A caller starting from an empty state receives the manager's initial
+    /// zones; after that seeding, the preserving update owns no second copy.
+    #[test]
+    fn preserving_zones_seeds_an_empty_state_from_the_manager() {
+        let mut env = manager();
+        let clock = SimClock::new(ts(0), Duration::hours(1), Duration::hours(1));
+        let expected = env.update(&clock, &[]).unwrap();
+        let mut state = expected.clone();
+        state.zones.clear();
+
+        env.update_in_place_preserving_zones(&mut state, &clock)
+            .unwrap();
+
+        assert_eq!(state, expected);
+    }
+
+    /// `update_in_place_preserving_zones` computes the scheduled-space air
+    /// from the zones the caller holds in `state`, not from the manager's
+    /// internal buffer: a state carrying a conditioned zone the manager never
+    /// saw blends that zone, so a stale internal buffer cannot leak into the
+    /// air.
+    #[test]
+    fn preserving_zones_reads_the_callers_zones_for_scheduled_space_air() {
+        let start = ts(0);
+        let mut env = EnvironmentManager::new(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .unwrap();
+        env.set_ambient_locations([AmbientLocation::OtherHousingUnit])
+            .expect("the building has a conditioned zone");
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+        let mut state = env.update(&clock, &[]).unwrap();
+
+        // The manager's internal buffer holds the construction zones; give
+        // the state a deliberately different conditioned zone.
+        state.zones = conditioned_zone_state(30.0);
+        env.update_in_place_preserving_zones(&mut state, &clock)
+            .unwrap();
+        let air = state
+            .ambient_other_space_c
+            .other_housing_unit
+            .expect("the occupied placement is computed");
+        assert_eq!(
+            air.dry_bulb_c.to_bits(),
+            30.0_f64.to_bits(),
+            "the housing-unit air must read the caller's zone, got {}",
+            air.dry_bulb_c
+        );
+    }
+
+    /// Asserts two scheduled-space air results are bit-identical, `-0.0` and
+    /// `0.0` distinguished.
+    fn assert_ambient_air_bits_equal(
+        a: &AmbientOtherSpaceTemps,
+        b: &AmbientOtherSpaceTemps,
+        step: usize,
+    ) {
+        let slots = [
+            (
+                "other_heated_space",
+                a.other_heated_space,
+                b.other_heated_space,
+            ),
+            (
+                "other_multifamily_buffer_space",
+                a.other_multifamily_buffer_space,
+                b.other_multifamily_buffer_space,
+            ),
+            (
+                "other_non_freezing_space",
+                a.other_non_freezing_space,
+                b.other_non_freezing_space,
+            ),
+            (
+                "other_housing_unit",
+                a.other_housing_unit,
+                b.other_housing_unit,
+            ),
+        ];
+        for (name, left, right) in slots {
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    assert_eq!(
+                        left.dry_bulb_c.to_bits(),
+                        right.dry_bulb_c.to_bits(),
+                        "step {step}: {name} dry bulb bits"
+                    );
+                    assert_eq!(
+                        left.wet_bulb_c.to_bits(),
+                        right.wet_bulb_c.to_bits(),
+                        "step {step}: {name} wet bulb bits"
+                    );
+                }
+                (None, None) => {}
+                _ => panic!("step {step}: {name} presence differs between the two paths"),
+            }
+        }
+    }
+
     /// `update_in_place` allocates nothing in steady state on the computed,
-    /// solar-override, and PV-roof-coverage paths: the projection plan, its
-    /// scratch and the step's buffers are all sized before the measured steps,
-    /// so each step is a pure write into retained capacity. The counting
-    /// allocator is installed by this crate's test build.
+    /// solar-override, PV-roof-coverage, and zone-preserving paths: the
+    /// projection plan, its scratch and the step's buffers are all sized
+    /// before the measured steps, so each step is a pure write into retained
+    /// capacity. The counting allocator is installed by this crate's test
+    /// build.
     #[test]
     fn update_in_place_allocates_nothing_in_steady_state() {
         use hares_types::alloc_count::thread_allocations;
@@ -5115,6 +5579,28 @@ mod tests {
             after - before,
             0,
             "the computed path allocated {} times in steady state",
+            after - before
+        );
+
+        // The preserving-zones path, the dwelling's own update: the live
+        // zones stay in `state` and the scheduled-space air reads them, so
+        // the step allocates nothing here either.
+        env.set_ambient_locations([AmbientLocation::OtherHeatedSpace])
+            .expect("the building has a conditioned zone");
+        for _ in 0..3 {
+            env.update_in_place_preserving_zones(&mut state, &clock)
+                .unwrap();
+        }
+        let before = thread_allocations().expect("the test build installs the counting allocator");
+        for _ in 0..4 {
+            env.update_in_place_preserving_zones(&mut state, &clock)
+                .unwrap();
+        }
+        let after = thread_allocations().expect("the test build installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "the preserving-zones path allocated {} times in steady state",
             after - before
         );
 

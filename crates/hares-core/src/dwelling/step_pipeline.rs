@@ -352,10 +352,9 @@ impl StepPipeline {
                 .unwrap_or_default();
         }
 
-        // Step 1: update environment at current clock state.
-        // Feed zone temperatures back first so the borrow on d.latest_env.zones
-        // is released before we mutably borrow d.latest_env for update_in_place.
-        d.environment.feed_zones(&d.latest_env.zones);
+        // Step 1: update environment at current clock state. The live zone
+        // state stays in `latest_env.zones` in place: the update reads it for
+        // the scheduled-space air and never copies it out and back.
         // The grid voltage the previous step resolved with: the update below
         // overwrites it with this step's. The island's formation condition
         // reads it beside the equipment state (which is likewise
@@ -366,7 +365,8 @@ impl StepPipeline {
         // carries no grid input (the same external rule as the voltage), so
         // a resumed run's first step reads the grid it is restored into.
         let prior_step_outage = d.latest_env.grid.grid_outage();
-        d.environment.update_in_place(&mut d.latest_env, &d.clock)?;
+        d.environment
+            .update_in_place_preserving_zones(&mut d.latest_env, &d.clock)?;
 
         // The price pipeline's precedence rule (docs/PHYSICS_DECISIONS.md):
         // an explicitly applied price signal (the setter, the fleet's
@@ -423,8 +423,8 @@ impl StepPipeline {
         // `latest_env.zones` matches the humidity solver's committed state.
         // Both are updated together at the end of each timestep by
         // `apply_humidity_update_to_zones` → `humidity_solver.resolve`, and
-        // Step 1's environment update preserves zone state byte-for-byte via
-        // `extend_from_slice`. A mismatch here indicates a zone was added
+        // Step 1's environment update preserves the live zone state
+        // byte-for-byte in place. A mismatch here indicates a zone was added
         // after solver construction without seeding its initial humidity ratio.
         #[cfg(debug_assertions)]
         for zone in &d.latest_env.zones {

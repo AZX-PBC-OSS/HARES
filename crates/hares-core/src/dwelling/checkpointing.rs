@@ -190,7 +190,7 @@ impl Dwelling {
             .iter()
             .map(|summary| BillingPeriodSummary::from_snapshot(summary.clone(), evaluator_tz))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let last_step_env = self.last_step_environment(cp.timestep_index)?;
+        let last_step_env = self.last_step_environment(&cp)?;
         self.load_component_states(&equipment_blobs, &actor_blobs, |dwelling| {
             dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream)
         })?;
@@ -351,15 +351,45 @@ impl Dwelling {
     /// sees the same time and weather as in that run. Computed on a copy,
     /// so a failure leaves the dwelling's snapshot unchanged. `None` for a
     /// checkpoint taken before the first step.
-    fn last_step_environment(&mut self, timestep_index: u64) -> Result<Option<EnvironmentState>> {
-        let Some(last_step) = timestep_index.checked_sub(1) else {
+    fn last_step_environment(
+        &mut self,
+        cp: &DwellingCheckpoint,
+    ) -> Result<Option<EnvironmentState>> {
+        let Some(last_step) = cp.timestep_index.checked_sub(1) else {
             return Ok(None);
         };
         let mut last_step_clock = self.clock.clone();
         last_step_clock.current_step = last_step;
         let mut env = self.latest_env.clone();
+
+        // The snapshot is immediately available to equipment joining after
+        // a restore, so its scheduled-space air must read the checkpoint's
+        // zones, not whatever the restore target held before the call. Dry-run
+        // the already-validated thermal restore on a clone to settle the
+        // clone's zones without mutating the dwelling before the restore's
+        // other failure points have passed. `apply_building_state` performs
+        // the real restore below.
+        let mut restored_thermal = self.thermal_solver.clone();
+        restored_thermal
+            .restore_state(&cp.thermal)
+            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
+        for (zone_id, temp_c) in restored_thermal.zone_temperatures_c() {
+            if let Some(zone) = env.zones.iter_mut().find(|z| z.id == zone_id) {
+                zone.temperature_c = temp_c;
+            }
+        }
+        let checkpoint_zones: HashMap<ZoneId, f64> = cp.humidity_states.iter().copied().collect();
+        for zone in &mut env.zones {
+            zone.humidity_ratio = *checkpoint_zones.get(&zone.id).ok_or_else(|| {
+                HaresError::Io(format!(
+                    "checkpoint missing humidity state for zone {:?}",
+                    zone.id
+                ))
+            })?;
+        }
+
         self.environment
-            .update_in_place(&mut env, &last_step_clock)?;
+            .update_in_place_preserving_zones(&mut env, &last_step_clock)?;
         Ok(Some(env))
     }
 

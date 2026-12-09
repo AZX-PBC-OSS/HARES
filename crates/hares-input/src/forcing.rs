@@ -68,6 +68,14 @@ pub struct ForcingRow {
     /// The civil day of year (DST-aware when a civil timezone is
     /// configured, the fixed-offset day otherwise).
     pub day_of_year: u32,
+    /// The resampled weather row this step reads: the record the step's
+    /// start resolves to under the file's calendar-date addressing and
+    /// record layout. Stored once here so a step with a forcing hit reads
+    /// its weather in O(1) instead of re-running the addressing, which is
+    /// a hash lookup for an actual-year file and calendar arithmetic for a
+    /// typical one. `u32` fills the padding hole beside `day_of_year`, so
+    /// the row's size is unchanged.
+    pub weather_row_idx: u32,
     pub solar_altitude_deg: f64,
     pub solar_azimuth_deg: f64,
     pub solar_zenith_deg: f64,
@@ -157,5 +165,21 @@ impl ForcingTable {
     #[must_use]
     pub fn get_row(&self, step_index: usize) -> Option<&ForcingRow> {
         self.rows.get(step_index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row's size is part of the memory contract: `weather_row_idx`
+    /// fills the padding hole beside `day_of_year`, so the row is 64 bytes
+    /// in a default build and 72 bytes with the `observe` diagnostics.
+    #[test]
+    fn forcing_row_size_is_unchanged_by_the_weather_row_index() {
+        #[cfg(not(feature = "observe"))]
+        assert_eq!(std::mem::size_of::<ForcingRow>(), 64);
+        #[cfg(feature = "observe")]
+        assert_eq!(std::mem::size_of::<ForcingRow>(), 72);
     }
 }

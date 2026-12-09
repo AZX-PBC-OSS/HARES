@@ -16,7 +16,7 @@ use hares_equipment::config::ConfigValue;
 use hares_equipment::ev::Ev;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{Equipment, EquipmentConfig};
-use hares_types::{EndUse, EquipmentId};
+use hares_types::{AmbientLocation, AmbientOtherSpaceTemps, EndUse, EquipmentId, ZoneState};
 
 /// Write a minimal synthetic-TOML dwelling (no equipment, just envelope).
 fn write_minimal_toml(path: &Path) {
@@ -715,6 +715,170 @@ fn resumed_run_equals_continuous_run() {
             "couplings must be active at the checkpoint"
         );
     });
+}
+
+/// A dwelling with an occupied scheduled space restores its zones and the
+/// next step's scheduled-space air bitwise. The free-floating conditioned
+/// zone drifts from its construction value as the base load heats it, so the
+/// first post-restore step must blend the scheduled-space air from the
+/// restored state, never from the construction-time zones the manager's
+/// internal buffer still holds once the step pipeline stops feeding it.
+#[test]
+fn restored_zones_drive_the_next_step_scheduled_space_air() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let with_ambient = || {
+        let (_toml, mut dwelling) = build_dwelling_with_base_load(dir.path());
+        dwelling
+            .environment
+            .set_ambient_locations([AmbientLocation::OtherHousingUnit])
+            .expect("the building has a conditioned zone");
+        dwelling
+    };
+    let k = 5;
+
+    let initial_zones = with_ambient().latest_env().zones.clone();
+
+    // The uninterrupted run through the first post-checkpoint step.
+    let mut continuous = with_ambient();
+    for _ in 0..=k {
+        continuous.step().expect("continuous step");
+    }
+    let continuous_zones = continuous.latest_env().zones.clone();
+    let continuous_air = continuous.latest_env().ambient_other_space_c;
+    assert_ne!(
+        continuous_zones, initial_zones,
+        "the conditioned zone must drift from its construction value, or the comparison is vacuous"
+    );
+
+    // The interrupted run: k steps, checkpoint, restore into a fresh
+    // dwelling, one more step.
+    let mut interrupted = with_ambient();
+    for _ in 0..k {
+        interrupted.step().expect("interrupted step");
+    }
+    let checkpoint = interrupted.save_checkpoint().expect("save checkpoint");
+    let mut resumed = with_ambient();
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("restore checkpoint");
+
+    // The restored snapshot is immediately available to equipment joining
+    // before the next step. Its scheduled-space air must agree with the
+    // restored conditioned zone, not the fresh restore target's old zone.
+    let restored_zone = resumed
+        .latest_env()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("the conditioned zone restored");
+    let restored_air = resumed
+        .latest_env()
+        .ambient_other_space_c
+        .other_housing_unit
+        .expect("the occupied placement has air immediately after restore");
+    assert_eq!(
+        restored_air.dry_bulb_c.to_bits(),
+        restored_zone.temperature_c.to_bits(),
+        "the restored snapshot mixes zones from the checkpoint with air from the restore target"
+    );
+    let expected_wet_bulb = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+        restored_zone.temperature_c,
+        restored_zone.humidity_ratio,
+        resumed.latest_env().weather.pressure_pa(),
+    );
+    assert_eq!(
+        restored_air.wet_bulb_c.to_bits(),
+        expected_wet_bulb.to_bits(),
+        "the restored snapshot's air must use the checkpoint's humidity as well as temperature"
+    );
+
+    resumed.step().expect("post-restore step");
+
+    assert_zones_bitwise_equal(
+        &resumed.latest_env().zones,
+        &continuous_zones,
+        "the restored run's zones at the first post-restore step are the continuous run's",
+    );
+    assert_ambient_air_bitwise_equal(&resumed.latest_env().ambient_other_space_c, &continuous_air);
+}
+
+/// Asserts two zone-state slices are bit-identical, distinguishing `-0.0`
+/// from `0.0` and NaN payloads.
+fn assert_zones_bitwise_equal(actual: &[ZoneState], expected: &[ZoneState], context: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: zone counts differ"
+    );
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.id, expected.id, "{context}: zone ids differ");
+        assert_eq!(
+            actual.temperature_c.to_bits(),
+            expected.temperature_c.to_bits(),
+            "{context}: zone {} temperature bits differ",
+            actual.id.0
+        );
+        assert_eq!(
+            actual.humidity_ratio.to_bits(),
+            expected.humidity_ratio.to_bits(),
+            "{context}: zone {} humidity bits differ",
+            actual.id.0
+        );
+        assert_eq!(
+            actual.volume_m3.to_bits(),
+            expected.volume_m3.to_bits(),
+            "{context}: zone {} volume bits differ",
+            actual.id.0
+        );
+    }
+}
+
+/// Asserts two scheduled-space air results are bit-identical, distinguishing
+/// `-0.0` from `0.0` and requiring the same placements to be present.
+fn assert_ambient_air_bitwise_equal(
+    actual: &AmbientOtherSpaceTemps,
+    expected: &AmbientOtherSpaceTemps,
+) {
+    let slots = [
+        (
+            "other_heated_space",
+            actual.other_heated_space,
+            expected.other_heated_space,
+        ),
+        (
+            "other_multifamily_buffer_space",
+            actual.other_multifamily_buffer_space,
+            expected.other_multifamily_buffer_space,
+        ),
+        (
+            "other_non_freezing_space",
+            actual.other_non_freezing_space,
+            expected.other_non_freezing_space,
+        ),
+        (
+            "other_housing_unit",
+            actual.other_housing_unit,
+            expected.other_housing_unit,
+        ),
+    ];
+    for (name, actual, expected) in slots {
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => {
+                assert_eq!(
+                    actual.dry_bulb_c.to_bits(),
+                    expected.dry_bulb_c.to_bits(),
+                    "{name} dry bulb bits differ"
+                );
+                assert_eq!(
+                    actual.wet_bulb_c.to_bits(),
+                    expected.wet_bulb_c.to_bits(),
+                    "{name} wet bulb bits differ"
+                );
+            }
+            (None, None) => {}
+            _ => panic!("{name} presence differs between the two runs"),
+        }
+    }
 }
 
 /// The resume equality of `resumed_run_equals_continuous_run` on the same
