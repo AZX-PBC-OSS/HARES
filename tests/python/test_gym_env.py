@@ -10,7 +10,14 @@ from typing import Any, cast
 
 import pytest
 
-from hares import Destination, ReportSpec, Selection, SimulationConfig, SiteLocationOverride
+from hares import (
+    Destination,
+    HealthPolicy,
+    ReportSpec,
+    Selection,
+    SimulationConfig,
+    SiteLocationOverride,
+)
 
 # gymnasium ships only in the optional rl extra.
 pytest.importorskip("gymnasium")
@@ -20,6 +27,7 @@ from gymnasium import spaces
 
 from hares import Actor
 from hares._hares import Dwelling as PyDwelling
+from hares._hares import HaresConfigError, HaresEquipmentError
 from hares._hares import batch_step as extension_batch_step
 from hares.rl.gym_env import (
     DwellingGymEnv,
@@ -3016,3 +3024,360 @@ def test_reset_seed_is_range_validated_before_anything_is_touched():
     assert struct.pack("<2d", *refused_obs) == struct.pack("<2d", *control_obs), (
         "the refused resets left the episode exactly on its own course"
     )
+
+
+# ---------------------------------------------------------------------------
+# The batch fast path: an eligible step runs the extension's precompiled
+# batch_step_with_plan; every broken precondition falls back to legacy
+# batch_step, the compatibility path, with the same results.
+# ---------------------------------------------------------------------------
+
+
+def _vec_env_with_dwellings(dwellings: list[PyDwelling]) -> VecDwellingGymEnv:
+    """A two-env batch of the given (identically seeded) dwellings, reset
+    and ready to step."""
+    env = VecDwellingGymEnv(
+        dwellings=dwellings,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=_ACTION_CONFIG,
+        reward_fn=lambda ctx: -ctx["total_power_w"],
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+    return env
+
+
+def _step_outputs(
+    env: VecDwellingGymEnv,
+) -> tuple[bytes, list[float], list[bool], list[bool], list[dict[str, Any]]]:
+    """One clean two-env step's full outputs, in a shape three dispatch
+    paths compare bitwise."""
+    obs, rewards, dones, truncs, infos = env.step(
+        np.full((2, 1), 21.0, dtype=np.float64)
+    )
+    return (
+        obs.tobytes(),
+        [float(reward) for reward in rewards],
+        [bool(done) for done in dones],
+        [bool(trunc) for trunc in truncs],
+        infos,
+    )
+
+
+def _watch_legacy_batch_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[int]:
+    """Replace the module's ``rust_batch_step`` entrypoint with a recording
+    wrapper around the extension's own. The wrapper is not the imported
+    entrypoint, so a step through it is the legacy batch path and the
+    returned list's length is the legacy path's witness."""
+    import hares.rl.vec_env as vec_module
+
+    calls = [0]
+
+    def watched(*args: Any) -> list[dict[str, Any]]:
+        calls[0] += 1
+        return extension_batch_step(*args)
+
+    monkeypatch.setattr(vec_module, "rust_batch_step", watched)
+    return calls
+
+
+def test_eligible_steps_run_the_precompiled_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A step whose preconditions all hold dispatches through the
+    extension's precompiled ``batch_step_with_plan`` (the watched planned
+    entrypoint sees exactly one call) and matches the unpatched run
+    bitwise."""
+    import hares.rl.vec_env as vec_module
+
+    reference = _step_outputs(
+        _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+    )
+    env = _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+
+    real = vec_module._extension_batch_step_with_plan
+    calls = [0]
+
+    def watched_fast(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        calls[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(vec_module, "_extension_batch_step_with_plan", watched_fast)
+    outputs = _step_outputs(env)
+
+    assert calls == [1], "the eligible step dispatched through the precompiled plan"
+    assert outputs == reference, (
+        "the eligible step took the precompiled fast path and matched the "
+        "unpatched run bitwise"
+    )
+
+
+def test_the_three_step_paths_step_bitwise_alike(monkeypatch: pytest.MonkeyPatch):
+    """The precompiled fast path, legacy batch_step and the pure-Python
+    fallback publish the same observations, rewards, dones, truncs and
+    infos for the same seeded batch: one step contract, three dispatches."""
+    fast = _step_outputs(
+        _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+    )
+
+    calls = _watch_legacy_batch_step(monkeypatch)
+    legacy = _step_outputs(
+        _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+    )
+    assert calls == [1], "the watched wrapper is the legacy path's witness"
+
+    import hares.rl.vec_env as vec_module
+
+    monkeypatch.setattr(vec_module, "rust_batch_step", None)
+    pure = _step_outputs(
+        _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+    )
+
+    assert fast == legacy == pure, (
+        "the fast path's outputs are the legacy path's and the pure-Python "
+        "fallback's own, on bits"
+    )
+
+
+def test_step_paths_report_a_failed_dwelling_the_same_way(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A dwelling that reaches its horizon returns the same failed row on
+    every dispatch path: last observation, zero reward, termination and
+    complete info, while the episode seed remains attached."""
+
+    def run_step():
+        env = VecDwellingGymEnv(
+            dwellings=[_make_dwelling(seed=0, duration_s=60)],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=_ACTION_CONFIG,
+            reward_fn=lambda ctx: -ctx["total_power_w"],
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=7)
+        action = np.full((1, 1), 21.0, dtype=np.float64)
+        previous_obs = env.step(action)[0]
+        obs, rewards, dones, truncs, infos = env.step(action)
+        assert obs[0].tobytes() == previous_obs[0].tobytes()
+        return (
+            obs.tobytes(),
+            rewards.tobytes(),
+            dones.tobytes(),
+            truncs.tobytes(),
+            infos,
+        )
+
+    fast = run_step()
+
+    calls = _watch_legacy_batch_step(monkeypatch)
+    legacy = run_step()
+    assert calls == [2], "both the successful and failed steps used legacy batch_step"
+
+    import hares.rl.vec_env as vec_module
+
+    monkeypatch.setattr(vec_module, "rust_batch_step", None)
+    pure = run_step()
+
+    assert fast == legacy == pure
+    assert fast[2] == np.asarray([True], dtype=np.bool_).tobytes()
+    assert fast[4][0]["step"] is None
+    assert fast[4][0]["seed"] == 7
+
+
+def test_step_paths_report_an_observation_failure_the_same_way(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A planned field whose equipment left the roster produces the same
+    terminated row and NaN observation on every dispatch path."""
+
+    def run_step():
+        env = VecDwellingGymEnv(
+            dwellings=[_make_dwelling(seed=0)],
+            observation_fields=[cast(Any, "equipment_power[Gas Furnace]")],
+            action_space_config={},
+            reward_fn=lambda ctx: -ctx["total_power_w"],
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=7)
+        env.envs[0].remove_equipment("Gas Furnace")
+        obs, rewards, dones, truncs, infos = env.step(
+            np.zeros((1, 0), dtype=np.float64)
+        )
+        return (
+            obs.tobytes(),
+            rewards.tobytes(),
+            dones.tobytes(),
+            truncs.tobytes(),
+            infos,
+        )
+
+    fast = run_step()
+
+    calls = _watch_legacy_batch_step(monkeypatch)
+    legacy = run_step()
+    assert calls == [1], "the observation-failure step used legacy batch_step"
+
+    import hares.rl.vec_env as vec_module
+
+    monkeypatch.setattr(vec_module, "rust_batch_step", None)
+    pure = run_step()
+
+    assert fast == legacy == pure
+    assert np.all(np.isnan(np.frombuffer(fast[0], dtype=np.float64)))
+    assert fast[4][0]["observation_error"] == 1.0
+    assert "equipment_power[Gas Furnace]" in fast[4][0]["error_msg"]
+
+
+def test_a_configured_clamp_limit_falls_back_to_legacy_batch_step(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """No dwelling may configure ``health_policy.max_clamped_actions`` on
+    the fast path (the parallel batch cannot report the health-policy
+    violation atomically), so the env routes its steps through legacy
+    batch_step: an in-band action steps normally, and a crossing clamp
+    still raises the health-policy error."""
+    dwelling = PyDwelling.from_hpxml(
+        hpxml=HPXML,
+        schedule=SCHEDULE,
+        weather=WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=60,
+            master_seed=0,
+            health_policy=HealthPolicy(max_clamped_actions=0),
+        ),
+    )
+    env = _vec_env_with_dwellings([dwelling])
+
+    calls = _watch_legacy_batch_step(monkeypatch)
+    # An in-band action: the legacy path steps normally.
+    _obs, rewards, _dones, _truncs, infos = env.step(
+        np.full((1, 1), 21.0, dtype=np.float64)
+    )
+    assert calls == [1], "a configured clamp limit routes the step through legacy batch_step"
+    assert all(math.isfinite(reward) for reward in rewards)
+    assert all(info["warning_count"] == 0 for info in infos)
+
+    # An out-of-band action: the compatibility path keeps its own
+    # health-policy contract.
+    from hares._hares import HaresHealthPolicyError
+
+    with pytest.raises(HaresHealthPolicyError):
+        env.step(np.full((1, 1), 100.0, dtype=np.float64))
+
+
+def test_duplicate_dwelling_handles_fall_back_to_legacy_batch_step(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The fast path's parallel batch refuses repeated handles (each would
+    be stepped twice under it), so an env built on one dwelling twice
+    routes through legacy batch_step, which steps the dwelling once per
+    row, in attached order."""
+    dwelling = _make_dwelling(seed=0)
+    env = _vec_env_with_dwellings([dwelling, dwelling])
+
+    calls = _watch_legacy_batch_step(monkeypatch)
+    _obs, _rewards, _dones, _truncs, infos = env.step(
+        np.full((2, 1), 21.0, dtype=np.float64)
+    )
+
+    assert calls == [1], "duplicate handles route the step through legacy batch_step"
+    assert len(infos) == 2 and all("warning_count" in info for info in infos)
+    assert dwelling.telemetry().timestep_index == 2, (
+        "each row steps the shared dwelling once"
+    )
+
+
+@pytest.mark.parametrize(
+    "attribute",
+    ["_action_layout", "_signal_type_by_equipment", "_action_bounds"],
+)
+def test_a_replaced_action_attribute_falls_back_to_legacy_batch_step(
+    attribute: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Replacing any of the three action attributes the plan was compiled
+    from after ``__init__`` routes the step through legacy batch_step (the
+    plan no longer witnesses the env's action surface), and a content-equal
+    replacement still steps the fast path's own results."""
+    reference = _step_outputs(
+        _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+    )
+    env = _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
+    value = getattr(env, attribute)
+    setattr(env, attribute, dict(value) if isinstance(value, dict) else list(value))
+
+    calls = _watch_legacy_batch_step(monkeypatch)
+    outputs = _step_outputs(env)
+
+    assert calls == [1], "the replaced attribute's step routes through legacy batch_step"
+    assert outputs == reference, (
+        "the content-equal replacement steps the fast path's own results"
+    )
+
+
+class _FailingRowDwelling:
+    """A dwelling whose step or observation read fails with one of the
+    engine's ``ValueError``-family classes (an equipment failure, a
+    configuration one). No Python-reachable recipe makes the real engine
+    raise that family mid-run, so the row contract it must still honor is
+    pinned against the extension's own exception classes."""
+
+    def __init__(self, failing: str, error: type[Exception]) -> None:
+        self._failing = failing
+        self._error = error
+        self.dwelling_fatal = False
+
+    def step(self) -> dict[str, Any]:
+        if self._failing == "step":
+            raise self._error("equipment step refused its max_charging_power_w")
+        return {"net_electric_power_w": 1000.0}
+
+    def take_warnings(self) -> list[str]:
+        return []
+
+    def observe_into(self, plan: Any, row: np.ndarray) -> None:
+        if self._failing == "observe":
+            raise self._error("the planned field's equipment left the roster")
+        row.fill(42.0)
+
+
+@pytest.mark.parametrize(
+    ("failing", "error"),
+    [("step", HaresEquipmentError), ("observe", HaresConfigError)],
+    ids=["equipment-step-failure", "configuration-observation-failure"],
+)
+def test_the_python_row_absorbs_the_value_error_failure_family(
+    failing: str, error: type[Exception]
+):
+    """The pure-Python fallback's row absorbs every failure family the
+    extension raises, not only its ``RuntimeError`` one: an equipment or a
+    configuration failure ends that environment's row the way the native
+    paths end it, instead of escaping ``step()`` and killing the batch."""
+    from hares.rl.vec_env import _python_step_row
+
+    row = np.full(2, 7.0, dtype=np.float64)
+    step_data, terminated, info = _python_step_row(
+        cast(Any, _FailingRowDwelling(failing, error)), None, row
+    )
+
+    assert terminated is True, "a failed row ends its environment"
+    assert info["warning_count"] == 0
+    if failing == "step":
+        assert step_data is None, "a failed step carries no step dict"
+        assert info["error"] == 1.0
+        assert "max_charging_power_w" in info["error_msg"]
+        assert row.tolist() == [42.0, 42.0], (
+            "a failed step still reads the dwelling's last observation"
+        )
+    else:
+        assert step_data == {"net_electric_power_w": 1000.0}, (
+            "an observation failure keeps the step dict it stepped"
+        )
+        assert info["observation_error"] == 1.0
+        assert "left the roster" in info["error_msg"]
+        assert bool(np.all(np.isnan(row))), "a failed observation read NaNs the row"

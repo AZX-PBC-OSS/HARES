@@ -4,8 +4,8 @@ The Rust ``batch_step`` entrypoint (covered in test_gym_batch_step.py) drains
 ``Dwelling.take_warnings()`` into ``info["warning_count"]`` (int, always
 present) and ``info["warnings"]`` (list[str], only when non-zero). These tests
 pin that contract onto ``VecDwellingGymEnv.step``, which runs on the extension's
-``batch_step`` alone, and onto ``DwellingGymEnv.step``, which drives one
-dwelling from Python.
+batch entrypoints (the precompiled fast path or legacy ``batch_step``), and onto
+``DwellingGymEnv.step``, which drives one dwelling from Python.
 
 ``VecDwellingGymEnv`` imports without gymnasium (numpy only), so its tests run
 everywhere. ``DwellingGymEnv`` requires gymnasium at construction time and its
@@ -85,8 +85,14 @@ def test_vec_rust_path_preserves_warning_count_key():
     assert "warnings" not in info
 
 
+@pytest.mark.parametrize(
+    "also_missing_fast_path_symbols",
+    [False, True],
+    ids=["legacy-entrypoint-only", "mixed-version-extension"],
+)
 def test_vec_env_refuses_to_import_without_the_extension_entrypoint(
     monkeypatch: pytest.MonkeyPatch,
+    also_missing_fast_path_symbols: bool,
 ):
     """A missing ``batch_step`` is an import error, not a silent Python
     fallback: an extension that does not register the entrypoint fails the
@@ -99,8 +105,11 @@ def test_vec_env_refuses_to_import_without_the_extension_entrypoint(
     from hares import _hares as real_extension
 
     stub = types.ModuleType("hares._hares")
+    missing = {"batch_step"}
+    if also_missing_fast_path_symbols:
+        missing.update({"ActionPlan", "batch_step_with_plan"})
     for name in dir(real_extension):
-        if name != "batch_step" and not name.startswith("__"):
+        if name not in missing and not name.startswith("__"):
             setattr(stub, name, getattr(real_extension, name))
 
     real_module = importlib.import_module("hares.rl.vec_env")
@@ -116,6 +125,45 @@ def test_vec_env_refuses_to_import_without_the_extension_entrypoint(
     monkeypatch.setitem(sys.modules, "hares._hares", stub)
     with pytest.raises(ImportError, match="batch_step"):
         spec.loader.exec_module(probe)
+
+
+def test_vec_step_paths_surface_the_same_rejected_control_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A dispatch-time rejection has the same observations, rewards,
+    termination flags and complete info rows on the fast, legacy and
+    pure-Python paths, including the warning list and episode seed."""
+    from hares._hares import batch_step as extension_batch_step
+
+    def run_step():
+        env, _dwellings = _make_vec_env(_REJECTED_ACTION_CONFIG)
+        env.reset(seed=42)
+        obs, rewards, dones, truncs, infos = env.step(
+            np.full((1, 1), 70.0, dtype=np.float64)
+        )
+        return (
+            obs.tobytes(),
+            rewards.tobytes(),
+            dones.tobytes(),
+            truncs.tobytes(),
+            infos,
+        )
+
+    fast = run_step()
+
+    def legacy(*args):
+        return extension_batch_step(*args)
+
+    monkeypatch.setattr(vec_env_module, "rust_batch_step", legacy)
+    legacy_output = run_step()
+    monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+    python_output = run_step()
+
+    assert fast == legacy_output == python_output
+    info = fast[4][0]
+    assert info["warning_count"] >= 1
+    assert any("control apply failed" in warning for warning in info["warnings"])
+    assert info["seed"] == 42
 
 
 # ---------------------------------------------------------------------------

@@ -27,6 +27,24 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `batch_step` keeps its exact signature and now dispatches targets in sorted
   (deterministic) order.
 
+- Changed: `VecDwellingGymEnv.step` dispatches every eligible step through
+  `batch_step_with_plan` (the plan compiled once in the constructor) instead
+  of legacy `batch_step`: unique dwelling handles, no dwelling configuring
+  `health_policy.max_clamped_actions`, and no other thread mutating a
+  dwelling for the step's duration are the preconditions, and a stepping
+  dwelling's results are unchanged on all three paths (the fast path,
+  legacy `batch_step`, the pure-Python fallback).
+
+- Changed: `VecDwellingGymEnv.step` on the pure-Python fallback (a caller
+  forcing the module's `rust_batch_step` to `None`) reports a failed step
+  or a failed observation read, of either engine failure family (a
+  `RuntimeError` or a `ValueError` class), as that environment's terminated row
+  (`info["error"]`, `info["error_msg"]`, `info["observation_error"]` and,
+  for a poisoned dwelling, `info["dwelling_fatal"]`, with the last
+  observation kept on a step failure and NaNs on an observation failure)
+  instead of raising out of `step()`: the row contract the two native
+  paths already published.
+
 - Removed: the `hares_core::environment::SurfaceIrradianceTable` type,
   `EnvironmentManager::shared_surface_irradiance()`, and the unused
   `hares_input::forcing::ForcingRow::solar_zenith_deg` field from the Rust

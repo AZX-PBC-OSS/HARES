@@ -13,9 +13,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from hares._hares import Dwelling as PyDwelling
+# A mixed-version extension must fail on the legacy entrypoint first.
 from hares._hares import batch_step as _extension_batch_step
-from hares._hares import clip_action
+
+# isort: split
+from hares._hares import ActionPlan, clip_action
+from hares._hares import Dwelling as PyDwelling
+from hares._hares import batch_step_with_plan as _extension_batch_step_with_plan
 
 from .gym_env import (
     RewardContext,
@@ -79,6 +83,17 @@ rust_batch_step: Callable[..., list[dict[str, Any]]] | None = _extension_batch_s
 _warned_initial_nan: bool = False
 
 
+def _configures_clamp_limit(dwelling: PyDwelling) -> bool:
+    """Whether the dwelling's run health escalates clamped actions: the
+    fast path's per-dwelling precondition, decided once at construction.
+    A dwelling without a usable config (the time_res fallback's own case)
+    configures none."""
+    try:
+        return dwelling.config().health_policy.max_clamped_actions is not None
+    except AttributeError:  # a dwelling-like without config() has no clamp limit
+        return False
+
+
 def _reward_context(step_data: StepResult, dwelling: PyDwelling) -> RewardContext:
     """The ``RewardContext`` both step paths reward on: the step dict and the
     dwelling's post-step telemetry, built once so the batch path and a single
@@ -98,12 +113,74 @@ def _default_reward(step_data: StepResult) -> float:
     return -float(step_data["net_electric_power_w"]) / 1000.0
 
 
+def _python_step_row(
+    dwelling: PyDwelling,
+    plan: Any,
+    obs_row: np.ndarray,
+) -> tuple[StepResult | None, bool, dict[str, Any]]:
+    """Step and observe one dwelling with the batch row's failure
+    contract: a step failure keeps its last observation and carries no
+    step dict; an observation failure ends the row with NaNs. Every engine
+    failure becomes row data, as it does on the native paths, so both calls
+    read the two families the extension classifies them into: `RuntimeError`
+    (a simulation, callback or fatal dwelling failure) and `ValueError` (an
+    equipment or configuration one)."""
+    step_data: StepResult | None
+    step_error: str | None = None
+    try:
+        step_data = dwelling.step()
+    except (RuntimeError, ValueError) as exc:
+        step_data = None
+        step_error = str(exc)
+
+    fatal = dwelling.dwelling_fatal
+    if fatal:
+        warning_count = 0
+        warning_messages: list[str] = []
+    else:
+        warning_count, warning_messages = drain_step_warnings(dwelling)
+
+    observation_error: str | None = None
+    try:
+        dwelling.observe_into(plan, obs_row)
+    except (RuntimeError, ValueError) as exc:
+        obs_row.fill(np.nan)
+        observation_error = str(exc)
+
+    info: dict[str, Any] = {"step": step_data, "warning_count": warning_count}
+    if warning_messages:
+        info["warnings"] = warning_messages
+    if step_error is not None:
+        info["error"] = 1.0
+        info["error_msg"] = step_error
+        if fatal:
+            info["dwelling_fatal"] = 1.0
+        if observation_error is not None:
+            info["observation_error"] = 1.0
+    elif observation_error is not None:
+        info["observation_error"] = 1.0
+        info["error_msg"] = observation_error
+    return step_data, step_error is not None or observation_error is not None, info
+
+
 class VecDwellingGymEnv(_VectorEnvBase):
     """The fleet's vector environment, a Gymnasium `VectorEnv` when
     Gymnasium is installed: the standard vector wrappers accept it, the
     per-env spaces ride `single_observation_space` /
     `single_action_space` (the fleet steps one shared space), and the
-    base's `close` bookkeeping drives `close_extras`."""
+    base's `close` bookkeeping drives `close_extras`.
+
+    Every step dispatches through the extension's precompiled fast path
+    (`batch_step_with_plan`, the `ActionPlan` built in the constructor)
+    when the plan's preconditions hold: the module's `rust_batch_step`
+    entrypoint is unmodified, every dwelling handle is unique, no dwelling
+    configures `health_policy.max_clamped_actions`, and no other thread
+    mutates a dwelling for the duration of `step()`. Outside those
+    preconditions the step routes through legacy `batch_step`, the
+    compatibility path (or the pure-Python fallback when the extension
+    entrypoint is absent entirely); the three paths publish the same
+    observations, rewards, dones, truncs and infos.
+    """
     def __init__(
         self,
         dwellings: Sequence[PyDwelling],
@@ -207,6 +284,29 @@ class VecDwellingGymEnv(_VectorEnvBase):
             action_high.append(high)
         self._action_bounds = list(zip(action_low, action_high, strict=True))
 
+        # The fast-path plan: the layout, signal mapping and bounds compiled
+        # once (the extension validates the same faults the legacy batch path
+        # re-compiles at every step). The three witnesses below are the plan's
+        # own originals: step() dispatches through batch_step_with_plan only
+        # while each mutable attribute still IS the object the plan was
+        # compiled from, so a post-init replacement falls back to the legacy
+        # path. The per-dwelling preconditions are decided once too: a
+        # repeated handle would be stepped twice under the parallel batch,
+        # and a configured max_clamped_actions cannot report its health-policy
+        # violation atomically there.
+        self._action_plan = ActionPlan(
+            self._action_layout, self._signal_type_by_equipment, self._action_bounds
+        )
+        self._plan_layout = self._action_layout
+        self._plan_signal_types = self._signal_type_by_equipment
+        self._plan_bounds = self._action_bounds
+        self._has_unique_dwellings = (
+            len({id(dwelling) for dwelling in self._dwellings}) == self.num_envs
+        )
+        self._has_clamp_limit = any(
+            _configures_clamp_limit(dwelling) for dwelling in self._dwellings
+        )
+
         action_low_arr = np.asarray(action_low, dtype=np.float64)
         action_high_arr = np.asarray(action_high, dtype=np.float64)
         bounds = [
@@ -261,7 +361,13 @@ class VecDwellingGymEnv(_VectorEnvBase):
             field: (float(low), float(high))
             for field, (low, high) in zip(self._observation_fields, bounds, strict=True)
         }
-        self._reward_fn = reward_fn
+        # The info entries the observation bounds publish, keyed once here:
+        # every step's info rows update from this mapping instead of
+        # re-formatting the keys per env per step.
+        self._obs_bound_info: dict[str, float] = {}
+        for field, (low, high) in self._observation_bounds.items():
+            self._obs_bound_info[f"obs_{field}_low"] = float(low)
+            self._obs_bound_info[f"obs_{field}_high"] = float(high)
         self._steps_elapsed = np.zeros(self.num_envs, dtype=np.int64)
 
         _time_res: float
@@ -471,6 +577,21 @@ class VecDwellingGymEnv(_VectorEnvBase):
         for equipment, signal in signals:
             dwelling.apply_control(equipment, signal)
 
+    def _fast_path_ready(self) -> bool:
+        """Whether this step may run the extension's precompiled plan: the
+        module's `batch_step` import is unmodified, the per-dwelling
+        preconditions decided at construction still hold, and every
+        identity witness still IS the object the plan was compiled from
+        (a post-init replacement routes the step through the legacy path)."""
+        return (
+            rust_batch_step is _extension_batch_step
+            and self._has_unique_dwellings
+            and not self._has_clamp_limit
+            and self._action_layout is self._plan_layout
+            and self._signal_type_by_equipment is self._plan_signal_types
+            and self._action_bounds is self._plan_bounds
+        )
+
     # The infos slot is the documented divergence from the base class's
     # batch-dict shape: every row is one env's own dict, the shape the
     # extension's info contract publishes.
@@ -516,19 +637,31 @@ class VecDwellingGymEnv(_VectorEnvBase):
         infos: list[dict[str, Any]] = []
         plans = self._env_plans()
         if rust_batch_step is not None:
-            # include_step_dict=True: the reward reads each environment's
-            # step dict, so this caller asks for it; the default spares
-            # consumers that read the buffer alone.
-            raw = rust_batch_step(
-                self._dwellings,
-                arr,
-                plans,
-                self._action_layout,
-                self._signal_type_by_equipment,
-                self._action_bounds,
-                self._obs_buffer,
-                True,
-            )
+            if self._fast_path_ready():
+                # The precompiled plan: no per-step compile. Same rows,
+                # observations and info as the legacy call.
+                raw = _extension_batch_step_with_plan(
+                    self._dwellings,
+                    arr,
+                    plans,
+                    self._action_plan,
+                    self._obs_buffer,
+                    True,
+                )
+            else:
+                # include_step_dict=True: the reward reads each environment's
+                # step dict, so this caller asks for it; the default spares
+                # consumers that read the buffer alone.
+                raw = rust_batch_step(
+                    self._dwellings,
+                    arr,
+                    plans,
+                    self._action_layout,
+                    self._signal_type_by_equipment,
+                    self._action_bounds,
+                    self._obs_buffer,
+                    True,
+                )
             for dwelling, row in zip(self._dwellings, raw, strict=True):
                 step_data = row["step"]
                 if step_data is None:
@@ -556,18 +689,15 @@ class VecDwellingGymEnv(_VectorEnvBase):
                 zip(rows, prepared, strict=True)
             ):
                 self._apply_actions(dwelling, action_row, signals)
-                step_data = dwelling.step()
-                # The same plan the batch path reads through, into the
-                # same buffer: the two paths read the same values by
-                # construction.
-                dwelling.observe_into(plans[idx], self._obs_buffer[idx])
-                rewards.append(self._reward_for(step_data, dwelling))
-                dones.append(False)
+                step_data, terminated, info = _python_step_row(
+                    dwelling, plans[idx], self._obs_buffer[idx]
+                )
+                if step_data is None:
+                    rewards.append(0.0)
+                else:
+                    rewards.append(self._reward_for(step_data, dwelling))
+                dones.append(terminated)
                 truncs.append(False)
-                warning_count, warning_messages = drain_step_warnings(dwelling)
-                info: dict[str, Any] = {"step": step_data, "warning_count": warning_count}
-                if warning_messages:
-                    info["warnings"] = warning_messages
                 infos.append(info)
 
         # Every step row reports the env's current episode seed, the same
@@ -588,9 +718,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
         trunc_arr = np.asarray(truncs, dtype=np.bool_)
 
         for info in infos:
-            for field, (low, high) in self._observation_bounds.items():
-                info[f"obs_{field}_low"] = float(low)
-                info[f"obs_{field}_high"] = float(high)
+            info.update(self._obs_bound_info)
 
         self._steps_elapsed += 1
         auto_trunc = self._steps_elapsed >= self._max_steps

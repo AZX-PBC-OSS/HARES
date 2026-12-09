@@ -258,7 +258,9 @@ name; a unit that names none fails when the dwelling is built.
 
 The `hares.rl` package wraps the engine in Gymnasium environments
 (`DwellingGymEnv` for one dwelling, `VecDwellingGymEnv` for a fleet stepped
-through the extension's `batch_step`; the vector class is a
+through the extension's batch entrypoints: the precompiled
+`batch_step_with_plan` fast path when its preconditions hold, legacy
+`batch_step` outside them; the vector class is a
 `gymnasium.vector.VectorEnv`, the per-env spaces on
 `single_observation_space`/`single_action_space`, so the standard vector
 wrappers compose). Both paths clamp every action value
@@ -360,7 +362,11 @@ on the Rayon pool and deterministic target order. It is the fast path only
 for a batch whose dwelling handles are unique, none of which configures
 `health_policy.max_clamped_actions`, and none of which is mutated
 concurrently for the duration of the call; legacy `batch_step` remains the
-compatibility path outside those preconditions.
+compatibility path outside those preconditions. `VecDwellingGymEnv`
+compiles its plan in the constructor and dispatches every eligible step
+through it automatically: unique dwelling handles, no configured
+`max_clamped_actions`, and the module's `batch_step` entrypoint unmodified
+(with the action attributes the plan was compiled from unreplaced).
 
 Two resource contracts the batch paths own. `Fleet.simulate` runs its
 homes on a process-wide pool cached per thread count: the first call
