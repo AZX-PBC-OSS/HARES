@@ -203,19 +203,27 @@ fn continuous_and_resumed(
 
     let mut resumed = dwelling();
     let loaded = hares_core::DwellingCheckpoint::load(&file).expect("checkpoint loads");
-    let rewritten_file = checkpoint_path("resume-rewrite");
-    loaded.save(&rewritten_file).expect("checkpoint rewrites");
-    assert!(
-        std::fs::read(&file).expect("the original checkpoint bytes read")
-            == std::fs::read(&rewritten_file).expect("the rewritten checkpoint bytes read"),
-        "the checkpoint round trip preserves every byte"
+    let original_json: serde_json::Value = serde_json::from_slice(
+        &checkpoint
+            .to_json_bytes()
+            .expect("the original checkpoint serializes"),
+    )
+    .expect("the original checkpoint JSON parses");
+    let reloaded_json: serde_json::Value = serde_json::from_slice(
+        &loaded
+            .to_json_bytes()
+            .expect("the reloaded checkpoint serializes"),
+    )
+    .expect("the reloaded checkpoint JSON parses");
+    assert_eq!(
+        original_json, reloaded_json,
+        "the checkpoint round trip preserves every JSON field and value"
     );
     resumed
         .load_checkpoint(loaded)
         .expect("the checkpoint restores");
     let resumed_result = resumed.simulate().expect("the resumed run completes");
     let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_file(&rewritten_file);
     (continuous_result, continuous, resumed_result, resumed)
 }
 

@@ -347,7 +347,7 @@ fn step_and_observe(
     plan: &hares_core::ObservationPlan,
     obs_out: &mut [f64],
     include_step_dict: bool,
-    scratch: &mut hares_core::StepResult,
+    scratch: &mut Option<hares_core::StepResult>,
     env_index: usize,
 ) -> BatchEnvOutcome {
     let (step, step_failure) = {
@@ -389,7 +389,7 @@ fn step_once(
     dwelling: &PyDwelling,
     guard: &mut hares_core::Dwelling,
     include_step_dict: bool,
-    scratch: &mut hares_core::StepResult,
+    scratch: &mut Option<hares_core::StepResult>,
 ) -> (Option<hares_core::StepResult>, Option<StepFailure>) {
     if !dwelling.is_initialized() {
         return (
@@ -411,6 +411,7 @@ fn step_once(
     let stepped = if include_step_dict {
         guard.step().map(Some)
     } else {
+        let scratch = scratch.get_or_insert_with(hares_core::StepResult::default);
         guard.step_into(scratch).map(|()| None)
     };
     match stepped {
@@ -547,7 +548,7 @@ fn execute_env(
     plan: &hares_core::ObservationPlan,
     obs_out: &mut [f64],
     include_step_dict: bool,
-    scratch: &mut hares_core::StepResult,
+    scratch: &mut Option<hares_core::StepResult>,
     env_index: usize,
     entry: BatchEntry,
 ) -> StepResult {
@@ -615,6 +616,25 @@ fn execute_env(
     }
 }
 
+/// Check whether any two handles refer to the same `PyDwelling` instance.
+/// Small fleets scan pairwise without heap allocation; larger fleets sort
+/// raw pointer addresses without hashing.
+fn has_duplicate_dwelling_handles(dwellings: &[Py<PyDwelling>]) -> bool {
+    const INLINE_PAIRWISE_LIMIT: usize = 32;
+    if dwellings.len() <= INLINE_PAIRWISE_LIMIT {
+        for (i, dwelling) in dwellings.iter().enumerate() {
+            let ptr = dwelling.as_ptr();
+            if dwellings[i + 1..].iter().any(|other| other.as_ptr() == ptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut ptrs: Vec<usize> = dwellings.iter().map(|d| d.as_ptr() as usize).collect();
+    ptrs.sort_unstable();
+    ptrs.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 /// The legacy attached pre-pass: validate every environment, then record and
 /// apply every environment's signals, both before any dwelling steps. A
 /// refused row leaves every dwelling untouched.
@@ -623,24 +643,18 @@ fn run_legacy_attached(
     compiled: &CompiledActionPlan,
     rows: Option<&mut [f64]>,
     width: usize,
-) -> PyResult<Vec<u64>> {
-    let mut clamped_counts = vec![0u64; borrows.len()];
-    let Some(rows) = rows else {
-        return Ok(clamped_counts);
+) -> PyResult<()> {
+    let Some(rows) = rows.filter(|_| width > 0) else {
+        return Ok(());
     };
+    let mut clamped_counts = vec![0u64; borrows.len()];
     for (idx, dwelling) in borrows.iter().enumerate() {
         let row = &mut rows[idx * width..(idx + 1) * width];
-        if row.is_empty() {
-            continue;
-        }
         clamped_counts[idx] =
             validate_plan_row(dwelling, compiled, row).map_err(PyValueError::new_err)?;
     }
     for (idx, dwelling) in borrows.iter().enumerate() {
         let row = &rows[idx * width..(idx + 1) * width];
-        if row.is_empty() {
-            continue;
-        }
         // The clamp count is the acting dwelling's own, recorded on its run
         // health immediately before its signals apply; a refused call above
         // reached no dwelling and records nothing.
@@ -657,7 +671,7 @@ fn run_legacy_attached(
                 .map_err(|err| PyValueError::new_err(err.to_string()))
         })?;
     }
-    Ok(clamped_counts)
+    Ok(())
 }
 
 /// The shared batch engine: buffer and plan validation, the attached
@@ -732,34 +746,34 @@ fn batch_step_impl(
 
     // The planned fast path refuses the preconditions it cannot honor, under
     // the GIL, before any lock or observation write.
-    if matches!(entry, BatchEntry::Planned) {
-        let mut seen = std::collections::HashSet::with_capacity(dwellings.len());
-        for dwelling in &dwellings {
-            if !seen.insert(dwelling.as_ptr()) {
-                return Err(PyValueError::new_err(
-                    "batch_step_with_plan requires unique dwelling handles: a repeated handle \
-                     would be stepped twice; use batch_step for a batch that repeats a dwelling",
-                ));
-            }
-        }
-        for dwelling in &dwellings {
-            if dwelling
-                .bind(py)
-                .borrow()
+    if matches!(entry, BatchEntry::Planned) && has_duplicate_dwelling_handles(&dwellings) {
+        return Err(PyValueError::new_err(
+            "batch_step_with_plan requires unique dwelling handles: a repeated handle \
+             would be stepped twice; use batch_step for a batch that repeats a dwelling",
+        ));
+    }
+
+    // Hold borrows alive for the duration of the parallel section. The
+    // Py<PyDwelling> vec keeps every object alive for the entire function.
+    let borrows: Vec<PyRef<'_, PyDwelling>> =
+        dwellings.iter().map(|d| d.bind(py).borrow()).collect();
+
+    if matches!(entry, BatchEntry::Planned)
+        && borrows.iter().any(|dwelling| {
+            dwelling
                 .config
                 .settings
                 .sim_config
                 .health_policy
                 .max_clamped_actions
                 .is_some()
-            {
-                return Err(PyValueError::new_err(
-                    "batch_step_with_plan does not support a dwelling whose health policy sets \
-                     max_clamped_actions: the parallel execution cannot report the health-policy \
-                     violation atomically; use batch_step for such a dwelling",
-                ));
-            }
-        }
+        })
+    {
+        return Err(PyValueError::new_err(
+            "batch_step_with_plan does not support a dwelling whose health policy sets \
+             max_clamped_actions: the parallel execution cannot report the health-policy \
+             violation atomically; use batch_step for such a dwelling",
+        ));
     }
 
     // One plan per environment, all freezing the same field list: the
@@ -842,19 +856,23 @@ fn batch_step_impl(
     };
     drop(action_buffer);
 
-    // Hold borrows alive for the duration of the parallel section. The
-    // Py<PyDwelling> vec keeps every object alive for the entire function.
-    let borrows: Vec<PyRef<'_, PyDwelling>> =
-        dwellings.iter().map(|d| d.bind(py).borrow()).collect();
-
     let mut clamped_counts = match entry {
-        BatchEntry::Legacy => run_legacy_attached(
-            &borrows,
-            &compiled,
-            action_rows.as_deref_mut(),
-            action_width,
-        )?,
-        BatchEntry::Planned => vec![0u64; borrows.len()],
+        BatchEntry::Legacy => {
+            run_legacy_attached(
+                &borrows,
+                &compiled,
+                action_rows.as_deref_mut(),
+                action_width,
+            )?;
+            Vec::new()
+        }
+        BatchEntry::Planned => {
+            if action_rows.is_some() && action_width > 0 {
+                vec![0u64; borrows.len()]
+            } else {
+                Vec::new()
+            }
+        }
     };
 
     let ptrs: Vec<SendDwellingPtr> = borrows
@@ -876,80 +894,74 @@ fn batch_step_impl(
     }
 
     let (phase1_error, results) = py.detach(|| {
-        // Detached Phase 1: parallel read-only validation, skipped when there
-        // are no actions or no columns. The lowest-index error or panic is
-        // selected before any mutation or observation write.
+        // Detached Phase 1: serial read-only validation in 0..N order, skipped
+        // when there are no actions or no columns. Each call does a few hundred
+        // nanoseconds of read-only work, so running serially with early return
+        // avoids a second Rayon barrier, cross-core Mutex bounce, and
+        // per-environment Result allocation while keeping the GIL released and
+        // preserving lowest-index error/panic precedence before any mutation or
+        // observation write.
         let planned_validation = if matches!(entry, BatchEntry::Planned) && action_width > 0 {
             action_rows.as_deref_mut()
         } else {
             None
         };
         if let Some(rows) = planned_validation {
-            let validation: Vec<Result<u64, Phase1Error>> = rows
-                .par_chunks_mut(action_width)
-                .enumerate()
-                .map(|(idx, row)| {
-                    // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
-                    // handles keep the objects alive, and acquire_string locks
-                    // the internal Mutex<Dwelling>.
-                    #[expect(
-                        unsafe_code,
-                        reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and acquire_string locks the internal Mutex<Dwelling>"
-                    )]
-                    let dwelling = unsafe { &*ptrs[idx].0 };
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        validate_plan_row(dwelling, &compiled, row)
-                    }))
-                    .map_err(Phase1Error::Panicked)
-                    .and_then(|result| result.map_err(Phase1Error::Rejected))
-                })
-                .collect();
-            let mut first_error = None;
-            for (idx, outcome) in validation.into_iter().enumerate() {
+            for (idx, row) in rows.chunks_mut(action_width).enumerate() {
+                // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
+                // handles keep the objects alive, and acquire_string locks
+                // the internal Mutex<Dwelling>.
+                #[expect(
+                    unsafe_code,
+                    reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and acquire_string locks the internal Mutex<Dwelling>"
+                )]
+                let dwelling = unsafe { &*ptrs[idx].0 };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    validate_plan_row(dwelling, &compiled, row)
+                }))
+                .map_err(Phase1Error::Panicked)
+                .and_then(|result| result.map_err(Phase1Error::Rejected));
                 match outcome {
                     Ok(count) => clamped_counts[idx] = count,
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
+                    Err(error) => return (Some(error), Vec::new()),
                 }
-            }
-            if let Some(error) = first_error {
-                return (Some(error), Vec::new());
             }
         }
 
-        // Detached Phase 2: one execution lock per environment. The scratch
-        // result is reused across an environment's steps when no step dict is
-        // asked for.
+        // Detached Phase 2: one execution lock per environment on the Rayon
+        // pool. The scratch result is initialized lazily per worker only when
+        // no step dict is requested.
         let rows = action_rows.as_deref();
         let executed = ptrs
             .par_iter()
             .enumerate()
-            .map_init(hares_core::StepResult::default, |scratch, (idx, SendDwellingPtr(ptr))| {
-                // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
-                // handles keep the objects alive, and execute_env locks the
-                // internal Mutex<Dwelling>.
-                #[expect(
-                    unsafe_code,
-                    reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and execute_env locks the internal Mutex<Dwelling>"
-                )]
-                let dwelling = unsafe { &**ptr };
-                let row = rows.map(|rows| &rows[idx * action_width..(idx + 1) * action_width]);
-                execute_env(
-                    dwelling,
-                    &compiled,
-                    row,
-                    clamped_counts[idx],
-                    &plan_handles[idx],
-                    obs_row(idx, obs_ptr, n_fields),
-                    include_step_dict,
-                    scratch,
-                    idx,
-                    entry,
-                )
-            })
+            .map_init(
+                || None,
+                |scratch: &mut Option<hares_core::StepResult>, (idx, SendDwellingPtr(ptr))| {
+                    // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
+                    // handles keep the objects alive, and execute_env locks the
+                    // internal Mutex<Dwelling>.
+                    #[expect(
+                        unsafe_code,
+                        reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and execute_env locks the internal Mutex<Dwelling>"
+                    )]
+                    let dwelling = unsafe { &**ptr };
+                    let row = rows.map(|rows| &rows[idx * action_width..(idx + 1) * action_width]);
+                    let clamped_count = clamped_counts.get(idx).copied().unwrap_or(0);
+                    execute_env(
+                        dwelling,
+                        &compiled,
+                        row,
+                        clamped_count,
+                        &plan_handles[idx],
+                        obs_row(idx, obs_ptr, n_fields),
+                        include_step_dict,
+                        scratch,
+                        idx,
+                        entry,
+                    )
+                },
+            )
             .collect();
         (None, executed)
     });
@@ -1101,9 +1113,9 @@ pub fn batch_step_py(
 ///
 /// Identical result contract to `batch_step` (the same rows, observations
 /// and info), but the action layout, signal mapping and bounds are compiled
-/// once, target order is deterministic, and the whole step runs with two lock
-/// acquisitions per environment (a read-only validation phase, then one
-/// execution lock) on the Rayon pool.
+/// once, target order is deterministic, and the whole step runs detached with
+/// two lock acquisitions per environment (a serial read-only validation pass,
+/// then one execution lock per environment on the Rayon pool).
 ///
 /// Fast-path preconditions:
 ///

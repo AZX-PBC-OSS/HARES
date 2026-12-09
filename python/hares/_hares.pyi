@@ -3870,10 +3870,10 @@ def batch_step(
 
 # batch_step_with_plan: the same result contract as batch_step (the same
 # rows, observations and info) with the action layout, signal mapping and
-# bounds compiled once into an ActionPlan. The step runs with two lock
-# acquisitions per environment (a read-only validation phase, then one
-# execution lock) on the Rayon pool, and dispatches targets in deterministic
-# BTreeMap order.
+# bounds compiled once into an ActionPlan. The step runs detached with two
+# lock acquisitions per environment (a serial read-only validation pass, then
+# one execution lock per environment on the Rayon pool), and dispatches
+# targets in deterministic BTreeMap order.
 #
 # Fast-path preconditions: every dwelling handle is unique (a repeated handle
 # would be stepped twice); no dwelling configures

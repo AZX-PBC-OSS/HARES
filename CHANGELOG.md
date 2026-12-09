@@ -18,9 +18,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   (`action_layout`, `signal_type_by_equipment`, `action_bounds`), validating
   duplicate and case-variant duplicate fields, removed action keys, unknown
   signal types, a `deadband_c` column with no setpoint, and malformed bounds
-  once at construction; `batch_step_with_plan` steps every environment with
-  two lock acquisitions per environment on the Rayon pool and deterministic
-  target order. It raises `ValueError` for duplicate dwelling handles or a
+  once at construction; `batch_step_with_plan` steps every environment
+  detached with two lock acquisitions per environment (a serial read-only
+  validation pass, then one execution lock per environment on the Rayon pool)
+  and deterministic target order. It raises `ValueError` for duplicate dwelling handles or a
   dwelling whose `health_policy` sets `max_clamped_actions`; callers must
   guarantee no concurrent dwelling mutation for the call's duration. Legacy
   `batch_step` is the compatibility path outside those preconditions.
