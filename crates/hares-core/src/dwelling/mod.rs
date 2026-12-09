@@ -14635,34 +14635,47 @@ occupancy = 0.0
             .step()
             .expect("one failure is within the default budget");
 
-        let recorded = |column: &str| -> Vec<f64> {
-            dwelling
-                .flushed_batches()
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column_by_name(column)
-                        .unwrap_or_else(|| panic!("the frame has a {column} column"))
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                        .expect("numeric columns are f64")
-                        .values()
-                        .to_vec()
-                })
-                .collect()
+        use arrow::array::Array as _;
+        let recorded = |column: &str| -> Vec<(f64, bool)> {
+            let mut cells = Vec::new();
+            for batch in dwelling.flushed_batches() {
+                let values = batch
+                    .column_by_name(column)
+                    .unwrap_or_else(|| panic!("the frame has a {column} column"))
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                    .expect("numeric columns are f64");
+                cells
+                    .extend((0..values.len()).map(|row| (values.value(row), values.is_valid(row))));
+            }
+            cells
         };
         // The PV's irradiance is the absorbed (soiled, capacity-weighted)
         // irradiance its step computes, an output of the step like its
-        // power: a failed step computed none.
-        for (flow, delivered) in [
-            (format!("{heater} {ELECTRIC_POWER_SUFFIX}"), 0.5),
-            (format!("{heater} {COMPRESSOR_POWER_KW_SUFFIX}"), 0.5),
-            (end_use_electric_power_column(&EndUse::HVAC_HEATING), 0.5),
-            (format!("PV {PV_IRRADIANCE_SUFFIX}"), 640.0),
-            (format!("PV {PV_DC_POWER_SUFFIX}"), 0.2),
+        // power: a failed step computed none. Nullable flow cells stay
+        // null; non-nullable flows and aggregates carry a valid zero.
+        for (flow, delivered, failed_valid) in [
+            (format!("{heater} {ELECTRIC_POWER_SUFFIX}"), 0.5, true),
+            (format!("{heater} {COMPRESSOR_POWER_KW_SUFFIX}"), 0.5, false),
+            (
+                end_use_electric_power_column(&EndUse::HVAC_HEATING),
+                0.5,
+                true,
+            ),
+            (format!("PV {PV_IRRADIANCE_SUFFIX}"), 640.0, false),
+            (format!("PV {PV_DC_POWER_SUFFIX}"), 0.2, false),
         ] {
-            assert_eq!(recorded(&flow), vec![delivered, 0.0], "{flow}");
+            assert_eq!(
+                recorded(&flow),
+                vec![(delivered, true), (0.0, failed_valid)],
+                "{flow}"
+            );
         }
+        assert_eq!(
+            recorded("HVAC Duct Losses (W)"),
+            vec![(0.0, true); 2],
+            "the aggregate's zero stays valid across the failed step"
+        );
         for (column, committed) in [
             (format!("{heater} {SPEED_SUFFIX}"), 2.0),
             (format!("{heater} {DEFROST_STATE_SUFFIX}"), 1.0),
@@ -14674,7 +14687,7 @@ occupancy = 0.0
             (format!("EV {EV_CONNECTION_STATE_SUFFIX}"), 1.0),
             (format!("EV {EV_CHARGING_LEVEL_SUFFIX}"), 2.0),
         ] {
-            assert_eq!(recorded(&column), vec![committed; 2], "{column}");
+            assert_eq!(recorded(&column), vec![(committed, true); 2], "{column}");
         }
     }
 

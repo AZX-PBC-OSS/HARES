@@ -27,7 +27,7 @@ use hares_envelope::EnvelopeComponentGains;
 use hares_equipment::Equipment;
 use hares_output::recording::{DiagnosticsBindings, OutputRowBindings, ZoneColumnCaches};
 use hares_output::{MetricsCalculator, OutputError, RowWriter, StreamingRecorder};
-use hares_types::{EnvironmentState, HaresError, PortSlots, ZoneId, telemetry_keys as tk};
+use hares_types::{EnvironmentState, HaresError, PortSlots, ZoneId};
 
 use crate::Actor;
 
@@ -235,7 +235,7 @@ impl RecordingLayer {
         // per row as the milliseconds the Timestamp(Millisecond, None)
         // field carries.
         let time_ms = inputs.step.timestamp.and_utc().timestamp_millis();
-        let dwelling_columns = &self.bindings.dwelling;
+        let dwelling_columns = &mut self.bindings.dwelling;
 
         if let Some(idx) = dwelling_columns.total_electric {
             writer.write(idx, inputs.step.net_electric_power_w);
@@ -254,11 +254,13 @@ impl RecordingLayer {
         // state columns (mode, setpoint, SOC, schedule) read the committed
         // state; the flow and telemetry columns read what the equipment
         // delivered this step, which for a failed-and-rolled-back step is
-        // nothing.
+        // nothing. The telemetry-backed columns read through their cached
+        // slot, so a key is hashed once per schema generation, never per
+        // step.
         for (eq_idx, (eq, cols)) in inputs
             .equipment
             .iter()
-            .zip(&self.bindings.equipment)
+            .zip(self.bindings.equipment.iter_mut())
             .enumerate()
         {
             let co = eq.core_output();
@@ -281,11 +283,11 @@ impl RecordingLayer {
             if let Some(idx) = cols.speed {
                 writer.write_opt(idx, co.state.speed_index.map(f64::from));
             }
-            if let Some(idx) = cols.defrost_state {
-                writer.write_opt(idx, eq.telemetry().get(tk::DEFROST_CYCLE_STATE)); // allowed: defrost cycle state remains telemetry-only until CoreOutput gains a defrost_state field.
+            if let Some(col) = &mut cols.defrost_state {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: defrost cycle state remains telemetry-only until CoreOutput gains a defrost_state field.
             }
-            for &(key, idx) in &cols.v8_state_columns {
-                writer.write_opt(idx, eq.telemetry().get(key)); // allowed: v8 telemetry pass-through uses pre-resolved tk:: constants bound to `key`.
+            for col in &mut cols.v8_state_columns {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: v8 telemetry pass-through binds pre-resolved tk:: constants in TelemetryColumn.key.
             }
             if inputs.step_failed[eq_idx] {
                 // The step failed and was rolled back: the equipment
@@ -308,20 +310,20 @@ impl RecordingLayer {
                 if let Some(idx) = cols.energy_kwh {
                     writer.write(idx, 0.0);
                 }
-                if let Some(idx) = cols.er_power {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.er_power {
+                    writer.write(col.column, 0.0);
                 }
-                if let Some(idx) = cols.fan_power {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.fan_power {
+                    writer.write(col.column, 0.0);
                 }
                 if let Some(idx) = cols.main_power {
                     writer.write(idx, 0.0);
                 }
-                if let Some(idx) = cols.runtime_fraction {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.runtime_fraction {
+                    writer.write(col.column, 0.0);
                 }
-                if let Some(idx) = cols.latent_gains {
-                    writer.write(idx, 0.0);
+                if let Some(col) = &cols.latent_gains {
+                    writer.write(col.column, 0.0);
                 }
                 continue;
             }
@@ -379,63 +381,63 @@ impl RecordingLayer {
                     co.flows.electric_w.map_or(0.0, |e| e.net_consumption_w()) * dt_s,
                 );
             }
-            if let Some(idx) = cols.er_power {
+            if let Some(col) = &mut cols.er_power {
                 // OCHRE HVAC.py:1464-1467: ER Power = er_capacity * er_eir_rated * space_fraction / 1000.
                 // Maps to BACKUP_ER_KW (already space-fraction-adjusted in heater step).
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(0.0), // allowed: ER power remains telemetry-only until CoreOutput gains an er_power field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: ER power remains telemetry-only until CoreOutput gains an er_power field.
                 );
             }
             // Per-equipment HVAC performance columns at v7.
             // Some read from CoreOutput (setpoint, capacity, COP, speed, main_power),
             // the rest remain telemetry-only until their fields are promoted.
-            if let Some(idx) = cols.shr {
+            if let Some(col) = &mut cols.shr {
                 // The sensible heat ratio exists while the step delivered
                 // sensible cooling: the cell is null otherwise (the
                 // telemetry key holds the last cooling step's value, not a
-                // per-step presence), never a 0.0 sentinel.
-                writer.write_opt(
-                    idx,
-                    co.flows
-                        .sensible_cooling_w
-                        .filter(|sc| *sc < 0.0)
-                        .and_then(|_| eq.telemetry().get(tk::SHR)), // allowed: SHR remains telemetry-only until CoreOutput gains an SHR field.
-                );
+                // per-step presence), never a 0.0 sentinel. The read is
+                // gated before the cached lookup so a non-cooling step
+                // never reads the last cooling step's value.
+                let value = co
+                    .flows
+                    .sensible_cooling_w
+                    .filter(|sc| *sc < 0.0)
+                    .and_then(|_| col.get(eq.telemetry())); // allowed: SHR remains telemetry-only until CoreOutput gains an SHR field.
+                writer.write_opt(col.column, value);
             }
-            if let Some(idx) = cols.fan_power {
+            if let Some(col) = &mut cols.fan_power {
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0), // allowed: fan power remains telemetry-only until CoreOutput gains a fan power field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: fan power remains telemetry-only until CoreOutput gains a fan power field.
                 );
             }
             if let Some(idx) = cols.main_power {
                 writer.write(idx, co.performance.main_power_w.unwrap_or(0.0));
             }
-            if let Some(idx) = cols.runtime_fraction {
+            if let Some(col) = &mut cols.runtime_fraction {
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(0.0), // allowed: runtime fraction remains telemetry-only until CoreOutput gains an RTF field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: runtime fraction remains telemetry-only until CoreOutput gains an RTF field.
                 );
             }
-            if let Some(idx) = cols.latent_gains {
+            if let Some(col) = &mut cols.latent_gains {
                 // OCHRE HVAC.py:595: Latent Gains = latent_gain * space_fraction (pre-DSE).
                 writer.write(
-                    idx,
-                    eq.telemetry().get(tk::LATENT_GAINS_W).unwrap_or(0.0), // allowed: latent gains remains telemetry-only until CoreOutput gains a latent gains field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: latent gains remains telemetry-only until CoreOutput gains a latent gains field.
                 );
             }
-            if let Some(idx) = cols.duct_losses {
+            if let Some(col) = &mut cols.duct_losses {
                 // Aggregate column: sum duct_loss_w across all HVAC equipment.
-                // Only the first equipment's index is used; all HVAC contributions
-                // are accumulated into the same row slot.
+                // All HVAC contributions are accumulated into the same row slot.
                 writer.add(
-                    idx,
-                    eq.telemetry().get(tk::DUCT_LOSS_W).unwrap_or(0.0), // allowed: duct loss remains telemetry-only until CoreOutput gains a duct loss field.
+                    col.column,
+                    col.get(eq.telemetry()).unwrap_or(0.0), // allowed: duct loss remains telemetry-only until CoreOutput gains a duct loss field.
                 );
             }
-            for &(key, idx) in &cols.v8_flow_columns {
-                writer.write_opt(idx, eq.telemetry().get(key)); // allowed: v8 telemetry pass-through uses pre-resolved tk:: constants bound to `key`.
+            for col in &mut cols.v8_flow_columns {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: v8 telemetry pass-through binds pre-resolved tk:: constants in TelemetryColumn.key.
             }
         }
 
@@ -472,17 +474,17 @@ impl RecordingLayer {
             }
         }
 
-        // Actor telemetry columns: pre-resolved column indices avoid
-        // per-timestep format!() allocation (parallel to the plan's
+        // Actor telemetry columns: pre-resolved bindings avoid per-timestep
+        // format!() allocation and key hashing (parallel to the plan's
         // equipment bindings). A key the actor did not emit this step
         // leaves its cell unwritten, null.
-        for (actor, pre_resolved) in inputs.actors.iter().zip(&self.bindings.actors) {
+        for (actor, pre_resolved) in inputs.actors.iter().zip(&mut self.bindings.actors) {
             if let Some(tel) = actor.telemetry() {
-                for (key, column_idx) in pre_resolved {
-                    if let Some(value) = tel.get(key) {
+                for col in pre_resolved {
+                    if let Some(value) = col.get(tel) {
                         // The actors hold SI values; the declared unit's
                         // reporting column converts once in the writer.
-                        writer.write(*column_idx, value);
+                        writer.write(col.column, value);
                     }
                 }
             }
@@ -556,46 +558,46 @@ impl RecordingLayer {
         // reconcile the keys are absent and the cells stay unwritten, null.
         if let Some(first_hvac_pos) = dwelling_columns.first_hvac {
             let first_hvac = &inputs.equipment[first_hvac_pos];
-            if let Some(idx) = dwelling_columns.scheduled_heating_setpoint {
+            if let Some(col) = &mut dwelling_columns.scheduled_heating_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: setpoint telemetry keys are populated by HVAC
                     // equipment reconcile logic after the first timestep; before
                     // that the cell stays unwritten, null.
-                    first_hvac.telemetry().get(tk::SCHEDULE_HEATING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
-            if let Some(idx) = dwelling_columns.scheduled_cooling_setpoint {
+            if let Some(col) = &mut dwelling_columns.scheduled_cooling_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: see the scheduled heating setpoint read above.
-                    first_hvac.telemetry().get(tk::SCHEDULE_COOLING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
-            if let Some(idx) = dwelling_columns.runtime_heating_setpoint {
+            if let Some(col) = &mut dwelling_columns.runtime_heating_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: see the scheduled heating setpoint read above.
-                    first_hvac.telemetry().get(tk::RUNTIME_HEATING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
-            if let Some(idx) = dwelling_columns.runtime_cooling_setpoint {
+            if let Some(col) = &mut dwelling_columns.runtime_cooling_setpoint {
                 writer.write_opt(
-                    idx,
+                    col.column,
                     // allowed: see the scheduled heating setpoint read above.
-                    first_hvac.telemetry().get(tk::RUNTIME_COOLING_SETPOINT_C),
+                    col.get(first_hvac.telemetry()),
                 );
             }
         }
 
         for &(zone, value) in &gains.infiltration_by_zone {
-            if let Some(&idx) = self.zones.infiltration_columns.get(&zone) {
+            if let Some(idx) = self.zones.infiltration_column(zone) {
                 writer.write(idx, value);
             }
         }
 
         for &(zone, value) in &gains.interior_lwr_by_zone {
-            if let Some(&idx) = self.zones.lwr_columns.get(&zone) {
+            if let Some(idx) = self.zones.interior_lwr_column(zone) {
                 writer.write(idx, value);
             }
         }
@@ -608,7 +610,7 @@ impl RecordingLayer {
         // is reported in the separate "HVAC Duct Losses (W)" column at
         // verbosity 5, not here.
         for thermal in &inputs.ports.thermal {
-            if let Some(&(heat_idx, cool_idx)) = self.zones.hvac_columns.get(&thermal.zone) {
+            if let Some((heat_idx, cool_idx)) = self.zones.hvac_thermal_columns(thermal.zone) {
                 writer.write(
                     heat_idx,
                     thermal.sensible_for_category(hares_types::ThermalCategory::HvacHeating),

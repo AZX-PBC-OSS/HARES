@@ -181,6 +181,37 @@ fn undefined_quantities_are_null() {
     }
 }
 
+/// Cooling leaves a last SHR value in equipment telemetry. Once the cooler
+/// turns off, the output gate must still make the cell null rather than
+/// publishing that cached value as though cooling continued.
+#[test]
+fn shr_does_not_reuse_the_last_cooling_value_when_off() {
+    let start = FixedOffset::west_opt(7 * 3600)
+        .expect("offset")
+        .with_ymd_and_hms(2023, 7, 1, 0, 0, 0)
+        .single()
+        .expect("start");
+    let mut dwelling = cz4a_dwelling(start, 2 * 86_400, 900, 7);
+    dwelling.simulate().expect("the run completes");
+
+    let mode = column(&dwelling, "ASHP Cooler Mode (-)");
+    let shr = column(&dwelling, "ASHP Cooler SHR (-)");
+    let cooling = shr
+        .iter()
+        .position(|(_, valid)| *valid)
+        .expect("the summer run registers and records SHR while cooling");
+    let off_after_cooling = mode
+        .iter()
+        .enumerate()
+        .skip(cooling + 1)
+        .find_map(|(row, (code, _))| (*code == MODE_OFF).then_some(row))
+        .expect("the cooler turns off after a cooling step");
+    assert!(
+        !shr[off_after_cooling].1,
+        "SHR row {off_after_cooling} follows cooling row {cooling}: the off step is null"
+    );
+}
+
 #[test]
 fn inactive_power_is_zero_not_null() {
     let start = FixedOffset::west_opt(7 * 3600)
@@ -215,6 +246,15 @@ fn inactive_power_is_zero_not_null() {
             );
         }
     }
+
+    // The active side reads the producer's value through the cached slot,
+    // not the `unwrap_or(0.0)` fallback a never-resolving cache would leave.
+    assert!(
+        mode.iter().zip(&rtf).any(|((code, _), (value, valid))| {
+            is_heating_mode(*code) && *valid && *value > 0.0
+        }),
+        "a heating step's runtime fraction is the producer's positive value"
+    );
 }
 
 /// A test equipment that declares the `Electric Power` channel
