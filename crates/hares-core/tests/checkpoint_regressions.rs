@@ -796,6 +796,65 @@ fn rejected_checkpoint_leaves_the_dwelling_unchanged() {
     assert_frames_bitwise_equal(&recorded_frame(&untouched), &recorded_frame(&offered));
 }
 
+/// Malformed report rows are rejected by the run-surface validation, before
+/// any equipment or building state changes. The over-full tail deliberately
+/// preserves the batch count, so only the tail-shape check can reject it.
+#[test]
+fn invalid_report_rows_are_rejected_before_restoring_state() {
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 5,
+    };
+    let mut config = resumable_dwelling_config(&case);
+    config.settings.sim_config.output_chunk_size = 2;
+
+    let mut donor = Dwelling::from_config(config.clone()).expect("build donor dwelling");
+    for _ in 0..case.checkpoint_step {
+        donor.step().expect("donor step");
+    }
+    let valid = donor.save_checkpoint().expect("save checkpoint");
+    assert_eq!(valid.reports[0].rows.buffered_rows, 1);
+    assert_eq!(valid.reports[0].rows.batches_built, 2);
+
+    let mut overfull = valid.clone();
+    overfull.reports[0].rows.buffered_rows = 2;
+    assert_eq!(
+        overfull.reports[0].rows.batches_built,
+        overfull.reports[0].rows.expected_batches(2),
+        "the bad tail must pass the independent batch-count check"
+    );
+    let mut wrong_validity = valid;
+    assert!(wrong_validity.reports[0].rows.valid.pop().is_some());
+
+    let mut offered = Dwelling::from_config(config.clone()).expect("build offered dwelling");
+    let mut untouched = Dwelling::from_config(config).expect("build untouched dwelling");
+    offered.step().expect("offered step");
+    untouched.step().expect("untouched step");
+    let expected = untouched.save_checkpoint().expect("save untouched");
+
+    for (bad, expected_error) in [
+        (overfull, "not smaller than the chunk size"),
+        (wrong_validity, "validity entries"),
+    ] {
+        let err = offered
+            .load_checkpoint(bad)
+            .expect_err("malformed report rows must be rejected");
+        assert!(
+            err.to_string().contains(expected_error),
+            "the error names the malformed report shape: {err}"
+        );
+        assert_eq!(
+            offered.save_checkpoint().expect("save offered"),
+            expected,
+            "a rejected report section changed the dwelling"
+        );
+    }
+}
+
 /// Writes the resume building with its local exhaust fans replaced by one
 /// whole-building heat recovery ventilator and returns the HPXML path.
 fn write_hrv_variant(dir: &Path) -> PathBuf {

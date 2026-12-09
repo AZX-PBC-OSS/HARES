@@ -21125,7 +21125,10 @@ occupancy = 0.0
                 .expect("full recorder");
         dwelling.recorders = vec![named_recorder, full_recorder];
         dwelling.roster.row_plan = row_plan;
-        dwelling.roster.recording.projections = dwelling.roster.row_plan.projections().to_vec();
+        dwelling
+            .roster
+            .recording
+            .install_projections(&dwelling.roster.row_plan);
         dwelling.roster.union_schema = schema;
         dwelling.roster.expected_columns = expected;
         dwelling.roster.recording.bindings = bindings;
@@ -21232,7 +21235,10 @@ occupancy = 0.0
             destination: hares_input::Destination::Memory,
         }];
         dwelling.roster.row_plan = row_plan;
-        dwelling.roster.recording.projections = dwelling.roster.row_plan.projections().to_vec();
+        dwelling
+            .roster
+            .recording
+            .install_projections(&dwelling.roster.row_plan);
         dwelling.roster.union_schema = schema;
         dwelling.roster.expected_columns = golden_columns.keys().cloned().collect();
         dwelling.roster.recording.bindings = bindings;

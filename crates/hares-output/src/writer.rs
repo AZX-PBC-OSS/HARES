@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow::array::builder::NullBufferBuilder;
 use arrow::array::{Array, Float64Array, RecordBatch, TimestampMillisecondArray};
+use arrow::buffer::ScalarBuffer;
 use arrow::datatypes::Schema;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -42,6 +44,11 @@ pub enum OutputError {
     Io(#[from] std::io::Error),
     #[error("row has {got} values but schema has {expected} columns")]
     ColumnMismatch { expected: usize, got: usize },
+    /// A row's packed validity bitmap does not cover the schema's value
+    /// columns: `expected` is the word count the columns need, `got` the
+    /// words the caller supplied.
+    #[error("row validity bitmap has {got} words, expected {expected}")]
+    ValidityBitmapMismatch { expected: usize, got: usize },
     #[error("chunk_size must be > 0")]
     InvalidChunkSize,
     #[error(
@@ -184,8 +191,8 @@ impl StreamingRecorder {
         // Then the buffered rows.
         for r in 0..buffered {
             timestamps.push(self.timestamp_buf[r]);
-            for (buf, valid_buf) in self.value_bufs.iter().zip(&self.valid_bufs) {
-                valid.push(valid_buf[r]);
+            for (buf, builder) in self.value_bufs.iter().zip(&self.null_builders) {
+                valid.push(builder.is_valid(r));
                 values.push(buf[r]);
             }
         }
@@ -212,8 +219,9 @@ impl StreamingRecorder {
     ///
     /// [`OutputError::Snapshot`] when the section does not fit this
     /// recorder: a chunk size off this recorder's, a values width off the
-    /// schema's column count, a buffered tail beyond the rows, or a batch
-    /// count that disagrees with the flushed shape.
+    /// schema's column count, a buffered tail beyond the rows or not
+    /// smaller than the chunk size, or a batch count that disagrees with
+    /// the flushed shape.
     pub fn restore_rows(&mut self, snapshot: &ReportRowsSnapshot) -> Result<(), OutputError> {
         if snapshot.chunk_size != self.chunk_size {
             return Err(OutputError::Snapshot(format!(
@@ -243,6 +251,16 @@ impl StreamingRecorder {
             return Err(OutputError::Snapshot(format!(
                 "the buffered tail ({}) exceeds the rows ({rows})",
                 snapshot.buffered_rows
+            )));
+        }
+        if snapshot.buffered_rows >= self.chunk_size {
+            // A recorder flushes at the chunk boundary, so its buffered
+            // tail is always smaller than the chunk size; a larger tail
+            // would re-chunk the rows into batches the writing run never
+            // built.
+            return Err(OutputError::Snapshot(format!(
+                "the buffered tail ({}) is not smaller than the chunk size ({})",
+                snapshot.buffered_rows, self.chunk_size
             )));
         }
         let expected_batches = snapshot.expected_batches(self.chunk_size);
@@ -286,25 +304,22 @@ impl StreamingRecorder {
             start = end;
         }
 
-        // The buffered tail lands back in the buffers.
-        self.timestamp_buf.clear();
+        // The buffered tail lands back in the buffers: a fresh null
+        // builder per column (never a truncate, which would keep the
+        // writing run's materialised bitmap) and the shared append
+        // helper, so a restored all-valid chunk allocates no bitmap.
+        self.timestamp_buf = Vec::with_capacity(self.chunk_size);
         for buf in &mut self.value_bufs {
-            buf.clear();
+            *buf = Vec::with_capacity(self.chunk_size);
         }
-        for valid_buf in &mut self.valid_bufs {
-            valid_buf.clear();
+        for builder in &mut self.null_builders {
+            *builder = NullBufferBuilder::new(self.chunk_size);
         }
+        self.total_rows = flushed;
         for r in flushed..rows {
             let (timestamp, values, valid) = row_at(r);
-            self.timestamp_buf.push(timestamp);
-            for (buf, &value) in self.value_bufs.iter_mut().zip(values) {
-                buf.push(value);
-            }
-            for (buf, &valid) in self.valid_bufs.iter_mut().zip(valid) {
-                buf.push(valid);
-            }
+            self.append_row(timestamp, values, RowValidity::Slice(valid))?;
         }
-        self.total_rows = rows;
         self.batches_built = snapshot.batches_built;
         Ok(())
     }
@@ -326,10 +341,11 @@ pub struct StreamingRecorder {
     chunk_size: usize,
     timestamp_buf: Vec<i64>,
     value_bufs: Vec<Vec<f64>>,
-    /// Per-column validity parallel to `value_bufs`: the null cells the
-    /// rows carry (a not-applicable value is null, never a substituted
-    /// 0.0), flushed into the batches' validity bitmaps.
-    valid_bufs: Vec<Vec<bool>>,
+    /// Per-column null bitmap, parallel to `value_bufs`: a null bit marks
+    /// the rows' not-applicable cells (a not-applicable value is null,
+    /// never a substituted 0.0), flushed into the batches' validity
+    /// bitmaps. An all-valid column's builder allocates no bitmap at all.
+    null_builders: Vec<NullBufferBuilder>,
     /// The report's destination: the retention rule and, for a file, the
     /// publish target.
     destination: Destination,
@@ -433,8 +449,8 @@ impl StreamingRecorder {
             value_bufs: (0..n_value_cols)
                 .map(|_| Vec::with_capacity(chunk_size))
                 .collect(),
-            valid_bufs: (0..n_value_cols)
-                .map(|_| Vec::with_capacity(chunk_size))
+            null_builders: (0..n_value_cols)
+                .map(|_| NullBufferBuilder::new(chunk_size))
                 .collect(),
             destination,
             partial_path,
@@ -516,12 +532,17 @@ impl StreamingRecorder {
 
     /// Flush the current buffer to the destination, draining it into a
     /// `RecordBatch`.
-    fn flush_inner(&mut self) -> Result<(), OutputError> {
+    ///
+    /// `preallocate_next` pre-sizes the replacement buffers to the chunk
+    /// size, so consecutive chunks allocate their buffers once per chunk
+    /// instead of geometrically doubling; the final close passes `false`,
+    /// since nothing follows it.
+    fn flush_inner(&mut self, preallocate_next: bool) -> Result<(), OutputError> {
         if self.timestamp_buf.is_empty() {
             return Ok(());
         }
 
-        let batch = self.build_batch()?;
+        let batch = self.build_batch(preallocate_next)?;
         let batch_index = self.batches_built;
         self.batches_built += 1;
 
@@ -661,6 +682,62 @@ impl StreamingRecorder {
         values: &[f64],
         valid: &[bool],
     ) -> Result<(), OutputError> {
+        self.append_row(timestamp, values, RowValidity::Slice(valid))?;
+        self.flush_if_full()
+    }
+
+    /// Append a single row whose every column is valid: the identity
+    /// projection's fast path, with no per-column validity slice to build
+    /// and no null bitmap to materialize.
+    ///
+    /// Automatically flushes when the buffer reaches `chunk_size`.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError::ColumnMismatch`] when `values` is not one entry per
+    /// value column.
+    pub fn push_row_all_valid(
+        &mut self,
+        timestamp: i64,
+        values: &[f64],
+    ) -> Result<(), OutputError> {
+        self.append_row(timestamp, values, RowValidity::AllValid)?;
+        self.flush_if_full()
+    }
+
+    /// Append a single row whose validity is packed one bit per column:
+    /// bit `c` of word `c / 64` set means column `c` is valid. The
+    /// identity projection's hand-off when the union row carries nulls,
+    /// consumed straight from [`crate::RowWriter::validity_words`].
+    ///
+    /// Automatically flushes when the buffer reaches `chunk_size`.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError::ColumnMismatch`] when `values` is not one entry per
+    /// value column, and [`OutputError::ValidityBitmapMismatch`] when
+    /// `words` is not the `u64` word count the columns need.
+    pub fn push_row_bits(
+        &mut self,
+        timestamp: i64,
+        values: &[f64],
+        words: &[u64],
+    ) -> Result<(), OutputError> {
+        self.append_row(timestamp, values, RowValidity::Bits(words))?;
+        self.flush_if_full()
+    }
+
+    /// Appends one row's values and validity to the buffers after
+    /// validating every shape: the shared write path behind [`Self::push_row`],
+    /// [`Self::push_row_all_valid`] and [`Self::push_row_bits`]. Validation
+    /// runs before any mutation, so a rejected row leaves the recorder
+    /// untouched. Does not flush.
+    fn append_row(
+        &mut self,
+        timestamp: i64,
+        values: &[f64],
+        validity: RowValidity<'_>,
+    ) -> Result<(), OutputError> {
         let expected = self.value_bufs.len();
         if values.len() != expected {
             return Err(OutputError::ColumnMismatch {
@@ -668,31 +745,33 @@ impl StreamingRecorder {
                 got: values.len(),
             });
         }
-        if valid.len() != expected {
-            return Err(OutputError::ColumnMismatch {
-                expected,
-                got: valid.len(),
-            });
-        }
+        validity.validate(expected)?;
 
         self.timestamp_buf.push(timestamp);
-        for (buf, &val) in self.value_bufs.iter_mut().zip(values.iter()) {
-            buf.push(val);
-        }
-        for (buf, &valid) in self.valid_bufs.iter_mut().zip(valid.iter()) {
-            buf.push(valid);
+        for (column, (buf, builder)) in self
+            .value_bufs
+            .iter_mut()
+            .zip(self.null_builders.iter_mut())
+            .enumerate()
+        {
+            buf.push(values[column]);
+            builder.append(validity.is_valid(column));
         }
         self.total_rows += 1;
+        Ok(())
+    }
 
+    /// Flushes the buffer once it reaches the chunk size.
+    fn flush_if_full(&mut self) -> Result<(), OutputError> {
         if self.timestamp_buf.len() >= self.chunk_size {
-            self.flush_inner()?;
+            self.flush_inner(true)?;
         }
         Ok(())
     }
 
     /// Flush the current buffer to the destination. No-op if buffer is empty.
     pub fn flush(&mut self) -> Result<(), OutputError> {
-        self.flush_inner()
+        self.flush_inner(true)
     }
 
     /// Flush remaining rows, close the backend file writer and publish the
@@ -702,12 +781,20 @@ impl StreamingRecorder {
     /// will be written. `flushed_batches()` remains available. A second
     /// call is a no-op.
     pub fn flush_and_close(&mut self) -> Result<(), OutputError> {
-        self.flush_inner()?;
+        // The final flush pre-sizes nothing: no chunk follows the close.
+        self.flush_inner(false)?;
         self.close_backend_inner()?;
         self.publish()?;
         // The outputs are published: the final partial batch was delivered
         // by the flush above, and nothing reaches the callback after this.
         self.closed = true;
+        // Release the buffers' capacity even when the close flushed
+        // nothing: a closed recorder holds no rows, so it holds no row
+        // capacity either. A post-close `push_row` regrows from empty.
+        self.timestamp_buf = Vec::new();
+        for buf in &mut self.value_bufs {
+            *buf = Vec::new();
+        }
         Ok(())
     }
 
@@ -771,36 +858,99 @@ impl StreamingRecorder {
     }
 
     /// Build a `RecordBatch` from the current buffer, draining buffers to
-    /// avoid cloning. After this call, all buffers are empty.
-    fn build_batch(&mut self) -> Result<RecordBatch, OutputError> {
+    /// avoid cloning and handing each drained buffer to Arrow zero-copy.
+    /// After this call, all buffers are empty.
+    ///
+    /// `preallocate_next` sizes the replacement timestamp and value
+    /// buffers to the chunk size, so consecutive chunks allocate once per
+    /// chunk instead of geometrically re-growing; the final close passes
+    /// `false`.
+    fn build_batch(&mut self, preallocate_next: bool) -> Result<RecordBatch, OutputError> {
+        let next_capacity = if preallocate_next { self.chunk_size } else { 0 };
         let mut columns: Vec<Arc<dyn arrow::array::Array>> =
             Vec::with_capacity(self.schema.fields().len());
 
         // Drain timestamp buffer into a TimestampMillisecondArray (avoids
         // clone); the Time field's type pins the array type.
-        let timestamps = std::mem::take(&mut self.timestamp_buf);
+        let timestamps =
+            std::mem::replace(&mut self.timestamp_buf, Vec::with_capacity(next_capacity));
         columns.push(Arc::new(TimestampMillisecondArray::from(timestamps)));
 
         // Drain each f64 buffer into a Float64Array carrying the rows'
-        // validity: a cleared entry is a null cell in the batch. The
-        // all-valid common case builds no validity bitmap at all.
-        let valids: Vec<Vec<bool>> = self.valid_bufs.iter_mut().map(std::mem::take).collect();
-        for (buf, valid) in self.value_bufs.iter_mut().zip(valids) {
-            let data = std::mem::take(buf);
-            let column = if valid.iter().all(|&valid| valid) {
-                Float64Array::from(data)
-            } else {
-                Float64Array::from_iter(
-                    data.into_iter()
-                        .zip(valid)
-                        .map(|(value, valid)| valid.then_some(value)),
-                )
-            };
-            columns.push(Arc::new(column));
+        // nulls. `finish` returns `None` when the column held no nulls, so
+        // the all-valid common case builds no validity bitmap at all; when
+        // it returns `Some`, the invalid physical payload slots are zeroed
+        // so a null cell's payload is a deterministic 0.0 (never a stale
+        // or non-finite value left under a null bit).
+        for (buf, builder) in self
+            .value_bufs
+            .iter_mut()
+            .zip(self.null_builders.iter_mut())
+        {
+            let mut data = std::mem::replace(buf, Vec::with_capacity(next_capacity));
+            let nulls = builder.finish();
+            if let Some(ref nulls) = nulls {
+                for (row, value) in data.iter_mut().enumerate() {
+                    if nulls.is_null(row) {
+                        *value = 0.0;
+                    }
+                }
+            }
+            columns.push(Arc::new(Float64Array::new(ScalarBuffer::from(data), nulls)));
         }
 
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)?;
         Ok(batch)
+    }
+}
+
+/// One row's per-column validity as the recorder's append path consumes
+/// it: a `bool` per column, the all-valid fast path, or a packed `u64`
+/// bitmap with bit `c` of word `c / 64` set for a valid column `c`.
+enum RowValidity<'a> {
+    Slice(&'a [bool]),
+    AllValid,
+    Bits(&'a [u64]),
+}
+
+impl RowValidity<'_> {
+    /// Validates the shape against `columns` value columns. Runs before
+    /// any mutation, so a rejected row leaves the recorder untouched.
+    fn validate(&self, columns: usize) -> Result<(), OutputError> {
+        match self {
+            RowValidity::Slice(valid) => {
+                if valid.len() != columns {
+                    return Err(OutputError::ColumnMismatch {
+                        expected: columns,
+                        got: valid.len(),
+                    });
+                }
+                Ok(())
+            }
+            RowValidity::AllValid => Ok(()),
+            RowValidity::Bits(words) => {
+                let expected = columns.div_ceil(u64::BITS as usize);
+                if words.len() != expected {
+                    return Err(OutputError::ValidityBitmapMismatch {
+                        expected,
+                        got: words.len(),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether column `column` is valid in this row. Callers validate the
+    /// shape first, so every index is in bounds.
+    fn is_valid(&self, column: usize) -> bool {
+        match self {
+            RowValidity::Slice(valid) => valid[column],
+            RowValidity::AllValid => true,
+            RowValidity::Bits(words) => {
+                words[column / u64::BITS as usize] & (1 << (column % u64::BITS as usize)) != 0
+            }
+        }
     }
 }
 
@@ -1513,5 +1663,478 @@ mod tests {
             2,
             "the restored recorder's deliveries continue the interrupted run's index"
         );
+    }
+
+    /// Asserts two batch streams carry the same rows: timestamps, values
+    /// (on bits), and null bitmaps, in order.
+    fn assert_same_batches(left: &[RecordBatch], right: &[RecordBatch]) {
+        assert_eq!(left.len(), right.len(), "batch count");
+        for (l, r) in left.iter().zip(right) {
+            assert_eq!(l.num_rows(), r.num_rows(), "row count");
+            assert_eq!(l.num_columns(), r.num_columns(), "column count");
+            let lt = l
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("timestamp column");
+            let rt = r
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("timestamp column");
+            assert_eq!(lt.values(), rt.values(), "timestamps");
+            for c in 1..l.num_columns() {
+                assert_eq!(l.column(c).nulls(), r.column(c).nulls(), "column {c} nulls");
+                let lc = l
+                    .column(c)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("f64 column");
+                let rc = r
+                    .column(c)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("f64 column");
+                // Compare the payloads on bits: a valid NaN cell is not
+                // equal to itself by `f64` comparison.
+                assert_eq!(
+                    lc.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    rc.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "column {c} values"
+                );
+            }
+        }
+    }
+
+    /// The all-valid fast path records the same rows as the general
+    /// validity-slice path.
+    #[test]
+    fn push_row_all_valid_matches_push_row() {
+        let schema = test_schema();
+        let mut via_slice = memory_recorder(&schema, 3);
+        let mut via_fast = memory_recorder(&schema, 3);
+        for i in 0..7_i64 {
+            let values = [i as f64, i as f64 * -2.0];
+            via_slice
+                .push_row(1_000 * i, &values, &[true, true])
+                .unwrap();
+            via_fast.push_row_all_valid(1_000 * i, &values).unwrap();
+        }
+        via_slice.flush_and_close().unwrap();
+        via_fast.flush_and_close().unwrap();
+        assert_same_batches(via_slice.flushed_batches(), via_fast.flushed_batches());
+    }
+
+    /// The three recorder hand-offs publish identical Parquet and CSV
+    /// files for the same rows: a report's projection never changes its
+    /// published output, only how the row reaches the recorder.
+    #[test]
+    fn hand_offs_publish_identical_csv_and_parquet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = test_schema();
+        let rows: [(i64, [f64; 2], [bool; 2]); 4] = [
+            (0, [1.0, 2.0], [true, true]),
+            (1_000, [3.0, 4.0], [true, false]),
+            (2_000, [5.0, 6.0], [false, true]),
+            (3_000, [7.0, 8.0], [true, true]),
+        ];
+
+        // Parquet: the validity slice against the packed bitmap.
+        let slice_path = tmp.path().join("slice.parquet");
+        let bits_path = tmp.path().join("bits.parquet");
+        let mut slice = recorder_at(schema.clone(), &slice_path, 2);
+        let mut bits = recorder_at(schema.clone(), &bits_path, 2);
+        for (timestamp, values, valid) in rows {
+            slice.push_row(timestamp, &values, &valid).unwrap();
+            bits.push_row_bits(
+                timestamp,
+                &values,
+                &[u64::from(valid[0]) | (u64::from(valid[1]) << 1)],
+            )
+            .unwrap();
+        }
+        slice.finish().unwrap();
+        bits.finish().unwrap();
+        assert_eq!(
+            read_parquet_rows(&slice_path),
+            read_parquet_rows(&bits_path),
+            "the packed-bitmap hand-off publishes the same Parquet rows"
+        );
+
+        // CSV: the validity slice against the all-valid fast path.
+        let slice_path = tmp.path().join("slice.csv");
+        let fast_path = tmp.path().join("fast.csv");
+        let mut slice = StreamingRecorder::new(
+            schema.clone(),
+            2,
+            Destination::Csv {
+                path: slice_path.clone(),
+                overwrite: false,
+            },
+        )
+        .unwrap();
+        let mut fast = StreamingRecorder::new(
+            schema.clone(),
+            2,
+            Destination::Csv {
+                path: fast_path.clone(),
+                overwrite: false,
+            },
+        )
+        .unwrap();
+        for (timestamp, values, _) in rows {
+            slice.push_row(timestamp, &values, &[true, true]).unwrap();
+            fast.push_row_all_valid(timestamp, &values).unwrap();
+        }
+        slice.finish().unwrap();
+        fast.finish().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&slice_path).unwrap(),
+            std::fs::read_to_string(&fast_path).unwrap(),
+            "the all-valid hand-off publishes the same CSV bytes"
+        );
+    }
+
+    /// A published Parquet file's rows as `(timestamp, value bits,
+    /// validity)` tuples, in row order.
+    fn read_parquet_rows(path: &Path) -> Vec<(i64, Vec<u64>, Vec<bool>)> {
+        let file = File::open(path).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut out = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let timestamps = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("timestamp column");
+            let columns: Vec<&Float64Array> = batch
+                .columns()
+                .iter()
+                .skip(1)
+                .map(|c| {
+                    c.as_any()
+                        .downcast_ref::<Float64Array>()
+                        .expect("f64 column")
+                })
+                .collect();
+            for row in 0..batch.num_rows() {
+                out.push((
+                    timestamps.value(row),
+                    columns.iter().map(|c| c.value(row).to_bits()).collect(),
+                    columns.iter().map(|c| c.is_valid(row)).collect(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// The packed-bitmap path records the same rows as the general
+    /// validity-slice path, nulls and all.
+    #[test]
+    fn push_row_bits_matches_push_row_for_arbitrary_validity() {
+        let schema = test_schema();
+        let mut via_slice = memory_recorder(&schema, 3);
+        let mut via_bits = memory_recorder(&schema, 3);
+        let cases: [(i64, [f64; 2], [bool; 2]); 4] = [
+            (0, [1.0, 2.0], [true, true]),
+            (1_000, [3.0, 4.0], [true, false]),
+            (2_000, [5.0, 6.0], [false, true]),
+            (3_000, [7.0, 8.0], [false, false]),
+        ];
+        for (timestamp, values, valid) in cases {
+            via_slice.push_row(timestamp, &values, &valid).unwrap();
+            let words = [u64::from(valid[0]) | (u64::from(valid[1]) << 1)];
+            via_bits.push_row_bits(timestamp, &values, &words).unwrap();
+        }
+        via_slice.flush_and_close().unwrap();
+        via_bits.flush_and_close().unwrap();
+        assert_same_batches(via_slice.flushed_batches(), via_bits.flushed_batches());
+    }
+
+    /// Packed validity agrees with validity slices at the empty, first-word,
+    /// and word-boundary widths. Padding bits above the final real column
+    /// are deliberately set and must not affect the recorded cells.
+    #[test]
+    fn push_row_bits_matches_slices_at_word_boundaries_and_ignores_padding() {
+        for width in [0usize, 1, 63, 64, 65] {
+            let mut fields = vec![Field::new(
+                "Time",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, None),
+                false,
+            )];
+            fields.extend(
+                (0..width).map(|column| Field::new(format!("c{column}"), DataType::Float64, true)),
+            );
+            let schema = Schema::new(fields);
+            let mut via_slice = memory_recorder(&schema, 2);
+            let mut via_bits = memory_recorder(&schema, 2);
+            let values: Vec<f64> = (0..width).map(|column| column as f64 + 0.5).collect();
+            let valid: Vec<bool> = (0..width).map(|column| column % 3 != 0).collect();
+            let mut words = vec![u64::MAX; width.div_ceil(u64::BITS as usize)];
+            for (column, &is_valid) in valid.iter().enumerate() {
+                if !is_valid {
+                    words[column / u64::BITS as usize] &= !(1u64 << (column % u64::BITS as usize));
+                }
+            }
+
+            via_slice.push_row(1_000, &values, &valid).unwrap();
+            via_bits.push_row_bits(1_000, &values, &words).unwrap();
+            via_slice.flush_and_close().unwrap();
+            via_bits.flush_and_close().unwrap();
+
+            assert_same_batches(via_slice.flushed_batches(), via_bits.flushed_batches());
+        }
+    }
+
+    /// A wrong validity word count is refused by name before any mutation:
+    /// the recorder is untouched and a correct row still records.
+    #[test]
+    fn push_row_bits_rejects_a_wrong_word_count_without_mutating() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 10);
+        let err = recorder
+            .push_row_bits(0, &[1.0, 2.0], &[0b11, 0b00])
+            .expect_err("two words for a two-column row is refused");
+        assert!(
+            matches!(
+                err,
+                OutputError::ValidityBitmapMismatch {
+                    expected: 1,
+                    got: 2
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            recorder.buffered_rows(),
+            0,
+            "the rejected row was not buffered"
+        );
+        assert_eq!(recorder.total_rows(), 0, "the rejected row was not counted");
+        recorder
+            .push_row_bits(0, &[1.0, 2.0], &[0b11])
+            .expect("a correct row still records");
+        assert_eq!(recorder.buffered_rows(), 1);
+
+        let err = recorder
+            .push_row_bits(1, &[3.0, 4.0], &[])
+            .expect_err("too few words are also refused");
+        assert!(matches!(
+            err,
+            OutputError::ValidityBitmapMismatch {
+                expected: 1,
+                got: 0
+            }
+        ));
+        assert_eq!(recorder.buffered_rows(), 1);
+        assert_eq!(recorder.total_rows(), 1);
+    }
+
+    /// A wrong validity slice length is refused by name before any
+    /// mutation.
+    #[test]
+    fn push_row_rejects_a_wrong_validity_length_without_mutating() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 10);
+        let err = recorder
+            .push_row(0, &[1.0, 2.0], &[true])
+            .expect_err("one validity entry for a two-column row is refused");
+        assert!(
+            matches!(
+                err,
+                OutputError::ColumnMismatch {
+                    expected: 2,
+                    got: 1
+                }
+            ),
+            "got: {err:?}"
+        );
+        assert_eq!(recorder.total_rows(), 0);
+    }
+
+    /// A null cell's physical payload is a deterministic 0.0, never the
+    /// stale or non-finite value the caller left under the null bit.
+    #[test]
+    fn mixed_validity_zeroes_invalid_physical_payload_slots() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 10);
+        recorder
+            .push_row(0, &[1.5, f64::NAN], &[true, false])
+            .unwrap();
+        recorder.flush_and_close().unwrap();
+        let batch = &recorder.flushed_batches()[0];
+        let valid_column = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64 column");
+        assert!(valid_column.is_valid(0));
+        assert_eq!(valid_column.value(0).to_bits(), 1.5f64.to_bits());
+        let null_column = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64 column");
+        assert!(null_column.is_null(0));
+        assert_eq!(null_column.values()[0].to_bits(), 0.0f64.to_bits());
+    }
+
+    /// A mid-run flush leaves the replacement buffers pre-sized to the
+    /// chunk size, so consecutive chunks never geometrically re-grow.
+    #[test]
+    fn mid_run_flush_presizes_the_replacement_buffers() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 8);
+        for i in 0..8_i64 {
+            recorder
+                .push_row(i, &[i as f64, 0.0], &[true, true])
+                .unwrap();
+        }
+        assert_eq!(recorder.timestamp_buf.capacity(), 8);
+        assert!(recorder.value_bufs.iter().all(|b| b.capacity() == 8));
+    }
+
+    /// `flush_and_close` releases the row buffers' capacity even when it
+    /// flushed nothing, and a post-close `push_row` still buffers cleanly.
+    #[test]
+    fn flush_and_close_releases_buffer_capacity_even_when_empty() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 100);
+        assert!(recorder.timestamp_buf.capacity() >= 100);
+        recorder.flush_and_close().unwrap();
+        assert_eq!(recorder.timestamp_buf.capacity(), 0);
+        assert!(recorder.value_bufs.iter().all(|b| b.capacity() == 0));
+        recorder.push_row(0, &[1.0, 2.0], &[true, true]).unwrap();
+        assert_eq!(
+            recorder.buffered_rows(),
+            1,
+            "a post-close push still buffers"
+        );
+
+        let mut recorder = memory_recorder(&schema, 100);
+        recorder.push_row(0, &[1.0, 2.0], &[true, true]).unwrap();
+        recorder.flush_and_close().unwrap();
+        assert_eq!(recorder.timestamp_buf.capacity(), 0);
+        assert!(recorder.value_bufs.iter().all(|b| b.capacity() == 0));
+    }
+
+    /// An all-valid chunk emits no validity bitmap at all: the common case
+    /// costs no null-buffer bytes.
+    #[test]
+    fn all_valid_chunk_emits_no_null_bitmap() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 4);
+        for i in 0..4_i64 {
+            recorder
+                .push_row(i, &[i as f64, 0.0], &[true, true])
+                .unwrap();
+        }
+        recorder.flush_and_close().unwrap();
+        let batch = &recorder.flushed_batches()[0];
+        for c in 1..batch.num_columns() {
+            assert!(
+                batch.column(c).nulls().is_none(),
+                "column {c} carries no null bitmap"
+            );
+        }
+    }
+
+    /// `restore_rows` resets each column to a fresh `NullBufferBuilder`:
+    /// a recorder whose builder had already materialized a bitmap from a
+    /// buffered null must not carry that bitmap into an all-valid restored
+    /// chunk.
+    #[test]
+    fn restore_rows_resets_a_materialized_null_builder() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 4);
+        // Two buffered rows with nulls materialize both columns' bitmaps.
+        recorder.push_row(0, &[1.0, 2.0], &[true, false]).unwrap();
+        recorder.push_row(1, &[3.0, 4.0], &[false, true]).unwrap();
+        assert!(
+            recorder
+                .null_builders
+                .iter()
+                .all(|builder| builder.as_slice().is_some()),
+            "the buffered nulls materialize the bitmaps"
+        );
+
+        // A snapshot of the same shape whose buffered rows are all valid.
+        let snapshot = ReportRowsSnapshot {
+            timestamps: vec![10, 11],
+            values: vec![5.0, 6.0, 7.0, 8.0],
+            valid: vec![true, true, true, true],
+            buffered_rows: 2,
+            batches_built: 0,
+            chunk_size: 4,
+        };
+        recorder.restore_rows(&snapshot).expect("restore");
+        assert!(
+            recorder
+                .null_builders
+                .iter()
+                .all(|builder| builder.as_slice().is_none()),
+            "the restore replaces every builder with a fresh one"
+        );
+        recorder.flush().unwrap();
+        let batch = &recorder.flushed_batches()[0];
+        for c in 1..batch.num_columns() {
+            assert!(
+                batch.column(c).nulls().is_none(),
+                "a restored all-valid chunk emits no null bitmap"
+            );
+        }
+    }
+
+    /// Restoring into a recorder whose close released its buffers still
+    /// pre-sizes the replacement buffers for the next complete chunk.
+    #[test]
+    fn restore_rows_presizes_released_buffers() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 8);
+        recorder.flush_and_close().expect("close");
+        assert_eq!(recorder.timestamp_buf.capacity(), 0);
+
+        let snapshot = ReportRowsSnapshot {
+            timestamps: vec![10, 11],
+            values: vec![5.0, 6.0, 7.0, 8.0],
+            valid: vec![true; 4],
+            buffered_rows: 2,
+            batches_built: 0,
+            chunk_size: 8,
+        };
+        recorder.restore_rows(&snapshot).expect("restore");
+
+        assert_eq!(recorder.timestamp_buf.capacity(), 8);
+        assert!(recorder.value_bufs.iter().all(|buf| buf.capacity() == 8));
+    }
+
+    /// A rows snapshot restores nulls and values bitwise, flushed prefix
+    /// and buffered tail alike.
+    #[test]
+    fn recorder_rows_snapshot_restores_nulls_and_values_bitwise() {
+        let schema = test_schema();
+        let mut original = memory_recorder(&schema, 4);
+        for i in 0..9_i64 {
+            original
+                .push_row(1_000 * i, &[i as f64, f64::NAN], &[i % 3 != 0, i % 3 == 0])
+                .unwrap();
+        }
+        let snapshot = original.rows_snapshot();
+        let mut restored = memory_recorder(&schema, 4);
+        restored.restore_rows(&snapshot).expect("restore");
+
+        original
+            .push_row(9_000, &[13.5, -2.25], &[true, true])
+            .unwrap();
+        restored
+            .push_row(9_000, &[13.5, -2.25], &[true, true])
+            .unwrap();
+        original.flush().unwrap();
+        restored.flush().unwrap();
+        assert_same_batches(original.flushed_batches(), restored.flushed_batches());
     }
 }

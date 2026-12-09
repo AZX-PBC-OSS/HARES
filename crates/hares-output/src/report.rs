@@ -205,7 +205,7 @@ impl RowPlan {
             slots,
             units,
             row: vec![0.0; slots],
-            validity: vec![0; slots.div_ceil(usize::BITS as usize)],
+            validity: vec![0; validity_word_count(slots)],
             local_timestamp: 0,
             projections,
         })
@@ -259,12 +259,12 @@ impl RowPlan {
     /// Marks a slot produced. The nullability that reads this arrives with
     /// the batch builders; the producers write every slot today.
     pub fn set_valid(&mut self, slot: usize) {
-        self.validity[slot / usize::BITS as usize] |= 1 << (slot % usize::BITS as usize);
+        self.validity[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
     }
 
     /// Whether a slot was marked produced.
     pub fn valid(&self, slot: usize) -> bool {
-        self.validity[slot / usize::BITS as usize] & (1 << (slot % usize::BITS as usize)) != 0
+        self.validity[slot / u64::BITS as usize] & (1 << (slot % u64::BITS as usize)) != 0
     }
 
     /// The row and its validity as one writer: the producers' index-write
@@ -295,7 +295,7 @@ impl RowPlan {
             slots,
             units,
             row: vec![0.0; slots],
-            validity: vec![0; slots.div_ceil(usize::BITS as usize)],
+            validity: vec![0; validity_word_count(slots)],
             local_timestamp: 0,
             projections,
         }
@@ -347,13 +347,42 @@ impl RowWriter<'_> {
     /// Marks a slot produced without writing it: the summed cells' zeroed
     /// accumulator is the value.
     pub fn mark_valid(&mut self, slot: usize) {
-        self.validity[slot / usize::BITS as usize] |= 1 << (slot % usize::BITS as usize);
+        self.validity[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
     }
 
     /// Whether a slot was marked produced.
     #[must_use]
     pub fn valid(&self, slot: usize) -> bool {
-        self.validity[slot / usize::BITS as usize] & (1 << (slot % usize::BITS as usize)) != 0
+        self.validity[slot / u64::BITS as usize] & (1 << (slot % u64::BITS as usize)) != 0
+    }
+
+    /// Whether every slot of the row was marked produced. Masks the final
+    /// word to the row's width, so stray padding bits above `row.len()`
+    /// never read as an invalid slot. The width-0 row is trivially valid.
+    #[must_use]
+    pub fn all_valid(&self) -> bool {
+        let full_words = self.row.len() / u64::BITS as usize;
+        if self.validity[..full_words]
+            .iter()
+            .any(|&word| word != u64::MAX)
+        {
+            return false;
+        }
+        let tail_bits = self.row.len() % u64::BITS as usize;
+        if tail_bits == 0 {
+            return true;
+        }
+        let tail_mask = (1u64 << tail_bits) - 1;
+        self.validity[full_words] & tail_mask == tail_mask
+    }
+
+    /// The row's validity as packed `u64` words, one bit per slot: bit `s`
+    /// of word `s / 64` is set when slot `s` was marked produced. The
+    /// writer's one hand-off for a report whose projection is the union
+    /// row itself, consumed by [`crate::StreamingRecorder::push_row_bits`].
+    #[must_use]
+    pub fn validity_words(&self) -> &[u64] {
+        self.validity
     }
 
     /// The row as written, for the readers that follow the producers.
@@ -361,6 +390,11 @@ impl RowWriter<'_> {
     pub fn row(&self) -> &[f64] {
         self.row
     }
+}
+
+/// The number of `u64` validity words a row of `slots` slots needs.
+fn validity_word_count(slots: usize) -> usize {
+    slots.div_ceil(u64::BITS as usize)
 }
 
 /// Resolves one report's selection against the catalogue: the variable
@@ -648,5 +682,72 @@ mod tests {
         assert_eq!(edit_distance("kw", "kW"), 1);
         assert_eq!(edit_distance("abc", "abc"), 0);
         assert_eq!(edit_distance("flat", "kart"), 3);
+    }
+
+    /// `RowWriter::all_valid` masks the final validity word to the row
+    /// width: every real slot set reads valid at every width, including the
+    /// widths that straddle a `u64` word boundary, and stray padding bits
+    /// above the row are ignored.
+    #[test]
+    fn all_valid_masks_the_final_word_at_every_width() {
+        for slots in [0usize, 1, 63, 64, 65, 100, 127, 128, 129] {
+            let mut plan = RowPlan::from_resolved_projections(
+                slots,
+                vec![Unit::None; slots],
+                vec![(0..slots).collect()],
+            );
+            // An unwritten row is invalid, except the trivially valid
+            // width-0 row.
+            assert_eq!(
+                plan.writer().all_valid(),
+                slots == 0,
+                "width {slots}: an unwritten row"
+            );
+
+            for slot in 0..slots {
+                plan.set_valid(slot);
+            }
+            assert!(
+                plan.writer().all_valid(),
+                "width {slots}: every real slot valid, padding initially clear"
+            );
+            // Set every padding bit above the row in the final word; they
+            // must not change the answer.
+            if slots > 0 {
+                plan.validity[slots.div_ceil(u64::BITS as usize) - 1] = u64::MAX;
+            }
+            assert!(
+                plan.writer().all_valid(),
+                "width {slots}: every real slot valid, padding ignored"
+            );
+
+            if slots > 0 {
+                // Clearing the last real slot makes the row invalid even
+                // with every padding bit still set.
+                let last = slots - 1;
+                plan.validity[last / u64::BITS as usize] &= !(1u64 << (last % u64::BITS as usize));
+                assert!(
+                    !plan.writer().all_valid(),
+                    "width {slots}: the last real slot cleared"
+                );
+            }
+        }
+    }
+
+    /// `RowWriter::validity_words` hands the packed bitmap across a `u64`
+    /// word boundary with one bit per slot.
+    #[test]
+    fn validity_words_pack_one_bit_per_slot() {
+        let mut plan =
+            RowPlan::from_resolved_projections(70, vec![Unit::None; 70], vec![Vec::new()]);
+        plan.begin_row(0);
+        for slot in [0usize, 63, 64, 69] {
+            plan.set_valid(slot);
+        }
+        let writer = plan.writer();
+        assert_eq!(
+            writer.validity_words(),
+            &[1u64 | (1u64 << 63), (1u64 << 0) | (1u64 << 5)][..],
+        );
     }
 }

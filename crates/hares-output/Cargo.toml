@@ -27,6 +27,9 @@ sha2.workspace = true
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 serde_json = { workspace = true }
+# The allocation witnesses' counting allocator is gated behind this
+# feature: the test targets turn it on, the default build keeps it out.
+hares-types = { workspace = true, features = ["profiling"] }
 
 [lints]
 workspace = true

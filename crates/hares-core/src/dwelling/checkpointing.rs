@@ -411,10 +411,29 @@ impl Dwelling {
                     width
                 )));
             }
+            if section.rows.valid.len() != rows * width {
+                return Err(HaresError::Io(format!(
+                    "checkpoint restore: report '{}' carries {} validity entries for {} \
+                     rows of {} columns",
+                    section.name,
+                    section.rows.valid.len(),
+                    rows,
+                    width
+                )));
+            }
             if section.rows.buffered_rows > rows {
                 return Err(HaresError::Io(format!(
                     "checkpoint restore: report '{}' buffers {} rows beyond its {}",
                     section.name, section.rows.buffered_rows, rows
+                )));
+            }
+            if section.rows.buffered_rows >= recorder.chunk_size() {
+                return Err(HaresError::Io(format!(
+                    "checkpoint restore: report '{}' buffered tail ({}) is not smaller \
+                     than the chunk size ({})",
+                    section.name,
+                    section.rows.buffered_rows,
+                    recorder.chunk_size()
                 )));
             }
             // The batch count must agree with the flushed shape the rows

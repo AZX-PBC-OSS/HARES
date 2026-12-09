@@ -1872,7 +1872,9 @@ impl Dwelling {
                 self.recorders = fresh.recorders;
                 self.metrics_calculator = fresh.metrics_calculator;
                 self.roster.row_plan = fresh.row_plan;
-                self.roster.recording.projections = self.roster.row_plan.projections().to_vec();
+                self.roster
+                    .recording
+                    .install_projections(&self.roster.row_plan);
                 self.roster.union_schema = fresh.union_schema;
                 self.roster.expected_columns = fresh.expected_columns;
                 self.roster.recording.bindings = fresh.bindings;
