@@ -2039,7 +2039,13 @@ fn extrapolate_multispeed_axis<'a>(
     value: f64,
     source_speeds: usize,
 ) -> (Cow<'a, HvacMultispeedParameters>, RatingMatch, bool) {
-    let factor = value / anchor.efficiency_value;
+    // Lower kW/ton means higher efficiency (higher COP); every other rating
+    // kind is higher-is-better.
+    let factor = if kind == HvacRatingKind::KwPerTon {
+        anchor.efficiency_value / value
+    } else {
+        value / anchor.efficiency_value
+    };
     let (min, max) = kind.extrapolation_bounds();
     let mut clamped = false;
     let cops = anchor
@@ -2369,7 +2375,7 @@ fn validate_multispeed_families(
     path: &Path,
     rows: &[HvacMultispeedParameters],
 ) -> Result<(), DefaultsError> {
-    let mut families: HashMap<(String, HvacRatingKind, usize), Vec<f64>> = HashMap::new();
+    let mut families: BTreeMap<(String, HvacRatingKind, usize), Vec<f64>> = BTreeMap::new();
     for row in rows {
         families
             .entry((

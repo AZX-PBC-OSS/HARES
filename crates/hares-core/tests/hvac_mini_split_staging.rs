@@ -325,3 +325,72 @@ fn two_stage_mini_split_heat_pump_resolves_and_steps_both_axes() {
         dwelling.step().expect("the two-stage heat pump steps");
     }
 }
+
+/// A variable-speed mini-split whose heating (COP) and cooling (EER) ratings
+/// both miss the defaults table keeps a symmetric four-stage fallback ladder
+/// on both axes: stage zero starts at `0.48889 * rated` (cooling) and
+/// `0.4 * rated` (heating), and a heavy cooling load reaches stage three with
+/// top-stage overdrive (`1.2 * rated`) delivery.
+#[test]
+fn kind_missed_variable_speed_mini_split_keeps_four_stage_cooling_and_heating_ladders() {
+    let rated_btu_h = 6000.0;
+    let rated_w = rated_btu_h * 0.293_071_07;
+    let xml = hpxml_with_hvac(&hvac(
+        &format!(
+            r#"<PrimarySystems>
+                 <PrimaryHeatingSystem idref="HeatPump1"/>
+                 <PrimaryCoolingSystem idref="HeatPump1"/>
+               </PrimarySystems>
+               <HeatPump>
+                 <SystemIdentifier id="HeatPump1"/>
+                 <HeatPumpType>mini-split</HeatPumpType>
+                 <HeatPumpFuel>electricity</HeatPumpFuel>
+                 <HeatingCapacity>{rated_btu_h}</HeatingCapacity>
+                 <CoolingCapacity>{rated_btu_h}</CoolingCapacity>
+                 <AnnualHeatingEfficiency><Units>COP</Units><Value>4.0</Value></AnnualHeatingEfficiency>
+                 <AnnualCoolingEfficiency><Units>EER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+               </HeatPump>"#
+        ),
+        50.0,
+        60.0,
+    ));
+
+    let (_dir, mut dwelling) = build(&xml, 35.0);
+
+    let cooler_stage_zero =
+        parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_capacity_w").value;
+    let expected_cooler_stage_zero = rated_w * 0.48889;
+    assert!(
+        (cooler_stage_zero - expected_cooler_stage_zero).abs() < 1e-6,
+        "the kind-missed four-stage cooler's first stage must be 0.48889 * rated \
+         ({expected_cooler_stage_zero} W), got {cooler_stage_zero}"
+    );
+
+    let heater_stage_zero =
+        parameter(dwelling.resolved_model(), "MSHP Heater", "rated_capacity_w").value;
+    let expected_heater_stage_zero = rated_w * 0.4;
+    assert!(
+        (heater_stage_zero - expected_heater_stage_zero).abs() < 1e-6,
+        "the kind-missed four-stage heater's first stage must be 0.4 * rated \
+         ({expected_heater_stage_zero} W), got {heater_stage_zero}"
+    );
+
+    let mut peak_speed = 0.0_f64;
+    let mut peak_coil_w = 0.0_f64;
+    for _ in 0..dwelling.clock.total_steps() {
+        dwelling.step().expect("the kind-missed mini-split steps");
+        peak_speed = peak_speed.max(cooling_telemetry(&dwelling, tk::SPEED_INDEX).unwrap_or(0.0));
+        let sensible = cooling_telemetry(&dwelling, tk::COIL_SENSIBLE_COOLING_W).unwrap_or(0.0);
+        let latent = cooling_telemetry(&dwelling, tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
+        peak_coil_w = peak_coil_w.max(sensible + latent);
+    }
+    assert_eq!(
+        peak_speed, 3.0,
+        "the kind-missed variable-speed cooler must reach stage three on its four-stage ladder"
+    );
+    assert!(
+        peak_coil_w > rated_w * 1.05,
+        "the four-stage top overdrive stage (1.2 * rated) must deliver above rated capacity \
+         ({rated_w} W) at 35 C outdoor, got {peak_coil_w} W"
+    );
+}

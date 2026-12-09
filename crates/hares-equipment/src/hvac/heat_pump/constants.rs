@@ -91,6 +91,12 @@ pub const DEFAULT_MIN_COMPRESSOR_FRACTION: f64 = 0.25;
 /// CSV row (HVAC.py:774-786).
 pub const MSHP_DEFAULT_STAGE_RATIOS: [f64; 4] = [0.4, 0.6, 0.8, 1.2];
 
+/// MSHP cooling fallback stage capacity ratios from the shipped
+/// `defaults/HVAC Multispeed Parameters.csv` `MSHP Cooler` rows: all 8
+/// shipped rows share these four ratios, with top-stage overdrive at 1.2x
+/// rated capacity.
+pub const MSHP_COOLING_DEFAULT_STAGE_RATIOS: [f64; 4] = [0.48889, 0.66667, 0.84444, 1.2];
+
 pub const HEATER_TELEMETRY_CAPACITY: usize = 58;
 
 // Discrete defrost cycle parameters (HARES-specific enhancement, not from EnergyPlus)

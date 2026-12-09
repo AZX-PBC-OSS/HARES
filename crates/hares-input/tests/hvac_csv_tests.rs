@@ -506,6 +506,76 @@ fn extrapolation_clamps_to_the_metric_physical_bounds() {
 }
 
 #[test]
+fn gas_furnace_afue_interpolates_in_range() {
+    let store = DefaultsStore::load(&defaults_dir()).expect("load defaults");
+    // Shipped 2-speed Gas Furnace anchors sit at 80 AFUE ([0.78, 0.80]) and
+    // 90 AFUE ([0.88, 0.90]), so 85 AFUE interpolates to the exact midpoint.
+    let resolved = resolve(
+        &store,
+        "Gas Furnace",
+        hares_input::HvacRatingKind::Afue,
+        85.0,
+        2,
+    );
+    match resolved.match_kind.rating {
+        hares_input::RatingMatch::Interpolated {
+            lower,
+            upper,
+            fraction,
+        } => {
+            assert_eq!(lower.value, 80.0);
+            assert_eq!(upper.value, 90.0);
+            assert!((fraction - 0.5).abs() < 1e-12);
+        }
+        other => panic!("expected an interpolated AFUE match, got {other:?}"),
+    }
+    assert_eq!(resolved.row.capacity_ratios, vec![0.65, 1.0]);
+    assert!((resolved.row.cops[0] - 0.83).abs() < 1e-12);
+    assert!((resolved.row.cops[1] - 0.85).abs() < 1e-12);
+}
+
+#[test]
+fn kw_per_ton_extrapolation_scales_cop_inversely() {
+    let dir = tempfile::tempdir().unwrap();
+    write_minimal_defaults_tree(
+        dir.path(),
+        "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1,SHR 1,Capacity Ratio 2,Air Flow Ratio 2,COP 2,SHR 2\n\
+Custom Chiller,1.0 kW/ton,2,0.5,0.5,4.0,0.8,1.0,1.0,3.5,0.75\n",
+    );
+    let store = DefaultsStore::load(dir.path()).expect("load custom kW/ton defaults");
+
+    // Better efficiency (lower kW/ton = 0.5) must double COP.
+    let better = resolve(
+        &store,
+        "Custom Chiller",
+        hares_input::HvacRatingKind::KwPerTon,
+        0.5,
+        2,
+    );
+    assert!(matches!(
+        better.match_kind.rating,
+        hares_input::RatingMatch::Extrapolated { clamped: false, .. }
+    ));
+    assert!((better.row.cops[0] - 8.0).abs() < 1e-12);
+    assert!((better.row.cops[1] - 7.0).abs() < 1e-12);
+
+    // Worse efficiency (higher kW/ton = 2.0) must halve COP.
+    let worse = resolve(
+        &store,
+        "Custom Chiller",
+        hares_input::HvacRatingKind::KwPerTon,
+        2.0,
+        2,
+    );
+    assert!(matches!(
+        worse.match_kind.rating,
+        hares_input::RatingMatch::Extrapolated { clamped: false, .. }
+    ));
+    assert!((worse.row.cops[0] - 2.0).abs() < 1e-12);
+    assert!((worse.row.cops[1] - 1.75).abs() < 1e-12);
+}
+
+#[test]
 fn downsampling_four_to_two_preserves_the_top_capacity_ratio() {
     let store = DefaultsStore::load(&defaults_dir()).expect("load defaults");
     let resolved = resolve(
@@ -925,6 +995,48 @@ MSHP Cooler,16.0 SEER,2,0.70,0.80,3.5,not-a-number,1.0,1.0,3.0,not-a-number\n",
     assert!(
         error.to_string().contains("SHR"),
         "the load error must name the malformed SHR field, got: {error}"
+    );
+
+    // A non-positive efficiency rating is not a valid anchor.
+    let dir = tempfile::tempdir().unwrap();
+    write_minimal_defaults_tree(
+        dir.path(),
+        "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1\n\
+MSHP Cooler,0.0 SEER,1,1.0,1.0,3.5\n",
+    );
+    let error = DefaultsStore::load(dir.path())
+        .expect_err("a non-positive efficiency value must fail the load");
+    assert!(
+        error.to_string().contains("efficiency value"),
+        "the load error must name the invalid efficiency value, got: {error}"
+    );
+
+    // A non-positive capacity ratio is not a valid stage table.
+    let dir = tempfile::tempdir().unwrap();
+    write_minimal_defaults_tree(
+        dir.path(),
+        "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1\n\
+MSHP Cooler,16.0 SEER,1,0.0,1.0,3.5\n",
+    );
+    let error = DefaultsStore::load(dir.path())
+        .expect_err("a non-positive capacity ratio must fail the load");
+    assert!(
+        error.to_string().contains("capacity ratio"),
+        "the load error must name the invalid capacity ratio, got: {error}"
+    );
+
+    // Numeric SHR values must lie within (0, 1].
+    let dir = tempfile::tempdir().unwrap();
+    write_minimal_defaults_tree(
+        dir.path(),
+        "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1,SHR 1\n\
+MSHP Cooler,16.0 SEER,1,1.0,1.0,3.5,1.2\n",
+    );
+    let error =
+        DefaultsStore::load(dir.path()).expect_err("an out-of-range SHR must fail the load");
+    assert!(
+        error.to_string().contains("SHR") && error.to_string().contains("(0, 1]"),
+        "the load error must name the invalid SHR range, got: {error}"
     );
 }
 

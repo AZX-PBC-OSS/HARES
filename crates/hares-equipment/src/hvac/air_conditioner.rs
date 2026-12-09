@@ -50,6 +50,7 @@ use super::coil_physics::{
     effective_shr_with_latent_degradation,
 };
 use super::default_curves::BiquadraticCurveSource;
+use super::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS;
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
 use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
@@ -66,7 +67,6 @@ use crate::config::constructor_equipment_id;
 
 const CRANKCASE_HEATER_W: f64 = 50.0;
 const CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.8;
-const MSHP_TWO_STAGE_COOLING_CAPACITY_RATIOS: [f64; 2] = [0.48889, 1.2];
 
 pub struct AirConditioner {
     pub(super) core: CoolingCore,
@@ -918,20 +918,20 @@ impl CoolingCore {
 
             self.hvac.config.cooling_capacities_w = if let Some(stages) = &cfg.stage_capacities_w {
                 stages.clone()
-            } else if cfg.system_type.as_deref() == Some("mini-split")
-                && cfg
-                    .speed_control_mode
-                    .and_then(SpeedControlMode::declared_stage_count)
-                    == Some(2)
-            {
-                // A declared two-stage mini-split whose rating kind has no
-                // stage-table match still needs a two-stage runtime ladder.
-                // Use the same endpoint ratios as the resolver's 4 -> 2
-                // downsample; the continuous four-speed fallback remains a
-                // single rated capacity, as before.
-                MSHP_TWO_STAGE_COOLING_CAPACITY_RATIOS
-                    .map(|ratio| cfg.capacity_w * ratio)
-                    .to_vec()
+            } else if cfg.system_type.as_deref() == Some("mini-split") {
+                // Mirror `HeatPumpHeaterCore::init`: a mini-split whose rating
+                // kind has no stage-table match builds its cooling fallback
+                // ladder from the shipped `MSHP Cooler` ratios according to
+                // its declared speed-control mode.
+                let ratios = MSHP_COOLING_DEFAULT_STAGE_RATIOS;
+                match cfg.cooling_speed_control_mode().declared_stage_count() {
+                    Some(1) => vec![cfg.capacity_w],
+                    Some(2) => vec![
+                        cfg.capacity_w * ratios[0],
+                        cfg.capacity_w * ratios[ratios.len() - 1],
+                    ],
+                    _ => ratios.map(|ratio| cfg.capacity_w * ratio).to_vec(),
+                }
             } else {
                 vec![cfg.capacity_w]
             };

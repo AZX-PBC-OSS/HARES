@@ -863,11 +863,12 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
     assert_eq!(cooler.common.stage_cooling_capacities_w, None);
     let cooler_curves = curve_coefficients(
         cooler.common.capacity_biquadratic_coeffs.as_deref(),
-        "the degraded four-speed cooler broadcasts its MSHP curve",
+        "the degraded four-speed cooler keeps its MSHP curves",
     );
+    assert_eq!(cooler_curves.len(), 24);
     assert_eq!(
-        cooler_curves,
-        vec![
+        cooler_curves[..6],
+        [
             1.008993522,
             0.006512749,
             0.0,
@@ -878,9 +879,10 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
     );
     let cooler_plr = curve_coefficients(
         cooler.common.eir_plr_coefficients.as_deref(),
-        "the degraded four-speed cooler broadcasts its MSHP PLR curve",
+        "the degraded four-speed cooler keeps its per-stage PLR curves",
     );
-    assert_eq!(cooler_plr, vec![0.100754583, -0.131544809, 1.030916234]);
+    assert_eq!(cooler_plr.len(), 12);
+    assert_eq!(cooler_plr[..3], [0.100754583, -0.131544809, 1.030916234]);
     init_equipment(cooler_spec, &env);
 }
 

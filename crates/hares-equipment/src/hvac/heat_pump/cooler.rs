@@ -1645,6 +1645,62 @@ mod tests {
         assert!(ports.thermal[0].sensible_gain_w < 0.0);
     }
 
+    /// A variable-speed mini-split cooler with only a rated capacity builds
+    /// the symmetric four-stage fallback ladder from the shipped `MSHP Cooler`
+    /// ratios (`0.48889 * rated` at stage 0 through `1.2 * rated` at stage 3).
+    #[test]
+    fn mshp_variable_speed_without_stage_table_expands_to_four_stage_fallback() {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        typed.common.number_of_speeds = 4;
+        typed.common.speed_control_mode = None;
+        typed.common.stage_cooling_capacities_w = None;
+        typed.common.stage_cooling_eirs = None;
+        let cfg = EquipmentConfig::from_typed(
+            "mshp_four_stage_fallback".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        let env = cooling_env(28.0, 35.0);
+        eq.init(&cfg, &env)
+            .expect("a variable-speed mini-split without a stage table initializes");
+        assert_eq!(
+            eq.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal
+        );
+        assert_eq!(eq.inner.core.hvac.config.cooling_capacities_w.len(), 4);
+        assert_eq!(
+            eq.inner.core.hvac.config.cooling_capacities_w,
+            vec![
+                8_000.0 * 0.48889,
+                8_000.0 * 0.66667,
+                8_000.0 * 0.84444,
+                8_000.0 * 1.2,
+            ],
+            "the variable-speed fallback keeps all four shipped MSHP cooling stage ratios"
+        );
+        assert_eq!(eq.inner.core.hvac.config.eir_by_stage.len(), 4);
+        eq.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: None,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("the four-stage fallback cooler steps");
+        assert!(ports.thermal[0].sensible_gain_w < 0.0);
+    }
+
     /// A single-stage mini-split cooler stays single-speed without expanding
     /// to the generated four-stage ladder.
     #[test]

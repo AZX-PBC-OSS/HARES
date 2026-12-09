@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use hares_input::InputSource;
-use hares_physics::hvac_ratings::{ISO16358_FSD_CD, ISO16358_FSD_CSPF_TO_EER_RATIO};
+use hares_physics::hvac_ratings::{ISO16358_FSD_CD, ISO16358_FSD_CSPF_TO_COP_35_RATIO};
 use hares_types::telemetry_keys as tk;
 
 #[path = "../../../tests/support/hvac_assembled.rs"]
@@ -96,7 +96,7 @@ fn fixed_speed_cspf_room_ac_resolves_analytically_and_cycles_at_iso_cd() {
     );
 
     let eir = parameter(dwelling.resolved_model(), "Room AC", "rated_eir").value;
-    let expected = ISO16358_FSD_CSPF_TO_EER_RATIO / cspf;
+    let expected = ISO16358_FSD_CSPF_TO_COP_35_RATIO / cspf;
     assert!(
         (eir - expected).abs() < 1e-12,
         "the analytical EIR must be alpha / CSPF = {expected}, got {eir}"
@@ -200,12 +200,17 @@ fn ductless_variable_speed_cspf_bridges_through_park_with_one_warning() {
 /// any step runs.
 #[test]
 fn fixed_speed_source_heat_pump_cspf_fails_closed() {
-    for hp_type in ["ground-to-air", "water-to-air"] {
+    for (hp_type, expected_source) in [
+        ("ground-to-air", "ground-source"),
+        ("water-to-air", "water-source"),
+    ] {
         let error = build_error(&source_heat_pump(hp_type), 20.0);
         let message = error.to_string();
         assert!(
-            message.contains("CSPF") && message.contains("ground-source"),
-            "the {hp_type} refusal must name CSPF and the air-cooled scope: {message}"
+            message.contains("CSPF")
+                && message.contains(expected_source)
+                && message.contains("HeatPump1"),
+            "the {hp_type} refusal must name CSPF, {expected_source}, and the system ID: {message}"
         );
     }
 }
@@ -219,8 +224,10 @@ fn out_of_envelope_ductless_cspf_fails_closed() {
     let error = build_error(&cspf_cooling("mini-split", None, 3.0, 12000.0), 40.0);
     let message = error.to_string();
     assert!(
-        message.contains("CSPF") && message.contains("envelope"),
-        "the refusal must name CSPF and the envelope: {message}"
+        message.contains("CSPF")
+            && message.contains("envelope")
+            && message.contains("CoolingSystem1"),
+        "the refusal must name CSPF, the envelope, and the system ID: {message}"
     );
 }
 
@@ -235,8 +242,10 @@ fn two_stage_ductless_cspf_without_native_row_fails_closed() {
     );
     let message = error.to_string();
     assert!(
-        message.contains("CSPF") && message.contains("2-speed"),
-        "the refusal must name CSPF and the unsupported speed count: {message}"
+        message.contains("CSPF")
+            && message.contains("2-speed")
+            && message.contains("CoolingSystem1"),
+        "the refusal must name CSPF, the unsupported speed count, and the system ID: {message}"
     );
 }
 
@@ -263,7 +272,7 @@ fn fixed_speed_ducted_air_conditioner_cspf_resolves_analytically() {
         60.0,
     ));
     let (_rated_dir, rated_dwelling) = build(&rated, 30.0);
-    let expected = ISO16358_FSD_CSPF_TO_EER_RATIO / cspf;
+    let expected = ISO16358_FSD_CSPF_TO_COP_35_RATIO / cspf;
     let eir = parameter(
         rated_dwelling.resolved_model(),
         "Air Conditioner",
@@ -336,7 +345,7 @@ fn fixed_speed_mini_split_cooler_cspf_resolves_analytically() {
     );
 
     let eir = parameter(dwelling.resolved_model(), "MSHP Cooler", "rated_eir").value;
-    let expected = ISO16358_FSD_CSPF_TO_EER_RATIO / cspf;
+    let expected = ISO16358_FSD_CSPF_TO_COP_35_RATIO / cspf;
     assert!(
         (eir - expected).abs() < 1e-12,
         "the 1-speed CSPF mini-split EIR must be {expected}, got {eir}"

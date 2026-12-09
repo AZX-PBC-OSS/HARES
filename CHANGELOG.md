@@ -13,6 +13,30 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: native ISO 16358-1:2013 `CSPF` cooling support on HPXML
+  `AnnualCoolingEfficiency` elements (rejected on heating and backup
+  channels). Fixed-speed air-cooled units convert analytically via Clause
+  6.4 (`COP_35 = CSPF / alpha`, `alpha = 1.0619019842759088`) and carry
+  the ISO cyclic degradation coefficient (`plf_cd = 0.25`) without
+  altering the startup ramp; multi-speed `CSPF` resolves native custom
+  CSV rows first, applies the scoped Park et al. (2020) Table B1
+  alternative linear bridge within the Table 4 market envelope for
+  4-speed ductless mini-splits with one consolidated warning, and fails
+  closed for unsupported configurations (including fixed-speed ground- and
+  water-source heat pumps).
+
+- Changed: multi-speed HVAC parameter resolution (`DefaultsStore::resolve_hvac_multispeed`)
+  replaces discrete nearest-row lookup with strict kind-isolated
+  continuous piecewise-linear COP/SHR interpolation, warned proportional
+  boundary extrapolation with physical clamps, and downsample-only
+  cross-speed selection preserving the source top capacity ratio (`1.2`
+  on shipped MSHP rows). Declared 1-speed and 2-speed mini-splits now
+  wire end to end as genuine `SingleSpeed` and `TwoSpeedSetpoint` /
+  `TwoSpeedTime` equipment with matched curve fallbacks while omitted
+  `<CompressorType>` retains the 4-speed variable-speed default, and
+  `EER2` to `EER` conversion aligns with ANSI/RESNET/ICC 301-2022
+  Addendum C-2024 Table 4.4.4.1(1) (`0.95` ducted, `1.00` ductless).
+
 - Added: `PV` accepts `inverter_capacity_w` (the inverter's AC rating in W)
   and a typed `shading` dict, and exposes both as read-only properties. The
   shading dict is validated at construction, so an unknown shading key or `model`

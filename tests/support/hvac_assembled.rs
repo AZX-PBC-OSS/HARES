@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{Duration, FixedOffset, NaiveDate, TimeZone};
+use chrono::{Duration, NaiveDate};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, ResolvedModel};
 use hares_input::{
     DefaultsSource, InputSource, SimulationConfig, SiteLocationOverride, WeatherInput,
@@ -24,10 +24,8 @@ use hares_types::{ResolvedParameter, Warning};
 #[path = "day_schedule_csv.rs"]
 mod day_schedule_csv;
 
-/// UTC-7, the standard offset the synthetic fixtures are written in.
-fn fixture_offset() -> FixedOffset {
-    FixedOffset::west_opt(7 * 3600).expect("UTC-7 is a valid offset")
-}
+#[path = "fixture_start.rs"]
+mod fixture_start;
 
 /// The shipped defaults directory, resolved from this test crate.
 pub fn shipped_defaults_dir() -> PathBuf {
@@ -228,10 +226,7 @@ fn dwelling_config(
     let hpxml_path = write_file(dir.path(), "home.xml", hpxml);
     let schedule_path = write_file(dir.path(), "schedule.csv", &one_day_schedule());
     let weather_path = write_file(dir.path(), "weather.epw", &constant_weather(outdoor_c));
-    let start = fixture_offset()
-        .with_ymd_and_hms(2021, 1, 1, 0, 0, 0)
-        .single()
-        .expect("a valid start");
+    let start = fixture_start::fixture_start();
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
         schedule: Some(InputSource::Path(schedule_path)),
