@@ -13,6 +13,7 @@ static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
 use pyo3::prelude::*;
 
 mod conversions;
+mod py_action_plan;
 mod py_actor;
 mod py_blueprint;
 mod py_calibration;
@@ -80,6 +81,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_calibration::PyCalibrationDwelling>()?;
     m.add_class::<py_calibration::PyCalibrationRun>()?;
     m.add_class::<py_gym::PyObservationPlan>()?;
+    m.add_class::<py_action_plan::PyActionPlan>()?;
     m.add_class::<py_callback::PyBatchInfo>()?;
     m.add_class::<PyTimestepsIter>()?;
     m.add_class::<PySimulationConfig>()?;
@@ -244,6 +246,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PyMode", m.getattr("Mode")?)?;
 
     m.add_function(wrap_pyfunction!(py_gym::batch_step_py, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gym::batch_step_with_plan_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::clip_action_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::field_bounds_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::field_bounds_table_py, m)?)?;

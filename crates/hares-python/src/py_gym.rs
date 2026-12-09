@@ -8,17 +8,19 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
-use hares_types::ControlSignal;
 use hares_types::panic_hook::{self, PanicHookGuard};
 use pyo3::Python;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
 
-use crate::py_control::PyControlSignal;
-use crate::py_dwelling::{PyDwelling, StepFailure, step_result_to_py_dict, zone_keys_for_step};
+use crate::py_action_plan::{CompiledActionPlan, PyActionPlan};
+use crate::py_dwelling::{
+    PyDwelling, StepFailure, step_result_to_py_dict, to_py_err, zone_keys_for_step,
+};
 
 /// The frozen observation plan, built once per episode against a built
 /// dwelling and read every step: the Python handle over
@@ -82,12 +84,12 @@ struct StepResult {
     warnings: Vec<String>,
 }
 
-/// The batch path reads each environment's observation through this one
-/// wrapper around `Dwelling::observe_into`: the plan fills the
-/// environment's row of the caller's buffer in place, no per-row lists
-/// and no Python object per field. A failed acquire or read crosses as
-/// the message alone: the row ends that environment with `error_msg` and
-/// no `dwelling_fatal`, whatever poisoned the acquire.
+/// The batch path's failure/panic observation read: re-acquire the dwelling's
+/// lock and read its last observation into the environment's row, which the
+/// plan fills in place with no per-row list and no Python object per field.
+/// A failed acquire or read crosses as the message alone and leaves the row
+/// NaN, so the row ends that environment with `error_msg` and no
+/// `dwelling_fatal`, whatever poisoned the acquire.
 fn observe_environment_into(
     dwelling: &PyDwelling,
     plan: &hares_core::ObservationPlan,
@@ -97,14 +99,21 @@ fn observe_environment_into(
     #[cfg(test)]
     {
         if TEST_OBSERVATION_FAULT.load(Ordering::Relaxed) == env_index {
+            out.fill(f64::NAN);
             return Err(format!(
                 "injected observation fault for environment {env_index}"
             ));
         }
     }
     let _ = env_index;
-    let guard = dwelling.acquire_string().map_err(|failure| failure.msg)?;
-    guard.observe_into(plan, out).map_err(|err| err.to_string())
+    let guard = dwelling.acquire_string().map_err(|failure| {
+        out.fill(f64::NAN);
+        failure.msg
+    })?;
+    guard.observe_into(plan, out).map_err(|err| {
+        out.fill(f64::NAN);
+        err.to_string()
+    })
 }
 
 /// A readable `f64` view of `obj`'s buffer. The batch's action buffer is
@@ -182,11 +191,12 @@ impl Copy for SendObsPtr {}
 /// 1. The underlying `PyDwelling` outlives all uses of this wrapper (guaranteed
 ///    by the `Py<PyDwelling>` handles kept alive in the calling scope).
 /// 2. All methods called through this pointer are internally synchronised
-///    (`step_core` and `observation` both lock `Mutex<Dwelling>`).
+///    (the Phase 1 validator and the Phase 2 executor both lock
+///    `Mutex<Dwelling>`).
 struct SendDwellingPtr(*const PyDwelling);
 #[expect(
     unsafe_code,
-    reason = "the Py<PyDwelling> handles outlive every use, and step_core/observation lock the internal Mutex<Dwelling> so the pointer is never aliased mutably"
+    reason = "the Py<PyDwelling> handles outlive every use, and the Phase 1 validator and Phase 2 executor lock the internal Mutex<Dwelling> so the pointer is never aliased mutably"
 )]
 unsafe impl Send for SendDwellingPtr {}
 #[expect(
@@ -194,137 +204,6 @@ unsafe impl Send for SendDwellingPtr {}
     reason = "as for Send: the dwelling outlives the wrapper and its methods are internally synchronised"
 )]
 unsafe impl Sync for SendDwellingPtr {}
-
-/// Build a [`ControlSignal`] from a signal type name and field values.
-///
-/// Mirrors Python `_build_control_signal` in `gym_env.py`. All branches
-/// construct typed [`ControlSignal`] variants directly.
-fn build_control_signal(
-    signal_type: &str,
-    values: &HashMap<String, f64>,
-) -> Result<ControlSignal, String> {
-    let lower: HashMap<String, f64> = values.iter().map(|(k, v)| (k.to_lowercase(), *v)).collect();
-
-    // The action keys are signal surface keys: each is checked against the
-    // removed-keys table (`ControlSignal` scope) before the signal builds,
-    // so a pre-rename action key names its replacement instead of reading
-    // as 0.0 under the renamed key.
-    for key in lower.keys() {
-        if let Some(replacement) = hares_types::removed_keys::removed_key(
-            hares_types::removed_keys::KeyScope::ControlSignal,
-            key,
-        ) {
-            return Err(format!("action key '{key}' was removed: {replacement}"));
-        }
-    }
-
-    let signal = match signal_type {
-        "ThermalSetpoint" => {
-            let heat_c = lower
-                .get("heating_setpoint_c")
-                .or_else(|| lower.get("heat_c"))
-                .or_else(|| lower.get("setpoint_c"))
-                .copied();
-            let cool_c = lower
-                .get("cooling_setpoint_c")
-                .or(lower.get("cool_c"))
-                .copied();
-            let deadband_c = lower.get("deadband_c").copied();
-            hares_types::validate_thermal_setpoint_deadband(heat_c, cool_c, deadband_c)
-                .map_err(|err| err.to_string())?;
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: heat_c,
-                cooling_setpoint_c: cool_c,
-                deadband_c,
-            }
-        }
-        "PowerSetpoint" => {
-            let active_power_w = lower.get("active_power_w").copied().unwrap_or(0.0);
-            let reactive_power_var = lower.get("reactive_power_var").copied();
-            ControlSignal::PowerSetpoint {
-                active_power_w,
-                reactive_power_var,
-                min_soc: None,
-                max_soc: None,
-            }
-        }
-        "PowerLimit" => {
-            let max_power_w = lower.get("max_power_w").copied().unwrap_or(0.0);
-            let ramp_rate_w_per_s = lower.get("ramp_rate_w_per_s").copied();
-            ControlSignal::PowerLimit {
-                max_power_w,
-                ramp_rate_w_per_s,
-            }
-        }
-        "SOCTarget" => {
-            let target_soc = lower
-                .get("target_soc")
-                .or_else(|| lower.get("soc"))
-                .copied()
-                .unwrap_or(0.0);
-            let min_soc = lower.get("min_soc").copied();
-            let max_soc = lower.get("max_soc").copied();
-            ControlSignal::SOCTarget {
-                target_soc,
-                min_soc,
-                max_soc,
-            }
-        }
-        "LoadFraction" => {
-            let fraction = lower
-                .get("fraction")
-                .or_else(|| lower.get("load_fraction"))
-                .copied()
-                .unwrap_or(0.0);
-            ControlSignal::LoadFraction { fraction }
-        }
-        "DutyCycle" => {
-            let on_fraction = lower
-                .get("on_fraction")
-                .or_else(|| lower.get("duty_cycle"))
-                .copied()
-                .unwrap_or(0.0);
-            let period_s = lower.get("period_s").copied();
-            ControlSignal::DutyCycle {
-                on_fraction,
-                period_s,
-                component: None,
-            }
-        }
-        "HumiditySetpoint" => {
-            let target_rh = lower.get("target_rh").copied().unwrap_or(0.0);
-            let min_rh = lower.get("min_rh").copied();
-            let max_rh = lower.get("max_rh").copied();
-            ControlSignal::HumiditySetpoint {
-                target_rh,
-                min_rh,
-                max_rh,
-            }
-        }
-        "GridConnect" => {
-            let connected = lower.get("connected").copied().unwrap_or(0.0) >= 0.5;
-            ControlSignal::GridConnect { connected }
-        }
-        "SelfConsumption" => {
-            let enabled = lower.get("enabled").copied().unwrap_or(0.0) >= 0.5;
-            let solar_only_charging =
-                lower.get("solar_only_charging").copied().unwrap_or(0.0) >= 0.5;
-            ControlSignal::SelfConsumption {
-                enabled,
-                solar_only_charging,
-            }
-        }
-        other => {
-            return Err(format!("unsupported signal type: {other:?}"));
-        }
-    };
-
-    // A NaN or infinite action value survives clipping: reject it at the
-    // boundary with a value error, in every build profile.
-    assert_no_nan_inf_in_signal(&signal);
-
-    Ok(signal)
-}
 
 /// The engine's declared action-field bounds: one `(low, high)` pair per
 /// named field. This is the canonical table: the gym's action space is
@@ -406,151 +285,6 @@ fn resolve_action_bounds(
         .collect()
 }
 
-/// One finite `(low, high)` pair with `low <= high` per layout column, so
-/// clipping to it is defined.
-fn validate_action_bounds(
-    action_layout: &[(String, String)],
-    action_bounds: &[(f64, f64)],
-) -> Result<(), String> {
-    if action_bounds.len() != action_layout.len() {
-        return Err(format!(
-            "action_bounds length ({}) must match action_layout length ({})",
-            action_bounds.len(),
-            action_layout.len(),
-        ));
-    }
-    for ((equipment, field), &(low, high)) in action_layout.iter().zip(action_bounds) {
-        let fault = if !low.is_finite() || !high.is_finite() {
-            "not finite"
-        } else if low > high {
-            "low above high"
-        } else {
-            continue;
-        };
-        return Err(format!(
-            "action_bounds for {equipment}.{field} are ({low}, {high}): {fault}"
-        ));
-    }
-    Ok(())
-}
-
-/// The bounds of each `deadband_c` column must lie within the band range
-/// of the target's thermostat class in `dwelling`: one bounds list serves
-/// every dwelling of a call, so a dwelling whose unit holds a narrower band
-/// is refused rather than sent a band it rejects.
-fn check_deadband_bounds(
-    dwelling: &PyDwelling,
-    action_layout: &[(String, String)],
-    action_bounds: &[(f64, f64)],
-) -> Result<(), String> {
-    for ((equipment, field), &(low, high)) in action_layout.iter().zip(action_bounds) {
-        if !field.eq_ignore_ascii_case("deadband_c") {
-            continue;
-        }
-        let (min, max) = dwelling.band_range_of(equipment)?.ok_or_else(|| {
-            format!("equipment {equipment:?} has no thermostat band for a deadband_c action")
-        })?;
-        if low < min || high > max {
-            return Err(format!(
-                "action_bounds for {equipment}.{field} are ({low}, {high}), outside the \
-                 ({min}, {max}) band range of its thermostat in this dwelling; bounds are \
-                 per call, so every dwelling's unit must hold them"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Refuses, changing nothing, a signal the dwelling's equipment would
-/// refuse when it is applied: the equipment is missing, lacks the
-/// capability, or its state rejects it. No action maps to an immediate
-/// state update, so the apply that follows only queues what passed here.
-fn check_signals_accepted(
-    dwelling: &PyDwelling,
-    signals: &[(String, ControlSignal)],
-) -> Result<(), String> {
-    let dwelling = dwelling.acquire_string().map_err(|failure| failure.msg)?;
-    for (equipment, signal) in signals {
-        debug_assert!(!signal.is_immediate_state_update());
-        dwelling
-            .check_control(equipment, signal)
-            .map_err(|err| err.to_string())?;
-    }
-    Ok(())
-}
-
-/// Map a flat action vector to per-equipment [`ControlSignal`]s.
-///
-/// Each action dimension maps to an (equipment, field) pair from `action_layout`.
-/// Values are clipped to `action_bounds` (one `(low, high)` per layout column,
-/// resolved once by the environment from the field and, for a deadband, the
-/// target's thermostat class), grouped by equipment, and converted to typed
-/// signals using `signal_type_by_equipment`. Returns the signals with the
-/// number of clamped values, which the caller records on the acting
-/// dwelling's run health.
-fn map_action_to_signals(
-    action: &[f64],
-    action_layout: &[(String, String)],
-    signal_type_by_equipment: &HashMap<String, String>,
-    action_bounds: &[(f64, f64)],
-) -> Result<(Vec<(String, ControlSignal)>, u64), String> {
-    if action.len() != action_layout.len() {
-        return Err(format!(
-            "action length ({}) must match action_layout length ({})",
-            action.len(),
-            action_layout.len(),
-        ));
-    }
-    validate_action_bounds(action_layout, action_bounds)?;
-    check_actions_finite(action_layout, action)?;
-
-    let (clipped_values, clamped_count) = clamp_action(action, action_bounds);
-
-    #[cfg(feature = "observe")]
-    for (idx, (equipment, field)) in action_layout.iter().enumerate() {
-        let sig_kind = signal_type_by_equipment
-            .get(equipment.as_str())
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
-        tracing::trace!(
-            action_index = idx,
-            equipment = equipment.as_str(),
-            field = field.as_str(),
-            raw_value = action[idx],
-            clipped_value = clipped_values[idx],
-            signal_variant = sig_kind.as_str(),
-            "batch_step action mapping",
-        );
-    }
-
-    let mut field_values: HashMap<String, HashMap<String, f64>> = HashMap::new();
-    for (idx, (equipment, field)) in action_layout.iter().enumerate() {
-        field_values
-            .entry(equipment.clone())
-            .or_default()
-            .insert(field.clone(), clipped_values[idx]);
-    }
-
-    let consumed: usize = field_values.values().map(|m| m.len()).sum();
-    if consumed != action.len() {
-        return Err(format!(
-            "duplicate action layout entries: {consumed} unique fields for {} total dimensions",
-            action.len()
-        ));
-    }
-
-    let mut signals = Vec::new();
-    for (equipment, values) in &field_values {
-        let signal_type = signal_type_by_equipment
-            .get(equipment.as_str())
-            .ok_or_else(|| format!("no signal type mapping for equipment {equipment:?}"))?;
-        let signal = build_control_signal(signal_type, values)?;
-        signals.push((equipment.clone(), signal));
-    }
-
-    Ok((signals, clamped_count))
-}
-
 /// Every action value is finite: a NaN or infinite value survives
 /// clipping, so the call is refused with a typed error naming the layout
 /// column and the value, in every build profile. A refused call clamps
@@ -567,72 +301,704 @@ fn check_actions_finite(action_layout: &[(String, String)], action: &[f64]) -> R
     Ok(())
 }
 
-/// Refuse, changing nothing, a signal holding a NaN or infinite value: a
-/// NaN action survives clipping, so the finiteness screen is a typed error
-/// in every build.
-fn assert_no_nan_inf_in_signal(signal: &ControlSignal) {
-    let check = |name: &str, v: f64| {
-        assert!(
-            v.is_finite(),
-            "{name} must be finite in {signal:?}, got {v}",
-        );
-    };
-    let check_opt = |name: &str, v: Option<f64>| {
-        if let Some(value) = v {
-            check(name, value);
-        }
-    };
-    match signal {
-        ControlSignal::ThermalSetpoint {
-            heating_setpoint_c,
-            cooling_setpoint_c,
-            deadband_c,
-        } => {
-            check_opt("heating_setpoint_c", *heating_setpoint_c);
-            check_opt("cooling_setpoint_c", *cooling_setpoint_c);
-            check_opt("deadband_c", *deadband_c);
-        }
-        ControlSignal::HumiditySetpoint {
-            target_rh,
-            min_rh,
-            max_rh,
-        } => {
-            check("target_rh", *target_rh);
-            check_opt("min_rh", *min_rh);
-            check_opt("max_rh", *max_rh);
-        }
-        ControlSignal::PowerSetpoint {
-            active_power_w,
-            reactive_power_var,
-            ..
-        } => {
-            check("active_power_w", *active_power_w);
-            check_opt("reactive_power_var", *reactive_power_var);
-        }
-        ControlSignal::PowerLimit {
-            max_power_w,
-            ramp_rate_w_per_s,
-        } => {
-            check("max_power_w", *max_power_w);
-            check_opt("ramp_rate_w_per_s", *ramp_rate_w_per_s);
-        }
-        ControlSignal::SOCTarget {
-            target_soc,
-            min_soc,
-            max_soc,
-        } => {
-            check("target_soc", *target_soc);
-            check_opt("min_soc", *min_soc);
-            check_opt("max_soc", *max_soc);
-        }
-        ControlSignal::DutyCycle { on_fraction, .. } => {
-            check("on_fraction", *on_fraction);
-        }
-        ControlSignal::LoadFraction { fraction } => {
-            check("fraction", *fraction);
-        }
-        _ => {}
+/// One environment's raw outcome from the shared detached step body.
+struct BatchEnvOutcome {
+    /// The step dict source, present only when the caller asked for the dict
+    /// and the step stepped.
+    step: Option<hares_core::StepResult>,
+    /// The step's failure, `None` when the step stepped. A failed step
+    /// carries no step dict.
+    step_failure: Option<StepFailure>,
+    /// The observation read's error, `None` on success. Its row is NaN when
+    /// set.
+    observation_error: Option<String>,
+    /// Warnings drained after the step (e.g. control-dispatch rejections).
+    warnings: Vec<String>,
+}
+
+/// Which entrypoint is running. The planned fast path refuses the
+/// preconditions it cannot honor; legacy keeps its exact compatibility.
+#[derive(Clone, Copy)]
+enum BatchEntry {
+    /// Legacy `batch_step`: duplicate handles and a configured
+    /// clamped-action limit stay supported, and the clamp record and signal
+    /// apply happen attached, before the detached step.
+    Legacy,
+    /// `batch_step_with_plan`: unique handles and no clamped-action limit,
+    /// with the clamp record and signal apply under the execution lock.
+    Planned,
+}
+
+/// A `HaresError` as a detached `StepFailure`, non-fatal.
+fn as_step_failure(err: hares_types::HaresError) -> StepFailure {
+    StepFailure {
+        msg: err.to_string(),
+        fatal: false,
     }
+}
+
+/// The detached step body shared by both batch paths: under the caller's
+/// guard, step, drain warnings, and read the observation, classifying a step
+/// failure as data. A panic unwinds through the caller's guard (poisoning
+/// it) and is caught by the caller.
+fn step_and_observe(
+    dwelling: &PyDwelling,
+    guard: &mut hares_core::Dwelling,
+    plan: &hares_core::ObservationPlan,
+    obs_out: &mut [f64],
+    include_step_dict: bool,
+    scratch: &mut hares_core::StepResult,
+    env_index: usize,
+) -> BatchEnvOutcome {
+    let (step, step_failure) = {
+        #[cfg(test)]
+        {
+            let injected = crate::py_dwelling::TEST_STEP_FAILURE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match injected {
+                Some(msg) => (None, Some(StepFailure { msg, fatal: false })),
+                None => step_once(dwelling, guard, include_step_dict, scratch),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            step_once(dwelling, guard, include_step_dict, scratch)
+        }
+    };
+    // Drain warnings accumulated during this step so RL loops see them in
+    // `info` without a separate `take_warnings()` poll.
+    let warnings: Vec<String> = guard
+        .take_warnings()
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+    let observation_error = observe_into_locked(guard, plan, obs_out, env_index);
+    BatchEnvOutcome {
+        step,
+        step_failure,
+        observation_error,
+        warnings,
+    }
+}
+
+/// The step itself under the caller's guard. `include_step_dict` chooses the
+/// allocating by-value step or the scratch-reusing `step_into`.
+fn step_once(
+    dwelling: &PyDwelling,
+    guard: &mut hares_core::Dwelling,
+    include_step_dict: bool,
+    scratch: &mut hares_core::StepResult,
+) -> (Option<hares_core::StepResult>, Option<StepFailure>) {
+    if !dwelling.is_initialized() {
+        return (
+            None,
+            Some(StepFailure {
+                msg: "PyDwelling.step() called before initialize(). Call dwelling.initialize() \
+                      first."
+                    .to_string(),
+                fatal: false,
+            }),
+        );
+    }
+    #[cfg(test)]
+    if crate::py_dwelling::TEST_STEP_PANIC.load(Ordering::SeqCst) {
+        // The guard is the dwelling's own MutexGuard: unwinding this panic
+        // poisons the lock, the state the caller's panic branch reads.
+        panic!("injected step panic while the dwelling's lock is held");
+    }
+    let stepped = if include_step_dict {
+        guard.step().map(Some)
+    } else {
+        guard.step_into(scratch).map(|()| None)
+    };
+    match stepped {
+        Ok(step) => (step, None),
+        Err(err) => (None, Some(as_step_failure(err))),
+    }
+}
+
+/// Read the environment's observation under the caller's guard. A failed
+/// read leaves the row NaN and returns its message: no substitute vector.
+fn observe_into_locked(
+    guard: &hares_core::Dwelling,
+    plan: &hares_core::ObservationPlan,
+    obs_out: &mut [f64],
+    env_index: usize,
+) -> Option<String> {
+    #[cfg(test)]
+    if TEST_OBSERVATION_FAULT.load(Ordering::Relaxed) == env_index {
+        obs_out.fill(f64::NAN);
+        return Some(format!(
+            "injected observation fault for environment {env_index}"
+        ));
+    }
+    let _ = env_index;
+    match guard.observe_into(plan, obs_out) {
+        Ok(()) => None,
+        Err(err) => {
+            obs_out.fill(f64::NAN);
+            Some(err.to_string())
+        }
+    }
+}
+
+/// Build one environment's batch result from its raw outcome, the single
+/// classification both step paths share.
+fn assemble_env_result(outcome: BatchEnvOutcome) -> StepResult {
+    let warning_count = outcome.warnings.len();
+    let mut info: Vec<(&'static str, f64)> = Vec::new();
+    let (terminated, failure) = if let Some(step_failure) = outcome.step_failure {
+        // The fatality flag crossed as data: a permanent failure is the
+        // dwelling's own state, never its message's wording.
+        info.push(("error", 1.0));
+        if step_failure.fatal {
+            info.push(("dwelling_fatal", 1.0));
+        }
+        if outcome.observation_error.is_some() {
+            info.push(("observation_error", 1.0));
+        }
+        (true, Some(step_failure))
+    } else if let Some(observation_error) = outcome.observation_error {
+        // A step whose observation read fails ends that environment with
+        // its error while keeping the step dict it stepped: the observation
+        // failure is not classified here.
+        info.push(("observation_error", 1.0));
+        (
+            true,
+            Some(StepFailure {
+                msg: observation_error,
+                fatal: false,
+            }),
+        )
+    } else {
+        (false, None)
+    };
+    StepResult {
+        step: outcome.step,
+        terminated,
+        truncated: false,
+        info,
+        warning_count,
+        failure,
+        warnings: outcome.warnings,
+    }
+}
+
+/// The detached Phase 1 validation for one environment: the deadband band
+/// range, the finiteness screen in layout order, the in-place clamp, and the
+/// equipment's queue-time acceptance, all under one read-only lock. Returns
+/// the clamped-value count.
+fn validate_plan_row(
+    dwelling: &PyDwelling,
+    compiled: &CompiledActionPlan,
+    row: &mut [f64],
+) -> Result<u64, String> {
+    let guard = dwelling.acquire_string().map_err(|failure| failure.msg)?;
+    for column in compiled.deadband_columns() {
+        let (min, max) = guard
+            .band_range_of(&column.equipment)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "equipment {:?} has no thermostat band for a deadband_c action",
+                    column.equipment
+                )
+            })?;
+        let (low, high) = column.bounds;
+        if low < min || high > max {
+            return Err(format!(
+                "action_bounds for {}.{} are ({low}, {high}), outside the ({min}, {max}) band \
+                 range of its thermostat in this dwelling; bounds are per call, so every \
+                 dwelling's unit must hold them",
+                column.equipment, column.field,
+            ));
+        }
+    }
+    for (idx, column) in compiled.columns().iter().enumerate() {
+        let raw_value = row[idx];
+        if !raw_value.is_finite() {
+            return Err(format!(
+                "action value at index {idx} for {}.{} is not finite: {raw_value}",
+                column.equipment, column.field,
+            ));
+        }
+    }
+    let clamped_count = compiled.clamp_row(row);
+    compiled.try_for_each_signal(row, |equipment, signal| {
+        guard
+            .check_control(equipment, &signal)
+            .map_err(|err| err.to_string())
+    })?;
+    Ok(clamped_count)
+}
+
+/// Run one environment's detached execution. For a non-empty action row, the
+/// planned path records the clamp count and queues every compiled signal under
+/// the same lock as the step; the legacy path steps alone (its apply already
+/// ran attached).
+#[allow(clippy::too_many_arguments)]
+fn execute_env(
+    dwelling: &PyDwelling,
+    compiled: &CompiledActionPlan,
+    row: Option<&[f64]>,
+    clamped_count: u64,
+    plan: &hares_core::ObservationPlan,
+    obs_out: &mut [f64],
+    include_step_dict: bool,
+    scratch: &mut hares_core::StepResult,
+    env_index: usize,
+    entry: BatchEntry,
+) -> StepResult {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<BatchEnvOutcome, StepFailure> {
+            let mut guard = dwelling.acquire_string()?;
+            if matches!(entry, BatchEntry::Planned)
+                && let Some(row) = row.filter(|row| !row.is_empty())
+            {
+                guard
+                    .record_clamped_actions(clamped_count)
+                    .map_err(as_step_failure)?;
+                compiled.try_for_each_signal(row, |equipment, signal| {
+                    guard
+                        .apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                        .map_err(as_step_failure)
+                })?;
+            }
+            Ok(step_and_observe(
+                dwelling,
+                &mut guard,
+                plan,
+                obs_out,
+                include_step_dict,
+                scratch,
+                env_index,
+            ))
+        },
+    ));
+    match outcome {
+        Ok(Ok(outcome)) => assemble_env_result(outcome),
+        Ok(Err(step_failure)) => {
+            // The lock was refused or a record/apply was refused: the row
+            // ends the environment, carrying the last observation when it can
+            // still be read.
+            let observation_error =
+                observe_environment_into(dwelling, plan, obs_out, env_index).err();
+            assemble_env_result(BatchEnvOutcome {
+                step: None,
+                step_failure: Some(step_failure),
+                observation_error,
+                warnings: Vec::new(),
+            })
+        }
+        Err(payload) => {
+            let poisoned = dwelling.dwelling.is_poisoned();
+            if poisoned {
+                dwelling.mark_poisoned();
+            }
+            let observation_error =
+                observe_environment_into(dwelling, plan, obs_out, env_index).err();
+            assemble_env_result(BatchEnvOutcome {
+                step: None,
+                step_failure: Some(StepFailure {
+                    msg: format!(
+                        "HARES internal panic: {}",
+                        panic_hook::panic_payload_to_string(payload)
+                    ),
+                    fatal: poisoned,
+                }),
+                observation_error,
+                warnings: Vec::new(),
+            })
+        }
+    }
+}
+
+/// The legacy attached pre-pass: validate every environment, then record and
+/// apply every environment's signals, both before any dwelling steps. A
+/// refused row leaves every dwelling untouched.
+fn run_legacy_attached(
+    borrows: &[PyRef<'_, PyDwelling>],
+    compiled: &CompiledActionPlan,
+    rows: Option<&mut [f64]>,
+    width: usize,
+) -> PyResult<Vec<u64>> {
+    let mut clamped_counts = vec![0u64; borrows.len()];
+    let Some(rows) = rows else {
+        return Ok(clamped_counts);
+    };
+    for (idx, dwelling) in borrows.iter().enumerate() {
+        let row = &mut rows[idx * width..(idx + 1) * width];
+        if row.is_empty() {
+            continue;
+        }
+        clamped_counts[idx] =
+            validate_plan_row(dwelling, compiled, row).map_err(PyValueError::new_err)?;
+    }
+    for (idx, dwelling) in borrows.iter().enumerate() {
+        let row = &rows[idx * width..(idx + 1) * width];
+        if row.is_empty() {
+            continue;
+        }
+        // The clamp count is the acting dwelling's own, recorded on its run
+        // health immediately before its signals apply; a refused call above
+        // reached no dwelling and records nothing.
+        let mut guard = dwelling.acquire()?;
+        // The clamp record keeps the health-policy error mapping the
+        // single-dwelling path uses (a `HealthPolicyViolation` carries its
+        // fields as exception attributes).
+        guard
+            .record_clamped_actions(clamped_counts[idx])
+            .map_err(to_py_err)?;
+        compiled.try_for_each_signal(row, |equipment, signal| {
+            guard
+                .apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                .map_err(|err| PyValueError::new_err(err.to_string()))
+        })?;
+    }
+    Ok(clamped_counts)
+}
+
+/// The shared batch engine: buffer and plan validation, the attached
+/// preconditions, then the detached execution and the Python result assembly.
+///
+/// `action_width` is the layout's column count and `compile` builds the plan;
+/// the compile runs only after every buffer and plan-list check, so a
+/// malformed buffer is refused first regardless of mapping status.
+#[allow(clippy::too_many_arguments)]
+fn batch_step_impl(
+    py: Python<'_>,
+    dwellings: Vec<Py<PyDwelling>>,
+    actions: Option<&Bound<'_, PyAny>>,
+    plans: Vec<Py<PyObservationPlan>>,
+    action_width: usize,
+    compile: impl FnOnce() -> Result<Arc<CompiledActionPlan>, String>,
+    obs_out: &Bound<'_, PyAny>,
+    include_step_dict: bool,
+    entry: BatchEntry,
+) -> PyResult<Vec<Py<PyAny>>> {
+    // The action buffer's shape check first (a useful error regardless of
+    // mapping status): one row of `action_width` floats per dwelling, read in
+    // place.
+    let action_buffer = match actions {
+        None => None,
+        Some(obj) => Some(readable_f64_buffer(obj)?),
+    };
+    if let Some(buffer) = &action_buffer {
+        let n_envs = dwellings.len();
+        if buffer.item_count() != n_envs * action_width {
+            return Err(PyValueError::new_err(format!(
+                "the action buffer holds {} floats for {} environments of {} action dimensions",
+                buffer.item_count(),
+                n_envs,
+                action_width,
+            )));
+        }
+        // The declared shape is the contract: one row per environment,
+        // `action_width` floats per row. The buffer is read in flat row-major
+        // order, so a multi-dimensional buffer whose own shape names anything
+        // else (a transposed fleet, a reshaped view) would land its floats on
+        // the wrong dwellings: refused here, naming the expected and the
+        // received shape, no coercion. A 1-D buffer of the exact count is the
+        // documented flat form (a stdlib `array.array('d')` carries no second
+        // dimension to declare).
+        if buffer.dimensions() > 1 && buffer.shape() != [n_envs, action_width] {
+            return Err(PyValueError::new_err(format!(
+                "the action buffer's shape is {:?} for {} environments of {} \
+                 action dimensions: expected [{}, {}]",
+                buffer.shape(),
+                n_envs,
+                action_width,
+                n_envs,
+                action_width,
+            )));
+        }
+    }
+    if plans.len() != dwellings.len() {
+        return Err(PyValueError::new_err(format!(
+            "plans length ({}) must match dwellings length ({})",
+            plans.len(),
+            dwellings.len(),
+        )));
+    }
+    // An empty fleet's result is an empty list: nothing to step, nothing to
+    // write. The action buffer's validation has already run by then, so an
+    // empty fleet still refuses a malformed buffer; the no-actions form is
+    // `None`.
+    if dwellings.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // The planned fast path refuses the preconditions it cannot honor, under
+    // the GIL, before any lock or observation write.
+    if matches!(entry, BatchEntry::Planned) {
+        let mut seen = std::collections::HashSet::with_capacity(dwellings.len());
+        for dwelling in &dwellings {
+            if !seen.insert(dwelling.as_ptr()) {
+                return Err(PyValueError::new_err(
+                    "batch_step_with_plan requires unique dwelling handles: a repeated handle \
+                     would be stepped twice; use batch_step for a batch that repeats a dwelling",
+                ));
+            }
+        }
+        for dwelling in &dwellings {
+            if dwelling
+                .bind(py)
+                .borrow()
+                .config
+                .settings
+                .sim_config
+                .health_policy
+                .max_clamped_actions
+                .is_some()
+            {
+                return Err(PyValueError::new_err(
+                    "batch_step_with_plan does not support a dwelling whose health policy sets \
+                     max_clamped_actions: the parallel execution cannot report the health-policy \
+                     violation atomically; use batch_step for such a dwelling",
+                ));
+            }
+        }
+    }
+
+    // One plan per environment, all freezing the same field list: the
+    // observation buffer's width is the plan's, one row per environment.
+    let plan_handles: Vec<Arc<hares_core::ObservationPlan>> = plans
+        .iter()
+        .map(|plan| Arc::clone(&plan.bind(py).borrow().plan))
+        .collect();
+    let n_fields = plan_handles.first().map(|plan| plan.len()).unwrap_or(0);
+    if plan_handles.iter().any(|plan| plan.len() != n_fields) {
+        return Err(PyValueError::new_err(
+            "the plans must freeze the same field list: one observation buffer serves the batch",
+        ));
+    }
+
+    // The buffer is the vector environment's own: filled in place, row by
+    // row, through its buffer protocol. The PyBuffer keeps the export alive
+    // while the parallel section writes through the pointer.
+    let obs_buffer = writable_f64_buffer(obs_out)?;
+    if obs_buffer.item_count() != dwellings.len() * n_fields {
+        return Err(PyValueError::new_err(format!(
+            "the observation buffer holds {} floats for {} environments of {} fields",
+            obs_buffer.item_count(),
+            dwellings.len(),
+            n_fields,
+        )));
+    }
+    assert_contiguous_f64(&obs_buffer)?;
+
+    // The plan compiles only after every buffer and plan-list check passed,
+    // so a malformed buffer is refused before a mapping fault.
+    let compiled = compile().map_err(PyValueError::new_err)?;
+
+    let obs_ptr = SendObsPtr(obs_buffer.buf_ptr().cast::<f64>());
+    #[expect(
+        unsafe_code,
+        reason = "the buffer is writable and C-contiguous, holds dwellings.len() * n_fields floats, and the PyBuffer keeps the export alive while the parallel section writes it"
+    )]
+    let obs_row = |env_index: usize, ptr: SendObsPtr, width: usize| -> &mut [f64] {
+        if width == 0 {
+            return &mut [];
+        }
+        // SAFETY: the buffer is writable, C-contiguous, holds
+        // dwellings.len() * n_fields floats, and the PyBuffer keeps the
+        // export alive for the write's duration; no other writer touches
+        // the buffer while the GIL is held or released by this call.
+        unsafe { slice::from_raw_parts_mut((ptr.0).add(env_index * width), width) }
+    };
+
+    // Bulk-copy the action matrix into one owned buffer while the GIL is
+    // held, then drop the PyBuffer before releasing the GIL: no PyBuffer
+    // pointer crosses the detached section.
+    let mut action_rows: Option<Vec<f64>> = match action_buffer.as_ref() {
+        Some(buffer) => {
+            #[expect(
+                unsafe_code,
+                reason = "the typed get guarantees float64 and the contiguity check the row layout; the copy runs on the calling thread with the GIL held, so no writer can touch the floats while they are read"
+            )]
+            let view = if buffer.item_count() == 0 {
+                &[]
+            } else {
+                unsafe {
+                    slice::from_raw_parts(buffer.buf_ptr().cast::<f64>(), buffer.item_count())
+                }
+            };
+            Some(view.to_vec())
+        }
+        None => None,
+    };
+    drop(action_buffer);
+
+    // Hold borrows alive for the duration of the parallel section. The
+    // Py<PyDwelling> vec keeps every object alive for the entire function.
+    let borrows: Vec<PyRef<'_, PyDwelling>> =
+        dwellings.iter().map(|d| d.bind(py).borrow()).collect();
+
+    let mut clamped_counts = match entry {
+        BatchEntry::Legacy => run_legacy_attached(
+            &borrows,
+            &compiled,
+            action_rows.as_deref_mut(),
+            action_width,
+        )?,
+        BatchEntry::Planned => vec![0u64; borrows.len()],
+    };
+
+    let ptrs: Vec<SendDwellingPtr> = borrows
+        .iter()
+        .map(|b| SendDwellingPtr(&**b as *const PyDwelling))
+        .collect();
+    // borrows live until end of function scope
+
+    // Release GIL -- Rayon threads run step/observation without touching
+    // Python. Both use only Mutex<Dwelling> internally.
+    let _guard = PanicHookGuard::new();
+    #[cfg(debug_assertions)]
+    #[cfg(feature = "profiling")]
+    {
+        assert!(
+            panic_hook::is_installed(),
+            "custom panic hook must be installed before batch step"
+        );
+    }
+
+    let (phase1_error, results) = py.detach(|| {
+        // Detached Phase 1: parallel read-only validation, skipped when there
+        // are no actions or no columns. The lowest-index error or panic is
+        // selected before any mutation or observation write.
+        let planned_validation = if matches!(entry, BatchEntry::Planned) && action_width > 0 {
+            action_rows.as_deref_mut()
+        } else {
+            None
+        };
+        if let Some(rows) = planned_validation {
+            let validation: Vec<Result<u64, Phase1Error>> = rows
+                .par_chunks_mut(action_width)
+                .enumerate()
+                .map(|(idx, row)| {
+                    // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
+                    // handles keep the objects alive, and acquire_string locks
+                    // the internal Mutex<Dwelling>.
+                    #[expect(
+                        unsafe_code,
+                        reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and acquire_string locks the internal Mutex<Dwelling>"
+                    )]
+                    let dwelling = unsafe { &*ptrs[idx].0 };
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        validate_plan_row(dwelling, &compiled, row)
+                    }))
+                    .map_err(Phase1Error::Panicked)
+                    .and_then(|result| result.map_err(Phase1Error::Rejected))
+                })
+                .collect();
+            let mut first_error = None;
+            for (idx, outcome) in validation.into_iter().enumerate() {
+                match outcome {
+                    Ok(count) => clamped_counts[idx] = count,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Some(error) = first_error {
+                return (Some(error), Vec::new());
+            }
+        }
+
+        // Detached Phase 2: one execution lock per environment. The scratch
+        // result is reused across an environment's steps when no step dict is
+        // asked for.
+        let rows = action_rows.as_deref();
+        let executed = ptrs
+            .par_iter()
+            .enumerate()
+            .map_init(hares_core::StepResult::default, |scratch, (idx, SendDwellingPtr(ptr))| {
+                // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling>
+                // handles keep the objects alive, and execute_env locks the
+                // internal Mutex<Dwelling>.
+                #[expect(
+                    unsafe_code,
+                    reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and execute_env locks the internal Mutex<Dwelling>"
+                )]
+                let dwelling = unsafe { &**ptr };
+                let row = rows.map(|rows| &rows[idx * action_width..(idx + 1) * action_width]);
+                execute_env(
+                    dwelling,
+                    &compiled,
+                    row,
+                    clamped_counts[idx],
+                    &plan_handles[idx],
+                    obs_row(idx, obs_ptr, n_fields),
+                    include_step_dict,
+                    scratch,
+                    idx,
+                    entry,
+                )
+            })
+            .collect();
+        (None, executed)
+    });
+    drop(obs_buffer);
+
+    if let Some(error) = phase1_error {
+        return match error {
+            Phase1Error::Rejected(message) => Err(PyValueError::new_err(message)),
+            Phase1Error::Panicked(payload) => std::panic::resume_unwind(payload),
+        };
+    }
+
+    // GIL re-acquired here -- convert results to Python dicts.
+    let mut out = Vec::with_capacity(results.len());
+    for (env_index, item) in results.into_iter().enumerate() {
+        let d = PyDict::new(py);
+        if include_step_dict {
+            match item.step {
+                Some(step) => {
+                    // The row's zone keys come from the dwelling's cache:
+                    // derived at the first dict build, reused for every later
+                    // step, so a step allocates no key strings.
+                    let mut cache = borrows[env_index]
+                        .zone_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let zone_keys = cache.get_or_insert_with(|| zone_keys_for_step(&step));
+                    d.set_item(
+                        intern!(py, "step"),
+                        step_result_to_py_dict(py, &step, zone_keys)?,
+                    )?;
+                }
+                None => d.set_item(intern!(py, "step"), py.None())?,
+            }
+        }
+        d.set_item(intern!(py, "terminated"), item.terminated)?;
+        d.set_item(intern!(py, "truncated"), item.truncated)?;
+        let info_dict = PyDict::new(py);
+        info_dict.set_item(intern!(py, "warning_count"), item.warning_count)?;
+        for (k, v) in &item.info {
+            info_dict.set_item(*k, v)?;
+        }
+        if let Some(ref failure) = item.failure {
+            info_dict.set_item(intern!(py, "error_msg"), &failure.msg)?;
+        }
+        if !item.warnings.is_empty() {
+            info_dict.set_item(intern!(py, "warnings"), &item.warnings)?;
+        }
+        d.set_item(intern!(py, "info"), info_dict)?;
+        out.push(d.unbind().into());
+    }
+
+    Ok(out)
+}
+
+/// A Phase 1 validation failure: a refused row or a panicking one. The
+/// lowest-index failure wins deterministically.
+enum Phase1Error {
+    Rejected(String),
+    Panicked(Box<dyn std::any::Any + Send>),
 }
 
 /// Python-exposed batched step entrypoint.
@@ -684,6 +1050,10 @@ fn assert_no_nan_inf_in_signal(signal: &ControlSignal) {
 /// refused. Any refusal (a bound, a mapping, or equipment that is missing
 /// or would reject its signal) is a `ValueError` raised before a signal
 /// reaches any dwelling.
+///
+/// The target order is `BTreeMap` order (the equipment names sorted), so the
+/// dispatched order is deterministic and matches Python's
+/// `sorted(action_values)`.
 #[pyfunction(name = "batch_step")]
 #[pyo3(signature = (dwellings, actions, plans, action_layout, signal_type_by_equipment, action_bounds, obs_out, include_step_dict = false))]
 #[allow(clippy::too_many_arguments)]
@@ -698,345 +1068,72 @@ pub fn batch_step_py(
     obs_out: &Bound<'_, PyAny>,
     include_step_dict: bool,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    // The action buffer's shape check first (a useful error regardless of
-    // mapping status): one row of `action_layout.len()` floats per
-    // dwelling, read in place.
-    let action_buffer = match actions {
-        None => None,
-        Some(obj) => Some(readable_f64_buffer(obj)?),
-    };
     let action_width = action_layout.len();
-    if let Some(buffer) = &action_buffer {
-        let n_envs = dwellings.len();
-        if buffer.item_count() != n_envs * action_width {
-            return Err(PyValueError::new_err(format!(
-                "the action buffer holds {} floats for {} environments of {} action dimensions",
-                buffer.item_count(),
-                n_envs,
-                action_width,
-            )));
-        }
-        // The declared shape is the contract: one row per environment,
-        // `action_width` floats per row. The buffer is read in flat
-        // row-major order, so a multi-dimensional buffer whose own shape
-        // names anything else (a transposed fleet, a reshaped view) would
-        // land its floats on the wrong dwellings: refused here, naming
-        // the expected and the received shape, no coercion. A 1-D buffer
-        // of the exact count is the documented flat form (a stdlib
-        // `array.array('d')` carries no second dimension to declare).
-        if buffer.dimensions() > 1 && buffer.shape() != [n_envs, action_width] {
-            return Err(PyValueError::new_err(format!(
-                "the action buffer's shape is {:?} for {} environments of {} \
-                 action dimensions: expected [{}, {}]",
-                buffer.shape(),
-                n_envs,
-                action_width,
-                n_envs,
-                action_width,
-            )));
-        }
-    }
-    if plans.len() != dwellings.len() {
-        return Err(PyValueError::new_err(format!(
-            "plans length ({}) must match dwellings length ({})",
-            plans.len(),
-            dwellings.len(),
-        )));
-    }
-    // An empty fleet's result is an empty list: nothing to step, nothing
-    // to write. The action buffer's validation has already run by then,
-    // so an empty fleet still refuses a malformed buffer; the no-actions
-    // form is `None`.
-    if dwellings.is_empty() {
-        return Ok(Vec::new());
-    }
-    // One plan per environment, all freezing the same field list: the
-    // observation buffer's width is the plan's, one row per environment.
-    let plan_handles: Vec<Arc<hares_core::ObservationPlan>> = plans
-        .iter()
-        .map(|plan| Arc::clone(&plan.bind(py).borrow().plan))
-        .collect();
-    let n_fields = plan_handles.first().map(|plan| plan.len()).unwrap_or(0);
-    if plan_handles.iter().any(|plan| plan.len() != n_fields) {
-        return Err(PyValueError::new_err(
-            "the plans must freeze the same field list: one observation buffer serves the batch",
-        ));
-    }
-
-    // The buffer is the vector environment's own: filled in place, row by
-    // row, through its buffer protocol. The PyBuffer keeps the export
-    // alive while the parallel section writes through the pointer.
-    let obs_buffer = writable_f64_buffer(obs_out)?;
-    if obs_buffer.item_count() != dwellings.len() * n_fields {
-        return Err(PyValueError::new_err(format!(
-            "the observation buffer holds {} floats for {} environments of {} fields",
-            obs_buffer.item_count(),
-            dwellings.len(),
-            n_fields,
-        )));
-    }
-    assert_contiguous_f64(&obs_buffer)?;
-    let obs_ptr = SendObsPtr(obs_buffer.buf_ptr().cast::<f64>());
-    #[expect(
-        unsafe_code,
-        reason = "the buffer is writable and C-contiguous, holds dwellings.len() * n_fields floats, and the PyBuffer keeps the export alive while the parallel section writes it"
-    )]
-    let obs_row = |env_index: usize, ptr: SendObsPtr, width: usize| -> &mut [f64] {
-        // SAFETY: the buffer is writable, C-contiguous, holds
-        // dwellings.len() * n_fields floats, and the PyBuffer keeps the
-        // export alive for the write's duration; no other writer touches
-        // the buffer while the GIL is held or released by this call.
-        unsafe { slice::from_raw_parts_mut((ptr.0).add(env_index * width), width) }
-    };
-
-    // Hold borrows alive for the duration of the parallel section.
-    // The Py<PyDwelling> vec keeps every object alive for the entire function.
-    let borrows: Vec<PyRef<'_, PyDwelling>> =
-        dwellings.iter().map(|d| d.bind(py).borrow()).collect();
-
-    // The action buffer is read in place through its own pointer: the
-    // typed get above guarantees float64, the contiguity check guarantees
-    // the row layout, and the PyBuffer keeps the export alive for the
-    // read, which runs on the calling thread with the GIL held, so no
-    // writer can touch the floats while they are read.
-    #[expect(
-        unsafe_code,
-        reason = "the typed get guarantees float64 and the contiguity check the row layout; the PyBuffer keeps the export alive for the read, which runs on the calling thread with the GIL held"
-    )]
-    let actions_view: Option<&[f64]> = action_buffer.as_ref().map(|buffer| unsafe {
-        slice::from_raw_parts(buffer.buf_ptr().cast::<f64>(), buffer.item_count())
-    });
-
-    // Map every dwelling's actions to ControlSignals before applying any, so
-    // a refused action leaves every dwelling untouched; then apply them
-    // before entering the GIL-free section.
-    // Equipment presence, capability and state are checked by
-    // check_signals_accepted with the rest, so the apply below cannot refuse.
-    // NaN/inf guarding is enforced unconditionally in map_action_to_signals
-    // and as a defense-in-depth invariant check in build_control_signal.
-    let mut mapped = Vec::with_capacity(borrows.len());
-    for (env_index, dwelling_ref) in borrows.iter().enumerate() {
-        // No action buffer steps every dwelling with no signals; a zero
-        // width row is the same no-op for its dwelling.
-        let action = match actions_view {
-            Some(view) => &view[env_index * action_width..(env_index + 1) * action_width],
-            None => continue,
-        };
-        if action.is_empty() {
-            continue;
-        }
-        check_deadband_bounds(dwelling_ref, &action_layout, &action_bounds)
-            .map_err(PyValueError::new_err)?;
-        let (signals, clamped_count) = map_action_to_signals(
-            action,
-            &action_layout,
-            &signal_type_by_equipment,
-            &action_bounds,
-        )
-        .map_err(PyValueError::new_err)?;
-        check_signals_accepted(dwelling_ref, &signals).map_err(PyValueError::new_err)?;
-        mapped.push((dwelling_ref, signals, clamped_count));
-    }
-    for (dwelling_ref, signals, clamped_count) in mapped {
-        // The clamp count is the acting dwelling's own, recorded on its run
-        // health in every build, immediately before its signals apply; a
-        // refused call above reaches no dwelling and records nothing.
-        dwelling_ref
-            .record_clamped_actions(clamped_count)
-            .map_err(PyValueError::new_err)?;
-        for (equipment, signal) in &signals {
-            let py_signal = PyControlSignal {
-                signal: signal.clone(),
-            };
-            dwelling_ref.apply_control(equipment.clone(), &py_signal, None)?;
-        }
-    }
-
-    let ptrs: Vec<SendDwellingPtr> = borrows
-        .iter()
-        .map(|b| SendDwellingPtr(&**b as *const PyDwelling))
-        .collect();
-    // borrows live until end of function scope
-
-    // Release GIL -- Rayon threads run step_core()/observation() without
-    // touching Python. Both methods use only Mutex<Dwelling> internally.
-    let _guard = PanicHookGuard::new();
-    #[cfg(debug_assertions)]
-    #[cfg(feature = "profiling")]
-    {
-        assert!(
-            panic_hook::is_installed(),
-            "custom panic hook must be installed before batch step"
-        );
-    }
-    let results: Vec<StepResult> = py.detach(|| {
-        ptrs.par_iter()
-            .enumerate()
-            .map(|(idx, SendDwellingPtr(ptr))| {
-                // SAFETY: the PyRef borrows in `borrows` and Py<PyDwelling> handles keep the
-                // objects alive. step_core() and observation() are GIL-free
-                // (they only lock the internal Mutex<Dwelling>).
-                #[expect(
-                    unsafe_code,
-                    reason = "the PyRef borrows and Py<PyDwelling> handles keep the objects alive, and step_core/observation are GIL-free (they lock the internal Mutex<Dwelling>)"
-                )]
-                let dwelling = unsafe { &**ptr };
-
-                let mut info: Vec<(&'static str, f64)> = Vec::new();
-                let step_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    dwelling.step_core_string()
-                }));
-                let step_result = match step_result {
-                    Ok(inner) => inner,
-                    Err(payload) => {
-                        let poisoned = dwelling.dwelling.is_poisoned();
-                        if poisoned {
-                            dwelling.mark_poisoned();
-                        }
-                        Err(StepFailure {
-                            msg: format!(
-                                "HARES internal panic: {}",
-                                panic_hook::panic_payload_to_string(payload)
-                            ),
-                            fatal: poisoned,
-                        })
-                    }
-                };
-                // Drain warnings accumulated during this step (e.g. control
-                // signals rejected at dispatch time) so RL loops see them in
-                // `info` without a separate `take_warnings()` poll. A fatally
-                // poisoned dwelling yields no warnings; the error path below
-                // already reports the fatal state.
-                let warnings = dwelling
-                    .acquire_string()
-                    .map(|mut guard| {
-                        guard
-                            .take_warnings()
-                            .iter()
-                            .map(std::string::ToString::to_string)
-                            .collect::<Vec<String>>()
-                    })
-                    .unwrap_or_default();
-                let warning_count = warnings.len();
-                match step_result {
-                    Ok(step) => {
-                        let plan = &plan_handles[idx];
-                        let row = obs_row(idx, obs_ptr, n_fields);
-                        if let Err(e) = observe_environment_into(dwelling, plan, row, idx) {
-                            // A step whose observation fails ends that
-                            // environment with its error: no substitute
-                            // vector, the row NaN, the environment done.
-                            // The failure is not classified here: the row
-                            // reports the message under `error_msg` and
-                            // no `dwelling_fatal`, whatever poisoned the
-                            // observation's acquire (a poisoned lock's
-                            // message still carries the fatal sentinel's
-                            // text, which no field reads).
-                            info.push(("observation_error", 1.0));
-                            row.fill(f64::NAN);
-                            StepResult {
-                                step: Some(step),
-                                terminated: true,
-                                truncated: false,
-                                info,
-                                warning_count,
-                                failure: Some(StepFailure {
-                                    msg: e,
-                                    fatal: false,
-                                }),
-                                warnings,
-                            }
-                        } else {
-                            StepResult {
-                                step: Some(step),
-                                terminated: false,
-                                truncated: false,
-                                info,
-                                warning_count,
-                                failure: None,
-                                warnings,
-                            }
-                        }
-                    }
-                    Err(step_failure) => {
-                        // The fatality flag crossed as data: a permanent
-                        // failure is the dwelling's own state, never its
-                        // message's wording.
-                        info.push(("error", 1.0));
-                        if step_failure.fatal {
-                            info.push(("dwelling_fatal", 1.0));
-                        }
-                        // A failed row carries the dwelling's last
-                        // observation: the failed step changed nothing, so
-                        // the telemetry on hand is the last known state, and
-                        // the batch stays rectangular (one obs row per
-                        // dwelling, the same width as the living rows). A
-                        // dwelling whose telemetry cannot answer the fields
-                        // gets a NaN row of the right width; the step error
-                        // stays the headline in `error_msg` and the
-                        // observation failure is flagged in `info`.
-                        let row = obs_row(idx, obs_ptr, n_fields);
-                        if observe_environment_into(dwelling, &plan_handles[idx], row, idx).is_err()
-                        {
-                            info.push(("observation_error", 1.0));
-                            row.fill(f64::NAN);
-                        }
-                        StepResult {
-                            step: None,
-                            terminated: true,
-                            truncated: false,
-                            info,
-                            warning_count,
-                            failure: Some(step_failure),
-                            warnings,
-                        }
-                    }
-                }
-            })
-            .collect()
-    });
-    drop(obs_buffer);
-
-    // GIL re-acquired here -- convert results to Python dicts.
-    let mut out = Vec::with_capacity(results.len());
-    for (env_index, item) in results.into_iter().enumerate() {
-        let d = PyDict::new(py);
-        if include_step_dict {
-            match item.step {
-                Some(step) => {
-                    // The row's zone keys come from the dwelling's cache:
-                    // derived at the first dict build, reused for every
-                    // later step, so a step allocates no key strings.
-                    let mut cache = borrows[env_index]
-                        .zone_keys
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let zone_keys = cache.get_or_insert_with(|| zone_keys_for_step(&step));
-                    d.set_item("step", step_result_to_py_dict(py, &step, zone_keys)?)?;
-                }
-                None => d.set_item("step", py.None())?,
-            }
-        }
-        d.set_item("terminated", item.terminated)?;
-        d.set_item("truncated", item.truncated)?;
-        let info_dict = PyDict::new(py);
-        info_dict.set_item("warning_count", item.warning_count)?;
-        for (k, v) in &item.info {
-            info_dict.set_item(k, v)?;
-        }
-        if let Some(ref failure) = item.failure {
-            info_dict.set_item("error_msg", &failure.msg)?;
-        }
-        if !item.warnings.is_empty() {
-            info_dict.set_item("warnings", &item.warnings)?;
-        }
-        d.set_item("info", info_dict)?;
-        out.push(d.unbind().into());
-    }
-
-    Ok(out)
+    batch_step_impl(
+        py,
+        dwellings,
+        actions,
+        plans,
+        action_width,
+        || {
+            CompiledActionPlan::compile(&action_layout, &signal_type_by_equipment, &action_bounds)
+                .map(Arc::new)
+        },
+        obs_out,
+        include_step_dict,
+        BatchEntry::Legacy,
+    )
 }
 
+/// Python-exposed batched step entrypoint taking a precompiled
+/// [`PyActionPlan`].
+///
+/// Identical result contract to [`batch_step`] (the same rows, observations
+/// and info), but the action layout, signal mapping and bounds are compiled
+/// once, target order is deterministic, and the whole step runs with two lock
+/// acquisitions per environment (a read-only validation phase, then one
+/// execution lock) on the Rayon pool.
+///
+/// Fast-path preconditions:
+///
+/// - every dwelling handle is unique (a repeated handle would be stepped
+///   twice);
+/// - no dwelling configures `health_policy.max_clamped_actions` (the parallel
+///   execution cannot report the health-policy violation atomically); and
+/// - the caller guarantees no other thread mutates a dwelling for the
+///   duration of the call.
+///
+/// The first two preconditions are checked under the GIL and refused with
+/// `ValueError`. Legacy `batch_step` is the compatibility path outside these
+/// preconditions.
+///
+/// `actions`, `plans` and `obs_out` follow `batch_step` exactly. `plan` must
+/// be an [`ActionPlan`] compiled from the same layout the caller steps.
+#[pyfunction(name = "batch_step_with_plan")]
+#[pyo3(signature = (dwellings, actions, plans, plan, obs_out, include_step_dict = false))]
+pub fn batch_step_with_plan_py(
+    py: Python<'_>,
+    dwellings: Vec<Py<PyDwelling>>,
+    actions: Option<&Bound<'_, PyAny>>,
+    plans: Vec<Py<PyObservationPlan>>,
+    plan: PyRef<'_, PyActionPlan>,
+    obs_out: &Bound<'_, PyAny>,
+    include_step_dict: bool,
+) -> PyResult<Vec<Py<PyAny>>> {
+    let compiled = Arc::clone(&plan.plan);
+    let action_width = compiled.n_columns();
+    batch_step_impl(
+        py,
+        dwellings,
+        actions,
+        plans,
+        action_width,
+        || Ok(compiled),
+        obs_out,
+        include_step_dict,
+        BatchEntry::Planned,
+    )
+}
 /// Clamp an action vector for one dwelling and record the clamped count on
 /// its run health, in every build. The single-dwelling gym path clips
 /// through here so its counts land in the same place the batch path's do,
@@ -1087,6 +1184,8 @@ pub fn field_bounds_table_py() -> HashMap<String, (f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::py_control::PyControlSignal;
+    use hares_types::ControlSignal;
     use numpy::PyArrayMethods;
     use pyo3::types::PyString;
     use std::sync::{Mutex, PoisonError};
@@ -1129,12 +1228,11 @@ mod tests {
             // and queues it itself (the batch path does the same inside).
             let values = clip_action_py(&single.bind(py).borrow(), vec![21.0], layout.clone())
                 .expect("the clip runs");
-            let mut field_values = HashMap::new();
-            for ((_, field), value) in layout.iter().zip(values) {
-                field_values.insert(field.clone(), value);
-            }
-            let signal =
-                build_control_signal("ThermalSetpoint", &field_values).expect("the signal builds");
+            let signal = ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(values[0]),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            };
             single
                 .bind(py)
                 .borrow()
@@ -1387,8 +1485,7 @@ mod tests {
     }
 
     /// Set the test-only step-failure injection (`None` clears it): the
-    /// message the next `step_core_string` call returns as a non-fatal
-    /// failure.
+    /// message the next detached batch step returns as a non-fatal failure.
     fn inject_step_failure(msg: Option<String>) {
         *crate::py_dwelling::TEST_STEP_FAILURE
             .lock()
@@ -1792,677 +1889,630 @@ mod tests {
         assert_eq!(field_bounds("mystery_field"), (-1.0e6, 1.0e6));
     }
 
-    fn therm_layout() -> (Vec<(String, String)>, HashMap<String, String>) {
-        let layout = vec![
-            ("HVAC".to_string(), "heating_setpoint_c".to_string()),
-            ("HVAC".to_string(), "cooling_setpoint_c".to_string()),
-        ];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("HVAC".to_string(), "ThermalSetpoint".to_string());
-        (layout, sig_map)
+    // -----------------------------------------------------------------------
+    // The planned batch path (`ActionPlan` + `batch_step_with_plan`)
+    // -----------------------------------------------------------------------
+
+    /// The setpoint plan's compiled form, built through the same
+    /// `CompiledActionPlan::compile` the Python `ActionPlan` constructor uses.
+    fn setpoint_plan(layout: Vec<(String, String)>, bounds: Vec<(f64, f64)>) -> CompiledActionPlan {
+        let mut signal_types = HashMap::new();
+        signal_types.insert("Gas Furnace".to_string(), "ThermalSetpoint".to_string());
+        CompiledActionPlan::compile(&layout, &signal_types, &bounds).expect("the plan compiles")
     }
 
-    /// The bounds an environment resolves for `layout`: "HVAC" is a cycling
-    /// unit and "WH" a storage water heater.
-    fn bounds(layout: &[(String, String)]) -> Vec<(f64, f64)> {
-        use hares_types::ThermostatBandClass;
-        layout
+    fn setpoint_observation_plan(
+        py: Python<'_>,
+        dwelling: &Py<PyDwelling>,
+    ) -> Py<PyObservationPlan> {
+        let plan = dwelling
+            .bind(py)
+            .borrow()
+            .observation_plan(vec!["total_power_w".to_string()])
+            .expect("the plan builds");
+        Py::new(py, plan).expect("the plan wraps")
+    }
+
+    /// The observation buffer as bit patterns, so a NaN row still compares
+    /// bitwise.
+    fn buffer_bits(buffer: &Bound<'_, numpy::PyArray2<f64>>) -> Vec<u64> {
+        buffer
+            .readonly()
+            .as_slice()
+            .expect("the buffer is contiguous")
             .iter()
-            .map(
-                |(equipment, field)| match (equipment.as_str(), field.as_str()) {
-                    ("WH", "deadband_c") => ThermostatBandClass::Tank.range_c(),
-                    (_, "deadband_c") => ThermostatBandClass::Cycling.range_c(),
-                    (_, "heat_c" | "cool_c" | "setpoint_c")
-                    | (_, "heating_setpoint_c" | "cooling_setpoint_c") => (-50.0, 80.0),
-                    (_, "fraction" | "on_fraction" | "target_soc" | "soc") => (0.0, 1.0),
-                    _ => (-1.0e6, 1.0e6),
-                },
-            )
+            .map(|value| value.to_bits())
             .collect()
     }
 
-    /// Each column is clipped to its own resolved bounds, so a deadband is
-    /// held to its target's thermostat class.
+    /// One planned batch run under a dedicated `n_threads` Rayon pool,
+    /// returning the observation bits and each row's `repr`.
+    fn run_planned_batch(
+        n_envs: usize,
+        include_step_dict: bool,
+        n_threads: usize,
+    ) -> (Vec<u64>, Vec<String>) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build()
+            .expect("the pool builds");
+        pool.install(|| {
+            Python::attach(|py| {
+                let dwellings: Vec<Py<PyDwelling>> =
+                    (0..n_envs).map(|_| base_dwelling(py)).collect();
+                let plans: Vec<Py<PyObservationPlan>> = dwellings
+                    .iter()
+                    .map(|dwelling| setpoint_observation_plan(py, dwelling))
+                    .collect();
+                let layout = vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())];
+                let plan = Py::new(
+                    py,
+                    PyActionPlan {
+                        plan: Arc::new(setpoint_plan(layout.clone(), vec![(-50.0, 80.0)])),
+                    },
+                )
+                .expect("the plan wraps");
+                let actions = actions_array(py, &vec![&[21.0][..]; n_envs]);
+                let buffer = numpy::PyArray2::<f64>::zeros(py, (n_envs, 1), false);
+                let rows = batch_step_with_plan_py(
+                    py,
+                    dwellings,
+                    Some(actions.bind(py)),
+                    plans,
+                    plan.bind(py).borrow(),
+                    buffer.as_any(),
+                    include_step_dict,
+                )
+                .expect("the planned batch runs");
+                let bits = buffer_bits(&buffer);
+                let reprs = rows
+                    .iter()
+                    .map(|row| {
+                        row.bind(py)
+                            .repr()
+                            .expect("repr")
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                    .collect();
+                (bits, reprs)
+            })
+        })
+    }
+
+    /// One legacy batch run on the default pool, returning the observation
+    /// bits and each row's `repr`.
+    fn run_legacy_batch(n_envs: usize, include_step_dict: bool) -> (Vec<u64>, Vec<String>) {
+        Python::attach(|py| {
+            let dwellings: Vec<Py<PyDwelling>> = (0..n_envs).map(|_| base_dwelling(py)).collect();
+            let plans: Vec<Py<PyObservationPlan>> = dwellings
+                .iter()
+                .map(|dwelling| setpoint_observation_plan(py, dwelling))
+                .collect();
+            let layout = vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())];
+            let mut signal_types = HashMap::new();
+            signal_types.insert("Gas Furnace".to_string(), "ThermalSetpoint".to_string());
+            let actions = actions_array(py, &vec![&[21.0][..]; n_envs]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (n_envs, 1), false);
+            let rows = batch_step_py(
+                py,
+                dwellings,
+                Some(actions.bind(py)),
+                plans,
+                layout,
+                signal_types,
+                vec![(-50.0, 80.0)],
+                buffer.as_any(),
+                include_step_dict,
+            )
+            .expect("the legacy batch runs");
+            let bits = buffer_bits(&buffer);
+            let reprs = rows
+                .iter()
+                .map(|row| {
+                    row.bind(py)
+                        .repr()
+                        .expect("repr")
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .collect();
+            (bits, reprs)
+        })
+    }
+
+    /// The deterministic reference: step every dwelling serially through the
+    /// compiled plan and read its observation, with no Rayon involvement.
+    fn run_reference_batch(n_envs: usize) -> Vec<u64> {
+        Python::attach(|py| {
+            let dwellings: Vec<Py<PyDwelling>> = (0..n_envs).map(|_| base_dwelling(py)).collect();
+            let plans: Vec<Py<PyObservationPlan>> = dwellings
+                .iter()
+                .map(|dwelling| setpoint_observation_plan(py, dwelling))
+                .collect();
+            let layout = vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())];
+            let compiled = setpoint_plan(layout, vec![(-50.0, 80.0)]);
+            let mut observations = vec![0.0f64; n_envs];
+            for (idx, dwelling) in dwellings.iter().enumerate() {
+                let mut row = vec![21.0f64];
+                let dwelling_ref = dwelling.bind(py).borrow();
+                let mut guard = dwelling_ref.acquire().expect("not poisoned");
+                let clamped = compiled.clamp_row(&mut row);
+                guard
+                    .record_clamped_actions(clamped)
+                    .expect("the record lands");
+                compiled
+                    .try_for_each_signal(&row, |equipment, signal| {
+                        guard.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+                    })
+                    .expect("the signals apply");
+                guard.step().expect("the step runs");
+                let plan = Arc::clone(&plans[idx].bind(py).borrow().plan);
+                guard
+                    .observe_into(&plan, &mut observations[idx..idx + 1])
+                    .expect("the observation reads");
+            }
+            observations.iter().map(|value| value.to_bits()).collect()
+        })
+    }
+
+    /// The Python-facing constructor validates the layout and rejects a
+    /// duplicate field with `ValueError`.
     #[test]
-    fn each_action_is_clipped_to_its_resolved_bounds() {
+    fn action_plan_constructor_validates_the_layout() {
         let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![
-            ("HVAC".to_string(), "deadband_c".to_string()),
-            ("HVAC".to_string(), "heat_c".to_string()),
-            ("WH".to_string(), "deadband_c".to_string()),
-            ("WH".to_string(), "setpoint_c".to_string()),
-        ];
-        let sig_map: HashMap<String, String> = ["HVAC", "WH"]
+        Python::attach(|py| {
+            let cls = py.get_type::<PyActionPlan>();
+            let mut signal_types = HashMap::new();
+            signal_types.insert("Gas Furnace".to_string(), "ThermalSetpoint".to_string());
+            let duplicate = vec![
+                ("Gas Furnace".to_string(), "heat_c".to_string()),
+                ("Gas Furnace".to_string(), "HEAT_C".to_string()),
+            ];
+            let err = cls
+                .call1((
+                    duplicate,
+                    signal_types.clone(),
+                    vec![(-50.0, 80.0), (-50.0, 80.0)],
+                ))
+                .expect_err("a case-variant duplicate is refused");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                err.value(py)
+                    .to_string()
+                    .contains("duplicate action layout entries")
+            );
+
+            let plan = cls
+                .call1((
+                    vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                    signal_types,
+                    vec![(-50.0, 80.0)],
+                ))
+                .expect("a valid layout compiles");
+            let n_actions: usize = plan.getattr("n_actions").unwrap().extract().unwrap();
+            assert_eq!(n_actions, 1);
+            let layout: Vec<(String, String)> = plan.getattr("layout").unwrap().extract().unwrap();
+            assert_eq!(
+                layout,
+                vec![("Gas Furnace".to_string(), "heat_c".to_string())]
+            );
+            assert_eq!(
+                plan.repr().unwrap().to_string_lossy(),
+                "ActionPlan(n_actions=1)"
+            );
+        });
+    }
+
+    /// A repeated dwelling handle is refused before any lock, naming the
+    /// unique-handle precondition.
+    #[test]
+    fn batch_step_with_plan_refuses_duplicate_dwelling_handles() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let dwelling = base_dwelling(py);
+            let plan = setpoint_observation_plan(py, &dwelling);
+            let action_plan = Py::new(
+                py,
+                PyActionPlan {
+                    plan: Arc::new(setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )),
+                },
+            )
+            .expect("the plan wraps");
+            let actions = actions_array(py, &[&[21.0], &[21.0]]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (2, 1), false);
+            let err = batch_step_with_plan_py(
+                py,
+                vec![dwelling.clone_ref(py), dwelling.clone_ref(py)],
+                Some(actions.bind(py)),
+                vec![plan.clone_ref(py), plan],
+                action_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect_err("a repeated handle is refused");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(
+                err.value(py)
+                    .to_string()
+                    .contains("unique dwelling handles")
+            );
+        });
+    }
+
+    /// A dwelling whose health policy sets a clamped-action limit is refused
+    /// before any lock, directing the caller to the legacy path.
+    #[test]
+    fn batch_step_with_plan_refuses_a_clamped_action_limit() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let dwelling = base_dwelling(py);
+            dwelling
+                .bind(py)
+                .borrow_mut()
+                .config
+                .settings
+                .sim_config
+                .health_policy
+                .max_clamped_actions = Some(10);
+            let plan = setpoint_observation_plan(py, &dwelling);
+            let action_plan = Py::new(
+                py,
+                PyActionPlan {
+                    plan: Arc::new(setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )),
+                },
+            )
+            .expect("the plan wraps");
+            let actions = actions_array(py, &[&[21.0]]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (1, 1), false);
+            let err = batch_step_with_plan_py(
+                py,
+                vec![dwelling],
+                Some(actions.bind(py)),
+                vec![plan],
+                action_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect_err("a clamped-action limit is refused");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            let message = err.value(py).to_string();
+            assert!(message.contains("max_clamped_actions") && message.contains("batch_step"));
+        });
+    }
+
+    /// Phase 1 validates every environment before any mutation and selects
+    /// the lowest-index error: environment 0's missing target wins over
+    /// environment 1's non-finite action.
+    #[test]
+    fn batch_step_with_plan_reports_the_lowest_index_error_first() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let first = base_dwelling(py);
+            first
+                .bind(py)
+                .borrow_mut()
+                .remove_equipment("Gas Furnace")
+                .expect("the furnace is removed");
+            let second = base_dwelling(py);
+            let plans = vec![
+                setpoint_observation_plan(py, &first),
+                setpoint_observation_plan(py, &second),
+            ];
+            let action_plan = Py::new(
+                py,
+                PyActionPlan {
+                    plan: Arc::new(setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )),
+                },
+            )
+            .expect("the plan wraps");
+            let actions = actions_array(py, &[&[21.0], &[f64::NAN]]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (2, 1), false);
+            let err = batch_step_with_plan_py(
+                py,
+                vec![first, second],
+                Some(actions.bind(py)),
+                plans,
+                action_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect_err("the lowest-index error is reported");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            let message = err.value(py).to_string();
+            assert!(
+                message.contains("not found"),
+                "environment 0's missing target wins over environment 1's NaN: {message}"
+            );
+        });
+    }
+
+    /// An equipment removed after the plan was compiled is refused by Phase
+    /// 1's queue-time acceptance, before any step.
+    #[test]
+    fn batch_step_with_plan_refuses_equipment_removed_after_the_plan() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let dwelling = base_dwelling(py);
+            let plan = setpoint_observation_plan(py, &dwelling);
+            let action_plan = Py::new(
+                py,
+                PyActionPlan {
+                    plan: Arc::new(setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )),
+                },
+            )
+            .expect("the plan wraps");
+            dwelling
+                .bind(py)
+                .borrow_mut()
+                .remove_equipment("Gas Furnace")
+                .expect("the furnace is removed");
+            let actions = actions_array(py, &[&[21.0]]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (1, 1), false);
+            let err = batch_step_with_plan_py(
+                py,
+                vec![dwelling.clone_ref(py)],
+                Some(actions.bind(py)),
+                vec![plan],
+                action_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect_err("the removed target is refused");
+            assert!(err.value(py).to_string().contains("not found"));
+            assert_eq!(
+                dwelling
+                    .bind(py)
+                    .borrow()
+                    .telemetry()
+                    .expect("telemetry")
+                    .timestep_index(),
+                0,
+                "a refused row steps no dwelling"
+            );
+        });
+    }
+
+    /// A step panic under the planned path poisons the dwelling and is
+    /// reported as a fatal row, exactly as the legacy path.
+    #[test]
+    fn batch_step_with_plan_classifies_a_step_panic_as_fatal() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let dwelling = base_dwelling(py);
+            let plan = setpoint_observation_plan(py, &dwelling);
+            let action_plan = Py::new(
+                py,
+                PyActionPlan {
+                    plan: Arc::new(setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )),
+                },
+            )
+            .expect("the plan wraps");
+            let actions = actions_array(py, &[&[21.0]]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (1, 1), false);
+            crate::py_dwelling::TEST_STEP_PANIC.store(true, Ordering::SeqCst);
+            let result = batch_step_with_plan_py(
+                py,
+                vec![dwelling.clone_ref(py)],
+                Some(actions.bind(py)),
+                vec![plan],
+                action_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            );
+            crate::py_dwelling::TEST_STEP_PANIC.store(false, Ordering::SeqCst);
+            let rows = result.expect("the planned batch runs");
+            assert!(dwelling.bind(py).borrow().poisoned.load(Ordering::SeqCst));
+            let info = rows[0]
+                .bind(py)
+                .get_item("info")
+                .expect("the row carries info")
+                .cast_into::<PyDict>()
+                .expect("info is a dict");
+            assert!(
+                info.get_item("dwelling_fatal")
+                    .expect("info reads")
+                    .is_some(),
+                "a poisoning panic is a fatal row"
+            );
+            assert!(
+                buffer_bits(&buffer)
+                    .iter()
+                    .all(|bits| f64::from_bits(*bits).is_nan()),
+                "a poisoned row ends the environment NaN: the last observation cannot be read"
+            );
+        });
+    }
+
+    /// Neither no-action form is caller input: neither records a clamp nor
+    /// makes the finished run non-replayable.
+    #[test]
+    fn batch_step_with_plan_without_actions_preserves_replayability() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            for empty_action_buffer in [false, true] {
+                let dwelling = base_dwelling(py);
+                let observation_plan = setpoint_observation_plan(py, &dwelling);
+                let compiled = if empty_action_buffer {
+                    CompiledActionPlan::compile(&[], &HashMap::new(), &[])
+                        .expect("the empty plan compiles")
+                } else {
+                    setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heat_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )
+                };
+                let action_plan = Py::new(
+                    py,
+                    PyActionPlan {
+                        plan: Arc::new(compiled),
+                    },
+                )
+                .expect("the plan wraps");
+                let actions = empty_action_buffer.then(|| actions_array(py, &[&[]]));
+                let buffer = numpy::PyArray2::<f64>::zeros(py, (1, 1), false);
+                batch_step_with_plan_py(
+                    py,
+                    vec![dwelling.clone_ref(py)],
+                    actions.as_ref().map(|actions| actions.bind(py)),
+                    vec![observation_plan],
+                    action_plan.bind(py).borrow(),
+                    buffer.as_any(),
+                    false,
+                )
+                .expect("the no-action batch runs");
+
+                let result = dwelling
+                    .bind(py)
+                    .borrow_mut()
+                    .finish(py)
+                    .expect("the run finishes");
+                assert!(
+                    result.inner.provenance.replay_blockers.is_empty(),
+                    "empty_action_buffer={empty_action_buffer}: no actions must not record external input"
+                );
+            }
+        });
+    }
+
+    /// The planned path records each dwelling's own clamp count on its run
+    /// health, exactly as the legacy path: the 100.0 action is one clamped
+    /// value on the first dwelling, the in-bounds 20.0 clamps nothing on the
+    /// second.
+    #[test]
+    fn batch_step_with_plan_records_clamped_actions() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let first = base_dwelling(py);
+            let second = base_dwelling(py);
+            let plans = vec![
+                setpoint_observation_plan(py, &first),
+                setpoint_observation_plan(py, &second),
+            ];
+            let action_plan = Py::new(
+                py,
+                PyActionPlan {
+                    plan: Arc::new(setpoint_plan(
+                        vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())],
+                        vec![(-50.0, 80.0)],
+                    )),
+                },
+            )
+            .expect("the plan wraps");
+            let actions = actions_array(py, &[&[100.0], &[20.0]]);
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (2, 1), false);
+            batch_step_with_plan_py(
+                py,
+                vec![first.clone_ref(py), second.clone_ref(py)],
+                Some(actions.bind(py)),
+                plans,
+                action_plan.bind(py).borrow(),
+                buffer.as_any(),
+                false,
+            )
+            .expect("the planned batch runs");
+
+            let first_clamped = first
+                .bind(py)
+                .borrow()
+                .acquire_string()
+                .expect("not poisoned")
+                .health()
+                .clamped_actions;
+            let second_clamped = second
+                .bind(py)
+                .borrow()
+                .acquire_string()
+                .expect("not poisoned")
+                .health()
+                .clamped_actions;
+            assert_eq!(first_clamped, 1, "the 100.0 action is one clamped value");
+            assert_eq!(second_clamped, 0, "the in-bounds action clamps nothing");
+        });
+    }
+
+    /// The compiled plan owns its layout: mutating the caller's list after
+    /// compilation cannot change the plan.
+    #[test]
+    fn the_compiled_plan_copies_its_layout() {
+        let mut layout = vec![("Gas Furnace".to_string(), "heat_c".to_string())];
+        let compiled = setpoint_plan(layout.clone(), vec![(-50.0, 80.0)]);
+        layout[0].1 = "cool_c".to_string();
+        assert_eq!(
+            compiled.layout(),
+            &[("Gas Furnace".to_string(), "heat_c".to_string())],
+            "the plan copied the layout at compile time"
+        );
+    }
+
+    /// The planned and legacy paths and the serial reference produce the same
+    /// observations bitwise, and the planned path is stable across Rayon
+    /// thread counts (1, 2 and 8).
+    #[test]
+    fn batch_step_with_plan_is_bitwise_stable_across_thread_counts_and_paths() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let n_envs = 2;
+        let planned: Vec<(Vec<u64>, Vec<String>)> = [1usize, 2, 8]
             .into_iter()
-            .map(|eq| (eq.to_string(), "ThermalSetpoint".to_string()))
+            .map(|threads| run_planned_batch(n_envs, true, threads))
             .collect();
-        let action = vec![30.0, 21.0, 30.0, 50.0];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        let band_of = |name: &str| match signals.iter().find(|(eq, _)| eq == name) {
-            Some((_, ControlSignal::ThermalSetpoint { deadband_c, .. })) => *deadband_c,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            band_of("HVAC"),
-            Some(hares_types::MAX_HVAC_THERMOSTAT_BAND_C)
-        );
-        assert_eq!(band_of("WH"), Some(30.0));
+        let legacy = run_legacy_batch(n_envs, true);
+        let reference = run_reference_batch(n_envs);
 
-        let err =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout[..1])).unwrap_err();
-        assert!(err.contains("action_bounds length"), "{err}");
-    }
-
-    /// A bounds pair that is not finite or is inverted is a typed error,
-    /// never a clamp panic.
-    #[test]
-    fn a_bad_bounds_pair_is_an_error_not_a_panic() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![21.0, 25.0];
-        for (pair, reason) in [
-            ((30.0, 10.0), "low above high"),
-            ((f64::NAN, 80.0), "not finite"),
-            ((-50.0, f64::NAN), "not finite"),
-            ((-50.0, f64::INFINITY), "not finite"),
-        ] {
-            let mut action_bounds = bounds(&layout);
-            action_bounds[1] = pair;
-            let err = map_action_to_signals(&action, &layout, &sig_map, &action_bounds)
-                .expect_err("a bad pair");
-            assert!(err.contains("HVAC.cooling_setpoint_c"), "{err}");
-            assert!(err.contains(reason), "{pair:?}: {err}");
+        for (threads, run) in [1usize, 2, 8].into_iter().zip(&planned) {
+            assert_eq!(
+                run.0, planned[0].0,
+                "{threads} threads: the observations are bitwise stable"
+            );
+            assert_eq!(
+                run.1, planned[0].1,
+                "{threads} threads: the rows are bitwise stable"
+            );
         }
-    }
-
-    #[test]
-    fn build_thermal_setpoint_rejects_a_deadband_without_a_setpoint() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("deadband_c".to_string(), 1.0);
-        let err = build_control_signal("ThermalSetpoint", &values).unwrap_err();
-        assert!(err.contains("names no setpoint"), "{err}");
-    }
-
-    #[test]
-    fn build_thermal_setpoint_with_all_fields() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("heating_setpoint_c".to_string(), 20.0);
-        values.insert("cooling_setpoint_c".to_string(), 24.0);
-        values.insert("deadband_c".to_string(), 1.0);
-        let sig = build_control_signal("ThermalSetpoint", &values).unwrap();
         assert_eq!(
-            sig,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(20.0),
-                cooling_setpoint_c: Some(24.0),
-                deadband_c: Some(1.0),
-            }
+            legacy.0, planned[0].0,
+            "the legacy path's observations match the planned path's"
         );
-    }
-
-    #[test]
-    fn build_thermal_setpoint_with_aliases() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("heat_c".to_string(), 18.0);
-        let sig = build_control_signal("ThermalSetpoint", &values).unwrap();
         assert_eq!(
-            sig,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(18.0),
-                cooling_setpoint_c: None,
-                deadband_c: None,
-            }
+            legacy.1, planned[0].1,
+            "the legacy path's rows match the planned path's"
         );
-    }
-
-    #[test]
-    fn build_power_setpoint() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("active_power_w".to_string(), 3500.0);
-        let sig = build_control_signal("PowerSetpoint", &values).unwrap();
         assert_eq!(
-            sig,
-            ControlSignal::PowerSetpoint {
-                active_power_w: 3500.0,
-                reactive_power_var: None,
-                min_soc: None,
-                max_soc: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_power_setpoint_defaults_to_zero() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let values = HashMap::new();
-        let sig = build_control_signal("PowerSetpoint", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::PowerSetpoint {
-                active_power_w: 0.0,
-                reactive_power_var: None,
-                min_soc: None,
-                max_soc: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_power_limit() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("max_power_w".to_string(), 5000.0);
-        let sig = build_control_signal("PowerLimit", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::PowerLimit {
-                max_power_w: 5000.0,
-                ramp_rate_w_per_s: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_rejects_a_removed_action_key_naming_its_replacement() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // The gym's old action-layout keys are `ControlSignal` removed-key
-        // rows: an action dict carrying one fails naming the replacement
-        // instead of reading as 0.0 under the renamed key.
-        let mut values = HashMap::new();
-        values.insert("active_power_kw".to_string(), 3.5);
-        let err = build_control_signal("PowerSetpoint", &values).unwrap_err();
-        assert!(
-            err.contains("PowerSetpoint.active_power_w"),
-            "the old key names its replacement: {err}"
-        );
-        let mut values = HashMap::new();
-        values.insert("p_setpoint_kw".to_string(), 3.5);
-        let err = build_control_signal("PowerSetpoint", &values).unwrap_err();
-        assert!(
-            err.contains("PowerSetpoint.active_power_w"),
-            "the deleted alias names its replacement: {err}"
-        );
-        let mut values = HashMap::new();
-        values.insert("max_power_kw".to_string(), 5.0);
-        let err = build_control_signal("PowerLimit", &values).unwrap_err();
-        assert!(
-            err.contains("PowerLimit.max_power_w"),
-            "the old key names its replacement: {err}"
-        );
-    }
-
-    #[test]
-    fn build_soc_target() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("target_soc".to_string(), 0.7);
-        values.insert("min_soc".to_string(), 0.2);
-        values.insert("max_soc".to_string(), 0.9);
-        let sig = build_control_signal("SOCTarget", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::SOCTarget {
-                target_soc: 0.7,
-                min_soc: Some(0.2),
-                max_soc: Some(0.9),
-            }
-        );
-    }
-
-    #[test]
-    fn build_soc_target_alias_soc() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("soc".to_string(), 0.5);
-        let sig = build_control_signal("SOCTarget", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::SOCTarget {
-                target_soc: 0.5,
-                min_soc: None,
-                max_soc: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_load_fraction() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("load_fraction".to_string(), 0.8);
-        let sig = build_control_signal("LoadFraction", &values).unwrap();
-        assert_eq!(sig, ControlSignal::LoadFraction { fraction: 0.8 });
-    }
-
-    #[test]
-    fn build_duty_cycle() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("on_fraction".to_string(), 0.5);
-        values.insert("period_s".to_string(), 900.0);
-        let sig = build_control_signal("DutyCycle", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::DutyCycle {
-                on_fraction: 0.5,
-                period_s: Some(900.0),
-                component: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_humidity_setpoint() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("target_rh".to_string(), 0.45);
-        let sig = build_control_signal("HumiditySetpoint", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::HumiditySetpoint {
-                target_rh: 0.45,
-                min_rh: None,
-                max_rh: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_grid_connect_threshold() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("connected".to_string(), 0.7);
-        let sig = build_control_signal("GridConnect", &values).unwrap();
-        assert_eq!(sig, ControlSignal::GridConnect { connected: true });
-
-        let mut values = HashMap::new();
-        values.insert("connected".to_string(), 0.3);
-        let sig = build_control_signal("GridConnect", &values).unwrap();
-        assert_eq!(sig, ControlSignal::GridConnect { connected: false });
-    }
-
-    #[test]
-    fn build_self_consumption() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("enabled".to_string(), 0.9);
-        values.insert("solar_only_charging".to_string(), 0.1);
-        let sig = build_control_signal("SelfConsumption", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::SelfConsumption {
-                enabled: true,
-                solar_only_charging: false,
-            }
-        );
-    }
-
-    #[test]
-    fn build_unknown_signal_type_errors() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let values = HashMap::new();
-        let err = build_control_signal("UnknownSignal", &values).unwrap_err();
-        assert!(
-            err.contains("unsupported signal type"),
-            "error should mention unsupported signal type, got: {err}"
-        );
-    }
-
-    #[test]
-    fn map_single_equipment_thermal_action() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![21.0, 26.0];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        assert_eq!(signals.len(), 1);
-        assert_eq!(signals[0].0, "HVAC");
-        assert_eq!(
-            signals[0].1,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(21.0),
-                cooling_setpoint_c: Some(26.0),
-                deadband_c: None,
-            }
-        );
-    }
-
-    #[test]
-    fn map_action_clips_to_bounds() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![-100.0, 200.0];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        assert_eq!(
-            signals[0].1,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(-50.0),
-                cooling_setpoint_c: Some(80.0),
-                deadband_c: None,
-            }
-        );
-    }
-
-    #[test]
-    fn map_empty_action_is_noop() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action: Vec<f64> = vec![];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(err.contains("must match action_layout length"));
-    }
-
-    #[test]
-    fn map_multi_equipment_action() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![
-            ("HVAC".to_string(), "heat_c".to_string()),
-            ("Battery".to_string(), "active_power_w".to_string()),
-        ];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("HVAC".to_string(), "ThermalSetpoint".to_string());
-        sig_map.insert("Battery".to_string(), "PowerSetpoint".to_string());
-        let action = vec![22.0, -1500.0];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        assert_eq!(signals.len(), 2);
-        let hvac_sig = signals.iter().find(|(eq, _)| eq == "HVAC").unwrap();
-        assert_eq!(
-            hvac_sig.1,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(22.0),
-                cooling_setpoint_c: None,
-                deadband_c: None,
-            }
-        );
-        let batt_sig = signals.iter().find(|(eq, _)| eq == "Battery").unwrap();
-        assert_eq!(
-            batt_sig.1,
-            ControlSignal::PowerSetpoint {
-                active_power_w: -1500.0,
-                reactive_power_var: None,
-                min_soc: None,
-                max_soc: None,
-            }
-        );
-    }
-
-    #[test]
-    fn map_action_dimension_mismatch_errors() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![21.0];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(err.contains("must match action_layout length"));
-    }
-
-    #[test]
-    fn map_missing_signal_type_errors() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![("UnknownEquip".to_string(), "fraction".to_string())];
-        let sig_map = HashMap::new();
-        let action = vec![0.5];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(err.contains("no signal type mapping"));
-    }
-
-    #[test]
-    fn build_thermal_setpoint_with_setpoint_c_alias() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("setpoint_c".to_string(), 22.0);
-        let sig = build_control_signal("ThermalSetpoint", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(22.0),
-                cooling_setpoint_c: None,
-                deadband_c: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_thermal_setpoint_case_insensitive_keys() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("Heating_Setpoint_C".to_string(), 20.0);
-        values.insert("Cooling_Setpoint_C".to_string(), 24.0);
-        let sig = build_control_signal("ThermalSetpoint", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(20.0),
-                cooling_setpoint_c: Some(24.0),
-                deadband_c: None,
-            }
-        );
-    }
-
-    #[test]
-    fn build_grid_connect_exactly_at_threshold() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut values = HashMap::new();
-        values.insert("connected".to_string(), 0.5);
-        let sig = build_control_signal("GridConnect", &values).unwrap();
-        assert_eq!(sig, ControlSignal::GridConnect { connected: true });
-    }
-
-    #[test]
-    fn build_self_consumption_defaults_to_false() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let values: HashMap<String, f64> = HashMap::new();
-        let sig = build_control_signal("SelfConsumption", &values).unwrap();
-        assert_eq!(
-            sig,
-            ControlSignal::SelfConsumption {
-                enabled: false,
-                solar_only_charging: false,
-            }
-        );
-    }
-
-    #[test]
-    fn map_soctarget_full_layout() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![
-            ("EV".to_string(), "target_soc".to_string()),
-            ("EV".to_string(), "min_soc".to_string()),
-            ("EV".to_string(), "max_soc".to_string()),
-        ];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("EV".to_string(), "SOCTarget".to_string());
-        let action = vec![0.8, 0.1, 0.95];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        assert_eq!(signals.len(), 1);
-        assert_eq!(
-            signals[0].1,
-            ControlSignal::SOCTarget {
-                target_soc: 0.8,
-                min_soc: Some(0.1),
-                max_soc: Some(0.95),
-            }
-        );
-    }
-
-    #[test]
-    fn map_dutycycle_full_layout() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![
-            ("HPWH".to_string(), "on_fraction".to_string()),
-            ("HPWH".to_string(), "period_s".to_string()),
-        ];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("HPWH".to_string(), "DutyCycle".to_string());
-        let action = vec![0.6, 600.0];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        assert_eq!(signals.len(), 1);
-        assert_eq!(
-            signals[0].1,
-            ControlSignal::DutyCycle {
-                on_fraction: 0.6,
-                period_s: Some(600.0),
-                component: None,
-            }
-        );
-    }
-
-    #[test]
-    fn map_humidity_setpoint_layout() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![("Dehumidifier".to_string(), "target_rh".to_string())];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("Dehumidifier".to_string(), "HumiditySetpoint".to_string());
-        let action = vec![0.5];
-        let (signals, _clamped_count) =
-            map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap();
-        assert_eq!(
-            signals[0].1,
-            ControlSignal::HumiditySetpoint {
-                target_rh: 0.5,
-                min_rh: None,
-                max_rh: None,
-            }
-        );
-    }
-
-    #[test]
-    fn map_action_rejects_nan() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![21.0, f64::NAN];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(err.contains("not finite"));
-    }
-
-    #[test]
-    fn map_action_rejects_infinity() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![f64::INFINITY, 26.0];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(err.contains("not finite"));
-    }
-
-    #[test]
-    fn map_action_rejects_negative_infinity() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (layout, sig_map) = therm_layout();
-        let action = vec![21.0, f64::NEG_INFINITY];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(err.contains("not finite"));
-    }
-
-    #[test]
-    fn map_action_rejects_duplicate_fields_per_equipment() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![
-            ("HVAC".to_string(), "heat_c".to_string()),
-            ("HVAC".to_string(), "heat_c".to_string()),
-        ];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("HVAC".to_string(), "ThermalSetpoint".to_string());
-        let action = vec![21.0, 22.0];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(
-            err.contains("duplicate action layout entries"),
-            "error should mention duplicate entries, got: {err}"
-        );
-    }
-
-    #[test]
-    fn map_action_rejects_nan_in_multi_equipment() {
-        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let layout = vec![
-            ("HVAC".to_string(), "heat_c".to_string()),
-            ("Battery".to_string(), "active_power_w".to_string()),
-        ];
-        let mut sig_map = HashMap::new();
-        sig_map.insert("HVAC".to_string(), "ThermalSetpoint".to_string());
-        sig_map.insert("Battery".to_string(), "PowerSetpoint".to_string());
-        let action = vec![22.0, f64::NAN];
-        let err = map_action_to_signals(&action, &layout, &sig_map, &bounds(&layout)).unwrap_err();
-        assert!(
-            err.contains("not finite"),
-            "error should mention not finite, got: {err}"
+            reference, planned[0].0,
+            "the serial reference's observations match the planned path's"
         );
     }
 

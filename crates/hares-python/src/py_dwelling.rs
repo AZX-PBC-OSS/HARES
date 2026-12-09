@@ -73,19 +73,19 @@ pub(crate) static TEST_BUILD_COUNT: std::sync::atomic::AtomicUsize =
 pub(crate) static TEST_COUNT_EXCLUSIVITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Test-only fault switch for the batch step-failure classification: the
-/// message returned as a NON-fatal step failure by every
-/// [`PyDwelling::step_core_string`] call while set. `None` faults nothing.
-/// Lives in `hares-python` (the crate under test), never in `hares-core`'s
-/// `step`: `cfg(test)` is set only for the crate under test.
+/// message returned as a NON-fatal step failure by every detached batch
+/// step while set. `None` faults nothing. Lives in `hares-python` (the
+/// crate under test), never in `hares-core`'s `step`: `cfg(test)` is set
+/// only for the crate under test.
 #[cfg(test)]
 pub(crate) static TEST_STEP_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Test-only fault switch for the batch's panic classification: every
-/// [`PyDwelling::step_core_string`] call panics while its lock is held
-/// when set, so the mutex genuinely poisons and `batch_step_py`'s panic
-/// branch runs against a poisoned lock. `false` panics nobody. Lives in
-/// `hares-python` (the crate under test), never in `hares-core`'s `step`:
-/// `cfg(test)` is set only for the crate under test.
+/// detached batch step panics while its lock is held when set, so the
+/// mutex genuinely poisons and the batch's panic branch runs against a
+/// poisoned lock. `false` panics nobody. Lives in `hares-python` (the
+/// crate under test), never in `hares-core`'s `step`: `cfg(test)` is set
+/// only for the crate under test.
 #[cfg(test)]
 pub(crate) static TEST_STEP_PANIC: AtomicBool = AtomicBool::new(false);
 
@@ -2163,8 +2163,11 @@ impl PyDwelling {
             unsafe_code,
             reason = "the buffer is writable and C-contiguous and holds the plan's field count; the PyBuffer keeps the export alive for the synchronous write"
         )]
-        let out_slice =
-            unsafe { slice::from_raw_parts_mut(buffer.buf_ptr().cast::<f64>(), plan.plan.len()) };
+        let out_slice = if plan.plan.is_empty() {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(buffer.buf_ptr().cast::<f64>(), plan.plan.len()) }
+        };
         let dwelling = self.acquire()?;
         dwelling
             .observe_into(&plan.plan, out_slice)
@@ -2786,7 +2789,7 @@ impl PyDwelling {
 
     /// Acquire the dwelling mutex after checking the poisoned flag.
     /// Returns `FatalDwellingError` if the dwelling is in a fatal error state.
-    fn acquire(&self) -> PyResult<MutexGuard<'_, Dwelling>> {
+    pub(crate) fn acquire(&self) -> PyResult<MutexGuard<'_, Dwelling>> {
         if crate::py_callback::delivery_in_progress() {
             return Err(reentry_refusal());
         }
@@ -2866,58 +2869,22 @@ impl PyDwelling {
         }
     }
 
-    /// String-error variant for use in GIL-free Rayon contexts
-    /// (e.g. [`batch_step_py`]) where `HaresError` cannot cross thread boundaries
-    /// as a `PyErr`.
-    ///
-    /// Routes through [`acquire_string`], so a fatal (poisoned) failure carries
-    /// `fatal: true` as data, and [`batch_step_py`] distinguishes permanent from
-    /// transient failures by that field. A [`step`] error is transient: the
-    /// single-step path maps it through `map_run_error`, never
-    /// `FatalDwellingError`, while the dwelling's poisoned flag is unset.
-    pub(crate) fn step_core_string(&self) -> Result<hares_core::StepResult, StepFailure> {
-        #[cfg(test)]
-        if let Some(msg) = TEST_STEP_FAILURE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            return Err(StepFailure { msg, fatal: false });
-        }
-        if !self.initialized {
-            return Err(StepFailure {
-                msg: "PyDwelling.step() called before initialize(). Call dwelling.initialize() \
-                      first."
-                    .to_string(),
-                fatal: false,
-            });
-        }
-        let mut dwelling = self.acquire_string()?;
-        #[cfg(test)]
-        if TEST_STEP_PANIC.load(Ordering::SeqCst) {
-            // The guard is the dwelling's own MutexGuard: unwinding this
-            // panic poisons the lock, the state the batch's panic branch
-            // reads.
-            panic!("injected step panic while the dwelling's lock is held");
-        }
-        dwelling.step().map_err(|e| StepFailure {
-            msg: e.to_string(),
-            fatal: false,
-        })
-    }
-
     /// The deadband range of the named equipment's thermostat class, or
     /// `None` when it takes no band.
     pub(crate) fn band_range_of(&self, name: &str) -> Result<Option<(f64, f64)>, String> {
         let dwelling = self.acquire_string().map_err(|failure| failure.msg)?;
-        let eq = dwelling
-            .equipment()
-            .iter()
-            .find(|e| e.descriptor().name == name)
-            .ok_or_else(|| format!("equipment '{name}' not found"))?;
-        Ok(eq
-            .thermostat_band_class()
-            .map(hares_types::ThermostatBandClass::range_c))
+        dwelling.band_range_of(name).map_err(|err| match err {
+            // Preserve the bare "equipment '<name>' not found" the public
+            // `thermostat_band_range` has always raised.
+            HaresError::Equipment(message) => message,
+            other => other.to_string(),
+        })
+    }
+
+    /// Whether the dwelling was initialized: the batch's step body refuses a
+    /// step before `initialize()` with the single-step path's own message.
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.initialized
     }
 
     /// Build, initialize, and apply the configured LUTs of a battery. The
@@ -4325,70 +4292,6 @@ mod tests {
             err.msg.starts_with(FATAL_DWELLING_PREFIX),
             "the sentinel text stays in the fatal message for its readers"
         );
-    }
-
-    /// Mock mirroring the `step_core_string` → `acquire_string` chain.
-    struct StepGuard {
-        lock: Mutex<i32>,
-        poisoned: AtomicBool,
-    }
-
-    impl StepGuard {
-        fn new() -> Self {
-            Self {
-                lock: Mutex::new(0),
-                poisoned: AtomicBool::new(false),
-            }
-        }
-
-        fn acquire_string(&self) -> Result<MutexGuard<'_, i32>, StepFailure> {
-            if self.poisoned.load(Ordering::Acquire) {
-                return Err(StepFailure {
-                    msg: format!("{}fatal: state corruption", FATAL_DWELLING_PREFIX),
-                    fatal: true,
-                });
-            }
-            self.lock.lock().map_err(|_| StepFailure {
-                msg: "acquire failed".to_string(),
-                fatal: true,
-            })
-        }
-
-        fn mark_poisoned(&self) {
-            self.poisoned.store(true, Ordering::SeqCst);
-        }
-
-        /// Mirrors `PyDwelling::step_core_string`: locks via `acquire_string`,
-        /// then performs a step. Fatal errors carry `fatal: true` as data.
-        fn step_core_string(&self) -> Result<i32, StepFailure> {
-            let _guard = self.acquire_string()?;
-            Ok(42)
-        }
-    }
-
-    #[test]
-    fn step_core_string_propagates_the_fatal_flag_when_poisoned() {
-        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let guard = StepGuard::new();
-        guard.mark_poisoned();
-        let err = guard.step_core_string().unwrap_err();
-        assert!(
-            err.fatal,
-            "step_core_string must propagate the fatal flag from acquire_string \
-             so batch_step_py can distinguish permanent from transient failures"
-        );
-    }
-
-    #[test]
-    fn step_core_string_succeeds_when_not_poisoned() {
-        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let guard = StepGuard::new();
-        let result = guard.step_core_string();
-        assert_eq!(result.unwrap(), 42);
     }
 
     fn make_valid_solar_dict<'py>(py: Python<'py>) -> Bound<'py, PyDict> {

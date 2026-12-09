@@ -1,4 +1,5 @@
-"""Tests for the Rust ``batch_step`` RL entrypoint (py_gym.rs).
+"""Tests for the Rust RL batch entrypoints (py_gym.rs): legacy ``batch_step``
+and the precompiled ``ActionPlan`` + ``batch_step_with_plan``.
 
 Lives outside test_gym_env.py because ``batch_step`` needs neither numpy nor
 gymnasium — these tests must run even where those optional deps are absent.
@@ -187,6 +188,25 @@ def test_batch_step_with_no_actions_steps_every_dwelling():
         [dwelling], None, [_plan(dwelling)], [], {}, [], _zero_buffer(1, len(_OBS_FIELDS))
     )
     assert len(results) == 1
+
+
+def test_legacy_batch_step_keeps_duplicate_dwelling_compatibility():
+    from hares._hares import batch_step
+
+    dwelling = make_dwelling(duration_s=600)
+    results = batch_step(
+        [dwelling, dwelling],
+        None,
+        [_plan(dwelling), _plan(dwelling)],
+        [],
+        {},
+        [],
+        _zero_buffer(2, len(_OBS_FIELDS)),
+        False,
+    )
+
+    assert len(results) == 2
+    assert dwelling.telemetry().timestep_index == 2
 
 
 def test_a_failed_row_carries_the_last_observation():
@@ -450,3 +470,378 @@ def test_batch_step_zone_keys_cache_on_a_two_zone_batch():
         "the batch row's step dict is the single-step dict's own bytes, "
         "zone keys and values included"
     )
+
+
+# ---------------------------------------------------------------------------
+# The planned path: ActionPlan + batch_step_with_plan
+# ---------------------------------------------------------------------------
+
+_HEATING_LAYOUT = [("Gas Furnace", "heat_c")]
+_THERMAL_SIGNAL_TYPES = {"Gas Furnace": "ThermalSetpoint"}
+
+
+def _heating_plan():
+    from hares._hares import ActionPlan
+
+    return ActionPlan(_HEATING_LAYOUT, _THERMAL_SIGNAL_TYPES, _SETPOINT_BOUNDS)
+
+
+def _run_batch(stepper, actions, include_step_dict=True, **kwargs):
+    """Run one batch on two fresh, identically seeded homes and return the
+    observation bytes and the row reprs, so two paths compare bitwise."""
+    dwellings = [make_dwelling(duration_s=600, seed=index) for index in range(2)]
+    buffer = _zero_buffer(2, len(_OBS_FIELDS))
+    plans = [_plan(dwelling) for dwelling in dwellings]
+    rows = stepper(
+        dwellings,
+        actions,
+        plans,
+        **kwargs,
+        obs_out=buffer,
+        include_step_dict=include_step_dict,
+    )
+    return bytes(buffer), [repr(row) for row in rows]
+
+
+def test_action_plan_is_exported_and_exposes_its_layout():
+    import hares
+    from hares._hares import ActionPlan, batch_step_with_plan
+
+    assert hares.ActionPlan is ActionPlan
+    assert hares.batch_step_with_plan is batch_step_with_plan
+    plan = _heating_plan()
+    assert plan.n_actions == 1
+    assert plan.layout == _HEATING_LAYOUT
+    assert repr(plan) == "ActionPlan(n_actions=1)"
+
+
+def test_action_plan_is_immutable_and_copies_its_layout():
+    plan = _heating_plan()
+
+    returned_layout = plan.layout
+    returned_layout[0] = ("Other", "cool_c")
+
+    assert plan.layout == _HEATING_LAYOUT
+    with pytest.raises(AttributeError):
+        plan.n_actions = 2  # pyright: ignore[reportAttributeAccessIssue]  # verify read-only runtime contract
+
+
+def test_action_plan_rejects_a_case_variant_duplicate_field():
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match="duplicate action layout entries"):
+        ActionPlan(
+            [("Gas Furnace", "heat_c"), ("Gas Furnace", "HEAT_C")],
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS * 2,
+        )
+
+
+def test_action_plan_rejects_a_deadband_without_a_setpoint():
+    from hares._hares import ActionPlan
+
+    with pytest.raises(ValueError, match="names no setpoint"):
+        ActionPlan(
+            [("Gas Furnace", "deadband_c")],
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS,
+        )
+
+
+def test_batch_step_with_plan_matches_the_legacy_path_bitwise():
+    from hares._hares import batch_step, batch_step_with_plan
+
+    actions = array("d", [21.0, 23.0])
+    legacy = _run_batch(
+        batch_step,
+        actions,
+        action_layout=_HEATING_LAYOUT,
+        signal_type_by_equipment=_THERMAL_SIGNAL_TYPES,
+        action_bounds=_SETPOINT_BOUNDS,
+    )
+    planned = _run_batch(batch_step_with_plan, actions, plan=_heating_plan())
+    assert planned == legacy, (
+        "the planned path's observations and rows are the legacy path's own"
+    )
+
+
+def test_batch_step_with_plan_refuses_duplicate_dwelling_handles():
+    from hares._hares import batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    buffer = array("d", [41.0]) * (2 * len(_OBS_FIELDS))
+    before = bytes(buffer)
+    with pytest.raises(ValueError, match="unique dwelling handles"):
+        batch_step_with_plan(
+            [dwelling, dwelling],
+            array("d", [21.0, 21.0]),
+            [_plan(dwelling), _plan(dwelling)],
+            _heating_plan(),
+            buffer,
+            False,
+        )
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+def test_batch_step_with_plan_refuses_a_clamped_action_limit():
+    from hares import HealthPolicy, SimulationConfig
+    from hares._hares import batch_step_with_plan
+
+    config = SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=600,
+        time_res=60,
+        health_policy=HealthPolicy(max_clamped_actions=1),
+    )
+    dwelling = make_dwelling(duration_s=600, sim_config=config)
+    buffer = array("d", [41.0]) * len(_OBS_FIELDS)
+    before = bytes(buffer)
+    with pytest.raises(ValueError, match="max_clamped_actions"):
+        batch_step_with_plan(
+            [dwelling],
+            array("d", [21.0]),
+            [_plan(dwelling)],
+            _heating_plan(),
+            buffer,
+            False,
+        )
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+def test_batch_step_with_plan_refuses_a_missing_unit_before_any_step():
+    from hares._hares import batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    plan = _heating_plan()
+    dwelling.remove_equipment("Gas Furnace")
+    buffer = array("d", [41.0]) * len(_OBS_FIELDS)
+    before = bytes(buffer)
+    with pytest.raises(ValueError, match="not found"):
+        batch_step_with_plan(
+            [dwelling],
+            array("d", [21.0]),
+            [_plan(dwelling)],
+            plan,
+            buffer,
+            False,
+        )
+    assert bytes(buffer) == before
+    assert dwelling.telemetry().timestep_index == 0, (
+        "a refused row steps no dwelling"
+    )
+
+
+def test_batch_step_with_plan_reports_the_lowest_index_error_first():
+    from hares._hares import batch_step_with_plan
+
+    missing = make_dwelling(duration_s=600)
+    missing.remove_equipment("Gas Furnace")
+    nan_row = make_dwelling(duration_s=600)
+    buffer = array("d", [41.0]) * (2 * len(_OBS_FIELDS))
+    before = bytes(buffer)
+    with pytest.raises(ValueError, match="not found") as excinfo:
+        batch_step_with_plan(
+            [missing, nan_row],
+            array("d", [21.0, float("nan")]),
+            [_plan(missing), _plan(nan_row)],
+            _heating_plan(),
+            buffer,
+            False,
+        )
+    assert "not finite" not in str(excinfo.value), (
+        "environment 0's missing target wins over environment 1's NaN"
+    )
+    assert bytes(buffer) == before
+    assert missing.telemetry().timestep_index == 0
+    assert nan_row.telemetry().timestep_index == 0
+
+
+def test_batch_step_with_plan_without_step_dict_matches_legacy_over_repeated_steps():
+    from hares._hares import batch_step, batch_step_with_plan
+
+    legacy_dwellings = [make_dwelling(duration_s=600, seed=index) for index in range(2)]
+    planned_dwellings = [make_dwelling(duration_s=600, seed=index) for index in range(2)]
+    legacy_buffer = _zero_buffer(2, len(_OBS_FIELDS))
+    planned_buffer = _zero_buffer(2, len(_OBS_FIELDS))
+    legacy_plans = [_plan(dwelling) for dwelling in legacy_dwellings]
+    planned_plans = [_plan(dwelling) for dwelling in planned_dwellings]
+    action_plan = _heating_plan()
+
+    for actions in (array("d", [21.0, 23.0]), array("d", [100.0, 22.0])):
+        legacy_rows = batch_step(
+            legacy_dwellings,
+            actions,
+            legacy_plans,
+            _HEATING_LAYOUT,
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS,
+            legacy_buffer,
+            False,
+        )
+        planned_rows = batch_step_with_plan(
+            planned_dwellings,
+            actions,
+            planned_plans,
+            action_plan,
+            planned_buffer,
+            False,
+        )
+
+        assert bytes(planned_buffer) == bytes(legacy_buffer)
+        assert [repr(row) for row in planned_rows] == [repr(row) for row in legacy_rows]
+        assert all("step" not in row for row in planned_rows)
+
+
+@pytest.mark.parametrize("empty_action_buffer", [False, True], ids=["none", "zero-width"])
+def test_batch_step_with_plan_no_action_forms_match_legacy(empty_action_buffer):
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    legacy_dwelling = make_dwelling(duration_s=600)
+    planned_dwelling = make_dwelling(duration_s=600)
+    actions = array("d") if empty_action_buffer else None
+    layout = [] if empty_action_buffer else _HEATING_LAYOUT
+    signal_types = {} if empty_action_buffer else _THERMAL_SIGNAL_TYPES
+    bounds = [] if empty_action_buffer else _SETPOINT_BOUNDS
+    action_plan = (
+        ActionPlan([], {}, []) if empty_action_buffer else _heating_plan()
+    )
+    legacy_buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    planned_buffer = _zero_buffer(1, len(_OBS_FIELDS))
+
+    legacy_rows = batch_step(
+        [legacy_dwelling],
+        actions,
+        [_plan(legacy_dwelling)],
+        layout,
+        signal_types,
+        bounds,
+        legacy_buffer,
+        False,
+    )
+    planned_rows = batch_step_with_plan(
+        [planned_dwelling],
+        actions,
+        [_plan(planned_dwelling)],
+        action_plan,
+        planned_buffer,
+        False,
+    )
+
+    assert bytes(planned_buffer) == bytes(legacy_buffer)
+    assert [repr(row) for row in planned_rows] == [repr(row) for row in legacy_rows]
+    assert planned_dwelling.telemetry().timestep_index == 1
+
+
+def test_empty_action_and_observation_buffers_are_supported():
+    """Zero-width buffers are valid buffer-protocol inputs, including an
+    empty observation plan, without constructing a raw slice from a null buffer pointer."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    legacy_dwelling = make_dwelling(duration_s=600)
+    planned_dwelling = make_dwelling(duration_s=600)
+    legacy_rows = batch_step(
+        [legacy_dwelling],
+        array("d"),
+        [_plan(legacy_dwelling, [])],
+        [],
+        {},
+        [],
+        array("d"),
+        False,
+    )
+    planned_rows = batch_step_with_plan(
+        [planned_dwelling],
+        array("d"),
+        [_plan(planned_dwelling, [])],
+        ActionPlan([], {}, []),
+        array("d"),
+        False,
+    )
+    planned_dwelling.observe_into(_plan(planned_dwelling, []), array("d"))
+
+    assert len(legacy_rows) == len(planned_rows) == 1
+    assert legacy_dwelling.telemetry().timestep_index == 1
+    assert planned_dwelling.telemetry().timestep_index == 1
+
+
+def test_batch_step_with_plan_failed_step_keeps_the_last_observation_without_step_dict():
+    from hares._hares import batch_step_with_plan
+
+    short, living = make_dwelling(duration_s=120), make_dwelling(duration_s=600)
+    dwellings = [short, living]
+    plans = [_plan(short), _plan(living)]
+    action_plan = _heating_plan()
+    buffer = _zero_buffer(2, len(_OBS_FIELDS))
+
+    for _ in range(2):
+        rows = batch_step_with_plan(
+            dwellings,
+            array("d", [21.0, 21.0]),
+            plans,
+            action_plan,
+            buffer,
+            False,
+        )
+        assert all(row["terminated"] is False for row in rows)
+    last_observation = bytes(buffer)
+
+    failed, ok = batch_step_with_plan(
+        dwellings,
+        array("d", [21.0, 21.0]),
+        plans,
+        action_plan,
+        buffer,
+        False,
+    )
+
+    assert failed["terminated"] is True
+    assert "step" not in failed
+    assert ok["terminated"] is False
+    assert bytes(buffer[: len(_OBS_FIELDS)]) == last_observation[: 8 * len(_OBS_FIELDS)]
+
+
+def test_batch_step_with_plan_records_the_clamp_count_on_health():
+    from hares._hares import batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    buffer = _zero_buffer(1, len(_OBS_FIELDS))
+    batch_step_with_plan(
+        [dwelling],
+        array("d", [100.0]),
+        [_plan(dwelling)],
+        _heating_plan(),
+        buffer,
+        False,
+    )
+    assert dwelling.health().clamped_actions == 1, (
+        "the planned path records the clamped value on the acting dwelling"
+    )
+
+
+def test_batch_step_keeps_the_health_policy_exception_for_a_clamp_limit():
+    """The legacy batch apply records the clamp count through the same
+    health-policy mapping the single-dwelling path uses, so a crossing raises
+    HaresHealthPolicyError, not a bare ValueError."""
+    from hares import HealthPolicy, SimulationConfig
+    from hares._hares import HaresHealthPolicyError, batch_step
+
+    config = SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=600,
+        time_res=60,
+        health_policy=HealthPolicy(max_clamped_actions=0),
+    )
+    dwelling = make_dwelling(duration_s=600, sim_config=config)
+    with pytest.raises(HaresHealthPolicyError):
+        batch_step(
+            [dwelling],
+            array("d", [100.0]),
+            [_plan(dwelling)],
+            _HEATING_LAYOUT,
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS,
+            _zero_buffer(1, len(_OBS_FIELDS)),
+            False,
+        )

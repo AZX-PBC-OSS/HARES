@@ -3641,6 +3641,23 @@ impl Dwelling {
             .validate_signal(signal)
     }
 
+    /// The `(low, high)` band range in °C the named equipment's thermostat
+    /// class holds a `deadband_c` signal to, or `None` when it takes no band.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when no equipment has the name.
+    pub fn band_range_of(&self, name: &str) -> Result<Option<(f64, f64)>> {
+        let equipment = self
+            .equipment
+            .iter()
+            .find(|e| e.descriptor().name == name)
+            .ok_or_else(|| HaresError::Equipment(format!("equipment '{name}' not found")))?;
+        Ok(equipment
+            .thermostat_band_class()
+            .map(hares_types::ThermostatBandClass::range_c))
+    }
+
     /// Validates a control signal against the named equipment's current state
     /// and queues it on success.
     ///
@@ -3664,21 +3681,42 @@ impl Dwelling {
         signal: ControlSignal,
         priority: Option<PriorityTier>,
     ) -> Result<()> {
+        self.apply_control_validated_arc(Arc::from(name), signal, priority)
+    }
+
+    /// [`Self::apply_control_validated`] taking an already-shared target name,
+    /// so a caller that has resolved the name once (a compiled action plan)
+    /// dispatches without re-allocating it per signal.
+    ///
+    /// The checks, the derived priority, the elevated-priority warning and the
+    /// queued request are identical to the `&str` form, which delegates here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_control_validated`].
+    pub fn apply_control_validated_arc(
+        &mut self,
+        name: Arc<str>,
+        signal: ControlSignal,
+        priority: Option<PriorityTier>,
+    ) -> Result<()> {
         let is_immediate = signal.is_immediate_state_update();
         if is_immediate {
             let eq = self
                 .equipment
                 .iter_mut()
-                .find(|e| e.descriptor().name == name)
-                .ok_or_else(|| HaresError::Equipment(format!("equipment '{name}' not found")))?;
+                .find(|e| e.descriptor().name == name.as_ref())
+                .ok_or_else(|| {
+                    HaresError::Equipment(format!("equipment '{}' not found", name.as_ref()))
+                })?;
             eq.apply_control(&signal)?;
         } else {
-            self.check_control(name, &signal)?;
+            self.check_control(name.as_ref(), &signal)?;
         }
         let priority = priority.unwrap_or_else(|| PriorityTier::from(&signal));
         if matches!(priority, PriorityTier::Safety | PriorityTier::Grid) {
             tracing::warn!(
-                equipment = name,
+                equipment = name.as_ref(),
                 priority_tier = ?priority,
                 signal = ?signal,
                 "Control signal with elevated priority received via non-actor path; \
@@ -3686,7 +3724,7 @@ impl Dwelling {
             );
         }
         self.control_dispatcher.queue(DispatchRequest {
-            target: DispatchTarget::ByName(Arc::from(name)),
+            target: DispatchTarget::ByName(name),
             signal,
             priority,
         });
@@ -9739,6 +9777,45 @@ occupancy = 1.0
         assert_eq!(
             equipment[1].telemetry().get(tk::LAST_POWER_KW),
             Some(2000.0)
+        );
+    }
+
+    /// `apply_control_validated_arc` derives the tier from the signal when no
+    /// priority is given, so a `PowerLimit` queues at `Grid` exactly as the
+    /// `&str` form did before it delegated here.
+    #[test]
+    fn apply_control_validated_arc_derives_the_grid_tier_for_a_power_limit() {
+        let mut dwelling = bestest_dwelling();
+        let mut equipment = TestEquipment::new("LoadA", ControlCapabilities::POWER_LIMIT);
+        equipment
+            .init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init LoadA");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(equipment)]);
+
+        dwelling
+            .apply_control_validated_arc(
+                Arc::from("LoadA"),
+                ControlSignal::PowerLimit {
+                    max_power_w: 1000.0,
+                    ramp_rate_w_per_s: None,
+                },
+                None,
+            )
+            .expect("the power limit is accepted");
+
+        let mut warnings = WarningLog::new();
+        let mut tiers = Vec::new();
+        dwelling.control_dispatcher.begin_step();
+        dwelling.control_dispatcher.drain_tiers(
+            &mut dwelling.equipment,
+            &mut warnings,
+            &mut RejectionGate::new(0, None),
+            |request, _, _, _| tiers.push(request.priority),
+        );
+        assert_eq!(
+            tiers,
+            vec![PriorityTier::Grid],
+            "a PowerLimit with no explicit priority derives the Grid tier"
         );
     }
 

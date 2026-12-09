@@ -7,6 +7,7 @@ from hares.simulation_plan import SimulationPlan, SimulationSegment
 from ._hares import (
     EV,
     PV,
+    ActionPlan,
     Actor,
     AirConditioner,
     Alignment,
@@ -124,6 +125,7 @@ from ._hares import (
     WeatherTimeSeries,
     __version__,
     batch_step,
+    batch_step_with_plan,
     build_info,
     compute_annual_diffuse_fraction,
     compute_usable_area,
@@ -150,6 +152,7 @@ __all__ = [
     "PV",
     "ASHPCooler",
     "ASHPHeater",
+    "ActionPlan",
     # Actor system
     "Actor",
     "AirConditioner",
@@ -281,6 +284,7 @@ __all__ = [
     "__version__",
     # Gym / RL
     "batch_step",
+    "batch_step_with_plan",
     "build_info",
     # Standalone PV functions
     "compute_annual_diffuse_fraction",

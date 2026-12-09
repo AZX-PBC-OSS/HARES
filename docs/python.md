@@ -349,6 +349,19 @@ themselves under `"warnings"`, only when the count is non-zero), and a
 failed step's fatal flag is the dwelling's own state, never its message's
 wording.
 
+The lower-level `ActionPlan` + `batch_step_with_plan` pair is the same
+contract precompiled: `ActionPlan(action_layout,
+signal_type_by_equipment, action_bounds)` validates the layout once
+(duplicate and case-variant duplicate fields, removed action keys, unknown
+signal types, a `deadband_c` column with no setpoint, malformed bounds) and
+`batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
+include_step_dict=False)` steps with two lock acquisitions per environment
+on the Rayon pool and deterministic target order. It is the fast path only
+for a batch whose dwelling handles are unique, none of which configures
+`health_policy.max_clamped_actions`, and none of which is mutated
+concurrently for the duration of the call; legacy `batch_step` remains the
+compatibility path outside those preconditions.
+
 Two resource contracts the batch paths own. `Fleet.simulate` runs its
 homes on a process-wide pool cached per thread count: the first call
 with a given `n_threads` builds the pool, every later call with the

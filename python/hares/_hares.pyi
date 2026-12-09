@@ -3814,6 +3814,30 @@ class CalibrationRun:
 # Gym / RL
 # ---------------------------------------------------------------------------
 
+class ActionPlan:
+    """The frozen RL action plan: the action layout, the per-equipment signal
+    types and the per-column clip bounds compiled once into a sorted, typed
+    mapping from a flat action row to control signals. Compilation validates
+    everything decidable without a dwelling (duplicate and case-variant
+    duplicate fields, removed action keys, unknown signal types, a
+    ``deadband_c`` column with no setpoint, malformed bounds) and raises
+    ``ValueError`` on the first fault. A compiled plan is immutable and can be
+    reused for every step of an episode."""
+
+    def __init__(
+        self,
+        action_layout: list[tuple[str, str]],
+        signal_type_by_equipment: dict[str, str],
+        action_bounds: list[tuple[float, float]],
+    ) -> None: ...
+    @property
+    def n_actions(self) -> int:
+        """The number of action dimensions the plan holds."""
+    @property
+    def layout(self) -> list[tuple[str, str]]:
+        """The ``(equipment, field)`` columns, in layout order."""
+    def __repr__(self) -> str: ...
+
 # batch_step: the actions are a C-contiguous (n_dwellings, action_layout
 # length) float64 buffer protocol view (a numpy array among them), read in
 # place, one row per dwelling, or None to step every dwelling with no
@@ -3840,6 +3864,32 @@ def batch_step(
     action_layout: list[tuple[str, str]],
     signal_type_by_equipment: dict[str, str],
     action_bounds: list[tuple[float, float]],
+    obs_out: Any,
+    include_step_dict: bool = False,
+) -> list[dict[str, Any]]: ...
+
+# batch_step_with_plan: the same result contract as batch_step (the same
+# rows, observations and info) with the action layout, signal mapping and
+# bounds compiled once into an ActionPlan. The step runs with two lock
+# acquisitions per environment (a read-only validation phase, then one
+# execution lock) on the Rayon pool, and dispatches targets in deterministic
+# BTreeMap order.
+#
+# Fast-path preconditions: every dwelling handle is unique (a repeated handle
+# would be stepped twice); no dwelling configures
+# health_policy.max_clamped_actions (the parallel execution cannot report the
+# health-policy violation atomically); and the caller guarantees no other
+# thread mutates a dwelling for the duration of the call. The first two are
+# checked under the GIL and refused with ValueError. Legacy batch_step is the
+# compatibility path outside these preconditions.
+#
+# actions, plans and obs_out follow batch_step exactly; plan must be an
+# ActionPlan compiled from the same layout the caller steps.
+def batch_step_with_plan(
+    dwellings: list[Dwelling],
+    actions: Any | None,
+    plans: list[ObservationPlan],
+    plan: ActionPlan,
     obs_out: Any,
     include_step_dict: bool = False,
 ) -> list[dict[str, Any]]: ...

@@ -13,6 +13,20 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: `ActionPlan` and `batch_step_with_plan` on `hares._hares`
+  (re-exported from `hares`). `ActionPlan` freezes an action layout
+  (`action_layout`, `signal_type_by_equipment`, `action_bounds`), validating
+  duplicate and case-variant duplicate fields, removed action keys, unknown
+  signal types, a `deadband_c` column with no setpoint, and malformed bounds
+  once at construction; `batch_step_with_plan` steps every environment with
+  two lock acquisitions per environment on the Rayon pool and deterministic
+  target order. It raises `ValueError` for duplicate dwelling handles or a
+  dwelling whose `health_policy` sets `max_clamped_actions`; callers must
+  guarantee no concurrent dwelling mutation for the call's duration. Legacy
+  `batch_step` is the compatibility path outside those preconditions.
+  `batch_step` keeps its exact signature and now dispatches targets in sorted
+  (deterministic) order.
+
 - Removed: the `hares_core::environment::SurfaceIrradianceTable` type,
   `EnvironmentManager::shared_surface_irradiance()`, and the unused
   `hares_input::forcing::ForcingRow::solar_zenith_deg` field from the Rust
