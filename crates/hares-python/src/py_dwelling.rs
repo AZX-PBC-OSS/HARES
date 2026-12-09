@@ -2220,7 +2220,9 @@ impl PyDwelling {
 
     pub fn save_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let dwelling = self.acquire()?;
-        let bytes = serde_json::to_vec(&dwelling.save_checkpoint().map_err(to_py_err_display)?)
+        let bytes = dwelling
+            .save_checkpoint()
+            .and_then(|cp| cp.to_json_bytes())
             .map_err(to_py_err_display)?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -2284,7 +2286,9 @@ impl PyDwelling {
 
     pub fn save_checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let dwelling = self.acquire()?;
-        let bytes = serde_json::to_vec(&dwelling.save_checkpoint().map_err(to_py_err_display)?)
+        let bytes = dwelling
+            .save_checkpoint()
+            .and_then(|cp| cp.to_json_bytes())
             .map_err(to_py_err_display)?;
         Ok(PyBytes::new(py, &bytes))
     }

@@ -1,6 +1,6 @@
 //! Regression tests for dispatch ordering and telemetry staging inside a
-//! single timestep. Each test pins an invariant that used to be violated by
-//! the pre-fix ordering (BLOCKER 1/2/3/4 of the dispatch-ordering audit).
+//! single timestep. Each test pins a dispatch-ordering or snapshot-staging
+//! invariant.
 //!
 //! Every scenario is deterministic: no stochastic schedules, no RNG, no
 //! wall-clock or weather sampling of real files. Scenarios build a minimal
@@ -217,7 +217,7 @@ impl Equipment for StubPowerEquipment {
 }
 
 // ---------------------------------------------------------------------------
-// OneShotActor — deterministic actor that emits one DispatchRequest on a
+// OneShotActor: deterministic actor that emits one DispatchRequest on a
 // specified step index. No RNG, no schedules.
 // ---------------------------------------------------------------------------
 
@@ -285,17 +285,16 @@ fn stub_equipment_id(dwelling: &Dwelling, name: &str) -> EquipmentId {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 1: Non-thermal equipment previously stepped BEFORE actor dispatch,
-// so a control emitted by an actor at step N only took effect at step N+1.
-// With the fix, the non-thermal equipment step runs AFTER the actor decide
-// and dispatcher apply phases, so the signal is in effect the same step.
+// Non-thermal equipment steps AFTER actor decide and dispatcher apply so a
+// control signal emitted by an actor at step N takes effect in step N rather
+// than being delayed until step N+1.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn actor_curtailment_applies_same_step_to_nonthermal_equipment() {
     let stub_name = "pv_stub_same_step";
     let base_kw = 5.0;
-    let mut dwelling = build_dwelling("blocker1");
+    let mut dwelling = build_dwelling("same_step_curtailment");
     dwelling
         .add_equipment(Box::new(StubPowerEquipment::new(stub_name, base_kw)))
         .expect("add_equipment must succeed");
@@ -348,16 +347,16 @@ fn actor_curtailment_applies_same_step_to_nonthermal_equipment() {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 2: latest_env.equipment_core must snapshot each equipment's
-// current-step post-step CoreOutput so downstream telemetry consumers see
-// *this* step's value, never the prior step's value.
+// `latest_env.equipment_core` snapshots each equipment's current-step
+// post-step `CoreOutput` so downstream consumers see this step's value rather
+// than the prior step's value.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn equipment_core_reflects_current_step_after_dispatch() {
     let stub_name = "pv_stub_env_core";
     let base_kw = 4.0;
-    let mut dwelling = build_dwelling("blocker2");
+    let mut dwelling = build_dwelling("current_step_core_snapshot");
     dwelling
         .add_equipment(Box::new(StubPowerEquipment::new(stub_name, base_kw)))
         .expect("add_equipment must succeed");
@@ -407,16 +406,16 @@ fn equipment_core_reflects_current_step_after_dispatch() {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 3: latest_env.equipment_telemetry must be populated each step so
-// downstream consumers (Python bindings, actors on the next step) can read
-// per-equipment telemetry. Pre-fix: the map was declared but never written.
+// `latest_env.equipment_telemetry` is populated each step so downstream
+// consumers (Python bindings, actors on the next step) can read per-equipment
+// telemetry.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn equipment_telemetry_populated_for_every_equipment_after_step() {
     let stub_name = "pv_stub_telemetry";
     let base_kw = 3.0;
-    let mut dwelling = build_dwelling("blocker3");
+    let mut dwelling = build_dwelling("step_equipment_telemetry_snapshot");
     dwelling
         .add_equipment(Box::new(StubPowerEquipment::new(stub_name, base_kw)))
         .expect("add_equipment must succeed");
@@ -448,10 +447,10 @@ fn equipment_telemetry_populated_for_every_equipment_after_step() {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 4: Priority inversion across dispatch passes in one step. A Safety
-// signal arriving in the pre-thermal-FSM pass must NOT be overwritten by a
-// lower-tier (Schedule) signal emitted by an actor later in the same step;
-// and vice versa. The dispatcher carries a cross-pass seen-targets ledger.
+// Priority enforcement across dispatch passes in one step: a Safety signal
+// arriving in the pre-thermal-FSM pass must NOT be overwritten by a lower-tier
+// (Schedule) signal emitted by an actor later in the same step, and vice
+// versa. The dispatcher carries a cross-pass seen-targets ledger.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -461,7 +460,7 @@ fn priority_inversion_safety_wins_over_later_low_priority_signal() {
 
     // Scenario A: Safety queued externally (pre-dispatch), Schedule emitted
     // by actor (post-decide). Safety must win -> full curtailment observed.
-    let mut dwelling_a = build_dwelling("blocker4a");
+    let mut dwelling_a = build_dwelling("priority_safety_pre_dispatch");
     dwelling_a
         .add_equipment(Box::new(StubPowerEquipment::new(stub_name, base_kw)))
         .expect("add_equipment must succeed");
@@ -490,7 +489,7 @@ fn priority_inversion_safety_wins_over_later_low_priority_signal() {
 
     // Scenario B: Schedule queued externally, Safety emitted by actor.
     // Safety must still win -> full curtailment.
-    let mut dwelling_b = build_dwelling("blocker4b");
+    let mut dwelling_b = build_dwelling("priority_safety_actor_dispatch");
     dwelling_b
         .add_equipment(Box::new(StubPowerEquipment::new(stub_name, base_kw)))
         .expect("add_equipment must succeed");
@@ -529,7 +528,7 @@ fn priority_inversion_safety_wins_over_later_low_priority_signal() {
 
 #[test]
 fn humidity_solver_telemetry_survives_the_step() {
-    let mut dwelling = build_dwelling("blocker5");
+    let mut dwelling = build_dwelling("humidity_solver_telemetry");
 
     dwelling.step().expect("step must succeed");
 

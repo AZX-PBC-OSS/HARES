@@ -129,7 +129,7 @@ use crate::observer::{
 };
 #[cfg(feature = "observe")]
 use crate::observer_capture;
-use roster::RosterCaches;
+use roster::{RosterCaches, is_live_telemetry_name};
 
 use conversions::{
     apply_humidity_update_to_zones, apply_thermal_update_to_zones, chrono_to_std_duration,
@@ -5185,7 +5185,7 @@ impl Dwelling {
 
     /// Populates `latest_env.equipment_core` and `latest_env.equipment_telemetry`
     /// by snapshotting the current `core_output()` and `telemetry()` from every
-    /// equipment instance.  Called after `load_checkpoint` so that the first
+    /// equipment instance. Called by `restore_building_state` so that the first
     /// post-restore step's actors see committed equipment state rather than an
     /// empty map (which would force fallback paths in SOC-dependent actors like
     /// `EvDriverActor` and `BatteryManagementActor`).
@@ -7528,19 +7528,7 @@ destination = "memory"
         dwelling
             .solver_feedback_actor
             .set_dispatch_targets(compute_equipment_dispatch_targets(&equipment));
-        dwelling.latest_env.equipment_telemetry.retain(|name, _| {
-            name == hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
-                || dwelling
-                    .equipment
-                    .iter()
-                    .any(|eq| eq.descriptor().name == *name)
-        });
-        dwelling.latest_env.equipment_core.retain(|id, _| {
-            dwelling
-                .equipment
-                .iter()
-                .any(|eq| eq.descriptor().id == *id)
-        });
+        dwelling.retain_live_equipment_snapshots();
         for eq in &dwelling.equipment {
             dwelling
                 .latest_env
@@ -21557,7 +21545,7 @@ occupancy = 1.0"#,
     /// identically built dwellings step in lockstep; one reuses one
     /// buffer, one takes a fresh result per step.
     #[test]
-    fn rev_p1_into_matches_byvalue_every_step() {
+    fn step_into_matches_step_by_value_every_step() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let hpxml = root.join("tests/fixtures/hpxml/ochre_samples/base.xml");
         let schedule = root.join("data/examples/BEopt_example_schedule.csv");

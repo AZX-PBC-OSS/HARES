@@ -78,7 +78,7 @@ impl Dwelling {
             }
         }
 
-        Ok(DwellingCheckpoint {
+        let checkpoint = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: self.bldg_id,
             timestep_index: self.clock.current_step(),
@@ -134,7 +134,9 @@ impl Dwelling {
                 island_excess_w: self.island_excess_w,
             },
             warnings: self.warnings.snapshot(),
-        })
+        };
+        checkpoint.validate_telemetry_for_json()?;
+        Ok(checkpoint)
     }
 
     /// Restore simulation state from a checkpoint.
@@ -250,35 +252,16 @@ impl Dwelling {
         self.island_excess_w = cp.electrical.island_excess_w;
         self.warnings.restore(cp.warnings.clone());
 
-        // Populate latest_env.equipment_core and equipment_telemetry from the
-        // restored equipment state so that actors read correct SOC, power flows,
-        // and connection state on the first post-restore step; then overwrite
-        // with the checkpoint's own carried maps: the actor-facing snapshots
-        // the saved run's actors read are the exact state to resume from,
-        // wherever an equipment's rebuilt telemetry differs from its
-        // committed one.
-        self.snapshot_equipment_state();
+        // Restore the checkpoint's actor-facing equipment snapshots directly:
+        // the saved run's actors read these exact maps at save time, which can
+        // differ from rebuilt equipment telemetry whenever an equipment's
+        // committed state diverges from its latest step snapshot. Then filter
+        // against the live roster and reserve capacity so any foreign keys
+        // from a hand-edited checkpoint are dropped once here rather than on
+        // every step.
         self.latest_env.equipment_telemetry = cp.env_equipment_telemetry;
         self.latest_env.equipment_core = cp.env_equipment_core;
-        // The restored maps are the live roster's, filtered once here: the
-        // checkpoint was written by a run of this dwelling (the equipment
-        // identities matched above), but a hand-edited or foreign checkpoint
-        // can carry extra entries, and the step path no longer filters every
-        // step. The reserve gives the next step's snapshot inserts the live
-        // roster's capacity.
-        let live_ids = &self.roster.equipment_ids;
-        self.latest_env
-            .equipment_core
-            .retain(|id, _| live_ids.contains(id));
-        let live_names = &self.equipment_id_by_name;
-        self.latest_env.equipment_telemetry.retain(|name, _| {
-            name == hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
-                || live_names.contains_key(name)
-        });
-        self.latest_env.equipment_core.reserve(self.equipment.len());
-        self.latest_env
-            .equipment_telemetry
-            .reserve(self.equipment.len() + 1);
+        self.retain_live_equipment_snapshots();
         self.restored_from_checkpoint = true;
         self.step_failed.fill(false);
         // The restore replaces all of a run's state, the finished-run latch

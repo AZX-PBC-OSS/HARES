@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use hashbrown::HashTable;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeTupleStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -45,9 +46,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// ([`Telemetry::unregister`], the key set loses the name). A registering
 /// write re-admits a withdrawn registration: on a sealed map the surviving
 /// declaration admits it, and a plain `set` of a withdrawn declared key
-/// latches as unknown until it does. A checkpoint's telemetry face is the
-/// saved key set, so a restore reproduces the registration timeline rather
-/// than merging it with the target's.
+/// latches as unknown until it does. Binary codecs preserve withdrawn NaN
+/// slots and non-finite latches, while JSON checkpoints require every
+/// channel to be finite and unlatched (JSON has no NaN or Infinity encoding,
+/// so checkpoint serialization fails closed rather than emitting unreadable
+/// `null` values). Deserialization reads the channel map through `HashMap`
+/// and does not preserve registration order (equality and `Debug` are
+/// order-independent).
 ///
 /// The dwelling turns a latched telemetry into a run failure (a
 /// `HaresError` naming the owner and the key); that dwelling check is the
@@ -79,29 +84,12 @@ pub struct Telemetry {
 /// address a different key after a forked clone mutates.
 ///
 /// `keys` is the registration order; `values` in the owning [`Telemetry`] is
-/// parallel to it. `entries` is a flat power-of-two open-addressed table
-/// (`mask == entries.len() - 1`, load at most 50%) mapping a key's hash to
-/// its index in `keys`.
+/// parallel to it. `index` maps a key's deterministic hash to its index in
+/// `keys` via `hashbrown::HashTable`.
 pub struct TelemetrySchema {
     id: u64,
     keys: Vec<Cow<'static, str>>,
-    entries: Vec<SchemaIndexEntry>,
-    mask: usize,
-}
-
-/// One occupied slot in a [`TelemetrySchema`]'s flat index table.
-#[derive(Clone, Copy)]
-struct SchemaIndexEntry {
-    hash: u64,
-    index: usize,
-}
-
-impl SchemaIndexEntry {
-    /// An unoccupied slot: `usize::MAX` is never a valid key index.
-    const EMPTY: Self = Self {
-        hash: 0,
-        index: usize::MAX,
-    };
+    index: HashTable<usize>,
 }
 
 /// A resolved `(schema generation, dense index)` pair for one telemetry key.
@@ -199,26 +187,23 @@ fn hash_key(key: &str) -> u64 {
 }
 
 impl TelemetrySchema {
-    /// The singleton empty schema: no keys and a one-slot (always empty)
-    /// index table, so a lookup terminates immediately.
+    /// The singleton empty schema: no keys and an empty index table that
+    /// allocates nothing.
     fn empty() -> Self {
         Self {
             id: EMPTY_SCHEMA_ID,
             keys: Vec::new(),
-            entries: vec![SchemaIndexEntry::EMPTY; 1],
-            mask: 0,
+            index: HashTable::new(),
         }
     }
 
-    /// A fresh empty schema pre-sized for `capacity` keys at the <= 50%
-    /// load bound, so the registering inserts that follow do not rehash.
+    /// A fresh empty schema pre-sized for `capacity` keys so the registering
+    /// inserts that follow do not rehash.
     fn with_capacity(capacity: usize) -> Self {
-        let table_len = capacity.saturating_mul(2).next_power_of_two().max(1);
         Self {
             id: next_schema_id(),
             keys: Vec::with_capacity(capacity),
-            entries: vec![SchemaIndexEntry::EMPTY; table_len],
-            mask: table_len - 1,
+            index: HashTable::with_capacity(capacity),
         }
     }
 
@@ -231,59 +216,31 @@ impl TelemetrySchema {
 
     /// The dense index of `key`, or `None` when it is not registered.
     fn slot(&self, key: &str) -> Option<usize> {
-        let hash = hash_key(key);
-        let mut index = (hash as usize) & self.mask;
-        loop {
-            let entry = self.entries[index];
-            if entry.index == usize::MAX {
-                return None;
-            }
-            if entry.hash == hash && self.keys[entry.index].as_ref() == key {
-                return Some(entry.index);
-            }
-            index = (index + 1) & self.mask;
-        }
+        self.index
+            .find(hash_key(key), |&index| self.keys[index].as_ref() == key)
+            .copied()
     }
 
-    /// Registers `key`, growing the table first when the new key would push
-    /// it past the 50% load bound, and returns its dense index.
+    /// Registers `key` and returns its dense index.
     fn insert_key(&mut self, key: Cow<'static, str>) -> usize {
-        if (self.keys.len() + 1) * 2 > self.entries.len() {
-            self.grow();
-        }
         let index = self.keys.len();
+        let hash = hash_key(key.as_ref());
         self.keys.push(key);
-        self.place(hash_key(self.keys[index].as_ref()), index);
+        let keys = &self.keys;
+        self.index
+            .insert_unique(hash, index, |&i| hash_key(keys[i].as_ref()));
         index
-    }
-
-    /// Places one occupied entry by linear probing.
-    fn place(&mut self, hash: u64, index: usize) {
-        let mut probe = (hash as usize) & self.mask;
-        while self.entries[probe].index != usize::MAX {
-            probe = (probe + 1) & self.mask;
-        }
-        self.entries[probe] = SchemaIndexEntry { hash, index };
-    }
-
-    /// Doubles the index table and re-places every registered key.
-    fn grow(&mut self) {
-        let table_len = self.entries.len().saturating_mul(2).max(2);
-        self.entries = vec![SchemaIndexEntry::EMPTY; table_len];
-        self.mask = table_len - 1;
-        for index in 0..self.keys.len() {
-            let hash = hash_key(self.keys[index].as_ref());
-            self.place(hash, index);
-        }
     }
 
     /// Rebuilds the index table from `keys` after a `swap_remove` shifted
     /// the dense indices.
     fn rebuild_index(&mut self) {
-        self.entries.fill(SchemaIndexEntry::EMPTY);
-        for index in 0..self.keys.len() {
-            let hash = hash_key(self.keys[index].as_ref());
-            self.place(hash, index);
+        self.index.clear();
+        let keys = &self.keys;
+        for index in 0..keys.len() {
+            let hash = hash_key(keys[index].as_ref());
+            self.index
+                .insert_unique(hash, index, |&i| hash_key(keys[i].as_ref()));
         }
     }
 }
@@ -293,8 +250,7 @@ impl Clone for TelemetrySchema {
         Self {
             id: self.id,
             keys: self.keys.clone(),
-            entries: self.entries.clone(),
-            mask: self.mask,
+            index: self.index.clone(),
         }
     }
 }
@@ -687,7 +643,8 @@ impl Telemetry {
 
     /// Removes every channel and clears both latches and the seal. A
     /// non-empty map takes a fresh schema generation (a cache or slot from
-    /// before the clear is invalidated); an already-empty map is unchanged.
+    /// before the clear is invalidated); an already-empty map keeps its
+    /// schema generation while still clearing both latches and the seal.
     pub fn clear(&mut self) {
         self.non_finite_latch = None;
         self.unknown_key_latch = None;
@@ -699,8 +656,7 @@ impl Telemetry {
         self.schema = Arc::new(TelemetrySchema {
             id: next_schema_id(),
             keys: Vec::new(),
-            entries: vec![SchemaIndexEntry::EMPTY; 1],
-            mask: 0,
+            index: HashTable::new(),
         });
     }
 
@@ -716,8 +672,10 @@ impl Telemetry {
     }
 
     /// Every registered channel including a withdrawn NaN marker, in
-    /// registration order. This is the serialisation face: a checkpoint
-    /// carries the withdrawn slots too.
+    /// registration order. This is the serde serialisation face: binary
+    /// codecs preserve withdrawn NaN slots, while JSON checkpoints require
+    /// every channel to be finite and unlatched (deserialisation does not
+    /// preserve registration order).
     pub fn iter_all(&self) -> TelemetryIter<'_> {
         TelemetryIter {
             keys: &self.schema.keys,

@@ -1203,6 +1203,7 @@ dependencies = [
  "bitflags",
  "chrono",
  "hares-types",
+ "hashbrown",
  "libm",
  "rand",
  "rand_chacha",

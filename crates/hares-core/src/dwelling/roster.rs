@@ -47,6 +47,16 @@ use super::{
     build_hvac_thermal_consistency, compute_equipment_dispatch_targets,
     compute_equipment_execution_order, validate_equipment_stage, validate_equipment_zones,
 };
+/// Whether `name` is an allowed `latest_env.equipment_telemetry` key for the
+/// live roster: either a live equipment's name or the synthetic
+/// `HumiditySolver` telemetry entry.
+pub(super) fn is_live_telemetry_name(
+    live_names: &HashMap<String, EquipmentId>,
+    name: &str,
+) -> bool {
+    name == tk::HUMIDITY_SOLVER_TELEMETRY_KEY || live_names.contains_key(name)
+}
+
 /// The values the per-step path reads that derive from the equipment and
 /// actor rosters. Replaced only by [`Dwelling::install_roster_caches`];
 /// empty until assembly installs the first plan.
@@ -1823,22 +1833,12 @@ impl Dwelling {
         // equipment leaves it, and joining equipment is seeded with its own
         // current core output (identical to what the end-of-step snapshot
         // will write) so actors reading it are not blind for the joining
-        // step. This is the only path that filters the maps mid-run (the
-        // step path no longer repeats it), so it also reserves the live
-        // roster's capacity: the per-step snapshot's inserts then never
-        // rehash.
-        let live_ids = &self.roster.equipment_ids;
-        self.latest_env
-            .equipment_core
-            .retain(|id, _| live_ids.contains(id));
-        let live_names = &self.equipment_id_by_name;
-        self.latest_env.equipment_telemetry.retain(|name, _| {
-            name == tk::HUMIDITY_SOLVER_TELEMETRY_KEY || live_names.contains_key(name)
-        });
-        self.latest_env.equipment_core.reserve(self.equipment.len());
-        self.latest_env
-            .equipment_telemetry
-            .reserve(self.equipment.len() + 1);
+        // step. Both boundaries that can change the live snapshot maps
+        // (`install_roster_caches` for mid-run roster changes and
+        // `load_checkpoint` for checkpoint restore) share
+        // `retain_live_equipment_snapshots`, since the step path no longer
+        // repeats filtering or capacity reservation each step.
+        self.retain_live_equipment_snapshots();
         self.latest_env
             .equipment_core
             .extend(plan.joining_core_outputs);
@@ -1891,6 +1891,25 @@ impl Dwelling {
         // every equipment and actor change funnels through, so a new
         // mutation cannot forget it.
         self.reconcile_pv_environment();
+    }
+
+    /// Filters `latest_env.equipment_core` and `latest_env.equipment_telemetry`
+    /// to the live roster (preserving the synthetic `HumiditySolver` entry) and
+    /// reserves capacity for the live roster so end-of-step snapshot inserts do
+    /// not rehash.
+    pub(super) fn retain_live_equipment_snapshots(&mut self) {
+        let live_ids = &self.roster.equipment_ids;
+        self.latest_env
+            .equipment_core
+            .retain(|id, _| live_ids.contains(id));
+        let live_names = &self.equipment_id_by_name;
+        self.latest_env
+            .equipment_telemetry
+            .retain(|name, _| is_live_telemetry_name(live_names, name));
+        self.latest_env.equipment_core.reserve(self.equipment.len());
+        self.latest_env
+            .equipment_telemetry
+            .reserve(self.equipment.len() + 1);
     }
 
     /// Reports output-scoped telemetry keys that have no output column, so

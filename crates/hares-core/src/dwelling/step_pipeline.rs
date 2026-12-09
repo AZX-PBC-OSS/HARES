@@ -319,7 +319,7 @@ impl StepPipeline {
             if d.latest_env.equipment_core.is_empty() {
                 return Err(HaresError::InvalidState(format!(
                     "equipment_core is empty on first post-restore step {}; \
-                     load_checkpoint must call snapshot_equipment_state",
+                     load_checkpoint must populate env_equipment_core",
                     d.clock.current_step(),
                 )));
             }
@@ -1576,6 +1576,21 @@ impl StepPipeline {
             humidity_alpha_before,
             SnapshotAllocSite::HumidityAlphaRebuild,
         );
+        if let Some((key, value)) = d
+            .latest_env
+            .equipment_telemetry
+            .get(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
+            .and_then(hares_types::Telemetry::non_finite_latch)
+        {
+            return Err(HaresError::NanDetected {
+                step_index: d.clock.current_step(),
+                zone_id: None,
+                value_name: format!(
+                    "telemetry key '{key}' on '{}' (rejected value {value})",
+                    hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
+                ),
+            });
+        }
 
         // BMS PV staleness diagnostic: after the electrical solver runs at
         // Step 4 and the timestep is ≥ 5 min, compare the PV generation used
@@ -2014,10 +2029,10 @@ impl StepPipeline {
             "equipment_core carries a key outside the live roster"
         );
         debug_assert!(
-            d.latest_env.equipment_telemetry.keys().all(|name| {
-                name == hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY
-                    || d.equipment_id_by_name.contains_key(name)
-            }),
+            d.latest_env
+                .equipment_telemetry
+                .keys()
+                .all(|name| is_live_telemetry_name(&d.equipment_id_by_name, name)),
             "equipment_telemetry carries a key outside the live roster"
         );
         #[cfg(test)]

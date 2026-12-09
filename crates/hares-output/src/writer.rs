@@ -350,6 +350,7 @@ impl StreamingRecorder {
             self.append_row(timestamp, values, RowValidity::Slice(valid))?;
         }
         self.batches_built = snapshot.batches_built;
+        self.closed = false;
         Ok(())
     }
 }
@@ -394,8 +395,9 @@ pub struct StreamingRecorder {
     /// Batches built so far, the `batch_index` every delivery carries.
     batches_built: u64,
     /// Whether the recorder's outputs are published (the final flush and
-    /// close has run). After this, no batch reaches the callback: the
-    /// buffered rows still record, the callback does not see them.
+    /// close has run). After this, rows pushed post-close remain buffered and
+    /// no further batches are built, written to file, or delivered to the
+    /// callback until `restore_rows` reopens the recorder.
     closed: bool,
 }
 
@@ -523,7 +525,7 @@ impl StreamingRecorder {
     /// Creates the partial file's backend writer at the first batch: the
     /// lazy creation the destinations model runs on.
     fn ensure_backend(&mut self) -> Result<(), OutputError> {
-        if self.backend.is_some() || self.partial_path.is_none() {
+        if self.backend.is_some() || self.partial_path.is_none() || self.closed || self.published {
             return Ok(());
         }
         let Some(partial) = &self.partial_path else {
@@ -567,7 +569,7 @@ impl StreamingRecorder {
     /// instead of geometrically doubling; the final close passes `false`,
     /// since nothing follows it.
     fn flush_inner(&mut self, preallocate_next: bool) -> Result<(), OutputError> {
-        if self.timestamp_buf.is_empty() {
+        if self.closed || self.timestamp_buf.is_empty() {
             return Ok(());
         }
 
@@ -810,6 +812,9 @@ impl StreamingRecorder {
     /// will be written. `flushed_batches()` remains available. A second
     /// call is a no-op.
     pub fn flush_and_close(&mut self) -> Result<(), OutputError> {
+        if self.closed {
+            return Ok(());
+        }
         // The final flush pre-sizes nothing: no chunk follows the close.
         self.flush_inner(false)?;
         self.close_backend_inner()?;
@@ -2226,5 +2231,110 @@ mod tests {
         original.flush().unwrap();
         restored.flush().unwrap();
         assert_same_batches(original.flushed_batches(), restored.flushed_batches());
+    }
+
+    /// After `flush_and_close` on a file-backed (`Parquet`) recorder, pushing
+    /// at least `chunk_size` rows, calling `flush`, and calling
+    /// `flush_and_close` again buffers the rows without recreating the partial
+    /// file, altering the published file, or incrementing `batches_built`.
+    #[test]
+    fn post_close_writes_on_parquet_recorder_buffer_without_recreating_partial_or_altering_output()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("published.parquet");
+        let chunk_size = 2;
+        let mut recorder = recorder_at(test_schema(), &path, chunk_size);
+
+        recorder.push_row(0, &[1.0, 2.0], &[true, true]).unwrap();
+        recorder
+            .push_row(1_000, &[3.0, 4.0], &[true, true])
+            .unwrap();
+        recorder.flush_and_close().unwrap();
+
+        let published_bytes_before = std::fs::read(&path).unwrap();
+        let batches_after_close = recorder.batches_built();
+        assert_eq!(batches_after_close, 1);
+
+        // Push more than `chunk_size` rows after close, then explicitly flush
+        // and call `flush_and_close` a second time.
+        for i in 0..3_i64 {
+            recorder
+                .push_row(10_000 + i * 1_000, &[99.0 + i as f64, -1.0], &[true, true])
+                .unwrap();
+        }
+        recorder.flush().unwrap();
+        recorder.flush_and_close().unwrap();
+
+        assert_eq!(
+            recorder.buffered_rows(),
+            3,
+            "post-close pushes remain buffered without flushing"
+        );
+        assert_eq!(
+            recorder.batches_built(),
+            batches_after_close,
+            "post-close pushes and flushes must not build additional batches"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            published_bytes_before,
+            "the published Parquet file must remain byte-identical after close"
+        );
+        let dir_entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            dir_entries.len(),
+            1,
+            "no partial file may be recreated after close; found {dir_entries:?}"
+        );
+    }
+
+    /// Restoring a `Memory` recorder after `flush_and_close` clears its closed
+    /// state so subsequent rows flush into batches normally.
+    #[test]
+    fn restore_rows_after_flush_and_close_resumes_flushing() {
+        let schema = test_schema();
+        let mut recorder = memory_recorder(&schema, 2);
+        recorder.push_row(0, &[1.0, 2.0], &[true, true]).unwrap();
+        recorder.flush_and_close().unwrap();
+        assert_eq!(recorder.batches_built(), 1);
+
+        let snapshot = ReportRowsSnapshot {
+            timestamps: vec![1_000],
+            values: vec![3.0, 4.0],
+            valid: vec![true, true],
+            buffered_rows: 1,
+            batches_built: 0,
+            chunk_size: 2,
+        };
+        recorder.restore_rows(&snapshot).expect("restore");
+        assert_eq!(recorder.buffered_rows(), 1);
+        assert_eq!(recorder.batches_built(), 0);
+
+        // Reaching `chunk_size` flushes a new batch, and `flush_and_close`
+        // flushes the final partial batch.
+        recorder
+            .push_row(2_000, &[5.0, 6.0], &[true, true])
+            .unwrap();
+        assert_eq!(recorder.buffered_rows(), 0);
+        assert_eq!(recorder.batches_built(), 1);
+        assert_eq!(recorder.flushed_batches().len(), 1);
+
+        recorder
+            .push_row(3_000, &[7.0, 8.0], &[true, true])
+            .unwrap();
+        recorder.flush_and_close().unwrap();
+        assert_eq!(recorder.batches_built(), 2);
+        assert_eq!(recorder.flushed_batches().len(), 2);
+        assert_eq!(
+            rows_of(recorder.flushed_batches()),
+            vec![
+                (1_000, vec![3.0f64.to_bits(), 4.0f64.to_bits()]),
+                (2_000, vec![5.0f64.to_bits(), 6.0f64.to_bits()]),
+                (3_000, vec![7.0f64.to_bits(), 8.0f64.to_bits()]),
+            ]
+        );
     }
 }

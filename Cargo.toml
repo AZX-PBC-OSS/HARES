@@ -89,6 +89,7 @@ numpy = "0.30"
 # support; HARES only calls to_allocvec, to_allocvec_crc, from_bytes and
 # from_bytes_crc, which need nothing beyond `alloc` + `use-crc`.
 postcard = { version = "1", default-features = false, features = ["alloc", "use-crc"] }
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 sha2 = "0.11"

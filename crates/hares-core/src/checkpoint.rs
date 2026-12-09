@@ -329,11 +329,47 @@ pub struct ElectricalCheckpoint {
 }
 
 impl DwellingCheckpoint {
+    /// Validates that every `env_equipment_telemetry` entry can round-trip
+    /// through JSON without turning non-finite floats into unreadable `null`
+    /// fields.
+    ///
+    /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
+    /// non-finite floats as `null` while `Telemetry`'s deserializer requires
+    /// finite `f64` values. Failing closed here prevents `save`,
+    /// `to_json_bytes`, and `Dwelling::save_checkpoint` from ever emitting an
+    /// unreadable checkpoint.
+    pub fn validate_telemetry_for_json(&self) -> Result<(), HaresError> {
+        for (owner, telemetry) in &self.env_equipment_telemetry {
+            if let Some((key, value)) = telemetry.non_finite_latch() {
+                return Err(HaresError::InvalidState(format!(
+                    "checkpoint telemetry for '{owner}' has latched non-finite value {value} \
+                     for key '{key}': JSON checkpoints cannot encode non-finite floats"
+                )));
+            }
+            for (key, value) in telemetry.iter_all() {
+                if !value.is_finite() {
+                    return Err(HaresError::InvalidState(format!(
+                        "checkpoint telemetry for '{owner}' has non-finite channel '{key}' \
+                         (value {value}): JSON checkpoints require finite telemetry channels"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates JSON-incompatible telemetry and serializes the checkpoint to
+    /// JSON bytes.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, HaresError> {
+        self.validate_telemetry_for_json()?;
+        serde_json::to_vec(self)
+            .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))
+    }
+
     /// Persist checkpoint atomically with SHA-256 integrity checksum.
     pub fn save(&self, path: &Path) -> Result<(), HaresError> {
         let result = (|| -> Result<(), HaresError> {
-            let json_bytes = serde_json::to_vec(self)
-                .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))?;
+            let json_bytes = self.to_json_bytes()?;
 
             let tmp_bytes = checksum::write_with_sha256(&json_bytes);
             let tmp_path = temp_checkpoint_path(path);
@@ -1149,33 +1185,325 @@ mod tests {
         assert_eq!(loaded.thermal.x[0].to_bits(), state.to_bits());
     }
 
-    /// A telemetry map postcard round-trips with every bit preserved,
-    /// including a withdrawn NaN slot and a non-finite latch. The checkpoint's
-    /// binary face (the Python binding's byte-level save/restore) must keep
-    /// both the registration timeline and the run-failure latch.
+    /// Populated finite `env_equipment_telemetry` round-trips through both
+    /// `save`/`load` and `to_json_bytes`/`deserialize_gated`, preserving every
+    /// owner and finite channel value bit for bit.
     #[test]
-    fn telemetry_postcard_round_trips_withdrawn_and_non_finite() {
-        let mut telemetry = hares_types::Telemetry::new();
-        telemetry.insert("kept", 1.5);
-        telemetry.insert("withdrawn", 2.5);
-        telemetry.remove("withdrawn");
-        telemetry.insert("latch_key", f64::NAN);
-
-        let bytes = postcard::to_allocvec(&telemetry).expect("encode the telemetry");
-        let decoded: hares_types::Telemetry =
-            postcard::from_bytes(&bytes).expect("decode the telemetry");
-
-        assert_eq!(decoded.get("kept"), Some(1.5));
-        assert_eq!(decoded.get("withdrawn"), None);
-        assert!(
-            decoded.contains_key("withdrawn"),
-            "the withdrawn channel keeps its registration across the round trip"
+    fn populated_finite_telemetry_round_trips_through_save_and_json_bytes() {
+        let mut cp = populated_checkpoint();
+        let mut hvac = hares_types::Telemetry::new();
+        let exact_cop = 14.829_037_328_432_975_f64;
+        hvac.insert("power_kw", 3.25);
+        hvac.insert("cop", exact_cop);
+        let mut humidity = hares_types::Telemetry::new();
+        humidity.insert("humidity_semi_implicit_alpha_zone_1", 0.25);
+        cp.env_equipment_telemetry.insert("HeatPump".into(), hvac);
+        cp.env_equipment_telemetry.insert(
+            hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY.into(),
+            humidity,
         );
-        let latch = decoded
-            .non_finite_latch()
-            .expect("the non-finite latch survives the round trip");
-        assert_eq!(latch.0, "latch_key");
-        assert!(latch.1.is_nan());
+
+        let bytes = cp.to_json_bytes().expect("serialize finite telemetry");
+        let from_bytes =
+            DwellingCheckpoint::deserialize_gated(&bytes).expect("deserialize finite telemetry");
+        assert_eq!(from_bytes, cp);
+        assert_eq!(
+            from_bytes.env_equipment_telemetry["HeatPump"]
+                .get("cop")
+                .map(f64::to_bits),
+            Some(exact_cop.to_bits())
+        );
+
+        let (_dir, path) = checkpoint_path();
+        cp.save(&path).expect("save finite telemetry checkpoint");
+        let loaded = DwellingCheckpoint::load(&path).expect("load finite telemetry checkpoint");
+        assert_eq!(loaded, cp);
+    }
+
+    fn minimal_toml_dwelling(tag: &str, ach: f64) -> crate::Dwelling {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(format!("{tag}.toml"));
+        let content = format!(
+            r#"building_id = 4242
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 60
+duration = 600
+output_chunk_size = 1000
+master_seed = 0
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+outdoor_temp_c = 10.0
+dew_point_c = 5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = {ach}
+
+[schedule]
+occupancy = 0.0
+"#
+        );
+        std::fs::write(&path, content).expect("write minimal TOML");
+        crate::Dwelling::from_toml_config(&path).expect("load minimal TOML")
+    }
+
+    /// Minimal equipment whose step withdraws a registered telemetry channel,
+    /// leaving a NaN marker in `latest_env.equipment_telemetry` on a clean step.
+    struct WithdrawingTelemetryEquipment {
+        descriptor: hares_types::EquipmentDescriptor,
+        telemetry: hares_types::Telemetry,
+        core_output: hares_types::CoreOutput,
+    }
+
+    impl WithdrawingTelemetryEquipment {
+        fn new(name: &str) -> Self {
+            let mut telemetry = hares_types::Telemetry::with_capacity(2);
+            telemetry.insert("kept_kw", 1.5);
+            telemetry.insert("withdrawn_channel", 2.5);
+            Self {
+                descriptor: hares_types::EquipmentDescriptor {
+                    id: hares_types::EquipmentId(0x7101),
+                    name: name.to_string(),
+                    end_use: hares_types::EndUse::OTHER,
+                    equipment_type: std::borrow::Cow::Borrowed("WithdrawingTelemetryEquipment"),
+                    zone: None,
+                    fuel: hares_types::FuelType::Electric,
+                    stage: hares_types::ExecutionStage::Independent,
+                    control_capabilities: hares_types::ControlCapabilities::empty(),
+                    core_capabilities: hares_types::CoreCapabilities::empty(),
+                    telemetry_fields: vec![
+                        hares_types::TelemetryField::power_kw("kept_kw", "kept power"),
+                        hares_types::TelemetryField::power_kw(
+                            "withdrawn_channel",
+                            "channel withdrawn on step",
+                        ),
+                    ],
+                    zone_type: None,
+                },
+                telemetry,
+                core_output: hares_types::CoreOutput::default(),
+            }
+        }
+    }
+
+    impl hares_equipment::Equipment for WithdrawingTelemetryEquipment {
+        fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
+            &self.descriptor
+        }
+
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            Vec::new()
+        }
+
+        fn rename(&mut self, name: String) {
+            self.descriptor.name = name;
+        }
+
+        fn set_equipment_id(
+            &mut self,
+            id: hares_types::EquipmentId,
+        ) -> hares_equipment::Result<()> {
+            hares_equipment::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+        }
+
+        fn ports(&self) -> &[hares_types::PortDeclaration] {
+            &[]
+        }
+
+        fn init(
+            &mut self,
+            _config: &hares_equipment::EquipmentConfig,
+            _env: &hares_types::EnvironmentState,
+        ) -> Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn update_control(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+        ) -> hares_types::OperatingMode {
+            hares_types::OperatingMode::On
+        }
+
+        fn step(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _dt: std::time::Duration,
+            _ports: &mut hares_types::PortSlots,
+        ) -> Result<(), hares_types::HaresError> {
+            self.telemetry.set("kept_kw", 1.5);
+            self.telemetry.remove("withdrawn_channel");
+            Ok(())
+        }
+
+        fn telemetry(&self) -> &hares_types::Telemetry {
+            &self.telemetry
+        }
+
+        fn core_output(&self) -> &hares_types::CoreOutput {
+            &self.core_output
+        }
+
+        fn save_state(&self) -> Result<Vec<u8>, hares_types::HaresError> {
+            Ok(vec![])
+        }
+
+        fn load_state(&mut self, _state: &[u8]) -> Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn apply_signal(
+            &mut self,
+            _signal: &hares_types::ControlSignal,
+        ) -> Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+    }
+
+    /// Withdrawn (`remove`) and latched (`non_finite_latch`) telemetry entries
+    /// fail closed across `save`, `to_json_bytes`, and `Dwelling::save_checkpoint`,
+    /// naming the owner and key and leaving no output file behind.
+    #[test]
+    fn json_checkpoint_rejects_withdrawn_and_latched_telemetry_fail_closed() {
+        // Case 1: withdrawn channel (`remove` writes a NaN marker).
+        let mut withdrawn_cp = populated_checkpoint();
+        let mut withdrawn_tel = hares_types::Telemetry::new();
+        withdrawn_tel.insert("kept", 1.5);
+        withdrawn_tel.insert("withdrawn_channel", 2.5);
+        withdrawn_tel.remove("withdrawn_channel");
+        withdrawn_cp
+            .env_equipment_telemetry
+            .insert("BatteryOne".into(), withdrawn_tel);
+
+        let err = withdrawn_cp
+            .to_json_bytes()
+            .expect_err("withdrawn channel must fail JSON serialization");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("BatteryOne") && msg.contains("withdrawn_channel"),
+            "error must name owner and key, got: {msg}"
+        );
+
+        let (dir, path) = checkpoint_path();
+        let err = withdrawn_cp
+            .save(&path)
+            .expect_err("withdrawn channel must fail save");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("BatteryOne") && msg.contains("withdrawn_channel"),
+            "save error must name owner and key, got: {msg}"
+        );
+        assert!(
+            !path.exists()
+                && std::fs::read_dir(dir.path())
+                    .expect("read tempdir")
+                    .next()
+                    .is_none(),
+            "failed save must not leave any checkpoint or temp file behind"
+        );
+
+        // Case 2: non-finite latch on an otherwise finite map.
+        let mut latched_cp = populated_checkpoint();
+        let mut latched_tel = hares_types::Telemetry::new();
+        latched_tel.insert("kept", 1.5);
+        latched_tel.insert("bad_channel", f64::INFINITY);
+        latched_cp
+            .env_equipment_telemetry
+            .insert("SolarInverter".into(), latched_tel);
+
+        let err = latched_cp
+            .to_json_bytes()
+            .expect_err("latched telemetry must fail JSON serialization");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SolarInverter") && msg.contains("bad_channel") && msg.contains("inf"),
+            "error must name owner, key, and value, got: {msg}"
+        );
+
+        let (dir, path) = checkpoint_path();
+        let err = latched_cp
+            .save(&path)
+            .expect_err("latched telemetry must fail save");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SolarInverter") && msg.contains("bad_channel") && msg.contains("inf"),
+            "save error must name owner, key, and value, got: {msg}"
+        );
+        assert!(
+            !path.exists()
+                && std::fs::read_dir(dir.path())
+                    .expect("read tempdir")
+                    .next()
+                    .is_none(),
+            "failed save must not leave any checkpoint or temp file behind"
+        );
+
+        // Case 3: end-to-end `Dwelling::save_checkpoint` fails closed when a
+        // stepped equipment withdrew a telemetry channel.
+        let mut dwelling = minimal_toml_dwelling("withdrawn_checkpoint", 0.0);
+        dwelling
+            .add_equipment(Box::new(WithdrawingTelemetryEquipment::new(
+                "WithdrawingUnit",
+            )))
+            .expect("add withdrawing equipment");
+        dwelling.step().expect("step with withdrawn channel");
+        let err = dwelling
+            .save_checkpoint()
+            .expect_err("Dwelling::save_checkpoint must reject withdrawn telemetry");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("WithdrawingUnit") && msg.contains("withdrawn_channel"),
+            "save_checkpoint error must name owner and key, got: {msg}"
+        );
+    }
+
+    /// A non-finite semi-implicit alpha written to `HumiditySolver` telemetry
+    /// fails the step with `NanDetected` naming `"HumiditySolver"`, the key,
+    /// and the rejected value.
+    #[test]
+    fn humidity_solver_non_finite_alpha_fails_step_with_nan_detected() {
+        let mut dwelling = minimal_toml_dwelling("humidity_non_finite_alpha", 0.5);
+        // Zeroing the humidity solver's zone volume under positive infiltration
+        // drives `alpha = m_dot_inf * dt / m_eff` to +inf while leaving the
+        // thermal solver's own zone volume intact.
+        let zone_ids: Vec<ZoneId> = dwelling.latest_env().zones.iter().map(|z| z.id).collect();
+        assert!(!zone_ids.is_empty(), "fixture must have at least one zone");
+        for zone_id in zone_ids {
+            dwelling
+                .humidity_solver
+                .config
+                .zone_volumes_m3
+                .insert(zone_id, 0.0);
+        }
+
+        let err = dwelling
+            .step()
+            .expect_err("non-finite HumiditySolver alpha must fail the step");
+        assert!(
+            matches!(
+                &err,
+                hares_types::HaresError::NanDetected { value_name, .. }
+                    if value_name.contains(hares_types::telemetry_keys::HUMIDITY_SOLVER_TELEMETRY_KEY)
+                        && value_name.contains(hares_types::telemetry_keys::HUMIDITY_SEMI_IMPLICIT_ALPHA)
+                        && value_name.contains("inf")
+            ),
+            "expected NanDetected naming HumiditySolver, alpha key, and value; got: {err:?}"
+        );
     }
 
     /// A checkpoint written, read and written again is byte-identical:
