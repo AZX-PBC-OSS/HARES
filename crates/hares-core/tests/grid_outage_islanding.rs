@@ -29,7 +29,7 @@ use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig, EvConfig};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     ChargingStrategy, ControlSignal, DRLevel, EndUse, EnvironmentState, PlugInPolicy,
-    ScheduleSource, TelemetryField,
+    ScheduleSource, TelemetryField, Warning,
 };
 use rand::SeedableRng;
 
@@ -106,12 +106,14 @@ fn v2g_driver() -> EvDriverActor {
     )
 }
 
-/// One dwelling run's island-unserved warnings: built once, stepped once
-/// (nominal), taken through the outage (the dead-bus step and two islanded
-/// steps), the finished run's `RunResult.warnings`.
-fn islanded_run_warnings(tag: &str) -> usize {
+/// One dwelling run's island outcome: built with a battery whose discharge
+/// limit is `max_discharge_kw` kW, stepped once (nominal), taken through the
+/// outage (the dead-bus step and two islanded steps), the finished run's
+/// island-source `Warning`s beside the last islanded step's
+/// `island_unserved_w`.
+fn islanded_run_island_outcome(tag: &str, max_discharge_kw: f64) -> (Vec<Warning>, f64) {
     let mut dwelling = build_dwelling_with_base_load(tag);
-    add_battery_with_discharge_limit(&mut dwelling, 0.6, 0.5);
+    add_battery_with_discharge_limit(&mut dwelling, 0.6, max_discharge_kw);
 
     dwelling.step().expect("nominal step");
     dwelling
@@ -121,12 +123,19 @@ fn islanded_run_warnings(tag: &str) -> usize {
     dwelling.step().expect("islanded step");
     dwelling.step().expect("second islanded step");
 
+    let unserved_w = dwelling.telemetry().expect("telemetry").island_unserved_w;
     let result = dwelling.finish().expect("the run finishes");
-    result
+    let warnings = result
         .warnings
         .iter()
         .filter(|w| w.source.as_ref() == "island")
-        .count()
+        .cloned()
+        .collect();
+    (warnings, unserved_w)
+}
+
+fn islanded_run_warnings(tag: &str) -> usize {
+    islanded_run_island_outcome(tag, 0.5).0.len()
 }
 
 fn write_minimal_toml_of_duration(path: &Path, duration_s: u64) {
@@ -278,17 +287,19 @@ fn add_battery(dwelling: &mut Dwelling, initial_soc: f64) {
     add_battery_with_discharge_limit(dwelling, initial_soc, 5.0);
 }
 
+/// A test battery whose hardware discharge limit is `max_discharge_kw` kW
+/// (the config field's own unit is W).
 fn add_battery_with_discharge_limit(
     dwelling: &mut Dwelling,
     initial_soc: f64,
-    max_discharge_w: f64,
+    max_discharge_kw: f64,
 ) {
     let cfg = BatteryConfig {
         equipment_id: None,
         zone_id: None,
         capacity_j: 10.0 * 3.6e6,
         max_charge_w: 5000.0,
-        max_discharge_w: max_discharge_w * 1000.0,
+        max_discharge_w: max_discharge_kw * 1000.0,
         n_series: None,
         n_parallel: None,
         ah_cell: None,
@@ -436,12 +447,12 @@ fn outage_with_battery_islands_and_keeps_loads_running() {
         .prior_electrical_summary;
     assert!(
         summary.base_load_w > 1.0,
-        "islanded home must NOT drop its loads, got {} kW",
+        "islanded home must NOT drop its loads, got {} W",
         summary.base_load_w
     );
     assert!(
         summary.battery_power_w < 0.0,
-        "battery must discharge to serve the islanded load, got {} kW",
+        "battery must discharge to serve the islanded load, got {} W",
         summary.battery_power_w
     );
 }
@@ -490,13 +501,14 @@ fn islanded_load_beyond_discharge_capability_reports_unserved() {
     dwelling.step().expect("second islanded step");
     let telem = dwelling.telemetry().unwrap();
     assert!(
-        telem.island_unserved_w > 0.5,
-        "load beyond max_discharge_w must be reported as unserved, got {} kW",
+        (950.0..1100.0).contains(&telem.island_unserved_w),
+        "the 0.5 kW discharge limit against the 1.5 kW base load must leave \
+         roughly 1 kW of load reported as unserved, got {} W",
         telem.island_unserved_w
     );
     assert_eq!(
         telem.island_excess_w, 0.0,
-        "no surplus generation in this island, got {} kW",
+        "no surplus generation in this island, got {} W",
         telem.island_excess_w
     );
 }
@@ -600,6 +612,76 @@ fn warn_once_is_per_run() {
         second, 1,
         "the reset run's record is fresh: its own unserved steps warn again, \
          not the first run's consumed warn-once state"
+    );
+}
+
+/// The island-unserved warning threshold is 50 W: an islanded home whose
+/// only imbalance is the battery pack's ~5 W standby draw sits below it and
+/// never warns. (Comparing the W-valued `island_unserved_w` against a
+/// 0.05 constant trips the warning on the standby draw itself.)
+#[test]
+fn islanded_standby_draw_stays_below_the_warning_threshold() {
+    // Discharge capability equals the 1.5 kW base load exactly: the only
+    // residual imbalance is the pack's ~5 W standby draw.
+    let (warnings, unserved_w) = islanded_run_island_outcome("standby-draw", 1.5);
+    assert!(
+        unserved_w > 4.0 && unserved_w < 6.0,
+        "the arrange must isolate the pack's approximately 5 W standby draw, \
+         got {unserved_w} W"
+    );
+    assert!(
+        warnings.is_empty(),
+        "a standby draw below the 50 W threshold is not unserved load: no \
+         island warning, got {warnings:?}"
+    );
+}
+
+/// An imbalance just above the 50 W threshold warns, while the warning
+/// remains a per-run signal rather than a per-step repetition.
+#[test]
+fn islanded_unserved_load_just_above_warning_threshold_warns() {
+    // 1.454 kW of discharge against the 1.5 kW base load leaves the 46 W
+    // shortfall plus the pack's ~5 W standby draw: about 51 W, just above
+    // the threshold with enough margin that solver roundoff cannot decide
+    // the case.
+    let (warnings, unserved_w) = islanded_run_island_outcome("unserved-threshold", 1.454);
+    assert!(
+        unserved_w > 50.5 && unserved_w < 52.0,
+        "the arrange must land just above the 50 W warning threshold, got {unserved_w} W"
+    );
+    assert_eq!(
+        warnings.len(),
+        1,
+        "an imbalance just above the threshold must warn once, got {warnings:?}"
+    );
+}
+
+/// Load beyond the island sources' discharge capability warns once per
+/// run, and the warning reports the unserved load in watts (never kW).
+#[test]
+fn islanded_unserved_load_warns_once_in_watts() {
+    // 1.445 kW of discharge against the 1.5 kW base load: about 60 W (the
+    // shortfall plus the pack's ~5 W standby draw) stays unserved, above
+    // the 50 W threshold.
+    let (warnings, unserved_w) = islanded_run_island_outcome("unserved-watts", 1.445);
+    assert!(
+        unserved_w > 59.0 && unserved_w < 61.0,
+        "the arrange must leave approximately 60 W unserved above the 50 W \
+         threshold, got {unserved_w} W"
+    );
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the island warns once per run, got {warnings:?}"
+    );
+    let message = &warnings[0].message;
+    assert!(
+        message.contains(" W"),
+        "the warning must report the unserved load in W, got: {message}"
+    );
+    assert!(
+        !message.contains("kW"),
+        "the warning must not label watt values kW, got: {message}"
     );
 }
 
@@ -952,7 +1034,7 @@ fn dr_shed_during_island_keeps_the_bus_alive() {
         assert!(
             telem.island_unserved_w <= 50.0,
             "step {step}: the island's dispatch is uncurtailed: any imbalance \
-             is the standby-draw accounting noise below the documented 0.05 kW \
+             is the standby-draw accounting noise below the documented 50 W \
              warning threshold, got {} W",
             telem.island_unserved_w
         );

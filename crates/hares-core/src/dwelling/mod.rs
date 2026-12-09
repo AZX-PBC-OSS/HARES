@@ -171,10 +171,10 @@ const GRID_FREQUENCY_HZ_MAX: f64 = 80.0;
 /// modeled (see `GridState::island_bus_voltage_pu`).
 const ISLAND_BUS_NOMINAL_VOLTAGE_PU: f64 = 1.0;
 
-/// Unserved-load threshold [kW] above which islanded operation emits a
+/// Unserved-load threshold [W] above which islanded operation emits a
 /// scenario-signal warning. 50 W sits above numerical residue and standby
 /// noise but below any real appliance draw.
-const ISLAND_UNSERVED_WARN_THRESHOLD_KW: f64 = 0.05;
+const ISLAND_UNSERVED_WARN_THRESHOLD_W: f64 = 50.0;
 
 /// Minimum timestep resolution at which PV re-evaluation and BMS staleness
 /// diagnostics have meaningful impact.  5 min matches the EnergyPlus minimum
@@ -1559,13 +1559,13 @@ pub struct Dwelling {
     /// no service connection, so any residual net flow at the "meter" is a
     /// power-balance violation the island sources could not resolve:
     /// `island_unserved_w` is the load the island sources failed to cover
-    /// (would-be phantom import, `net_active_kw().max(0.0)`); 0.0 when not
+    /// (would-be phantom import, `net_active_w().max(0.0)`); 0.0 when not
     /// islanded. The checkpoint carries both values, so the between-steps
     /// reads of a restored run are the written run's. See
     /// docs/outage-behavior.md.
     island_unserved_w: f64,
     /// Surplus generation the island could not absorb (would-be phantom
-    /// export, `(-net_active_kw()).max(0.0)`); 0.0 when not islanded. Carried
+    /// export, `(-net_active_w()).max(0.0)`); 0.0 when not islanded. Carried
     /// by the checkpoint beside `island_unserved_w`.
     island_excess_w: f64,
     /// Whether this run has already raised the islanded unserved-load
@@ -3895,14 +3895,14 @@ impl Dwelling {
         &self.thermal_solver
     }
 
-    /// Load (kW) the island sources failed to cover during the last islanded
+    /// Load (W) the island sources failed to cover during the last islanded
     /// step (would-be phantom grid import). 0.0 when not islanded.
     #[must_use]
     pub fn island_unserved_w(&self) -> f64 {
         self.island_unserved_w
     }
 
-    /// Surplus on-site generation (kW) the island could not absorb during the
+    /// Surplus on-site generation (W) the island could not absorb during the
     /// last islanded step (would-be phantom grid export). 0.0 when not
     /// islanded.
     #[must_use]
@@ -5935,11 +5935,11 @@ impl Dwelling {
         }
 
         // Electrical balance: solver net must match ZIP-adjusted port accumulation.
-        // The solver applies ZIP load scaling (`net_active_kw() = P_load·scale + P_gen`).
+        // The solver applies ZIP load scaling (`net_active_w() = P_load·scale + P_gen`).
         // Adjust the port-side load accumulation by the same scale factor for a
         // like-for-like comparison; without this, a non-default ZIP model at non-nominal
         // voltage produces a false-positive residual of P_load·(scale − 1).
-        // (Non-finiteness of net_kw/net_kvar is already enforced unconditionally
+        // (Non-finiteness of net_w/net_var is already enforced unconditionally
         // by the electrical_net_finite block earlier in run_timestep, so no
         // redundant NaN screen here.)
         let net_w = self.electrical_solver.net_active_w();
@@ -5954,8 +5954,8 @@ impl Dwelling {
         // The solver passes slot Q through directly (no voltage scaling), so
         // the comparison is a simple difference against the port-side signed
         // reactive sum.
-        let net_kvar = self.electrical_solver.net_reactive_var();
-        checker.check_reactive(net_kvar, self.ports.electrical.reactive_power_var)?;
+        let net_var = self.electrical_solver.net_reactive_var();
+        checker.check_reactive(net_var, self.ports.electrical.reactive_power_var)?;
 
         // Fuel accumulator must not contain electric contributions: electric
         // power routes through ElectricalAccumulator, never through the fuel

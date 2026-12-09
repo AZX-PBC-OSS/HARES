@@ -151,15 +151,15 @@ operation (the bus is at nominal voltage).
   - **Residual imbalance is accounted, not faked**: any remaining net flow at
     the service entrance during islanded operation is reported as
     `island_unserved_w` (load the island sources failed to cover — e.g.
-    load beyond `max_discharge_kw`; the would-be phantom import) and
+    load beyond `max_discharge_w`; the would-be phantom import) and
     `island_excess_w` (surplus generation the island could not absorb; the
     would-be phantom export) on `DwellingTelemetry` and in the Python
     telemetry/env dict. Both are 0.0 during normal grid-connected operation.
     The two values ride the dwelling checkpoint (v26) beside the aggregate
     electrical solver's last solve, so a restored run reads the written
     run's imbalance between the restore and its next step.
-    Unserved load above 0.05 kW while islanded emits a rate-limited
-    `tracing` warning (once per process, debug-level thereafter). Enforcing
+    Unserved load above 50 W while islanded emits a rate-limited
+    `tracing` warning (once per run, debug-level thereafter). Enforcing
     hard island power balance (load shedding, source saturation physics)
     remains out of scope of the outage gate; the accounting makes any
     violation observable instead of letting it appear as phantom grid flow.

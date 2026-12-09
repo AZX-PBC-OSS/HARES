@@ -98,7 +98,7 @@ impl InvariantChecker {
     /// Verifies reactive power balance across the bus.
     ///
     /// The check asserts:
-    /// `|Q_solver − Q_ports| < max(0.001, 1e-6 · gross_reactive_flux)` (kvar)
+    /// `|Q_solver − Q_ports| < max(0.001, 1e-6 · gross_reactive_flux)` (var)
     ///
     /// Unlike active power, reactive power is accumulated as one signed sum
     /// (no load/gen split).  The gross reactive flux is therefore
@@ -140,7 +140,7 @@ impl InvariantChecker {
     /// Verifies electrical power balance across the bus.
     ///
     /// The check asserts:
-    /// `|P_grid + Σ P_equipment_ports| < max(0.001, 1e-6 · Σ|P_i|)` (kW)
+    /// `|P_grid + Σ P_equipment_ports| < max(0.001, 1e-6 · Σ|P_i|)` (W)
     pub fn check_electrical(
         &self,
         p_grid: f64,
@@ -170,7 +170,7 @@ impl InvariantChecker {
         // Use gross flux (sum of absolute values of all terms on the bus)
         // for relative tolerance — a balanced system with large opposed fluxes
         // still has floating-point accumulation error proportional to gross
-        // magnitude. Floor of 0.001 kW (1 W) for near-zero systems.
+        // magnitude. Floor of 0.001 W (1 mW) for near-zero systems.
         let gross_flux: f64 = p_grid.abs() + p_equipment_ports.iter().map(|p| p.abs()).sum::<f64>();
         let tolerance = f64::max(0.001, 1e-6 * gross_flux);
         if residual >= tolerance {

@@ -1751,27 +1751,27 @@ impl StepPipeline {
         // the always-on check_step_invariants() so that plain release builds
         // still catch it.
         {
-            let net_kw = d.electrical_solver.net_active_w();
-            if !net_kw.is_finite() {
+            let net_w = d.electrical_solver.net_active_w();
+            if !net_w.is_finite() {
                 tracing::error!(
-                    electrical_net_kw = net_kw,
+                    electrical_net_w = net_w,
                     "electrical solver output is non-finite — quarantining dwelling"
                 );
                 return Err(HaresError::InvariantViolation {
                     check_name: "electrical_net_finite".to_string(),
-                    value: net_kw,
+                    value: net_w,
                     tolerance: 0.0,
                 });
             }
-            let net_kvar = d.electrical_solver.net_reactive_var();
-            if !net_kvar.is_finite() {
+            let net_var = d.electrical_solver.net_reactive_var();
+            if !net_var.is_finite() {
                 tracing::error!(
-                    electrical_net_kvar = net_kvar,
+                    electrical_net_var = net_var,
                     "electrical solver reactive output is non-finite — quarantining dwelling"
                 );
                 return Err(HaresError::InvariantViolation {
                     check_name: "electrical_net_finite".to_string(),
-                    value: net_kvar,
+                    value: net_var,
                     tolerance: 0.0,
                 });
             }
@@ -1785,9 +1785,9 @@ impl StepPipeline {
             // not absorb (would-be phantom export). Both are 0.0 during
             // normal (grid-connected) operation. See docs/outage-behavior.md.
             if d.latest_env.grid.islanded() {
-                d.island_unserved_w = net_kw.max(0.0);
-                d.island_excess_w = (-net_kw).max(0.0);
-                if d.island_unserved_w > ISLAND_UNSERVED_WARN_THRESHOLD_KW {
+                d.island_unserved_w = net_w.max(0.0);
+                d.island_excess_w = (-net_w).max(0.0);
+                if d.island_unserved_w > ISLAND_UNSERVED_WARN_THRESHOLD_W {
                     // Per-run warn-once: the first occurrence records the
                     // scenario warning in the run's warning log (every
                     // build) and logs at warn level; unserved load recurs
@@ -1807,7 +1807,7 @@ impl StepPipeline {
                             "island",
                             format!(
                                 "islanded operation: on-site sources are not covering the load \
-                                 (unserved load {} kW; subsequent occurrences logged at debug \
+                                 (unserved load {} W; subsequent occurrences logged at debug \
                                  level)",
                                 d.island_unserved_w
                             ),
@@ -2155,7 +2155,7 @@ impl StepPipeline {
             }
         }
         if let Some(ref mut evaluator) = d.tariff_evaluator {
-            let net_kw = d.electrical_solver.net_active_w();
+            let net_w = d.electrical_solver.net_active_w();
             let dt_secs = d.latest_env.time_step_secs();
             let tz = evaluator.simulation_start().timezone();
             // The evaluator's contract: step() receives the step's end
@@ -2165,7 +2165,7 @@ impl StepPipeline {
             let step_end =
                 d.latest_env.current_time + Duration::milliseconds((dt_secs * 1000.0) as i64);
             let current_tz = step_end.with_timezone(&tz);
-            if let Some(summary) = evaluator.step(net_kw, ev_w, dt_secs, current_tz)? {
+            if let Some(summary) = evaluator.step(net_w, ev_w, dt_secs, current_tz)? {
                 d.billing_summaries.push(summary);
             }
         }

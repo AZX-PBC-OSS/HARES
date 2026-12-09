@@ -109,7 +109,7 @@ pub struct ObservationWarnOnce {
 
 impl DwellingTelemetry {
     /// Verifies that the per-equipment electric power sum matches the
-    /// solver's total within `max(0.001, 1e-6 * |total|)`.
+    /// solver's total within `max(0.001, 1e-6 * |total|)` (a 1 mW floor).
     ///
     /// Raised from `run_timestep` (where the inputs are computed) in every
     /// build profile: a mismatch is a physics violation and fails the step
@@ -124,8 +124,8 @@ impl DwellingTelemetry {
         if diff > tolerance {
             return Err(HaresError::InvalidState(format!(
                 "telemetry electrical consistency at step {step}: \
-                 sum(equipment_power_w) {sum_equipment_power_w:.6} kW does not match \
-                 total_power_w {total_power_w:.6} kW (diff {diff:.6} kW)"
+                 sum(equipment_power_w) {sum_equipment_power_w:.6} W does not match \
+                 total_power_w {total_power_w:.6} W (diff {diff:.6} W)"
             )));
         }
         Ok(())
@@ -404,8 +404,17 @@ mod tests {
     #[test]
     fn consistency_check_fails_on_mismatched_electrical_power() {
         let err = DwellingTelemetry::verify_consistency(0, 3.0, 10.0)
-            .expect_err("sum(equipment_power)=3 != total=10 must fail");
-        assert!(err.to_string().contains("does not match"), "got: {err}");
+            .expect_err("sum(equipment_power)=3 W != total=10 W must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("does not match"), "got: {msg}");
+        assert!(
+            msg.contains(" W"),
+            "error must label its values in W, got: {msg}"
+        );
+        assert!(
+            !msg.contains("kW"),
+            "error must not label watt values kW, got: {msg}"
+        );
     }
 
     #[test]
@@ -417,14 +426,16 @@ mod tests {
     #[test]
     fn consistency_check_detects_small_mismatch() {
         let err = DwellingTelemetry::verify_consistency(0, 10.0, 10.1)
-            .expect_err("0.1 kW mismatch exceeds 0.001 kW tolerance and must fail");
+            .expect_err("0.1 W mismatch exceeds 0.001 W tolerance and must fail");
         assert!(err.to_string().contains("does not match"), "got: {err}");
     }
 
     #[test]
-    fn consistency_check_tolerates_sub_milliwatt_error() {
+    fn consistency_check_tolerates_up_to_one_milliwatt_error() {
         DwellingTelemetry::verify_consistency(0, 100.0001, 100.0)
-            .expect("0.0001 kW error is within 0.001 kW absolute tolerance");
+            .expect("0.0001 W error is within 0.001 W absolute tolerance");
+        DwellingTelemetry::verify_consistency(0, 0.001, 0.0)
+            .expect("an error exactly at the 0.001 W floor must pass");
     }
 
     // --- actor_telemetry resolution ---
