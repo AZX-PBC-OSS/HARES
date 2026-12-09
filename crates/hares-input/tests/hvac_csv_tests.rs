@@ -910,6 +910,22 @@ MSHP Cooler,16.0 SEER,1,0.70,0.80,\n",
         error.to_string().contains("COP"),
         "the load error must name the missing COP stage, got: {error}"
     );
+
+    // SHR is optional, but present malformed text is not an absent value.
+    // Treating it as absent would silently replace the declared coil split
+    // with the equipment's derived default.
+    let dir = tempfile::tempdir().unwrap();
+    write_minimal_defaults_tree(
+        dir.path(),
+        "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1,SHR 1,Capacity Ratio 2,Air Flow Ratio 2,COP 2,SHR 2\n\
+MSHP Cooler,16.0 SEER,2,0.70,0.80,3.5,not-a-number,1.0,1.0,3.0,not-a-number\n",
+    );
+    let error =
+        DefaultsStore::load(dir.path()).expect_err("malformed SHR values must fail the load");
+    assert!(
+        error.to_string().contains("SHR"),
+        "the load error must name the malformed SHR field, got: {error}"
+    );
 }
 
 #[test]

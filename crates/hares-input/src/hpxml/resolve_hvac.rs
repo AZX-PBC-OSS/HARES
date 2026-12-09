@@ -3355,9 +3355,9 @@ fn insert_efficiency_params(
     // ideal-HVAC heating input and the speed and startup-degradation fallbacks.
     // A standard `Annual*Efficiency` entry is primary; a legacy direct child is
     // the fallback only when no standard entry exists on the axis. Cooling
-    // metrics then follow the builders' precedence, not document order, so a
-    // coexisting SEER or explicit EER wins over CSPF and cannot acquire the
-    // ISO fixed-speed PLF accidentally.
+    // metrics then follow the builders' precedence, not document order. On
+    // equipment whose builder accepts SEER, a coexisting SEER or explicit EER
+    // wins over CSPF and cannot acquire the ISO fixed-speed PLF accidentally.
     let primary = ratings
         .iter()
         .find(|rating| !rating.is_legacy_direct)
@@ -3366,6 +3366,13 @@ fn insert_efficiency_params(
         use HvacRatingKind::{Ceer, Cop, Cspf, Eer, Eer2, KwPerTon, Seer, Seer2};
         [Seer2, Seer, Eer2, Eer, Cspf, KwPerTon, Cop, Ceer]
             .into_iter()
+            .filter(|metric| {
+                // Room AC has no SEER-to-EER substitution. Its supported
+                // ratings must stay effective when an inapplicable SEER entry
+                // is also present, rather than letting SEER suppress CSPF's
+                // speed inference and ISO cycling coefficient.
+                equipment_name != "Room AC" || !matches!(metric, Seer | Seer2)
+            })
             .find_map(|metric| ratings.iter().find(|rating| rating.metric == metric))
             .or(primary)
     } else {
@@ -5688,6 +5695,49 @@ mod tests {
                 assert_eq!(cfg.plf_cd, None);
                 assert!((cfg.eir - BTU_PER_HR_PER_W / value).abs() < 1e-12);
             }
+        }
+    }
+
+    /// A room AC cannot substitute SEER for its supported ratings. When CSPF
+    /// supplies the EIR alongside an inapplicable SEER entry, the CSPF remains
+    /// the effective rating and retains its ISO cycling coefficient.
+    #[test]
+    fn cspf_room_ac_keeps_iso_plf_when_seer_is_also_present() {
+        let cspf = 5.5_f64;
+        for cspf_first in [false, true] {
+            let seer = "<AnnualCoolingEfficiency><Units>SEER</Units><Value>16.0</Value></AnnualCoolingEfficiency>";
+            let cspf_rating = format!(
+                "<AnnualCoolingEfficiency><Units>CSPF</Units><Value>{cspf}</Value></AnnualCoolingEfficiency>"
+            );
+            let ratings = if cspf_first {
+                format!("{cspf_rating}{seer}")
+            } else {
+                format!("{seer}{cspf_rating}")
+            };
+            let systems = cooling_systems(&format!(
+                "<CoolingSystemType>room air conditioner</CoolingSystemType>\
+                 <CoolingCapacity>12000</CoolingCapacity>{ratings}"
+            ));
+            let (specs, warnings) =
+                resolve_systems_with_defaults_and_warnings(&systems, &DefaultsStore::empty())
+                    .expect("the supported CSPF rating resolves the room AC");
+            assert!(warnings.is_empty(), "cspf_first={cspf_first}: {warnings:?}");
+
+            let params = spec_params(&specs, "Room AC");
+            assert_eq!(params["cooling_efficiency_units"].as_str(), Some("CSPF"));
+            let cfg: RoomAcConfig = specs[0]
+                .typed_config
+                .as_ref()
+                .expect("typed config")
+                .typed()
+                .expect("RoomAcConfig");
+            let expected_eir = hares_physics::hvac_ratings::iso16358_fsd_cspf_to_eir_35(cspf);
+            assert!((cfg.eir - expected_eir).abs() < 1e-12);
+            assert_eq!(
+                cfg.plf_cd,
+                Some(ISO16358_FSD_CD),
+                "the CSPF-backed EIR must retain ISO C_D when SEER is also present"
+            );
         }
     }
 

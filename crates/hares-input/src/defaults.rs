@@ -2153,6 +2153,24 @@ fn load_hvac_multispeed_csv(
             });
         };
 
+        // SHR is optional, but a present malformed value must not become an
+        // absent value and silently select the equipment's derived default.
+        for stage in 1..=speeds {
+            let field = format!("SHR {stage}");
+            if let Some(raw) = record.get(&field)
+                && !raw.trim().is_empty()
+                && parse_trimmed_f64(raw.trim()).is_none()
+            {
+                return Err(DefaultsError::InvalidMultispeedRow {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "row {} ({hvac_name}) has invalid {field} '{raw}'; expected a number",
+                        row_idx + 1,
+                    ),
+                });
+            }
+        }
+
         let (capacity_ratios, airflow_ratios, cops, shrs) =
             parse_multispeed_stage_values(&record, speeds);
 
