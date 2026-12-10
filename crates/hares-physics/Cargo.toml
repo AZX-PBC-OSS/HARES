@@ -23,7 +23,13 @@ observe = ["hares-types/observe"]
 
 [dev-dependencies]
 approx = "0.5"
+criterion = { workspace = true }
 serde_json = { workspace = true }
+
+[[bench]]
+name = "borehole"
+path = "benches/borehole.rs"
+harness = false
 
 [lints]
 workspace = true
