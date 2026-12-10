@@ -252,7 +252,8 @@ fn cz4a_settings(start_time: DateTime<chrono::FixedOffset>, days: i64) -> Dwelli
     }
 }
 
-/// `forcing_computed_once_per_weather_and_time_grid`: three dwellings built/// from one parsed-weather handle on one time grid step ten steps each; the
+/// `forcing_computed_once_per_weather_and_time_grid`: three dwellings built
+/// from one parsed-weather handle on one time grid step ten steps each; the
 /// forcing computation counter moves by one (the table resolved once on the
 /// handle), not by the thirty per-step computations the duplicated path
 /// performs.

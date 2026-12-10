@@ -1080,12 +1080,10 @@ mod tests {
 
             // The count pin, bounded: the repeated call allocates what
             // the call before it allocated, within a handful of
-            // allocations. The measured steady-state counts on this
-            // fixture are 348 566 to 348 568 for the 48 hourly steps, a
-            // per-call spread of two with no trend: growth, or a hidden
-            // run pool large enough to matter, would move the count by the
-            // run's own size, not by two, and the retained-bytes pin above
-            // excludes a per-call leak.
+            // allocations. Growth, or a hidden run pool large enough to
+            // matter, would move the count by the run's own size rather
+            // than a small bookkeeping drift, and the retained-bytes pin
+            // above excludes a per-call leak.
             for drift in [(d2, d3), (d3, d4), (d4, d5)] {
                 assert!(
                     drift.0.abs_diff(drift.1) <= 4,

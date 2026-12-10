@@ -1308,6 +1308,9 @@ fn collect_tree_files(dir: &Path, relative: &str, out: &mut Vec<String>) -> std:
 /// The weather cache's key: the input's identity and the format a content
 /// input parses as.
 type WeatherCacheKey = (SourceIdentity, Option<WeatherFormat>);
+/// A schedule parse also depends on the weather's declared UTC offset when
+/// its timestamps are naive or generated from annual row indices.
+type ScheduleCacheKey = (SourceIdentity, u64);
 
 /// The many-home construction's parse cache: one parse per unique input.
 /// The weather and the defaults live for the cache's lifetime (a fleet's
@@ -1323,7 +1326,7 @@ pub struct ParsedInputsCache {
     weather: SingleFlight<WeatherCacheKey, ParsedWeather>,
     defaults: SingleFlight<DefaultsIdentity, ParsedDefaults>,
     hpxml: SingleFlight<SourceIdentity, ParsedHpxml>,
-    schedules: SingleFlight<SourceIdentity, ParsedSchedule>,
+    schedules: SingleFlight<ScheduleCacheKey, ParsedSchedule>,
 }
 
 impl ParsedInputsCache {
@@ -1368,9 +1371,15 @@ impl ParsedInputsCache {
             .hpxml
             .get_or_try_init(hpxml.identity(), || ParsedHpxml::parse(hpxml))?;
         let schedule_handle = match schedule {
-            Some(source) => Some(self.schedules.get_or_try_init(source.identity(), || {
-                ParsedSchedule::parse(source, Some(weather_handle.meta()))
-            })?),
+            Some(source) => {
+                let key = (
+                    source.identity(),
+                    weather_handle.meta().timezone_offset_h.to_bits(),
+                );
+                Some(self.schedules.get_or_try_init(key, || {
+                    ParsedSchedule::parse(source, Some(weather_handle.meta()))
+                })?)
+            }
             None => None,
         };
         ParsedInputs::from_handles(
@@ -1853,6 +1862,50 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&first_inputs.hpxml, &second_inputs.hpxml),
             "different contents are different parses"
+        );
+    }
+
+    /// A naive schedule's timestamps derive from the weather offset, so
+    /// equal schedule bytes used with different offsets are distinct cache
+    /// entries rather than whichever home's parse happened to win.
+    #[test]
+    fn schedule_cache_keys_naive_timestamps_by_weather_offset() {
+        let weather_text =
+            std::fs::read_to_string(repo_root().join("tests/fixtures/weather/cz4a_january.epw"))
+                .expect("the weather reads");
+        let weather = |offset: i32| WeatherInput::Text {
+            content: weather_text
+                .replacen(",-7.0,", &format!(",{offset}.0,"), 1)
+                .into(),
+            format: WeatherFormat::Epw,
+        };
+        let hpxml =
+            InputSource::Path(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"));
+        let schedule = InputSource::Text(
+            "timestamp,load\n2023-01-01 00:00:00,1\n2023-01-01 01:00:00,2\n".into(),
+        );
+        let defaults = DefaultsSource::directory(repo_root().join("python/hares/defaults"));
+        let cache = ParsedInputsCache::new();
+
+        let first = cache
+            .parsed_inputs(&hpxml, Some(&schedule), &weather(-7), &defaults, None)
+            .expect("the UTC-7 inputs parse");
+        let second = cache
+            .parsed_inputs(&hpxml, Some(&schedule), &weather(-5), &defaults, None)
+            .expect("the UTC-5 inputs parse");
+
+        assert_eq!(
+            first.schedule.schedule().timestamps[0]
+                .offset()
+                .local_minus_utc(),
+            -7 * 3600
+        );
+        assert_eq!(
+            second.schedule.schedule().timestamps[0]
+                .offset()
+                .local_minus_utc(),
+            -5 * 3600,
+            "the second weather's offset must not reuse the first weather's schedule"
         );
     }
 

@@ -53,8 +53,8 @@ FIELDS = ["total_power_w", "outdoor_temp"]
 def cal_config(**kw: Any) -> SimulationConfig:
     """The calibration witnesses' config: the BEopt inputs at 900 s, the
     warm-up disabled unless a test sets it (the warm-up witnesses set the
-    criteria explicitly). ``kw`` overrides the defaults field for
-    field."""
+    criteria explicitly). Keyword arguments override these defaults field
+    by field."""
     base: dict[str, Any] = {
         "start_time": START,
         "duration": 6 * 3600,
@@ -117,6 +117,19 @@ def schema_metadata(run) -> dict[str, str]:
     """The run's IPC schema's metadata, the bytes keys decoded."""
     schema = cast(Any, ipc_table(run)).schema
     return {k.decode(): v.decode() for k, v in schema.metadata.items()}
+
+
+def table_buffer_addresses(table: Any) -> list[int]:
+    """Every non-null Arrow buffer address in a table, in column order:
+    two reads of one report compare equal only when the export served the
+    same batch rather than re-concatenating."""
+    return [
+        buffer.address
+        for column in table.columns
+        for chunk in column.chunks
+        for buffer in chunk.buffers()
+        if buffer is not None
+    ]
 
 
 def failure_of(excinfo) -> Any:
@@ -865,19 +878,58 @@ class TestReportBufferSharing:
         second = read_period_report()
         assert first.num_rows == 24, "the period's report holds every step"
         assert len(first.column("Time").chunks) == 1, "one rechunked batch"
-
-        def buffer_addresses(table: Any) -> list[int]:
-            return [
-                buffer.address
-                for column in table.columns
-                for chunk in column.chunks
-                for buffer in chunk.buffers()
-                if buffer is not None
-            ]
-
-        assert buffer_addresses(first) == buffer_addresses(second), (
+        assert table_buffer_addresses(first) == table_buffer_addresses(second), (
             "the second results access shares the first's rechunked buffers"
         )
+
+    def test_many_periods_share_rechunked_buffers_and_ipc_across_evaluations(self):
+        """Six distinct periods (more than the forcing cache's four-table
+        strong bound) over a memory report: repeated evaluations return
+        byte-identical IPC, and every period's report shares the same Arrow
+        buffers across separate run.results accesses. The periods exercise
+        the reuse path's bounded forcing cache; the buffer comparison proves
+        the run-owned rechunk caches survive across accesses for every
+        period, not just the first."""
+        from hares import Destination, ReportSpec, Selection
+
+        config = SimulationConfig(
+            start_time=START,
+            duration=6 * 3600,
+            time_res=900,
+            warmup=None,
+            output_chunk_size=5,
+            reports=[ReportSpec("frame", Selection.verbosity(0), Destination.memory())],
+        )
+        source = make_source(schedule=None, config=config)
+        periods = [
+            (f"2019-{month:02d}-15T10:00:00-07:00", 6 * 3600) for month in range(1, 7)
+        ]
+        first = evaluate(source, periods=periods, seed=42)
+        second = evaluate(source, periods=periods, seed=42)
+        assert first.n_periods == 6
+        assert first.ipc_bytes() == second.ipc_bytes(), (
+            "the distinct periods' IPC must be byte-identical across repeated evaluations"
+        )
+
+        def read_period_reports(run: Any) -> list[Any]:
+            return [
+                pa.RecordBatchReader.from_stream(period.reports[0].arrow()).read_all()
+                for period in run.results
+            ]
+
+        first_access = read_period_reports(first)
+        second_access = read_period_reports(first)
+        for period_index, (before, after) in enumerate(
+            zip(first_access, second_access, strict=True)
+        ):
+            assert before.num_rows == 24, f"period {period_index} holds every step"
+            assert len(before.column("Time").chunks) == 1, (
+                f"period {period_index}'s report is one rechunked batch"
+            )
+            assert table_buffer_addresses(before) == table_buffer_addresses(after), (
+                f"period {period_index}'s second results access must share the "
+                "first's rechunked buffers"
+            )
 
 
 class TestReusedPeriodZero:
