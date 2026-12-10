@@ -1179,16 +1179,9 @@ impl EnvelopeLookup {
         // physical line is derived from those same bytes below, and one
         // in-memory source keeps the two consistent.
         let source = lut_source_bytes(path, swap)?;
-        // Physical line breaks: LF, CRLF (counted once at its LF), or a
-        // standalone CR, which the CSV reader also accepts as a terminator.
-        let line_break_offsets: Vec<u64> = source
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, byte)| {
-                (*byte == b'\n' || (*byte == b'\r' && source.get(offset + 1) != Some(&b'\n')))
-                    .then_some(offset as u64)
-            })
-            .collect();
+        // Physical line provenance over the same bytes the reader reads; the
+        // shared index owns the CRLF/CR/blank-line rationale.
+        let lines = crate::schedule::PhysicalLineIndex::new(&source);
         let mut rdr = csv::Reader::from_reader(std::io::Cursor::new(&source[..]));
         let headers = rdr
             .headers()
@@ -1205,24 +1198,9 @@ impl EnvelopeLookup {
                 reason: e.to_string(),
             })?;
             // The record's physical 1-based line, so a preceding record
-            // containing quoted newlines cannot shift it. The csv crate's
-            // recorded position cannot be used directly: on a CRLF row the
-            // \r ends the record and the terminator's remainder (and any
-            // empty lines after it) is consumed by the next record's read,
-            // so its line and byte lag behind. The shipped tables are CRLF.
-            // The record's true start is the reported byte offset advanced
-            // past the run of terminator bytes, and its line is the
-            // line breaks strictly before that start, plus one.
-            let csv_line = record
-                .position()
-                .map(|pos| {
-                    let mut start = pos.byte();
-                    while matches!(source.get(start as usize), Some(b'\n') | Some(b'\r')) {
-                        start += 1;
-                    }
-                    1 + line_break_offsets.partition_point(|&offset| offset < start) as u64
-                })
-                .unwrap_or(0);
+            // containing quoted newlines cannot shift it. The shared
+            // `PhysicalLineIndex` owns the CRLF/CR/blank-line rationale.
+            let csv_line = record.position().map_or(0, |pos| lines.line_at(pos.byte()));
             let mut row: BoundaryTypeRow =
                 record
                     .deserialize(Some(&headers))

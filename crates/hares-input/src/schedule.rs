@@ -620,18 +620,15 @@ pub(crate) fn parse_schedule_csv_str(
     coverage_period: Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)>,
 ) -> Result<ScheduleTimeSeries, ScheduleError> {
     crate::parse_counts::bump_schedule();
-    // Strip a leading UTF-8 BOM so `csv::Position::byte()` offsets index the
-    // input directly and a BOM-prefixed header parses cleanly (`str::trim`
-    // does not remove U+FEFF).
-    let contents = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(contents.as_bytes());
+    let (contents, mut reader) = csv_record_reader(contents);
+    let lines = PhysicalLineIndex::new(contents.as_bytes());
     let mut record = csv::StringRecord::new();
 
     // The first non-blank record is the header.
-    if next_record_span(&mut reader, &mut record, contents)?.is_none() {
+    if next_record_span(&mut reader, &mut record, contents)
+        .map_err(|err| csv_parse_error(err, &lines))?
+        .is_none()
+    {
         return Err(ScheduleError::Parse("schedule CSV is empty".to_string()));
     }
     let headers: Vec<String> = record.iter().map(str::to_string).collect();
@@ -724,22 +721,11 @@ pub(crate) fn parse_schedule_csv_str(
     let mut saw_offset = false;
     let mut saw_naive = false;
 
-    while let Some((start, end)) = next_record_span(&mut reader, &mut record, contents)? {
-        let row = record.position().map_or(0, |position| position.line());
-        // `csv-core` closes a still-open quoted field at end of input without
-        // reporting it, so a truncated final quoted value would otherwise
-        // parse as if its closing quote were present. Once the reader enters
-        // a quoted field, record terminators are consumed as field content,
-        // so an unclosed quoted field swallows every remaining byte through
-        // EOF: only a record whose span reaches the end of the input can end
-        // inside one, and any earlier record was closed by an unquoted
-        // terminator. Checking the span end first keeps the scan O(1) per
-        // record instead of re-reading the rest of the file.
-        if end == contents.len()
-            && contents
-                .get(start..end)
-                .is_some_and(ends_inside_quoted_field)
-        {
+    while let Some((start, end)) = next_record_span(&mut reader, &mut record, contents)
+        .map_err(|err| csv_parse_error(err, &lines))?
+    {
+        let row = lines.line_at(start as u64);
+        if ends_inside_unterminated_quote(contents, start, end) {
             return Err(ScheduleError::Parse(format!(
                 "row {row}: unterminated quoted field at end of CSV"
             )));
@@ -1073,24 +1059,101 @@ pub(crate) fn normalize_column_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Strip a leading UTF-8 BOM and open a record-span reader over the
+/// stripped contents: a `has_headers(false)` / `flexible(true)` reader whose
+/// byte offsets index the returned string, which the caller keeps alongside
+/// the reader for span and line diagnostics. (`csv-core` strips a BOM from
+/// the fields it yields but leaves its bytes in the raw record span, and
+/// `str::trim` does not remove U+FEFF, so an unstripped BOM makes a leading
+/// blank line read as a non-blank record.)
+pub(crate) fn csv_record_reader(contents: &str) -> (&str, csv::Reader<&[u8]>) {
+    let contents = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+    let reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(contents.as_bytes());
+    (contents, reader)
+}
+
+/// A CSV source's physical line breaks, so a record's byte offset can be
+/// mapped to the 1-based physical line it starts on.
+///
+/// The `csv` crate's recorded position cannot be used directly: on a CRLF
+/// row the `\r` ends the record and the terminator's remainder (and any
+/// empty lines after it) is consumed by the next record's read, so its line
+/// and byte lag behind. Build one index over the same bytes the reader
+/// reads and ask it for each record's line; the shipped construction tables
+/// are CRLF.
+pub(crate) struct PhysicalLineIndex<'a> {
+    source: &'a [u8],
+    line_break_offsets: Vec<usize>,
+}
+
+impl<'a> PhysicalLineIndex<'a> {
+    /// Precompute the physical line-break offsets of `source`: LF, CRLF
+    /// (counted once at its LF), or a standalone CR, which the CSV reader
+    /// also accepts as a terminator.
+    pub(crate) fn new(source: &'a [u8]) -> Self {
+        let line_break_offsets = source
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, byte)| {
+                (*byte == b'\n' || (*byte == b'\r' && source.get(offset + 1) != Some(&b'\n')))
+                    .then_some(offset)
+            })
+            .collect();
+        Self {
+            source,
+            line_break_offsets,
+        }
+    }
+
+    /// The 1-based physical line containing the record whose `csv-core`
+    /// position reports `byte_offset`: advance past the run of terminator
+    /// bytes the previous read left at the span's start, then count the
+    /// line breaks strictly before it.
+    pub(crate) fn line_at(&self, byte_offset: u64) -> u64 {
+        let start = skip_record_terminators(self.source, byte_offset as usize);
+        1 + self
+            .line_break_offsets
+            .partition_point(|&offset| offset < start) as u64
+    }
+}
+
+/// Advance a byte offset past a run of CSV record-terminator bytes (`\n` or
+/// `\r`). `csv-core` leaves the previous terminator's remainder (and any
+/// blank lines after it) at the start of the next record's reported span on
+/// CRLF input, so both the record's raw span and its physical line begin
+/// after that run.
+fn skip_record_terminators(source: &[u8], mut offset: usize) -> usize {
+    while matches!(source.get(offset), Some(b'\n' | b'\r')) {
+        offset += 1;
+    }
+    offset
+}
+
 /// Read the next non-blank CSV record, returning the byte span of its raw
-/// input, or `None` at end of input.
+/// input, or `None` at end of input. Reader errors surface as `csv::Error`
+/// so callers map them into their own error type.
 ///
 /// `csv-core` skips truly empty lines but emits a whitespace-only line as a
 /// one-field record; the raw span distinguishes such a line (skipped) from a
 /// quoted empty field (kept).
-fn next_record_span(
+pub(crate) fn next_record_span(
     reader: &mut csv::Reader<&[u8]>,
     record: &mut csv::StringRecord,
     contents: &str,
-) -> Result<Option<(usize, usize)>, ScheduleError> {
+) -> Result<Option<(usize, usize)>, csv::Error> {
     loop {
-        if !reader.read_record(record).map_err(csv_parse_error)? {
+        if !reader.read_record(record)? {
             return Ok(None);
         }
-        let start = record
-            .position()
-            .map_or(0, |position| position.byte() as usize);
+        let start = skip_record_terminators(
+            contents.as_bytes(),
+            record
+                .position()
+                .map_or(0, |position| position.byte() as usize),
+        );
         let end = reader.position().byte() as usize;
         if contents
             .get(start..end)
@@ -1102,13 +1165,31 @@ fn next_record_span(
 }
 
 /// Map a `csv::Error` to a row-numbered schedule parse error.
-fn csv_parse_error(err: csv::Error) -> ScheduleError {
+fn csv_parse_error(err: csv::Error, lines: &PhysicalLineIndex) -> ScheduleError {
     let row = err
         .position()
         .map_or("unknown row".to_string(), |position| {
-            format!("row {}", position.line())
+            format!("row {}", lines.line_at(position.byte()))
         });
     ScheduleError::Parse(format!("{row}: malformed CSV: {err}"))
+}
+
+/// Whether the record spanning `contents[start..end]` is the input's last
+/// bytes and ends inside an unterminated quoted field.
+///
+/// `csv-core` closes a still-open quoted field at end of input without
+/// reporting it, so a truncated final quoted value would otherwise parse as
+/// if its closing quote were present. Once the reader enters a quoted field,
+/// record terminators are consumed as field content, so an unclosed quoted
+/// field swallows every remaining byte through EOF: only a record whose span
+/// reaches the end of the input can end inside one, and any earlier record
+/// was closed by an unquoted terminator. Checking the span end first keeps
+/// the scan O(1) per record instead of re-reading the rest of the file.
+pub(crate) fn ends_inside_unterminated_quote(contents: &str, start: usize, end: usize) -> bool {
+    end == contents.len()
+        && contents
+            .get(start..end)
+            .is_some_and(ends_inside_quoted_field)
 }
 
 /// Whether a raw CSV record ends inside an unterminated quoted field.
@@ -2319,6 +2400,30 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "schedule parse error: row 2: expected 2 columns, found 3"
+        );
+    }
+
+    /// A malformed row's `row {n}` diagnostic names its physical 1-based
+    /// line on CRLF input too, including when a blank line sits between the
+    /// header and the offending row: the reader consumes the previous
+    /// terminator's remainder and the blank line with the next record, so a
+    /// position-based line would lag behind.
+    #[test]
+    fn rejects_crlf_rows_at_their_physical_line() {
+        let short_row = "Time,Load (kW)\r\n2021-01-01T00:00:00-07:00\r\n";
+        let err = parse_schedule_csv_str(short_row, &[], None, None)
+            .expect_err("a short CRLF row must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "schedule parse error: row 2: expected 2 columns, found 1"
+        );
+
+        let after_blank = "Time,Load (kW)\r\n\r\n2021-01-01T00:00:00-07:00\r\n";
+        let err = parse_schedule_csv_str(after_blank, &[], None, None)
+            .expect_err("a short CRLF row behind a blank line must be rejected");
+        assert_eq!(
+            err.to_string(),
+            "schedule parse error: row 3: expected 2 columns, found 1"
         );
     }
 

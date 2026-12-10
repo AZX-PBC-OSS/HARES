@@ -30,8 +30,9 @@ use crate::defaults::DefaultsStore;
 use crate::draw_profile::normalize_draw_profile_at_mean;
 use crate::hpxml::{MICROWAVE_DEFAULT_ANNUAL_KWH, build_spec};
 use crate::schedule::{
-    ColumnAggregation, ScheduleColumn, ScheduleFormatFamily, ScheduleTimeSeries,
-    resolve_occupancy_column, schedule_format_family,
+    ColumnAggregation, PhysicalLineIndex, ScheduleColumn, ScheduleFormatFamily, ScheduleTimeSeries,
+    csv_record_reader, ends_inside_unterminated_quote, next_record_span, resolve_occupancy_column,
+    schedule_format_family,
 };
 use crate::setpoint_source::SetpointSource;
 
@@ -395,7 +396,7 @@ const COLUMN_MAPPINGS: &[ColumnMapping] = &[
 /// `inject_occupancy_schedule`.
 pub const DEFAULT_SCHEDULES_CSV: &str = "Default Schedule Parameters.csv";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DefaultScheduleProfile {
     /// The 24 hourly fractions for weekdays.
     pub weekday_fractions: [f64; 24],
@@ -496,12 +497,18 @@ impl ProfileRow<'_> {
 /// `Default Schedule Parameters.csv` in `defaults_dir`, keyed by "OCHRE Name"
 /// (e.g. "Indoor Lighting", "MELs").
 ///
-/// Strict: an unreadable file, a row with fewer than five fields, a value
-/// that does not parse, a value count other than 24 (fractions) or 12
-/// (monthly multipliers), a second row for the same profile and element,
-/// and a profile missing any of its
+/// Strict: an unreadable file, a file with no records at all, a row with
+/// fewer than five fields, a value that does not parse, a value count other
+/// than 24 (fractions) or 12 (monthly multipliers), a second row for the
+/// same profile and element, and a profile missing any of its
 /// `weekday_fractions` / `weekend_fractions` / `month_multipliers` rows are
-/// all errors naming the file, the line, the profile and the element.
+/// all errors. Every error names the file; record errors also name the
+/// physical 1-based line and, where available, the profile and element.
+/// Blank lines between records are skipped; otherwise the file is parsed as
+/// RFC 4180 CSV through the same record reader as the schedule files. The
+/// single-line header must name `OCHRE Name`, `OCHRE Element`, and `Values`
+/// in columns three through five, with `Data Source` optional in column six;
+/// additional trailing columns are ignored.
 pub fn load_default_profiles(defaults_dir: &Path) -> Result<DefaultProfiles, HaresError> {
     crate::parse_counts::bump_profiles();
     let csv_path = defaults_dir.join(DEFAULT_SCHEDULES_CSV);
@@ -531,15 +538,82 @@ fn parse_profiles_csv(content: &str, csv_path: &Path) -> Result<DefaultProfiles,
     let mut weekend_map: HashMap<String, (usize, [f64; 24])> = HashMap::new();
     let mut month_map: HashMap<String, (usize, [f64; 12])> = HashMap::new();
 
-    for (idx, line) in content.lines().enumerate().skip(1) {
-        let line_no = idx + 1;
+    let (content, mut reader) = csv_record_reader(content);
+    let lines = PhysicalLineIndex::new(content.as_bytes());
+    let mut record = csv::StringRecord::new();
 
-        // Parse CSV line handling quoted "Values" field
-        let fields = parse_csv_line(line);
+    // An unterminated quoted field swallows every remaining byte through
+    // EOF, so only the record whose span reaches the end of the input can be
+    // truncated; `ends_inside_unterminated_quote` owns that check and its
+    // rationale. Applied to the header record too: an unterminated header
+    // quote swallows the rest of the file.
+    let unterminated_quote = |start: usize, end: usize, line_no: usize| {
+        ends_inside_unterminated_quote(content, start, end).then(|| {
+            HaresError::Io(format!(
+                "'{}' line {line_no}: unterminated quoted field at end of CSV",
+                csv_path.display()
+            ))
+        })
+    };
+
+    // The first non-blank record is the header.
+    let (header_start, header_end) = next_record_span(&mut reader, &mut record, content)
+        .map_err(|err| profiles_csv_error(csv_path, err, &lines))?
+        .ok_or_else(|| {
+            HaresError::Io(format!(
+                "'{}': the default schedule profiles CSV is empty",
+                csv_path.display()
+            ))
+        })?;
+    let header_line = lines.line_at(header_start as u64) as usize;
+    if let Some(err) = unterminated_quote(header_start, header_end, header_line) {
+        return Err(err);
+    }
+    // The EOF guard cannot infer intent when a quote left open in the header
+    // is closed by a later record's quoted values. The header is single-line:
+    // this rejects that malformed record even when the quote opens in an
+    // ignored trailing column. Validate the columns the loader relies on too,
+    // so a malformed header cannot silently discard its first data record.
+    let valid_header = record.len() >= 5
+        && record
+            .iter()
+            .all(|field| !field.contains('\n') && !field.contains('\r'))
+        && ["OCHRE Name", "OCHRE Element", "Values"]
+            .iter()
+            .enumerate()
+            .all(|(index, expected)| {
+                record
+                    .get(index + 2)
+                    .is_some_and(|actual| actual.trim() == *expected)
+            })
+        && (record.len() == 5
+            || record
+                .get(5)
+                .is_some_and(|actual| actual.trim() == "Data Source"));
+    if !valid_header {
+        return Err(HaresError::Io(format!(
+            "'{}' line {header_line}: malformed CSV header: expected a single-line header \
+             with OCHRE Name, OCHRE Element, and Values in columns 3 through 5, with \
+             optional Data Source in column 6",
+            csv_path.display()
+        )));
+    }
+
+    while let Some((start, end)) = next_record_span(&mut reader, &mut record, content)
+        .map_err(|err| profiles_csv_error(csv_path, err, &lines))?
+    {
+        let line_no = lines.line_at(start as u64) as usize;
+        if let Some(err) = unterminated_quote(start, end, line_no) {
+            return Err(err);
+        }
+
+        // Parse CSV record handling quoted "Values" field
+        let fields: Vec<&str> = record.iter().collect();
         if fields.len() < 5 {
+            let raw = content.get(start..end).unwrap_or_default();
             return Err(HaresError::Io(format!(
                 "'{}' line {line_no}: row has {} fields, expected at least 5 \
-                 (Schedule Name, Element, OCHRE Name, OCHRE Element, Values, Data Source): '{line}'",
+                 (Schedule Name, Element, OCHRE Name, OCHRE Element, Values, Data Source): '{raw}'",
                 csv_path.display(),
                 fields.len(),
             )));
@@ -660,24 +734,18 @@ fn parse_profiles_csv(content: &str, csv_path: &Path) -> Result<DefaultProfiles,
     })
 }
 
-/// Parse a single CSV line, respecting double-quoted fields.
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in line.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(current.clone());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    fields.push(current);
-    fields
+/// Map a `csv::Error` to a profiles parse error naming the file and the
+/// 1-based physical line the reader reported.
+fn profiles_csv_error(csv_path: &Path, err: csv::Error, lines: &PhysicalLineIndex) -> HaresError {
+    let line = err
+        .position()
+        .map_or("unknown line".to_string(), |position| {
+            format!("line {}", lines.line_at(position.byte()))
+        });
+    HaresError::Io(format!(
+        "'{}' {line}: malformed CSV: {err}",
+        csv_path.display()
+    ))
 }
 
 /// Compute the annual mean of a schedule profile analytically.
@@ -5146,27 +5214,339 @@ mod tests {
     }
 
     /// A second row for the same profile and element is an error naming
-    /// both lines, never a silent override by the later row.
+    /// both lines, never a silent override by the later row, for both LF and
+    /// CRLF files.
     #[test]
     fn load_default_profiles_rejects_a_duplicate_profile_row() {
         let dir = tempdir().expect("create temp dir");
         write_defaults_csv_with_setpoints(dir.path());
         let path = dir.path().join("Default Schedule Parameters.csv");
-        let mut csv = std::fs::read_to_string(&path).expect("read the written csv");
-        csv.push_str(
-            "Schedules,Lighting,Indoor Lighting,month_multipliers,\"1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0\"\n",
+        let base = std::fs::read_to_string(&path).expect("read the written csv");
+        let content = format!(
+            "{base}Schedules,Lighting,Indoor Lighting,month_multipliers,\"1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0\"\n"
         );
-        std::fs::write(&path, csv).expect("rewrite the csv");
 
-        let err = super::load_default_profiles(dir.path())
-            .expect_err("a duplicate profile row must not override the first");
+        for terminator in ["\n", "\r\n"] {
+            std::fs::write(&path, content.replace('\n', terminator)).expect("rewrite the csv");
+            let err = super::load_default_profiles(dir.path())
+                .expect_err("a duplicate profile row must not override the first");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Indoor Lighting")
+                    && msg.contains("month_multipliers")
+                    && msg.contains("line 4")
+                    && msg.contains("line 11"),
+                "terminator {terminator:?}: the error names the profile, the element and both \
+                 lines, got: {msg}"
+            );
+        }
+    }
+
+    // ── Default-profile CSV record handling (RFC 4180 constructs) ──
+
+    /// A profiles CSV header plus one complete Indoor Lighting profile.
+    fn minimal_profiles_csv() -> String {
+        let weekday = ["0.5"; 24].join(",");
+        let weekend = ["0.25"; 24].join(",");
+        let months = ["1.0"; 12].join(",");
+        format!(
+            "Category,Name,OCHRE Name,OCHRE Element,Values,Data Source\n\
+             Schedules,Lighting,Indoor Lighting,weekday_fractions,\"{weekday}\"\n\
+             Schedules,Lighting,Indoor Lighting,weekend_fractions,\"{weekend}\"\n\
+             Schedules,Lighting,Indoor Lighting,month_multipliers,\"{months}\"\n"
+        )
+    }
+
+    fn parsed_lighting_profile(content: &str) -> super::DefaultScheduleProfile {
+        super::parse_default_profiles_str(content, std::path::Path::new("profiles.csv"))
+            .expect("the profiles CSV must parse")
+            .get("Indoor Lighting")
+            .expect("the Indoor Lighting profile must be loaded")
+            .clone()
+    }
+
+    /// A leading UTF-8 BOM is stripped before parsing, so a BOM-prefixed
+    /// profiles file parses like the same bytes without it (`str::trim`
+    /// does not remove U+FEFF).
+    #[test]
+    fn profiles_csv_accepts_a_leading_utf8_bom() {
+        let plain = minimal_profiles_csv();
+        let bommed = format!("\u{FEFF}{plain}");
+        assert_eq!(
+            parsed_lighting_profile(&bommed),
+            parsed_lighting_profile(&plain),
+            "a BOM-prefixed profiles file must parse to the same profiles"
+        );
+    }
+
+    /// CRLF line endings parse like LF: a Windows-authored profiles file
+    /// must not leave a trailing carriage return on its last field.
+    #[test]
+    fn profiles_csv_accepts_crlf_line_endings() {
+        let content = minimal_profiles_csv().replace('\n', "\r\n");
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+    }
+
+    /// Blank (and whitespace-only) lines between records are skipped, not
+    /// read as one-field rows.
+    #[test]
+    fn profiles_csv_accepts_blank_lines_between_records() {
+        let content = format!(
+            "\n{}\n   \n",
+            minimal_profiles_csv()
+                .trim_end_matches('\n')
+                .replace("\n", "\n\n")
+        );
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekend_fractions, [0.25; 24]);
+    }
+
+    /// Additional trailing metadata columns are ignored just as they are on
+    /// data rows; validating the known header prefix must not narrow that
+    /// existing replacement-file behaviour.
+    #[test]
+    fn profiles_csv_accepts_additional_trailing_columns() {
+        let content = minimal_profiles_csv().replace('\n', ",extra\n");
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+    }
+
+    /// A doubled quote inside a quoted profile name parses as one literal
+    /// quote (RFC 4180 escaping), never as a field terminator or two quotes
+    /// in the name used to retrieve the profile.
+    #[test]
+    fn profiles_csv_accepts_doubled_quotes_in_a_field() {
+        let content =
+            minimal_profiles_csv().replace("Indoor Lighting", "\"Indoor \"\"Lighting\"\"\"");
+        let profiles =
+            super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+                .expect("a profile name containing escaped quotes must parse");
+        let profile = profiles
+            .get("Indoor \"Lighting\"")
+            .expect("the escaped quotes decode to one literal quote each");
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+    }
+
+    /// A quoted Data Source field spanning physical lines is one record,
+    /// and the records after it still parse with their values intact: the
+    /// multiline field must not swallow or shift the following rows.
+    #[test]
+    fn profiles_csv_accepts_a_multiline_quoted_data_source_field() {
+        let weekday_field = format!("\"{}\"", ["0.5"; 24].join(","));
+        let content = minimal_profiles_csv().replace(
+            &weekday_field,
+            &format!("{weekday_field},\"Table C.3(5),\ncited in the\n2010 protocol\""),
+        );
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+        assert_eq!(profile.weekend_fractions, [0.25; 24]);
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+    }
+
+    /// A file with no records at all (empty or whitespace-only) fails
+    /// closed naming the file, instead of parsing to an empty profile set
+    /// that only surfaces later as per-name lookup errors.
+    #[test]
+    fn profiles_csv_rejects_a_file_with_no_records() {
+        for content in ["", "\n   \n"] {
+            let err =
+                super::parse_default_profiles_str(content, std::path::Path::new("profiles.csv"))
+                    .expect_err("a profiles file with no records must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("profiles.csv") && msg.contains("empty"),
+                "the error must name the file and the missing records, got: {msg}"
+            );
+        }
+    }
+
+    /// An unterminated quoted field in the header record fails closed,
+    /// naming the file and the 1-based line, instead of silently closing
+    /// the quote at end of input.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_quoted_field_in_the_header() {
+        // The header's third field opens a quoted field that end of input
+        // truncates: an unterminated header quote would swallow the rest of
+        // the file, so there is no data row to lean on, the parse itself
+        // must fail naming the header line.
+        let content = "Category,Name,\"OCHRE Name,OCHRE Element,Values,Data Source";
+        let err = super::parse_default_profiles_str(content, std::path::Path::new("profiles.csv"))
+            .expect_err("an unterminated quoted field in the header must fail closed");
         let msg = err.to_string();
         assert!(
-            msg.contains("Indoor Lighting")
-                && msg.contains("month_multipliers")
-                && msg.contains("line 4")
-                && msg.contains("line 11"),
-            "the error names the profile, the element and both lines, got: {msg}"
+            msg.contains("profiles.csv")
+                && msg.contains("unterminated quoted field")
+                && msg.contains("line 1"),
+            "the error must name the file and the header line, got: {msg}"
+        );
+    }
+
+    /// A missing closing quote in the header must still fail when later
+    /// records contain quoted values. Their quotes must not make the
+    /// truncated header look like a valid multiline record and return the
+    /// remaining profiles as though the input were valid.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_header_quote_before_data_rows() {
+        for header_column in [
+            "Category",
+            "Name",
+            "OCHRE Name",
+            "OCHRE Element",
+            "Values",
+            "Data Source",
+        ] {
+            let mut content =
+                minimal_profiles_csv().replacen(header_column, &format!("\"{header_column}"), 1);
+            let first_data_row = content
+                .find('\n')
+                .map(|index| index + 1)
+                .expect("the fixture has a header line");
+            content.insert_str(
+                first_data_row,
+                "Schedules,Constant,N/A,ConstantScheduleCoefficients,\"0.1\"\n",
+            );
+            let err =
+                super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+                    .expect_err("an unterminated header quote before data rows must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("profiles.csv")
+                    && msg.contains("malformed CSV header")
+                    && msg.contains("line 1"),
+                "{header_column}: the error must name the file and header line, got: {msg}"
+            );
+        }
+    }
+
+    /// Additional header metadata is ignored, but an open quote there must
+    /// not swallow a skipped row and launder the malformed header into a
+    /// successful parse.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_quote_in_an_additional_header_column() {
+        let content = minimal_profiles_csv().replacen(
+            "Data Source\n",
+            "Data Source,\"Metadata\n\
+             Schedules,Constant,N/A,ConstantScheduleCoefficients,\"0.1\"\n",
+            1,
+        );
+        let err = super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+            .expect_err("an unterminated quote in any header column must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("profiles.csv")
+                && msg.contains("malformed CSV header")
+                && msg.contains("line 1"),
+            "the error must name the file and header line, got: {msg}"
+        );
+    }
+
+    /// An unterminated quoted field in a data row fails closed, naming the
+    /// file and the record's first 1-based line, instead of swallowing the
+    /// remaining rows into the open quote.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_quoted_field_in_a_data_row() {
+        // Truncate the last record's quoted values field mid-way: the
+        // closing quote is gone and the record reaches end of input.
+        let content = minimal_profiles_csv()
+            .strip_suffix("\"\n")
+            .expect("the fixture ends with a quoted values field")
+            .to_string();
+        let last_record_line = content.lines().count();
+        let err = super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+            .expect_err("an unterminated quoted field in a data row must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("profiles.csv")
+                && msg.contains("unterminated quoted field")
+                && msg.contains(&format!("line {last_record_line}")),
+            "the error must name the file and the truncated record's first line, got: {msg}"
+        );
+    }
+
+    /// The migration preserves the row-boundary validations and their
+    /// physical, 1-based source lines through the public content parser,
+    /// for both LF and CRLF terminators. The final case puts the same defect
+    /// behind a blank line, where the terminator remainder and the blank
+    /// line are consumed by the next record's read, so a naive
+    /// position-based line drifts wider than one.
+    #[test]
+    fn profiles_csv_row_validation_errors_keep_file_and_line_context() {
+        let complete_profiles = minimal_profiles_csv();
+        let mut short_row_lines: Vec<&str> = complete_profiles.lines().collect();
+        short_row_lines[1] = "Schedules,Lighting,Indoor Lighting,weekday_fractions";
+        let short_row = short_row_lines.join("\n");
+        let non_numeric = minimal_profiles_csv().replacen("\"0.5,0.5", "\"0.5,nope", 1);
+        let weekday_field = format!("\"{}\"", ["0.5"; 24].join(","));
+        let wrong_count = minimal_profiles_csv().replacen(&weekday_field, "\"0.5\"", 1);
+        let unknown_element =
+            minimal_profiles_csv().replacen("weekday_fractions", "daily_fractions", 1);
+        let non_numeric_after_blank = {
+            let mut lines: Vec<&str> = non_numeric.lines().collect();
+            lines.insert(1, "");
+            lines.join("\n")
+        };
+
+        for terminator in ["\n", "\r\n"] {
+            for (content, expected_line, expected) in [
+                (&short_row, 2usize, "row has 4 fields"),
+                (
+                    &non_numeric,
+                    2,
+                    "value 'nope' does not parse as a finite number",
+                ),
+                (&wrong_count, 2, "1 values, expected 24"),
+                (&unknown_element, 2, "unknown element 'daily_fractions'"),
+                (
+                    &non_numeric_after_blank,
+                    3,
+                    "value 'nope' does not parse as a finite number",
+                ),
+            ] {
+                let content = content.replace('\n', terminator);
+                let err = super::parse_default_profiles_str(
+                    &content,
+                    std::path::Path::new("profiles.csv"),
+                )
+                .expect_err("an invalid profile row must be rejected");
+                assert!(
+                    matches!(err, hares_types::HaresError::Io(_)),
+                    "profile row errors remain I/O errors: {err}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("profiles.csv")
+                        && msg.contains(&format!("line {expected_line}"))
+                        && msg.contains(expected),
+                    "terminator {terminator:?}: the error must retain its file, line, and \
+                     validation detail, got: {msg}"
+                );
+            }
+        }
+    }
+
+    /// A profile with only some of its three required rows is rejected as
+    /// incomplete rather than returned with zero-filled defaults.
+    #[test]
+    fn profiles_csv_rejects_a_profile_with_a_missing_element() {
+        let content = minimal_profiles_csv()
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| (index != 1).then_some(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err = super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+            .expect_err("a profile without weekday fractions must be rejected");
+        assert!(matches!(err, hares_types::HaresError::Io(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("profiles.csv")
+                && msg.contains("Indoor Lighting")
+                && msg.contains("has no weekday_fractions row"),
+            "the error must name the file, profile, and missing element, got: {msg}"
         );
     }
 
@@ -7148,16 +7528,23 @@ mod tests {
     /// data source). The profile parser skips the rows whose OCHRE Name is
     /// "N/A" or empty, so the citation census and the Table C.3(2)
     /// coefficient pins, which must cover every row including those, read
-    /// the file's raw rows through the engine's own CSV line parser.
+    /// the file's raw records through the engine's own record-span reader.
     fn vendored_default_schedules_rows() -> Vec<(String, String, String, String)> {
         let content = std::fs::read_to_string(vendored_default_schedules_csv_path())
             .expect("the vendored OCHRE defaults CSV is readable (is the submodule checked out?)");
+        let (content, mut reader) = super::csv_record_reader(&content);
+        let mut record = csv::StringRecord::new();
+        super::next_record_span(&mut reader, &mut record, content)
+            .expect("the vendored OCHRE defaults CSV parses");
         let mut rows = Vec::new();
-        for line in content.lines().skip(1) {
-            let fields = super::parse_csv_line(line);
+        while super::next_record_span(&mut reader, &mut record, content)
+            .expect("the vendored OCHRE defaults CSV parses")
+            .is_some()
+        {
+            let fields: Vec<&str> = record.iter().collect();
             assert!(
                 fields.len() >= 5,
-                "a vendored CSV row has fewer than five fields: {line}"
+                "a vendored CSV row has fewer than five fields: {fields:?}"
             );
             rows.push((
                 fields[0].trim().to_string(),
