@@ -3,10 +3,10 @@
 //! environment counts (16, 64, 256), with and without the per-step dict.
 //!
 //! Both entrypoints are the extension's own `pub fn`s, driven in-process
-//! through the crate's `bench_api` facade: the real PyO3 boundary over real
-//! initialized `Dwelling`s and real float64 buffers, not a mock. The two
+//! through the crate's `bench_api` facade: the entrypoints' Rust bodies over
+//! real initialized `Dwelling`s and real float64 buffers, not a mock. The two
 //! arms of one configuration run back-to-back in the same Criterion
-//! invocation (the group alternates them per configuration), so a sitting's
+//! invocation (the group runs adjacent arms per configuration), so a sitting's
 //! drift lands on both sides of its own pair instead of charging one side.
 //!
 //! Each measured call steps every environment once, advancing the episode.

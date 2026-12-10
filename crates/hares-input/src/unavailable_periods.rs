@@ -14,8 +14,6 @@
 //! (`HotWaterDishwasher` to `Dishwasher`, `HotWaterClothesWasher` to
 //! `ClothesWasher`) before the table is consulted.
 
-use std::sync::Arc;
-
 use chrono::{Datelike, Timelike};
 
 use crate::hpxml::HpxmlError;
@@ -407,9 +405,9 @@ pub fn apply_unavailable_periods(
             "unavailable period flags computed",
         );
     }
-    let mut zeroed: Vec<&str> = Vec::new();
-    for (col_idx, name) in schedule.column_names.iter().enumerate() {
-        let Some(row) = unavailable_period_row_for_column(name) else {
+    let mut zeroed_indices: Vec<usize> = Vec::new();
+    for col_idx in 0..schedule.column_names.len() {
+        let Some(row) = unavailable_period_row_for_column(&schedule.column_names[col_idx]) else {
             continue;
         };
         // The column zeroes on the steps a period of a kind that applies
@@ -436,14 +434,20 @@ pub fn apply_unavailable_periods(
         let Some(first_flagged) = first_flagged else {
             continue;
         };
-        let column = Arc::make_mut(&mut schedule.columns[col_idx]);
+        let column = schedule
+            .column_mut(col_idx)
+            .expect("column_names and columns have equal length");
         for (i, flagged) in flags.iter().enumerate().skip(first_flagged) {
             if kinds.iter().any(|kind| kind_flagged(flagged, *kind)) {
                 column[i] = 0.0;
             }
         }
-        zeroed.push(name);
+        zeroed_indices.push(col_idx);
     }
+    let zeroed: Vec<&str> = zeroed_indices
+        .iter()
+        .map(|&idx| schedule.column_names[idx].as_str())
+        .collect();
     tracing::debug!(
         columns = ?zeroed,
         periods = ?periods

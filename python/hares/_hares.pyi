@@ -3847,12 +3847,16 @@ class ActionPlan:
 # row-major order, so a transposed or reshaped view would land its floats
 # on the wrong dwellings. A 1-D buffer of the exact item count is the flat
 # form. action_bounds: one finite (low, high), low <= high, per
-# action_layout column, shared by every dwelling of the call. A bad pair, a
-# dwelling whose deadband target holds a narrower band, or a dwelling whose
-# equipment is missing or would reject its signal raises ValueError before
-# any signal reaches any dwelling. include_step_dict (default False) builds
-# each row's "step" dict, the same dict Dwelling.step() returns; the
-# default builds none: the observation buffer is the fast channel.
+# action_layout column, shared by every dwelling of the call. batch_step
+# compiles its layout via ActionPlan for deterministic sorted target order,
+# so case-variant duplicate fields (for example heat_c and HEAT_C on the
+# same equipment) and malformed layouts with actions=None raise ValueError.
+# A bad pair, a dwelling whose deadband target holds a narrower band, or a
+# dwelling whose equipment is missing or would reject its signal raises
+# ValueError before any signal reaches any dwelling. include_step_dict
+# (default False) builds each row's "step" dict, the same dict
+# Dwelling.step() returns; the default builds none: the observation buffer
+# is the fast channel.
 #
 # A step whose observation read fails ends that environment with its
 # error: terminated=True, info["error_msg"] holding the error, and its
@@ -3868,15 +3872,19 @@ def batch_step(
     include_step_dict: bool = False,
 ) -> list[dict[str, Any]]: ...
 
-# batch_step_with_plan: the same result contract as batch_step (the same
-# rows, observations and info) with the action layout, signal mapping and
-# bounds compiled once into an ActionPlan. The step runs detached with two
-# lock acquisitions per environment (a serial read-only validation pass, then
-# one execution lock per environment on the Rayon pool), and dispatches
-# targets in deterministic BTreeMap order.
+# batch_step_with_plan: the precompiled action-plan path for the same result
+# contract as batch_step (the same rows, observations and info), with the
+# action layout, signal mapping and bounds compiled once into an ActionPlan.
+# Precompiling eliminates per-step Python action-layout and bounds marshaling
+# and plan compilation, reducing calling-thread allocations 2-3x on eligible
+# batches, while total wall-clock latency remains governed by Rayon step
+# execution on small single-column layouts. The step runs detached with two
+# lock acquisitions per environment (a read-only validation pass, then one
+# execution lock per environment on the Rayon pool), and dispatches targets
+# in deterministic BTreeMap order.
 #
-# Fast-path preconditions: every dwelling handle is unique (a repeated handle
-# would be stepped twice); no dwelling configures
+# Precompiled action-plan preconditions: every dwelling handle is unique (a
+# repeated handle would be stepped twice); no dwelling configures
 # health_policy.max_clamped_actions (the parallel execution cannot report the
 # health-policy violation atomically); and the caller guarantees no other
 # thread mutates a dwelling for the duration of the call. The first two are

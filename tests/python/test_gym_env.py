@@ -3290,6 +3290,50 @@ def test_a_configured_clamp_limit_falls_back_to_legacy_batch_step(
         env.step(np.full((1, 1), 100.0, dtype=np.float64))
 
 
+@pytest.mark.parametrize(
+    "use_python_fallback",
+    [False, True],
+    ids=["native-legacy", "python-fallback"],
+)
+def test_clamp_limit_error_in_later_row_leaves_earlier_dwelling_unstepped(
+    use_python_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A health-policy clamp violation in a later row must raise before any
+    dwelling steps on both native and pure-Python fallback paths, leaving
+    every dwelling at timestep_index 0."""
+    import hares.rl.vec_env as vec_module
+    from hares._hares import HaresHealthPolicyError
+
+    dwellings = [
+        PyDwelling.from_hpxml(
+            hpxml=HPXML,
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=seed,
+                health_policy=HealthPolicy(max_clamped_actions=0),
+            ),
+        )
+        for seed in (0, 1)
+    ]
+    env = _vec_env_with_dwellings(dwellings)
+    if use_python_fallback:
+        monkeypatch.setattr(vec_module, "rust_batch_step", None)
+
+    actions = np.array([[21.0], [100.0]], dtype=np.float64)
+    with pytest.raises(HaresHealthPolicyError):
+        env.step(actions)
+
+    assert [d.telemetry().timestep_index for d in env.envs] == [0, 0], (
+        "neither dwelling may step when a later row crosses max_clamped_actions"
+    )
+
+
 def test_duplicate_dwelling_handles_fall_back_to_legacy_batch_step(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -3323,7 +3367,9 @@ def test_a_replaced_action_attribute_falls_back_to_legacy_batch_step(
     """Replacing any of the three action attributes the plan was compiled
     from after ``__init__`` routes the step through legacy batch_step (the
     plan no longer witnesses the env's action surface), and a content-equal
-    replacement still steps the fast path's own results."""
+    replacement still steps the precompiled plan's own results."""
+    import hares.rl.vec_env as vec_module
+
     reference = _step_outputs(
         _vec_env_with_dwellings([_make_dwelling(seed=0), _make_dwelling(seed=0)])
     )
@@ -3331,12 +3377,25 @@ def test_a_replaced_action_attribute_falls_back_to_legacy_batch_step(
     value = getattr(env, attribute)
     setattr(env, attribute, dict(value) if isinstance(value, dict) else list(value))
 
-    calls = _watch_legacy_batch_step(monkeypatch)
+    assert vec_module.rust_batch_step is vec_module._extension_batch_step, (
+        "rust_batch_step must remain identical to _extension_batch_step so "
+        "only the replaced attribute's identity witness trips fallback"
+    )
+    real_planned = vec_module._extension_batch_step_with_plan
+    planned_calls = [0]
+
+    def watched_planned(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        planned_calls[0] += 1
+        return real_planned(*args, **kwargs)
+
+    monkeypatch.setattr(vec_module, "_extension_batch_step_with_plan", watched_planned)
     outputs = _step_outputs(env)
 
-    assert calls == [1], "the replaced attribute's step routes through legacy batch_step"
+    assert planned_calls == [0], (
+        "replacing the action attribute must bypass batch_step_with_plan"
+    )
     assert outputs == reference, (
-        "the content-equal replacement steps the fast path's own results"
+        "the content-equal replacement steps the precompiled plan's own results"
     )
 
 

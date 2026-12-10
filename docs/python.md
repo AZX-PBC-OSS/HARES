@@ -259,7 +259,7 @@ name; a unit that names none fails when the dwelling is built.
 The `hares.rl` package wraps the engine in Gymnasium environments
 (`DwellingGymEnv` for one dwelling, `VecDwellingGymEnv` for a fleet stepped
 through the extension's batch entrypoints: the precompiled
-`batch_step_with_plan` fast path when its preconditions hold, legacy
+`batch_step_with_plan` action-plan path when its preconditions hold, legacy
 `batch_step` outside them; the vector class is a
 `gymnasium.vector.VectorEnv`, the per-env spaces on
 `single_observation_space`/`single_action_space`, so the standard vector
@@ -351,22 +351,30 @@ themselves under `"warnings"`, only when the count is non-zero), and a
 failed step's fatal flag is the dwelling's own state, never its message's
 wording.
 
-The lower-level `ActionPlan` + `batch_step_with_plan` pair is the same
-contract precompiled: `ActionPlan(action_layout,
+The lower-level `ActionPlan` + `batch_step_with_plan` pair is the
+precompiled action-plan path for the same contract: `ActionPlan(action_layout,
 signal_type_by_equipment, action_bounds)` validates the layout once
 (duplicate and case-variant duplicate fields, removed action keys, unknown
 signal types, a `deadband_c` column with no setpoint, malformed bounds) and
 `batch_step_with_plan(dwellings, actions, plans, plan, obs_out,
 include_step_dict=False)` steps with two lock acquisitions per environment
-on the Rayon pool and deterministic target order. It is the fast path only
-for a batch whose dwelling handles are unique, none of which configures
+on the Rayon pool and deterministic target order. Precompiling eliminates
+per-step Python action-layout and bounds marshaling and plan compilation,
+reducing calling-thread allocations 2-3x on eligible batches, while total
+wall-clock latency remains governed by Rayon step execution on small
+single-column layouts. This precompiled action-plan path applies only to a
+batch whose dwelling handles are unique, none of which configures
 `health_policy.max_clamped_actions`, and none of which is mutated
 concurrently for the duration of the call; legacy `batch_step` remains the
-compatibility path outside those preconditions. `VecDwellingGymEnv`
-compiles its plan in the constructor and dispatches every eligible step
-through it automatically: unique dwelling handles, no configured
-`max_clamped_actions`, and the module's `batch_step` entrypoint unmodified
-(with the action attributes the plan was compiled from unreplaced).
+compatibility path outside those preconditions. Legacy `batch_step` also
+compiles its action layout through `ActionPlan` for deterministic sorted
+target dispatch, so it rejects case-variant duplicate fields (for example
+`heat_c` and `HEAT_C` on the same equipment) and validates malformed layouts
+even when `actions=None`. `VecDwellingGymEnv` compiles its plan in the
+constructor and dispatches every eligible step through `batch_step_with_plan`
+automatically: unique dwelling handles, no configured `max_clamped_actions`,
+and the module's `batch_step` entrypoint unmodified (with the action
+attributes the plan was compiled from unreplaced).
 
 Two resource contracts the batch paths own. `Fleet.simulate` runs its
 homes on a process-wide pool cached per thread count: the first call

@@ -4,7 +4,7 @@ The Rust ``batch_step`` entrypoint (covered in test_gym_batch_step.py) drains
 ``Dwelling.take_warnings()`` into ``info["warning_count"]`` (int, always
 present) and ``info["warnings"]`` (list[str], only when non-zero). These tests
 pin that contract onto ``VecDwellingGymEnv.step``, which runs on the extension's
-batch entrypoints (the precompiled fast path or legacy ``batch_step``), and onto
+batch entrypoints (the precompiled action-plan path or legacy ``batch_step``), and onto
 ``DwellingGymEnv.step``, which drives one dwelling from Python.
 
 ``VecDwellingGymEnv`` imports without gymnasium (numpy only), so its tests run
@@ -86,17 +86,22 @@ def test_vec_rust_path_preserves_warning_count_key():
 
 
 @pytest.mark.parametrize(
-    "also_missing_fast_path_symbols",
-    [False, True],
+    ("missing_symbols", "expected_match"),
+    [
+        ({"batch_step"}, "batch_step"),
+        ({"ActionPlan", "batch_step_with_plan"}, "ActionPlan|batch_step_with_plan"),
+    ],
     ids=["legacy-entrypoint-only", "mixed-version-extension"],
 )
 def test_vec_env_refuses_to_import_without_the_extension_entrypoint(
     monkeypatch: pytest.MonkeyPatch,
-    also_missing_fast_path_symbols: bool,
+    missing_symbols: set[str],
+    expected_match: str,
 ):
-    """A missing ``batch_step`` is an import error, not a silent Python
-    fallback: an extension that does not register the entrypoint fails the
-    module's import."""
+    """Missing required extension symbols are an import error, not a silent
+    Python fallback: an extension missing ``batch_step``, or a mixed-version
+    extension that carries ``batch_step`` without ``ActionPlan`` and
+    ``batch_step_with_plan``, fails closed at import."""
     import importlib
     import importlib.util
     import sys
@@ -105,11 +110,8 @@ def test_vec_env_refuses_to_import_without_the_extension_entrypoint(
     from hares import _hares as real_extension
 
     stub = types.ModuleType("hares._hares")
-    missing = {"batch_step"}
-    if also_missing_fast_path_symbols:
-        missing.update({"ActionPlan", "batch_step_with_plan"})
     for name in dir(real_extension):
-        if name not in missing and not name.startswith("__"):
+        if name not in missing_symbols and not name.startswith("__"):
             setattr(stub, name, getattr(real_extension, name))
 
     real_module = importlib.import_module("hares.rl.vec_env")
@@ -120,11 +122,11 @@ def test_vec_env_refuses_to_import_without_the_extension_entrypoint(
         Path(module_file),
     )
     assert spec is not None and spec.loader is not None
-    probe = importlib.util.module_from_spec(spec)
+    loaded = importlib.util.module_from_spec(spec)
 
     monkeypatch.setitem(sys.modules, "hares._hares", stub)
-    with pytest.raises(ImportError, match="batch_step"):
-        spec.loader.exec_module(probe)
+    with pytest.raises(ImportError, match=expected_match):
+        spec.loader.exec_module(loaded)
 
 
 def test_vec_step_paths_surface_the_same_rejected_control_warnings(

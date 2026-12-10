@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-# A mixed-version extension must fail on the legacy entrypoint first.
+# Import the legacy batch_step entrypoint first so an extension missing it
+# fails immediately on batch_step; a mixed-version extension that carries
+# batch_step without ActionPlan or batch_step_with_plan fails closed on the
+# missing precompiled-plan symbol below.
 from hares._hares import batch_step as _extension_batch_step
 
 # isort: split
@@ -85,9 +88,9 @@ _warned_initial_nan: bool = False
 
 def _configures_clamp_limit(dwelling: PyDwelling) -> bool:
     """Whether the dwelling's run health escalates clamped actions: the
-    fast path's per-dwelling precondition, decided once at construction.
-    A dwelling without a usable config (the time_res fallback's own case)
-    configures none."""
+    precompiled action-plan path's per-dwelling precondition, decided once at
+    construction. A dwelling without a usable config (the time_res fallback's
+    own case) configures none."""
     try:
         return dwelling.config().health_policy.max_clamped_actions is not None
     except AttributeError:  # a dwelling-like without config() has no clamp limit
@@ -170,7 +173,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
     `single_action_space` (the fleet steps one shared space), and the
     base's `close` bookkeeping drives `close_extras`.
 
-    Every step dispatches through the extension's precompiled fast path
+    Every step dispatches through the extension's precompiled action-plan path
     (`batch_step_with_plan`, the `ActionPlan` built in the constructor)
     when the plan's preconditions hold: the module's `rust_batch_step`
     entrypoint is unmodified, every dwelling handle is unique, no dwelling
@@ -284,7 +287,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
             action_high.append(high)
         self._action_bounds = list(zip(action_low, action_high, strict=True))
 
-        # The fast-path plan: the layout, signal mapping and bounds compiled
+        # The precompiled action plan: the layout, signal mapping and bounds compiled
         # once (the extension validates the same faults the legacy batch path
         # re-compiles at every step). The three witnesses below are the plan's
         # own originals: step() dispatches through batch_step_with_plan only
@@ -677,18 +680,18 @@ class VecDwellingGymEnv(_VectorEnvBase):
                 info["step"] = step_data
                 infos.append(info)
         else:
-            # Every row is validated before any dwelling is touched: a
-            # refused action in one environment leaves every dwelling
-            # unstepped, the batch path's atomic refusal.
+            # Every row is validated, then every row's clamp count and control
+            # signals are applied, both before any dwelling steps: a refused
+            # action or clamp-limit violation in one environment leaves every
+            # dwelling unstepped, matching native legacy batch_step ordering.
             rows = list(zip(self._dwellings, arr, strict=True))
             prepared = [
                 self._prepare_actions(dwelling, action_row)
                 for dwelling, action_row in rows
             ]
-            for idx, ((dwelling, action_row), signals) in enumerate(
-                zip(rows, prepared, strict=True)
-            ):
+            for (dwelling, action_row), signals in zip(rows, prepared, strict=True):
                 self._apply_actions(dwelling, action_row, signals)
+            for idx, dwelling in enumerate(self._dwellings):
                 step_data, terminated, info = _python_step_row(
                     dwelling, plans[idx], self._obs_buffer[idx]
                 )

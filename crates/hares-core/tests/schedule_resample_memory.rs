@@ -5,10 +5,10 @@
 //! separate binary because `#[global_allocator]` applies to the whole test
 //! executable). The workload is the resample the fleet runs per dwelling: a
 //! 15-minute, 16-column ResStock schedule CSV (35040 rows) taken to the
-//! fleet's 1-minute step, then the per-dwelling copy the environment build
-//! holds. The counters' byte channel pins the schedule table's net growth;
-//! the value pin asserts the zero-order hold every representation must
-//! preserve bitwise.
+//! fleet's 1-minute step, then the per-dwelling clones the environment builds
+//! share through `Arc` pointers. The counters' byte channel pins the schedule
+//! table's net growth; the value pin asserts the zero-order hold every
+//! representation must preserve bitwise.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,6 +92,20 @@ fn resample_holds_the_source_resolution_not_an_expanded_copy() {
         resampled.columns.len(),
         std::mem::size_of::<DateTime<chrono::FixedOffset>>(),
     );
+
+    // On the compact sharing branch, resampled must share timestamps and every
+    // column directly with source by pointer rather than deep-copying them.
+    assert!(
+        Arc::ptr_eq(&source.timestamps, &resampled.timestamps),
+        "the compact resample shares the source timestamps by pointer"
+    );
+    assert_eq!(source.columns.len(), resampled.columns.len());
+    for (col, (src, dst)) in source.columns.iter().zip(&resampled.columns).enumerate() {
+        assert!(
+            Arc::ptr_eq(src, dst),
+            "the compact resample shares source column {col} by pointer"
+        );
+    }
 
     // The held source rows cost about the table itself; the pin allows twice
     // that so the counter's own overhead cannot flake. A materialised 1-minute
