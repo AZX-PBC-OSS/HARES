@@ -182,7 +182,7 @@ Gaussian parameterisation.
 
 - Event-based: daily (arrival_minute, duration_minutes, start_soc, weight) sampling
 - **Always** policy (default): plugs in whenever in window
-- **LowSoc** policy: only plugs in if SOC < threshold (default 0.3)
+- **LowSoc** policy: plugs in if SOC < threshold (default 0.3); the range-anxiety backstop can also connect the vehicle above that threshold
 - Arrival/departure times jittered by configurable fuzz minutes
 
 ## Charging Strategy Constraints

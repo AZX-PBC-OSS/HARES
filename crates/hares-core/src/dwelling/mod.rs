@@ -13456,25 +13456,26 @@ master_seed = 0
             .find(|s| s.name == "EvDriver:EV1")
             .expect("checkpoint must carry the EV driver's state");
         assert_eq!(
-            entry.schema_version, 5,
-            "the EV driver snapshot schema is version 5 (the schedule sources; \
-             v4 held the SI energies alone)"
+            entry.schema_version, 6,
+            "the EV driver snapshot schema is version 6 (the HomeUnplugged phase; \
+             v5 held the schedule sources without it)"
         );
-        // Tamper: pretend the blob was written by an earlier build.
-        entry.schema_version = 1;
+        // Tamper: pretend the blob was written by the immediately previous
+        // build, whose phase enum has no `HomeUnplugged`.
+        entry.schema_version = 5;
 
         let mut dwelling_b = Dwelling::from_toml_config(&toml_path).expect("build dwelling B");
         dwelling_b.add_actor(make_driver()).unwrap();
 
         let err = dwelling_b
             .load_checkpoint(checkpoint)
-            .expect_err("a v1 EV driver blob must be rejected");
+            .expect_err("a v5 EV driver blob must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("actor schema version mismatch")
                 && msg.contains("EvDriver:EV1")
-                && msg.contains("blob=1")
-                && msg.contains("expected=5"),
+                && msg.contains("blob=5")
+                && msg.contains("expected=6"),
             "error must name the actor and both versions; got: {msg}"
         );
         assert!(

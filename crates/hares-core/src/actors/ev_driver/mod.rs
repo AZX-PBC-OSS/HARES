@@ -94,7 +94,7 @@ struct DayEvent {
 /// State machine phase for the driver's day.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum DriverPhase {
-    /// At home, plugged in (or waiting to plug in).
+    /// At home, physically connected to the charger.
     HomePluggedIn,
     /// Currently driving (multi-step drain). Carries the departed day's
     /// plan: a trip whose steps cross midnight into a day that rolls
@@ -111,6 +111,14 @@ enum DriverPhase {
     /// Away from home (parked, not driving), awaiting the departed trip's
     /// home-arrival minute — carried from the same plan (see `Driving`).
     Away { plan: DayEvent },
+    /// At home, parked but not connected to the charger. The driver has not
+    /// plugged in (for example, arrived above a `PlugInPolicy::LowSoc`
+    /// threshold). The phase is the truthful physical-connection state:
+    /// charging decisions and charger commands require `HomePluggedIn`.
+    /// Appended after the transit variants so the existing serialized
+    /// discriminants are unchanged; the checkpoint version still bumps
+    /// because the snapshot shape gained a phase.
+    HomeUnplugged,
 }
 
 /// Hysteresis band (SOC fraction) for SocGate lower_threshold.
@@ -662,6 +670,10 @@ impl EvDriverActor {
                 .and_then(|id| env.equipment_core.get(&id))
                 .and_then(|co| co.flows.electric_w)
                 .map(|p| p.signed_w()),
+            // Unplugged at home: no charger is connected, so there is no
+            // charger-mediated flow to observe (the home port carries no
+            // current for this vehicle).
+            DriverPhase::HomeUnplugged => None,
             // allowed: away charge power is telemetry-only by design — while
             // AwayPluggedIn the equipment zeroes its residential
             // active_power_w (the away charger is off-site from the
@@ -691,7 +703,7 @@ impl EvDriverActor {
         // SOC channel: report the equipment's ground-truth SOC whenever the
         // equipment core is observable. `estimated_soc` is the driver's
         // behavioral belief — reconciled only at observation events
-        // (arrival, day start) — and can sit far from truth across a
+        // (arrival, departure, day start) — and can sit far from truth across a
         // multi-hour charging span, which made this channel read as "the car
         // never charges". When the equipment is not registered the channel
         // degrades to the estimate (`resolve_equipment_id` has already warned
@@ -796,12 +808,15 @@ impl EvDriverActor {
         }
         self.current_day_ordinal = ordinal;
 
-        // Reconcile estimated_soc at day start when plugged in. Overnight grid
+        // Reconcile estimated_soc at day start while at home. Overnight grid
         // charging can change actual SOC without a new plug-in event — the
         // driver observes the battery level when waking up. The arrival
         // reconciliation (above) covers the plug-in event itself; this covers
-        // multi-day stay-at-home scenarios.
-        if matches!(self.phase, DriverPhase::HomePluggedIn) {
+        // multi-day stay-at-home scenarios, plugged in or not.
+        if matches!(
+            self.phase,
+            DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged
+        ) {
             self.reconcile_soc(env, "day_start");
         }
 
@@ -1002,10 +1017,12 @@ impl EvDriverActor {
 
     /// Reconcile estimated_soc to actual equipment SOC.
     ///
-    /// Called at plug-in and day-start to align the driver's energy-accounting
-    /// estimate with the equipment BMS's measured state of charge. This closes
-    /// the drift gap that accumulates during driving when the driver
-    /// overestimates discharge and underestimates charge.
+    /// Called on arrival, before departure and at day-start to align the
+    /// driver's energy-accounting estimate with the equipment BMS's measured
+    /// state of charge. This closes the drift gap that accumulates during
+    /// driving when the driver overestimates discharge and underestimates
+    /// charge, and captures overnight grid charging before the departure
+    /// decision.
     fn reconcile_soc(&mut self, env: &EnvironmentState, _event_label: &str) {
         if let Some(actual) = self.actual_soc(env) {
             #[cfg(feature = "observe")]
@@ -1033,46 +1050,81 @@ impl EvDriverActor {
         }
     }
 
+    /// Whether the driver should be connected to the home charger now: the
+    /// plug-in policy says the perceived SOC is low enough, or the
+    /// range-anxiety backstop says the next trip would strand them. Single
+    /// home for the home-connection predicate shared by the arrival decision
+    /// and the `HomeUnplugged` self-heal.
+    fn wants_home_charge(&self, env: &EnvironmentState) -> bool {
+        self.should_plug_in() || self.needs_range_anxiety_override(env)
+    }
+
+    /// Emit the home plug-in and enter `HomePluggedIn`. Every path that
+    /// decides to charge at home routes through here so the physical
+    /// connection (the `EvPlugIn` dispatch) and the phase stay in step.
+    fn plug_in_at_home(&mut self, out: &mut Vec<DispatchRequest>) {
+        out.push(DispatchRequest {
+            target: self.vehicle.target.clone(),
+            signal: ControlSignal::EvPlugIn {
+                state: EvConnectionState::HomePluggedIn,
+            },
+            priority: PriorityTier::Schedule,
+        });
+        self.phase = DriverPhase::HomePluggedIn;
+    }
+
+    /// The at-home per-step decision: reconnect an unplugged vehicle when the
+    /// driver wants charge, then evaluate the charger while plugged in. The
+    /// single home for the non-driving-day and pre-departure arms, which
+    /// differ only in whether the day's event exists.
+    fn heal_and_charge_at_home(
+        &mut self,
+        env: &EnvironmentState,
+        current_minute: u16,
+        out: &mut Vec<DispatchRequest>,
+    ) {
+        if matches!(self.phase, DriverPhase::HomeUnplugged) && self.wants_home_charge(env) {
+            self.plug_in_at_home(out);
+        }
+        if matches!(self.phase, DriverPhase::HomePluggedIn) {
+            self.evaluate_charging(env, current_minute, out);
+        }
+    }
+
     /// The SOC below which the day's expected driving plus the
     /// range-anxiety buffer would strand the driver, and the distance
     /// figure the threshold was computed from. Single home for the anxiety-band
     /// arithmetic: the trigger check, its observe diagnostics, and the
     /// override's urgency gate must all read the same band.
     ///
-    /// Computes from the day's actual drive_j when available, blended via
-    /// `max(day_specific, expected_daily_distance_m)` so the threshold is
-    /// never lower than the static mean - minimum protection even on
-    /// below-average days. Falls back to `expected_daily_distance_m` on
-    /// non-driving days.
+    /// Blends the day's actual `drive_j` with the expected daily trip in the
+    /// energy domain via `max`, so the threshold is never lower than the
+    /// static mean - minimum protection even on below-average days - and
+    /// applies `temp_efficiency_multiplier` exactly once. Falls back to the
+    /// expected daily trip on non-driving days.
     fn anxiety_band(&self, env: &EnvironmentState) -> (f64, f64) {
-        let ambient_c = env.weather.outdoor_temp_c;
-        let temp_mult = temp_efficiency_multiplier(ambient_c);
+        let temp_mult = temp_efficiency_multiplier(env.weather.outdoor_temp_c);
+        let fuel_economy_j_per_m = self.fuel_economy_j_per_m.max(0.01);
 
-        let day_specific_distance_m = match self.todays_event {
-            Some(event) => event.drive_j / self.fuel_economy_j_per_m.max(0.01),
-            None => self.expected_daily_distance_m,
+        // Blend in the energy domain. `todays_event.drive_j` already carries
+        // `temp_efficiency_multiplier` from the day roll, so the expected
+        // trip is brought to the same energy face before the `max`, and the
+        // multiplier is applied to the blended total exactly once. Blending
+        // pseudo-distances instead (dividing the tempered drive_j by fuel
+        // economy and multiplying by the multiplier again) would square it
+        // in cold weather and inflate the threshold.
+        let expected_trip_j = self.expected_daily_distance_m * fuel_economy_j_per_m * temp_mult;
+        let trip_j = match self.todays_event {
+            Some(event) => event.drive_j.max(expected_trip_j),
+            None => expected_trip_j,
         };
+        let buffer_j = self.range_anxiety_distance_m * fuel_economy_j_per_m * temp_mult;
+        let anxiety_soc = (trip_j + buffer_j) / self.capacity_j.max(1.0);
 
-        let distance_for_anxiety = day_specific_distance_m.max(self.expected_daily_distance_m);
-
-        #[cfg(debug_assertions)]
-        {
-            if let Some(event) = self.todays_event {
-                let trip_distance_m = event.drive_j / self.fuel_economy_j_per_m.max(0.01);
-                debug_assert!(
-                    (distance_for_anxiety - trip_distance_m.max(self.expected_daily_distance_m))
-                        .abs()
-                        < 1e-9,
-                    "anxiety distance must be computed from day-specific drive_j \
-                     (blended with expected_daily_distance_m via max)"
-                );
-            }
-        }
-
-        let anxiety_j = (distance_for_anxiety + self.range_anxiety_distance_m)
-            * self.fuel_economy_j_per_m
-            * temp_mult;
-        let anxiety_soc = anxiety_j / self.capacity_j.max(1.0);
+        // Diagnostic only: the blended trip's distance at this step's
+        // temperature, so the reported figure is the distance the band's
+        // energy term actually represents.
+        let distance_for_anxiety = trip_j / (fuel_economy_j_per_m * temp_mult);
         (anxiety_soc, distance_for_anxiety)
     }
 
@@ -1102,12 +1154,11 @@ impl EvDriverActor {
         {
             let day_drive_j = self.todays_event.map(|e| e.drive_j).unwrap_or(0.0);
             let triggered = soc < anxiety_soc;
-            // `plugged_in` is derived from the plug-in policy at the current SOC,
-            // not from `DriverPhase`: the phase conflates "at home" with
-            // "physically connected", so it cannot answer "is the vehicle
-            // plugged in". `should_plug_in()` is the observable proxy.
-            // `non_driving_day` distinguishes the non-driving-day override call
-            // site (decide's None arm) from the normal in-phase evaluation.
+            // `plugged_in` reports the home-connection phase directly:
+            // `HomePluggedIn` is connected to the home charger;
+            // `HomeUnplugged` and the transit phases are not home-connected.
+            // `non_driving_day` distinguishes the non-driving-day override
+            // call site (decide's None arm) from normal in-phase evaluation.
             tracing::debug!(
                 actor = %self.name,
                 anxiety_soc,
@@ -1117,7 +1168,7 @@ impl EvDriverActor {
                 range_anxiety_distance_m = self.range_anxiety_distance_m,
                 perceived_soc = soc,
                 non_driving_day = self.todays_event.is_none(),
-                plugged_in = self.should_plug_in(),
+                plugged_in = matches!(self.phase, DriverPhase::HomePluggedIn),
                 triggered,
                 "EV driver range anxiety evaluation"
             );
@@ -1328,9 +1379,9 @@ impl EvDriverActor {
     /// reports the observed battery gap (the same face as the `soc`
     /// channel), so it tracks the shrinking gap during a charging session
     /// instead of freezing at the driver's belief, which only moves on
-    /// driving steps and the arrival/day-start reconciliations. Falls back
-    /// to the belief in the warned unresolved-equipment mode, exactly like
-    /// the `soc` channel.
+    /// driving steps and the arrival/departure/day-start reconciliations.
+    /// Falls back to the belief in the warned unresolved-equipment mode,
+    /// exactly like the `soc` channel.
     fn telemetry_estimate_context<'a>(
         &self,
         env: &'a EnvironmentState,
@@ -1601,7 +1652,7 @@ impl Actor for EvDriverActor {
         // The Driving and Away arms below therefore run on their carried
         // plan regardless of `todays_event`; only the home arm consults it.
         match self.phase {
-            DriverPhase::HomePluggedIn => {
+            DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged => {
                 let Some(event) = self.todays_event else {
                     // A non-driving day still charges: route through the same
                     // `evaluate_charging` the driving-day path uses, so the
@@ -1613,12 +1664,20 @@ impl Actor for EvDriverActor {
                     // previous evening in force through the entire day, so a
                     // window strategy would miss its own window on the ~20% of
                     // days with no trip. Only meaningful while at home: an Away
-                    // vehicle cannot plug into the home charger.
-                    self.evaluate_charging(env, current_minute, out);
+                    // vehicle cannot plug into the home charger. An unplugged
+                    // vehicle self-heals into the charger first when the
+                    // policy or the anxiety backstop says it should charge.
+                    self.heal_and_charge_at_home(env, current_minute, out);
                     self.populate_telemetry(env, before_out, out);
                     return;
                 };
                 if self.minute_matches(current_minute, event.departure_minute) {
+                    // Reconcile before departing so overnight grid charging
+                    // enters the driver's belief: the departure decision (and
+                    // the trip that follows) must start from the observed
+                    // pack, not from a belief frozen at the last arrival.
+                    self.reconcile_soc(env, "departure");
+
                     // A trip the pack cannot cover is cancelled, not driven
                     // short: a driver who cannot complete the trip does not
                     // depart and drive until the pack dies mid-route — they
@@ -1658,18 +1717,32 @@ impl Actor for EvDriverActor {
                             "EV trip cancelled — the pack cannot cover the day's trip; the \
                              driver stays home and charges"
                         );
+                        // An unplugged vehicle must reconnect to recover from
+                        // the cancellation: plug in and evaluate charging so
+                        // the day self-heals instead of deadlocking in
+                        // `HomeUnplugged` (a plugged-in vehicle is already
+                        // connected and recovers on the next step).
+                        if matches!(self.phase, DriverPhase::HomeUnplugged) {
+                            self.plug_in_at_home(out);
+                            self.evaluate_charging(env, current_minute, out);
+                        }
                         self.populate_telemetry(env, before_out, out);
                         return;
                     }
 
-                    // Departure: disconnect
-                    out.push(DispatchRequest {
-                        target: self.vehicle.target.clone(),
-                        signal: ControlSignal::EvPlugIn {
-                            state: EvConnectionState::Disconnected,
-                        },
-                        priority: PriorityTier::Schedule,
-                    });
+                    // Departure: disconnect only when physically connected.
+                    // An unplugged vehicle is already disconnected; a second
+                    // `Disconnected` dispatch would be a redundant command to
+                    // a charger the vehicle is not attached to.
+                    if matches!(self.phase, DriverPhase::HomePluggedIn) {
+                        out.push(DispatchRequest {
+                            target: self.vehicle.target.clone(),
+                            signal: ControlSignal::EvPlugIn {
+                                state: EvConnectionState::Disconnected,
+                            },
+                            priority: PriorityTier::Schedule,
+                        });
+                    }
 
                     // Start multi-step driving
                     let trip_hours = if self.average_speed_m_per_s > 0.0 {
@@ -1699,7 +1772,10 @@ impl Actor for EvDriverActor {
                         "EV driver departing",
                     );
                 } else {
-                    self.evaluate_charging(env, current_minute, out);
+                    // Before departure the vehicle self-heals into the
+                    // charger when the policy or the anxiety backstop says it
+                    // should charge, then decides on the charger.
+                    self.heal_and_charge_at_home(env, current_minute, out);
                 }
             }
             DriverPhase::Driving {
@@ -1763,41 +1839,48 @@ impl Actor for EvDriverActor {
                 }
             }
             DriverPhase::Away { plan } => {
+                let arriving_home = self.minute_matches(current_minute, plan.arrival_minute);
                 // Emit deferred away-charge signals from the previous
-                // driving step (separated so EvDrive processes first).
+                // driving step (separated so EvDrive processes first), unless
+                // this is already the home-arrival step. Starting an away
+                // session only to disconnect it later in the same dispatch
+                // batch cannot charge the pack and would report away charge
+                // power after the driver had arrived home.
                 if self.needs_away_charge {
                     self.needs_away_charge = false;
-                    out.push(DispatchRequest {
-                        target: self.vehicle.target.clone(),
-                        signal: ControlSignal::EvPlugIn {
-                            state: EvConnectionState::AwayPluggedIn,
-                        },
-                        priority: PriorityTier::Schedule,
-                    });
-                    // Bound the away session at the driver's usual amount:
-                    // "charge out back up to their usual needed amount" — a
-                    // top-up, not a fill-to-BMS-default. The target is
-                    // cleared again on the away disconnect, so it never
-                    // leaks into the next home session.
-                    out.push(DispatchRequest {
-                        target: self.vehicle.target.clone(),
-                        signal: ControlSignal::SOCTarget {
-                            target_soc: self.usual_target_soc(),
-                            min_soc: None,
-                            max_soc: None,
-                        },
-                        priority: PriorityTier::Schedule,
-                    });
-                    out.push(DispatchRequest {
-                        target: self.vehicle.target.clone(),
-                        signal: ControlSignal::EvAwayCharge {
-                            power_w: self.away_charge_power_w,
-                        },
-                        priority: PriorityTier::Schedule,
-                    });
+                    if !arriving_home {
+                        out.push(DispatchRequest {
+                            target: self.vehicle.target.clone(),
+                            signal: ControlSignal::EvPlugIn {
+                                state: EvConnectionState::AwayPluggedIn,
+                            },
+                            priority: PriorityTier::Schedule,
+                        });
+                        // Bound the away session at the driver's usual amount:
+                        // "charge out back up to their usual needed amount" — a
+                        // top-up, not a fill-to-BMS-default. The target is
+                        // cleared again on the away disconnect, so it never
+                        // leaks into the next home session.
+                        out.push(DispatchRequest {
+                            target: self.vehicle.target.clone(),
+                            signal: ControlSignal::SOCTarget {
+                                target_soc: self.usual_target_soc(),
+                                min_soc: None,
+                                max_soc: None,
+                            },
+                            priority: PriorityTier::Schedule,
+                        });
+                        out.push(DispatchRequest {
+                            target: self.vehicle.target.clone(),
+                            signal: ControlSignal::EvAwayCharge {
+                                power_w: self.away_charge_power_w,
+                            },
+                            priority: PriorityTier::Schedule,
+                        });
+                    }
                 }
 
-                if self.minute_matches(current_minute, plan.arrival_minute) {
+                if arriving_home {
                     // Disconnect from away charger if active (must go through
                     // Disconnected before HomePluggedIn per EV transition rules)
                     if self.away_charge_fraction > 0.0 {
@@ -1810,35 +1893,33 @@ impl Actor for EvDriverActor {
                         });
                     }
 
-                    let doing_plugin = self.should_plug_in();
-                    if doing_plugin {
-                        out.push(DispatchRequest {
-                            target: self.vehicle.target.clone(),
-                            signal: ControlSignal::EvPlugIn {
-                                state: EvConnectionState::HomePluggedIn,
-                            },
-                            priority: PriorityTier::Schedule,
-                        });
-                    }
-
-                    self.phase = DriverPhase::HomePluggedIn;
-
                     // Reconcile the driver's energy-accounting estimate to the
-                    // equipment BMS measured SOC. On arrival the driver observes
-                    // the actual battery state and updates their belief.
+                    // equipment BMS measured SOC *before* deciding whether to
+                    // plug in. On arrival the driver observes the actual
+                    // battery state; a stale belief (the estimate carried
+                    // through driving) must not drive the plug-in decision, or
+                    // a driver whose belief reads below threshold while the
+                    // pack is healthy would plug in, and one whose belief
+                    // reads healthy while the pack is low would stay
+                    // unplugged.
                     self.reconcile_soc(env, "arrival");
 
-                    // The arrival step itself must carry a charging decision.
-                    // The plug-in dispatch above is applied before the
-                    // equipment steps this timestep, so evaluating here —
-                    // rather than first on the *next* step — closes what would
-                    // otherwise be one full step of charging under whatever
-                    // setpoint was last latched, outside whatever window the
-                    // strategy configures. Skipped when the plug-in policy
-                    // keeps the vehicle unplugged: there is no charger to
-                    // instruct, and the next plugged-in step decides.
-                    if doing_plugin {
+                    // Plug in only when the policy or the range-anxiety
+                    // backstop says to charge; otherwise the vehicle is
+                    // truthfully unplugged at home (no charger command).
+                    if self.wants_home_charge(env) {
+                        self.plug_in_at_home(out);
+                        // The arrival step itself must carry a charging
+                        // decision. The plug-in dispatch above is applied
+                        // before the equipment steps this timestep, so
+                        // evaluating here, rather than first on the *next*
+                        // step, closes what would otherwise be one full step
+                        // of charging under whatever setpoint was last
+                        // latched, outside whatever window the strategy
+                        // configures.
                         self.evaluate_charging(env, current_minute, out);
+                    } else {
+                        self.phase = DriverPhase::HomeUnplugged;
                     }
 
                     tracing::debug!(
@@ -1846,7 +1927,7 @@ impl Actor for EvDriverActor {
                         target = self.target_name(),
                         arrival_minute = plan.arrival_minute,
                         estimated_soc = self.estimated_soc,
-                        plugged_in = self.should_plug_in(),
+                        plugged_in = matches!(self.phase, DriverPhase::HomePluggedIn),
                         "EV driver arrived home",
                     );
                 }
@@ -1979,8 +2060,14 @@ impl Actor for EvDriverActor {
     /// from the new key. A v4 blob's sources would read at their
     /// construction position - silently wrong draws - so the version gate
     /// rejects it here.
+    ///
+    /// v6: `DriverPhase` gains `HomeUnplugged`, a new physical-connection
+    /// state. The phase enum is part of the snapshot shape, so the schema
+    /// version moves with it and a v5 blob is rejected here at the
+    /// checkpoint boundary rather than accepted under a schema it was not
+    /// written for.
     fn checkpoint_version(&self) -> u32 {
-        5
+        6
     }
 
     fn rng_pair(&self) -> Option<([u8; 32], u64)> {
@@ -1993,6 +2080,7 @@ fn phase_as_f64(phase: DriverPhase) -> f64 {
         DriverPhase::HomePluggedIn => 0.0,
         DriverPhase::Driving { .. } => 1.0,
         DriverPhase::Away { .. } => 2.0,
+        DriverPhase::HomeUnplugged => 3.0,
     }
 }
 
@@ -2001,6 +2089,7 @@ mod tests {
     use super::preference::PreferenceVote;
     use super::*;
     use crate::actor::testing::test_env;
+    use hares_equipment::ev::catalog::EvArchetypeId;
     use hares_types::{
         CoreOutput, CoreState, ElectricPower, ElectricalSummary, EquipmentId, PriceSignal, Soc,
     };
@@ -2075,10 +2164,9 @@ mod tests {
     /// An actor whose four driving sources are the archetype's stochastic
     /// ones (the caller's seed), the way the registry's preset path builds
     /// them.
-    fn make_preset_actor(seed: [u8; 32]) -> EvDriverActor {
-        use hares_equipment::ev::catalog::{EvArchetypeId, archetype_by_id};
-        let preset = archetype_by_id(EvArchetypeId::DailyCommuterL2.to_string().as_str())
-            .expect("the archetype exists");
+    fn make_archetype_actor(id: EvArchetypeId, seed: [u8; 32]) -> EvDriverActor {
+        use hares_equipment::ev::catalog::archetype_by_id;
+        let preset = archetype_by_id(id.to_string().as_str()).expect("the archetype exists");
         EvDriverActor::new(
             "EvDriver:EV1",
             "EV1",
@@ -2100,6 +2188,10 @@ mod tests {
             },
             ChaCha8Rng::seed_from_u64(42),
         )
+    }
+
+    fn make_preset_actor(seed: [u8; 32]) -> EvDriverActor {
+        make_archetype_actor(EvArchetypeId::DailyCommuterL2, seed)
     }
 
     /// An unreadable driving schedule fails the day roll naming the actor
@@ -3570,12 +3662,12 @@ mod tests {
     }
 
     /// The anxiety band for the standard `make_actor` fixture on a DRIVING
-    /// day at the 10 °C default: the rolled trip is 30 mi × 1.11 = 33.3
-    /// day-specific miles (blended above the 30 mi expectation), so the band
-    /// is (33.3 + 20) × 0.3 × 1.11 / 60 ≈ 0.2958 SOC — the minimal charge
-    /// target (trip + safe reserve).
+    /// day at the 10 °C default: the rolled trip is 30 mi and the
+    /// `temp_efficiency_multiplier` (1.11 at 10 °C) applies once, so the band
+    /// is (30 + 20) × 0.3 × 1.11 / 60 = 0.2775 SOC: the minimal charge
+    /// target (trip + safe reserve), matching the non-driving-day band.
     fn anxiety_band_driving_day_at_10c() -> f64 {
-        ((30.0 * 1.11) + 20.0) * 0.3 * 1.11 / 60.0
+        (30.0 + 20.0) * 0.3 * 1.11 / 60.0
     }
 
     /// The anxiety band on a NON-driving day at the 10 °C default: no rolled
@@ -4345,8 +4437,8 @@ mod tests {
 
     #[test]
     fn range_anxiety_override_preempts_strategy_when_time_runs_short() {
-        // A plugged-in Nightly driver at SOC 0.20 — below the 0.2958
-        // anxiety band (the day's rolled 33.3 mi trip blended with the
+        // A plugged-in Nightly driver at SOC 0.20 — below the 0.2775
+        // anxiety band (the day's rolled 30 mi trip blended with the
         // buffer) but with a 12 kWh pack that still covers the 9.99 kWh
         // day's trip, so the departure proceeds (cancellation is pinned
         // separately for the uncoverable case).
@@ -4361,7 +4453,7 @@ mod tests {
 
         // 07:45, 15 minutes before the 08:00 departure and outside the
         // Nightly window: the driver is short of the band and out of time —
-        // needed to the band ≈ 0.99 h × 1.2 ≈ 1.18 h ≫ 15 min — so the
+        // needed to the band ≈ 0.80 h × 1.2 ≈ 0.96 h ≫ 15 min — so the
         // override preempts the strategy's hold with the minimal
         // charge-to-band target.
         let out = plugged_in_step(&mut actor, 7 * 60 + 45);
@@ -5804,17 +5896,41 @@ mod tests {
         for step in 1..=600 {
             actor.decide(&env_at_minute(8 * 60 + step), &mut out);
             out.clear();
-            if matches!(actor.phase, DriverPhase::HomePluggedIn) {
+            if matches!(
+                actor.phase,
+                DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged
+            ) {
                 break;
             }
         }
         assert!(
-            matches!(actor.phase, DriverPhase::HomePluggedIn),
-            "precondition: the actor must be home and plugged in before the evening step"
+            matches!(
+                actor.phase,
+                DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged
+            ),
+            "precondition: the actor must be home before the evening step"
         );
-        let day2_out = plugged_in_step(&mut actor, 22 * 60 + 30);
 
-        // Range anxiety should NOT have fired — started Day 2 at full SOC.
+        // Day 2 arrives above the LowSoc threshold, so the truthful phase is
+        // HomeUnplugged: the driver does not connect and dispatches no
+        // charging, and no range anxiety fires (the Day-1 charge left the
+        // pack healthy).
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "an arrival above the LowSoc threshold must be HomeUnplugged"
+        );
+        let unplugged_out = plugged_in_step(&mut actor, 22 * 60 + 30);
+        assert!(
+            !unplugged_out.iter().any(commands_charging),
+            "an unplugged vehicle above the LowSoc threshold must dispatch no charging, \
+             got {unplugged_out:?}"
+        );
+
+        // Once the driver connects, the standing strategy resumes: inside the
+        // Nightly window the composer charges normally to 0.9 rather than the
+        // anxiety band.
+        actor.phase = DriverPhase::HomePluggedIn;
+        let day2_out = plugged_in_step(&mut actor, 22 * 60 + 30);
         let has_anxiety = day2_out.iter().any(|r| {
             matches!(
                 r.signal,
@@ -5826,8 +5942,6 @@ mod tests {
             !has_anxiety,
             "Day 2 range anxiety should not fire — battery was fully charged on Day 1"
         );
-
-        // Normal charging should proceed (Immediate targets 0.9).
         let has_normal = day2_out.iter().any(|r| {
             matches!(
                 r.signal,
@@ -7482,7 +7596,7 @@ mod tests {
         );
     }
 
-    // ======= SOC reconciliation tests (T-0429) =======
+    // ======= SOC reconciliation tests =======
 
     #[test]
     fn home_plugged_in_transition_reconciles_estimated_soc_to_actual() {
@@ -7532,8 +7646,8 @@ mod tests {
         use chrono::TimeZone;
 
         // When PlugInPolicy::LowSoc with threshold=0.3 prevents plug-in
-        // (perceived SOC 0.80 > 0.3), the phase still transitions to
-        // HomePluggedIn and reconciliation still fires.
+        // (perceived SOC 0.80 > 0.3), the phase transitions to the truthful
+        // HomeUnplugged and reconciliation still fires.
         let mut actor = make_actor(
             ChargingStrategy::Immediate { target_soc: 0.9 },
             PlugInPolicy::LowSoc { threshold: 0.3 },
@@ -7567,7 +7681,11 @@ mod tests {
                     )
                 });
                 assert!(!has_plugin, "should NOT plug in when SOC above threshold");
-                assert_eq!(actor.phase, DriverPhase::HomePluggedIn);
+                assert_eq!(
+                    actor.phase,
+                    DriverPhase::HomeUnplugged,
+                    "a vehicle that does not plug in is truthfully HomeUnplugged"
+                );
                 assert!(
                     (actor.estimated_soc - 0.82).abs() < 1e-6,
                     "estimated_soc should be reconciled to actual 0.82 even without plug-in, got {}",
@@ -7577,7 +7695,441 @@ mod tests {
         }
     }
 
-    // ======= Range anxiety day-specific tests (T-0430) =======
+    // ======= HomeUnplugged phase & reconciliation ordering =======
+
+    /// A dispatch that physically connects the vehicle to the home charger.
+    fn commands_home_plug_in(req: &DispatchRequest) -> bool {
+        matches!(
+            req.signal,
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::HomePluggedIn
+            }
+        )
+    }
+
+    #[test]
+    fn arrival_reconciles_observed_soc_before_home_charge_decisions() {
+        // Each case starts with a healthy stale belief and an observed pack
+        // that requires connection. The policy-only case sits above the
+        // anxiety band, and the anxiety-only case sits above the LowSoc
+        // threshold, so neither gate can mask a wrong ordering in the other.
+        let cases = [
+            ("policy and anxiety", 0.30, 0.35, 0.20, true, true),
+            ("policy only", 0.50, 0.80, 0.40, true, false),
+            ("anxiety only", 0.10, 0.80, 0.20, false, true),
+        ];
+        for (case, threshold, stale_soc, observed_soc, policy_fires, anxiety_fires) in cases {
+            let mut actor = make_actor(
+                ChargingStrategy::Immediate { target_soc: 0.9 },
+                PlugInPolicy::LowSoc { threshold },
+                42,
+            );
+            let mut env = env_at_minute(1080);
+            set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), observed_soc);
+            let (anxiety_soc, _) = actor.anxiety_band(&env);
+            assert_eq!(
+                observed_soc < threshold,
+                policy_fires,
+                "{case}: policy-gate precondition"
+            );
+            assert_eq!(
+                observed_soc < anxiety_soc,
+                anxiety_fires,
+                "{case}: anxiety-gate precondition"
+            );
+            assert!(
+                stale_soc >= threshold && stale_soc >= anxiety_soc,
+                "{case}: the stale belief must not request connection through either gate"
+            );
+            actor.estimated_soc = stale_soc;
+            actor.phase = DriverPhase::Away {
+                plan: DayEvent {
+                    departure_minute: 480,
+                    arrival_minute: 1080,
+                    drive_j: 0.0,
+                },
+            };
+
+            let out = plugged_in_step_with_env(&mut actor, &env);
+
+            assert!(
+                out.iter().any(commands_home_plug_in),
+                "{case}: arrival must reconcile to the observed {observed_soc} SOC before \
+                 the home-charge decision, got {out:?}"
+            );
+            assert_eq!(actor.phase, DriverPhase::HomePluggedIn, "{case}");
+            assert!(
+                (actor.estimated_soc - observed_soc).abs() < 1e-6,
+                "{case}: the arrival reconcile must overwrite the stale {stale_soc} belief \
+                 with the observed {observed_soc}, got {}",
+                actor.estimated_soc
+            );
+        }
+    }
+
+    #[test]
+    fn arrival_above_threshold_is_home_unplugged_with_no_charger_command() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.30 },
+            42,
+        );
+        let mut env = env_at_minute(1080);
+        set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), 0.80);
+        actor.estimated_soc = 0.80;
+        actor.phase = DriverPhase::Away {
+            plan: DayEvent {
+                departure_minute: 480,
+                arrival_minute: 1080,
+                drive_j: 0.0,
+            },
+        };
+
+        let out = plugged_in_step_with_env(&mut actor, &env);
+
+        assert_eq!(actor.phase, DriverPhase::HomeUnplugged);
+        assert!(
+            out.is_empty(),
+            "an unplugged arrival must emit no charger command, got {out:?}"
+        );
+        let tel = actor.telemetry().expect("driver telemetry");
+        assert_eq!(
+            tel.get("phase"),
+            Some(3.0),
+            "HomeUnplugged maps to phase 3.0"
+        );
+        assert_eq!(tel.get("plugged_in"), Some(0.0));
+        assert_eq!(tel.get("charge_kw"), Some(0.0));
+    }
+
+    #[test]
+    fn arrival_disconnects_away_session_before_home_connection_decision() {
+        for (observed_soc, should_connect) in [(0.80, false), (0.20, true)] {
+            let mut actor = make_away_charge_actor(42);
+            actor.plug_in_policy = PlugInPolicy::LowSoc { threshold: 0.30 };
+            actor.estimated_soc = observed_soc;
+            actor.phase = DriverPhase::Away {
+                plan: DayEvent {
+                    departure_minute: 480,
+                    arrival_minute: 1080,
+                    drive_j: 0.0,
+                },
+            };
+            let mut env = env_at_minute(1080);
+            set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), observed_soc);
+
+            let out = plugged_in_step_with_env(&mut actor, &env);
+
+            let disconnect_pos = out.iter().position(|req| {
+                matches!(
+                    req.signal,
+                    ControlSignal::EvPlugIn {
+                        state: EvConnectionState::Disconnected
+                    }
+                )
+            });
+            let home_plug_in_pos = out.iter().position(commands_home_plug_in);
+            assert!(
+                disconnect_pos.is_some(),
+                "arrival must end the away session before the home decision, got {out:?}"
+            );
+            assert_eq!(home_plug_in_pos.is_some(), should_connect, "{out:?}");
+            if should_connect {
+                assert!(
+                    disconnect_pos < home_plug_in_pos,
+                    "the equipment requires Disconnected between AwayPluggedIn and \
+                     HomePluggedIn, got {out:?}"
+                );
+                assert_eq!(actor.phase, DriverPhase::HomePluggedIn);
+            } else {
+                assert_eq!(actor.phase, DriverPhase::HomeUnplugged);
+                assert!(
+                    !out.iter().any(commands_charging),
+                    "an unplugged arrival must not charge, got {out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arrival_with_pending_away_charge_does_not_start_an_away_session() {
+        // A trip can finish immediately before its planned home arrival,
+        // leaving the deferred away-charge request pending on the arrival
+        // step. There is no away session to start in that dispatch batch.
+        let mut actor = make_away_charge_actor(42);
+        actor.plug_in_policy = PlugInPolicy::LowSoc { threshold: 0.30 };
+        actor.estimated_soc = 0.80;
+        actor.phase = DriverPhase::Away {
+            plan: DayEvent {
+                departure_minute: 480,
+                arrival_minute: 1080,
+                drive_j: 0.0,
+            },
+        };
+        actor.needs_away_charge = true;
+        let mut env = env_at_minute(1080);
+        set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), 0.80);
+
+        let out = plugged_in_step_with_env(&mut actor, &env);
+
+        assert_eq!(actor.phase, DriverPhase::HomeUnplugged);
+        assert!(
+            !out.iter().any(|req| matches!(
+                req.signal,
+                ControlSignal::EvPlugIn {
+                    state: EvConnectionState::AwayPluggedIn
+                } | ControlSignal::EvAwayCharge { .. }
+            )),
+            "home arrival must not start and immediately end an away session, got {out:?}"
+        );
+        assert!(
+            out.iter().any(|req| matches!(
+                req.signal,
+                ControlSignal::EvPlugIn {
+                    state: EvConnectionState::Disconnected
+                }
+            )),
+            "arrival still ends any prior away session, got {out:?}"
+        );
+        assert_eq!(
+            actor.telemetry().and_then(|t| t.get("charge_kw")),
+            Some(0.0),
+            "an unplugged arrival must not report the pending away charge"
+        );
+    }
+
+    #[test]
+    fn home_unplugged_self_heals_on_a_non_driving_day_below_the_threshold() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.5 },
+            42,
+        );
+        actor.phase = DriverPhase::HomeUnplugged;
+        actor.estimated_soc = 0.4;
+        actor.event_day_ratio = 0.0; // non-driving day
+
+        let out = plugged_in_step(&mut actor, 12 * 60);
+
+        assert!(
+            out.iter().any(commands_home_plug_in),
+            "an unplugged driver below the plug-in threshold must reconnect, got {out:?}"
+        );
+        assert_eq!(actor.phase, DriverPhase::HomePluggedIn);
+        assert!(
+            out.iter().any(commands_charging),
+            "after reconnecting the driver must evaluate charging, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn home_unplugged_self_heals_when_range_anxiety_fires() {
+        let mut actor = make_actor(
+            ChargingStrategy::LowSoc {
+                threshold: 0.15,
+                target_soc: 0.9,
+            },
+            PlugInPolicy::LowSoc { threshold: 0.15 },
+            42,
+        );
+        actor.phase = DriverPhase::HomeUnplugged;
+        actor.estimated_soc = 0.20; // above the 0.15 gate, below the ~0.2775 band
+
+        let out = plugged_in_step(&mut actor, 12 * 60);
+
+        assert!(
+            out.iter().any(commands_home_plug_in),
+            "range anxiety must reconnect an unplugged driver above the plug-in gate, \
+             got {out:?}"
+        );
+        assert_eq!(actor.phase, DriverPhase::HomePluggedIn);
+    }
+
+    #[test]
+    fn home_unplugged_cancelled_departure_self_heals_and_consumes_once() {
+        let mut actor = make_actor(
+            ChargingStrategy::LowSoc {
+                threshold: 0.5,
+                target_soc: 0.9,
+            },
+            PlugInPolicy::LowSoc { threshold: 0.5 },
+            42,
+        );
+        actor.phase = DriverPhase::HomeUnplugged;
+        actor.estimated_soc = 0.05;
+        let mut env = env_at_minute(480);
+        set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), 0.05);
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+
+        assert_eq!(
+            out.iter()
+                .filter(|r| matches!(r.signal, ControlSignal::EvClearReadyBy))
+                .count(),
+            1,
+            "the cancellation must clear the ready-by deadline exactly once, got {out:?}"
+        );
+        assert!(
+            out.iter().any(commands_home_plug_in),
+            "a cancelled departure from HomeUnplugged must reconnect the vehicle, got {out:?}"
+        );
+        assert!(
+            out.iter().any(commands_charging),
+            "after reconnecting the driver must evaluate charging, got {out:?}"
+        );
+        assert_eq!(actor.phase, DriverPhase::HomePluggedIn);
+        assert_eq!(actor.drive_cancelled, 1);
+        assert!(
+            actor.todays_event.is_none(),
+            "the cancelled day is consumed"
+        );
+
+        // A second step in the same departure window must not count the same
+        // trip again: the day's event is already consumed.
+        let mut out2 = Vec::new();
+        actor.decide(&env, &mut out2);
+        assert_eq!(actor.drive_cancelled, 1, "the trip must be counted once");
+        assert!(
+            !out2
+                .iter()
+                .any(|r| matches!(r.signal, ControlSignal::EvClearReadyBy)),
+            "no second cancellation for the same trip, got {out2:?}"
+        );
+    }
+
+    #[test]
+    fn home_departure_reconciles_overnight_charge_into_the_belief() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        actor.phase = DriverPhase::HomePluggedIn;
+        actor.estimated_soc = 0.40;
+        let mut env = env_at_minute(480);
+        set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), 0.90);
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+
+        assert!(
+            matches!(actor.phase, DriverPhase::Driving { .. }),
+            "the feasible departure must begin driving"
+        );
+        assert!(
+            (actor.estimated_soc - 0.90).abs() < 1e-6,
+            "departure must reconcile the overnight charge (0.40 belief -> 0.90 observed) \
+             before driving, got {}",
+            actor.estimated_soc
+        );
+    }
+
+    #[test]
+    fn home_unplugged_feasible_departure_drives_without_a_redundant_disconnect() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.30 },
+            42,
+        );
+        actor.phase = DriverPhase::HomeUnplugged;
+        actor.estimated_soc = 0.60;
+        let mut env = env_at_minute(480);
+        set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), 0.60);
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+
+        assert!(
+            matches!(actor.phase, DriverPhase::Driving { .. }),
+            "a feasible departure from HomeUnplugged must begin driving"
+        );
+        assert!(
+            !out.iter().any(|r| matches!(
+                r.signal,
+                ControlSignal::EvPlugIn {
+                    state: EvConnectionState::Disconnected
+                }
+            )),
+            "an already-unplugged vehicle must not emit a redundant disconnect, got {out:?}"
+        );
+        assert!(
+            !out.iter().any(commands_home_plug_in),
+            "a departing vehicle must not plug in, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn home_unplugged_reconciles_estimated_soc_at_day_start() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.30 },
+            42,
+        );
+        actor.phase = DriverPhase::HomeUnplugged;
+        actor.estimated_soc = 0.40;
+        actor.current_day_ordinal = -1; // force a new day
+        let mut env = env_at_minute(0);
+        set_core_soc(&mut actor, &mut env, "EV1", EquipmentId(7), 0.70);
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+
+        assert!(
+            (actor.estimated_soc - 0.70).abs() < 1e-6,
+            "day start must reconcile a HomeUnplugged driver's belief to the observed 0.70, \
+             got {}",
+            actor.estimated_soc
+        );
+    }
+
+    #[test]
+    fn low_soc_presets_self_heal_from_home_unplugged() {
+        for id in [EvArchetypeId::WfhOccasional, EvArchetypeId::WeekendWarrior] {
+            let mut actor = make_archetype_actor(id, [7u8; 32]);
+            actor.phase = DriverPhase::HomeUnplugged;
+            actor.estimated_soc = 0.20; // below the preset's 0.3 LowSoc threshold
+
+            let out = plugged_in_step(&mut actor, 0);
+
+            assert!(
+                out.iter().any(commands_home_plug_in),
+                "{id:?} must self-heal from HomeUnplugged and reconnect, got {out:?}"
+            );
+            assert_eq!(actor.phase, DriverPhase::HomePluggedIn, "{id:?}");
+            assert!(
+                out.iter().any(commands_charging),
+                "{id:?} must charge after reconnecting, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_state_load_state_round_trip_preserves_home_unplugged_phase() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.30 },
+            42,
+        );
+        actor.phase = DriverPhase::HomeUnplugged;
+        actor.estimated_soc = 0.42;
+        assert_eq!(actor.checkpoint_version(), 6);
+
+        let blob = actor.save_state().expect("save_state should succeed");
+        let mut restored = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.30 },
+            42,
+        );
+        restored
+            .load_state(&blob)
+            .expect("load_state should succeed");
+
+        assert_eq!(restored.phase, DriverPhase::HomeUnplugged);
+        assert!((restored.estimated_soc - 0.42).abs() < 1e-12);
+    }
+
+    // ======= Range anxiety day-specific tests =======
 
     /// Helper: build an actor with specific drive parameters and directly set
     /// todays_event with the given drive_j so the day-specific anxiety
@@ -7729,6 +8281,81 @@ mod tests {
     }
 
     #[test]
+    fn anxiety_band_applies_temperature_multiplier_once_in_cold_weather() {
+        // A 30-mi expected day, 20-mi buffer, 0.26 kWh/mi, 60 kWh pack at
+        // -18.4 C (temp multiplier 1.9376). Applying the multiplier once gives
+        // (30 + 20) * 0.26 * 1.9376 / 60 = 0.4198; the old pseudo-distance
+        // blend squared it to 0.6560.
+        let temp_mult = temp_efficiency_multiplier(-18.4);
+        let actor = make_anxiety_actor(30.0, 0.26, 60.0, 20.0, 0.5, Some(30.0 * 0.26 * temp_mult));
+        let env = env_at_minute_temp(0, -18.4);
+
+        let (band, distance) = actor.anxiety_band(&env);
+
+        assert!(
+            (band - 0.4198).abs() < 1e-4,
+            "the cold-weather band must apply temp_efficiency_multiplier once (~0.4198), \
+             got {band}"
+        );
+        assert!(
+            (distance - 30.0).abs() < 1e-9,
+            "the diagnostic distance must be the blended trip distance, got {distance}"
+        );
+    }
+
+    #[test]
+    fn anxiety_band_agrees_between_driving_and_non_driving_days_at_expected_distance() {
+        // When the rolled trip equals the expected daily distance, the driving
+        // day's band must equal the non-driving day's band: the expected trip
+        // is the floor on both, so a healthy day is never over-protected.
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        let env = env_at_minute(0);
+        let temp_mult = temp_efficiency_multiplier(env.weather.outdoor_temp_c);
+        let expected_trip_j =
+            actor.expected_daily_distance_m * actor.fuel_economy_j_per_m * temp_mult;
+        actor.todays_event = Some(DayEvent {
+            departure_minute: 480,
+            arrival_minute: 1080,
+            drive_j: expected_trip_j,
+        });
+        let (driving_band, driving_distance) = actor.anxiety_band(&env);
+        actor.todays_event = None;
+        let (non_driving_band, non_driving_distance) = actor.anxiety_band(&env);
+
+        assert!(
+            (driving_band - non_driving_band).abs() < 1e-12,
+            "driving {driving_band} and non-driving {non_driving_band} bands must agree when \
+             the rolled trip equals the expected distance"
+        );
+        assert!(
+            (driving_distance - non_driving_distance).abs() < 1e-9,
+            "diagnostic distances must agree too"
+        );
+    }
+
+    #[test]
+    fn anxiety_band_driving_day_at_10c_matches_the_single_multiplier_value() {
+        let actor = make_anxiety_actor(30.0, 0.3, 60.0, 20.0, 0.5, Some(30.0 * 0.3 * 1.11));
+        let env = env_at_minute(0); // 10 C
+
+        let (band, distance) = actor.anxiety_band(&env);
+
+        assert!(
+            (band - 0.2775).abs() < 1e-9,
+            "the 10 C driving-day band must be 0.2775, got {band}"
+        );
+        assert!(
+            (band - anxiety_band_driving_day_at_10c()).abs() < 1e-12,
+            "the fixture helper must track the production band"
+        );
+        assert!((distance - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn multi_day_low_soc_no_soc_drift_at_arrival() {
         use chrono::TimeZone;
         // 8-day simulation with PlugInPolicy::LowSoc against a *moving* ground
@@ -7779,10 +8406,11 @@ mod tests {
                 out.clear();
                 actor.decide(&env, &mut out);
 
-                // At the arrival minute, reconciliation has just fired.
+                // At the arrival minute, reconciliation has just fired, on
+                // both the plugged-in and unplugged arrival paths, since the
+                // reconcile runs before the plug-in decision.
                 // Verify estimated_soc matches this day's actual equipment SOC.
-                if matches!(actor.phase, DriverPhase::HomePluggedIn)
-                    && minute == 1080
+                if minute == 1080
                     && let Some(actual) = actor.actual_soc(&env)
                 {
                     arrival_reconciliation_count += 1;
