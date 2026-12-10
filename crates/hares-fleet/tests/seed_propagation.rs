@@ -90,8 +90,7 @@ fn standalone_series(config: DwellingConfig) -> Vec<Vec<u64>> {
 }
 
 /// A fleet's per-home per-step series over its full horizon.
-fn fleet_series(configs: Vec<DwellingConfig>) -> Vec<Vec<Vec<u64>>> {
-    let n_threads = 2;
+fn fleet_series(configs: Vec<DwellingConfig>, n_threads: usize) -> Vec<Vec<Vec<u64>>> {
     let (mut fleet, build_errors) =
         SteppableFleet::from_configs(configs, n_threads).expect("the fleet builds");
     assert!(
@@ -119,24 +118,29 @@ fn fleet_series(configs: Vec<DwellingConfig>) -> Vec<Vec<Vec<u64>>> {
 }
 
 /// Under the fleet, each home's series is bitwise the standalone run's
-/// series with the same master seed and building id.
+/// series with the same master seed and building id, at every thread count:
+/// the parallel construction must not reorder, re-seed or share a home's
+/// streams relative to the serial build.
 #[test]
 fn fleet_stepping_propagates_the_master_seed_bitwise() {
-    let fleet = fleet_series(vec![cz5a_config(42, 1), cz5a_config(42, 2)]);
     let standalone_1 = standalone_series(cz5a_config(42, 1));
     let standalone_2 = standalone_series(cz5a_config(42, 2));
 
-    assert_eq!(
-        fleet[0], standalone_1,
-        "fleet home 1's stochastic series must be bitwise the standalone \
-         run's: a difference is a stream the fleet's stepping re-seeded, \
-         shared or advanced differently"
-    );
-    assert_eq!(
-        fleet[1], standalone_2,
-        "fleet home 2's stochastic series must be bitwise the standalone \
-         run's"
-    );
+    for n_threads in [0usize, 1, 2] {
+        let fleet = fleet_series(vec![cz5a_config(42, 1), cz5a_config(42, 2)], n_threads);
+        assert_eq!(
+            fleet[0], standalone_1,
+            "fleet home 1's stochastic series must be bitwise the standalone \
+             run's at n_threads={n_threads}: a difference is a stream the \
+             fleet's construction or stepping re-seeded, shared or advanced \
+             differently"
+        );
+        assert_eq!(
+            fleet[1], standalone_2,
+            "fleet home 2's stochastic series must be bitwise the standalone \
+             run's at n_threads={n_threads}"
+        );
+    }
 }
 
 /// The streaming fleet entry point preserves the standalone home's seeded
@@ -213,11 +217,10 @@ fn fleet_simulate_matches_standalone_stochastic_power_bitwise() {
 /// derivation to every home.
 #[test]
 fn the_master_seed_and_the_building_id_mix_in_the_streams() {
-    let fleet = fleet_series(vec![
-        cz5a_config(42, 1),
-        cz5a_config(42, 2),
-        cz5a_config(43, 1),
-    ]);
+    let fleet = fleet_series(
+        vec![cz5a_config(42, 1), cz5a_config(42, 2), cz5a_config(43, 1)],
+        2,
+    );
     assert_ne!(
         fleet[0], fleet[1],
         "two homes identical but for their building id must draw different \
