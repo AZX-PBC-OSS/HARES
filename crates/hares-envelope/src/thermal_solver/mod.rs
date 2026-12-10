@@ -31,6 +31,7 @@
 mod config;
 mod infiltration;
 mod initialization;
+mod input_cache;
 mod longwave;
 mod ports;
 mod snapshot;
@@ -53,7 +54,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Datelike as _;
-use hares_physics::air_properties::moist_air_density_kg_m3;
 use hares_physics::constants::{KJ_TO_J, LATENT_HEAT_VAPORISATION_0C_KJ_KG};
 use hares_types::{
     DomainId, DomainSolver, DomainUpdate, EnvironmentState, HaresError, PortSlots, THERMAL,
@@ -63,11 +63,25 @@ use nalgebra::DVector;
 
 use crate::state_space::{SolveScratch, StateSpaceModel};
 
-use infiltration::{InfiltrationCoupling, apply_infiltration_and_ventilation};
+use infiltration::{
+    InfiltrationCoupling, apply_infiltration_and_ventilation, selected_scheduled_flow_m3_s,
+};
 use initialization::initialize_steady_state;
-use solar::resnet_is_winter;
+use input_cache::{
+    AirflowCache, GroundTemperatureCache, dvector_bits_eq, f64_cache_eq, irradiance_bits_eq,
+    slice_bits_eq,
+};
+use longwave::PreparedExteriorSurface;
+use solar::{PreparedSolarZone, ResolvedSolarWindow, build_prepared_solar_zones, resnet_is_winter};
 
 const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
+
+/// Names the flow-model variant a cached `N·x` product was computed against.
+/// [`ThermalSolver::model_for_step`] selects a variant by this same index, so
+/// a product cached under one variant can never be consumed under another: a
+/// model switch that leaves `x` unchanged still invalidates the reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveModelToken(Option<usize>);
 
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
@@ -106,14 +120,37 @@ pub struct ThermalSolver {
     /// validity window is exactly "same x and u as when the prefix was
     /// filled".
     shared_prefix_valid: bool,
+    /// Whether `solve_scratch.n_x` holds `N·x` for the current `x` and the
+    /// model named by `n_x_model`. Unlike the full solve prefix, `N·x` does
+    /// not depend on `u`, so the ideal solve's fill survives into the same
+    /// step's integrate phase when neither `x` nor the model changed; the
+    /// post-step swap and `restore_state` clear it. The step and balance
+    /// decomposition share one fill through it.
+    n_x_valid: bool,
+    /// The model variant `solve_scratch.n_x` was computed against. Only a
+    /// matching [`ActiveModelToken`] may consume the cached product.
+    n_x_model: ActiveModelToken,
     /// Test-visible instrumentation for `shared_terms_computed_once_per_step`:
     /// number of shared-prefix fills in `solve_ideal_capacity_for_target`.
     #[cfg(test)]
     shared_prefix_fills: usize,
+    /// Test-visible instrumentation: number of `N·x` fills in the step, i.e.
+    /// reuses missed because the ideal solve did not run, the model token
+    /// changed, or `x` was restored. Read by
+    /// `production_step_matches_dense_path_bit_for_bit` and
+    /// `step_refills_n_x_when_the_flow_model_switches`.
+    #[cfg(test)]
+    step_n_x_fills: usize,
     /// Test-visible instrumentation: number of target-dependent tails run by
     /// `solve_ideal_capacity_for_target` (one per call that reaches the solve).
     #[cfg(test)]
     solve_tail_calls: usize,
+    /// Test-visible instrumentation: number of times the infiltration/
+    /// ventilation solve actually computed (an `AirflowCache` miss). Read by
+    /// the cache hit-rate witnesses; the count stays flat while the cache
+    /// hits.
+    #[cfg(test)]
+    airflow_computations: usize,
     /// Per-step coupling tuples: (state_idx, d_implicit, forcing). Reused each step.
     coupling_buf: Vec<(usize, f64, f64)>,
     /// The step's active ventilation-flow model variant: `Some` when the
@@ -151,6 +188,13 @@ pub struct ThermalSolver {
     interior_surface_prev_temps: Vec<Vec<f64>>,
     /// Pre-allocated buffer for infiltration couplings returned by build_input_vector.
     infiltration_buf: Vec<InfiltrationCoupling>,
+    /// Bitwise-keyed cache of the infiltration/ventilation solve: its
+    /// per-zone latent loads and validated air density, reused across builds
+    /// when every runtime-mutable input is unchanged. It owns a copy of the
+    /// couplings so a hit can restore `infiltration_buf` after an intervening
+    /// failed solve cleared it. The recovery/flow setters deliberately do not
+    /// invalidate it (the identity catches a real change); `restore_state` does.
+    airflow_cache: AirflowCache,
     /// Pre-allocated scratch buffer for per-zone infiltration gains; swapped into component_gains.
     infiltration_by_zone_buf: Vec<(ZoneId, f64)>,
     /// Pre-allocated buffer for solar distribution absorbed values.
@@ -205,16 +249,15 @@ pub struct ThermalSolver {
     /// steady-state boundary conduction that the exchange row's diagonal
     /// sinks. Paired with `zone_exchange_row_w`.
     zone_env_col_coeffs: Vec<(usize, f64)>,
-    /// Per-step lookup: `surface_id` → slot in `env.weather.solar_irradiance`.
-    /// Refreshed by [`Self::refresh_solar_slot_map`] on every environment-half
-    /// evaluation (an ordinary step evaluates it once, at the prepare phase's
-    /// capture; a missed reuse re-evaluates it) so the solar and exterior-LWR
-    /// apply passes index directly instead of rescanning
-    /// the irradiance vec per surface — O(S) per step total, not O(S²).
-    /// The map is rebuilt only when the incoming surface-id sequence changes;
-    /// capacity is retained across steps: no steady-state allocation.
-    /// Direct callers of the apply functions (tests, debug paths) must call
-    /// `refresh_solar_slot_map` first (or populate the map themselves).
+    /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
+    /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
+    /// the incoming surface-id sequence changes; capacity is retained across
+    /// steps. [`Self::refresh_solar_slot_map`] resolves the per-step
+    /// `resolved_windows` and each exterior surface's `irr_slot` from it, so
+    /// the solar and exterior-LWR apply passes index directly instead of
+    /// rescanning the irradiance vec per surface: O(S) per step total, not
+    /// O(S²). Direct callers of the apply functions (tests, debug paths) must
+    /// call `refresh_solar_slot_map` first.
     solar_irr_slot_buf: HashMap<u32, usize>,
     /// Surface-id sequence the slot map was last built from, parallel to
     /// `env.weather.solar_irradiance`. `refresh_solar_slot_map` compares the
@@ -244,18 +287,33 @@ pub struct ThermalSolver {
     /// Reused across `distribute_radiant_lwr_surfaces` and
     /// `distribute_radiant_solar_surfaces` to avoid per-timestep allocation.
     radiant_weights_buf: Vec<f64>,
-    /// Pre-allocated buffer for the zone's windows' shares of the diffuse
-    /// short-wave distribution (`solar.rs` `fill_window_diffuse_shares`),
-    /// refilled per call, never allocated per step.
-    window_share_buf: Vec<WindowDiffuseShare>,
+    /// Solver-owned construction-time solar preparation: one entry per zone
+    /// with interior distribution surfaces, holding precomputed tilt trig,
+    /// the zone's seasonal window diffuse shares, and a reusable per-step
+    /// beam-weight buffer stamped once per zone per step.
+    prepared_solar_zones: Vec<PreparedSolarZone>,
+    /// `zone_id` -> slot in `prepared_solar_zones`, resolving the port
+    /// short-wave path without scanning the zone list. The per-step solar
+    /// pass carries its slot directly on `resolved_windows`.
+    prepared_solar_zone_index: HashMap<ZoneId, usize>,
+    /// Per-weather-slot resolution of the window solar inputs, parallel to
+    /// `env.weather.solar_irradiance`; rebuilt by
+    /// [`Self::refresh_solar_slot_map`] only when the surface-id sequence
+    /// changes, so the per-step solar pass performs no `HashMap` lookups.
+    /// `None` for a slot that is not a configured window with a solar input.
+    resolved_windows: Vec<Option<ResolvedSolarWindow>>,
+    /// Wrapping stamp incremented once per `apply_solar_inputs` call: a
+    /// zone's cached beam weights are valid only for the matching stamp.
+    solar_beam_stamp: u64,
+    /// Static per-exterior-surface LWR preparation, parallel to
+    /// `config.exterior_surfaces`: precomputed unshaded sky view factor,
+    /// `β`, `ε·σ·A`, and the window sky-correction coefficient. `irr_slot` is
+    /// refreshed with the solar slot map.
+    prepared_exterior_surfaces: Vec<longwave::PreparedExteriorSurface>,
     /// Pre-sorted zone temperature buffer for format_domain_update; indexed parallel to sorted zone_output_indices.
     zone_temps_buf: Vec<(ZoneId, f64)>,
     latent_pairs_buf: Vec<(ZoneId, f64)>,
     custom_payload_buf: Vec<f64>,
-    /// Pre-allocated aggregation buffer for the semi-implicit coupling diagonal
-    /// damping in `step_with_identity_coupling_into_scratch`. Sized to
-    /// `state_dim` at construction, avoiding per-timestep heap allocation.
-    d_agg_buf: Vec<f64>,
     /// Per-surface linearised exterior LWR coupling data for semi-implicit
     /// integration: `(state_idx, input_idx, h_rad_w_k, t_eff_c)`.
     ///
@@ -315,12 +373,10 @@ pub struct ThermalSolver {
     /// identity-M coupled balance decomposition. Holds `Σ d_j` for all
     /// coupling entries sharing a state index, so the semi-implicit solve
     /// applies `rhs[i] / (1 + Σ d_j)` rather than the buggy sequential
-    /// `rhs[i] / Π(1 + d_j)`. Kept zeroed and refilled each invocation.
+    /// `rhs[i] / Π(1 + d_j)`. The coupled step fills it from the step's
+    /// coupling list; the balance decomposition and the port receipt reuse
+    /// the same per-state damping.
     balance_d_agg: Vec<f64>,
-    /// Zero vector for the input dimension (avoids per-step allocation).
-    balance_u_zero: DVector<f64>,
-    /// Zero vector for the state dimension (avoids per-step allocation).
-    balance_x_zero: DVector<f64>,
     /// The network solve's receipt of the thermal ports' delivery, in W,
     /// from the most recent `integrate`: the port-only input vector's
     /// capacitance-weighted account through the operator the step actually
@@ -400,7 +456,14 @@ pub struct ThermalSolver {
     /// `wiring.ground_temp_input_depths_m`. Index `i` holds the Kusuda-Achenbach
     /// temperature at depth `ground_temp_input_depths_m[i]`. Read by the
     /// per-boundary net convection accumulation in every build configuration.
+    /// Filled from `ground_temp_cache`.
     cached_ground_temps_c: Vec<f64>,
+    /// Flat construction-time registry of every ground depth the solver
+    /// evaluates (wiring columns, interior-LWR ground surfaces, the
+    /// diagnostic surface depth), deduplicated by bits and refreshed only
+    /// when a Kusuda weather parameter changes. Eliminates the repeated
+    /// per-step Kusuda evaluations at shared depths.
+    ground_temp_cache: GroundTemperatureCache,
     /// Per-exterior-surface diagnostic buffer (compiled out in release).
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
     ext_surface_diag_buf: Vec<config::ExtSurfaceDiag>,
@@ -508,33 +571,45 @@ impl EnvIdentity {
             .clone_from(&env.weather.solar_irradiance);
     }
 
-    /// Exact identity match against `env`.
+    /// Exact identity match against `env`. Every `f64` field is compared
+    /// bitwise through [`f64_cache_eq`] (`-0.0` and `+0.0` never alias; a
+    /// `NaN` always misses) and the irradiance vec componentwise through
+    /// [`irradiance_bits_eq`].
     fn matches(&self, env: &EnvironmentState) -> bool {
         self.current_time == env.current_time
             && self.schedule_row == env.schedule_row
-            && self.time_step_secs == env.time_step_secs()
-            && self.outdoor_temp_c == env.weather.outdoor_temp_c
-            && self.outdoor_humidity_ratio == env.weather.outdoor_humidity_ratio
-            && self.outdoor_wet_bulb_c == env.weather.outdoor_wet_bulb_c
-            && self.outdoor_enthalpy_j_kg == env.weather.outdoor_enthalpy_j_kg
-            && self.wind_speed_m_s == env.weather.wind_speed_m_s
-            && self.wind_dir_deg == env.weather.wind_dir_deg
-            && self.ground_temp_c == env.weather.ground_temp_c
-            && self.sky_temp_c == env.weather.sky_temp_c
-            && self.pressure_kpa == env.weather.pressure_kpa
-            && self.ghi_w_m2 == env.weather.ghi_w_m2
-            && self.dni_w_m2 == env.weather.dni_w_m2
-            && self.dhi_w_m2 == env.weather.dhi_w_m2
-            && self.solar_altitude_deg == env.weather.solar_altitude_deg
-            && self.solar_azimuth_deg == env.weather.solar_azimuth_deg
-            && self.mains_temp_c == env.weather.mains_temp_c
-            && self.rainfall_m == env.weather.rainfall_m
-            && self.ground_albedo == env.weather.ground_albedo
-            && self.ground_t_mean_c == env.weather.ground_t_mean_c
-            && self.ground_t_amplitude_c == env.weather.ground_t_amplitude_c
-            && self.ground_phase_day == env.weather.ground_phase_day
-            && self.day_of_year == env.weather.day_of_year
-            && self.solar_irradiance.as_slice() == env.weather.solar_irradiance.as_slice()
+            && f64_cache_eq(self.time_step_secs, env.time_step_secs())
+            && f64_cache_eq(self.outdoor_temp_c, env.weather.outdoor_temp_c)
+            && f64_cache_eq(
+                self.outdoor_humidity_ratio,
+                env.weather.outdoor_humidity_ratio,
+            )
+            && f64_cache_eq(self.outdoor_wet_bulb_c, env.weather.outdoor_wet_bulb_c)
+            && f64_cache_eq(
+                self.outdoor_enthalpy_j_kg,
+                env.weather.outdoor_enthalpy_j_kg,
+            )
+            && f64_cache_eq(self.wind_speed_m_s, env.weather.wind_speed_m_s)
+            && f64_cache_eq(self.wind_dir_deg, env.weather.wind_dir_deg)
+            && f64_cache_eq(self.ground_temp_c, env.weather.ground_temp_c)
+            && f64_cache_eq(self.sky_temp_c, env.weather.sky_temp_c)
+            && f64_cache_eq(self.pressure_kpa, env.weather.pressure_kpa)
+            && f64_cache_eq(self.ghi_w_m2, env.weather.ghi_w_m2)
+            && f64_cache_eq(self.dni_w_m2, env.weather.dni_w_m2)
+            && f64_cache_eq(self.dhi_w_m2, env.weather.dhi_w_m2)
+            && f64_cache_eq(self.solar_altitude_deg, env.weather.solar_altitude_deg)
+            && f64_cache_eq(self.solar_azimuth_deg, env.weather.solar_azimuth_deg)
+            && f64_cache_eq(self.mains_temp_c, env.weather.mains_temp_c)
+            && f64_cache_eq(self.rainfall_m, env.weather.rainfall_m)
+            && f64_cache_eq(self.ground_albedo, env.weather.ground_albedo)
+            && f64_cache_eq(self.ground_t_mean_c, env.weather.ground_t_mean_c)
+            && f64_cache_eq(self.ground_t_amplitude_c, env.weather.ground_t_amplitude_c)
+            && f64_cache_eq(self.ground_phase_day, env.weather.ground_phase_day)
+            && f64_cache_eq(self.day_of_year, env.weather.day_of_year)
+            && irradiance_bits_eq(
+                self.solar_irradiance.as_slice(),
+                env.weather.solar_irradiance.as_slice(),
+            )
     }
 }
 
@@ -1573,6 +1648,44 @@ impl ThermalSolver {
             .collect();
         balance_node_terms.sort_unstable_by_key(|&(idx, _)| idx);
 
+        // Solver-owned solar preparation: per-zone distribution surfaces with
+        // precomputed tilt trig and seasonal window diffuse shares, plus the
+        // per-exterior-surface LWR view factors. The per-weather-slot indices
+        // (`resolved_windows`, `irr_slot`) are filled by the first
+        // `refresh_solar_slot_map` call.
+        let (prepared_solar_zones, prepared_solar_zone_index) =
+            build_prepared_solar_zones(&config, &wiring.zone_sensible_input_indices);
+        let prepared_exterior_surfaces: Vec<PreparedExteriorSurface> = config
+            .exterior_surfaces
+            .iter()
+            .map(|info| {
+                PreparedExteriorSurface::new(
+                    info,
+                    config.window_properties.contains_key(&info.surface_id),
+                )
+            })
+            .collect();
+        // The ground-temperature registry: every depth the solver evaluates
+        // (wiring columns, interior-LWR ground surfaces, and the 0.0 m
+        // diagnostic surface), deduplicated by bit pattern. The per-step
+        // Kusuda evaluation then runs once per unique depth and the lookups
+        // read the cache.
+        let ground_temp_cache = GroundTemperatureCache::new(
+            wiring
+                .ground_temp_input_depths_m
+                .iter()
+                .copied()
+                .chain(config.interior_lwr_zones.iter().flat_map(|zone| {
+                    zone.surfaces
+                        .iter()
+                        .filter_map(|surface| match surface.driving_temp {
+                            Some(DrivingTemp::Ground { depth_m }) => Some(depth_m),
+                            _ => None,
+                        })
+                }))
+                .chain(std::iter::once(0.0)),
+        );
+
         Ok(Self {
             model,
             wiring,
@@ -1586,10 +1699,16 @@ impl ThermalSolver {
             du_buf,
             solve_scratch,
             shared_prefix_valid: false,
+            n_x_valid: false,
+            n_x_model: ActiveModelToken(None),
             #[cfg(test)]
             shared_prefix_fills: 0,
             #[cfg(test)]
+            step_n_x_fills: 0,
+            #[cfg(test)]
             solve_tail_calls: 0,
+            #[cfg(test)]
+            airflow_computations: 0,
             coupling_buf,
             active_flow_model: None,
             last_coupling,
@@ -1660,6 +1779,7 @@ impl ThermalSolver {
             interior_surface_temps,
             interior_surface_prev_temps,
             infiltration_buf: Vec::with_capacity(env.zones.len()),
+            airflow_cache: AirflowCache::default(),
             infiltration_by_zone_buf: Vec::with_capacity(env.zones.len()),
             solar_absorbed_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
@@ -1682,7 +1802,11 @@ impl ThermalSolver {
             per_boundary_static_r_film,
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
-            window_share_buf: Vec::with_capacity(env.weather.solar_irradiance.len()),
+            prepared_solar_zones,
+            prepared_solar_zone_index,
+            resolved_windows: Vec::with_capacity(env.weather.solar_irradiance.len()),
+            solar_beam_stamp: 0,
+            prepared_exterior_surfaces,
             lwr_surfaces_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_linearised_warned_zones: HashSet::new(),
             energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
@@ -1697,7 +1821,6 @@ impl ThermalSolver {
             zone_temps_buf,
             latent_pairs_buf: Vec::with_capacity(n_zones_for_latent),
             custom_payload_buf: Vec::with_capacity(n_zones_for_latent * 5),
-            d_agg_buf: vec![0.0f64; n_states],
             lwr_coupling_buf: Vec::with_capacity(n_ext_surfaces),
             full_system_stored_energy_w: 0.0,
             thermal_balance_q_gains: Vec::with_capacity(n_zones_for_latent.max(1)),
@@ -1706,8 +1829,6 @@ impl ThermalSolver {
             balance_buf_b: DVector::<f64>::zeros(n_states),
             balance_buf_c: DVector::<f64>::zeros(n_states),
             balance_d_agg: vec![0.0f64; n_states],
-            balance_u_zero: DVector::<f64>::zeros(n_inputs),
-            balance_x_zero: DVector::<f64>::zeros(n_states),
             #[cfg(any(test, debug_assertions))]
             port_receipt_w: 0.0,
             #[cfg(any(test, debug_assertions))]
@@ -1724,6 +1845,7 @@ impl ThermalSolver {
             window_solar_diag_buf: Vec::with_capacity(n_windows),
             cached_outdoor_temp_c: env.weather.outdoor_temp_c,
             cached_ground_temps_c: Vec::with_capacity(n_ground_depths),
+            ground_temp_cache,
         })
     }
 
@@ -1808,20 +1930,39 @@ impl ThermalSolver {
     /// state reproduces the captured work bitwise, and any change rebuilds.
     fn env_cache_reusable(&self, env: &EnvironmentState) -> bool {
         let cache = &self.env_cache;
-        self.x == cache.x
-            && self.exterior_surface_temps == cache.ext_temps_warm_start.as_slice()
+        dvector_bits_eq(&self.x, &cache.x)
+            && slice_bits_eq(
+                &self.exterior_surface_temps,
+                cache.ext_temps_warm_start.as_slice(),
+            )
             && cache.identity.matches(env)
     }
 
     /// Clears the shared ideal-capacity solve prefix: the caller is about to
     /// change (or has changed) the step's `x` or `last_u` that the prefix was
-    /// computed from, so a cached prefix would be stale. Called by every
-    /// mutation path of `x`/`last_u` (`prepare_inputs_inner`,
-    /// `integrate_inner`, `restore_state`), which makes the prefix's
-    /// validity window exactly "same x and u as when the prefix was filled".
+    /// computed from, so a cached prefix would be stale. The cached `N·x` is
+    /// cleared with it because it depends on `x`; callers that only change
+    /// `u` use [`Self::invalidate_solve_prefix`] to keep the `N·x` reuse.
     #[inline]
     fn invalidate_shared_prefix(&mut self) {
         self.shared_prefix_valid = false;
+        self.n_x_valid = false;
+    }
+
+    /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
+    /// cached `N·x`. The `integrate` phase rebuilds `u` but not `x`, so its
+    /// `N·x` survives into the step and balance; the token check in the step
+    /// guards a model switch.
+    #[inline]
+    fn invalidate_solve_prefix(&mut self) {
+        self.shared_prefix_valid = false;
+    }
+
+    /// Clears the cached `N·x` after the step's state swap: the next step's
+    /// `x` differs, so the product is stale.
+    #[inline]
+    fn invalidate_n_x(&mut self) {
+        self.n_x_valid = false;
     }
 
     /// Assembles the full input vector from outdoor, solar, LWR, and port
@@ -1864,10 +2005,12 @@ impl ThermalSolver {
         // next step reads is the fresh path's exactly.
         //
         // The interior-longwave pass (ScriptF) and every port- and
-        // airflow-dependent pass below are NOT captured: the interior
-        // fixed point legitimately advances on each pass (the warm start
-        // the next pass reads), and the ports change between the phases.
-        // They run fresh on every build, in both phases.
+        // airflow-dependent pass below are NOT part of this capture: the
+        // interior fixed point legitimately advances on each pass (the warm
+        // start the next pass reads), and the ports change between the
+        // phases. They re-run on every build; the airflow solve has its own
+        // bitwise cache (`apply_airflow`), which serves the integrate build
+        // when every input it reads is unchanged.
         let reuse = self.env_cache_valid && self.env_cache_reusable(env);
         let window_solar;
         let opaque_solar_w;
@@ -1994,13 +2137,10 @@ impl ThermalSolver {
             })
             .unwrap_or(false);
 
-        apply_infiltration_and_ventilation(
-            &self.config,
-            env,
-            hvac_active,
-            &mut latent_by_zone,
-            &mut self.infiltration_buf,
-        )?;
+        // The airflow solve, or its cached result when every runtime-mutable
+        // input is bitwise unchanged. `rho` is the validated air density the solve
+        // already computed, so the diagnostic below never recomputes it.
+        let rho = self.apply_airflow(env, hvac_active, &mut latent_by_zone)?;
 
         // The step's model variant: the scheduled flow's read selects the
         // discretization the surfaces' within-step dynamics discharge through
@@ -2145,20 +2285,15 @@ impl ThermalSolver {
                 // Use the deepest below-grade boundary as the representative
                 // ground driving temperature for diagnostics. If no ground
                 // boundaries exist, depth=0.0 returns the Kusuda surface value.
+                // The registry was refreshed above; both depths are
+                // registered at construction.
                 let deepest = self
                     .wiring
                     .ground_temp_input_depths_m
                     .iter()
                     .copied()
                     .fold(0.0_f64, f64::max);
-                hares_physics::ground::kusuda_achenbach_temp(
-                    deepest,
-                    env.weather.day_of_year,
-                    env.weather.ground_t_mean_c,
-                    env.weather.ground_t_amplitude_c,
-                    env.weather.ground_phase_day,
-                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
-                )
+                self.ground_temp_cache.temp_at(deepest)
             },
             opaque_solar_w,
             exterior_lwr_w,
@@ -2187,13 +2322,11 @@ impl ThermalSolver {
             skin_iteration_cap_exits: self.skin_iteration_cap_exits,
             #[cfg(feature = "observe")]
             max_skin_residual_k: self.max_skin_residual_k,
-            air_density_kg_m3: {
-                moist_air_density_kg_m3(
-                    env.weather.pressure_pa(),
-                    env.weather.outdoor_temp_c,
-                    env.weather.outdoor_humidity_ratio,
-                )
-            },
+            // The airflow solve's already-validated density: it screened the
+            // same `moist_air_density_kg_m3` value through
+            // `check_air_density_plausible`, so the diagnostic reads the
+            // captured result instead of recomputing it.
+            air_density_kg_m3: rho,
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
             ext_surface_diag,
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -2279,11 +2412,12 @@ impl ThermalSolver {
         }
     }
 
-    /// Rebuilds the per-step `surface_id` → irradiance-slot lookup used by
-    /// the solar and exterior-LWR apply passes. Called once per timestep from
-    /// `build_input_vector` before any of those passes run. The rebuild
-    /// happens only when the incoming surface-id sequence differs from the
-    /// one the map was last built from (compared id by id, no hashing), so
+    /// Rebuilds the `surface_id` → irradiance-slot lookup and re-resolves the
+    /// per-slot window optics (`resolved_windows`) and each exterior surface's
+    /// `irr_slot` for the solar and exterior-LWR apply passes. Called once per
+    /// timestep from `build_input_vector` before any of those passes run. The
+    /// rebuild happens only when the incoming surface-id sequence differs from
+    /// the one the map was last built from (compared id by id, no hashing), so
     /// a fixed environment performs no rebuild and no allocation per call;
     /// capacity is retained across steps.
     ///
@@ -2313,6 +2447,10 @@ impl ThermalSolver {
                 .or_insert(slot);
             self.solar_slot_map_keys.push(irr.surface_id);
         }
+        // Re-resolve the per-slot window optics and the exterior surfaces'
+        // irradiance slots from the freshly built map, so the per-step solar
+        // and exterior-LWR passes index directly.
+        self.resolve_solar_windows(env);
     }
 
     fn apply_outdoor_inputs(&mut self, u: &mut DVector<f64>, env: &EnvironmentState) {
@@ -2326,13 +2464,18 @@ impl ThermalSolver {
             self.cached_ground_temps_c.clear();
         }
         // Kusuda-Achenbach depth-corrected ground temperature: one temperature
-        // per unique foundation depth, written to the corresponding B-matrix
-        // ground column. Replaces the pre-fix behaviour of writing the DOE-2
-        // surface ground temperature to all below-grade boundaries.
+        // per foundation depth, written to the corresponding B-matrix ground
+        // column. Replaces the pre-fix behaviour of writing the DOE-2 surface
+        // ground temperature to all below-grade boundaries. The flat
+        // construction-time registry evaluates each unique depth once per
+        // weather change and serves every column from the cache, so shared
+        // depths (wiring, interior LWR, the diagnostic surface) pay the
+        // transcendental model once.
         //
         // Kusuda & Achenbach (1965) ASHRAE Trans. 71(1):61-74.
         // EnergyPlus Engineering Reference: Ground Heat Transfer chapter,
         // "Undisturbed Ground Temperature Model: Kusuda-Achenbach".
+        self.ground_temp_cache.refresh(env);
         for (&idx, &depth_m) in self
             .wiring
             .ground_temp_input_indices
@@ -2340,18 +2483,66 @@ impl ThermalSolver {
             .zip(self.wiring.ground_temp_input_depths_m.iter())
         {
             if idx < u.len() {
-                let t_ground = hares_physics::ground::kusuda_achenbach_temp(
-                    depth_m,
-                    env.weather.day_of_year,
-                    env.weather.ground_t_mean_c,
-                    env.weather.ground_t_amplitude_c,
-                    env.weather.ground_phase_day,
-                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
-                );
+                let t_ground = self.ground_temp_cache.temp_at(depth_m);
                 u[idx] = t_ground;
                 self.cached_ground_temps_c.push(t_ground);
             }
         }
+    }
+
+    /// Runs the infiltration/ventilation solve, or restores its cached result
+    /// when every runtime-mutable input is bitwise unchanged. Returns the
+    /// validated air density `rho` the solve produced (or restored), so the caller never
+    /// recomputes `moist_air_density_kg_m3`.
+    ///
+    /// A schedule read error is a miss, not an early return: the solve below
+    /// re-reads the column and returns the error only after its air-density
+    /// screen, preserving the original error order. The recovery/flow setters
+    /// deliberately do not invalidate the cache; the identity catches a real
+    /// value change, so a per-step HRV/ERV write of an unchanged value still
+    /// hits.
+    fn apply_airflow(
+        &mut self,
+        env: &EnvironmentState,
+        hvac_active: bool,
+        latent_by_zone: &mut HashMap<ZoneId, f64>,
+    ) -> std::result::Result<f64, HaresError> {
+        let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
+        if let Ok(flow) = &scheduled_flow
+            && self
+                .airflow_cache
+                .matches(&self.config, env, hvac_active, *flow)
+        {
+            self.infiltration_buf.clear();
+            self.infiltration_buf
+                .extend_from_slice(self.airflow_cache.couplings());
+            latent_by_zone.clear();
+            latent_by_zone.extend(self.airflow_cache.latent_by_zone().iter().copied());
+            return Ok(self.airflow_cache.rho());
+        }
+        let rho = apply_infiltration_and_ventilation(
+            &self.config,
+            env,
+            hvac_active,
+            latent_by_zone,
+            &mut self.infiltration_buf,
+        )?;
+        #[cfg(test)]
+        {
+            self.airflow_computations += 1;
+        }
+        if let Ok(flow) = scheduled_flow {
+            self.airflow_cache.store(
+                &self.config,
+                env,
+                hvac_active,
+                flow,
+                rho,
+                &self.infiltration_buf,
+                latent_by_zone,
+            );
+        }
+        Ok(rho)
     }
 
     pub fn prepare_inputs(
@@ -2411,7 +2602,7 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use chrono::{FixedOffset, TimeZone};
+    use chrono::{Datelike as _, FixedOffset, TimeZone};
     use hares_types::{
         DomainSolver, DomainUpdate, EnvironmentState, GridState, PortSlots, SurfaceIrradiance,
         ThermalAccumulator, ThermalCategory, WeatherState, ZoneId, ZoneState,
@@ -2427,7 +2618,7 @@ mod tests {
         InfiltrationMethod, InteriorConvectionInjection, InteriorLwrZoneConfig,
         InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
         MechanicalVentilationParams, NaturalVentilationConfig, StateSpaceWiring, ThermalSolver,
-        ThermalSolverConfig, ThermalSolverError, WindowSolarProperties,
+        ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
     };
 
     fn env_for_temp(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
@@ -2952,7 +3143,10 @@ mod tests {
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
     }
 
-    fn interior_lwr_solver(env: &EnvironmentState) -> ThermalSolver {
+    /// The three-state (zone air plus two surface nodes), three-input model
+    /// and wiring shared by the interior-solar fixtures. All B columns are
+    /// zero: the short-wave distribution tests read `u` directly.
+    fn interior_lwr_model_and_wiring() -> (StateSpaceModel, StateSpaceWiring) {
         let a_c = DMatrix::from_row_slice(
             3,
             3,
@@ -2989,7 +3183,17 @@ mod tests {
             node_capacitances: HashMap::new(),
             node_index: HashMap::new(),
         };
+        (model, wiring)
+    }
 
+    /// A ScriptF interior-LWR solver whose two surfaces carry `solar`
+    /// (`(solar_absorptance, radiation_frac)` per surface). The config is
+    /// fixed at construction: the prepared solar structures are built from it.
+    fn interior_lwr_solver_with_solar(
+        env: &EnvironmentState,
+        solar: &[(f64, f64)],
+    ) -> ThermalSolver {
+        let (model, wiring) = interior_lwr_model_and_wiring();
         let mut interior_lwr_zone = InteriorLwrZoneConfig {
             zone_id: ZoneId(1),
             surfaces: vec![
@@ -3000,9 +3204,9 @@ mod tests {
                     azimuth_deg: 0.0,
                     tilt_deg: 90.0,
                     emissivity: 0.90,
-                    radiation_frac: 1.0,
+                    radiation_frac: solar[0].1,
                     rad_res_k_w: 250.0,
-                    solar_absorptance: 0.0,
+                    solar_absorptance: solar[0].0,
                     is_floor: false,
                     driving_temp: None,
                 },
@@ -3013,9 +3217,9 @@ mod tests {
                     azimuth_deg: 0.0,
                     tilt_deg: 90.0,
                     emissivity: 0.65,
-                    radiation_frac: 1.0,
+                    radiation_frac: solar[1].1,
                     rad_res_k_w: 175.0,
-                    solar_absorptance: 0.0,
+                    solar_absorptance: solar[1].0,
                     is_floor: false,
                     driving_temp: None,
                 },
@@ -3038,6 +3242,60 @@ mod tests {
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
+            boundary_diagnostics: Vec::new(),
+            film_coefficient_model: FilmCoefficientModel::default(),
+            interior_convection_injections: Vec::new(),
+            ideal_capacity_degraded_threshold: 3,
+        };
+        ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    }
+
+    fn interior_lwr_solver(env: &EnvironmentState) -> ThermalSolver {
+        interior_lwr_solver_with_solar(env, &[(0.0, 1.0), (0.0, 1.0)])
+    }
+
+    /// A StarMesh-mode interior-solar solver: `interior_solar_zones` carries
+    /// the distribution surfaces and `interior_lwr_zones` is empty.
+    fn star_mesh_solar_solver(env: &EnvironmentState, solar: &[(f64, f64)]) -> ThermalSolver {
+        let (model, wiring) = interior_lwr_model_and_wiring();
+        let surfaces = vec![
+            InteriorSolarSurfaceInfo {
+                input_index: Some(1),
+                area_m2: 12.0,
+                solar_absorptance: solar[0].0,
+                radiation_frac: solar[0].1,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 0.0,
+            },
+            InteriorSolarSurfaceInfo {
+                input_index: Some(2),
+                area_m2: 8.0,
+                solar_absorptance: solar[1].0,
+                radiation_frac: solar[1].1,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 0.0,
+            },
+        ];
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_properties: HashMap::new(),
+            window_zone_ids: HashMap::new(),
+            window_ids_sorted: Vec::new(),
+            exterior_surfaces: vec![],
+            interior_lwr_zones: Vec::new(),
+            infiltration: vec![],
+            ventilation_flow_m3_s: 0.0,
+            ventilation: MechanicalVentilationParams::default(),
+            natural_ventilation: None,
+            supply_duct_leakage_m3_s: 0.0,
+            return_duct_leakage_m3_s: 0.0,
+            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
+            interior_solar_zones: vec![InteriorSolarZoneConfig {
+                zone_id: ZoneId(1),
+                surfaces,
+            }],
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
@@ -7505,15 +7763,7 @@ mod tests {
     #[test]
     fn shortwave_gains_are_absorbed_like_transmitted_diffuse_solar() {
         let env = env_for_temp(20.0, 10.0);
-        let mut solver = interior_lwr_solver(&env);
-        for (surface, (absorptance, radiation_frac)) in solver.config.interior_lwr_zones[0]
-            .surfaces
-            .iter_mut()
-            .zip(SHORTWAVE_TEST_SURFACES)
-        {
-            surface.solar_absorptance = absorptance;
-            surface.radiation_frac = radiation_frac;
-        }
+        let mut solver = interior_lwr_solver_with_solar(&env, &SHORTWAVE_TEST_SURFACES);
         let surfaces: Vec<_> = solver.config.interior_lwr_zones[0]
             .surfaces
             .iter()
@@ -7581,25 +7831,9 @@ mod tests {
     #[test]
     fn shortwave_gains_are_absorbed_like_transmitted_diffuse_solar_in_star_mesh_mode() {
         let env = env_for_temp(20.0, 10.0);
-        let mut solver = interior_lwr_solver(&env);
-        let lwr_zone = solver.config.interior_lwr_zones.remove(0);
-        let surfaces: Vec<InteriorSolarSurfaceInfo> = lwr_zone
+        let mut solver = star_mesh_solar_solver(&env, &SHORTWAVE_TEST_SURFACES);
+        let expected: Vec<_> = solver.config.interior_solar_zones[0]
             .surfaces
-            .iter()
-            .zip(SHORTWAVE_TEST_SURFACES)
-            .map(
-                |(s, (solar_absorptance, radiation_frac))| InteriorSolarSurfaceInfo {
-                    input_index: Some(s.input_index),
-                    area_m2: s.area_m2,
-                    solar_absorptance,
-                    radiation_frac,
-                    is_floor: s.is_floor,
-                    tilt_deg: s.tilt_deg,
-                    azimuth_deg: s.azimuth_deg,
-                },
-            )
-            .collect();
-        let expected: Vec<_> = surfaces
             .iter()
             .map(|s| {
                 (
@@ -7610,10 +7844,6 @@ mod tests {
                 )
             })
             .collect();
-        solver.config.interior_solar_zones = vec![InteriorSolarZoneConfig {
-            zone_id: lwr_zone.zone_id,
-            surfaces,
-        }];
         assert_shortwave_absorbed_like_diffuse_solar(&mut solver, &expected);
     }
 
@@ -9343,6 +9573,308 @@ mod tests {
         );
     }
 
+    /// A two-window, one-zone solar solver: the `interior_lwr_zones` surfaces
+    /// carry the distribution and both windows route through zone 1.
+    fn window_solar_solver(env: &EnvironmentState) -> ThermalSolver {
+        let (model, mut wiring) = interior_lwr_model_and_wiring();
+        wiring.solar_input_indices = HashMap::from([(10, 1), (20, 2)]);
+        let mut zone = InteriorLwrZoneConfig {
+            zone_id: ZoneId(1),
+            surfaces: vec![
+                InteriorSurfaceInfo {
+                    state_index: 1,
+                    input_index: 1,
+                    area_m2: 12.0,
+                    azimuth_deg: 0.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.9,
+                    radiation_frac: 0.6,
+                    rad_res_k_w: 250.0,
+                    solar_absorptance: 0.6,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+                InteriorSurfaceInfo {
+                    state_index: 2,
+                    input_index: 2,
+                    area_m2: 8.0,
+                    azimuth_deg: 180.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.65,
+                    radiation_frac: 0.4,
+                    rad_res_k_w: 175.0,
+                    solar_absorptance: 0.5,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+            ],
+            scriptf: None,
+        };
+        zone.compute_scriptf();
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_properties: HashMap::from([
+                (10, solar_test_window_props(3.0, 0.5, 0.4)),
+                (20, solar_test_window_props(2.0, 0.6, 0.5)),
+            ]),
+            window_zone_ids: HashMap::from([(10, ZoneId(1)), (20, ZoneId(1))]),
+            window_ids_sorted: vec![10, 20],
+            interior_lwr_zones: vec![zone],
+            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    }
+
+    fn solar_test_window_props(area_m2: f64, shgc: f64, winter_shgc: f64) -> WindowSolarProperties {
+        WindowSolarProperties {
+            shgc,
+            winter_shgc,
+            u_factor_w_m2_k: 1.8,
+            area_m2,
+            transmittance: 0.34,
+            winter_transmittance: 0.28,
+            radiation_frac: 0.45,
+            glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+        }
+    }
+
+    fn zone_window_shares(
+        config: &ThermalSolverConfig,
+        zone_id: ZoneId,
+        is_winter: bool,
+    ) -> Vec<WindowDiffuseShare> {
+        let mut shares = Vec::new();
+        for &surface_id in &config.window_ids_sorted {
+            if config.window_zone_ids.get(&surface_id) != Some(&zone_id) {
+                continue;
+            }
+            let Some(win) = config.window_properties.get(&surface_id) else {
+                continue;
+            };
+            let transmittance = if is_winter {
+                win.winter_transmittance
+            } else {
+                win.transmittance
+            };
+            let shgc = if is_winter { win.winter_shgc } else { win.shgc };
+            let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
+            let alpha = (shgc - transmittance).max(0.0);
+            shares.push(WindowDiffuseShare {
+                tau_weight: win.area_m2 * tau_diff,
+                alpha_weight: win.area_m2 * alpha,
+                n_i: win.radiation_frac,
+            });
+        }
+        shares
+    }
+
+    /// The pre-prepared window-solar reference: the window loop with the
+    /// generic distribution oracle, over the same weather the production
+    /// `apply_solar_inputs` sees.
+    fn reference_solar_inputs(
+        solver: &ThermalSolver,
+        env: &EnvironmentState,
+    ) -> (DVector<f64>, super::config::WindowSolarTotals) {
+        let mut u = DVector::zeros(solver.model.input_dim());
+        let mut total_w = 0.0;
+        let mut through_glass_w = 0.0;
+        let is_winter = super::solar::resnet_is_winter(env.current_time.month());
+        for irr in &env.weather.solar_irradiance {
+            let Some(&idx) = solver.wiring.solar_input_indices.get(&irr.surface_id) else {
+                continue;
+            };
+            if idx >= u.len() {
+                continue;
+            }
+            let Some(win) = solver.config.window_properties.get(&irr.surface_id) else {
+                continue;
+            };
+            let iam_beam =
+                hares_physics::solar::window_iam(irr.angle_of_incidence_rad, win.glazing_curve);
+            let iam_diffuse = win.glazing_curve.diffuse_iam();
+            let poa_beam = irr.direct_w_m2 * iam_beam;
+            let poa_diffuse = (irr.diffuse_w_m2 + irr.reflected_w_m2) * iam_diffuse;
+            let poa_w_m2 = poa_beam + poa_diffuse;
+            let transmittance = if is_winter {
+                win.winter_transmittance
+            } else {
+                win.transmittance
+            };
+            let shgc = if is_winter { win.winter_shgc } else { win.shgc };
+            let transmitted_beam_w = win.area_m2 * transmittance * poa_beam;
+            let transmitted_diffuse_w = win.area_m2 * transmittance * poa_diffuse;
+            let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
+            through_glass_w += transmitted_total_w;
+            let absorbed_inward = (shgc - transmittance).max(0.0) * win.radiation_frac;
+            let absorbed_zone_w = win.area_m2 * absorbed_inward * poa_w_m2;
+            let zone_id = solver.config.window_zone_ids.get(&irr.surface_id).copied();
+            let air_idx = zone_id
+                .and_then(|zid| solver.wiring.zone_sensible_input_indices.get(&zid).copied())
+                .unwrap_or(idx);
+            u[air_idx] += absorbed_zone_w;
+            total_w += absorbed_zone_w;
+
+            let distributed = zone_id.and_then(|zid| {
+                let zone_cfg = solver
+                    .config
+                    .interior_lwr_zones
+                    .iter()
+                    .find(|z| z.zone_id == zid && !z.surfaces.is_empty())?;
+                let windows = zone_window_shares(&solver.config, zid, is_winter);
+                let mut absorbed = Vec::new();
+                let split = super::solar::compute_solar_distribution_into(
+                    &zone_cfg.surfaces,
+                    &windows,
+                    transmitted_beam_w,
+                    transmitted_diffuse_w,
+                    env.weather.solar_altitude_deg,
+                    env.weather.solar_azimuth_deg,
+                    &mut absorbed,
+                );
+                let (nodes_w, air_spillover) = super::solar::deposit_solar_to_surface_nodes(
+                    &zone_cfg.surfaces,
+                    &absorbed,
+                    &mut u,
+                );
+                let mut injected = nodes_w;
+                if let Some(&ai) = solver.wiring.zone_sensible_input_indices.get(&zid) {
+                    let air_total = split.undistributed_w + air_spillover + split.window_air_w;
+                    if ai < u.len() && air_total > 0.0 {
+                        u[ai] += air_total;
+                        injected += air_total;
+                    }
+                }
+                Some(injected)
+            });
+            total_w += match distributed {
+                Some(injected) => injected,
+                None => {
+                    u[air_idx] += transmitted_total_w;
+                    transmitted_total_w
+                }
+            };
+        }
+        (
+            u,
+            super::config::WindowSolarTotals {
+                injected_w: total_w,
+                through_glass_w,
+            },
+        )
+    }
+
+    /// The production prepared solar pass must reproduce the generic
+    /// distribution reference bit for bit across summer and winter optics and
+    /// across a slot-map change (weather order swap), which re-resolves the
+    /// per-slot window optics.
+    #[test]
+    fn apply_solar_inputs_matches_reference_across_seasons_and_slot_map_changes() {
+        for is_winter in [false, true] {
+            let mut env = env_for_temp(20.0, 5.0);
+            env.current_time = if is_winter {
+                FixedOffset::east_opt(0)
+                    .unwrap()
+                    .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+                    .single()
+                    .unwrap()
+            } else {
+                FixedOffset::east_opt(0)
+                    .unwrap()
+                    .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+                    .single()
+                    .unwrap()
+            };
+            env.weather.solar_altitude_deg = 40.0;
+            env.weather.solar_azimuth_deg = 200.0;
+
+            let irradiance = |surface_id: u32, direct: f64| SurfaceIrradiance {
+                surface_id,
+                direct_w_m2: direct,
+                diffuse_w_m2: 120.0,
+                reflected_w_m2: 60.0,
+                angle_of_incidence_rad: 0.4,
+            };
+
+            let mut solver = window_solar_solver(&env);
+
+            // Weather order A.
+            env.weather.solar_irradiance = vec![irradiance(10, 600.0), irradiance(20, 450.0)];
+            solver.refresh_solar_slot_map(&env);
+            let mut u = DVector::zeros(3);
+            let totals = solver.apply_solar_inputs(&mut u, &env);
+            let (reference, reference_totals) = reference_solar_inputs(&solver, &env);
+            for i in 0..u.len() {
+                assert_eq!(
+                    u[i].to_bits(),
+                    reference[i].to_bits(),
+                    "season is_winter={is_winter}, order A, input {i}"
+                );
+            }
+            assert_eq!(
+                totals.injected_w.to_bits(),
+                reference_totals.injected_w.to_bits()
+            );
+            assert_eq!(
+                totals.through_glass_w.to_bits(),
+                reference_totals.through_glass_w.to_bits()
+            );
+
+            // Weather order B: the slot map changes, so the prepared window
+            // optics are re-resolved.
+            env.weather.solar_irradiance = vec![irradiance(20, 450.0), irradiance(10, 600.0)];
+            solver.refresh_solar_slot_map(&env);
+            let mut u_swapped = DVector::zeros(3);
+            let swapped_totals = solver.apply_solar_inputs(&mut u_swapped, &env);
+            let (reference_swapped, reference_swapped_totals) =
+                reference_solar_inputs(&solver, &env);
+            for i in 0..u_swapped.len() {
+                assert_eq!(
+                    u_swapped[i].to_bits(),
+                    reference_swapped[i].to_bits(),
+                    "season is_winter={is_winter}, order B, input {i}"
+                );
+            }
+            assert_eq!(
+                swapped_totals.injected_w.to_bits(),
+                reference_swapped_totals.injected_w.to_bits()
+            );
+            assert_eq!(
+                swapped_totals.through_glass_w.to_bits(),
+                reference_swapped_totals.through_glass_w.to_bits()
+            );
+
+            // Change only the season. The unchanged surface-id sequence must
+            // not leave the previous season's optics active.
+            env.current_time = env
+                .current_time
+                .with_month(if is_winter { 6 } else { 1 })
+                .unwrap();
+            solver.refresh_solar_slot_map(&env);
+            let mut u_transition = DVector::zeros(3);
+            let transition_totals = solver.apply_solar_inputs(&mut u_transition, &env);
+            let (reference_transition, reference_transition_totals) =
+                reference_solar_inputs(&solver, &env);
+            for i in 0..u_transition.len() {
+                assert_eq!(
+                    u_transition[i].to_bits(),
+                    reference_transition[i].to_bits(),
+                    "season transition from is_winter={is_winter}, input {i}"
+                );
+            }
+            assert_eq!(
+                transition_totals.injected_w.to_bits(),
+                reference_transition_totals.injected_w.to_bits()
+            );
+            assert_eq!(
+                transition_totals.through_glass_w.to_bits(),
+                reference_transition_totals.through_glass_w.to_bits()
+            );
+        }
+    }
+
     /// The per-step irradiance slot map resolves duplicate `surface_id`s
     /// FIRST-WINS — the resolution the pre-slot-map linear `.find()` gave.
     /// A plain insert loop would silently flip duplicates to last-wins,
@@ -9816,6 +10348,315 @@ mod tests {
         }
     }
 
+    /// Asserts two state vectors are equal bit for bit.
+    fn assert_state_bits_equal(actual: &DVector<f64>, expected: &DVector<f64>, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for i in 0..actual.len() {
+            assert_eq!(
+                actual[i].to_bits(),
+                expected[i].to_bits(),
+                "{label}: state {i} differs: production={} ({:#018x}) dense={} ({:#018x})",
+                actual[i],
+                actual[i].to_bits(),
+                expected[i],
+                expected[i].to_bits()
+            );
+        }
+    }
+
+    /// Recomputes a step's next state through the original dense
+    /// `step_with_identity_coupling_into_scratch` path (which computes `N·x`
+    /// fresh and, with no couplings, is `step_into`), from the solver's
+    /// post-step `rhs_buf` (the pre-step state), `last_u` and `last_coupling`,
+    /// on the model the step actually used.
+    fn dense_step_reference(solver: &ThermalSolver) -> DVector<f64> {
+        let model = solver.model_for_step();
+        let n = model.state_dim();
+        let mut buf = DVector::zeros(n);
+        let mut d_agg = vec![0.0f64; n];
+        model.step_with_identity_coupling_into_scratch(
+            &solver.rhs_buf,
+            &solver.last_u,
+            &mut buf,
+            &solver.last_coupling,
+            &mut d_agg,
+        );
+        buf
+    }
+
+    /// The production step reuses the ideal-capacity solve's `N·x` and the
+    /// construction-time zero products; the resulting state must be bitwise
+    /// the dense `build_coupled_rhs`/`step_into` path's. Covers coupled and
+    /// uncoupled steps, with and without an ideal solve, and after a
+    /// `restore_state`.
+    #[test]
+    fn production_step_matches_dense_path_bit_for_bit() {
+        let env = env_for_temp(20.0, -10.0);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        for (scenario, coupled) in [("uncoupled", false), ("coupled (infiltration)", true)] {
+            let mut solver = if coupled {
+                solver_with_infiltration(&env, InfiltrationMethod::Ach { ach: 0.5 })
+            } else {
+                one_zone_solver(&env)
+            };
+
+            // With an ideal solve: the step reuses the solve's `N·x`, so it
+            // refills nothing.
+            solver.prepare_inputs(&ports, &env).unwrap();
+            let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+            solver.step_n_x_fills = 0;
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            assert_state_bits_equal(
+                &solver.x,
+                &dense_step_reference(&solver),
+                &format!("{scenario}: step after ideal solve"),
+            );
+            assert_eq!(
+                solver.step_n_x_fills, 0,
+                "{scenario}: the step must reuse the ideal solve's N·x"
+            );
+
+            // Without an ideal solve: the step fills `N·x` exactly once.
+            solver.prepare_inputs(&ports, &env).unwrap();
+            solver.step_n_x_fills = 0;
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            assert_state_bits_equal(
+                &solver.x,
+                &dense_step_reference(&solver),
+                &format!("{scenario}: step without ideal solve"),
+            );
+            assert_eq!(
+                solver.step_n_x_fills, 1,
+                "{scenario}: the step must fill N·x exactly once when no ideal solve ran"
+            );
+
+            // Restore over a valid cache for a different state, then integrate
+            // directly: no prepare call may mask restore's invalidation.
+            let snapshot = solver.snapshot_state();
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            solver.prepare_inputs(&ports, &env).unwrap();
+            let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+            assert!(solver.n_x_valid);
+            solver.restore_state(&snapshot).unwrap();
+            solver.step_n_x_fills = 0;
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            assert_state_bits_equal(
+                &solver.x,
+                &dense_step_reference(&solver),
+                &format!("{scenario}: direct step after restore_state"),
+            );
+            assert_eq!(
+                solver.step_n_x_fills, 1,
+                "{scenario}: restore_state must invalidate the cached N·x"
+            );
+        }
+    }
+
+    /// Recomputes the public balance terms and port receipt through the
+    /// original dense operations from the completed step's saved inputs.
+    fn assert_balance_and_receipt_match_dense(solver: &ThermalSolver, label: &str) {
+        let model = solver.model_for_step();
+        let n = model.state_dim();
+        let x_zero = DVector::zeros(n);
+        let u_zero = DVector::zeros(model.input_dim());
+        let x_prev = &solver.rhs_buf;
+        let u = &solver.last_u;
+        let couplings = &solver.last_coupling;
+        let mut expected_gains = Vec::new();
+        let mut h = DVector::zeros(n);
+        let mut d_agg = vec![0.0; n];
+
+        let expected_loss = if couplings.is_empty() {
+            let mut b_d_u = DVector::zeros(n);
+            model.step_into(&x_zero, u, &mut b_d_u);
+            let mut external_w = 0.0;
+            for &(idx, capacitance) in &solver.balance_node_terms {
+                external_w += capacitance * b_d_u[idx] / solver.dt_s;
+            }
+            expected_gains.push(external_w);
+
+            let mut a_d_x = DVector::zeros(n);
+            model.step_into(x_prev, &u_zero, &mut a_d_x);
+            let mut internal_w = 0.0;
+            for &(idx, capacitance) in &solver.balance_node_terms {
+                internal_w += capacitance * (a_d_x[idx] - x_prev[idx]) / solver.dt_s;
+            }
+            -internal_w
+        } else {
+            for &(idx, d, _) in couplings {
+                d_agg[idx] += d;
+            }
+            model.build_coupled_rhs(&x_zero, &u_zero, &mut h, couplings);
+            let mut g_u = DVector::zeros(n);
+            model.build_coupled_rhs(&x_zero, u, &mut g_u, couplings);
+            let mut f_minus_i_x = DVector::zeros(n);
+            model.build_coupled_rhs(x_prev, &u_zero, &mut f_minus_i_x, couplings);
+            for i in 0..n {
+                if d_agg[i] != 0.0 {
+                    h[i] /= 1.0 + d_agg[i];
+                    g_u[i] /= 1.0 + d_agg[i];
+                    f_minus_i_x[i] /= 1.0 + d_agg[i];
+                }
+                g_u[i] -= h[i];
+                f_minus_i_x[i] = f_minus_i_x[i] - h[i] - x_prev[i];
+            }
+
+            let mut external_w = 0.0;
+            let mut internal_w = 0.0;
+            let mut affine_w = 0.0;
+            for &(idx, capacitance) in &solver.balance_node_terms {
+                external_w += capacitance * g_u[idx] / solver.dt_s;
+                internal_w += capacitance * f_minus_i_x[idx] / solver.dt_s;
+                affine_w += capacitance * h[idx] / solver.dt_s;
+            }
+            expected_gains.push(external_w);
+            expected_gains.push(affine_w);
+            -internal_w
+        };
+
+        let (actual_gains, _, actual_loss) = solver.thermal_balance_terms();
+        assert_eq!(actual_gains.len(), expected_gains.len(), "{label}");
+        for (i, (&actual, &expected)) in actual_gains.iter().zip(&expected_gains).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{label}: gain {i}");
+        }
+        assert_eq!(
+            actual_loss.to_bits(),
+            expected_loss.to_bits(),
+            "{label}: loss"
+        );
+
+        let u_port = &solver.port_receipt_u_buf;
+        let mut port_response = DVector::zeros(n);
+        if couplings.is_empty() {
+            model.step_into(&x_zero, u_port, &mut port_response);
+        } else {
+            model.build_coupled_rhs(&x_zero, u_port, &mut port_response, couplings);
+            for i in 0..n {
+                if d_agg[i] != 0.0 {
+                    port_response[i] /= 1.0 + d_agg[i];
+                }
+                port_response[i] -= h[i];
+            }
+        }
+        let mut expected_receipt = 0.0;
+        for &(idx, capacitance) in &solver.balance_node_terms {
+            expected_receipt += capacitance * port_response[idx] / solver.dt_s;
+        }
+        assert_eq!(
+            solver.port_receipt_w().to_bits(),
+            expected_receipt.to_bits(),
+            "{label}: port receipt"
+        );
+        // These fixtures have no windows or short-wave port input, so the
+        // explained gap is exactly the port total less the network receipt.
+        let expected_gap = u_port.iter().sum::<f64>() - expected_receipt;
+        assert_eq!(
+            solver.port_receipt_gap_w().to_bits(),
+            expected_gap.to_bits(),
+            "{label}: port receipt gap"
+        );
+    }
+
+    /// The optimized balance decomposition and port receipt must reproduce the
+    /// original dense products bit for bit, not merely close within a tolerance.
+    /// Nonzero node capacitance and port delivery make every term observable.
+    #[test]
+    fn production_balance_and_port_receipt_match_dense_path_bit_for_bit() {
+        let env = env_for_temp(20.0, -10.0);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        ports.thermal[0].sensible_gain_w = 250.0;
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        for coupled in [false, true] {
+            for with_ideal_solve in [false, true] {
+                let mut solver = if coupled {
+                    solver_with_infiltration(&env, InfiltrationMethod::Ach { ach: 0.5 })
+                } else {
+                    one_zone_solver(&env)
+                };
+                solver
+                    .wiring
+                    .node_capacitances
+                    .insert(crate::NodeId(0), 50_000.0);
+                solver.wiring.node_index.insert(crate::NodeId(0), 0);
+                solver.balance_node_terms.push((0, 50_000.0));
+
+                solver.prepare_inputs(&ports, &env).unwrap();
+                if with_ideal_solve {
+                    let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+                }
+                solver.integrate(&ports, &env, &mut out).unwrap();
+                assert_eq!(
+                    !solver.last_coupling.is_empty(),
+                    coupled,
+                    "the fixture must select its intended coupling path"
+                );
+                assert_balance_and_receipt_match_dense(
+                    &solver,
+                    &format!("coupled={coupled}, ideal_solve={with_ideal_solve}"),
+                );
+            }
+        }
+    }
+
+    /// A flow-model switch between the ideal solve and the step invalidates
+    /// the cached `N·x`: the step must refill against the step's model and
+    /// produce that model's dense result, never the prepare model's product.
+    #[test]
+    fn step_refills_n_x_when_the_flow_model_switches() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env_flow = env_for_temp(30.0, 10.0);
+        env_flow.domains.schedule.payload_mut().push(flow_m3_s);
+        let mut env_off = env_for_temp(30.0, 10.0);
+        env_off.domains.schedule.payload_mut().push(0.0);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        ports.thermal[0].sensible_gain_w = 250.0;
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        let mut solver = flow_variant_solver(&env_flow, &[flow_m3_s]);
+        solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+        solver.wiring.node_capacitances =
+            HashMap::from([(crate::NodeId(0), 129_262.0), (crate::NodeId(1), 1.0e6)]);
+        solver.wiring.node_index = HashMap::from([(crate::NodeId(0), 0), (crate::NodeId(1), 1)]);
+        solver.balance_node_terms = vec![(0, 129_262.0), (1, 1.0e6)];
+        solver.x[0] = 30.0;
+        solver.x[1] = 30.0;
+
+        // Prepare selects the fan-on variant and the ideal solve caches its
+        // `N·x`; the integrate phase's zero schedule selects the base model.
+        solver.prepare_inputs(&ports, &env_flow).unwrap();
+        assert_eq!(solver.active_flow_model, Some(0));
+        let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 25.0);
+        solver.step_n_x_fills = 0;
+        solver.integrate(&ports, &env_off, &mut out).unwrap();
+        assert_eq!(solver.active_flow_model, None);
+        assert!(
+            !solver.last_coupling.is_empty(),
+            "the base-model step must exercise the coupled balance path"
+        );
+        assert_eq!(
+            solver.step_n_x_fills, 1,
+            "a flow-model switch must invalidate the cached N·x and force a refill"
+        );
+        assert_state_bits_equal(
+            &solver.x,
+            &dense_step_reference(&solver),
+            "flow-model switch: base-model step",
+        );
+        assert_balance_and_receipt_match_dense(&solver, "flow-model switch");
+    }
+
     /// A solver shaped like the standing step bench, at test scale: one
     /// zone, one iterative-path exterior wall, one linearized-path slab to
     /// ground, one window on the sky-correction branch, a ground depth, and
@@ -9823,6 +10664,13 @@ mod tests {
     /// runs every pass of it, so the input-build reuse witnesses exercise
     /// the real hot path.
     fn env_cache_solver(env: &EnvironmentState) -> ThermalSolver {
+        env_cache_solver_with_boundary_diagnostics(env, Vec::new())
+    }
+
+    fn env_cache_solver_with_boundary_diagnostics(
+        env: &EnvironmentState,
+        boundary_diagnostics: Vec<crate::thermal_solver::config::BoundaryDiagnosticInfo>,
+    ) -> ThermalSolver {
         use crate::thermal_solver::WindowSolarProperties;
 
         let n_states = 3usize;
@@ -9939,6 +10787,7 @@ mod tests {
                     h_out_w_m2_k: 25.0,
                 },
             ],
+            boundary_diagnostics,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut solver =
@@ -10571,5 +11420,427 @@ mod tests {
             "the component diagnostics must carry the post-dispatch ports' \
              contributions exactly once"
         );
+    }
+
+    // ── Ground-temperature and airflow input caches ──────────────────────
+
+    /// The Kusuda-Achenbach evaluation the ground cache must reproduce bit
+    /// for bit.
+    fn direct_ground_temp(env: &EnvironmentState, depth_m: f64) -> f64 {
+        hares_physics::ground::kusuda_achenbach_temp(
+            depth_m,
+            env.weather.day_of_year,
+            env.weather.ground_t_mean_c,
+            env.weather.ground_t_amplitude_c,
+            env.weather.ground_phase_day,
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        )
+    }
+
+    /// The environment-half reuse check is bitwise: signed-zero flips or NaN
+    /// in weather, the state, or the exterior warm start void the capture.
+    #[test]
+    fn env_cache_reuse_rejects_signed_zero_and_nan_inputs() {
+        let mut env = env_cache_env();
+        env.weather.wind_speed_m_s = 0.0;
+        let mut solver = env_cache_solver(&env);
+        solver.x[1] = 0.0;
+        solver.exterior_surface_temps[0] = 0.0;
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert!(solver.env_cache_valid, "the prepare build stages a capture");
+        assert!(solver.env_cache_reusable(&env));
+
+        let mut signed = env.clone();
+        signed.weather.wind_speed_m_s = -0.0;
+        assert!(
+            !solver.env_cache_reusable(&signed),
+            "+0.0 and -0.0 weather must not alias the capture's identity"
+        );
+
+        let mut nan = env.clone();
+        nan.weather.wind_speed_m_s = f64::NAN;
+        assert!(
+            !solver.env_cache_reusable(&nan),
+            "a NaN weather scalar must always miss"
+        );
+
+        solver.x[1] = -0.0;
+        assert!(
+            !solver.env_cache_reusable(&env),
+            "a signed-zero flip in the captured state must miss"
+        );
+        solver.x[1] = 0.0;
+        solver.exterior_surface_temps[0] = -0.0;
+        assert!(
+            !solver.env_cache_reusable(&env),
+            "a signed-zero flip in the exterior warm start must miss"
+        );
+        solver.exterior_surface_temps[0] = 0.0;
+
+        solver.x[1] = f64::NAN;
+        assert!(
+            !solver.env_cache_reusable(&env),
+            "a NaN captured state must always miss"
+        );
+        solver.x[1] = 0.0;
+        solver.exterior_surface_temps[0] = f64::NAN;
+        assert!(
+            !solver.env_cache_reusable(&env),
+            "a NaN exterior warm start must always miss"
+        );
+    }
+
+    /// The wiring columns and the deepest-depth diagnostic read the flat
+    /// ground-temperature registry, and the values match a direct Kusuda
+    /// evaluation bit for bit.
+    #[test]
+    fn ground_temperature_cache_serves_wiring_and_diagnostic_depths() {
+        let mut env = env_cache_env();
+        env.weather.ground_t_amplitude_c = 8.0;
+        let diagnostic_depth_m = 0.500_000_4;
+        let mut solver = env_cache_solver_with_boundary_diagnostics(
+            &env,
+            vec![
+                crate::thermal_solver::config::BoundaryDiagnosticInfo::SteadyState {
+                    ua_w_k: 20.0,
+                    driving_temp: DrivingTemp::Ground {
+                        depth_m: diagnostic_depth_m,
+                    },
+                    category: BoundaryCategory::Floor,
+                },
+            ],
+        );
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+
+        assert_eq!(
+            solver.cached_ground_temps_c.len(),
+            solver.wiring.ground_temp_input_depths_m.len()
+        );
+        for (cached, depth_m) in solver
+            .cached_ground_temps_c
+            .iter()
+            .zip(solver.wiring.ground_temp_input_depths_m.iter())
+        {
+            assert_eq!(
+                cached.to_bits(),
+                direct_ground_temp(&env, *depth_m).to_bits(),
+                "wiring depth {depth_m} must match the direct Kusuda evaluation"
+            );
+        }
+        let deepest = solver
+            .wiring
+            .ground_temp_input_depths_m
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        assert_eq!(
+            solver.component_gains().driving_ground_temp_c.to_bits(),
+            direct_ground_temp(&env, deepest).to_bits(),
+            "the deepest-depth diagnostic must match the direct evaluation"
+        );
+
+        assert_eq!(
+            crate::boundary_rc::depth_mm_key(diagnostic_depth_m),
+            crate::boundary_rc::depth_mm_key(0.5)
+        );
+        assert_ne!(
+            direct_ground_temp(&env, diagnostic_depth_m).to_bits(),
+            direct_ground_temp(&env, 0.5).to_bits(),
+            "the fixture must distinguish exact-depth evaluation from the mm contract"
+        );
+        let zone_temp_c = out.zone_temperatures_c[0].1;
+        let expected_floor_w = 20.0 * (direct_ground_temp(&env, 0.5) - zone_temp_c);
+        assert_eq!(
+            solver.component_gains().floor_heat_gain_w.to_bits(),
+            expected_floor_w.to_bits(),
+            "a sub-millimetre diagnostic depth must use the first matching wiring depth"
+        );
+    }
+
+    /// A ScriptF interior-LWR solver with a ground-driven surface: the LWR
+    /// pass must resolve the surface's depth from the construction-time
+    /// registry (an unregistered depth would panic) and match a direct
+    /// evaluation.
+    fn interior_lwr_ground_solver(env: &EnvironmentState, depth_m: f64) -> ThermalSolver {
+        let (model, wiring) = interior_lwr_model_and_wiring();
+        let mut interior_lwr_zone = InteriorLwrZoneConfig {
+            zone_id: ZoneId(1),
+            surfaces: vec![
+                InteriorSurfaceInfo {
+                    state_index: 1,
+                    input_index: 1,
+                    area_m2: 12.0,
+                    azimuth_deg: 0.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.90,
+                    radiation_frac: 1.0,
+                    rad_res_k_w: 250.0,
+                    solar_absorptance: 0.0,
+                    is_floor: true,
+                    driving_temp: Some(DrivingTemp::Ground { depth_m }),
+                },
+                InteriorSurfaceInfo {
+                    state_index: 2,
+                    input_index: 2,
+                    area_m2: 8.0,
+                    azimuth_deg: 0.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.65,
+                    radiation_frac: 1.0,
+                    rad_res_k_w: 175.0,
+                    solar_absorptance: 0.0,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+            ],
+            scriptf: None,
+        };
+        interior_lwr_zone.compute_scriptf();
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            interior_lwr_zones: vec![interior_lwr_zone],
+            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::ScriptF,
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    }
+
+    #[test]
+    fn ground_temperature_cache_serves_interior_lwr_ground_surfaces() {
+        let env = env_cache_env();
+        let depth_m = 2.4;
+        let mut solver = interior_lwr_ground_solver(&env, depth_m);
+        let run_lwr = |solver: &mut ThermalSolver, env: &EnvironmentState| {
+            // Equal fixed warm starts isolate the ground-driven base
+            // temperature from the iterative solver's persistent state.
+            solver.interior_surface_temps = vec![vec![20.0, 20.0]];
+            solver.interior_surface_prev_temps = vec![vec![20.0, 20.0]];
+            let mut u = DVector::zeros(solver.model.input_dim());
+            solver.apply_interior_longwave_inputs(&mut u, env);
+            u
+        };
+
+        let initial = run_lwr(&mut solver, &env);
+        assert_eq!(
+            solver.ground_temp_cache.temp_at(depth_m).to_bits(),
+            direct_ground_temp(&env, depth_m).to_bits(),
+            "the registry must carry the interior-LWR ground depth"
+        );
+
+        let mut changed = env.clone();
+        changed.weather.ground_t_mean_c += 3.0;
+        let changed_u = run_lwr(&mut solver, &changed);
+        assert!(
+            initial
+                .iter()
+                .zip(changed_u.iter())
+                .any(|(a, b)| a.to_bits() != b.to_bits()),
+            "the interior-LWR injection must consume the refreshed ground temperature"
+        );
+        assert_eq!(
+            solver.ground_temp_cache.temp_at(depth_m).to_bits(),
+            direct_ground_temp(&changed, depth_m).to_bits(),
+            "a direct LWR caller must refresh the registry for changed weather"
+        );
+    }
+
+    /// The airflow cache absorbs unchanged HRV/ERV setter writes and hits
+    /// within a step; a real recovery or flow change misses once.
+    #[test]
+    fn airflow_cache_absorbs_unchanged_setter_writes_and_misses_on_change() {
+        let env = env_cache_env();
+        let mut solver = env_cache_solver(&env);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        // Step 3c writes the equipment's effective recovery/flow every step.
+        solver.set_ventilation_recovery(0.7, 0.5).unwrap();
+        solver.set_ventilation_flow(0.05).unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let base = solver.airflow_computations;
+        assert_eq!(base, 1, "the first step computes the airflow solve once");
+
+        for _ in 0..3 {
+            solver.set_ventilation_recovery(0.7, 0.5).unwrap();
+            solver.set_ventilation_flow(0.05).unwrap();
+            solver.prepare_inputs(&ports, &env).unwrap();
+            solver.integrate(&ports, &env, &mut out).unwrap();
+        }
+        assert_eq!(
+            solver.airflow_computations, base,
+            "unchanged setter writes and the integrate-phase build must hit the cache"
+        );
+
+        solver.set_ventilation_recovery(0.6, 0.5).unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 1,
+            "a changed recovery efficiency must miss once"
+        );
+        solver.set_ventilation_recovery(0.6, 0.5).unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 1,
+            "rewriting the same recovery value must hit"
+        );
+
+        solver.set_ventilation_flow(0.06).unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 2,
+            "a changed ventilation flow must miss once"
+        );
+        solver.set_ventilation_flow(0.06).unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 2,
+            "rewriting the same flow value must hit"
+        );
+    }
+
+    /// A failed solve clears the coupling buffer before erroring; the next
+    /// cache hit must restore the couplings from the cache rather than trust
+    /// the cleared working buffer.
+    #[test]
+    fn airflow_cache_restores_couplings_after_an_intervening_failed_solve() {
+        let env = env_cache_env();
+        let mut solver = env_cache_solver(&env);
+        solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        // A successful step caches the couplings.
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let cached: Vec<ZoneId> = solver.infiltration_buf.iter().map(|c| c.zone).collect();
+        assert!(!cached.is_empty(), "the fixture must produce couplings");
+
+        // An implausible density makes the next solve fail after clearing the
+        // coupling buffer.
+        let mut bad = env.clone();
+        bad.weather.pressure_kpa = 10.0;
+        assert!(solver.prepare_inputs(&ports, &bad).is_err());
+        assert!(
+            solver.infiltration_buf.is_empty(),
+            "the failed solve cleared the working coupling buffer"
+        );
+
+        // Back to the cached weather: the hit must restore the couplings from
+        // the cache, not leave the cleared buffer.
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let restored: Vec<ZoneId> = solver.infiltration_buf.iter().map(|c| c.zone).collect();
+        assert_eq!(
+            restored, cached,
+            "a cache hit must restore the couplings from the cache"
+        );
+    }
+
+    /// `restore_state` forces the next airflow solve to recompute even when
+    /// the restored config matches the cache's identity.
+    #[test]
+    fn airflow_cache_restore_state_forces_a_recompute() {
+        let env = env_cache_env();
+        let mut solver = env_cache_solver(&env);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let base = solver.airflow_computations;
+
+        let snap = solver.snapshot_state();
+        solver.restore_state(&snap).unwrap();
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 1,
+            "restore_state must void the airflow cache"
+        );
+    }
+
+    /// A schedule read error is a cache miss, so the solve's density screen
+    /// fires first: an implausible density returns the density error, not the
+    /// schedule error.
+    #[test]
+    fn airflow_schedule_error_preserves_the_air_density_error_order() {
+        let mut env = env_for_temp(21.0, 20.0);
+        // ~10 kPa makes the air density implausible (below 0.6 kg/m3).
+        env.weather.pressure_kpa = 10.0;
+        // The declared schedule column has no payload, so its read errors.
+        let mut solver = flow_variant_solver(&env, &[0.5]);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let err = solver
+            .prepare_inputs(&ports, &env)
+            .expect_err("an implausible air density must error");
+        assert!(
+            err.to_string().contains("air density"),
+            "the density screen must fire before the schedule read error, got: {err}"
+        );
+    }
+
+    /// The cache is semantically transparent: a trajectory with the cache
+    /// adopted reproduces, bit for bit, the same trajectory with the airflow
+    /// cache voided before every build.
+    #[test]
+    fn airflow_cache_reproduces_the_fresh_solve_bitwise() {
+        let run = |defeat_airflow: bool| -> Vec<CacheStepRecord> {
+            let mut env = env_cache_env();
+            let mut solver = env_cache_solver(&env);
+            solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+            let mut records = Vec::new();
+            for step in 0..12 {
+                // Weather changes in blocks of three: within a block the
+                // airflow identity is stable, so the cache takes its hit path;
+                // at each block boundary it misses.
+                env.weather.outdoor_temp_c = 5.0 + ((step / 3) % 2) as f64;
+                env.weather.sky_temp_c = env.weather.outdoor_temp_c - 8.0;
+                env.current_time += chrono::Duration::seconds(60);
+                let mut ports = PortSlots {
+                    thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                    ..Default::default()
+                };
+                ports.thermal[0].sensible_gain_w = 50.0 * (step % 3) as f64;
+                if defeat_airflow {
+                    solver.airflow_cache.invalidate();
+                }
+                solver.prepare_inputs(&ports, &env).unwrap();
+                if defeat_airflow {
+                    solver.airflow_cache.invalidate();
+                }
+                let mut out = DomainUpdate::empty(hares_types::THERMAL);
+                solver.integrate(&ports, &env, &mut out).unwrap();
+                records.push(record_cache_step(&solver, &out));
+            }
+            records
+        };
+        let fresh = run(true);
+        let cached = run(false);
+        assert_trajectories_bitwise_identical(&cached, &fresh);
     }
 }

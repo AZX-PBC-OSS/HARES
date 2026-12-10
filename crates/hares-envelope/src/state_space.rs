@@ -1,6 +1,7 @@
 //! State-space representation with ZOH discretization and semi-implicit coupling support.
 
-use nalgebra::{Complex, DMatrix, DVector};
+use nalgebra::linalg::LU;
+use nalgebra::{Complex, DMatrix, DVector, Dyn};
 use thiserror::Error;
 
 const RCOND_THRESHOLD: f64 = 1.0e-12;
@@ -96,6 +97,22 @@ pub struct VentilationFlowModel {
     pub model: StateSpaceModel,
 }
 
+/// Construction-time classification of the output matrices.
+///
+/// `DirectOneHotZeroD` records the state index each output row selects when
+/// `C` is exactly one-hot (exactly one `1.0` per row, every other entry
+/// `+0.0`) and every entry of `D` is `+0.0`, so `output_into` can replace the
+/// dense products with a per-row copy. Any other `C`/`D` is `General`.
+#[derive(Debug, Clone)]
+enum OutputMode {
+    /// Each output row selects exactly one state (`1.0`), all other `C`
+    /// entries and every `D` entry are `+0.0`; the vector holds each row's
+    /// selected state index.
+    DirectOneHotZeroD(Vec<usize>),
+    /// Any other `C`/`D`: `output_into` runs the dense products.
+    General,
+}
+
 /// Discrete-time state-space model (ZOH base step) with per-step diagonal couplings.
 ///
 /// The step is `x[k+1] = N·x[k] + B_eff·u[k]`. For `from_continuous`:
@@ -111,8 +128,11 @@ pub struct StateSpaceModel {
     b_c: Option<DMatrix<f64>>,
     n_mat: DMatrix<f64>,
     b_eff: DMatrix<f64>,
-    pub c: DMatrix<f64>,
-    pub d: DMatrix<f64>,
+    c: DMatrix<f64>,
+    d: DMatrix<f64>,
+    /// Classification of `c`/`d`, computed once at construction so the
+    /// invariant cannot be invalidated by post-construction mutation.
+    output_mode: OutputMode,
     /// Gershgorin spectral radius upper bound for the discrete state matrix `A_d`.
     ///
     /// Always set for all construction paths; `bound < 1.0` does not guarantee
@@ -125,6 +145,38 @@ pub struct StateSpaceModel {
     /// records the event on itself, so the diagnostic reads per model
     /// instead of a process-global counter.
     gershgorin_false_positive: bool,
+    /// Precomputed `N·0`: the zero-operand state product of the immutable
+    /// `n_mat`. The coupled balance decomposition's affine term and its
+    /// state-zero variants reuse it in place of a per-call dense product.
+    /// The value is the same `mul_to` the dense path computes from the same
+    /// immutable matrix, so reuse is bitwise identical.
+    n_zero: DVector<f64>,
+    /// Precomputed `B·0`: the zero-operand input product of the immutable
+    /// `b_eff`. See `n_zero`.
+    b_zero: DVector<f64>,
+    /// Whether adding `b_zero` reproduces the dense `B·0` accumulation.
+    /// Non-finite matrices require the original operation order, and an empty
+    /// input matrix's dense product scales the destination by one instead.
+    b_zero_reusable: bool,
+    /// Construction-time zero input for the allocation-free dense fallback.
+    u_zero: DVector<f64>,
+}
+
+/// Precomputes the zero-operand state/input products and dense-fallback
+/// operand for a model's immutable matrices. A finite, non-empty `B` can add
+/// its cached zero product directly; other shapes retain the original dense
+/// operation for exact signed-zero and NaN-payload behavior.
+fn precompute_zero_operand_products(
+    n_mat: &DMatrix<f64>,
+    b_eff: &DMatrix<f64>,
+) -> (DVector<f64>, DVector<f64>, bool, DVector<f64>) {
+    let mut n_zero = DVector::zeros(n_mat.nrows());
+    let mut b_zero = DVector::zeros(b_eff.nrows());
+    let u_zero = DVector::zeros(b_eff.ncols());
+    n_mat.mul_to(&DVector::zeros(n_mat.ncols()), &mut n_zero);
+    b_eff.mul_to(&u_zero, &mut b_zero);
+    let b_zero_reusable = b_eff.ncols() > 0 && b_eff.iter().all(|v| v.is_finite());
+    (n_zero, b_zero, b_zero_reusable, u_zero)
 }
 
 impl std::fmt::Debug for StateSpaceModel {
@@ -136,6 +188,7 @@ impl std::fmt::Debug for StateSpaceModel {
             .field("b_eff", &self.b_eff)
             .field("c", &self.c)
             .field("d", &self.d)
+            .field("output_mode", &self.output_mode)
             .field(
                 "max_discrete_eigenvalue_magnitude",
                 &self.max_discrete_eigenvalue_magnitude,
@@ -198,6 +251,15 @@ impl SolveScratch {
             d_agg: DVector::zeros(state_dim),
         }
     }
+
+    /// The cached `N·x` shared-prefix half, filled by
+    /// [`StateSpaceModel::fill_n_x`] or [`StateSpaceModel::fill_shared_prefix`].
+    /// The step and balance paths read it here so one state product serves the
+    /// whole step.
+    #[must_use]
+    pub(crate) fn n_x(&self) -> &DVector<f64> {
+        &self.n_x
+    }
 }
 
 /// Stability diagnostic payload returned by eigenvalue checks.
@@ -236,15 +298,22 @@ impl StateSpaceModel {
                 "Gershgorin discrete spectral bound exceeds unity; system may be unstable"
             );
         }
+        let (n_zero, b_zero, b_zero_reusable, u_zero) =
+            precompute_zero_operand_products(&a_d, &b_d);
         Ok(Self {
             a_c: None,
             b_c: None,
             n_mat: a_d,
             b_eff: b_d,
+            output_mode: classify_output_mode(&c, &d),
             c,
             d,
             max_discrete_eigenvalue_magnitude: gershgorin_bound,
             gershgorin_false_positive: false,
+            n_zero,
+            b_zero,
+            b_zero_reusable,
+            u_zero,
         })
     }
 
@@ -291,6 +360,16 @@ impl StateSpaceModel {
     /// Continuous-time input matrix, if built from `from_continuous()`.
     pub fn b_c(&self) -> Option<&DMatrix<f64>> {
         self.b_c.as_ref()
+    }
+
+    /// Read-only output matrix `C` of `y = C·x + D·u`.
+    pub fn c(&self) -> &DMatrix<f64> {
+        &self.c
+    }
+
+    /// Read-only feedthrough matrix `D` of `y = C·x + D·u`.
+    pub fn d(&self) -> &DMatrix<f64> {
+        &self.d
     }
 
     /// Computes the steady-state solution for constant input u.
@@ -412,15 +491,22 @@ impl StateSpaceModel {
         // unlimited iterations). The fallback path above already runs eigenvalue_check
         // when Gershgorin flags instability. The common stable path does not need it.
 
+        let (n_zero, b_zero, b_zero_reusable, u_zero) =
+            precompute_zero_operand_products(&a_d, &b_d);
         Ok(Self {
             a_c: Some(a_c.clone()),
             b_c: Some(b_c.clone()),
             n_mat: a_d,
             b_eff: b_d,
+            output_mode: classify_output_mode(&c, &d),
             c,
             d,
             max_discrete_eigenvalue_magnitude: gershgorin_bound,
             gershgorin_false_positive,
+            n_zero,
+            b_zero,
+            b_zero_reusable,
+            u_zero,
         })
     }
 
@@ -457,12 +543,69 @@ impl StateSpaceModel {
     /// `du_scratch` for the `D·u` half.
     ///
     /// Both buffers must have shape (`output_dim()`); they are persistent
-    /// buffers on hot-path callers. The products are the same `mul_to` calls
-    /// the owned form `&c * x + &d * u` makes (same `gemm` kernel, same
-    /// accumulation order), and the scratch is added elementwise into `y` as
-    /// `y[i] + du[i]`, the same operations in the same order as the
-    /// allocating form, so the result is bitwise equal.
+    /// buffers on hot-path callers.
+    ///
+    /// For a `DirectOneHotZeroD` model (`C` exactly one-hot, `D` exactly
+    /// zero) each output row selects one state, so the dense matvecs are
+    /// replaced by an O(n_outputs) copy that is bitwise equal to the dense
+    /// form, signed zero included. The `D·u` half is the signed zero the
+    /// products accumulate, `-0.0` only when every `u` is negative. Non-finite
+    /// `x`/`u` fall back to the dense products, whose `0.0 * ±Inf` and
+    /// `0.0 * NaN` terms the copy cannot reproduce.
     pub fn output_into(
+        &self,
+        x: &DVector<f64>,
+        u: &DVector<f64>,
+        y: &mut DVector<f64>,
+        du_scratch: &mut DVector<f64>,
+    ) {
+        let OutputMode::DirectOneHotZeroD(one_hot) = &self.output_mode else {
+            self.dense_output_into(x, u, y, du_scratch);
+            return;
+        };
+
+        let mut all_finite = true;
+        let mut all_x_neg = true;
+        for &v in x.iter() {
+            all_finite &= v.is_finite();
+            all_x_neg &= v.is_sign_negative();
+        }
+        let mut all_u_neg = !u.is_empty();
+        for &v in u.iter() {
+            all_finite &= v.is_finite();
+            all_u_neg &= v.is_sign_negative();
+        }
+        if !all_finite {
+            self.dense_output_into(x, u, y, du_scratch);
+            return;
+        }
+
+        // `D` is all `+0.0`, so every `D·u` entry is the signed zero the
+        // products accumulate: `-0.0` only when every `u` is negative.
+        let du = if all_u_neg { -0.0 } else { 0.0 };
+        for (i, &state) in one_hot.iter().enumerate() {
+            du_scratch[i] = du;
+            let selected = x[state];
+            // `C·x` row i is `selected` unless `selected` is `-0.0` and some
+            // other `x` entry is non-negative, where the accumulated `+0.0`
+            // product flips the signed zero. `y` then adds the `D·u` half, so
+            // `-0.0` survives only when both halves are `-0.0`.
+            y[i] = if selected != 0.0 {
+                selected
+            } else if selected.is_sign_negative() && all_x_neg && all_u_neg {
+                -0.0
+            } else {
+                0.0
+            };
+        }
+    }
+
+    /// Dense `y = C·x + D·u`, the `General` output path and the non-finite
+    /// fallback of the one-hot path. The products are the same `mul_to` calls
+    /// the owned form `&c * x + &d * u` makes, and the scratch is added
+    /// elementwise into `y` as `y[i] + du[i]`, the same operations in the same
+    /// order, so the result is bitwise equal.
+    fn dense_output_into(
         &self,
         x: &DVector<f64>,
         u: &DVector<f64>,
@@ -551,6 +694,143 @@ impl StateSpaceModel {
         }
     }
 
+    /// Builds the coupled RHS from an already-computed state product `n_x =
+    /// N·x` and, when `u` is `Some`, an input product computed into `buf`.
+    /// When `u` is `None` the zero-input product comes from the cached-or-
+    /// dense mechanism below. When `x` is `None` the coupling subtraction is
+    /// `d * 0.0`, reproducing the original zero operand's sign.
+    ///
+    /// `buf = n_x - D·x + b_u + f`, bitwise identical to
+    /// `build_coupled_rhs`, including signed zeros and NaN payloads. The
+    /// step and balance paths use it to share one `N·x` across the whole
+    /// coupled step.
+    fn build_coupled_rhs_from_products(
+        &self,
+        x: Option<&DVector<f64>>,
+        n_x: &DVector<f64>,
+        u: Option<&DVector<f64>>,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+    ) {
+        buf.copy_from(n_x);
+        for &(idx, d, _) in couplings {
+            debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
+            buf[idx] -= match x {
+                Some(x) => d * x[idx],
+                None => d * 0.0,
+            };
+        }
+        match u {
+            Some(u) => {
+                buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+            }
+            None => self.add_b_zero_into(buf),
+        }
+        for &(idx, _, forcing) in couplings {
+            buf[idx] += forcing; // add forcing
+        }
+    }
+
+    /// Adds the zero-input product with the dense kernel's exact semantics.
+    /// Finite, non-empty matrices can reuse the cached sum. Otherwise the
+    /// original `gemv` preserves NaN operand order and the empty-matrix
+    /// multiply-by-one behavior without allocating.
+    fn add_b_zero_into(&self, buf: &mut DVector<f64>) {
+        if self.b_zero_reusable {
+            for i in 0..buf.len() {
+                buf[i] += self.b_zero[i];
+            }
+        } else {
+            buf.gemv(1.0, &self.b_eff, &self.u_zero, 1.0);
+        }
+    }
+
+    /// Coupled RHS for a zero state and zero input: `N·0 + B·0 + f` with the
+    /// `-D·0` coupling subtraction. Reuses the construction-time `N·0` and
+    /// the cached-or-dense zero-input product.
+    pub(crate) fn build_coupled_rhs_zero(
+        &self,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+    ) {
+        self.build_coupled_rhs_from_products(None, &self.n_zero, None, buf, couplings);
+    }
+
+    /// Coupled RHS for a zero state and the given input: `N·0 + B_eff·u + f`
+    /// with the `-D·0` coupling subtraction. Reuses the construction-time
+    /// `N·0` and computes only `B_eff·u`.
+    pub(crate) fn build_coupled_rhs_u_only(
+        &self,
+        u: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+    ) {
+        self.build_coupled_rhs_from_products(None, &self.n_zero, Some(u), buf, couplings);
+    }
+
+    /// Coupled RHS for the given state and a zero input, reusing an
+    /// already-computed `n_x = N·x`: `n_x - D·x + B·0 + f`. A finite,
+    /// non-empty `B` reuses its precomputed zero product; other matrices use
+    /// the original dense operation with a preallocated zero operand.
+    pub(crate) fn build_coupled_rhs_from_nx_u_zero(
+        &self,
+        x: &DVector<f64>,
+        n_x: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+    ) {
+        self.build_coupled_rhs_from_products(Some(x), n_x, None, buf, couplings);
+    }
+
+    /// Coupled RHS for the given state and input, reusing an already-computed
+    /// `n_x = N·x`: `n_x - D·x + B_eff·u + f`. This is the coupled step's RHS
+    /// build; the balance decomposition then reuses the same `n_x`.
+    pub(crate) fn build_coupled_rhs_from_nx(
+        &self,
+        x: &DVector<f64>,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+    ) {
+        self.build_coupled_rhs_from_products(Some(x), n_x, Some(u), buf, couplings);
+    }
+
+    /// Uncoupled step for a zero state and the given input: `N·0 + B_eff·u`.
+    /// Reuses the construction-time `N·0` and computes only `B_eff·u`.
+    pub(crate) fn step_u_only_into(&self, u: &DVector<f64>, buf: &mut DVector<f64>) {
+        buf.copy_from(&self.n_zero);
+        buf.gemv(1.0, &self.b_eff, u, 1.0);
+    }
+
+    /// Uncoupled step for the given state and a zero input, reusing an
+    /// already-computed `n_x = N·x`: `n_x + B·0`. The zero-input product uses
+    /// the same cached-or-dense mechanism as the coupled RHS helpers.
+    pub(crate) fn step_from_nx_u_zero_into(&self, n_x: &DVector<f64>, buf: &mut DVector<f64>) {
+        buf.copy_from(n_x);
+        self.add_b_zero_into(buf);
+    }
+
+    /// Uncoupled step for the given state and input, reusing an already
+    /// computed `n_x = N·x`: `n_x + B_eff·u`. This is the uncoupled step's
+    /// state advance; the balance decomposition then reuses the same `n_x`.
+    pub(crate) fn step_from_nx_into(
+        &self,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        buf: &mut DVector<f64>,
+    ) {
+        buf.copy_from(n_x);
+        buf.gemv(1.0, &self.b_eff, u, 1.0);
+    }
+
+    /// Fills `scratch.n_x` with this model's `N·x`. The step reuses the
+    /// ideal-capacity solve's fill when the active model and state are
+    /// unchanged; otherwise it refills through here.
+    pub(crate) fn fill_n_x(&self, x: &DVector<f64>, scratch: &mut SolveScratch) {
+        self.n_mat.mul_to(x, &mut scratch.n_x);
+    }
+
     /// Coupled discrete step with per-step diagonal coupling (closed-form O(n) solve).
     ///
     /// `(I + D)·x = b` ⇒ `x[i] = b[i]` for uncoupled rows,
@@ -589,18 +869,44 @@ impl StateSpaceModel {
         d_agg: &mut [f64],
     ) {
         self.build_coupled_rhs(x, u, buf, couplings);
+        self.apply_identity_coupling_divide(buf, couplings, d_agg);
+    }
 
-        // Aggregate diagonal damping per state index before dividing.
-        //
-        // Multiple coupling entries for the same state (e.g. infiltration +
-        // linearised exterior LWR) must be summed before the implicit
-        // division to maintain the correct semi-implicit scheme:
-        //
-        //   x_next[i] = rhs[i] / (1 + Σ d_j)   for all couplings j at state i
-        //
-        // Applying `buf[i] /= 1 + d_j` sequentially for each entry gives
-        // `rhs[i] / Π(1 + d_j)`, which is incorrect when more than one
-        // coupling acts on the same state.
+    /// Same as [`Self::step_with_identity_coupling_into_scratch`] but reuses
+    /// an already-computed `n_x = N·x` instead of recomputing the state
+    /// product. The step and the balance decomposition then share one
+    /// `N·x` per coupled step; `n_x` must be this model's `N·x`.
+    pub(crate) fn step_with_identity_coupling_from_nx_into_scratch(
+        &self,
+        x: &DVector<f64>,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+        d_agg: &mut [f64],
+    ) {
+        self.build_coupled_rhs_from_nx(x, n_x, u, buf, couplings);
+        self.apply_identity_coupling_divide(buf, couplings, d_agg);
+    }
+
+    /// Applies the closed-form `(I + D)` diagonal solve to a coupled RHS in
+    /// place, aggregating the damping per state index first.
+    ///
+    /// Multiple coupling entries for the same state (e.g. infiltration +
+    /// linearised exterior LWR) must be summed before the implicit division to
+    /// maintain the correct semi-implicit scheme:
+    ///
+    ///   x_next[i] = rhs[i] / (1 + Σ d_j)   for all couplings j at state i
+    ///
+    /// Applying `buf[i] /= 1 + d_j` sequentially for each entry gives
+    /// `rhs[i] / Π(1 + d_j)`, which is incorrect when more than one coupling
+    /// acts on the same state.
+    fn apply_identity_coupling_divide(
+        &self,
+        buf: &mut DVector<f64>,
+        couplings: &[(usize, f64, f64)],
+        d_agg: &mut [f64],
+    ) {
         let n = self.state_dim();
         debug_assert!(
             d_agg.len() >= n,
@@ -779,7 +1085,7 @@ impl StateSpaceModel {
         scratch: &mut SolveScratch,
     ) {
         let n = self.state_dim();
-        self.n_mat.mul_to(x, &mut scratch.n_x);
+        self.fill_n_x(x, scratch);
         self.b_eff.mul_to(u, &mut scratch.b_u);
         let rhs = &mut scratch.rhs;
         rhs.copy_from(&scratch.n_x);
@@ -975,6 +1281,40 @@ fn build_output_matrices(
     Ok((c, d))
 }
 
+/// Classifies `C`/`D` once at construction.
+///
+/// `DirectOneHotZeroD` requires, for every row of `C`, exactly one entry that
+/// is bit-exactly `1.0` and every other entry bit-exactly `+0.0`, and every
+/// entry of `D` bit-exactly `+0.0`. Bit comparison keeps `-0.0`, `NaN` and any
+/// coefficient that only rounds to `1.0` in `General`, so the fast path never
+/// silently changes an output.
+fn classify_output_mode(c: &DMatrix<f64>, d: &DMatrix<f64>) -> OutputMode {
+    let one = 1.0_f64.to_bits();
+    let mut one_hot = Vec::with_capacity(c.nrows());
+    for row in 0..c.nrows() {
+        let mut selected = None;
+        for col in 0..c.ncols() {
+            let bits = c[(row, col)].to_bits();
+            if bits == one {
+                if selected.is_some() {
+                    return OutputMode::General;
+                }
+                selected = Some(col);
+            } else if bits != 0 {
+                return OutputMode::General;
+            }
+        }
+        match selected {
+            Some(col) => one_hot.push(col),
+            None => return OutputMode::General,
+        }
+    }
+    if d.iter().any(|v| v.to_bits() != 0) {
+        return OutputMode::General;
+    }
+    OutputMode::DirectOneHotZeroD(one_hot)
+}
+
 fn is_singular(a: &DMatrix<f64>) -> bool {
     let lu = a.clone().lu();
     let identity = DMatrix::<f64>::identity(a.nrows(), a.ncols());
@@ -997,13 +1337,21 @@ pub fn discretize_auto(
         ));
     }
 
+    // Validate before factoring: `LU::solve` asserts its matrix is square, so a
+    // non-square `A_c` must be rejected here rather than panicking inside the
+    // condition estimate.
+    validate_continuous_dimensions(a_c, b_c)?;
+
     let lu = a_c.clone().lu();
     let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
 
     if let Some(a_inv) = lu.solve(&identity) {
         let rcond = reciprocal_condition_estimate_1_norm(a_c, &a_inv);
         if rcond > RCOND_THRESHOLD {
-            return discretize_zoh(a_c, b_c, dt);
+            // Reuse the factorization already computed for the condition
+            // estimate instead of refactoring A_c inside `discretize_zoh`.
+            validate_zoh_timestep(dt)?;
+            return discretize_zoh_with_lu(a_c, b_c, dt, &lu, &identity);
         }
         tracing::warn!(
             rcond,
@@ -1017,6 +1365,16 @@ pub fn discretize_auto(
     van_loan_discretize(a_c, b_c, dt)
 }
 
+/// Rejects a non-finite or negative timestep. The dimension check is
+/// separate so callers can run it before factoring `A_c`; `discretize_zoh`
+/// runs both in the order callers observe them.
+fn validate_zoh_timestep(dt: f64) -> Result<()> {
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(StateSpaceError::InvalidTimestep(dt));
+    }
+    Ok(())
+}
+
 /// Zero-order hold discretization, using direct LU solve for B_d.
 pub fn discretize_zoh(
     a_c: &DMatrix<f64>,
@@ -1024,9 +1382,7 @@ pub fn discretize_zoh(
     dt: f64,
 ) -> Result<(DMatrix<f64>, DMatrix<f64>)> {
     validate_continuous_dimensions(a_c, b_c)?;
-    if !dt.is_finite() || dt < 0.0 {
-        return Err(StateSpaceError::InvalidTimestep(dt));
-    }
+    validate_zoh_timestep(dt)?;
     if dt == 0.0 {
         let n = a_c.nrows();
         return Ok((
@@ -1035,10 +1391,28 @@ pub fn discretize_zoh(
         ));
     }
 
-    let a_d = matrix_exp(&(a_c * dt))?;
-    let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
-    let rhs = (&a_d - identity) * b_c;
     let lu = a_c.clone().lu();
+    let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
+    discretize_zoh_with_lu(a_c, b_c, dt, &lu, &identity)
+}
+
+/// Core of the ZOH discretization with an already-factored `A_c`.
+///
+/// `discretize_auto` factors `A_c` once for the reciprocal-condition
+/// estimate and forwards that same `lu` here, so `B_d` is solved with
+/// `lu.solve(&rhs)` exactly as `discretize_zoh` does, never through an
+/// explicit inverse. Callers must have validated the dimensions and
+/// established `dt != 0.0` (see [`validate_zoh_timestep`]).
+fn discretize_zoh_with_lu(
+    a_c: &DMatrix<f64>,
+    b_c: &DMatrix<f64>,
+    dt: f64,
+    lu: &LU<f64, Dyn, Dyn>,
+    identity: &DMatrix<f64>,
+) -> Result<(DMatrix<f64>, DMatrix<f64>)> {
+    debug_assert!(dt != 0.0, "discretize_zoh_with_lu requires dt != 0");
+    let a_d = matrix_exp(&(a_c * dt))?;
+    let rhs = (&a_d - identity) * b_c;
     let b_d = lu
         .solve(&rhs)
         .ok_or(StateSpaceError::SingularContinuousMatrix)?;
@@ -1263,6 +1637,23 @@ mod tests {
     use nalgebra::Dyn;
     use nalgebra::linalg::LU;
 
+    /// Asserts two vectors are equal bit for bit, reporting the first
+    /// mismatching index with both values and their bit patterns.
+    fn assert_vector_bits_equal(actual: &DVector<f64>, expected: &DVector<f64>, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for i in 0..actual.len() {
+            assert_eq!(
+                actual[i].to_bits(),
+                expected[i].to_bits(),
+                "{label}: index {i} differs: helper={} ({:#018x}) dense={} ({:#018x})",
+                actual[i],
+                actual[i].to_bits(),
+                expected[i],
+                expected[i].to_bits()
+            );
+        }
+    }
+
     fn assert_matrix_close(actual: &DMatrix<f64>, expected: &DMatrix<f64>, tol: f64) {
         assert_eq!(actual.shape(), expected.shape());
         for row in 0..actual.nrows() {
@@ -1273,6 +1664,25 @@ mod tests {
                     "matrix mismatch at ({row}, {col}): actual={}, expected={}, delta={delta}",
                     actual[(row, col)],
                     expected[(row, col)]
+                );
+            }
+        }
+    }
+
+    /// Asserts two matrices are equal bit for bit, reporting the first
+    /// mismatching entry with both values and their bit patterns.
+    fn assert_matrix_bits_equal(actual: &DMatrix<f64>, expected: &DMatrix<f64>, label: &str) {
+        assert_eq!(actual.shape(), expected.shape(), "{label}: shape mismatch");
+        for row in 0..actual.nrows() {
+            for col in 0..actual.ncols() {
+                assert_eq!(
+                    actual[(row, col)].to_bits(),
+                    expected[(row, col)].to_bits(),
+                    "{label}: ({row},{col}) differs: actual={} ({:#018x}) expected={} ({:#018x})",
+                    actual[(row, col)],
+                    actual[(row, col)].to_bits(),
+                    expected[(row, col)],
+                    expected[(row, col)].to_bits()
                 );
             }
         }
@@ -1322,11 +1732,11 @@ mod tests {
             .solve(&model.b_eff().column(input_index).into_owned())
             .expect("oracle factorization of (I + D) should be nonsingular");
 
-        let c_row = model.c.row(output_index);
-        let d_row = model.d.row(output_index);
+        let c_row = model.c().row(output_index);
+        let d_row = model.d().row(output_index);
         let y_fixed =
             (c_row * &x_next_fixed)[0] + (d_row * u)[0] - d_row[input_index] * u_i_original;
-        let effective_gain = (c_row * &g)[0] + model.d[(output_index, input_index)];
+        let effective_gain = (c_row * &g)[0] + model.d()[(output_index, input_index)];
 
         (y_target - y_fixed) / effective_gain
     }
@@ -1396,8 +1806,8 @@ mod tests {
         // C and D matrices are independent of discretization method
         let c_expected = DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]);
         let d_expected = DMatrix::from_row_slice(2, 4, &[0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.10]);
-        assert_matrix_close(&model.c, &c_expected, 1.0e-12);
-        assert_matrix_close(&model.d, &d_expected, 1.0e-12);
+        assert_matrix_close(model.c(), &c_expected, 1.0e-12);
+        assert_matrix_close(model.d(), &d_expected, 1.0e-12);
 
         // Step the CN model and ZOH reference to compare behavior
         let (a_d_zoh, b_d_zoh) = discretize_zoh(&a_c, &b_c, 60.0).unwrap();
@@ -1883,6 +2293,209 @@ mod tests {
         }
     }
 
+    /// The zero-operand step and RHS helpers must be bitwise identical to the
+    /// dense `build_coupled_rhs`/`step_into` path they replace, across
+    /// negative entries, signed zeros (`+0.0` and `-0.0` operands), and
+    /// non-finite operands. The model's `N·0`/`B·0` are the same `mul_to` the
+    /// dense path computes, so reuse cannot shift a bit.
+    #[test]
+    fn zero_operand_helpers_match_dense_path_bit_for_bit() {
+        // Mixed-sign entries plus an all-negative row, so `N·0` and `B·0`
+        // carry both `+0.0` and `-0.0`.
+        let a_d =
+            DMatrix::from_row_slice(3, 3, &[0.9, -0.1, 0.0, 0.05, 0.8, -0.2, -0.1, -0.2, -0.3]);
+        let b_d = DMatrix::from_row_slice(3, 2, &[0.1, -0.2, 0.0, 0.3, -0.4, -0.5]);
+        let c = DMatrix::identity(3, 3);
+        let d = DMatrix::zeros(3, 2);
+        let model = StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model builds");
+        // The all-negative row's zero product is `-0.0`, not `+0.0`: the
+        // helpers must carry that signed zero through unchanged.
+        assert!(
+            model.n_zero[2].to_bits() == (-0.0_f64).to_bits()
+                && model.b_zero[2].to_bits() == (-0.0_f64).to_bits(),
+            "all-negative rows must precompute a negative-zero product"
+        );
+
+        let couplings: Vec<(usize, f64, f64)> =
+            vec![(0, 0.5, 1.0), (0, 0.3, -2.0), (2, -0.25, 0.0)];
+
+        let x_zero = DVector::zeros(3);
+        let u_zero = DVector::zeros(2);
+        let x_cases: [DVector<f64>; 4] = [
+            DVector::from_row_slice(&[20.0, -3.5, 0.0]),
+            DVector::from_row_slice(&[-0.0, -0.0, -0.0]),
+            DVector::from_row_slice(&[0.0, -0.0, 0.0]),
+            DVector::from_row_slice(&[f64::NAN, 1.0, f64::INFINITY]),
+        ];
+        let u_cases: [DVector<f64>; 4] = [
+            DVector::from_row_slice(&[5.0, -2.0]),
+            DVector::from_row_slice(&[-0.0, -0.0]),
+            DVector::from_row_slice(&[-0.0, 0.0]),
+            DVector::from_row_slice(&[f64::NEG_INFINITY, f64::NAN]),
+        ];
+
+        let mut dense = DVector::zeros(3);
+        let mut helper = DVector::zeros(3);
+        let mut scratch = SolveScratch::new(3);
+
+        for x in &x_cases {
+            model.fill_n_x(x, &mut scratch);
+            let n_x = scratch.n_x();
+
+            model.build_coupled_rhs(&x_zero, &u_zero, &mut dense, &couplings);
+            model.build_coupled_rhs_zero(&mut helper, &couplings);
+            assert_vector_bits_equal(&helper, &dense, "build_coupled_rhs_zero");
+
+            model.build_coupled_rhs(x, &u_zero, &mut dense, &couplings);
+            model.build_coupled_rhs_from_nx_u_zero(x, n_x, &mut helper, &couplings);
+            assert_vector_bits_equal(&helper, &dense, "build_coupled_rhs_from_nx_u_zero");
+
+            model.step_into(x, &u_zero, &mut dense);
+            model.step_from_nx_u_zero_into(n_x, &mut helper);
+            assert_vector_bits_equal(&helper, &dense, "step_from_nx_u_zero_into");
+        }
+
+        for u in &u_cases {
+            model.build_coupled_rhs(&x_zero, u, &mut dense, &couplings);
+            model.build_coupled_rhs_u_only(u, &mut helper, &couplings);
+            assert_vector_bits_equal(&helper, &dense, "build_coupled_rhs_u_only");
+
+            model.step_into(&x_zero, u, &mut dense);
+            model.step_u_only_into(u, &mut helper);
+            assert_vector_bits_equal(&helper, &dense, "step_u_only_into");
+        }
+
+        // The fully-general step/RHS reuse, both operands non-zero.
+        let x = &x_cases[0];
+        let u = &u_cases[0];
+        model.fill_n_x(x, &mut scratch);
+        let n_x = scratch.n_x();
+        model.build_coupled_rhs(x, u, &mut dense, &couplings);
+        model.build_coupled_rhs_from_nx(x, n_x, u, &mut helper, &couplings);
+        assert_vector_bits_equal(&helper, &dense, "build_coupled_rhs_from_nx");
+        model.step_into(x, u, &mut dense);
+        model.step_from_nx_into(n_x, u, &mut helper);
+        assert_vector_bits_equal(&helper, &dense, "step_from_nx_into");
+    }
+
+    /// An empty input matrix's dense product scales the existing buffer by
+    /// one, preserving a negative zero. Adding the cached empty `B·0` must
+    /// not turn that into a positive zero.
+    #[test]
+    fn empty_input_helpers_preserve_dense_signed_zero() {
+        let a_d = DMatrix::from_row_slice(1, 1, &[-1.0]);
+        let b_d = DMatrix::<f64>::zeros(1, 0);
+        let c = DMatrix::identity(1, 1);
+        let d = DMatrix::<f64>::zeros(1, 0);
+        let model = StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model builds");
+        let x = DVector::from_row_slice(&[0.0]);
+        let x_zero = DVector::zeros(1);
+        let u = DVector::<f64>::zeros(0);
+        let couplings = [];
+        let mut scratch = SolveScratch::new(1);
+        model.fill_n_x(&x, &mut scratch);
+        let n_x = scratch.n_x();
+        assert_eq!(n_x[0].to_bits(), (-0.0_f64).to_bits());
+
+        let mut dense = DVector::zeros(1);
+        let mut helper = DVector::zeros(1);
+
+        model.step_into(&x, &u, &mut dense);
+        model.step_from_nx_u_zero_into(n_x, &mut helper);
+        assert_vector_bits_equal(&helper, &dense, "empty-input step_from_nx_u_zero_into");
+
+        model.build_coupled_rhs(&x_zero, &u, &mut dense, &couplings);
+        model.build_coupled_rhs_zero(&mut helper, &couplings);
+        assert_vector_bits_equal(&helper, &dense, "empty-input build_coupled_rhs_zero");
+
+        model.build_coupled_rhs(&x, &u, &mut dense, &couplings);
+        model.build_coupled_rhs_from_nx_u_zero(&x, n_x, &mut helper, &couplings);
+        assert_vector_bits_equal(
+            &helper,
+            &dense,
+            "empty-input build_coupled_rhs_from_nx_u_zero",
+        );
+    }
+
+    /// Adding a cached zero product reverses the dense kernel's per-column
+    /// `product + buffer` operand order. Distinct NaN payloads make that order
+    /// observable, so a non-finite `B` must retain the dense operation.
+    #[test]
+    fn zero_operand_product_preserves_dense_nan_payload_order() {
+        let n_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let b_nan = f64::from_bits(0x7ff8_0000_0000_0002);
+        let a_d = DMatrix::from_row_slice(1, 1, &[n_nan]);
+        let b_d = DMatrix::from_row_slice(1, 1, &[b_nan]);
+        let c = DMatrix::identity(1, 1);
+        let d = DMatrix::zeros(1, 1);
+        let model = StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model builds");
+        let x = DVector::from_row_slice(&[0.0]);
+        let u = DVector::from_row_slice(&[0.0]);
+        let couplings = [];
+        let mut scratch = SolveScratch::new(1);
+        model.fill_n_x(&x, &mut scratch);
+        let n_x = scratch.n_x();
+
+        let mut dense = DVector::zeros(1);
+        let mut helper = DVector::zeros(1);
+        model.build_coupled_rhs(&x, &u, &mut dense, &couplings);
+        model.build_coupled_rhs_from_nx_u_zero(&x, n_x, &mut helper, &couplings);
+        assert_vector_bits_equal(
+            &helper,
+            &dense,
+            "NaN payload order in build_coupled_rhs_from_nx_u_zero",
+        );
+
+        model.step_into(&x, &u, &mut dense);
+        model.step_from_nx_u_zero_into(n_x, &mut helper);
+        assert_vector_bits_equal(
+            &helper,
+            &dense,
+            "NaN payload order in step_from_nx_u_zero_into",
+        );
+    }
+
+    /// A non-finite matrix entry makes the precomputed `N·0`/`B·0`
+    /// non-finite. The zero-operand helpers must still match the dense path
+    /// bit for bit, using the original dense operation where cached addition
+    /// would change NaN payload propagation.
+    #[test]
+    fn zero_operand_helpers_match_dense_path_with_non_finite_matrix_entries() {
+        let a_d = DMatrix::from_row_slice(2, 2, &[f64::INFINITY, 0.0, 0.0, 0.5]);
+        let b_d = DMatrix::from_row_slice(2, 1, &[1.0, f64::NAN]);
+        let c = DMatrix::identity(2, 2);
+        let d = DMatrix::zeros(2, 1);
+        let model = StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model builds");
+
+        let couplings: Vec<(usize, f64, f64)> = vec![(0, 0.5, 1.0)];
+        let x_zero = DVector::zeros(2);
+        let u_zero = DVector::zeros(1);
+        let u = DVector::from_row_slice(&[3.0]);
+        let x = DVector::from_row_slice(&[20.0, -1.0]);
+        let mut scratch = SolveScratch::new(2);
+        model.fill_n_x(&x, &mut scratch);
+        let n_x = scratch.n_x();
+
+        let mut dense = DVector::zeros(2);
+        let mut helper = DVector::zeros(2);
+
+        model.build_coupled_rhs(&x_zero, &u_zero, &mut dense, &couplings);
+        model.build_coupled_rhs_zero(&mut helper, &couplings);
+        assert_vector_bits_equal(&helper, &dense, "non-finite build_coupled_rhs_zero");
+
+        model.build_coupled_rhs(&x_zero, &u, &mut dense, &couplings);
+        model.build_coupled_rhs_u_only(&u, &mut helper, &couplings);
+        assert_vector_bits_equal(&helper, &dense, "non-finite build_coupled_rhs_u_only");
+
+        model.step_into(&x_zero, &u, &mut dense);
+        model.step_u_only_into(&u, &mut helper);
+        assert_vector_bits_equal(&helper, &dense, "non-finite step_u_only_into");
+
+        model.build_coupled_rhs(&x, &u_zero, &mut dense, &couplings);
+        model.build_coupled_rhs_from_nx_u_zero(&x, n_x, &mut helper, &couplings);
+        assert_vector_bits_equal(&helper, &dense, "non-finite from_nx_u_zero");
+    }
+
     #[test]
     fn step_with_coupling_large_diagonal_damps_state() {
         // Multi-step test: large coupling should damp state faster than uncoupled.
@@ -1978,6 +2591,142 @@ mod tests {
             result.is_ok(),
             "from_continuous should succeed for ill-conditioned A_c via van_loan fallback"
         );
+    }
+
+    /// `discretize_auto` reuses the factorization it computed for the
+    /// reciprocal-condition estimate to solve `B_d`. For every well-conditioned
+    /// `A_c` that must stay bit-for-bit identical to a direct `discretize_zoh`,
+    /// across matrix shapes, coupling structure, and timesteps.
+    #[test]
+    fn discretize_auto_matches_zoh_bit_for_bit_when_well_conditioned() {
+        let cases: [(&str, DMatrix<f64>, DMatrix<f64>); 4] = [
+            (
+                "scalar",
+                DMatrix::from_row_slice(1, 1, &[-0.01]),
+                DMatrix::from_row_slice(1, 2, &[0.01, 0.005]),
+            ),
+            (
+                "wide conductance spread",
+                DMatrix::from_row_slice(
+                    3,
+                    3,
+                    &[-1.0e-2, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -100.0],
+                ),
+                DMatrix::from_row_slice(3, 1, &[1.0e-2, 1.0, 100.0]),
+            ),
+            (
+                "coupled",
+                DMatrix::from_row_slice(2, 2, &[-0.9, 0.3, 0.4, -0.5]),
+                DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.25]),
+            ),
+            (
+                "star-mesh shaped",
+                DMatrix::from_row_slice(
+                    4,
+                    4,
+                    &[
+                        -0.5, 0.1, 0.1, 0.1, 0.1, -0.7, 0.0, 0.0, 0.1, 0.0, -0.6, 0.0, 0.1, 0.0,
+                        0.0, -0.8,
+                    ],
+                ),
+                DMatrix::from_row_slice(4, 1, &[0.0, 0.2, 0.2, 0.2]),
+            ),
+        ];
+
+        for (label, a_c, b_c) in &cases {
+            for dt in [0.0_f64, 1.0, 60.0, 900.0] {
+                let (a_auto, b_auto) = discretize_auto(a_c, b_c, dt).expect("discretize_auto");
+                let (a_zoh, b_zoh) = discretize_zoh(a_c, b_c, dt).expect("discretize_zoh");
+                assert_matrix_bits_equal(&a_auto, &a_zoh, &format!("{label} dt={dt} A_d"));
+                assert_matrix_bits_equal(&b_auto, &b_zoh, &format!("{label} dt={dt} B_d"));
+            }
+        }
+    }
+
+    /// Singular and severely ill-conditioned `A_c` keep the unchanged Van Loan
+    /// fallback: `discretize_auto` returns exactly what `van_loan_discretize`
+    /// returns, never a ZOH solve through the condition-estimate factorization.
+    #[test]
+    fn discretize_auto_matches_van_loan_for_singular_and_ill_conditioned_matrices() {
+        let singular_a = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, -1.0]);
+        let singular_b = DMatrix::from_row_slice(2, 1, &[1.0, 2.0]);
+        // diag(-1e-13, -1.0): 1-norm rcond = 1e-13, below RCOND_THRESHOLD.
+        let ill_a = DMatrix::from_row_slice(2, 2, &[-1.0e-13_f64, 0.0, 0.0, -1.0]);
+        let ill_b = DMatrix::from_row_slice(2, 1, &[1.0e-13, 1.0]);
+
+        for (label, a_c, b_c) in [
+            ("singular", &singular_a, &singular_b),
+            ("ill-conditioned", &ill_a, &ill_b),
+        ] {
+            let (a_auto, b_auto) = discretize_auto(a_c, b_c, 60.0).expect("discretize_auto");
+            let (a_van, b_van) = van_loan_discretize(a_c, b_c, 60.0).expect("van_loan");
+            assert_matrix_bits_equal(&a_auto, &a_van, &format!("{label} A_d"));
+            assert_matrix_bits_equal(&b_auto, &b_van, &format!("{label} B_d"));
+        }
+    }
+
+    /// Validation order and error variants are unchanged: dimension mismatches
+    /// are reported before the timestep checks, and a negative or non-finite
+    /// timestep is rejected on both well-conditioned direct and automatic paths.
+    #[test]
+    fn discretize_auto_preserves_zoh_validation_errors() {
+        let square = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, -2.0]);
+        let non_square = DMatrix::from_row_slice(2, 3, &[-1.0, 0.0, 0.0, 0.0, -2.0, 0.0]);
+        let b_ok = DMatrix::from_row_slice(2, 1, &[1.0, 1.0]);
+        let b_bad = DMatrix::from_row_slice(3, 1, &[1.0, 1.0, 1.0]);
+
+        assert!(matches!(
+            discretize_zoh(&non_square, &b_ok, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+        assert!(matches!(
+            discretize_zoh(&square, &b_bad, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+        assert!(matches!(
+            discretize_auto(&square, &b_bad, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+
+        // The automatic path rejects a non-square A_c cleanly rather than
+        // panicking inside the condition-estimate solve.
+        assert!(matches!(
+            discretize_auto(&non_square, &b_ok, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+
+        for dt in [-1.0_f64, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (a_c, b_c) in [(&non_square, &b_ok), (&square, &b_bad)] {
+                assert!(
+                    matches!(
+                        discretize_zoh(a_c, b_c, dt),
+                        Err(StateSpaceError::DimensionMismatch(_))
+                    ),
+                    "discretize_zoh must report dimensions before dt={dt}"
+                );
+                assert!(
+                    matches!(
+                        discretize_auto(a_c, b_c, dt),
+                        Err(StateSpaceError::DimensionMismatch(_))
+                    ),
+                    "discretize_auto must report dimensions before dt={dt}"
+                );
+            }
+            assert!(
+                matches!(
+                    discretize_zoh(&square, &b_ok, dt),
+                    Err(StateSpaceError::InvalidTimestep(_))
+                ),
+                "discretize_zoh dt={dt}"
+            );
+            assert!(
+                matches!(
+                    discretize_auto(&square, &b_ok, dt),
+                    Err(StateSpaceError::InvalidTimestep(_))
+                ),
+                "discretize_auto dt={dt}"
+            );
+        }
     }
 
     #[test]
@@ -2321,7 +3070,7 @@ mod tests {
             for &(row, _, _) in &couplings {
                 let input_idx = row;
                 let output_idx = row;
-                if input_idx >= m || output_idx >= model.c.nrows() {
+                if input_idx >= m || output_idx >= model.c().nrows() {
                     continue;
                 }
                 let y_target = 21.0 + output_idx as f64;
@@ -2397,7 +3146,7 @@ mod tests {
         for &(row, _, _) in &couplings {
             let input_idx = row;
             let output_idx = row;
-            if input_idx >= m || output_idx >= model.c.nrows() {
+            if input_idx >= m || output_idx >= model.c().nrows() {
                 continue;
             }
             let y_target = 21.0 + output_idx as f64;
@@ -2488,5 +3237,292 @@ mod tests {
             (y_actual - y_target).abs() < 1e-9,
             "round-trip failed: y_actual={y_actual} y_target={y_target}"
         );
+    }
+
+    // ── Output classification and the one-hot fast path ────────────────────
+
+    /// Builds a `from_discrete` model from explicit `C`/`D`, with a stable,
+    /// zero `B_eff` so the output path is the only thing under test.
+    fn discrete_output_model(c: DMatrix<f64>, d: DMatrix<f64>) -> StateSpaceModel {
+        let n = c.ncols();
+        let m = d.ncols();
+        let a_d = DMatrix::<f64>::identity(n, n) * 0.5;
+        let b_d = DMatrix::<f64>::zeros(n, m);
+        StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("output model builds")
+    }
+
+    /// Dense `C·x + D·u` computed exactly as the `General` path does: the two
+    /// `mul_to` products and the elementwise sum, into fresh buffers.
+    fn dense_output_reference(
+        model: &StateSpaceModel,
+        x: &DVector<f64>,
+        u: &DVector<f64>,
+    ) -> (DVector<f64>, DVector<f64>) {
+        let mut y = DVector::zeros(model.output_dim());
+        let mut du = DVector::zeros(model.output_dim());
+        model.c().mul_to(x, &mut y);
+        model.d().mul_to(u, &mut du);
+        for i in 0..y.len() {
+            y[i] += du[i];
+        }
+        (y, du)
+    }
+
+    /// `output_into` must reproduce the dense `General` output bit for bit,
+    /// for `y` and the `du_scratch` half alike.
+    fn assert_output_matches_dense(model: &StateSpaceModel, x: &DVector<f64>, u: &DVector<f64>) {
+        let (y_ref, du_ref) = dense_output_reference(model, x, u);
+        let mut y = DVector::zeros(model.output_dim());
+        let mut du = DVector::zeros(model.output_dim());
+        model.output_into(x, u, &mut y, &mut du);
+        for i in 0..y.len() {
+            assert_eq!(
+                y[i].to_bits(),
+                y_ref[i].to_bits(),
+                "y[{i}] bits differ: output_into={} dense={} (x={x:?}, u={u:?})",
+                y[i],
+                y_ref[i]
+            );
+        }
+        for i in 0..du.len() {
+            assert_eq!(
+                du[i].to_bits(),
+                du_ref[i].to_bits(),
+                "du[{i}] bits differ: output_into={} dense={} (x={x:?}, u={u:?})",
+                du[i],
+                du_ref[i]
+            );
+        }
+    }
+
+    /// A row with exactly one `1.0` and the rest `+0.0`, with zero `D`, is
+    /// classified once at construction with each row's selected state index.
+    #[test]
+    fn one_hot_zero_d_classified_from_discrete() {
+        let c = DMatrix::from_row_slice(3, 3, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        let d = DMatrix::<f64>::zeros(3, 1);
+        let model = discrete_output_model(c, d);
+        match &model.output_mode {
+            OutputMode::DirectOneHotZeroD(indices) => assert_eq!(indices, &vec![0, 2, 1]),
+            OutputMode::General => panic!("a 1-hot C with zero D must be DirectOneHotZeroD"),
+        }
+    }
+
+    /// The one-hot fast path is bitwise identical to the dense `General` path
+    /// across ordinary finite values, both signed zeros, all-negative inputs,
+    /// and `NaN`/`±Inf` (which must fall back to the dense products).
+    #[test]
+    fn one_hot_fast_path_matches_dense_across_signed_zero_and_non_finite() {
+        let c = DMatrix::from_row_slice(3, 3, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        let d = DMatrix::<f64>::zeros(3, 1);
+        let model = discrete_output_model(c, d);
+        assert!(matches!(
+            model.output_mode,
+            OutputMode::DirectOneHotZeroD(_)
+        ));
+
+        let cases: Vec<(DVector<f64>, DVector<f64>)> = vec![
+            // ordinary finite values
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0]),
+                DVector::from_row_slice(&[0.5]),
+            ),
+            // all +0.0
+            (
+                DVector::from_row_slice(&[0.0, 0.0, 0.0]),
+                DVector::from_row_slice(&[0.0]),
+            ),
+            // all -0.0
+            (
+                DVector::from_row_slice(&[-0.0, -0.0, -0.0]),
+                DVector::from_row_slice(&[-0.0]),
+            ),
+            // all strictly negative
+            (
+                DVector::from_row_slice(&[-1.0, -2.0, -3.0]),
+                DVector::from_row_slice(&[-0.5]),
+            ),
+            // selected state -0.0 with a non-negative sibling
+            (
+                DVector::from_row_slice(&[-0.0, 1.0, -2.0]),
+                DVector::from_row_slice(&[1.0]),
+            ),
+            // selected state -0.0, all-negative x and all-negative u
+            (
+                DVector::from_row_slice(&[-0.0, -1.0, -2.0]),
+                DVector::from_row_slice(&[-1.0]),
+            ),
+            // selected state -0.0, all-negative x but positive u
+            (
+                DVector::from_row_slice(&[-0.0, -1.0, -2.0]),
+                DVector::from_row_slice(&[1.0]),
+            ),
+            // selected state +0.0 with negative siblings
+            (
+                DVector::from_row_slice(&[0.0, -1.0, -2.0]),
+                DVector::from_row_slice(&[-1.0]),
+            ),
+            // signed-zero u only
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0]),
+                DVector::from_row_slice(&[-0.0]),
+            ),
+            // NaN in x and in u
+            (
+                DVector::from_row_slice(&[f64::NAN, 1.0, 2.0]),
+                DVector::from_row_slice(&[1.0]),
+            ),
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0]),
+                DVector::from_row_slice(&[f64::NAN]),
+            ),
+            // +Inf / -Inf in x and in u
+            (
+                DVector::from_row_slice(&[f64::INFINITY, 1.0, 2.0]),
+                DVector::from_row_slice(&[1.0]),
+            ),
+            (
+                DVector::from_row_slice(&[1.0, f64::NEG_INFINITY, 2.0]),
+                DVector::from_row_slice(&[-1.0]),
+            ),
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0]),
+                DVector::from_row_slice(&[f64::INFINITY]),
+            ),
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0]),
+                DVector::from_row_slice(&[f64::NEG_INFINITY]),
+            ),
+        ];
+
+        for (x, u) in &cases {
+            assert_output_matches_dense(&model, x, u);
+        }
+    }
+
+    /// The production single-zone shape: one output row selecting the last
+    /// state, zero `D`, differential-tested so the dense oracle is confirmed
+    /// for a single-row `C` as well as the multi-row case.
+    #[test]
+    fn one_hot_fast_path_matches_dense_single_output() {
+        let c = DMatrix::from_row_slice(1, 4, &[0.0, 0.0, 0.0, 1.0]);
+        let d = DMatrix::<f64>::zeros(1, 2);
+        let model = discrete_output_model(c, d);
+        assert!(matches!(
+            model.output_mode,
+            OutputMode::DirectOneHotZeroD(_)
+        ));
+
+        let cases: Vec<(DVector<f64>, DVector<f64>)> = vec![
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0, 4.0]),
+                DVector::from_row_slice(&[0.5, -0.5]),
+            ),
+            // selected state -0.0, all-negative x and all-negative u
+            (
+                DVector::from_row_slice(&[-0.0, -1.0, -2.0, -0.0]),
+                DVector::from_row_slice(&[-1.0, -2.0]),
+            ),
+            // selected state -0.0 with a non-negative sibling and positive u
+            (
+                DVector::from_row_slice(&[1.0, 2.0, 3.0, -0.0]),
+                DVector::from_row_slice(&[1.0, 1.0]),
+            ),
+        ];
+        for (x, u) in &cases {
+            assert_output_matches_dense(&model, x, u);
+        }
+    }
+
+    /// A model with no inputs still has `D·u = +0.0`, which the fast path must
+    /// match on both signed-zero `x` vectors.
+    #[test]
+    fn one_hot_fast_path_matches_dense_without_inputs() {
+        let c = DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]);
+        let d = DMatrix::<f64>::zeros(2, 0);
+        let model = discrete_output_model(c, d);
+        let u = DVector::<f64>::zeros(0);
+        for x in [
+            DVector::from_row_slice(&[1.0, -2.0]),
+            DVector::from_row_slice(&[-0.0, -0.0]),
+        ] {
+            assert_output_matches_dense(&model, &x, &u);
+        }
+    }
+
+    /// Every `C`/`D` that is not exactly one-hot-zero-`D` classifies `General`
+    /// and still reproduces the dense output: two `1.0`s in a row, a non-`1.0`
+    /// coefficient, a `-0.0` entry in `C` or `D`, a nonzero `D`, and a row with
+    /// no `1.0` at all.
+    #[test]
+    fn non_one_hot_or_nonzero_d_is_general_and_matches_dense() {
+        let cases: Vec<(DMatrix<f64>, DMatrix<f64>)> = vec![
+            (
+                DMatrix::from_row_slice(1, 2, &[1.0, 1.0]),
+                DMatrix::zeros(1, 1),
+            ),
+            (
+                DMatrix::from_row_slice(1, 2, &[0.5, 0.0]),
+                DMatrix::zeros(1, 1),
+            ),
+            (
+                DMatrix::from_row_slice(1, 2, &[1.0, -0.0]),
+                DMatrix::zeros(1, 1),
+            ),
+            (
+                DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
+                DMatrix::from_row_slice(1, 1, &[0.25]),
+            ),
+            (
+                DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
+                DMatrix::from_row_slice(1, 1, &[-0.0]),
+            ),
+            (
+                DMatrix::from_row_slice(1, 2, &[0.0, 0.0]),
+                DMatrix::zeros(1, 1),
+            ),
+        ];
+
+        for (c, d) in cases {
+            let model = discrete_output_model(c, d);
+            assert!(
+                matches!(model.output_mode, OutputMode::General),
+                "C={:?} D={:?} must classify General",
+                model.c(),
+                model.d()
+            );
+            let x = DVector::from_row_slice(&[1.5, -2.5]);
+            let u = DVector::from_row_slice(&[3.0]);
+            assert_output_matches_dense(&model, &x, &u);
+        }
+    }
+
+    /// Both construction paths classify once: a one-hot mapping is
+    /// `DirectOneHotZeroD`, a row summing two nodes is `General`.
+    #[test]
+    fn from_continuous_classifies_one_hot_and_general() {
+        let a_c = DMatrix::from_row_slice(2, 2, &[-0.01, 0.0, 0.0, -0.02]);
+        let b_c = DMatrix::from_row_slice(2, 1, &[0.01, 0.02]);
+
+        let one_hot = OutputMapping {
+            output_count: 2,
+            node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &one_hot)
+            .expect("one-hot model builds");
+        assert!(matches!(
+            model.output_mode,
+            OutputMode::DirectOneHotZeroD(_)
+        ));
+
+        let weighted = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0), (0, 1, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &weighted)
+            .expect("weighted model builds");
+        assert!(matches!(model.output_mode, OutputMode::General));
     }
 }

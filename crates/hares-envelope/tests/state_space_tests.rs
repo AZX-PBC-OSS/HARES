@@ -7,8 +7,10 @@
 use std::collections::HashMap;
 
 use hares_envelope::{
-    NodeId, OutputMapping, RCNetwork, StateSpaceModel, discretize_zoh, eigenvalue_check,
-    matrix_exp, parallel_resistance,
+    BoundaryInput, BuildingRC, ExteriorTarget, InteriorLwrMethod, LayerInput, NodeId,
+    OutputMapping, RCNetwork, StateSpaceModel, ZoneInput, assemble_building_rc,
+    derive_zone_capacitances, discretize_auto, discretize_zoh, eigenvalue_check, matrix_exp,
+    parallel_resistance,
 };
 use nalgebra::{DMatrix, DVector};
 
@@ -380,4 +382,154 @@ fn rc_network_to_state_space_pipeline_matches_analytic() {
     let expected = t_ambient + (t0 - t_ambient) * (-t_elapsed / tau).exp();
 
     assert_close(x[0], expected, 0.01, "end-to-end pipeline temperature");
+}
+
+// ---------------------------------------------------------------------------
+// discretize_auto parity on radiation-coupled building topologies
+// ---------------------------------------------------------------------------
+
+fn make_boundary(
+    area_m2: f64,
+    interior_zone_idx: usize,
+    exterior: ExteriorTarget,
+    material_layers: Vec<LayerInput>,
+) -> BoundaryInput {
+    BoundaryInput {
+        area_m2,
+        interior_zone_idx,
+        exterior,
+        material_layers,
+        precomputed_rc: Vec::new(),
+        fallback_r_m2_k_w: 2.5,
+        r_film_interior_m2_k_w: 0.12,
+        r_film_exterior_m2_k_w: hares_envelope::boundary_rc::R_FILM_EXTERIOR_M2_K_W,
+        framing_factor: None,
+        interior_emissivity: hares_envelope::EMISSIVITY_DEFAULT,
+        foundation_depth_m: 0.0,
+        #[cfg(feature = "observe")]
+        used_default_r: false,
+    }
+}
+
+/// A one-zone envelope with a layered wall and roof, assembled through the
+/// given interior-LWR method. The conductance spread between the thin
+/// high-conductivity skins and the thick insulation is what makes these
+/// radiation-coupled topologies sensitive to LU discretization.
+fn build_layered_building_rc(method: InteriorLwrMethod) -> BuildingRC {
+    let zones = vec![ZoneInput {
+        floor_area_m2: Some(120.0),
+        volume_m3: Some(300.0),
+        temperature_capacitance_multiplier: 7.0,
+    }];
+    let caps = derive_zone_capacitances(&zones, hares_physics::constants::SEA_LEVEL_PRESSURE_PA)
+        .expect("zone capacitances");
+
+    let wall = vec![
+        LayerInput {
+            thickness_m: 0.012,
+            conductivity_w_m_k: 0.9,
+            density_kg_m3: 1400.0,
+            specific_heat_j_kg_k: 840.0,
+            area_m2: 40.0,
+        },
+        LayerInput {
+            thickness_m: 0.09,
+            conductivity_w_m_k: 0.04,
+            density_kg_m3: 30.0,
+            specific_heat_j_kg_k: 840.0,
+            area_m2: 40.0,
+        },
+        LayerInput {
+            thickness_m: 0.012,
+            conductivity_w_m_k: 0.16,
+            density_kg_m3: 700.0,
+            specific_heat_j_kg_k: 1200.0,
+            area_m2: 40.0,
+        },
+    ];
+    let roof = vec![
+        LayerInput {
+            thickness_m: 0.01,
+            conductivity_w_m_k: 0.2,
+            density_kg_m3: 900.0,
+            specific_heat_j_kg_k: 900.0,
+            area_m2: 80.0,
+        },
+        LayerInput {
+            thickness_m: 0.2,
+            conductivity_w_m_k: 0.04,
+            density_kg_m3: 30.0,
+            specific_heat_j_kg_k: 840.0,
+            area_m2: 80.0,
+        },
+    ];
+
+    let boundaries = vec![
+        make_boundary(40.0, 0, ExteriorTarget::Outdoor, wall),
+        make_boundary(80.0, 0, ExteriorTarget::Outdoor, roof),
+    ];
+    let (rc, _) =
+        assemble_building_rc(&boundaries, 1, &caps, method).expect("building RC assembly");
+    rc
+}
+
+/// The original direct-ZOH operation sequence, kept independent of the
+/// production helper shared by `discretize_auto` and `discretize_zoh`.
+fn direct_zoh_lu_reference(
+    a_c: &DMatrix<f64>,
+    b_c: &DMatrix<f64>,
+    dt: f64,
+) -> (DMatrix<f64>, DMatrix<f64>) {
+    let a_d = matrix_exp(&(a_c * dt)).expect("reference matrix exponential");
+    let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
+    let rhs = (&a_d - identity) * b_c;
+    let b_d = a_c.clone().lu().solve(&rhs).expect("reference LU solve");
+    (a_d, b_d)
+}
+
+fn assert_matrix_bits_equal(actual: &DMatrix<f64>, expected: &DMatrix<f64>, label: &str) {
+    assert_eq!(actual.shape(), expected.shape(), "{label}: shape mismatch");
+    for row in 0..actual.nrows() {
+        for col in 0..actual.ncols() {
+            assert_eq!(
+                actual[(row, col)].to_bits(),
+                expected[(row, col)].to_bits(),
+                "{label}: ({row},{col}) differs: actual={} ({:#018x}) expected={} ({:#018x})",
+                actual[(row, col)],
+                actual[(row, col)].to_bits(),
+                expected[(row, col)],
+                expected[(row, col)].to_bits()
+            );
+        }
+    }
+}
+
+/// Both public discretization entry points must reproduce the original direct
+/// LU sequence bit for bit on Star-Mesh and ScriptF (LWR) building topologies.
+/// The independent reference prevents a shared-helper regression from passing
+/// merely because both entry points drift together.
+#[test]
+fn discretization_matches_direct_lu_reference_on_star_mesh_and_lwr_networks() {
+    for method in [InteriorLwrMethod::StarMesh, InteriorLwrMethod::ScriptF] {
+        let rc = build_layered_building_rc(method);
+        for dt in [1.0_f64, 60.0, 900.0] {
+            let (a_expected, b_expected) = direct_zoh_lu_reference(&rc.a_c, &rc.b_ext, dt);
+            let (a_auto, b_auto) =
+                discretize_auto(&rc.a_c, &rc.b_ext, dt).expect("discretize_auto");
+            let (a_zoh, b_zoh) = discretize_zoh(&rc.a_c, &rc.b_ext, dt).expect("discretize_zoh");
+            for (label, a_actual, b_actual) in [("auto", &a_auto, &b_auto), ("zoh", &a_zoh, &b_zoh)]
+            {
+                assert_matrix_bits_equal(
+                    a_actual,
+                    &a_expected,
+                    &format!("{method:?} {label} dt={dt} A_d"),
+                );
+                assert_matrix_bits_equal(
+                    b_actual,
+                    &b_expected,
+                    &format!("{method:?} {label} dt={dt} B_d"),
+                );
+            }
+        }
+    }
 }

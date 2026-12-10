@@ -1,6 +1,14 @@
-//! Microbenchmark for the ThermalSolver per-step hot path — the standing
+//! Microbenchmark for the ThermalSolver per-step hot path - the standing
 //! gate for the solver-step performance rule ("zero per-step cost, or a
 //! benches/ before/after number").
+//!
+//! Three groups:
+//!
+//! * `thermal_step`: the single-call `resolve` entry point.
+//! * `prepare_solve_integrate`: the split two-phase sequence
+//!   (`prepare_inputs` then `integrate`) around the dispatch boundary.
+//! * `window_distribution`: the multi-window solar pass, where each window
+//!   of a zone reuses the zone's once-per-step stamped beam weights.
 //!
 //! Covers the orchestration the raw `rc_solver` bench does not:
 //! `build_input_vector` (slot-map irradiance lookup, solar distribution,
@@ -19,11 +27,13 @@
 //! flipping, so no regression is supported there. The allocation census's
 //! zero-allocation witnesses pass at both sides (0 = 0 per side).
 //!
-//! Topology: one conditioned zone, 4 opaque exterior surfaces (roof +
+//! The `thermal_step` and `prepare_solve_integrate` fixtures share the
+//! topology: one conditioned zone, 4 opaque exterior surfaces (roof +
 //! 3 walls, iterative rad_frac > 0 path), 1 south window (U-factor
 //! correction path), 1 slab to ground (linearized path), AIM-2-style
 //! infiltration coupling. 15-minute timestep (n_iter = 4 per OCHRE's
-//! formula).
+//! formula). The `window_distribution` fixture is one zone with four
+//! cardinal windows and four interior solar surfaces.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -31,9 +41,11 @@ use std::hint::black_box;
 use chrono::TimeZone;
 use criterion::{Criterion, criterion_group, criterion_main};
 use hares_envelope::thermal_solver::{
-    BoundaryCategory, ExteriorSurfaceInfo, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    BoundaryCategory, ExteriorSurfaceInfo, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
 };
 use hares_envelope::{OutputMapping, StateSpaceModel};
+use hares_physics::solar::GlazingCurve;
 use hares_types::{
     DomainSolver, DomainUpdate, EnvironmentState, GridState, PortSlots, SurfaceIrradiance,
     WeatherState, ZoneId, ZoneState,
@@ -45,9 +57,66 @@ mod denver_offset;
 
 const ZONE: ZoneId = ZoneId(1);
 
+/// The shared summer-afternoon environment with the caller's irradiance
+/// entries substituted, so the step fixtures differ only in their surfaces.
+fn env_with_irradiance(irradiance: Vec<SurfaceIrradiance>) -> EnvironmentState {
+    EnvironmentState {
+        ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+        zones: vec![ZoneState {
+            id: ZONE,
+            temperature_c: 24.0,
+            humidity_ratio: 0.010,
+            volume_m3: 300.0,
+        }],
+        weather: WeatherState {
+            outdoor_temp_c: 33.0,
+            outdoor_humidity_ratio: 0.012,
+            wind_speed_m_s: 3.5,
+            wind_dir_deg: 220.0,
+            ground_temp_c: 18.0,
+            sky_temp_c: 12.0,
+            pressure_kpa: 101.325,
+            solar_irradiance: irradiance,
+            outdoor_wet_bulb_c: 22.0,
+            outdoor_enthalpy_j_kg: 60_000.0,
+            ghi_w_m2: 900.0,
+            dni_w_m2: 700.0,
+            dhi_w_m2: 150.0,
+            solar_altitude_deg: 55.0,
+            solar_azimuth_deg: 250.0,
+            mains_temp_c: 18.0,
+            rainfall_m: 0.0,
+            ground_albedo: 0.2,
+            ground_t_mean_c: 10.0,
+            ground_t_amplitude_c: 12.0,
+            ground_phase_day: 35.0,
+            day_of_year: 200.0,
+        },
+        grid: GridState {
+            voltage_pu: 1.0,
+            frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+        },
+        schedule_row: None,
+        unavailable_periods: hares_types::UnavailablePeriodState::default(),
+        domains: hares_types::DomainSlots::default(),
+        equipment_telemetry: HashMap::new(),
+        equipment_core: Default::default(),
+        current_time: denver_offset::denver_offset()
+            .with_ymd_and_hms(2026, 7, 19, 14, 0, 0)
+            .single()
+            .expect("valid time"),
+        time_res: chrono::Duration::seconds(900),
+        price_signal: Default::default(),
+        electrical: Default::default(),
+    }
+}
+
+/// The opaque/window/slab fixture's environment: one roof, three wall and
+/// one window irradiance entry.
 fn bench_env() -> EnvironmentState {
-    // Summer afternoon: strong sun, warm air, mild sky depression.
-    let irr = vec![
+    env_with_irradiance(vec![
         SurfaceIrradiance {
             surface_id: 10, // roof, horizontal
             direct_w_m2: 850.0,
@@ -83,58 +152,41 @@ fn bench_env() -> EnvironmentState {
             reflected_w_m2: 60.0,
             angle_of_incidence_rad: 0.9,
         },
-    ];
-    EnvironmentState {
-        ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
-        zones: vec![ZoneState {
-            id: ZONE,
-            temperature_c: 24.0,
-            humidity_ratio: 0.010,
-            volume_m3: 300.0,
-        }],
-        weather: WeatherState {
-            outdoor_temp_c: 33.0,
-            outdoor_humidity_ratio: 0.012,
-            wind_speed_m_s: 3.5,
-            wind_dir_deg: 220.0,
-            ground_temp_c: 18.0,
-            sky_temp_c: 12.0,
-            pressure_kpa: 101.325,
-            solar_irradiance: irr,
-            outdoor_wet_bulb_c: 22.0,
-            outdoor_enthalpy_j_kg: 60_000.0,
-            ghi_w_m2: 900.0,
-            dni_w_m2: 700.0,
-            dhi_w_m2: 150.0,
-            solar_altitude_deg: 55.0,
-            solar_azimuth_deg: 250.0,
-            mains_temp_c: 18.0,
-            rainfall_m: 0.0,
-            ground_albedo: 0.2,
-            ground_t_mean_c: 10.0,
-            ground_t_amplitude_c: 12.0,
-            ground_phase_day: 35.0,
-            day_of_year: 200.0,
+    ])
+}
+
+/// The four-window fixture's environment: one entry per cardinal window.
+fn window_env() -> EnvironmentState {
+    env_with_irradiance(vec![
+        SurfaceIrradiance {
+            surface_id: 20, // north window
+            direct_w_m2: 120.0,
+            diffuse_w_m2: 100.0,
+            reflected_w_m2: 40.0,
+            angle_of_incidence_rad: 1.1,
         },
-        grid: GridState {
-            voltage_pu: 1.0,
-            frequency_hz: 60.0,
-            nominal_frequency_hz: 60.0,
-            island_bus_voltage_pu: None,
+        SurfaceIrradiance {
+            surface_id: 21, // east window
+            direct_w_m2: 520.0,
+            diffuse_w_m2: 100.0,
+            reflected_w_m2: 45.0,
+            angle_of_incidence_rad: 0.8,
         },
-        schedule_row: None,
-        unavailable_periods: hares_types::UnavailablePeriodState::default(),
-        domains: hares_types::DomainSlots::default(),
-        equipment_telemetry: HashMap::new(),
-        equipment_core: Default::default(),
-        current_time: denver_offset::denver_offset()
-            .with_ymd_and_hms(2026, 7, 19, 14, 0, 0)
-            .single()
-            .expect("valid time"),
-        time_res: chrono::Duration::seconds(900),
-        price_signal: Default::default(),
-        electrical: Default::default(),
-    }
+        SurfaceIrradiance {
+            surface_id: 22, // south window
+            direct_w_m2: 760.0,
+            diffuse_w_m2: 100.0,
+            reflected_w_m2: 55.0,
+            angle_of_incidence_rad: 0.5,
+        },
+        SurfaceIrradiance {
+            surface_id: 23, // west window
+            direct_w_m2: 260.0,
+            diffuse_w_m2: 100.0,
+            reflected_w_m2: 45.0,
+            angle_of_incidence_rad: 1.0,
+        },
+    ])
 }
 
 fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
@@ -249,9 +301,128 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
         exterior_surfaces: surfaces,
         ..ThermalSolverConfig::new(ZONE)
     };
-    // Light infiltration so the semi-implicit coupling path runs every step.
     // Infiltration left empty: the semi-implicit coupling path is exercised
     // every step by the linearized slab LWR branch anyway.
+
+    ThermalSolver::new(model, wiring, config, 900.0, env, 22.0).expect("bench solver")
+}
+
+/// One conditioned zone with four cardinal windows and four interior solar
+/// surfaces. Every window shares the zone's per-step stamped beam weights,
+/// so the window pass exercises the zone-scoped distribution the multi-window
+/// optimization targets.
+fn window_solver(env: &EnvironmentState) -> ThermalSolver {
+    // States: 0 = zone air, 1..=4 = interior surface nodes.
+    // Inputs: 0 = outdoor, 1..=4 = surface node injections,
+    // 5..=8 = window solar columns, 9 = zone sensible.
+    let n_states = 5;
+    let n_inputs = 10;
+    let c_zone = 360_000.0; // J/K
+    let c_surface = 900_000.0;
+
+    let mut a_c = DMatrix::zeros(n_states, n_states);
+    let mut b_c = DMatrix::zeros(n_states, n_inputs);
+    a_c[(0, 0)] = -(5.0 + 4.0 * 3.0) / c_zone;
+    b_c[(0, 0)] = 5.0 / c_zone;
+    for i in 1..=4 {
+        a_c[(i, i)] = -3.0 / c_surface;
+        a_c[(i, 0)] = 3.0 / c_surface;
+        a_c[(0, i)] = 3.0 / c_zone;
+        b_c[(i, i)] = 1.0 / c_surface; // surface injection column
+    }
+    b_c[(0, 9)] = 1.0 / c_zone; // zone sensible
+
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, 900.0, &mapping).unwrap();
+
+    let window_ids = [20_u32, 21, 22, 23];
+    let azimuths = [0.0, 90.0, 180.0, 270.0];
+    let mut window_properties = HashMap::new();
+    let mut window_zone_ids = HashMap::new();
+    let mut solar_input_indices = HashMap::new();
+    for (i, id) in window_ids.iter().enumerate() {
+        window_properties.insert(
+            *id,
+            WindowSolarProperties {
+                shgc: 0.45,
+                winter_shgc: 0.55,
+                u_factor_w_m2_k: 1.8,
+                area_m2: 4.0,
+                transmittance: 0.36,
+                winter_transmittance: 0.42,
+                radiation_frac: 0.45,
+                glazing_curve: GlazingCurve::from_u_shgc(1.8, 0.45),
+                tilt_deg: 90.0,
+                azimuth_deg: azimuths[i],
+            },
+        );
+        window_zone_ids.insert(*id, ZONE);
+        solar_input_indices.insert(*id, 5 + i);
+    }
+
+    let interior_solar = InteriorSolarZoneConfig {
+        zone_id: ZONE,
+        surfaces: vec![
+            InteriorSolarSurfaceInfo {
+                input_index: Some(1),
+                area_m2: 30.0,
+                solar_absorptance: 0.6,
+                radiation_frac: 0.7,
+                is_floor: true,
+                tilt_deg: 180.0,
+                azimuth_deg: 0.0,
+            },
+            InteriorSolarSurfaceInfo {
+                input_index: Some(2),
+                area_m2: 12.0,
+                solar_absorptance: 0.5,
+                radiation_frac: 0.6,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 0.0,
+            },
+            InteriorSolarSurfaceInfo {
+                input_index: Some(3),
+                area_m2: 12.0,
+                solar_absorptance: 0.5,
+                radiation_frac: 0.6,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 90.0,
+            },
+            InteriorSolarSurfaceInfo {
+                input_index: Some(4),
+                area_m2: 12.0,
+                solar_absorptance: 0.5,
+                radiation_frac: 0.6,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 270.0,
+            },
+        ],
+    };
+
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 9)]),
+        outdoor_temp_input_indices: vec![0],
+        solar_input_indices,
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        ..Default::default()
+    };
+
+    let config = ThermalSolverConfig {
+        window_properties,
+        window_zone_ids,
+        window_ids_sorted: window_ids.to_vec(),
+        interior_solar_zones: vec![interior_solar],
+        ..ThermalSolverConfig::new(ZONE)
+    };
 
     ThermalSolver::new(model, wiring, config, 900.0, env, 22.0).expect("bench solver")
 }
@@ -269,27 +440,42 @@ fn thermal_step_benchmark(c: &mut Criterion) {
         // Warm the exterior-surface-temperature fixed points so the measured
         // step is the steady-state hot path, not the first-call transient.
         for _ in 0..20 {
-            let _ = solver.resolve(&ports, &env, std::time::Duration::from_secs(900), &mut out);
+            solver
+                .resolve(&ports, &env, std::time::Duration::from_secs(900), &mut out)
+                .expect("warmup full resolve");
             out.clear();
         }
         b.iter(|| {
-            let _ = solver.resolve(
-                black_box(&ports),
-                black_box(&env),
-                black_box(std::time::Duration::from_secs(900)),
-                black_box(&mut out),
-            );
+            solver
+                .resolve(
+                    black_box(&ports),
+                    black_box(&env),
+                    black_box(std::time::Duration::from_secs(900)),
+                    black_box(&mut out),
+                )
+                .expect("full resolve");
             out.clear();
         });
     });
 
-    // The two-phase sequence spelled out: the prepare phase's build (the
-    // environment half plus the pre-dispatch ports) and the integrate
-    // phase's build (the same environment half plus the post-dispatch
-    // ports) around the dispatch boundary. The paired measurement for the
-    // environment-half reuse: a capture that integrate adopts removes the
-    // second half's evaluation from this sequence.
-    group.bench_function("prepare_integrate_6_surfaces_15min", |b| {
+    group.finish();
+}
+
+/// The two-phase sequence spelled out: the prepare phase's build (the
+/// environment half plus the pre-dispatch ports) and the integrate phase's
+/// build (the same environment half plus the post-dispatch ports) around the
+/// dispatch boundary. The paired measurement for the environment-half reuse:
+/// a capture that integrate adopts removes the second half's evaluation from
+/// this sequence.
+fn prepare_solve_integrate_benchmark(c: &mut Criterion) {
+    let mut group = c.benchmark_group("prepare_solve_integrate");
+    group.sample_size(200);
+
+    let env = bench_env();
+    let ports = PortSlots::default();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    group.bench_function("six_surfaces_15min", |b| {
         let mut solver = bench_solver(&env);
         for _ in 0..20 {
             solver.prepare_inputs(&ports, &env).expect("warmup prepare");
@@ -312,5 +498,51 @@ fn thermal_step_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, thermal_step_benchmark);
+/// The multi-window solar workload: a full step over the four-window zone.
+/// The step's prepare build runs the solar stage of `build_input_vector`,
+/// which distributes each window's transmitted beam and diffuse pool over
+/// the zone's interior surfaces. The zone's beam weights are stamped once
+/// per step and reused by every later window of the zone, so the per-window
+/// marginal cost is the distribution arithmetic alone. A full step is used
+/// rather than a bare `prepare_inputs` so the environment-half capture is
+/// consumed by the integrate phase and the solar pass re-runs each
+/// iteration instead of being adopted from the cache.
+fn window_distribution_benchmark(c: &mut Criterion) {
+    let mut group = c.benchmark_group("window_distribution");
+    group.sample_size(200);
+
+    let env = window_env();
+    let ports = PortSlots::default();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    group.bench_function("four_window_zone_15min", |b| {
+        let mut solver = window_solver(&env);
+        for _ in 0..20 {
+            solver
+                .resolve(&ports, &env, std::time::Duration::from_secs(900), &mut out)
+                .expect("warmup window resolve");
+            out.clear();
+        }
+        b.iter(|| {
+            solver
+                .resolve(
+                    black_box(&ports),
+                    black_box(&env),
+                    black_box(std::time::Duration::from_secs(900)),
+                    black_box(&mut out),
+                )
+                .expect("window resolve");
+            out.clear();
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    thermal_step_benchmark,
+    prepare_solve_integrate_benchmark,
+    window_distribution_benchmark,
+);
 criterion_main!(benches);
