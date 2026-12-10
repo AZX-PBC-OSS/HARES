@@ -3782,10 +3782,12 @@ class CalibrationDwelling:
         key, the caller's entries winning; ``observation_fields`` freeze
         one plan, one column per field in this order; ``periods`` are
         independent ``(start, duration_seconds)`` runs, each built from
-        a fresh immutable blueprint carrying the overrides and the seed;
-        ``seed`` is the master seed the periods' random streams derive
-        from. The periods run sequentially, one dwelling resident at a
-        time.
+        a fresh immutable blueprint carrying the overrides and the seed
+        (period 0 reuses the no-warm-up plan-freeze build when period 0
+        also disables warm-up, producing results bit-identical to a
+        fresh build); ``seed`` is the master seed the periods' random
+        streams derive from. The periods run sequentially, one dwelling
+        resident at a time.
         """
     def __repr__(self) -> str: ...
 

@@ -1641,6 +1641,49 @@ fn run_home_inner(
     run
 }
 
+/// One config's build for [`SteppableFleet::from_configs`]: the dwelling
+/// through the shared parses, isolated so a panic in one home's construction
+/// becomes that home's [`DwellingBuildError`] rather than unwinding the
+/// build. The double-panic mapping names the home and logs when the error
+/// handler itself panics, so a construction failure never masquerades as a
+/// fleet-wide abort.
+fn build_dwelling_isolated(
+    config: &DwellingConfig,
+    shared_parses: &hares_input::ParsedInputsCache,
+) -> std::result::Result<Dwelling, DwellingBuildError> {
+    let bldg_id = config.settings.bldg_id;
+    let build_result =
+        panic::catch_unwind(AssertUnwindSafe(|| build_dwelling(config, shared_parses)));
+    match build_result {
+        Ok(Ok(dwelling)) => Ok(dwelling),
+        Ok(Err(err)) => Err(DwellingBuildError {
+            bldg_id,
+            message: err.to_string(),
+        }),
+        Err(payload) => {
+            let handler_result = panic::catch_unwind(AssertUnwindSafe(|| DwellingBuildError {
+                bldg_id,
+                message: panic_hook::panic_payload_to_string(payload),
+            }));
+            match handler_result {
+                Ok(err) => Err(err),
+                Err(_) => {
+                    record_double_panic_prevented();
+                    tracing::error!(
+                        bldg_id,
+                        "CRITICAL: error handling panicked \
+                         (double-panic prevented) in fleet::build_dwelling_isolated"
+                    );
+                    Err(DwellingBuildError {
+                        bldg_id,
+                        message: "panic handling failed (double-panic prevented)".into(),
+                    })
+                }
+            }
+        }
+    }
+}
+
 /// The many-home construction's one build: the config's blueprint through
 /// the shared parses, one parse per unique input, and the dwelling built
 /// from the frozen blueprint.
@@ -1776,6 +1819,11 @@ impl std::fmt::Debug for SteppableFleet {
 impl SteppableFleet {
     /// Builds and initializes a steppable fleet from dwelling configs.
     ///
+    /// With more than one config and more than one worker, construction runs
+    /// on the step pool. Construction outcomes are partitioned in input order
+    /// before the serial timing-mismatch filter, so survivor and error order
+    /// match the serial build either way.
+    ///
     /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
     /// returns `Err`.
     pub fn from_configs(
@@ -1814,38 +1862,32 @@ impl SteppableFleet {
         // across the whole steppable fleet.
         let shared_parses = hares_input::ParsedInputsCache::new();
 
-        for config in configs {
-            let bldg_id = config.settings.bldg_id;
-            let build_result =
-                panic::catch_unwind(AssertUnwindSafe(|| build_dwelling(&config, &shared_parses)));
-            match build_result {
-                Ok(Ok(dwelling)) => dwellings.push(dwelling),
-                Ok(Err(err)) => build_errors.push(DwellingBuildError {
-                    bldg_id,
-                    message: err.to_string(),
-                }),
-                Err(payload) => {
-                    let handler_result =
-                        panic::catch_unwind(AssertUnwindSafe(|| DwellingBuildError {
-                            bldg_id,
-                            message: panic_hook::panic_payload_to_string(payload),
-                        }));
-                    match handler_result {
-                        Ok(err) => build_errors.push(err),
-                        Err(_) => {
-                            record_double_panic_prevented();
-                            tracing::error!(
-                                bldg_id,
-                                "CRITICAL: error handling panicked \
-                                 (double-panic prevented) in fleet::SteppableFleet::from_configs"
-                            );
-                            build_errors.push(DwellingBuildError {
-                                bldg_id,
-                                message: "panic handling failed (double-panic prevented)".into(),
-                            });
-                        }
-                    }
-                }
+        // Multi-home construction runs on the step pool; a single home or a
+        // single worker stays serial. `par_iter`'s indexed collect preserves
+        // input order, so the partition below rebuilds `dwellings` and
+        // `build_errors` in exactly the order the serial loop did.
+        let built: Vec<std::result::Result<Dwelling, DwellingBuildError>> =
+            if configs.len() > 1 && n_threads > 1 {
+                let pool = step_pool
+                    .as_ref()
+                    .expect("a step pool is built whenever n_threads > 1");
+                pool.install(|| {
+                    configs
+                        .par_iter()
+                        .map(|config| build_dwelling_isolated(config, &shared_parses))
+                        .collect()
+                })
+            } else {
+                configs
+                    .iter()
+                    .map(|config| build_dwelling_isolated(config, &shared_parses))
+                    .collect()
+            };
+
+        for build in built {
+            match build {
+                Ok(dwelling) => dwellings.push(dwelling),
+                Err(err) => build_errors.push(err),
             }
         }
 
@@ -3538,12 +3580,11 @@ mod tests {
         );
     }
 
-    /// The fleet's step-handoff zone-temperature allocation, the witness
-    /// for the census site the P1 record names (the by-value `step()`
-    /// handoff at the fleet's per-dwelling step loop): each dwelling-step
-    /// paid one fresh `StepResult`, one zone-temperature vector. The
-    /// loop steps through the caller's reused results (the into-form),
-    /// so the reused form's steady state pays nothing for the result.
+    /// Verifies that the fleet's per-dwelling step handoff allocates no
+    /// zone-temperature vector after the first step when stepping through
+    /// caller-owned reused `StepResult` buffers (`step_into`), whereas the
+    /// by-value `step()` handoff allocates one fresh `StepResult`
+    /// zone-temperature vector per dwelling-step.
     ///
     /// The site accumulator (`FLEET_STEP_HANDOFF_SITE`) brackets exactly
     /// the step call inside the per-dwelling closure, so the counts
@@ -3558,11 +3599,7 @@ mod tests {
     /// result buffer the step writes into. The assertion is therefore
     /// exact: the by-value leg's site total exceeds the reused leg's by
     /// one zone-temperature vector per dwelling-step, and the reused
-    /// leg's own per-step delta is flat across its steps. RED with the
-    /// into-form delegating to the by-value body: the difference read
-    /// zero (126 and 126 over the 8 dwelling-steps) and every
-    /// dwelling-step still paid its fresh result. GREEN at the commit:
-    /// the difference is exactly the dwelling-steps' vectors.
+    /// leg's own per-step delta is flat across its steps.
     #[test]
     fn fleet_step_handoff_zone_temperature_allocation_free_after_first_step() {
         let _step_exclusive = FLEET_STEP_EXCLUSIVITY
@@ -3651,10 +3688,10 @@ mod tests {
         );
     }
 
-    /// The P1 reviewer's lockstep shape: two identical fleets, one
-    /// stepped through the by-value form and one through the reused
-    /// results, steps side by side, every per-dwelling `StepResult`
-    /// content-identical every step.
+    /// Lockstep equivalence: two identical fleets, one stepped through
+    /// the by-value `step()` form and one through reused `StepResult`
+    /// buffers (`step_into`), step side by side with every per-dwelling
+    /// `StepResult` content-identical on every step.
     #[test]
     fn fleet_reused_results_match_the_by_value_form_step_for_step() {
         let _step_exclusive = FLEET_STEP_EXCLUSIVITY
@@ -8043,45 +8080,57 @@ mod tests {
         );
     }
 
-    /// The many-home construction parses each unique input once: three
-    /// homes sharing one HPXML file, one weather file and one defaults
-    /// tree produce one weather parse, one defaults load and one profile
-    /// load, and one HPXML parse per unique file. The parse counts are the
-    /// proof instrument (`hares_input::parse_counts`).
+    /// The many-home construction parses each unique input once at every
+    /// thread count: three homes sharing one HPXML file, one schedule file,
+    /// one weather file and one defaults tree produce one parse or load per
+    /// shared input. The parse counts are the proof instrument
+    /// (`hares_input::parse_counts`).
     #[test]
     fn many_home_construction_parses_each_unique_input_once() {
         let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let dir = tempdir().expect("temp dir");
-        let configs = build_valid_configs(dir.path(), 3);
-        let before = hares_input::parse_counts::parse_counts();
-        let (fleet, errors) =
-            SteppableFleet::from_configs(configs, 0).expect("at least one home builds");
-        assert!(errors.is_empty(), "no home errors: {errors:?}");
-        drop(fleet);
-        let after = hares_input::parse_counts::parse_counts();
+        for n_threads in [0, 1, 2] {
+            let dir = tempdir().expect("temp dir");
+            let configs = build_valid_configs(dir.path(), 3);
+            let before = hares_input::parse_counts::parse_counts();
+            let (fleet, errors) =
+                SteppableFleet::from_configs(configs, n_threads).expect("at least one home builds");
+            assert!(errors.is_empty(), "no home errors: {errors:?}");
+            drop(fleet);
+            let after = hares_input::parse_counts::parse_counts();
 
-        assert_eq!(
-            after.weather - before.weather,
-            1,
-            "three homes share one weather file: one parse, not one per home"
-        );
-        assert_eq!(
-            after.defaults - before.defaults,
-            1,
-            "three homes share one defaults tree: one load, not one per home"
-        );
-        assert_eq!(
-            after.profiles - before.profiles,
-            1,
-            "three homes share one profile file: one load, not one per home"
-        );
-        assert_eq!(
-            after.hpxml - before.hpxml,
-            1,
-            "the three homes share one HPXML file: one parse, not one per home"
-        );
+            assert_eq!(
+                after.weather - before.weather,
+                1,
+                "n_threads={n_threads}: three homes share one weather file: one parse, \
+                 not one per home"
+            );
+            assert_eq!(
+                after.defaults - before.defaults,
+                1,
+                "n_threads={n_threads}: three homes share one defaults tree: one load, \
+                 not one per home"
+            );
+            assert_eq!(
+                after.profiles - before.profiles,
+                1,
+                "n_threads={n_threads}: three homes share one profile file: one load, \
+                 not one per home"
+            );
+            assert_eq!(
+                after.hpxml - before.hpxml,
+                1,
+                "n_threads={n_threads}: the three homes share one HPXML file: one parse, \
+                 not one per home"
+            );
+            assert_eq!(
+                after.schedule - before.schedule,
+                1,
+                "n_threads={n_threads}: the three homes share one schedule file: one parse, \
+                 not one per home"
+            );
+        }
     }
 
     /// The streaming simulate shares the parses the same way: a fleet whose

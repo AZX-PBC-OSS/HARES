@@ -49,12 +49,14 @@ use chrono::{NaiveDate, Offset, TimeZone};
 use crate::WeatherMeta;
 use crate::hpxml::Site;
 
-/// Process-wide [`tzf_rs::DefaultFinder`]. Construction loads the embedded
-/// timezone-polygon dataset (~non-trivial), so it is built once on first use
-/// and shared. The finder is read-only and thread-safe.
-fn tz_finder() -> &'static tzf_rs::DefaultFinder {
-    static FINDER: OnceLock<tzf_rs::DefaultFinder> = OnceLock::new();
-    FINDER.get_or_init(tzf_rs::DefaultFinder::new)
+/// Process-wide [`tzf_rs::EmbeddedFinder`]. The embedded finder queries the
+/// bundled dataset in place instead of decoding polygons onto the heap, so
+/// first use costs a small skip-table build rather than a full geometry
+/// expansion. It is built once and shared; the finder is read-only and
+/// thread-safe.
+fn tz_finder() -> &'static tzf_rs::EmbeddedFinder {
+    static FINDER: OnceLock<tzf_rs::EmbeddedFinder> = OnceLock::new();
+    FINDER.get_or_init(tzf_rs::EmbeddedFinder::new)
 }
 
 /// Derive a site's **standard-time** UTC offset (hours) from coordinates.
@@ -65,8 +67,10 @@ fn tz_finder() -> &'static tzf_rs::DefaultFinder {
 /// saving applied — matching the HPXML `UTCOffset` convention and the local
 /// standard time that weather files are stamped in.
 ///
-/// Returns `None` when the coordinates fall outside any timezone polygon
-/// (e.g. open ocean) so the caller can fall back to a longitude estimate.
+/// Returns `None` when the lookup yields no zone (the dataset covers every
+/// finite in-range coordinate, ocean included, with `Etc/GMT` meridian zones,
+/// so this is a non-finite or out-of-range coordinate) or a zone the pinned
+/// `chrono-tz` cannot parse, so the caller falls back to a longitude estimate.
 fn standard_offset_from_coords(latitude_deg: f64, longitude_deg: f64) -> Option<(f64, String)> {
     // tzf-rs takes (lng, lat) order.
     let tz_name = tz_finder().get_tz_name(longitude_deg, latitude_deg);
@@ -113,8 +117,8 @@ pub enum FieldSource {
     /// polygons, evaluated at standard time. Only applies to the UTC offset.
     TimezoneLookup,
     /// Derived from the resolved longitude (`round(longitude / 15)`) as a last
-    /// resort when coordinate-based lookup fails (e.g. open ocean). Only
-    /// applies to the UTC offset.
+    /// resort when the coordinate-based lookup yields no usable zone (e.g. a
+    /// non-finite or out-of-range coordinate). Only applies to the UTC offset.
     DerivedFromLongitude,
 }
 
@@ -624,7 +628,8 @@ pub fn emit_site_diagnostics(diagnostics: &[SiteDiagnostic]) {
                     longitude_deg = longitude_deg,
                     derived_utc_offset_h = derived_utc_offset_h,
                     "site UTC offset: no source provided an offset and coordinate-based timezone \
-                     lookup failed (coordinates may be over open ocean); derived \
+                     lookup yielded no usable zone (the coordinates may be non-finite or out of \
+                     range, or the zone may be missing from the pinned chrono-tz); derived \
                      {derived_utc_offset_h:+}h from longitude {longitude_deg}° (round(lon/15)). \
                      This ignores political and DST boundaries; pass an explicit UTC offset or an \
                      HPXML Site/TimeZone/UTCOffset for civil-time accuracy.",
@@ -820,16 +825,18 @@ mod tests {
         assert_eq!(loc.utc_offset_source, FieldSource::TimezoneLookup);
     }
 
-    /// Open-ocean coordinates fall through to the longitude estimate.
+    /// Open-ocean coordinates still resolve the sensible offset. The dataset
+    /// covers the ocean with `Etc/GMT` meridian zones, so the lookup supplies
+    /// the offset here; the longitude fallback would derive the same -10h.
     #[test]
-    fn open_ocean_falls_back_to_longitude() {
-        // Mid-Pacific, far from any landmass/timezone polygon.
+    fn open_ocean_resolves_the_sensible_offset() {
+        // Mid-Pacific, far from any landmass.
         let s = site(Some(0.0), Some(-150.0), None, None);
         let w = weather_no_location();
         let loc = resolve_site_location(&s, &w, &SiteLocationOverride::default());
-        // tzf-rs maps oceans to Etc/GMT zones in many cases; accept either a
-        // lookup result or the longitude fallback, but the offset must be the
-        // sensible -10h for longitude -150°.
+        // Either source is acceptable; the offset must be the sensible -10h
+        // for longitude -150°, which both the `Etc/GMT+10` meridian zone and
+        // the longitude estimate produce.
         assert_eq!(loc.utc_offset_h, -10.0);
         assert!(matches!(
             loc.utc_offset_source,

@@ -5,7 +5,7 @@
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use hares_types::telemetry_keys as tk;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -23,7 +23,9 @@ warmup = "disabled"
     .expect("the sim config parses")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dwelling_config(
+    dir: &Path,
     name: &str,
     hpxml: &str,
     schedule: Option<PathBuf>,
@@ -32,10 +34,7 @@ fn dwelling_config(
     duration_s: i64,
     step_s: i64,
 ) -> DwellingConfig {
-    let path = std::env::temp_dir().join(format!(
-        "hares-unavailable-periods-{name}-{}.xml",
-        std::process::id()
-    ));
+    let path = dir.join(format!("hares-unavailable-periods-{name}.xml"));
     std::fs::write(&path, hpxml).expect("write the edited HPXML");
     DwellingConfig {
         hpxml: InputSource::Path(path),
@@ -51,11 +50,17 @@ fn dwelling_config(
     }
 }
 
+/// The `SoftwareInfo` extension snippet declaring a `Power Outage` from
+/// 06-02 00:00 through 06-03 24:00.
+fn power_outage_period_snippet() -> &'static str {
+    "  <SoftwareInfo>\n    <extension>\n      <UnavailablePeriods>\n        <UnavailablePeriod>\n          <ColumnName>Power Outage</ColumnName>\n          <BeginMonth>6</BeginMonth>\n          <BeginDayOfMonth>2</BeginDayOfMonth>\n          <BeginHourOfDay>0</BeginHourOfDay>\n          <EndMonth>6</EndMonth>\n          <EndDayOfMonth>3</EndDayOfMonth>\n          <EndHourOfDay>24</EndHourOfDay>\n        </UnavailablePeriod>\n      </UnavailablePeriods>\n"
+}
+
 /// The bldg0000003 home's inputs with the schedule file's `No Space
 /// Heating` column zeroed: the differential run the setpoint comparison
 /// reads (the period removed from the HPXML, the column zeroed, so the
 /// file still matches the periods).
-fn no_space_heating_differential_inputs() -> (String, PathBuf) {
+fn no_space_heating_differential_inputs(dir: &Path) -> (String, PathBuf) {
     let fixture = repo_root().join("tests/fixtures/resstock/2025.1/bldg0000003");
     let xml = std::fs::read_to_string(fixture.join("home.xml")).expect("home.xml reads");
     let xml = xml
@@ -95,10 +100,7 @@ fn no_space_heating_differential_inputs() -> (String, PathBuf) {
         }
         out.push('\n');
     }
-    let csv_path = std::env::temp_dir().join(format!(
-        "hares-unavailable-periods-b3-zeroed-{}.csv",
-        std::process::id()
-    ));
+    let csv_path = dir.join("hares-unavailable-periods-b3-zeroed.csv");
     std::fs::write(&csv_path, out).expect("write the zeroed schedule");
     (xml, csv_path)
 }
@@ -111,12 +113,14 @@ fn no_space_heating_differential_inputs() -> (String, PathBuf) {
 /// zeroed; on 2018-01-30 and 2018-02-03 heating is delivered.
 #[test]
 fn no_space_heating_stops_heating_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let fixture = repo_root().join("tests/fixtures/resstock/2025.1/bldg0000003");
     let weather = repo_root().join("tests/fixtures/resstock/2025.1/weather/G2500170_2018.csv");
-    let (differential_xml, differential_csv) = no_space_heating_differential_inputs();
+    let (differential_xml, differential_csv) = no_space_heating_differential_inputs(dir.path());
 
     let run = |name: &str, hpxml: &str, schedule: &PathBuf| {
         let config = dwelling_config(
+            dir.path(),
             name,
             hpxml,
             Some(schedule.clone()),
@@ -196,9 +200,11 @@ fn no_space_heating_stops_heating_only() {
 /// and HVAC are not.
 #[test]
 fn vacancy_zeroes_the_occupant_loads() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let fixture = repo_root().join("tests/fixtures/resstock/2025.1/bldg0527060");
     let weather = repo_root().join("tests/fixtures/resstock/2025.1/weather/G5300330_2018.csv");
     let config = dwelling_config(
+        dir.path(),
         "vacant",
         &std::fs::read_to_string(fixture.join("home.xml")).expect("reads"),
         None,
@@ -293,21 +299,24 @@ fn vacancy_zeroes_the_occupant_loads() {
 }
 
 /// A built `base-pv.xml` dwelling with a test-made one-day `Power
-/// Outage` period: PV generates, HVAC and lighting are 0, the water
-/// heater's setpoint is 2 C on the flagged steps (the element never
-/// fires into a warm tank through the period), and the same run without
-/// the period fires the element.
+/// Outage` period: PV generates, HVAC and lighting are 0, and the water
+/// heater's element never fires into a warm tank through the period.
 #[test]
 fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let root = repo_root();
     let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
         .expect("base-pv.xml reads");
-    let period = "  <SoftwareInfo>\n    <extension>\n      <UnavailablePeriods>\n        <UnavailablePeriod>\n          <ColumnName>Power Outage</ColumnName>\n          <BeginMonth>6</BeginMonth>\n          <BeginDayOfMonth>2</BeginDayOfMonth>\n          <BeginHourOfDay>0</BeginHourOfDay>\n          <EndMonth>6</EndMonth>\n          <EndDayOfMonth>3</EndDayOfMonth>\n          <EndHourOfDay>24</EndHourOfDay>\n        </UnavailablePeriod>\n      </UnavailablePeriods>\n";
-    let outaged = xml.replacen("  <SoftwareInfo>\n    <extension>\n", period, 1);
+    let outaged = xml.replacen(
+        "  <SoftwareInfo>\n    <extension>\n",
+        power_outage_period_snippet(),
+        1,
+    );
     assert!(outaged.contains("Power Outage"), "the made period is in");
 
     let run = |name: &str, hpxml: &str| {
         let config = dwelling_config(
+            dir.path(),
             name,
             hpxml,
             Some(root.join("data/examples/BEopt_example_schedule.csv")),
@@ -362,7 +371,6 @@ fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
     };
 
     let (pv_kw, hvac_thermal, lighting_kw, wh_element_kw) = run("outage", &outaged);
-    let (_, _, _, plain_wh_element) = run("plain", &xml);
 
     // PV generates on the flagged steps (a June Denver day): the outage
     // is the end-use convention, not a bus state.
@@ -387,7 +395,6 @@ fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
             "step {i}: the freeze-protection setpoint holds"
         );
     }
-    let _ = plain_wh_element; // the freeze proof is the unit test's (below)
 }
 
 /// A built `base-appliances-dehumidifier.xml` dwelling with a test-made
@@ -397,16 +404,21 @@ fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
 /// step.
 #[test]
 fn power_outage_stops_the_dehumidifier() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let root = repo_root();
     let xml = std::fs::read_to_string(
         root.join("tests/fixtures/hpxml/ochre_samples/base-appliances-dehumidifier.xml"),
     )
     .expect("base-appliances-dehumidifier.xml reads");
-    let period = "  <SoftwareInfo>\n    <extension>\n      <UnavailablePeriods>\n        <UnavailablePeriod>\n          <ColumnName>Power Outage</ColumnName>\n          <BeginMonth>6</BeginMonth>\n          <BeginDayOfMonth>2</BeginDayOfMonth>\n          <BeginHourOfDay>0</BeginHourOfDay>\n          <EndMonth>6</EndMonth>\n          <EndDayOfMonth>3</EndDayOfMonth>\n          <EndHourOfDay>24</EndHourOfDay>\n        </UnavailablePeriod>\n      </UnavailablePeriods>\n";
-    let outaged = xml.replacen("  <SoftwareInfo>\n    <extension>\n", period, 1);
+    let outaged = xml.replacen(
+        "  <SoftwareInfo>\n    <extension>\n",
+        power_outage_period_snippet(),
+        1,
+    );
     assert!(outaged.contains("Power Outage"), "the made period is in");
 
     let config = dwelling_config(
+        dir.path(),
         "outage-dehum",
         &outaged,
         Some(root.join("data/examples/BEopt_example_schedule.csv")),
@@ -455,5 +467,135 @@ fn power_outage_stops_the_dehumidifier() {
     // Not one flagged step draws power: the outage stops the unit.
     for (step, p) in power.iter().enumerate().skip(96).take(192) {
         assert_eq!(*p, 0.0, "step {step}: the outage stops the dehumidifier");
+    }
+}
+
+/// The unavailable state is computed at the schedule's own resolution and
+/// published on every step: the fixture's hourly schedule at a 900 s step
+/// holds each source row for four sub-steps, so the state changes on the
+/// step the source row changes (06-02 00:00, step 96), never inside a
+/// row.
+#[test]
+fn upsampled_schedule_publishes_the_source_rows_state_on_every_sub_step() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = repo_root();
+    let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
+        .expect("base-pv.xml reads");
+    let outaged = xml.replacen(
+        "  <SoftwareInfo>\n    <extension>\n",
+        power_outage_period_snippet(),
+        1,
+    );
+    assert!(outaged.contains("Power Outage"), "the made period is in");
+    let config = dwelling_config(
+        dir.path(),
+        "outage-flags",
+        &outaged,
+        Some(root.join("data/examples/BEopt_example_schedule.csv")),
+        root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        "2023-06-01T00:00:00-07:00",
+        3 * 86400,
+        900,
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("builds");
+    // 288 steps: 06-01 (steps 0..96) is available; 06-02 and 06-03
+    // (96..288) are flagged. The BEopt schedule is hourly, so each of its
+    // rows stands for four 900 s sub-steps.
+    for step in 0..288 {
+        dwelling.step().expect("steps");
+        assert_eq!(
+            dwelling.latest_env().unavailable_periods.power_outage,
+            step >= 96,
+            "step {step}: the source row's state must hold on every sub-step"
+        );
+    }
+}
+
+/// An hourly table stamped on the half hour materialises its 900 s
+/// expansion because a source row crosses a civil-hour boundary. The
+/// outage starts inside the 23:30 row, so steps 6 and 7 must be flagged
+/// even though that row's own timestamp is available. The four-row table
+/// then wraps without losing the row-to-flag alignment.
+#[test]
+fn materialized_upsample_preserves_period_flags_on_sub_steps_and_wrap() {
+    let root = repo_root();
+    let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
+        .expect("base-pv.xml reads");
+    let outaged = xml.replacen(
+        "  <SoftwareInfo>\n    <extension>\n",
+        power_outage_period_snippet(),
+        1,
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schedule = dir.path().join("unaligned.csv");
+    let template = std::fs::read_to_string(root.join("data/examples/BEopt_example_schedule.csv"))
+        .expect("the schedule template reads");
+    let mut unaligned = String::from("Time,");
+    unaligned.push_str(template.lines().next().expect("a header"));
+    unaligned.push('\n');
+    for (row, stamp) in template.lines().skip(1).take(4).zip([
+        "2023-06-01T22:30:00-07:00",
+        "2023-06-01T23:30:00-07:00",
+        "2023-06-02T00:30:00-07:00",
+        "2023-06-02T01:30:00-07:00",
+    ]) {
+        unaligned.push_str(stamp);
+        unaligned.push(',');
+        unaligned.push_str(row);
+        unaligned.push('\n');
+    }
+    std::fs::write(&schedule, unaligned).expect("write the unaligned schedule");
+    let config = dwelling_config(
+        dir.path(),
+        "unaligned-outage-flags",
+        &outaged,
+        Some(schedule),
+        root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        "2023-06-01T22:30:00-07:00",
+        5 * 3600,
+        900,
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("builds");
+    for step in 0..20 {
+        dwelling.step().expect("steps");
+        assert_eq!(
+            dwelling.latest_env().unavailable_periods.power_outage,
+            step % 16 >= 6,
+            "step {step}: the materialized row's own timestamp decides its flag"
+        );
+    }
+}
+
+/// A building that declares no unavailable periods publishes the default
+/// state on every step: the manager allocates no flag storage and no step
+/// carries a flag.
+#[test]
+fn no_periods_publish_the_default_state_on_every_step() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = repo_root();
+    let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
+        .expect("base-pv.xml reads");
+    assert!(
+        !xml.contains("UnavailablePeriod"),
+        "the fixture declares no periods"
+    );
+    let config = dwelling_config(
+        dir.path(),
+        "no-periods",
+        &xml,
+        Some(root.join("data/examples/BEopt_example_schedule.csv")),
+        root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        "2023-06-01T00:00:00-07:00",
+        86400,
+        900,
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("builds");
+    for step in 0..96 {
+        dwelling.step().expect("steps");
+        assert_eq!(
+            dwelling.latest_env().unavailable_periods,
+            hares_types::UnavailablePeriodState::default(),
+            "step {step}: a run with no periods publishes the default state"
+        );
     }
 }

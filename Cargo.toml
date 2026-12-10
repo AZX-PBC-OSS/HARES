@@ -73,8 +73,9 @@ chrono = "0.4"
 chrono-tz = "0.10"
 # Coordinate -> IANA timezone lookup (Natural Earth tz polygons). Used by the
 # site-location resolver to derive a civil UTC offset from lat/lon when neither
-# the HPXML nor the weather file supplies one.
-tzf-rs = "2.1"
+# the HPXML nor the weather file supplies one. Default features are off so the
+# unused `clap` CLI dependency stays out; `bundled` embeds the lite dataset.
+tzf-rs = { version = "2.3", default-features = false, features = ["bundled"] }
 quick-xml = "0.42"
 rand = "0.10"
 rand_chacha = "0.10"

@@ -91,11 +91,12 @@ pub struct ForcingRow {
 /// How many times this process computed the surface-independent forcing
 /// (the humidity ratio, wet bulb, enthalpy, day of year, solar position and
 /// mains temperature that depend only on the weather and the time grid).
-/// One increment per forcing table built (a handle resolves one table per
-/// grid key), or per step on the per-step path `FORCE_PER_STEP_FORCING`
-/// selects. The duplicate-computation probe the forcing tests read:
-/// dwellings over one parsed-weather handle and time grid must move it by
-/// one construction in total, not one step each.
+/// One increment per successful forcing-table build (a retained table serves
+/// every dwelling on its grid), or per step on the per-step path
+/// `FORCE_PER_STEP_FORCING` selects. The duplicate-computation counter the
+/// forcing tests read: dwellings over one parsed-weather handle and time grid
+/// must move it by one construction in total while the table remains live,
+/// not one step each.
 pub static FORCING_COMPUTATIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -104,9 +105,15 @@ pub static FORCING_COMPUTATIONS: std::sync::atomic::AtomicU64 =
 /// dwelling on the grid reads the same table concurrently during stepping,
 /// so the type is plain data (`Send + Sync`) and is never written after
 /// construction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ForcingTable {
     rows: Vec<ForcingRow>,
+}
+
+impl Clone for ForcingTable {
+    fn clone(&self) -> Self {
+        Self::from_rows(self.rows.clone())
+    }
 }
 
 impl Drop for ForcingTable {

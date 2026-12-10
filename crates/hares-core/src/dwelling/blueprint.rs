@@ -302,18 +302,13 @@ fn diversify_generated_schedule(
     inputs: ParsedInputs,
     settings: &DwellingSettings,
 ) -> Result<ParsedInputs, HaresError> {
-    let generation = hares_input::ScheduleGeneration {
-        start: settings.sim_config.start_time,
-        duration: settings.sim_config.duration,
-        interval: super::conversions::chrono_to_std_duration(settings.sim_config.time_res)?,
-    };
     let dwelling_key = hares_types::rng::dwelling_seed_scenario(
         settings.sim_config.master_seed,
         settings.sim_config.scenario_seed,
         settings.bldg_id,
     );
     inputs.diversify_generated_schedule(
-        generation,
+        settings.schedule_generation()?,
         dwelling_key,
         settings.sim_config.schedule_diversity.is_on(),
     )
@@ -458,11 +453,7 @@ impl DwellingBlueprintBuilder {
             defaults,
             settings,
         } = config;
-        let generation = hares_input::ScheduleGeneration {
-            start: settings.sim_config.start_time,
-            duration: settings.sim_config.duration,
-            interval: super::conversions::chrono_to_std_duration(settings.sim_config.time_res)?,
-        };
+        let generation = settings.schedule_generation()?;
         let inputs = ParsedInputs::parse(
             &hpxml,
             schedule.as_ref(),

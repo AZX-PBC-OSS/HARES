@@ -17,11 +17,19 @@
 //! else draw different streams.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 
 use arrow::array::{Array, Float64Array};
 use chrono::{DateTime, Duration, TimeZone};
-use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings, FORCING_COMPUTATIONS};
 use hares_fleet::{Fleet, FleetReport, SteppableFleet};
+
+/// The forcing counters are process-global, so every test in this binary that
+/// builds dwellings serialises: a counter delta is then not perturbed by a
+/// sibling test's construction under `cargo test`. nextest runs each test in
+/// its own process, where the lock is uncontended.
+static BUILD_EXCLUSIVITY: Mutex<()> = Mutex::new(());
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -68,6 +76,64 @@ fn cz5a_config(master_seed: u64, bldg_id: i64) -> DwellingConfig {
     }
 }
 
+/// A config whose site's UTC offset resolves through the coordinate lookup:
+/// the OCHRE base fixture declares coordinates but no `Site/TimeZone/UTCOffset`,
+/// and the ResStock CSV weather carries no embedded location, so the shared
+/// `tzf-rs` finder supplies the offset (America/Denver, MST). The start is the
+/// resolved offset's Jan 1 2018 midnight, the CSV's own actual year.
+fn coordinate_lookup_config(bldg_id: i64) -> DwellingConfig {
+    let root = project_root();
+    let mut config = DwellingConfig {
+        hpxml: hares_input::InputSource::Path(
+            root.join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+        ),
+        schedule: Some(hares_input::InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: hares_input::WeatherInput::Path(
+            root.join("tests/fixtures/resstock/2025.1/weather/G0900090_2018.csv"),
+        ),
+        defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            hares_input::SimulationConfig {
+                grid: Default::default(),
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time: DateTime::parse_from_rfc3339("2018-01-01T00:00:00-07:00")
+                    .expect("valid start time"),
+                duration: Duration::seconds(86_400),
+                time_res: Duration::seconds(900),
+                reports: Vec::new(),
+                diagnostics: false,
+                metrics: false,
+                output_chunk_size: 1024,
+                max_memory_rows: None,
+                setpoint_deadband_c: None,
+                master_seed: 42,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: Default::default(),
+                weather_year: hares_input::WeatherYear::Actual,
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            },
+            None,
+            bldg_id,
+            None,
+        ),
+    };
+    // The start's offset is the site's resolved offset, the way the fleet's
+    // own construction aligns a home's clock with its resolved site.
+    let offset = hares_core::dwelling::site_offset(&config).expect("the site offset resolves");
+    config.settings.sim_config.start_time = offset
+        .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
+        .single()
+        .expect("Jan 1 midnight is a valid local start");
+    config
+}
+
 /// A standalone dwelling's per-step series over its full horizon: the net
 /// electric power and the telemetry's per-equipment power and SOC
 /// channels, bitwise per step.
@@ -90,8 +156,7 @@ fn standalone_series(config: DwellingConfig) -> Vec<Vec<u64>> {
 }
 
 /// A fleet's per-home per-step series over its full horizon.
-fn fleet_series(configs: Vec<DwellingConfig>) -> Vec<Vec<Vec<u64>>> {
-    let n_threads = 2;
+fn fleet_series(configs: Vec<DwellingConfig>, n_threads: usize) -> Vec<Vec<Vec<u64>>> {
     let (mut fleet, build_errors) =
         SteppableFleet::from_configs(configs, n_threads).expect("the fleet builds");
     assert!(
@@ -119,24 +184,89 @@ fn fleet_series(configs: Vec<DwellingConfig>) -> Vec<Vec<Vec<u64>>> {
 }
 
 /// Under the fleet, each home's series is bitwise the standalone run's
-/// series with the same master seed and building id.
+/// series with the same master seed and building id, at every thread count:
+/// the parallel construction must not reorder, re-seed or share a home's
+/// streams relative to the serial build.
 #[test]
 fn fleet_stepping_propagates_the_master_seed_bitwise() {
-    let fleet = fleet_series(vec![cz5a_config(42, 1), cz5a_config(42, 2)]);
+    let _exclusive = BUILD_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let standalone_1 = standalone_series(cz5a_config(42, 1));
     let standalone_2 = standalone_series(cz5a_config(42, 2));
 
-    assert_eq!(
-        fleet[0], standalone_1,
-        "fleet home 1's stochastic series must be bitwise the standalone \
-         run's: a difference is a stream the fleet's stepping re-seeded, \
-         shared or advanced differently"
+    for n_threads in [0usize, 1, 2] {
+        let fleet = fleet_series(vec![cz5a_config(42, 1), cz5a_config(42, 2)], n_threads);
+        assert_eq!(
+            fleet[0], standalone_1,
+            "fleet home 1's stochastic series must be bitwise the standalone \
+             run's at n_threads={n_threads}: a difference is a stream the \
+             fleet's construction or stepping re-seeded, shared or advanced \
+             differently"
+        );
+        assert_eq!(
+            fleet[1], standalone_2,
+            "fleet home 2's stochastic series must be bitwise the standalone \
+             run's at n_threads={n_threads}"
+        );
+    }
+}
+
+/// A multi-home fleet over a site whose UTC offset resolves through the
+/// coordinate lookup builds bitwise-identically at every thread count, and its
+/// homes share one forcing build: the three homes over one weather file and one
+/// grid move `FORCING_COMPUTATIONS` by one per fleet, not one per home, so the
+/// parallel construction does not redundantly rebuild the shared forcing table.
+#[test]
+fn coordinate_lookup_fleet_construction_is_bitwise_stable_and_shares_forcing() {
+    let _exclusive = BUILD_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The premise: this fixture pair resolves its UTC offset through the
+    // coordinate lookup, not a declared offset (the same resolution each
+    // dwelling's site read performs).
+    let building = hares_input::parse_hpxml(
+        &project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+    )
+    .expect("the base HPXML parses");
+    let weather = hares_input::parse_weather(
+        project_root().join("tests/fixtures/resstock/2025.1/weather/G0900090_2018.csv"),
+    )
+    .expect("the ResStock weather parses");
+    let location = hares_input::resolve_site_location(
+        &building.site,
+        &weather.meta,
+        &hares_input::SiteLocationOverride::default(),
     );
     assert_eq!(
-        fleet[1], standalone_2,
-        "fleet home 2's stochastic series must be bitwise the standalone \
-         run's"
+        location.utc_offset_source,
+        hares_input::FieldSource::TimezoneLookup,
+        "the fixture pair must exercise the coordinate lookup, not a declared offset"
     );
+
+    let homes = 3i64;
+    let configs: Vec<DwellingConfig> = (1..=homes).map(coordinate_lookup_config).collect();
+
+    let before = FORCING_COMPUTATIONS.load(Ordering::Relaxed);
+    let series: Vec<Vec<Vec<Vec<u64>>>> = [0usize, 1, 2]
+        .into_iter()
+        .map(|n_threads| fleet_series(configs.clone(), n_threads))
+        .collect();
+    let after = FORCING_COMPUTATIONS.load(Ordering::Relaxed);
+
+    assert_eq!(
+        after - before,
+        3,
+        "each fleet build must compute the one shared forcing table once, \
+         not once per home"
+    );
+    for (n_threads, fleet) in [0usize, 1, 2].into_iter().zip(&series) {
+        assert_eq!(
+            fleet, &series[0],
+            "the coordinate-lookup fleet's per-home series must be bitwise \
+             identical at n_threads={n_threads}"
+        );
+    }
 }
 
 /// The streaming fleet entry point preserves the standalone home's seeded
@@ -144,6 +274,9 @@ fn fleet_stepping_propagates_the_master_seed_bitwise() {
 /// power values, bitwise.
 #[test]
 fn fleet_simulate_matches_standalone_stochastic_power_bitwise() {
+    let _exclusive = BUILD_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut config = cz5a_config(42, 1);
     let fixture = project_root().join("tests/fixtures/resstock/2025.1/bldg0019694");
     config.hpxml = hares_input::InputSource::Path(fixture.join("home.xml"));
@@ -213,11 +346,13 @@ fn fleet_simulate_matches_standalone_stochastic_power_bitwise() {
 /// derivation to every home.
 #[test]
 fn the_master_seed_and_the_building_id_mix_in_the_streams() {
-    let fleet = fleet_series(vec![
-        cz5a_config(42, 1),
-        cz5a_config(42, 2),
-        cz5a_config(43, 1),
-    ]);
+    let _exclusive = BUILD_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fleet = fleet_series(
+        vec![cz5a_config(42, 1), cz5a_config(42, 2), cz5a_config(43, 1)],
+        2,
+    );
     assert_ne!(
         fleet[0], fleet[1],
         "two homes identical but for their building id must draw different \

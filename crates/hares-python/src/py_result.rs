@@ -55,24 +55,53 @@ fn record_dict<'py>(py: Python<'py>, record: &RustInputRecord) -> PyResult<Bound
 /// One finished run's result: the reports' delivered outputs, the metrics,
 /// the health totals, the warning record and the provenance.
 #[pyclass(frozen, name = "RunResult")]
+#[derive(Clone)]
 pub struct PyRunResult {
     pub(crate) inner: Arc<RustRunResult>,
     /// The run's catalogue: the dwelling's own, read at the finalisation
     /// (the run never changes it).
     pub(crate) catalogue: Arc<hares_output::Catalogue>,
+    /// One rechunk cache per report, in `reports` order. The run owns
+    /// them, so every `reports` access hands the same cache to each
+    /// `ReportResult`: the report's batches concatenate at most once
+    /// however many times the run is read. A calibration run allocates
+    /// its caches once per period and clones these handles into every
+    /// `results` access.
+    rechunked: Vec<Arc<OnceLock<RecordBatch>>>,
+}
+
+impl PyRunResult {
+    /// Wraps a finished run, allocating one rechunk cache per report.
+    /// The single production constructor: every run surface builds
+    /// through it, so the caches live with the run and its report handles,
+    /// and no access re-concatenates a report it already rechunked.
+    pub(crate) fn new(inner: Arc<RustRunResult>, catalogue: Arc<hares_output::Catalogue>) -> Self {
+        let rechunked = inner
+            .reports
+            .iter()
+            .map(|_| Arc::new(OnceLock::new()))
+            .collect();
+        Self {
+            inner,
+            catalogue,
+            rechunked,
+        }
+    }
 }
 
 #[pymethods]
 impl PyRunResult {
-    /// One result per configured report, in `reports` order.
+    /// One result per configured report, in `reports` order, each
+    /// sharing the run's rechunk cache for that report.
     #[getter]
     fn reports(&self) -> Vec<PyReportResult> {
         self.inner
             .reports
             .iter()
-            .map(|report| PyReportResult {
+            .zip(&self.rechunked)
+            .map(|(report, rechunked)| PyReportResult {
                 inner: report.clone(),
-                rechunked: OnceLock::new(),
+                rechunked: Arc::clone(rechunked),
             })
             .collect()
     }
@@ -159,10 +188,11 @@ impl PyRunResult {
 #[pyclass(frozen, name = "ReportResult")]
 pub struct PyReportResult {
     inner: RustReportResult,
-    /// The report's batches concatenated once, on the first
-    /// `rechunk=True` export: every later export shares that batch's
-    /// buffers and copies nothing.
-    rechunked: OnceLock<RecordBatch>,
+    /// The run's shared cache for this report's concatenated batch,
+    /// filled on the first `rechunk=True` export: every later export,
+    /// through any `reports` access, shares that batch's buffers and
+    /// copies nothing.
+    rechunked: Arc<OnceLock<RecordBatch>>,
 }
 
 #[pymethods]
@@ -734,10 +764,7 @@ pub fn replay(py: Python<'_>, dir: &str, defaults: Option<&str>) -> PyResult<PyR
     let mut dwelling = replay.build().map_err(to_py_err)?;
     let result = dwelling.simulate().map_err(to_py_err)?;
     let catalogue = dwelling.catalogue();
-    Ok(PyRunResult {
-        inner: result,
-        catalogue,
-    })
+    Ok(PyRunResult::new(result, catalogue))
 }
 
 /// The run's provenance: what produced it.
@@ -930,7 +957,7 @@ mod tests {
     use hares_core::DwellingSettings;
     use hares_input::{DefaultsSource, InputSource, WeatherInput};
     use std::path::PathBuf;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     use arrow::record_batch::RecordBatch;
     use hares_core::{Dwelling, DwellingConfig, SimulationEngine};
@@ -998,7 +1025,7 @@ mod tests {
                 py,
                 PyReportResult {
                     inner: report,
-                    rechunked: OnceLock::new(),
+                    rechunked: Arc::new(OnceLock::new()),
                 },
             )
             .expect("the wrapper constructs");
@@ -1044,7 +1071,7 @@ mod tests {
                 py,
                 PyReportResult {
                     inner: report,
-                    rechunked: OnceLock::new(),
+                    rechunked: Arc::new(OnceLock::new()),
                 },
             )
             .expect("the wrapper constructs");
@@ -1082,7 +1109,6 @@ mod tests {
     fn rechunk_false_keeps_batch_boundaries_rust() {
         use arrow::array::{Float64Array, TimestampMillisecondArray};
         use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-        use std::sync::Arc;
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(
@@ -1127,7 +1153,7 @@ mod tests {
                 py,
                 PyReportResult {
                     inner: report,
-                    rechunked: OnceLock::new(),
+                    rechunked: Arc::new(OnceLock::new()),
                 },
             )
             .expect("the wrapper constructs");

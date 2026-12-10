@@ -1,4 +1,4 @@
-//! The schedule resample's memory, counted by the I-08 allocation-accounting
+//! The schedule resample's memory, counted by the allocation-accounting
 //! counters.
 //!
 //! This test binary installs the workspace's shared counting allocator (a
@@ -14,16 +14,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::DateTime;
+use hares_core::{EnvironmentInitOptions, EnvironmentManager};
 use hares_input::{
-    ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin, parse_schedule_csv,
+    ColumnAggregation, DataPeriod, NaturalVentilation, RecordLabel, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, UnavailableKind, UnavailablePeriod, WeatherMeta, WeatherTimeSeries,
+    parse_schedule_csv,
 };
+use hares_types::UnavailablePeriodState;
 use hares_types::alloc_count::{CountingAllocator, thread_alloc_bytes, thread_allocations};
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
-/// The 15-minute, 16-column ResStock schedule the fleet fixtures ship: the
-/// shape the review's resample-memory finding cites.
+/// The 15-minute, 16-column ResStock schedule the fleet fixtures ship and
+/// resamples per dwelling.
 fn resstock_schedule() -> ScheduleTimeSeries {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/resstock/2025.1/bldg0000006/in.schedules.csv");
@@ -216,4 +220,97 @@ fn a_stamp_unaligned_to_its_own_step_still_expands() {
     assert_eq!(resampled.timestamps.len(), 48 * 4);
     assert_eq!(resampled.source_step_secs, 900);
     assert_zero_order_hold(&source, &resampled, 900);
+}
+
+/// One day of 1-minute weather, already at the manager's step so the
+/// allocation comparison does not include a weather resample.
+fn minute_weather() -> WeatherTimeSeries {
+    let rows = 24 * 60;
+    WeatherTimeSeries {
+        meta: WeatherMeta {
+            location: "Test".to_string(),
+            latitude: 40.0,
+            longitude: -105.0,
+            timezone_offset_h: -7.0,
+            elevation_m: 1600.0,
+            wf_allows_leap_years: true,
+            source_step_secs: 60,
+            record_label: RecordLabel::IntervalEnd,
+            data_period: DataPeriod::complete_year(),
+            has_embedded_location: true,
+            station_wmo: None,
+        },
+        design_conditions: None,
+        stamps: Vec::new(),
+        dry_bulb_c: vec![20.0; rows],
+        dew_point_c: vec![10.0; rows],
+        rel_humidity_pct: vec![50.0; rows],
+        pressure_kpa: vec![101.325; rows],
+        ghi_w_m2: vec![0.0; rows],
+        dni_w_m2: vec![0.0; rows],
+        dhi_w_m2: vec![0.0; rows],
+        wind_speed_m_s: vec![1.0; rows],
+        wind_dir_deg: vec![180.0; rows],
+        opaque_sky_cover: vec![0.0; rows],
+        horizontal_infrared_w_m2: vec![250.0; rows],
+        sky_temp_c: vec![0.0; rows],
+        ground_temp_c: vec![10.0; rows],
+        liquid_precip_m: vec![0.0; rows],
+        surface_albedo: None,
+    }
+}
+
+/// The real manager's per-dwelling flag storage stays at the schedule's
+/// source resolution. Two otherwise identical constructions differ only
+/// by one unavailable period, and both managers stay live, so their net
+/// allocation difference isolates the flags from the shared setup. A
+/// per-step expansion over the 15x resample costs far more than this pin.
+#[test]
+fn unavailable_flags_hold_the_source_resolution_not_the_step_resolution() {
+    let source = resstock_schedule();
+    let weather = minute_weather();
+    let start = DateTime::parse_from_rfc3339("2018-01-01T00:00:00-07:00").expect("start");
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base.xml");
+    let plain_building = hares_input::parse_hpxml(&fixture).expect("the base HPXML parses");
+    let mut period_building = plain_building.clone();
+    period_building.unavailable_periods = vec![UnavailablePeriod {
+        kind: UnavailableKind::Vacancy,
+        begin_month: 1,
+        begin_day: 1,
+        begin_hour: 0,
+        end_month: 1,
+        end_day: 2,
+        end_hour: 0,
+        natural_ventilation: NaturalVentilation::RegularSchedule,
+    }];
+    let manager = |building| {
+        EnvironmentManager::new_with_options(
+            weather.clone(),
+            source.clone(),
+            building,
+            std::time::Duration::from_secs(60),
+            start,
+            EnvironmentInitOptions {
+                horizon_steps: Some(1),
+                ..EnvironmentInitOptions::default()
+            },
+        )
+        .expect("the manager builds")
+    };
+
+    let (plain_bytes, _, _plain_manager) = measured(|| manager(&plain_building));
+    let (period_bytes, _, _period_manager) = measured(|| manager(&period_building));
+    let flag_bytes = period_bytes - plain_bytes;
+    let source_flag_bytes =
+        source.timestamps.len() as i64 * std::mem::size_of::<UnavailablePeriodState>() as i64;
+    println!(
+        "manager unavailable flags: {flag_bytes} bytes; source rows: ~{source_flag_bytes} bytes"
+    );
+    assert!(flag_bytes > 0, "the declared period allocates its flags");
+    assert!(
+        flag_bytes < 2 * source_flag_bytes,
+        "the manager must retain source-row flags, not the 15x per-step expansion: \
+         measured {flag_bytes} bytes against ~{source_flag_bytes} source-row bytes"
+    );
 }
