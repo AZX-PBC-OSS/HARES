@@ -665,8 +665,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   unmatched-filter warnings) was one short. `fleet_mixed_offset` was
   re-captured for its garage-roof warning text alone (one `reason` cell per
   run; per-home energy, peak power and the aggregate's numeric columns are
-  bitwise unchanged); the other manifests are bitwise identical in the
-  default and DST comparisons.
+  bitwise unchanged); the ten untouched manifests are bitwise identical in
+  the default and DST comparisons.
 
 - The envelope construction table's fail-open lookups are typed and
   auditable: a boundary whose construction, finish or insulation filter

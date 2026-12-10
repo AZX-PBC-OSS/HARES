@@ -3842,13 +3842,14 @@ pub(super) fn parse_value_with_units(
 ) -> Result<Option<f64>, HpxmlError> {
     let Some(node) = node else { return Ok(None) };
     let Some(value) = node.text_as_f64() else {
-        // A present power element with unparseable or non-finite text fails
-        // closed instead of silently falling back to autosizing. The other
-        // kinds keep their existing treat-as-absent behaviour.
-        return if matches!(kind, ValueKind::Power) {
-            Err(malformed_power_error(node))
-        } else {
-            Ok(None)
+        // Present power and R-value elements with unparseable or non-finite
+        // text fail closed instead of silently falling back to autosizing or
+        // a default construction. The other kinds keep their existing
+        // treat-as-absent behaviour.
+        return match kind {
+            ValueKind::Power => Err(malformed_power_error(node)),
+            ValueKind::RValue => Err(malformed_r_value_error(node)),
+            _ => Ok(None),
         };
     };
     let units = units_attr(node);
@@ -3910,6 +3911,17 @@ fn malformed_power_error(node: &XmlNode) -> HpxmlError {
     HpxmlError::Parse(
         format!(
             "power element '{}' has malformed or non-finite value '{}'",
+            node.name,
+            node.text.trim()
+        )
+        .into(),
+    )
+}
+
+fn malformed_r_value_error(node: &XmlNode) -> HpxmlError {
+    HpxmlError::Parse(
+        format!(
+            "R-value element '{}' has malformed or non-finite value '{}'",
             node.name,
             node.text.trim()
         )
@@ -7831,6 +7843,22 @@ mod tests {
             assert!(
                 matches!(err, HpxmlError::Parse(_)),
                 "overflow for {value} {unit:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nominal_r_value_rejects_malformed_and_non_finite_text() {
+        for text in ["abc", "", "NaN", "inf", "-inf"] {
+            let xml = SAMPLE_XML.replace(
+                "<NominalRValue>19</NominalRValue>",
+                &format!("<NominalRValue>{text}</NominalRValue>"),
+            );
+            let err = parse_building(&xml)
+                .expect_err("a declared R-value must not become absent when its text is invalid");
+            assert!(
+                err.to_string().contains("NominalRValue") && err.to_string().contains(text),
+                "the error must name the element and its invalid text {text:?}: {err}"
             );
         }
     }

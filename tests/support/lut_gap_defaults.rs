@@ -15,7 +15,15 @@
 //! Included with `#[path]` by the fleet crate's tests and the regression
 //! harness; it depends only on `std` and `tempfile`.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+
+thread_local! {
+    /// The per-thread overlay cache. Unlike a process static, a thread-local
+    /// guard is dropped when its thread exits, so cached test overlays do not
+    /// accumulate in the system temporary directory across nextest processes.
+    static OVERLAY: RefCell<Option<tempfile::TempDir>> = const { RefCell::new(None) };
+}
 
 /// The two `Envelope Boundary Types.csv` rows that close the gaps, each
 /// copying the `Boundary Type` of the row the relaxed lookup chose.
@@ -28,9 +36,9 @@ const CLOSED_GAP_BOUNDARY_ROWS: &str = concat!(
 
 /// Mirrors `repo` into a fresh temp directory, appending the two closed-gap
 /// rows to its `Envelope Boundary Types.csv`; every other file is a symlink
-/// into `repo` (a copy off unix). The temp directory is kept for the process,
-/// so a caller resolves the overlay once.
-pub fn closed_gap_defaults(repo: &Path) -> PathBuf {
+/// into `repo` (a copy off unix). The caller retains the returned guard for
+/// as long as the overlay is in use, so its directory is removed on drop.
+pub fn closed_gap_defaults(repo: &Path) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("the overlay temp dir");
     for entry in std::fs::read_dir(repo).expect("the defaults tree reads") {
         let entry = entry.expect("an entry");
@@ -53,7 +61,19 @@ pub fn closed_gap_defaults(repo: &Path) -> PathBuf {
             link_or_copy(&entry.path(), &envelope.join(&name));
         }
     }
-    dir.keep()
+    dir
+}
+
+/// The cached overlay path for callers whose configuration stores only paths.
+/// The guard remains in thread-local storage and is dropped with that thread.
+pub fn closed_gap_defaults_path(repo: &Path) -> PathBuf {
+    OVERLAY.with(|overlay| {
+        let mut overlay = overlay.borrow_mut();
+        overlay
+            .get_or_insert_with(|| closed_gap_defaults(repo))
+            .path()
+            .to_path_buf()
+    })
 }
 
 #[cfg(unix)]
@@ -81,6 +101,45 @@ fn copy_entry(source: &Path, target: &Path) {
 
 #[cfg(test)]
 mod tests {
+    fn minimal_overlay_source() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("the overlay source temp dir");
+        let envelope = repo.path().join("envelope");
+        std::fs::create_dir(&envelope).expect("the overlay source envelope directory");
+        std::fs::write(
+            envelope.join("Envelope Boundary Types.csv"),
+            "Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,Assembly R Value\n",
+        )
+        .expect("the overlay source construction table");
+        repo
+    }
+
+    #[test]
+    fn overlay_directory_is_removed_with_its_guard() {
+        let repo = minimal_overlay_source();
+        let overlay = super::closed_gap_defaults(repo.path());
+        let path = overlay.path().to_path_buf();
+        assert!(path.exists(), "the live overlay directory exists");
+
+        drop(overlay);
+
+        assert!(!path.exists(), "dropping the guard removes the overlay");
+    }
+
+    #[test]
+    fn cached_overlay_directory_is_removed_when_its_thread_exits() {
+        let repo = minimal_overlay_source();
+        let (path, existed) = std::thread::spawn(move || {
+            let path = super::closed_gap_defaults_path(repo.path());
+            let existed = path.exists();
+            (path, existed)
+        })
+        .join()
+        .expect("the overlay-caching thread finishes");
+
+        assert!(existed, "the overlay exists while its thread owns it");
+        assert!(!path.exists(), "thread exit removes the cached overlay");
+    }
+
     #[test]
     fn defaults_overlay_copies_nested_directories_without_symlinks() {
         let source = tempfile::tempdir().expect("the source temp dir");

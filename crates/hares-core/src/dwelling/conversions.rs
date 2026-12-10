@@ -629,6 +629,22 @@ fn resolve_boundary_lut_layers(
 )> {
     use hares_envelope::PrecomputedRCLayer;
 
+    let r_value = bd.assembly_r_value_m2_k_w.or_else(|| {
+        let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
+        if sum > 0.0 { Some(sum) } else { None }
+    });
+    // Validate before name-miss fallbacks: an unknown or unresolved name must
+    // not turn a non-finite declaration into a relaxed fallback resistance.
+    if let Some(value) = r_value.filter(|value| !value.is_finite()) {
+        let err = EnvelopeLookupError::InvalidRValue {
+            boundary_name: boundary_name.unwrap_or("<unresolved>").to_string(),
+            value,
+        };
+        return Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}': {err}"
+        )));
+    }
+
     let Some(boundary_name) = boundary_name else {
         if policy == LutFilterPolicy::FailClosed {
             return Err(HaresError::Dwelling(format!(
@@ -663,10 +679,6 @@ fn resolve_boundary_lut_layers(
             )));
         }
     }
-    let r_value = bd.assembly_r_value_m2_k_w.or_else(|| {
-        let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
-        if sum > 0.0 { Some(sum) } else { None }
-    });
     match lut.lookup_with_policy(
         boundary_name,
         bd.construction_type.as_deref(),
@@ -8847,6 +8859,36 @@ mod tests {
                 matches!(&err, HaresError::Dwelling(message) if message.contains("invalid-r-1")),
                 "the error must name the boundary: {err}"
             );
+        }
+    }
+
+    /// A non-finite R-value remains fatal when the construction name cannot
+    /// supply the lookup that would otherwise validate it.
+    #[cfg(unix)]
+    #[test]
+    fn non_finite_r_value_fails_closed_before_name_fallbacks() {
+        let (_guard, store) = lut_store("Test Wall,TypeA,,,,1.0\n", "Test Wall,TypeA,1.0,10.0\n");
+        let mut unknown = lut_wall("invalid-unknown-r", Some("No Such Wall"));
+        unknown.assembly_r_value_m2_k_w = Some(f64::NAN);
+        let mut unresolved = lut_wall("invalid-unresolved-r", None);
+        unresolved.boundary_type = BoundaryType::Other("custom".to_string());
+        unresolved.exterior_zone = Some(ZoneType::Ground);
+        unresolved.assembly_r_value_m2_k_w = Some(f64::NAN);
+
+        for boundary in [unknown, unresolved] {
+            for policy in [
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+                hares_input::LutFilterPolicy::FailClosed,
+            ] {
+                let boundary_id = boundary.id.clone();
+                let err = convert_single(boundary.clone(), &store, policy)
+                    .expect_err("a non-finite R-value must fail before any name fallback");
+                assert!(
+                    matches!(&err, HaresError::Dwelling(message)
+                        if message.contains(&boundary_id) && message.contains("non-finite assembly R-value")),
+                    "the error must name the boundary and invalid R-value: {err}"
+                );
+            }
         }
     }
 

@@ -2671,7 +2671,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+    use std::sync::{Condvar, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration as StdDuration, Instant};
 
@@ -2847,14 +2847,8 @@ mod tests {
     /// Equipment whose schedule source is missing (no schedule column, no
     /// HPXML fractions) resolves its default profile there instead of erring.
     fn repo_defaults_path() -> PathBuf {
-        static OVERLAY: OnceLock<PathBuf> = OnceLock::new();
-        OVERLAY
-            .get_or_init(|| {
-                let repo =
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
-                lut_gap_defaults::closed_gap_defaults(&repo)
-            })
-            .clone()
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+        lut_gap_defaults::closed_gap_defaults_path(&repo)
     }
 
     fn simulation_config(csv_path: PathBuf) -> SimulationConfig {

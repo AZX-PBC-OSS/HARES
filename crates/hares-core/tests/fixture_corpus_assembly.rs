@@ -317,7 +317,7 @@ fn closed_gap_overlay_assembles_the_relaxed_fallbacks_own_layers() {
     );
 
     let overlay_dir = lut_gap_defaults::closed_gap_defaults(&repo_defaults);
-    let overlay = DefaultsStore::load(&overlay_dir).expect("the overlay defaults tree loads");
+    let overlay = DefaultsStore::load(overlay_dir.path()).expect("the overlay defaults tree loads");
     let closed = convert_building_boundaries(
         &building,
         zones,

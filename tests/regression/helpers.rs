@@ -20,7 +20,6 @@ mod fixture_start;
 use fixture_start::fixture_start;
 #[path = "../support/lut_gap_defaults.rs"]
 mod lut_gap_defaults;
-use std::sync::OnceLock;
 
 fn csv_path(output_dir: &Path, bldg_id: i64) -> PathBuf {
     output_dir.join(format!("dwelling-{bldg_id}.csv"))
@@ -38,14 +37,8 @@ fn examples_dir() -> PathBuf {
 /// whose schedule source is missing (no schedule column, no HPXML fractions)
 /// resolves its default profile there instead of erring.
 fn repo_defaults_path() -> PathBuf {
-    static OVERLAY: OnceLock<PathBuf> = OnceLock::new();
-    OVERLAY
-        .get_or_init(|| {
-            let repo =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
-            lut_gap_defaults::closed_gap_defaults(&repo)
-        })
-        .clone()
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+    lut_gap_defaults::closed_gap_defaults_path(&repo)
 }
 
 pub fn ochre_hpxml_path() -> PathBuf {
