@@ -1,13 +1,67 @@
 """Test multi-segment simulation with equipment swapping."""
 
+import os
+import subprocess
+import sys
 from datetime import datetime
 
 import polars as pl
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+from conftest import HARES_DEFAULTS, HPXML, PYTHON_SRC, SCHEDULE, WEATHER
+from offline_guard import child_environment
 
 from hares import ASHPCooler, ASHPHeater, Battery, DwellingBlueprint, EndUse
 from hares.simulation_plan import SimulationPlan
+
+# Import isolation is only observable in a fresh interpreter: this pytest
+# process imports polars itself, so a child interpreter runs the check and
+# fails loudly if any polars module lands in sys.modules.
+_NO_POLARS_CHECK = (
+    "loaded = [m for m in sys.modules if m == 'polars' or m.startswith('polars.')]\n"
+    "assert not loaded, f'polars modules loaded: {loaded}'\n"
+    "print('ok')\n"
+)
+
+
+def _run_python(script: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``script`` as a guarded Python child with ``python/`` importable."""
+    environment = {**os.environ, **child_environment()}
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [str(PYTHON_SRC), environment["PYTHONPATH"]]
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=environment,
+        check=False,
+    )
+
+
+def test_import_hares_does_not_import_polars():
+    proc = _run_python("import sys\nimport hares\n" + _NO_POLARS_CHECK)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_empty_plan_validation_does_not_import_polars():
+    """The polars import sits inside run() after the empty-segments guard,
+    so validating an empty plan never loads polars."""
+    script = (
+        "import sys\n"
+        "from hares.simulation_plan import SimulationPlan\n"
+        "plan = SimulationPlan(*sys.argv[1:4], defaults=sys.argv[4])\n"
+        "failed = False\n"
+        "try:\n"
+        "    plan.run()\n"
+        "except ValueError:\n"
+        "    failed = True\n"
+        "assert failed, 'run() with no segments did not raise ValueError'\n"
+        + _NO_POLARS_CHECK
+    )
+    proc = _run_python(script, HPXML, SCHEDULE, WEATHER, str(HARES_DEFAULTS))
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok"
 
 
 def test_simulation_plan_single_segment():

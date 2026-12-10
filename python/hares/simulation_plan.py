@@ -6,11 +6,12 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
-
-import polars as pl
+from typing import TYPE_CHECKING, Any
 
 from hares._hares import Dwelling, DwellingBlueprint, SimulationConfig
+
+if TYPE_CHECKING:
+    import polars as pl
 
 
 def _noop(_bp: DwellingBlueprint) -> None:
@@ -100,6 +101,11 @@ class SimulationPlan:
     def run(self) -> pl.DataFrame:
         if not self.segments:
             raise ValueError("SimulationPlan has no segments")
+
+        # Imported here, after the guard, so `import hares` and empty-plan
+        # validation never pay Polars' import cost; every frame operation
+        # below needs it.
+        import polars as pl
 
         all_frames: list[pl.DataFrame] = []
         checkpoint = None
