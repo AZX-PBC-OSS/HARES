@@ -154,6 +154,7 @@ impl TelemetrySlotCache {
     /// mismatch the cache re-resolves `key` against the current schema and
     /// caches both the new generation and the result, so a permanently
     /// absent key costs one lookup and then nothing.
+    #[inline]
     #[must_use]
     pub fn get(&mut self, telemetry: &Telemetry, key: &str) -> Option<f64> {
         if self.schema_id != telemetry.schema.id {
@@ -463,6 +464,7 @@ impl Telemetry {
     /// [`Self::set_or_register`]) with the real key name, so the rejection
     /// path latches and logs exactly as it always did. Never panics on a
     /// stale or foreign slot.
+    #[inline]
     #[must_use]
     pub fn set_slot(&mut self, slot: TelemetrySlot, value: f64) -> bool {
         if slot.schema_id != self.schema.id || slot.index >= self.values.len() || !value.is_finite()
@@ -481,6 +483,7 @@ impl Telemetry {
     /// the write a bounds-checked store with no key hashing; on a cache miss,
     /// a stale generation, or a non-finite value the write routes through
     /// the keyed path and the cache is refreshed.
+    #[inline]
     pub fn set_cached(&mut self, cache: &mut TelemetrySlotCache, key: &str, value: f64) {
         if cache.schema_id != self.schema.id {
             cache.schema_id = self.schema.id;
@@ -507,21 +510,20 @@ impl Telemetry {
     /// non-finite, so the caller can format the real key and route through
     /// [`Self::set_cached`] or [`Self::set`]. This is the steady-state
     /// finite-hit path that skips key formatting and hashing entirely.
+    #[inline]
     #[must_use]
     pub fn try_set_cached(&mut self, cache: &TelemetrySlotCache, value: f64) -> bool {
-        if cache.schema_id != self.schema.id {
+        if cache.schema_id != self.schema.id || !value.is_finite() {
             return false;
         }
-        match cache.slot {
-            Some(index) => self.set_slot(
-                TelemetrySlot {
-                    schema_id: cache.schema_id,
-                    index,
-                },
-                value,
-            ),
-            None => false,
-        }
+        let Some(index) = cache.slot else {
+            return false;
+        };
+        let Some(slot) = self.values.get_mut(index) else {
+            return false;
+        };
+        *slot = value;
+        true
     }
 
     /// Withdraws a channel's value for the current step: `get` reports
