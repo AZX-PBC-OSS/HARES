@@ -11,11 +11,8 @@ from typing import Any
 from unittest import mock
 
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
-
-# The local pyarrow.parquet stub does not expose ParquetFile; import the
-# defining module directly.
-from pyarrow.parquet.core import ParquetFile
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -608,7 +605,7 @@ def _corrupt_parquet_columns(
     reader that decodes a corrupted chunk raises a Parquet error; a reader
     that projects around the column or prunes the row group does not.
     """
-    with ParquetFile(path) as pf:
+    with pq.ParquetFile(path) as pf:
         names = list(pf.schema_arrow.names)
         rgs = list(range(pf.metadata.num_row_groups)) if row_groups is None else row_groups
         spans: list[tuple[int, int]] = []
@@ -690,6 +687,22 @@ class TestResStockMetadataLazyRead:
         with pytest.raises(ValueError, match="sample-weight") as excinfo:
             _lookup_sample_weight(meta, 1)
         assert "bldg_id" in str(excinfo.value)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+        with pytest.raises(ValueError, match="sample-weight") as excinfo:
+            fetch_resstock_fleet(meta, bldg_ids=[1], cache_dir=tmp_path)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_missing_weight_column_is_reported_before_missing_id_column(self, tmp_path: Path):
+        """A parquet omitting both weight and ID columns reports the missing
+        weight column first, matching the schema resolution order."""
+        from hares.data.resstock import _lookup_sample_weight, fetch_resstock_fleet
+
+        meta = tmp_path / "no_weight_no_id.parquet"
+        pl.DataFrame({"in.state": ["CO", "TX"], "label": ["a", "b"]}).write_parquet(meta)
+
+        with pytest.raises(ValueError, match="sample-weight") as excinfo:
+            _lookup_sample_weight(meta, 1)
         assert excinfo.type.__name__ == "ResStockMetadataError"
 
         with pytest.raises(ValueError, match="sample-weight") as excinfo:

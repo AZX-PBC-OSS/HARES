@@ -1235,6 +1235,8 @@ def fetch_resstock_fleet(
                 f"{metadata_path}"
             )
 
+    del id_df
+
     # Stage 2 pushes the filter and requested-id predicates into the Parquet
     # reader and projects only the ID and weight columns, pruning row groups
     # whose statistics cannot match and never reading the rest of the table.
