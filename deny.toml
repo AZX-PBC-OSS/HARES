@@ -69,8 +69,9 @@ allow = [
 ]
 # tzf-dist ships the Natural Earth timezone polygon data under the Open
 # Database License (ODbL-1.0), which is copyleft for the data rather than
-# the code. hares-input's tzf-rs coordinate lookup enables the default
-# `bundled` feature, which embeds the lite database in shipped artifacts.
+# the code. hares-input's tzf-rs coordinate lookup enables tzf-rs's
+# `bundled` feature explicitly (its default features are off, to drop the
+# unused `clap` CLI), which embeds the lite database in shipped artifacts.
 # This deliberately admits that dataset for this crate alone; no other
 # crate may ship ODbL data. REVISIT TRIGGER: a tzf-dist release that
 # relicenses the data (e.g. to CC0), or a replacement lookup that removes
