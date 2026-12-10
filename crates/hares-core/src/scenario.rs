@@ -1240,4 +1240,129 @@ mod tests {
             "the perturbed sample's resolved multiplier must flip with it"
         );
     }
+
+    /// A scenario `usage_multiplier` override reaches the stepped draw, not
+    /// only `resolved_parameters()`: base.xml's two plug loads ("MELs" and
+    /// "TV") read their per-step fraction from the schedule's
+    /// `plug_loads_other` and `plug_loads_tv` columns, and a sampled
+    /// multiplier of 2.0 must scale each load's stepped electric power by
+    /// exactly that factor against a control dwelling whose loads resolve at
+    /// 1.0. The resolved-parameter round-trips beside this test prove the
+    /// sampled value lands in the config; this one proves it lands in the
+    /// power the engine actually draws.
+    #[test]
+    fn a_scenario_multiplier_override_scales_csv_backed_plug_load_power() {
+        let spec = ScenarioSpec {
+            name: "plug-load-multiplier".to_string(),
+            parameters: ["MELs", "TV"]
+                .iter()
+                .map(|load| hares_types::ScenarioParameter {
+                    name: format!("{}_multiplier", load.to_ascii_lowercase()),
+                    unit: ScenarioUnit::Fraction,
+                    target: hares_types::ScenarioTarget::Override {
+                        equipment: (*load).to_string(),
+                        field: "usage_multiplier".to_string(),
+                    },
+                    distribution: hares_types::ScenarioDistribution::Discrete {
+                        values: vec![2.0],
+                        weights: vec![1.0],
+                    },
+                    correlation: None,
+                })
+                .collect(),
+        };
+        let sample = spec.sample(42, 1, 7).expect("the sample draws");
+
+        let config_for = |settings: DwellingSettings| DwellingConfig {
+            hpxml: hares_input::InputSource::Path(
+                project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+            ),
+            // This schedule carries `plug_loads_other` and `plug_loads_tv`, so
+            // the fixture's MELs and TV loads resolve to those CSV columns
+            // rather than to a default profile.
+            schedule: Some(hares_input::InputSource::Path(
+                project_root().join("data/examples/bldg0112631_schedule.csv"),
+            )),
+            weather: hares_input::WeatherInput::Path(
+                project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+            ),
+            defaults: hares_input::DefaultsSource::directory(
+                project_root().join("python/hares/defaults"),
+            ),
+            settings,
+        };
+        let electric_w = |dwelling: &Dwelling, load: &str| -> f64 {
+            let output = dwelling
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == load)
+                .unwrap_or_else(|| panic!("the dwelling resolves its {load} load"))
+                .core_output();
+            match output.flows.electric_w {
+                Some(hares_types::ElectricPower::Consumption(watts)) => watts,
+                other => panic!(
+                    "the {load} load must publish an electric consumption in watts, got {other:?}"
+                ),
+            }
+        };
+
+        let mut control = Dwelling::from_config(config_for(DwellingSettings::new(
+            test_sim_config(),
+            None,
+            7,
+            None,
+        )))
+        .expect("the control dwelling builds");
+        // The CSV-backed premise: the fixture's schedule carries the
+        // `plug_loads_other` and `plug_loads_tv` columns the resolver maps to
+        // the MELs and TV loads, so both loads resolve to a CSV column rather
+        // than to a default profile. The schedule is the resampled one the
+        // blueprint froze before injection appended its derived columns.
+        {
+            let schedule = control.blueprint().resampled_schedule();
+            for column in ["plug_loads_other", "plug_loads_tv"] {
+                assert!(
+                    schedule.column_index.contains_key(column),
+                    "the fixture schedule must carry the '{column}' column for the load to \
+                     resolve its fraction from the CSV"
+                );
+            }
+        }
+        for load in ["MELs", "TV"] {
+            let equipment = control
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == load)
+                .unwrap_or_else(|| panic!("the control dwelling resolves its {load} load"));
+            assert!(
+                matches!(
+                    equipment.expected_mean_power_w(),
+                    Some(hares_equipment::ExpectedMeanPower::ScheduleColumn { .. })
+                ),
+                "the control {load} load must resolve to a schedule column, not a profile fallback"
+            );
+        }
+        control.step().expect("the control dwelling steps");
+
+        let mut settings = DwellingSettings::new(test_sim_config(), None, 7, None);
+        apply_sample(&sample, &mut settings).expect("the multiplier sample applies");
+        let mut scaled =
+            Dwelling::from_config(config_for(settings)).expect("the scaled dwelling builds");
+        scaled.step().expect("the scaled dwelling steps");
+
+        for load in ["MELs", "TV"] {
+            let control_w = electric_w(&control, load);
+            assert!(
+                control_w > 0.0,
+                "the control {load} load must draw power for the scaled comparison to mean \
+                 anything; got {control_w} W"
+            );
+            let scaled_w = electric_w(&scaled, load);
+            assert!(
+                (scaled_w - 2.0 * control_w).abs() <= 1e-9 * control_w,
+                "the sampled multiplier 2.0 must scale the {load} stepped power by exactly \
+                 that factor: {scaled_w} W against the control's {control_w} W"
+            );
+        }
+    }
 }

@@ -714,9 +714,14 @@ fn parse_avg_water_draw_and_bedrooms(
     };
 
     // Usage multiplier from the WaterHeating extension (OCHRE: WaterFixturesUsageMultiplier).
-    // A present value is validated fail-closed; a malformed, non-finite or
-    // negative multiplier is an InvalidField rather than a silent 1.0.
-    let usage_multiplier = match details.path(&[&SYSTEMS, &WATER_HEATING, &EXTENSION]) {
+    // Read the standard Systems parent and the direct BuildingDetails form the
+    // resolver already accepts. A present value is validated fail-closed; a
+    // malformed, non-finite or negative multiplier is an InvalidField rather
+    // than a silent 1.0.
+    let usage_multiplier = match details
+        .path(&[&SYSTEMS, &WATER_HEATING, &EXTENSION])
+        .or_else(|| details.path(&[&WATER_HEATING, &EXTENSION]))
+    {
         Some(ext) => match ext.child(&WATER_FIXTURES_USAGE_MULTIPLIER) {
             Some(node) => parse_usage_multiplier(
                 node,
@@ -3618,6 +3623,34 @@ mod tests {
                 other => panic!("expected InvalidField, got {other:?}"),
             }
         }
+    }
+
+    /// The resolver also accepts `WaterHeating` directly under
+    /// `BuildingDetails`; moving the standard-path lookup must not silently
+    /// drop that form's previously honored multiplier.
+    #[test]
+    fn direct_water_heating_usage_multiplier_still_scales_the_draw() {
+        let parse_draw = |value: &str| {
+            let details = parse_xml_document(&format!(
+                "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+                 <WaterHeating><extension>\
+                 <WaterFixturesUsageMultiplier>{value}</WaterFixturesUsageMultiplier>\
+                 </extension></WaterHeating></BuildingDetails>"
+            ))
+            .expect("xml");
+            parse_avg_water_draw_and_bedrooms(&details, None)
+                .map(|(draw, _)| draw.expect("the draw is computed"))
+                .expect("the direct WaterHeating multiplier resolves")
+        };
+
+        let baseline = parse_draw("1.0");
+        let scaled = parse_draw("1.5");
+        assert!(
+            (scaled - baseline * 1.5).abs() <= 1e-12 * baseline,
+            "the direct WaterHeating multiplier must keep scaling the draw: \
+             baseline={baseline}, scaled={scaled}"
+        );
     }
 
     /// A UA calculation failure fails the water heater's resolution naming
