@@ -9,7 +9,7 @@ use hares_physics::infiltration::{
 };
 #[cfg(feature = "observe")]
 use hares_physics::infiltration::{compute_natural_ventilation_cw, wind_incidence_angle_deg};
-use hares_types::{EnvironmentState, HaresError, ScheduleSource, ZoneId};
+use hares_types::{BoundaryPolicy, EnvironmentState, HaresError, ScheduleSource, ZoneId};
 
 use super::H_FG_J_PER_KG;
 use super::config::{InfiltrationMethod, ThermalSolverConfig};
@@ -81,6 +81,23 @@ pub(crate) struct InfiltrationCoupling {
     pub natural_ventilation_wind_angle_deg: f64,
 }
 
+/// The forced ventilation flow the solve reads this step: the config's
+/// schedule column value when one is declared, `None` when the constants
+/// govern. An error (a missing schedule payload, a corrupt value) is returned
+/// to the caller, which treats it as a cache miss so the solve's own air
+/// density screen keeps its error order.
+pub(crate) fn selected_scheduled_flow_m3_s(
+    config: &ThermalSolverConfig,
+    env: &EnvironmentState,
+) -> Result<Option<f64>, HaresError> {
+    match config.ventilation.flow_schedule_col {
+        Some(col) => {
+            ScheduleSource::schedule_column_value(env, col, BoundaryPolicy::Wrap).map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
 /// Computes infiltration and ventilation coupling terms and accumulates latent loads
 /// into `latent_out` (which the caller has already cleared).
 ///
@@ -88,16 +105,18 @@ pub(crate) struct InfiltrationCoupling {
 /// true and the config carries non-zero duct leakage flows, the conditioned-zone
 /// infiltration rate is adjusted per ASHRAE 152 §9.3.
 ///
-/// Returns per-zone `InfiltrationCoupling` structs for semi-implicit treatment.
-/// The air density screen is unconditional: non-finite density from bad weather
-/// pressure or temperature is a typed error in every build profile.
+/// Returns per-zone `InfiltrationCoupling` structs for semi-implicit treatment
+/// and the validated air density `rho` (kg_da/m³) the screen approved, so a
+/// caller that reports the density does not recompute it. The air density
+/// screen is unconditional: non-finite density from bad weather pressure or
+/// temperature is a typed error in every build profile.
 pub(crate) fn apply_infiltration_and_ventilation(
     config: &ThermalSolverConfig,
     env: &EnvironmentState,
     hvac_active: bool,
     latent_out: &mut HashMap<ZoneId, f64>,
     couplings: &mut Vec<InfiltrationCoupling>,
-) -> Result<(), HaresError> {
+) -> Result<f64, HaresError> {
     couplings.clear();
     let p_pa = env.weather.pressure_pa();
     let t_out = env.weather.outdoor_temp_c;
@@ -111,14 +130,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
     // declared schedule column's value for this step's schedule row is the
     // indoor zone's forced ventilation flow (m³/s). `None` when the config
     // declares no column: the constants govern.
-    let scheduled_flow_m3_s = match config.ventilation.flow_schedule_col {
-        Some(col) => Some(ScheduleSource::schedule_column_value(
-            env,
-            col,
-            hares_types::BoundaryPolicy::Wrap,
-        )?),
-        None => None,
-    };
+    let scheduled_flow_m3_s = selected_scheduled_flow_m3_s(config, env)?;
 
     for zone in &env.zones {
         // Look up per-zone infiltration; default to zero ACH if not configured.
@@ -356,7 +368,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
         });
         *latent_out.entry(zone.id).or_insert(0.0) += q_latent;
     }
-    Ok(())
+    Ok(rho)
 }
 
 #[cfg(test)]
@@ -370,7 +382,9 @@ mod tests {
         WeatherState, ZoneId, ZoneState,
     };
 
-    use super::{InfiltrationCoupling, apply_infiltration_and_ventilation};
+    use super::{
+        InfiltrationCoupling, apply_infiltration_and_ventilation, selected_scheduled_flow_m3_s,
+    };
     use crate::thermal_solver::config::{InfiltrationMethod, ThermalSolverConfig};
 
     fn make_env(t_out_c: f64, wind_m_s: f64, zone_temp_c: f64, volume_m3: f64) -> EnvironmentState {
@@ -990,8 +1004,9 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, false, &mut latent, &mut couplings)
-            .unwrap();
+        let rho =
+            apply_infiltration_and_ventilation(&config, &env, false, &mut latent, &mut couplings)
+                .unwrap();
 
         let q_latent = latent.get(&ZoneId(1)).copied().unwrap_or(0.0);
         assert!(
@@ -1000,9 +1015,14 @@ mod tests {
         );
 
         // First-principles check: q_latent = rho * Q * H_FG * (w_out - w_in)
-        let rho = moist_air_density_kg_m3(p_pa, t_out, w_outdoor);
+        let expected_rho = moist_air_density_kg_m3(p_pa, t_out, w_outdoor);
+        assert_eq!(
+            rho.to_bits(),
+            expected_rho.to_bits(),
+            "the solve must return the exact density used for its mass flows"
+        );
         let q_flow = ach * volume_m3 / 3600.0;
-        let m_dot = rho * q_flow;
+        let m_dot = expected_rho * q_flow;
         let expected = m_dot * H_FG_J_PER_KG * (w_outdoor - w_indoor);
         assert!(
             (q_latent - expected).abs() / expected < 0.01,
@@ -1323,5 +1343,18 @@ mod tests {
         );
         env.unavailable_periods.natural_ventilation = None;
         assert!(flow(&env) == available, "regular schedule leaves the flow");
+    }
+
+    #[test]
+    fn selected_scheduled_flow_reports_read_errors() {
+        let config = ThermalSolverConfig::new(ZoneId(1));
+        let env = make_env(5.0, 3.0, 21.0, 300.0);
+        assert_eq!(selected_scheduled_flow_m3_s(&config, &env).unwrap(), None);
+
+        let mut declared = config.clone();
+        declared.ventilation.flow_schedule_col = Some(0);
+        // No schedule payload: the read errors, and the error is returned for
+        // the caller to treat as a miss.
+        assert!(selected_scheduled_flow_m3_s(&declared, &env).is_err());
     }
 }

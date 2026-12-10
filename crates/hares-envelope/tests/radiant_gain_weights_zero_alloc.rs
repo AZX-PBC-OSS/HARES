@@ -430,6 +430,57 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
     .unwrap()
 }
 
+/// A two-zone `ThermalSolver` with a ground B-matrix column, per-zone
+/// infiltration, and balanced mechanical ventilation: every step exercises
+/// the ground-temperature registry, the airflow solve's cache, and the
+/// HRV/ERV recovery/flow setters the dwelling writes each step.
+fn make_ground_airflow_solver(env: &EnvironmentState) -> ThermalSolver {
+    let mut wiring = step_wiring();
+    // A ground column (input 2, the wall-1 surface column): the witness only
+    // needs the per-step Kusuda write to run.
+    wiring.ground_temp_input_indices = vec![2];
+    wiring.ground_temp_input_depths_m = vec![0.5];
+
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZoneId(1),
+        window_properties: HashMap::new(),
+        window_zone_ids: HashMap::new(),
+        window_ids_sorted: Vec::new(),
+        exterior_surfaces: vec![],
+        interior_lwr_zones: vec![two_surface_lwr_zone()],
+        infiltration: vec![
+            (ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 }),
+            (ZoneId(2), InfiltrationMethod::Ach { ach: 0.3 }),
+        ],
+        ventilation_flow_m3_s: 0.05,
+        ventilation: MechanicalVentilationParams {
+            balanced: true,
+            sensible_recovery_efficiency: 0.7,
+            latent_recovery_efficiency: 0.5,
+            ..MechanicalVentilationParams::default()
+        },
+        natural_ventilation: None,
+        supply_duct_leakage_m3_s: 0.0,
+        return_duct_leakage_m3_s: 0.0,
+        interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
+        interior_solar_zones: Vec::new(),
+        boundary_diagnostics: Vec::new(),
+        film_coefficient_model: FilmCoefficientModel::default(),
+        interior_convection_injections: Vec::new(),
+        ideal_capacity_degraded_threshold: 3,
+    };
+
+    ThermalSolver::new(
+        step_model(),
+        wiring,
+        config,
+        60.0,
+        env,
+        env.zones[0].temperature_c,
+    )
+    .unwrap()
+}
+
 /// One step of the dwelling's sequence: `prepare_inputs`, then
 /// `solve_ideal_capacity_for_target` for every target of every zone with a
 /// sensible input, then `integrate`.
@@ -624,5 +675,87 @@ fn daytime_solar_and_longwave_step_allocation_free() {
         resolve_allocs, 0,
         "the daytime ThermalSolver::resolve allocated {resolve_allocs} times \
          over 100 calls; expected zero."
+    );
+}
+
+/// The ground-temperature registry and the airflow cache allocate nothing in
+/// steady state, across both their hit and miss paths, with the HRV/ERV
+/// setters written every step as the dwelling does.
+#[test]
+fn ground_and_airflow_caches_allocate_nothing_in_steady_state() {
+    let mut env = make_env(20.0, 0.0);
+    // A non-zero amplitude makes a day-of-year move change the ground
+    // temperatures, so the registry's recompute path is exercised.
+    env.weather.ground_t_amplitude_c = 8.0;
+    let mut solver = make_ground_airflow_solver(&env);
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    let sensible_zones: Vec<ZoneId> = solver
+        .wiring()
+        .zone_sensible_input_indices
+        .keys()
+        .copied()
+        .collect();
+    let ports = PortSlots {
+        thermal: vec![ThermalAccumulator {
+            zone: ZoneId(1),
+            sensible_gain_w: 50.0,
+            radiant_gain_w: 100.0,
+            latent_gain_w: 0.0,
+            shortwave_gain_w: 0.0,
+            sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
+            radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
+        }],
+        ..Default::default()
+    };
+
+    // Warm-up: grows the one-time cache buffers (the identity zone snapshot,
+    // the latent map's table, the coupling vecs).
+    run_dwelling_step(&mut solver, &sensible_zones, &ports, &env, &mut out);
+
+    // The fixture must actually drive the guarded paths, not just run a step
+    // that happens to allocate nothing.
+    let gains = solver.component_gains();
+    assert!(
+        gains.total_airflow_m3_s > 0.0,
+        "the fixture must drive the airflow solve, got {} m3/s",
+        gains.total_airflow_m3_s
+    );
+    assert!(
+        gains.air_density_kg_m3 > 0.0,
+        "the fixture must report the airflow solve's density, got {}",
+        gains.air_density_kg_m3
+    );
+    assert!(
+        gains.driving_ground_temp_c != 0.0,
+        "the fixture must drive the ground-temperature registry, got {}",
+        gains.driving_ground_temp_c
+    );
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    for step in 0..100 {
+        // Step 3c: the equipment writes the effective recovery/flow every
+        // step; unchanged values must not allocate or void the cache.
+        solver.set_ventilation_recovery(0.7, 0.5).unwrap();
+        solver.set_ventilation_flow(0.05).unwrap();
+        // Move the ground weather every ten steps: the registry recomputes
+        // (its miss path) and then serves ten steps from the cache (hit path).
+        env.weather.day_of_year = 1.0 + (step / 10) as f64;
+        run_dwelling_step(&mut solver, &sensible_zones, &ports, &env, &mut out);
+        // The dwelling commits the zone temperatures and humidity ratios.
+        // Alternating one humidity ratio guarantees that the next step's
+        // prepare build misses and its integrate build hits, even after the
+        // temperatures reach a fixed point.
+        env.zones[0].temperature_c = out.zone_temperatures_c[0].1;
+        env.zones[1].temperature_c = out.zone_temperatures_c[1].1;
+        env.zones[0].humidity_ratio = 0.008 + 0.0001 * (step % 2) as f64;
+    }
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    let step_allocs = after - before;
+    assert_eq!(
+        step_allocs, 0,
+        "the per-step sequence with ground and airflow caches active (both \
+         hit and miss paths, with per-step HRV/ERV setter writes) allocated \
+         {step_allocs} times over 100 steps after the first; expected zero."
     );
 }

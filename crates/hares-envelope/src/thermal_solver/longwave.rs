@@ -491,6 +491,11 @@ impl ThermalSolver {
         env: &EnvironmentState,
     ) {
         self.lwr_by_zone_buf.clear();
+        // The Kusuda registry is refreshed once per build by
+        // `apply_outdoor_inputs`; refresh here too so a direct caller (a test,
+        // the debug breakdown path) reads current temperatures. The weather
+        // check makes a repeat refresh a no-op.
+        self.ground_temp_cache.refresh(env);
         for (zone_idx, zone_cfg) in self.config.interior_lwr_zones.iter().enumerate() {
             if zone_cfg.surfaces.len() < 2 {
                 continue;
@@ -549,14 +554,7 @@ impl ThermalSolver {
                     match dt {
                         super::config::DrivingTemp::Outdoor => env.weather.outdoor_temp_c,
                         super::config::DrivingTemp::Ground { depth_m } => {
-                            hares_physics::ground::kusuda_achenbach_temp(
-                                depth_m,
-                                env.weather.day_of_year,
-                                env.weather.ground_t_mean_c,
-                                env.weather.ground_t_amplitude_c,
-                                env.weather.ground_phase_day,
-                                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
-                            )
+                            self.ground_temp_cache.temp_at(depth_m)
                         }
                     }
                 } else if s.state_index < self.x.len() {

@@ -324,6 +324,12 @@ impl ThermalSolver {
         // capture evaluated: the next build re-evaluates the environment
         // half fresh.
         self.env_cache_valid = false;
+        // A restored solver recomputes its first airflow solve rather than
+        // trust a capture from the pre-restore run. The ground-temperature
+        // cache is keyed on the weather parameters alone and needs no
+        // invalidation: a restore does not change them, and a later step's
+        // refresh recomputes when they do.
+        self.airflow_cache.invalidate();
         self.active_flow_model = snap.active_flow_model;
         self.x.copy_from_slice(&snap.x);
         self.last_u.copy_from_slice(&snap.last_u);

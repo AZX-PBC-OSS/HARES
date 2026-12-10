@@ -824,9 +824,10 @@ impl ThermalSolver {
     /// The build adopts the prepare phase's captured environment half when
     /// the reuse check passes (one unchanged environment and thermal state
     /// since the capture): the environment passes re-run only on a miss.
-    /// The post-dispatch port passes and the HVAC-dependent airflow terms
-    /// always run fresh here, exactly once per step: the capture never
-    /// substitutes for them.
+    /// The post-dispatch port passes always run fresh here. The airflow solve
+    /// has its own bitwise cache, keyed on the post-dispatch HVAC state and its
+    /// other runtime-mutable inputs, so unchanged inputs restore its result
+    /// without discarding any port contribution.
     pub(super) fn integrate_inner(
         &mut self,
         ports: &PortSlots,
