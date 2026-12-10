@@ -167,6 +167,7 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap(),
@@ -1150,6 +1151,7 @@ fn two_speed_ac_config() -> EquipmentConfig {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap()

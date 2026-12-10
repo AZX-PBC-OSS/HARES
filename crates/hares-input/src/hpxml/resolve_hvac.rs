@@ -1394,6 +1394,7 @@ fn try_build_central_ac_config(
         charge_defect_ratio: params.get("charge_defect_ratio").and_then(Value::as_f64),
         min_oat_compressor_cooling_c: None,
         economizer: None,
+        curves: None,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Air Conditioner".to_string(), cfg)
@@ -1496,6 +1497,7 @@ fn try_build_room_ac_config(
         crankcase_heater_threshold_c: None,
         crankcase_capacity_curve_coeffs: None,
         min_oat_compressor_cooling_c: None,
+        curves: None,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Room AC".to_string(), cfg)
@@ -1721,6 +1723,7 @@ fn try_build_heat_pump_heater_config(
             borehole_pipe_conductivity_w_per_m_k: params
                 .get("borehole_pipe_conductivity_w_per_m_k")
                 .and_then(Value::as_f64),
+            curves: None,
         },
         hp_lockout_temp_c: params.get("hp_lockout_temp_c").and_then(Value::as_f64),
         er_lockout_temp_c: params.get("er_lockout_temp_c").and_then(Value::as_f64),
@@ -1961,6 +1964,7 @@ fn try_build_heat_pump_cooler_config(
             borehole_pipe_conductivity_w_per_m_k: params
                 .get("borehole_pipe_conductivity_w_per_m_k")
                 .and_then(Value::as_f64),
+            curves: None,
         },
         stage_shrs: extract_stage_values(params, "shr"),
         // Crankcase heater: power (W) from HPXML extension, stored in W:

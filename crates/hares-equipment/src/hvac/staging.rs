@@ -397,20 +397,25 @@ impl HvacEquipment {
             1.0 - cd * (1.0 - plr)
         };
 
-        if plf_raw < self.config.plf_min {
+        // The bounds are `[plf_min, plf_max]` (OCHRE `min(max(plf_ratio, min_plf),
+        // max_plf)`): a resolved PLF curve may legitimately fall below the
+        // stage's part-load ratio. A typed curve set may declare per-stage
+        // bounds; otherwise the scalar bounds apply. Callers clamp the derived
+        // runtime fraction to `[0, 1]`.
+        let (plf_min, plf_max) = match &self.config.stage_plf_bounds {
+            Some(bounds) if !bounds.is_empty() => bounds[stage_index.min(bounds.len() - 1)],
+            _ => (self.config.plf_min, self.config.plf_max),
+        };
+        if plf_raw < plf_min {
             tracing::debug!(
                 plf_raw,
                 plr,
                 stage_index,
-                plf_min = self.config.plf_min,
+                plf_min,
                 "PLF curve returned value < plf_min; clamping to plf_min"
             );
         }
-        // The bounds are `[plf_min, plf_max]` (OCHRE `min(max(plf_ratio, min_plf),
-        // max_plf)`): a resolved PLF curve may legitimately fall below the
-        // stage's part-load ratio. Callers clamp the derived runtime fraction
-        // to `[0, 1]`.
-        let plf = plf_raw.clamp(self.config.plf_min, self.config.plf_max);
+        let plf = plf_raw.clamp(plf_min, plf_max);
         self.runtime.plf_state = plf;
         plf
     }

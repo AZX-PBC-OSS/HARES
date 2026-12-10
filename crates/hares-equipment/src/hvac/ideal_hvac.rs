@@ -579,13 +579,13 @@ impl Equipment for IdealHvac {
             "biquadratic_x1_min",
             "biquadratic_x1_max",
             BiquadraticCurveSet::DEFAULT_X1_BOUNDS,
-        );
+        )?;
         self.curves.x2_bounds = load_bounds_pair(
             config,
             "biquadratic_x2_min",
             "biquadratic_x2_max",
             BiquadraticCurveSet::DEFAULT_X2_BOUNDS,
-        );
+        )?;
 
         // Compute fan_power_ratio per OCHRE: fan_power_max / (capacity_max * eir_max).
         let max_capacity = self.rated_capacity_w.max(self.cooling_capacity_w);
@@ -4480,5 +4480,31 @@ mod tests {
             EndUse::HVAC_COOLING,
             "the end use must follow the delivered capacity's sign, not the stale FSM mode"
         );
+    }
+
+    /// Inverted and `NaN` flat curve bounds fail closed at init rather than
+    /// panicking inside `f64::clamp`.
+    #[test]
+    fn inverted_and_nan_curve_bounds_fail_closed() {
+        for (label, min, max) in [
+            ("inverted", 30.0, 10.0),
+            ("nan min", f64::NAN, 30.0),
+            ("nan max", 10.0, f64::NAN),
+        ] {
+            let mut cfg = config("IH");
+            cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+            cfg.test_extras_mut()
+                .insert("biquadratic_x1_min".into(), min.into());
+            cfg.test_extras_mut()
+                .insert("biquadratic_x1_max".into(), max.into());
+            let mut eq = IdealHvac::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(20.0, 60, 0))
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                err.to_string().contains("biquadratic_x1_min"),
+                "{label}: {err}"
+            );
+        }
     }
 }

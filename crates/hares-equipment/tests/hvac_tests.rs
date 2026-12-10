@@ -683,6 +683,7 @@ fn hvac_port_contributions_are_correct_sign() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -3777,6 +3778,7 @@ fn update_mode_cooling_transition() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -3904,6 +3906,7 @@ fn ac_core_output_carries_cop() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -4032,6 +4035,7 @@ fn speed_staging_keys_present_in_telemetry() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -4128,6 +4132,7 @@ fn single_speed_duty_cycle_equals_part_load_ratio() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -4216,6 +4221,7 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -4574,6 +4580,7 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();
@@ -4645,6 +4652,7 @@ fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap()
@@ -5184,6 +5192,7 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap();

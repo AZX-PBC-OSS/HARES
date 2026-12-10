@@ -7,6 +7,7 @@ pub mod boiler;
 pub(super) mod coil_physics;
 pub mod cooling_config;
 pub(super) mod core_config;
+pub mod curve_config;
 pub(super) mod default_curves;
 pub mod dehumidifier;
 pub(super) mod dehumidifier_defaults;
@@ -27,6 +28,10 @@ pub(super) mod staging;
 pub(super) mod thermostat;
 
 pub use cooling_config::{CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig};
+pub use curve_config::{
+    HvacCurveBoundsConfig, HvacCurveRatingPointConfig, HvacCurveSetConfig,
+    HvacStageCurveBoundsConfig, HvacStageCurvesConfig,
+};
 pub use equivalent_battery::EquivalentBatteryModel;
 pub use heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
 pub use heat_pump_config::{

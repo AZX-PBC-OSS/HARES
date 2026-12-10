@@ -10357,6 +10357,43 @@ mod tests {
              the warm-up's stochastic state leaking into production",
         );
     }
+
+    /// A heat-pump heater's flattened `curves` field reaches its inner HVAC
+    /// core: the temperature curves, bounds, and per-stage FF bounds apply.
+    #[test]
+    fn heater_common_curves_reach_the_inner_hvac_core() {
+        let mut typed = heater_typed_config();
+        typed.common.curves = Some(crate::HvacCurveSetConfig {
+            stages: vec![crate::HvacStageCurvesConfig {
+                capacity_ft: Some([2.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                eir_ft: Some([0.5, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                bounds: Some(crate::HvacStageCurveBoundsConfig {
+                    ff_min: Some(0.6),
+                    ff_max: Some(1.2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            bounds: Some(crate::HvacCurveBoundsConfig {
+                x1_min_c: Some(16.0),
+                x1_max_c: Some(26.0),
+                ..Default::default()
+            }),
+            rated_point: None,
+        });
+        let cfg = EquipmentConfig::from_typed(
+            "curves_heater".to_string(),
+            "ASHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env(18.0, 5.0, 0.004)).unwrap();
+        assert_eq!(eq.core.hvac.config.biquadratic_coeffs[0][0], 2.0);
+        assert_eq!(eq.core.hvac.config.biquadratic_coeffs[1][0], 0.5);
+        assert_eq!(eq.core.hvac.config.biquadratic_x1_bounds, (16.0, 26.0));
+        assert_eq!(eq.core.hvac.config.stage_ff_bounds, Some(vec![(0.6, 1.2)]));
+    }
 }
 
 #[cfg(test)]

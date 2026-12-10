@@ -165,6 +165,12 @@ pub struct CentralAirConditionerConfig {
     /// economizer surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub economizer: Option<crate::hvac::oa_damper::EconomizerConfig>,
+    /// Typed performance-curve set: temperature, flow-fraction and part-load
+    /// curves plus their declared bounds and rated anchor. Mutually exclusive
+    /// with the legacy coefficient strings above; the init refuses a config
+    /// that declares both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<super::curve_config::HvacCurveSetConfig>,
 }
 
 impl EquipmentTypedConfig for CentralAirConditionerConfig {
@@ -463,6 +469,11 @@ pub struct RoomAcConfig {
     /// and oil foaming. EnergyPlus `DXCoils.cc:731`: `minOATCompDXCooling = -25.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_oat_compressor_cooling_c: Option<f64>,
+    /// Typed performance-curve set. `RoomAcConfig` carries none of the legacy
+    /// coefficient strings, so no legacy conflict is possible; the field is
+    /// present for a uniform DX surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<super::curve_config::HvacCurveSetConfig>,
 }
 
 impl EquipmentTypedConfig for RoomAcConfig {
@@ -723,7 +734,7 @@ impl DehumidifierConfig {
 /// The the central air conditioner's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for CentralAirConditionerConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -1020,14 +1031,30 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "curves",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the typed performance-curve set: per-stage temperature, \
+                         flow-fraction and part-load curves with their bounds and \
+                         rated anchor",
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // `curves` is an `Option<HvacCurveSetConfig>` whose null default probes
+        // as `Number`; the schema must publish the object the override merge
+        // accepts.
+        crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        schemas
     }
 }
 
 /// The the room AC's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for RoomAcConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -1194,7 +1221,23 @@ impl hares_types::DescribeFields for RoomAcConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "curves",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the typed performance-curve set: per-stage temperature, \
+                         flow-fraction and part-load curves with their bounds and \
+                         rated anchor",
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // `curves` is an `Option<HvacCurveSetConfig>` whose null default probes
+        // as `Number`; the schema must publish the object the override merge
+        // accepts.
+        crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        schemas
     }
 }
 
@@ -1349,6 +1392,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         let ec = typed_config(cfg.clone());
         assert!(ec.is_typed());
@@ -1423,6 +1467,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1469,6 +1514,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1515,6 +1561,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1561,6 +1608,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1607,6 +1655,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
 
         assert_eq!(
@@ -1667,6 +1716,7 @@ mod tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             }
         }
 
@@ -1717,6 +1767,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         let ec = typed_config(cfg.clone());
         let recovered: RoomAcConfig = ec.typed().unwrap();
@@ -1751,6 +1802,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1781,6 +1833,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1813,6 +1866,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.07));
     }
@@ -1845,6 +1899,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.20));
     }
@@ -1876,6 +1931,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.15));
     }
@@ -1906,6 +1962,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), None);
     }
@@ -2076,6 +2133,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -2106,6 +2164,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -2153,6 +2212,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         // derived_plf_cd ignores startup_cd; returns SEER-derived value (SEER=10 → 0.20).
         assert_eq!(cfg.derived_plf_cd(), Some(0.20));
@@ -2187,6 +2247,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         };
         // derived_plf_cd ignores startup_cd; returns SEER-derived value (SEER=14 → 0.07).
         assert_eq!(cfg.derived_plf_cd(), Some(0.07));
@@ -2421,5 +2482,25 @@ mod tests {
             err.to_string().contains("stage_capacities_w"),
             "the error must name the offending table: {err}"
         );
+    }
+
+    /// The DX cooling schemas publish `curves` as the object the override
+    /// merge accepts, not the advisory `Number` an `Option`'s null probes as.
+    #[test]
+    fn dx_cooling_configs_publish_curves_as_an_object() {
+        use hares_types::{DescribeFields, ValueType};
+        for (class, fields) in [
+            (
+                "CentralAirConditionerConfig",
+                CentralAirConditionerConfig::fields(),
+            ),
+            ("RoomAcConfig", RoomAcConfig::fields()),
+        ] {
+            let curves = fields
+                .iter()
+                .find(|field| field.name == "curves")
+                .unwrap_or_else(|| panic!("{class}: the schema must publish the curves field"));
+            assert_eq!(curves.value_type, ValueType::Object, "{class}");
+        }
     }
 }

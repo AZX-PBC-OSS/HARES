@@ -172,6 +172,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         ),
         "Room AC" => typed_alias_config(
@@ -200,6 +201,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 crankcase_heater_threshold_c: None,
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
+                curves: None,
             },
         ),
         "Dehumidifier" => typed_alias_config(
