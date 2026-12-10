@@ -38,6 +38,7 @@ fn test_config() -> SimulationConfig {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::default(),
+        strict_envelope_lut: false,
     }
 }
 

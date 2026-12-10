@@ -13,6 +13,23 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: `SimulationConfig::strict_envelope_lut` (Rust, default `false`),
+  exposed in Python as the `SimulationConfig(strict_envelope_lut=...)`
+  keyword and property, and the `ResolvedBoundary.lut` read-back, exposed as
+  the typed `"lut"` key on `Dwelling.resolved_model()` and
+  `DwellingBlueprint.validate()` boundaries (`ResolvedLutDict`). An envelope
+  construction-table lookup that cannot select a construction now reports a
+  structured `envelope` warning in the run record instead of relaxing
+  silently. Under
+  `strict_envelope_lut = true`, an unmatched filter, an ambiguous candidate
+  set, an unknown or unresolved name, or a minimal-R clamp that would discard
+  matched filters fails the build naming the HPXML boundary; the selected row's full
+  provenance (row identity, selection rule, per-filter outcome) reaches
+  `ResolvedBoundary.lut`, and fenestration bypasses the table. The recorded
+  `csv_line` is the row's true 1-based physical line. Two fleet goldens
+  re-captured for the warning-driven home status and the corrected line
+  numbers, recorded in the numeric log under [docs/python.md](docs/python.md).
+
 - Added: `ActionPlan` and `batch_step_with_plan` on `hares._hares`
   (re-exported from `hares`). `ActionPlan` freezes an action layout
   (`action_layout`, `signal_type_by_equipment`, `action_bounds`), validating

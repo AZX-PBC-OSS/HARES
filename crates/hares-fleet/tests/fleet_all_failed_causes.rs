@@ -69,6 +69,7 @@ fn config_with_schedule_source(bldg_id: i64, schedule_path: Option<PathBuf>) -> 
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             bldg_id,

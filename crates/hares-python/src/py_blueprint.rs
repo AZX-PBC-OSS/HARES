@@ -11,7 +11,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
-use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err, warnings_to_py};
+use crate::py_dwelling::{
+    PyDwelling, construct_detached, lut_provenance_to_py, to_py_err, warnings_to_py,
+};
 use crate::py_enums::PyEndUse;
 use crate::py_hvac::{
     PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
@@ -481,6 +483,7 @@ pub(crate) fn resolved_model_to_py(
             layers.append(item)?;
         }
         entry.set_item("layers", layers)?;
+        entry.set_item("lut", lut_provenance_to_py(py, boundary.lut.as_ref())?)?;
         boundaries.append(entry)?;
     }
 

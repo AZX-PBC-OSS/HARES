@@ -469,6 +469,20 @@ pub struct SimulationConfig {
     /// 60 Hz / 1.0 pu service.
     #[serde(default)]
     pub grid: GridServiceConfig,
+    /// Whether an envelope construction table (LUT) lookup that cannot
+    /// select a construction fails the build instead of relaxing to a
+    /// fallback with a structured warning (default: `false`).
+    ///
+    /// On (`true`), a supplied construction/finish/insulation filter that
+    /// matches no row, an ambiguous candidate set, a minimal-R request that
+    /// would discard matched filters, an unknown boundary name, and an
+    /// unresolved construction name all fail assembly naming the HPXML
+    /// boundary. Off (`false`), those paths keep the legacy fallback and
+    /// report a structured `envelope` warning so the run is auditable. A
+    /// missing material stack and a non-finite declared R-value fail closed
+    /// in both modes.
+    #[serde(default)]
+    pub strict_envelope_lut: bool,
 }
 
 /// Default for [`SimulationConfig::max_consecutive_step_failures`]: one
@@ -511,6 +525,7 @@ impl hares_types::DescribeFields for SimulationConfig {
             weather_year: WeatherYear::default(),
             warmup: Warmup::default(),
             grid: GridServiceConfig::default(),
+            strict_envelope_lut: false,
         };
         let mut fields = describe(
             &sample,
@@ -682,6 +697,17 @@ impl hares_types::DescribeFields for SimulationConfig {
                         description: Some(
                             "the declared grid service: nominal frequency (50.0 or 60.0 Hz) and \
                              baseline voltage in [0.5, 1.5] pu",
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "strict_envelope_lut",
+                    FieldMeta {
+                        description: Some(
+                            "whether an envelope construction-table lookup that cannot select \
+                             a construction fails the build instead of relaxing to a fallback \
+                             with a structured warning",
                         ),
                         ..Default::default()
                     },
@@ -1423,6 +1449,24 @@ max_consecutive_step_failures = 0
     }
 
     #[test]
+    fn strict_envelope_lut_defaults_off_and_is_configurable() {
+        let head = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n";
+        let defaulted = SimulationConfig::from_toml(head).expect("the omitted policy defaults");
+        assert!(!defaulted.strict_envelope_lut);
+
+        let strict = SimulationConfig::from_toml(&format!("{head}strict_envelope_lut = true\n"))
+            .expect("the strict policy parses");
+        assert!(strict.strict_envelope_lut);
+
+        let field = <SimulationConfig as hares_types::DescribeFields>::fields()
+            .into_iter()
+            .find(|field| field.name == "strict_envelope_lut")
+            .expect("the input schema describes the policy");
+        assert_eq!(field.value_type, hares_types::ValueType::Boolean);
+        assert_eq!(field.default, serde_json::Value::Bool(false));
+    }
+
+    #[test]
     fn full_config_parses() {
         let toml = r#"
 start_time = "2024-06-15T12:00:00Z"
@@ -1977,6 +2021,7 @@ max_evictions = 0
             first_hour_interpolation: FirstHour::default(),
             weather_year: WeatherYear::default(),
             warmup: crate::Warmup::default(),
+            strict_envelope_lut: false,
         };
         let err = cfg
             .time_res_secs_u32()
@@ -2042,6 +2087,7 @@ destination = { csv = { path = "/tmp/sim_output.csv" } }
             first_hour_interpolation: FirstHour::default(),
             weather_year: WeatherYear::default(),
             warmup: crate::Warmup::default(),
+            strict_envelope_lut: false,
         };
         let built_err = built
             .validate()
@@ -2092,6 +2138,7 @@ latitude_deg = 95.0
             first_hour_interpolation: FirstHour::default(),
             weather_year: WeatherYear::default(),
             warmup: crate::Warmup::default(),
+            strict_envelope_lut: false,
         };
         let built_err = built
             .validate()
@@ -2528,6 +2575,7 @@ utc_offset_h = -7.0
                 first_hour_interpolation: FirstHour::default(),
                 weather_year: WeatherYear::default(),
                 warmup: Warmup::Converge(warmup),
+                strict_envelope_lut: false,
             }
         }
         fn zero_temperature(config: &mut WarmupConfig) {

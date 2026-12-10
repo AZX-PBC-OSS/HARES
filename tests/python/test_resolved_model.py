@@ -2,12 +2,24 @@
 physics actually uses, readable from the built dwelling as a dict of SI
 floats and strings, before any step runs."""
 
+import csv
+import io
+import shutil
 from pathlib import Path
 
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
 
-from hares import DwellingBlueprint, SimulationConfig
+from hares import Dwelling, DwellingBlueprint, SimulationConfig
+from hares._hares import HaresConfigError
+
+
+def _csv_row_prefix(boundary_name: str, boundary_type: str) -> str:
+    """The two leading CSV fields of a row for that key, quoted as the csv
+    module quotes them (a boundary type containing a comma is quoted)."""
+    buffer = io.StringIO()
+    csv.writer(buffer).writerow([boundary_name, boundary_type])
+    return buffer.getvalue().rstrip("\r\n")
 
 
 def read_back() -> dict:
@@ -17,6 +29,41 @@ def read_back() -> dict:
 
 def names(model: dict) -> dict[str, dict]:
     return {eq["name"]: eq for eq in model["equipment"]}
+
+
+def _build_dwelling(hpxml: str, defaults: str) -> Dwelling:
+    return Dwelling.from_hpxml(
+        hpxml,
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=defaults,
+    )
+
+
+def _wall1_with_assembly_r(replacement: str) -> str:
+    """The base HPXML with only Wall1's assembly-R element replaced."""
+    wall_id = "<SystemIdentifier id='Wall1'/>"
+    before, wall = Path(HPXML).read_text().split(wall_id, 1)
+    return before + wall_id + wall.replace(
+        "<AssemblyEffectiveRValue>23.0</AssemblyEffectiveRValue>", replacement, 1
+    )
+
+
+def _defaults_with_added_lut_rows(
+    tmp_path: Path, boundary_rows: str, material_rows: str = ""
+) -> Path:
+    """A real defaults directory with coherent construction-table rows appended."""
+    defaults = tmp_path / "defaults"
+    shutil.copytree(HARES_DEFAULTS, defaults)
+    with (defaults / "envelope/Envelope Boundary Types.csv").open("a") as table:
+        table.write(boundary_rows)
+    if material_rows:
+        with (defaults / "envelope/Envelope Materials.csv").open("a") as materials:
+            materials.write(material_rows)
+    return defaults
 
 
 def test_resolved_model_reads_back_the_input_values():
@@ -155,3 +202,380 @@ def test_resolved_model_carries_the_run_clock():
     assert clock["time_res_s"] == 60
     assert clock["start"] == "2019-01-01T00:00:00"
     assert clock["utc_offset_s"] == -25200
+
+
+def test_resolved_model_exposes_lut_provenance():
+    """A LUT-backed opaque boundary carries its selected construction row's
+    provenance under ``"lut"``: the row identity, the selection label, and
+    each supplied filter's outcome, in the documented dict shape."""
+    model = read_back()
+    wall = next(b for b in model["boundaries"] if b["id"] == "Wall1")
+    lut = wall["lut"]
+    assert lut is not None, "the declared-R exterior wall takes the LUT path"
+    assert set(lut) == {"row", "selection", "filter_outcomes"}
+    assert set(lut["row"]) == {
+        "csv_line",
+        "boundary_name",
+        "boundary_type",
+        "assembly_r_value_m2_k_w",
+    }
+    assert isinstance(lut["row"]["csv_line"], int)
+    assert isinstance(lut["row"]["boundary_name"], str)
+    assert isinstance(lut["row"]["boundary_type"], str)
+    assert isinstance(lut["row"]["assembly_r_value_m2_k_w"], float)
+    assert lut["selection"] in {
+        "exact_single_row",
+        "overlay_last_row",
+        "nearest_r",
+        "ambiguous_last_row",
+        "ambiguous_r_tie",
+        "high_r_minimal_fallback",
+    }
+    assert lut["filter_outcomes"], "the wall's supplied filters are recorded"
+    for outcome in lut["filter_outcomes"]:
+        assert set(outcome) == {"column", "status", "value"}
+        assert outcome["column"] in {
+            "construction_type",
+            "finish_type",
+            "insulation_details",
+        }
+        assert outcome["status"] in {"matched", "column_unused", "no_match"}
+        assert isinstance(outcome["value"], str)
+
+    assert lut["selection"] == "nearest_r"
+    interior = next(b for b in model["boundaries"] if b["id"] == "interior_wall")
+    assert interior["lut"]["selection"] == "exact_single_row"
+
+
+def test_resolved_model_lut_records_a_relaxed_filter_miss():
+    """The fixture's Foundation Wall declares an R9 insulation the table does
+    not carry: the relaxed lookup still selects a row, and its provenance
+    records the unmatched filter and the selected row rather than dropping
+    the miss."""
+    model = read_back()
+    foundation = next(b for b in model["boundaries"] if b["id"] == "FoundationWall1")
+    lut = foundation["lut"]
+    assert lut is not None, "the relaxed miss still selects a row"
+    assert any(
+        outcome["column"] == "insulation_details"
+        and outcome["status"] == "no_match"
+        and outcome["value"] == "R9"
+        for outcome in lut["filter_outcomes"]
+    ), f"the R9 miss is recorded, got {lut['filter_outcomes']!r}"
+    assert lut["row"]["boundary_type"] == "FB, R5", (
+        "the selected row is the legacy relaxed fallback"
+    )
+
+
+def test_resolved_model_lut_is_none_for_non_lut_boundaries():
+    """Boundaries that take no LUT row carry ``"lut": None``: fenestration
+    and the F-factor slab. At least one opaque boundary carries provenance,
+    so the ``None`` assertions are not vacuous."""
+    model = read_back()
+    windows = [b for b in model["boundaries"] if b["kind"] == "window"]
+    slabs = [b for b in model["boundaries"] if b["kind"] == "slab"]
+    assert windows, "the fixture has windows"
+    assert slabs, "the fixture has a slab"
+    assert all(b["lut"] is None for b in windows + slabs)
+    assert any(b["lut"] is not None for b in model["boundaries"])
+
+
+def test_resolved_model_lut_is_none_for_explicit_material_layers(tmp_path: Path) -> None:
+    """A boundary whose resistance comes from explicit HPXML material layers
+    takes the material path, not the LUT, and carries no LUT provenance."""
+    hpxml = tmp_path / "explicit_material_layer.xml"
+    explicit_layer = (
+        '<Layer><Thickness units="m">0.09</Thickness>'
+        '<Conductivity units="W/m-K">0.05</Conductivity>'
+        '<Density units="kg/m3">500.0</Density>'
+        '<SpecificHeat units="J/kg-K">900.0</SpecificHeat></Layer>'
+    )
+    hpxml.write_text(
+        Path(HPXML)
+        .read_text()
+        .replace(
+            "<AssemblyEffectiveRValue>4.0</AssemblyEffectiveRValue>",
+            explicit_layer,
+            1,
+        )
+    )
+    dwelling = Dwelling.from_hpxml(
+        str(hpxml),
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+    )
+    wall = next(
+        b for b in dwelling.resolved_model()["boundaries"] if b["id"] == "Wall2"
+    )
+    assert wall["r_source"] == "material layers"
+    assert wall["lut"] is None
+
+
+def test_resolved_model_lut_marks_an_appended_overlay_row(tmp_path: Path) -> None:
+    """An appended same-key construction row wins and reads back as an overlay."""
+    defaults = _defaults_with_added_lut_rows(
+        tmp_path, "Interior Wall,Standard,,,,overlay,3.0\n"
+    )
+
+    model = _build_dwelling(HPXML, str(defaults)).resolved_model()
+
+    lut = next(b for b in model["boundaries"] if b["id"] == "interior_wall")["lut"]
+    assert lut["selection"] == "overlay_last_row"
+    assert lut["row"]["boundary_type"] == "Standard"
+    assert lut["row"]["assembly_r_value_m2_k_w"] == 3.0
+
+
+def test_resolved_model_lut_marks_ambiguity_without_an_r_hint(tmp_path: Path) -> None:
+    """Several matching constructions without an R hint read back as ambiguous."""
+    hpxml = tmp_path / "wall_without_assembly_r.xml"
+    hpxml.write_text(_wall1_with_assembly_r(""))
+    dwelling = _build_dwelling(str(hpxml), str(HARES_DEFAULTS))
+
+    lut = next(
+        b for b in dwelling.resolved_model()["boundaries"] if b["id"] == "Wall1"
+    )["lut"]
+    assert lut["selection"] == "ambiguous_last_row"
+    assert lut["row"]["boundary_name"] == "Exterior Wall"
+
+
+def test_resolved_model_lut_marks_a_physically_different_nearest_r_tie(
+    tmp_path: Path,
+) -> None:
+    """An equidistant but physically different custom row reads back as an R tie."""
+    original_type = "WoodStud, wood siding, R-19"
+    tied_type = "WoodStud, wood siding, R-19 copy"
+    boundary_rows = (
+        f'Exterior Wall,"{tied_type}",wood siding,WoodStud,R-19,'
+        "ambiguous copy,2.8031841881\n"
+    )
+    original_prefix = f'Exterior Wall,"{original_type}"'
+    tied_prefix = f'Exterior Wall,"{tied_type}"'
+    material_path = HARES_DEFAULTS / "envelope/Envelope Materials.csv"
+    copied_layers = [
+        line.replace(original_prefix, tied_prefix, 1)
+        for line in material_path.read_text().splitlines()
+        if line.startswith(original_prefix)
+    ]
+    assert copied_layers, "the original construction has a material block to copy"
+    # The extra layer makes the tied construction physically different. The
+    # original row remains first and wins the relaxed tie.
+    material_rows = "\n".join(copied_layers + copied_layers[:1]) + "\n"
+    defaults = _defaults_with_added_lut_rows(tmp_path, boundary_rows, material_rows)
+
+    model = _build_dwelling(HPXML, str(defaults)).resolved_model()
+
+    lut = next(b for b in model["boundaries"] if b["id"] == "Wall1")["lut"]
+    assert lut["selection"] == "ambiguous_r_tie", lut
+    assert lut["row"]["boundary_type"] == original_type
+
+
+def test_resolved_model_lut_marks_the_high_r_minimal_fallback(tmp_path: Path) -> None:
+    """A declared R at the minimal-R threshold reads back with that selection."""
+    hpxml = tmp_path / "wall_at_minimal_r_threshold.xml"
+    hpxml.write_text(
+        _wall1_with_assembly_r("<AssemblyEffectiveRValue>100.0</AssemblyEffectiveRValue>")
+    )
+
+    dwelling = _build_dwelling(str(hpxml), str(HARES_DEFAULTS))
+
+    lut = next(
+        b for b in dwelling.resolved_model()["boundaries"] if b["id"] == "Wall1"
+    )["lut"]
+    assert lut["selection"] == "high_r_minimal_fallback"
+
+
+# The appended construction the end-to-end overlay journey runs on: the same
+# (Boundary Name, Boundary Type) key the cleaned fixture's foundation wall
+# resolves to, with an assembly R and a material stack distinct from the
+# shipped row it replaces. With the insulation renamed to R5 the key is the
+# only shipped row in the wall's filter scope, so the same-key dedup hands
+# the appended row the selection, and the foundation wall assembles the
+# overlay's layers verbatim.
+_OVERLAY_BOUNDARY_NAME = "Foundation Wall"
+_OVERLAY_BOUNDARY_TYPE = "FB, R5"
+_OVERLAY_ASSEMBLY_R = 2.0
+_OVERLAY_LAYERS = (0.25, 0.55)
+
+
+def _strict_clean_base_xml(tmp_path: Path) -> str:
+    """base.xml with the foundation wall's insulation renamed to the R5 the
+    shipped table carries: every supplied filter then matches a row, so the
+    fixture assembles under ``strict_envelope_lut=True``."""
+    hpxml = tmp_path / "strict_clean.xml"
+    hpxml.write_text(
+        Path(HPXML).read_text().replace(
+            "<NominalRValue>8.9</NominalRValue>", "<NominalRValue>4.9</NominalRValue>", 1
+        )
+    )
+    return str(hpxml)
+
+
+def _defaults_with_overlaid_construction(
+    tmp_path: Path,
+    boundary_name: str,
+    boundary_type: str,
+    boundary_row: str,
+    material_rows: str,
+) -> tuple[Path, int]:
+    """A real defaults directory with one construction overlaid.
+
+    The appended boundary row reuses the shipped ``(Boundary Name, Boundary
+    Type)`` key, so the same-key dedup hands it the selection. The materials
+    block for that key is rewritten rather than appended to, because material
+    rows sharing a key stack into one layer list. Returns the directory and
+    the appended row's 1-based CSV line.
+    """
+    defaults = tmp_path / "defaults"
+    shutil.copytree(HARES_DEFAULTS, defaults)
+    types_path = defaults / "envelope/Envelope Boundary Types.csv"
+    materials_path = defaults / "envelope/Envelope Materials.csv"
+
+    types_lines = types_path.read_text().splitlines()
+    materials_lines = materials_path.read_text().splitlines()
+    key_prefix = _csv_row_prefix(boundary_name, boundary_type)
+    kept = [line for line in materials_lines if not line.startswith(key_prefix)]
+    assert len(kept) < len(materials_lines), (
+        "the overlaid construction has a materials block to replace"
+    )
+
+    with types_path.open("a") as table:
+        table.write(boundary_row)
+    materials_path.write_text("\n".join(kept + material_rows.splitlines()) + "\n")
+    return defaults, len(types_lines) + 1
+
+
+def test_overlay_construction_drives_the_strict_end_to_end_journey(
+    tmp_path: Path,
+) -> None:
+    """A custom same-key overlay row drives the full assembled journey under
+    ``strict_envelope_lut=True``: ``DwellingBlueprint.from_hpxml`` ->
+    ``validate()`` -> ``build()`` -> ``resolved_model()`` -> ``step()`` all
+    report the overlay as the selected row at its exact appended CSV line,
+    the assembled wall's layers are the overlay's material stack, and the
+    built dwelling steps cleanly."""
+    material_rows = "\n".join(
+        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",,'
+        f"Finished Basement,R5,{name},0.05,0.2,100.0,,{r},6.0,overlay,"
+        for name, r in zip(
+            ("OVERLAY CONCRETE", "OVERLAY INSULATION"),
+            _OVERLAY_LAYERS,
+            strict=True,
+        )
+    )
+    defaults, overlay_csv_line = _defaults_with_overlaid_construction(
+        tmp_path,
+        _OVERLAY_BOUNDARY_NAME,
+        _OVERLAY_BOUNDARY_TYPE,
+        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",,'
+        f"Finished Basement,R5,overlay,{_OVERLAY_ASSEMBLY_R}\n",
+        material_rows + "\n",
+    )
+    blueprint = DwellingBlueprint.from_hpxml(
+        _strict_clean_base_xml(tmp_path),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(defaults),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=300,
+            time_res=60,
+            strict_envelope_lut=True,
+        ),
+    )
+
+    validated = blueprint.validate()
+    assert validated["warnings"] == [], (
+        "the cleaned fixture assembles warning-free in strict mode"
+    )
+    validated_wall = next(
+        b for b in validated["boundaries"] if b["id"] == "FoundationWall1"
+    )
+    assert validated_wall["lut"] == {
+        "row": {
+            "csv_line": overlay_csv_line,
+            "boundary_name": _OVERLAY_BOUNDARY_NAME,
+            "boundary_type": _OVERLAY_BOUNDARY_TYPE,
+            "assembly_r_value_m2_k_w": _OVERLAY_ASSEMBLY_R,
+        },
+        "selection": "overlay_last_row",
+        "filter_outcomes": [
+            {
+                "column": "construction_type",
+                "status": "matched",
+                "value": "Finished Basement",
+            },
+            {"column": "insulation_details", "status": "matched", "value": "R5"},
+        ],
+    }
+
+    dwelling = blueprint.build()
+    model = dwelling.resolved_model()
+    wall = next(
+        b for b in model["boundaries"] if b["id"] == "FoundationWall1"
+    )
+    assert wall["lut"] == validated_wall["lut"], (
+        "both surfaces report the same overlay provenance"
+    )
+    assert [layer["r_m2k_w"] for layer in wall["layers"]] == pytest.approx(
+        _OVERLAY_LAYERS
+    ), "the assembled wall's layers are the overlay's material stack"
+    assert wall["r_effective_m2k_w"] == pytest.approx(
+        sum(_OVERLAY_LAYERS) + wall["films_m2k_w"]
+    )
+
+    dwelling.initialize()
+    result = dwelling.step()
+    assert "timestamp" in result, "the overlaid dwelling steps cleanly"
+
+
+def test_construction_warning_parity_across_validate_read_back_and_drain():
+    """On base.xml under the default policy the single FoundationWall1 ``R9``
+    envelope LUT miss surfaces identically from ``validate()``,
+    ``resolved_model()``, and ``take_warnings()``, and ``take_warnings()``
+    drains it exactly once."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+    )
+    validated = blueprint.validate()
+    misses = [
+        w for w in validated["warnings"] if "envelope_lut.unmatched_filter" in w
+    ]
+    assert len(misses) == 1, f"exactly the fixture's R9 miss, got {misses!r}"
+    assert "'FoundationWall1'" in misses[0]
+    assert "'R9'" in misses[0]
+
+    dwelling = blueprint.build()
+    assert dwelling.resolved_model()["warnings"] == validated["warnings"]
+    assert dwelling.take_warnings() == validated["warnings"]
+    assert dwelling.take_warnings() == [], "the warnings drain exactly once"
+
+
+def test_strict_envelope_lut_rejects_the_base_fixture():
+    """``strict_envelope_lut=True`` fails the fixture's assembly naming the
+    Foundation Wall whose declared R9 insulation matches no row, instead of
+    relaxing to the fallback the default mode selects."""
+    with pytest.raises(HaresConfigError, match=r"FoundationWall1.*R9") as exc:
+        make_dwelling(
+            duration_s=300,
+            time_res_s=60,
+            sim_config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                strict_envelope_lut=True,
+            ),
+        )
+    assert "FoundationWall1" in str(exc.value)

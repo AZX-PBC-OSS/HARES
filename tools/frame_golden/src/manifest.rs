@@ -284,6 +284,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "diagnostics",
     "metrics",
     "output_chunk_size",
+    "max_memory_rows",
     "setpoint_deadband_c",
     "master_seed",
     "scenario_seed",
@@ -296,6 +297,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "weather_year",
     "warmup",
     "grid",
+    "strict_envelope_lut",
 ];
 
 /// The feature set the running binary was built with. The tool's features
@@ -621,12 +623,13 @@ mod tests {
     /// rejected as an unknown key (the list went stale, as
     /// `max_consecutive_step_failures` did); a list entry the struct lacks
     /// lets a manifest through that the engine's own deserialisation then
-    /// refuses. `to_toml()` serialises every field, so the serialised
-    /// table's key set is the struct's field-name set.
+    /// refuses. Every `Option` field is populated with `Some(...)` so
+    /// `to_toml()` serialises every field and cannot silently omit a missing
+    /// allowlist entry.
     #[test]
     fn simulation_keys_match_the_struct() {
         let cfg = hares_input::SimulationConfig {
-            max_memory_rows: None,
+            max_memory_rows: Some(100_000),
             start_time: chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
                 .expect("parse start"),
             duration: chrono::Duration::seconds(86400),
@@ -657,6 +660,7 @@ mod tests {
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
             grid: Default::default(),
+            strict_envelope_lut: false,
         };
         let text = cfg.to_toml().expect("serialise the config");
         let table: toml::Table = toml::from_str(&text).expect("parse the TOML back");
@@ -675,5 +679,33 @@ mod tests {
                  manifest would accept a key the engine then refuses"
             );
         }
+    }
+
+    #[test]
+    fn manifest_parses_max_memory_rows_into_simulation_config() {
+        let toml_text = r#"
+kind = "dwelling"
+features = []
+defaults = "python/hares/defaults"
+
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+duration = 86400
+time_res = 3600
+max_memory_rows = 100000
+
+[[home]]
+bldg_id = 1
+hpxml = "tests/fixtures/hpxml/ochre_samples/base.xml"
+schedule = "tests/fixtures/resstock/2025.1/bldg0176227/in.schedules.csv"
+weather = "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"
+overrides = {}
+"#;
+        let manifest = GoldenManifest::parse(Path::new("test_max_memory_rows.toml"), toml_text)
+            .expect("manifest with max_memory_rows should parse");
+        let config = manifest
+            .simulation_config()
+            .expect("simulation config should parse");
+        assert_eq!(config.max_memory_rows, Some(100_000));
     }
 }

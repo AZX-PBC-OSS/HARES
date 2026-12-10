@@ -14,7 +14,7 @@ runtime's ``__required_keys__``/``__optional_keys__``.
 """
 
 import datetime
-from typing import Any, NotRequired, Protocol
+from typing import Any, Literal, NotRequired, Protocol
 
 import numpy as np
 from typing_extensions import TypedDict
@@ -114,6 +114,57 @@ class StepInfo(TypedDict):
     initial_observation_mask: np.ndarray | None
     warning_count: int
     warnings: NotRequired[list[str]]
+
+class LutRowRefDict(TypedDict):
+    """One ``Envelope Boundary Types.csv`` row's identity.
+
+    ``csv_line`` is the 1-based physical line in the construction table and
+    ``assembly_r_value_m2_k_w`` is the row's material-only assembly R value
+    in m^2*K/W. Carried by ``ResolvedLutDict.row`` on a boundary's ``"lut"``
+    provenance.
+    """
+
+    csv_line: int
+    boundary_name: str
+    boundary_type: str
+    assembly_r_value_m2_k_w: float
+
+class LutFilterOutcomeDict(TypedDict):
+    """What one supplied construction filter did to the candidate rows.
+
+    ``status`` is ``"matched"`` (the filter narrowed the candidates),
+    ``"column_unused"`` (no candidate carried the column) or ``"no_match"``
+    (no candidate carried the requested value); ``value`` is the supplied or
+    requested value in every case.
+    """
+
+    column: Literal["construction_type", "finish_type", "insulation_details"]
+    status: Literal["matched", "column_unused", "no_match"]
+    value: str
+
+class ResolvedLutDict(TypedDict):
+    """The envelope LUT provenance of one resolved boundary.
+
+    ``row`` is the selected construction-table row, ``selection`` is how the
+    winner was chosen, and ``filter_outcomes`` is what each supplied filter
+    did, in application order. Read from ``Dwelling.resolved_model()`` and
+    ``DwellingBlueprint.validate()`` under a boundary's ``"lut"`` key, or
+    ``None`` when the boundary selected no LUT row (fenestration, slab,
+    explicit material layers, an absent LUT, or a relaxed unknown/unresolved
+    boundary-name fallback). Relaxed filter misses, ambiguity, and high-R
+    minimal fallbacks still select a row and return populated provenance.
+    """
+
+    row: LutRowRefDict
+    selection: Literal[
+        "exact_single_row",
+        "overlay_last_row",
+        "nearest_r",
+        "ambiguous_last_row",
+        "ambiguous_r_tie",
+        "high_r_minimal_fallback",
+    ]
+    filter_outcomes: list[LutFilterOutcomeDict]
 
 class ArrowStreamExportable(Protocol):
     """Any object exporting its data as an Arrow stream.

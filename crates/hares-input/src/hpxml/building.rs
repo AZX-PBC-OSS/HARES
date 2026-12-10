@@ -1277,7 +1277,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 framing_factor: None,
                 construction_type: None,
                 finish_type: None,
-                insulation_details: Some("Standard".to_string()),
+                insulation_details: None,
                 has_radiant_barrier: false,
                 solar_absorptance: None,
                 emittance: None,
@@ -1338,7 +1338,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                     framing_factor: None,
                     construction_type: None,
                     finish_type: None,
-                    insulation_details: Some("Standard".to_string()),
+                    insulation_details: None,
                     has_radiant_barrier: false,
                     solar_absorptance: None,
                     emittance: None,
@@ -3842,13 +3842,14 @@ pub(super) fn parse_value_with_units(
 ) -> Result<Option<f64>, HpxmlError> {
     let Some(node) = node else { return Ok(None) };
     let Some(value) = node.text_as_f64() else {
-        // A present power element with unparseable or non-finite text fails
-        // closed instead of silently falling back to autosizing. The other
-        // kinds keep their existing treat-as-absent behaviour.
-        return if matches!(kind, ValueKind::Power) {
-            Err(malformed_power_error(node))
-        } else {
-            Ok(None)
+        // Present power and R-value elements with unparseable or non-finite
+        // text fail closed instead of silently falling back to autosizing or
+        // a default construction. The other kinds keep their existing
+        // treat-as-absent behaviour.
+        return match kind {
+            ValueKind::Power => Err(malformed_power_error(node)),
+            ValueKind::RValue => Err(malformed_r_value_error(node)),
+            _ => Ok(None),
         };
     };
     let units = units_attr(node);
@@ -3910,6 +3911,17 @@ fn malformed_power_error(node: &XmlNode) -> HpxmlError {
     HpxmlError::Parse(
         format!(
             "power element '{}' has malformed or non-finite value '{}'",
+            node.name,
+            node.text.trim()
+        )
+        .into(),
+    )
+}
+
+fn malformed_r_value_error(node: &XmlNode) -> HpxmlError {
+    HpxmlError::Parse(
+        format!(
+            "R-value element '{}' has malformed or non-finite value '{}'",
             node.name,
             node.text.trim()
         )
@@ -6724,6 +6736,10 @@ mod tests {
         assert_eq!(iw.lut_boundary_name.as_deref(), Some("Interior Wall"));
         assert_eq!(iw.interior_zone, Some(ZoneType::Conditioned));
         assert_eq!(iw.exterior_zone, Some(ZoneType::Conditioned));
+        // The shipped LUT leaves the Interior Wall insulation column blank,
+        // so the auto-generated boundary must not stamp a filter value the
+        // LUT cannot use.
+        assert!(iw.insulation_details.is_none());
     }
 
     #[test]
@@ -6752,6 +6768,19 @@ mod tests {
             ff.lut_boundary_name.as_deref(),
             Some("Foundation Furniture")
         );
+
+        // The shipped LUT leaves every furniture insulation column blank, so
+        // the auto-generated boundaries must not stamp a filter value the
+        // LUT cannot use.
+        for boundary in &building.boundaries {
+            if boundary.id.ends_with("_furniture") {
+                assert!(
+                    boundary.insulation_details.is_none(),
+                    "{} must not carry an insulation_details filter",
+                    boundary.id
+                );
+            }
+        }
     }
 
     #[test]
@@ -7814,6 +7843,22 @@ mod tests {
             assert!(
                 matches!(err, HpxmlError::Parse(_)),
                 "overflow for {value} {unit:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nominal_r_value_rejects_malformed_and_non_finite_text() {
+        for text in ["abc", "", "NaN", "inf", "-inf"] {
+            let xml = SAMPLE_XML.replace(
+                "<NominalRValue>19</NominalRValue>",
+                &format!("<NominalRValue>{text}</NominalRValue>"),
+            );
+            let err = parse_building(&xml)
+                .expect_err("a declared R-value must not become absent when its text is invalid");
+            assert!(
+                err.to_string().contains("NominalRValue") && err.to_string().contains(text),
+                "the error must name the element and its invalid text {text:?}: {err}"
             );
         }
     }

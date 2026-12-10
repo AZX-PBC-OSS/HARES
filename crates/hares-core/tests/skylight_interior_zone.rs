@@ -206,6 +206,7 @@ fn dwelling_config(hpxml_xml: &str) -> (DwellingConfig, tempfile::TempDir) {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             7,
@@ -226,6 +227,16 @@ fn a_cathedral_roof_skylight_builds_and_seats_in_the_conditioned_space() {
     let (config, _dir) = dwelling_config(&hpxml);
     let mut dwelling =
         Dwelling::from_config(config).expect("the dwelling builds with the skylight seated");
+    let skylight = dwelling
+        .resolved_model()
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "Skylight1")
+        .expect("the skylight is in the resolved model");
+    assert!(
+        skylight.lut.is_none(),
+        "fenestration carries no construction-table provenance"
+    );
     let step = dwelling
         .step()
         .expect("the first step runs with the skylight seated in the conditioned space");

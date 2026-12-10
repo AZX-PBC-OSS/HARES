@@ -86,6 +86,7 @@ fn bldg2_january_config() -> DwellingConfig {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::default(),
+                strict_envelope_lut: false,
             },
             None,
             2,

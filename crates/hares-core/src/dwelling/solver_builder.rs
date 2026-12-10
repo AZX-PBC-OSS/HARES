@@ -25,9 +25,10 @@ use super::Result;
 #[cfg(feature = "observe")]
 use super::conversions::zone_type_to_label;
 use super::conversions::{
-    boundary_zone_index, building_to_boundary_inputs, building_to_zone_inputs,
-    check_multi_unit_zones, has_vented_crawlspace, shielding_to_class, site_type_to_terrain,
+    boundary_zone_index, building_to_zone_inputs, check_multi_unit_zones, has_vented_crawlspace,
+    shielding_to_class, site_type_to_terrain,
 };
+use super::envelope_lut::convert_building_boundaries;
 
 // ── Intermediate representation ─────────────────────────────────────────────
 
@@ -870,6 +871,7 @@ pub(crate) fn build_default_solvers(
     env: &EnvironmentState,
     sim_config: &SimulationConfig,
     inputs: SolverInputs<'_>,
+    warnings: &mut super::WarningLog,
 ) -> Result<SolverBundle> {
     use hares_envelope::state_space::{OutputMapping, StateSpaceModel};
     use nalgebra::DMatrix;
@@ -891,14 +893,30 @@ pub(crate) fn build_default_solvers(
 
     // Convert building data to envelope-crate input types.
     let zone_inputs = building_to_zone_inputs(building, n_zones);
-    let mut boundary_inputs = building_to_boundary_inputs(
+    // The construction-table policy the run selects: strict_envelope_lut
+    // fails a lookup that cannot select a construction, the default relaxes
+    // to the legacy fallback with a structured warning.
+    let lut_policy = if sim_config.strict_envelope_lut {
+        hares_input::LutFilterPolicy::FailClosed
+    } else {
+        hares_input::LutFilterPolicy::RelaxAndWarn
+    };
+    let boundary_conversion = convert_building_boundaries(
         building,
         n_zones,
         defaults,
         weather_avgs.avg_wind_m_s,
         weather_avgs.avg_ambient_c,
         weather_avgs.avg_ground_c,
+        lut_policy,
     )?;
+    // The envelope warnings merge immediately so a later assembly failure
+    // cannot discard the warnings that led to it.
+    for warning in boundary_conversion.warnings {
+        warnings.push_warning(warning);
+    }
+    let mut boundary_inputs = boundary_conversion.inputs;
+    let lut_provenance = boundary_conversion.lut_provenance;
     // The envelope scales, after the row selection: the LUT row (or the
     // input's own material layers) is chosen on the declared R unscaled,
     // then the selected layers multiply by the scales.
@@ -1840,6 +1858,7 @@ pub(crate) fn build_default_solvers(
         &envelope_diagnostics.boundaries,
         &thermal_solver.config().window_properties,
         &thermal_solver.config().window_ids_sorted,
+        &lut_provenance,
     )?;
 
     let resolved_infiltration =
@@ -2256,6 +2275,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
         };
         let weather_avgs = super::WeatherAverages {
             avg_wind_m_s: 2.0,
@@ -2264,6 +2284,7 @@ mod tests {
             wsf: None,
         };
 
+        let mut warnings = crate::dwelling::WarningLog::new();
         let err = match super::build_default_solvers(
             &env,
             &sim_config,
@@ -2277,6 +2298,7 @@ mod tests {
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
+            &mut warnings,
         ) {
             Err(err) => err,
             Ok(_) => panic!("a zone without an environment zone must fail assembly"),
@@ -2289,6 +2311,61 @@ mod tests {
         assert!(
             msg.contains("no matching environment zone"),
             "error must state the cause, got: {msg}"
+        );
+    }
+
+    /// Conversion warnings join the caller's log before later solver assembly,
+    /// so a subsequent zone-wiring failure retains the construction context.
+    #[test]
+    fn envelope_warnings_survive_a_later_solver_assembly_error() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("the base fixture reads");
+        let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let defaults = hares_input::DefaultsStore::load(&root.join("python/hares/defaults"))
+            .expect("the defaults tree loads");
+        let sim_config = hares_input::SimulationConfig::from_toml(
+            "start_time = \"2026-01-01T12:00:00Z\"\n\
+             duration = 3600\n\
+             time_res = 60\n\
+             warmup = \"disabled\"\n",
+        )
+        .expect("the solver config parses");
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: None,
+        };
+        let env = env_with_zone_temps(&[21.0]);
+        let mut warnings = crate::dwelling::WarningLog::new();
+        let result = super::build_default_solvers(
+            &env,
+            &sim_config,
+            super::SolverInputs {
+                building: &building,
+                defaults: &defaults,
+                weather_avgs: &weather_avgs,
+                equipment_specs: &[],
+                overrides: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut warnings,
+        );
+        assert!(
+            result.is_err(),
+            "the base building has more zones than the environment"
+        );
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.source.as_ref() == "envelope"
+                    && warning.message.starts_with("envelope_lut.unmatched_filter")
+                    && warning.message.contains("FoundationWall1")
+            }),
+            "the relaxed foundation-wall warning survives the later error: {:?}",
+            warnings.iter().collect::<Vec<_>>()
         );
     }
 
@@ -2331,6 +2408,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
         };
         let weather_avgs = super::WeatherAverages {
             avg_wind_m_s: 2.0,
@@ -2339,6 +2417,7 @@ mod tests {
             wsf: None,
         };
 
+        let mut warnings = crate::dwelling::WarningLog::new();
         let err = match super::build_default_solvers(
             &env,
             &sim_config,
@@ -2352,6 +2431,7 @@ mod tests {
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
+            &mut warnings,
         ) {
             Err(err) => err,
             Ok(_) => panic!(
@@ -5021,7 +5101,7 @@ occupancy = 1.0
 
         // NFRC conditions: moderate wind (2 m/s), moderate ΔT.
         let boundary_inputs =
-            super::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+            crate::dwelling::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
                 .expect("building_to_boundary_inputs should succeed");
 
         assert_eq!(boundary_inputs.len(), 1, "expected 1 boundary input");
@@ -5293,7 +5373,7 @@ occupancy = 1.0
 
         // High wind (15 m/s) — boundary_input still carries E+ polynomial values.
         let boundary_inputs =
-            super::building_to_boundary_inputs(&building, 1, &store, 15.0, 35.0, 10.0)
+            crate::dwelling::building_to_boundary_inputs(&building, 1, &store, 15.0, 35.0, 10.0)
                 .expect("building_to_boundary_inputs should succeed");
 
         assert_eq!(boundary_inputs.len(), 1);

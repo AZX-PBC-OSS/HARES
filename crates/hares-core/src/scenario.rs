@@ -189,6 +189,7 @@ mod tests {
             first_hour_interpolation: Default::default(),
             weather_year: Default::default(),
             warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
         }
     }
 

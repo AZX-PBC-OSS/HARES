@@ -55,6 +55,7 @@ fn fleet_construction_1000_homes_wall_time() {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::default(),
+        strict_envelope_lut: false,
     };
 
     let configs: Vec<DwellingConfig> = (0..homes)

@@ -3131,6 +3131,83 @@ pub(crate) fn warnings_to_py<'py>(
     Ok(list)
 }
 
+/// One LUT filter column's snake_case spelling, the Python `Literal` set.
+fn filter_column_label(column: hares_input::LutFilterColumn) -> &'static str {
+    match column {
+        hares_input::LutFilterColumn::ConstructionType => "construction_type",
+        hares_input::LutFilterColumn::FinishType => "finish_type",
+        hares_input::LutFilterColumn::InsulationDetails => "insulation_details",
+    }
+}
+
+/// One LUT row selection's snake_case spelling, the Python `Literal` set.
+/// `RowSelection` is `#[non_exhaustive]` upstream: a variant this read-back
+/// does not yet spell fails loudly rather than emitting a label outside the
+/// documented set.
+fn row_selection_label(selection: &hares_input::RowSelection) -> PyResult<&'static str> {
+    Ok(match selection {
+        hares_input::RowSelection::ExactSingleRow => "exact_single_row",
+        hares_input::RowSelection::OverlayLastRow { .. } => "overlay_last_row",
+        hares_input::RowSelection::NearestR { .. } => "nearest_r",
+        hares_input::RowSelection::AmbiguousLastRow { .. } => "ambiguous_last_row",
+        hares_input::RowSelection::AmbiguousRTie { .. } => "ambiguous_r_tie",
+        hares_input::RowSelection::HighRMinimalFallback { .. } => "high_r_minimal_fallback",
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unhandled envelope LUT row selection: {other:?}"
+            )));
+        }
+    })
+}
+
+/// One boundary's envelope LUT provenance as the Python read-back dict, or
+/// `None` when the boundary selected no LUT row (fenestration, slab,
+/// explicit material layers, an absent LUT, or a relaxed unknown/unresolved
+/// boundary-name fallback; relaxed filter misses, ambiguity, and high-R
+/// minimal fallbacks still select a row and carry populated provenance):
+/// the winning row's identity, how it was selected, and what each supplied
+/// filter did. Shared by `Dwelling.resolved_model()` and
+/// `DwellingBlueprint.validate()` so both surfaces expose the one shape.
+pub(crate) fn lut_provenance_to_py(
+    py: Python<'_>,
+    lut: Option<&hares_core::resolved::EnvelopeLutProvenance>,
+) -> PyResult<Py<PyAny>> {
+    let Some(lut) = lut else {
+        return Ok(py.None());
+    };
+    let row = PyDict::new(py);
+    row.set_item("csv_line", lut.row.csv_line)?;
+    row.set_item("boundary_name", &lut.row.boundary_name)?;
+    row.set_item("boundary_type", &lut.row.boundary_type)?;
+    row.set_item("assembly_r_value_m2_k_w", lut.row.assembly_r_value_m2_k_w)?;
+
+    let filter_outcomes = PyList::empty(py);
+    for outcome in &lut.filter_outcomes {
+        let (column, status, value) = match outcome {
+            hares_input::FilterOutcome::Matched { column, value, .. } => {
+                (*column, "matched", value.as_str())
+            }
+            hares_input::FilterOutcome::ColumnUnused { column, provided } => {
+                (*column, "column_unused", provided.as_str())
+            }
+            hares_input::FilterOutcome::NoMatch {
+                column, requested, ..
+            } => (*column, "no_match", requested.as_str()),
+        };
+        let entry = PyDict::new(py);
+        entry.set_item("column", filter_column_label(column))?;
+        entry.set_item("status", status)?;
+        entry.set_item("value", value)?;
+        filter_outcomes.append(entry)?;
+    }
+
+    let dict = PyDict::new(py);
+    dict.set_item("row", row)?;
+    dict.set_item("selection", row_selection_label(&lut.selection)?)?;
+    dict.set_item("filter_outcomes", filter_outcomes)?;
+    Ok(dict.into_any().unbind())
+}
+
 /// The resolved-parameter read-back as a dict of SI floats and strings,
 /// the same values the Rust `resolved_model()` returns.
 fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> PyResult<Py<PyAny>> {
@@ -3186,6 +3263,7 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
             layers.append(item)?;
         }
         entry.set_item("layers", layers)?;
+        entry.set_item("lut", lut_provenance_to_py(py, boundary.lut.as_ref())?)?;
         boundaries.append(entry)?;
     }
     dict.set_item("boundaries", boundaries)?;
@@ -4779,6 +4857,7 @@ mod profiling_summary_tests {
                 "hour24",
                 "typical",
                 None,
+                false,
                 None,
             )
             .expect("the sim config builds");
@@ -4913,6 +4992,7 @@ mod profiling_summary_tests {
                 "hour24",
                 "typical",
                 None,
+                false,
                 None,
             )
             .expect("the sim config builds");
@@ -5024,6 +5104,7 @@ mod construction_gil_tests {
             "hour24",
             "typical",
             None,
+            false,
             None,
         )
         .expect("the sim config builds")
@@ -5237,6 +5318,7 @@ mod construction_gil_tests {
                 "hour24",
                 "typical",
                 None,
+                false,
                 None,
             )
             .expect("the sim config builds");
@@ -5472,6 +5554,7 @@ mod blueprint_readback_tests {
             "hour24",
             "typical",
             None,
+            false,
             None,
         )
         .expect("the sim config builds")
@@ -5680,6 +5763,7 @@ mod blueprint_readback_tests {
             "hour24",
             "typical",
             None,
+            false,
             None,
         )
         .expect("the sim config builds");
@@ -5782,6 +5866,7 @@ mod blueprint_readback_tests {
                 "hour24",
                 "typical",
                 None,
+                false,
                 None,
             )
             .expect("the sim config builds");

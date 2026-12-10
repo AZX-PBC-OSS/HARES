@@ -3,8 +3,8 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "03dd4710b046dc06d16ec23f14400acac9d31205",
-  "git_dirty": false,
+  "git_head": "2cb2d458499e49779effc1b4f263d56fa3dd7b71",
+  "git_dirty": true,
   "metrics": [
     {
       "comfort_hours": {
@@ -582,7 +582,7 @@
   ],
   "products": {
     "aggregate": {
-      "num_rows": 165,
+      "num_rows": 167,
       "schema": [
         {
           "name": "Time",
@@ -753,428 +753,285 @@
           "name": "Dishwasher Electric Power (kW)",
           "arrow_type": "Float64",
           "nullable": false
-        },
-        {
-          "name": "Gas Furnace Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Gas Furnace Gas Power (therms/hour)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Air Conditioner Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "PV Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Clothes Dryer Gas Power (therms/hour)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Refrigerator #1 Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Refrigerator #2 Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Garage Lighting Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "PV End Use Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Temperature - Zone_2 (C)",
-          "arrow_type": "Float64",
-          "nullable": true
-        },
-        {
-          "name": "Temperature - Zone_3 (C)",
-          "arrow_type": "Float64",
-          "nullable": true
         }
       ],
       "columns": [
         {
           "name": "Time",
-          "digest": "81ca70df200b9f43667b64cbb0cfc14b5e316b612a137c1af1e8f0409ffa5203",
+          "digest": "368d22e72947c0bda1d02aca13b7a73bed8f5f5d7f450ff743e4ee582f99866f",
           "blocks": [
-            "890816e7013d6c52615b9773f4ce22348a797c64b61c22ca222b58a6144ce994",
-            "27a235974db50df4e5e91280e4038e30fb7ce91a31561f5212018cfd8f9b6401"
+            "b9430420e67262de1ae6b5e7e84b13dff6f35b2afbaf0efbdd701385dac7ee4c",
+            "9dd9bd4c659b0e0b1ae694ad8a89f50e2900e86a766b57fbd51c703f5188f1f1"
           ]
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "2ae31c8814e1598fbed7adeda790b2af056b0e42734527ecdf82e90d54d862d4",
+          "digest": "6c973cd0ddae8feebeed257cd009e08cf9e71daec86659bb923285a573fc3d91",
           "blocks": [
-            "0588c3f8f278241158b0a7683bb04779bc6b52c1f95bda885a6f3f20e9df5d83",
-            "63c356fd969e85f794473818435ccdc35d36ccf0a64cc219b6b4b3871fd3b70b"
+            "a30de44c4c570419631a7174723c9c2a7856661fd403acfdcbbaa7f5933fdaf4",
+            "1b491dc80db15201632a96be80de357db48d6e0a97523007377695368475aa5f"
           ]
         },
         {
           "name": "Total Gas Power (therms/hour)",
-          "digest": "25f54261c7d14bf9ca9abfc7d572324f357a5ccd5272318c2ea4017ef7d79550",
+          "digest": "09382e534151bcf332fd64c6b57a99b0a9a733409979432b3e86b57dead2f216",
           "blocks": [
-            "6781a726a24489384d1b65f3c3cffbb24dc073c7cc439500db84c4552ebf9265",
-            "3893233d3220ac84d48e556d6150e5a130e5efcb7be144f5da2b3438e8faa0a9"
+            "f7d96cd7d8c5dff4b3d05a85fa5e8bc9a8d5b11d68812acfeb77e40519ccd61e",
+            "e88b17a8dbb18c62b1f4377bee65e88e99262fbed90092e3bd33d1555229e2c9"
           ]
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "851700bfd71a6edb542aa3fb3ec742c44113e0725c9983f3bcc6d7180b2f342a",
+          "digest": "8576aebdd51bbb9f6a34d5f2e7bd1417002a72504d0d948fe2480d91cc0f9ed8",
           "blocks": [
-            "707574a4df81d12c7d8e823d82af5a9c600edf196b7eadc8b5e49155f6cf8629",
-            "62e4f5899b22a77c9581d2723799192d913ca34b6543272ce7882b0786e72d67"
+            "7d0d5568a339b610f40e1f24e5b535a9030929c9464edfda8dee8a6e19f498f5",
+            "e0454fd4db34cf1b3dbc1319ba19f5ba5240ffc399ec520250c137317187c144"
           ]
         },
         {
           "name": "Outdoor Dry Bulb (C)",
-          "digest": "aeab80f91e226e78f493fab60b6f045621adaf6c4b0542da2f2072846a7fe47d",
+          "digest": "b5540d5598e7199d3ee3341355d30b48c6898d2d59c467c6733a54bbf41166fc",
           "blocks": [
-            "b72214c00945fbfc4231c35abe0e0ba82edd0d9865d1d39b5859a70e46f50504",
-            "036cafea452797a7c5f2cbda6b3d695de20454fe6b11f151c32721fc015f50b9"
+            "020c9e32c81a4b61884b537ea1362e295fa700ee51d6ce0b18c30d2ef8db3b45",
+            "6cc31f46fbce5276dd2b2b41f408303016fff7b8a441f8d59af85e0a1c22efd2"
           ]
         },
         {
           "name": "Temperature - Indoor (C)",
-          "digest": "5c9e3521115ad8a03c102310b4e34659067f17c895b88a76dae94dfaa5544b26",
+          "digest": "226b4a9d4da91899984b3d25f8c3eb620c8387ec53fcd47d9db709efff34a953",
           "blocks": [
-            "2bb5e1b0e9e89edf25c47d6a331456c4230bb9d36acbc22937f61afa4876b0f3",
-            "6d93c5717971f21f4c6654e1dcde7c604b163a29daabba9c802f05365111b6a5"
+            "ff6ed4a72553aa96aad62d7633463dc75e9489b0bedfd5cf735766718161ef27",
+            "a7be1bbecd6cf2319e41dece216b68a0be1df3212e9e9067228bc09b007831d7"
           ]
         },
         {
           "name": "Gas Boiler Electric Power (kW)",
-          "digest": "4e88a028a72e3a8469a8d5111fbc7e31e2c90fb80241c550b5fb9229b71e4552",
+          "digest": "e8279a7ceb27d48ee8e7c2cb58b9fb006eaf1ecb70a5c084e3c0c26f355df4ca",
           "blocks": [
             "0234cd9cc76eba60299e64141e555bb315a7a93a7aefec4389dd0978e2810d9f",
-            "f13ad7eb48ccce2f4d7d3838c997cb1f5e60c9c2c0c6d312afa79f6941768788"
+            "d69c63e69742e07115f284a2fc50e8f18cbe9c75bacb4776c4ebe1a4ca65c994"
           ]
         },
         {
           "name": "Gas Boiler Gas Power (therms/hour)",
-          "digest": "dc20af90b059af5ab34f787a63033c6b3da80f63160b55ac2c228729b2cc6c22",
+          "digest": "3936fb5b5dcb3084b7c18c89d7eb09e156b2baf8b3e9482b02907d64495db4b8",
           "blocks": [
-            "0c44e3317b7af96e10139884145ba85719d4016273b41d90ed43290f273e40b3",
-            "385fda74a69a31f3971574ca60c90d004b1895675001e7ae9b2261556e0c7031"
+            "1dce9ca2f245addbfef35a662875b5a873d404ae82290d117f6a4093b0217e7e",
+            "81d933892c4dc47058e6f6f83e6696d7ec9f7e281c5488f88f4b5c751c51be43"
           ]
         },
         {
           "name": "Room AC Electric Power (kW)",
-          "digest": "81be5df41807a821ee8078960af1613f6d3d7d3267156801493a527ad66199f2",
+          "digest": "870d531202267c40a02b378a18dc62e48e29e3ff841694b7f885cb708e0d56d1",
           "blocks": [
             "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
-            "4a24eee18faf58b9efac59c8c40eb55ea1f38c5f4814976a416000e02d4c2d8e"
+            "7f7c38f81a92a28e5c541f3178c9389eaad3bcd739c623a8b10c693d27ae22e6"
           ]
         },
         {
           "name": "Gas Water Heater Electric Power (kW)",
-          "digest": "81be5df41807a821ee8078960af1613f6d3d7d3267156801493a527ad66199f2",
+          "digest": "870d531202267c40a02b378a18dc62e48e29e3ff841694b7f885cb708e0d56d1",
           "blocks": [
             "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
-            "4a24eee18faf58b9efac59c8c40eb55ea1f38c5f4814976a416000e02d4c2d8e"
+            "7f7c38f81a92a28e5c541f3178c9389eaad3bcd739c623a8b10c693d27ae22e6"
           ]
         },
         {
           "name": "Gas Water Heater Gas Power (therms/hour)",
-          "digest": "20565df9480439dc3652f50f40cc5d65292d04f64a18c1e399fe5cdecfd4013a",
+          "digest": "4ed2649d5ee0bba2565ef7e12dee6246071fc7e324d769b369cdc542dbd6deb7",
           "blocks": [
-            "509091fc8a996fc438f0750ac2818765328cdc5fdfdb2a63f349e92aaa42c54c",
-            "fbb2153c58b4285c7f03653fca894ba144a75a94b8a516617ed76cb9166f13f4"
+            "e2c8d4da8bb68fc9850e810db8ff865f5350b717d572de5eec7f13c9c42a4d93",
+            "6dab53b9d1aeac7e8ed221f7755d821ef35aa92d0376328414b2abb4b89d2acd"
           ]
         },
         {
           "name": "Clothes Washer Electric Power (kW)",
-          "digest": "bc9a40b59b2fcbb65d41d89b2233cb5ca3e2010a7d32dc5ee7b11ce6db79fdcb",
+          "digest": "a53d3f44c8b24a5af79db3a50a4cb4f0a5e93ead481ced90e322c3d52326525d",
           "blocks": [
-            "54b289cb246131627d4aebe9a180976c5640013053deee9b3603c909aabc03a3",
-            "7bbc2857ae0e5bd37363f9eb10bf495c01caafb3cd1deae79a2ef3f5c947e9fe"
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "3d5944aa39fddbf1cce8797ed9566895831bcde17c24ba3741cc13626c0142ae"
           ]
         },
         {
           "name": "Clothes Dryer Electric Power (kW)",
-          "digest": "eedb08fe99deb5fb3738ff3492e426c753ad89b2e8de8af6a15ace9415a8ab93",
+          "digest": "9427732f9c7bdf942c28108b154149451fd054f3e19ceb8dc24d70daf1983dfb",
           "blocks": [
             "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
-            "96e6dadc66ab886610f6ac24c9dfb3bd429bdce8097dbbfd08e668870e5cbf13"
+            "035ed061f53294450671eb4c1a6a6cfb03ae5daadb9d628979a08d1e82d2e732"
           ]
         },
         {
           "name": "Refrigerator Electric Power (kW)",
-          "digest": "9ba7d468e64429441182c40684f4614c8232ba1cfb54c0add7d18f30a969adcd",
+          "digest": "4d9fe56a91fe588591e20180279f7c608749047188c926a0b26d95a78f20eadd",
           "blocks": [
-            "91d0916c11409e8db661811b38e46753cc3db10fd20e1a7c4ca7fd4e928541c8",
-            "d60870e57575ac6987e7b9fae3e192090030a8e23274d63f8d4bec32bc4ba955"
+            "05c0636064705fdb63c1fcd59d609c4af9269b9cf6406e62758c85d0595958af",
+            "0c44a924be4db576719091d9d04d74e316dc2c3056bbd5b6234835db0da83d46"
           ]
         },
         {
           "name": "Cooking Range Electric Power (kW)",
-          "digest": "28d5415a7d63015c10393146a2ecc3a2b891dd82fe2340b0b64325d0445605f7",
+          "digest": "2a625bfaf159f98ef3e2ec306e5d2ed8c73efbf456e186ba916d57e3f19af695",
           "blocks": [
-            "db1ded3534f49cedde719c31d2e2daa5136e48c179c2b7ca4caed2c9050d314d",
-            "42f3f10ce9adbc93510bf215fef0e93d3977457cec42f79c7a2ca1faf13d7a71"
+            "1e1fb5e609e224d9785a10ae3b317561ac7d0f1c28f4693cd0b505b941946cb8",
+            "1a831a71ea6edb4a8f001b85c8026f033afcb3ed09e4e24ab397971127ae9940"
           ]
         },
         {
           "name": "Exterior Lighting Electric Power (kW)",
-          "digest": "fae2b54ccd49dc29e59a75d94c4ba3f3998ff07a880d553a7a77de997acaa26e",
+          "digest": "34cb654d926e06b149a1d4f3a89103c6d4225d98f4dfedb1c5b0827ebdb01047",
           "blocks": [
-            "ce26ff70987c47189e8d2ac8e6bce719c575cf33fbaf2a8e601289cfda8cbad2",
-            "58825d1dcf18aa3472381796651699827aeb939aa7352ae470f2cadab75e3659"
+            "588109bc613480bbed720f370758885e6943fcf431ef0475861df58a05e6ad15",
+            "a133e3cf9e48ae07dee64d7e667c6430fdf67dd7955ca79b21a0ca40cf2c275b"
           ]
         },
         {
           "name": "Indoor Lighting Electric Power (kW)",
-          "digest": "4e3eafad6ee253ab7adb3382e1c3feccd36737171b7074702c1bb43fd814e0ec",
+          "digest": "a917014921185fea919f0f1a760a2c0403caa907c0f9c593f6df4a35a316b5e8",
           "blocks": [
-            "5d49ca0518e4e521c28310e1a073f1822222cc65695e273fff5b95254b101cc9",
-            "9d22ff59cff56ae8c50b1a9509a1f8a0a1eedfe5af4b148d82ddb718f3d6508c"
+            "134923ed2b1474755f9598a63467bd30fbe2ef794b779040c01cb4e2f0b963c4",
+            "d98add458240ede048ce890327c9f02cc75c4564d66452f10538ebc356a441af"
           ]
         },
         {
           "name": "Ceiling Fan Electric Power (kW)",
-          "digest": "ff2d7c9ee4217eeb6cccab2492ef7a1b3cd30a7c48eaf0bce70e759deb8769bf",
+          "digest": "f9f1ce4ae2cddfe8b0a87f403d3e3bdb19dd19165eb20c8fac2be5731669d2e2",
           "blocks": [
-            "25c89b13d7eb0b534c08128914e5b40906a1ecfff2e8296a35cb2d78bbd8cbcd",
-            "c55fe68598a1c94d31d7ff9a4989b02dc79e55e846d2fbc615bdb30bd160166b"
+            "79f0c88d3f3b2beca0b5e4a8386563dda74e8aca2e858919271184f06028402f",
+            "f597ef87c064bb7b6f7684e989ce48cafde0546a659a3e6414633bb768649019"
           ]
         },
         {
           "name": "TV Electric Power (kW)",
-          "digest": "51848d2f1adfc5859a31bacd543dd073587ae1f632b4fa3b46c7cedb4756dacf",
+          "digest": "acb09e492ee2e60a9ccfb02ed384f8e4074165fe3e2fe2506bda95f81543500f",
           "blocks": [
-            "894c2ac83f48216443466e4181f5a8b8a87d82addd30a030113b92c6e0352b71",
-            "ab2172e88ebda13061fb9d2c12ac2ebaa121b7d31ed02bc30793ea241631e110"
+            "acb7494694de9176b4a55c844e966c4c96f6cdff42c0d1b8f5a98d6f8cfa379e",
+            "eaa0d195f0255b0eefa1e5d41bd2a51d12c5253153b036be55c742a02185fb4b"
           ]
         },
         {
           "name": "MELs Electric Power (kW)",
-          "digest": "8683fa2ca95a0727b99d37e7c21fe40717b54440e1f16fef6ccba3b319638ea3",
+          "digest": "400fc61be2c748be969f29897af3079c0ef74d7c1c2f88e7c09475e92692eee7",
           "blocks": [
-            "7caf34c56b2bc9a5d2a6c2bc608315885e4169274ff4593d00e89dd0b4bbbc12",
-            "f24163b932882f3b6749d90041b3688b5459e0b11a1f45d07cb19d98dcdbe3c5"
+            "d3817b0d42f2db7f4970aa319bfcbe11646b08081d2899ec6347ffef8bf4b0fc",
+            "a907a35481d2678623c0cbb0b16b0fd28f3639c3d782b9d39fba2c959d711529"
           ]
         },
         {
           "name": "HVAC Heating End Use Electric Power (kW)",
-          "digest": "5017ea91522701c81055155f1811f324d19c9f618534725536f58d72e1a2b3e7",
+          "digest": "12bbdb5ed0ed3192c15edbeee933a61c5dc9d3d56627399a0addded5dbb130c6",
           "blocks": [
-            "b5ee525419faccc36d74c7f83028e2d404a4e75d69fdd9655acdbbc4b8a35693",
-            "f9710b580061af5e0ab65580cc90674255705cce83d935234955f88e727eaf8c"
+            "e6f6dd40f4695e00b2d861a630898e706a13a711e5d90164747c9ec9db21949a",
+            "74001a1b7871c61271e0310fd5489b145292318e87d081e9d1a71b1d88fe7c6f"
           ]
         },
         {
           "name": "HVAC Cooling End Use Electric Power (kW)",
-          "digest": "bf6d78343477a44673e9f640bd1e2b2da5fa892d5af266a976da0e8610b94f1d",
+          "digest": "1383137ab0e85cfbf3d89d8043a36fc1b6aea3300197054ba52db5d202b64c44",
           "blocks": [
-            "99f55fe01a1c5c62106d95058c1b0d96f0068bcf6b8d8c79bc589def0e83f1c1",
-            "9de33148b9c8eed942aad8392259e11f47b1e4a008714006dec151ed1ab60cab"
+            "40731834b9f46a6a95fded52a6883a8a61b57b3f006b001f4ef57a7f292e3da2",
+            "c45a9cbcddbf74ebd11eaaba6a8c55e93e7b662a53c7a259109a49d042989183"
           ]
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "7ab5a3f4d3527fc7bbf0d5fa5dda561389a12afaea11a221586b7434bf27cbd2",
+          "digest": "6a2fbb679631a2aafaf13c48980239074351ca84904beaf157c7754346b6e1be",
           "blocks": [
-            "c26021a242be0712e57cca81b497884e3af6242f1672ca60cd3769c6944b46db",
-            "94c1289e7ee3c6da1f721a22c3e53c007f3d763e20166bbc7c5296233f8235ee"
+            "d2426873e1492f020fb6505b7b8b9cbbfbe7daa000606037974c7de93fd97890",
+            "d8e8b33b13dffbdc1500090e79fba0471d32cbc10327120867bbe806adb8454d"
           ]
         },
         {
           "name": "Other End Use Electric Power (kW)",
-          "digest": "4aa7c4afd9d6434e1e1aaf0f1d01be6f5870d76b7b6f5bc3dfff79de4025842a",
+          "digest": "496d678494e89d800456ed8e994e6b3f7038fd419434124734880355990eb3c6",
           "blocks": [
-            "aee754b97771924267e9ae8bde2c65c50a3f6dd2f14db94594b4eddbfef6686a",
-            "ed5ef4d0387cd54d6d9890b69bd737913fdbfd085c11358320a88ea53b32ba9b"
+            "388a190c6108b662dc23d8efc7a16a8aeea6d5883d2207dd9e73dca7fcf79626",
+            "d6150e39b04915d8ebca0e1776cfd27bbd01f7ff3d8d19e3e78f87f022506354"
           ]
         },
         {
           "name": "Refrigeration End Use Electric Power (kW)",
-          "digest": "54a44899eb4182c9c1ffc9e4cbf54375d73de236ad53cd8b161bb1eb6c2b87e2",
+          "digest": "4d9fe56a91fe588591e20180279f7c608749047188c926a0b26d95a78f20eadd",
           "blocks": [
-            "794807f9d20cd55847946b32db8606fdbb1d1f30905a6456ecb54128e220df6a",
-            "a782006f26bcb280465bf640270bff5e7c4e00b68e47a168c322ea7ae2c1d3ed"
+            "05c0636064705fdb63c1fcd59d609c4af9269b9cf6406e62758c85d0595958af",
+            "0c44a924be4db576719091d9d04d74e316dc2c3056bbd5b6234835db0da83d46"
           ]
         },
         {
           "name": "Lighting End Use Electric Power (kW)",
-          "digest": "837ea9c685ee7d5b130d1c0547dc584254b2ea495b5d3ff6fc30ce8c7d388959",
+          "digest": "5555a81a88a9e4ce6456f14faac29fe4ba570f3598e9692f1d23a0789769da62",
           "blocks": [
-            "ab55f975310f7b9375934891264ecb1c20b70d207884d74b9dcc36e196e33a2e",
-            "f6716e106bf7fb598d0a9f6b7908b9903db651e57a177941b1b48f9a33978cf0"
+            "1375d1aadc677c7bce7daea03dd5c11e1e44c036fa700a80e5c3f3b1473e92c9",
+            "e903f41fe0043675222771ab1c5f12b1cbd4821a82f671ef24c4ba5227fb4b70"
           ]
         },
         {
           "name": "Ceiling Fan End Use Electric Power (kW)",
-          "digest": "ff2d7c9ee4217eeb6cccab2492ef7a1b3cd30a7c48eaf0bce70e759deb8769bf",
+          "digest": "f9f1ce4ae2cddfe8b0a87f403d3e3bdb19dd19165eb20c8fac2be5731669d2e2",
           "blocks": [
-            "25c89b13d7eb0b534c08128914e5b40906a1ecfff2e8296a35cb2d78bbd8cbcd",
-            "c55fe68598a1c94d31d7ff9a4989b02dc79e55e846d2fbc615bdb30bd160166b"
+            "79f0c88d3f3b2beca0b5e4a8386563dda74e8aca2e858919271184f06028402f",
+            "f597ef87c064bb7b6f7684e989ce48cafde0546a659a3e6414633bb768649019"
           ]
         },
         {
           "name": "Plug Loads End Use Electric Power (kW)",
-          "digest": "1739df67aaeebeb9b8a0684337112debbe3f7231d77e7e9a624cfadc45cd5806",
+          "digest": "b34e167bdca783ad9c82fe989635ae530114c3a6161922c51b3695fdfbf67869",
           "blocks": [
-            "84926868c46bbdda11c0aa41c2c48f4aa6abee9a2bb63c5943854ed3d162833b",
-            "f0d359df77daa8bdc447996c7745df52f57523925b913a503e6d85c893e226e9"
+            "a40ba4e9d5e8779a9279e9e5485ce3e5286d0ceb2b5b7d4fa93eea1e252690c0",
+            "e68118ede0cd0322879e4ca0edf16e38b6af8e9d6d5d9e71e8f5c5f40eb43bb3"
           ]
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "7037318dbcb8809fd3d03ab0293d58666df18363f0144ef65b738ca3fbe028f0",
+          "digest": "f7d4a7a24961c7cfdbe9557c6b22895bc006b4617c8034815b907f3fa9b521ac",
           "blocks": [
             "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "d69d411b56d3a2b64ee95edb489d83fd913e8dfa12a620656ba2ace261723f6e"
+            "ca691ef6d7096e99f2e593dfe1fadd6e1ec7c808ee629ada6a4cb9f972090143"
           ]
         },
         {
           "name": "Temperature - Ground (C)",
-          "digest": "5f20ecf4125e1cbe97661d18bdea710206e4389a5d07a126bf5d4bdea3a8b660",
+          "digest": "fc1eef4a96e39dfde4d90e5882bd91ec71335cb3217ddaaba9d36dff8f2beeb2",
           "blocks": [
-            "2f9eccff65c74b10191407b2ca9643b29f8496487474b0be501c22071652fb8c",
-            "b69e79acc951fcdabb007f25d38fadbdb5c2619b6950745552c860fd28cecdbd"
+            "dfd0ac056884092fb244987bcd839582b2c0be56d40e9333b990b2e24923a241",
+            "046fa4e2d6435f64edd9a66cae3c68711601a8f36b154ed935c4ba7c06cdda29"
           ]
         },
         {
           "name": "ASHP Heater Electric Power (kW)",
-          "digest": "92af5380fc9ecbd805e588a9bf7a70468c86ec60e92c21a7fc943867c83aaf4e",
+          "digest": "fc2dcd648cf5b47d41694011999195caf608b07e453f80af45e84f033f3db2df",
           "blocks": [
-            "dff6d92404b145e9707a7b7df97c1802a71bec978b6c9e2339817096eac20c9b",
-            "f755d7919baee09513c0c33a369496fcccf559c4a4b48fc30c5cdfba9e58e645"
+            "6177f3cfa51268c097ddea89a07c49fa1fc8bd00ffd0287702bedbd5a3c82334",
+            "acc79aaad9e9f03bfe4206ee7a0cb7add73e421873aa851d58d7cd4da7444183"
           ]
         },
         {
           "name": "ASHP Cooler Electric Power (kW)",
-          "digest": "23928fd8648a19ec97e653591bd2690cfd9c4bb38210048327cb0c30522165a4",
+          "digest": "1383137ab0e85cfbf3d89d8043a36fc1b6aea3300197054ba52db5d202b64c44",
           "blocks": [
             "40731834b9f46a6a95fded52a6883a8a61b57b3f006b001f4ef57a7f292e3da2",
-            "2565c75a1be6e9874cf91554f70118f6fdf67ad98462c13d8799f66a19568327"
+            "c45a9cbcddbf74ebd11eaaba6a8c55e93e7b662a53c7a259109a49d042989183"
           ]
         },
         {
           "name": "Electric Resistance Water Heater Electric Power (kW)",
-          "digest": "7ab5a3f4d3527fc7bbf0d5fa5dda561389a12afaea11a221586b7434bf27cbd2",
+          "digest": "6a2fbb679631a2aafaf13c48980239074351ca84904beaf157c7754346b6e1be",
           "blocks": [
-            "c26021a242be0712e57cca81b497884e3af6242f1672ca60cd3769c6944b46db",
-            "94c1289e7ee3c6da1f721a22c3e53c007f3d763e20166bbc7c5296233f8235ee"
+            "d2426873e1492f020fb6505b7b8b9cbbfbe7daa000606037974c7de93fd97890",
+            "d8e8b33b13dffbdc1500090e79fba0471d32cbc10327120867bbe806adb8454d"
           ]
         },
         {
           "name": "Dishwasher Electric Power (kW)",
-          "digest": "f4b780e326945596df3fad5718bba504d32de4f41e10fd74e30f32cdd86aa04d",
+          "digest": "3a4a8c0ed1be4d64679802264e48bf1f01903fea0d12ad265b662d7f1a061ce8",
           "blocks": [
-            "b3d51eaacbe5f65f34ce4f867815519fa072f5c6dc28a397d817919c9d59b8db",
-            "59ef5fbe7071136777ae9fe99064a77bfaa0b2e2a233c5797ae6c83e0f5318ed"
-          ]
-        },
-        {
-          "name": "Gas Furnace Electric Power (kW)",
-          "digest": "5e7f2ae6d2914ec15c5b09b645b9fe64a9602af408abe59348cdd3e324fc1d44",
-          "blocks": [
-            "8a0934d9cf0a3b69e850b153430073e16267e5ad7798384fb10fe3669ab1fe9a",
-            "b121241217764bb0c9e101aff5c6bc62f1c1d3ad1a4631fa112c45e034d320b0"
-          ]
-        },
-        {
-          "name": "Gas Furnace Gas Power (therms/hour)",
-          "digest": "04de158daf846810bc8ca1fba8cb686ecec8cad57cb2db312ff7240841fe8e4b",
-          "blocks": [
-            "1f35731ec62b33edeac53fb1b7101cc5316f3ac76e24cf7fec85a4cf66225f02",
-            "db368ccce01473e37dee45c6b1f99794684418cb0d044bd4a3312b27c0f4091f"
-          ]
-        },
-        {
-          "name": "Air Conditioner Electric Power (kW)",
-          "digest": "f2527700d7d937967353221b80a2914159ac2c085aef68071f1e4a645e59d19b",
-          "blocks": [
-            "02948c75110c839ede59d24d99a38d8f55d807a1e62d954f75e62c4d69769fee",
-            "9748d01a082d15b8b5dc21ef20fe2c1d8ec5844bfeffb68124563be66ba196f6"
-          ]
-        },
-        {
-          "name": "PV Electric Power (kW)",
-          "digest": "b5ce9b7b7907b5df0fdb3a0778b675bc198742be28d09f87f6be0b36ad96cfee",
-          "blocks": [
-            "75490e4e77dee90a131a591d3695bb8140fc99bc8815dd31a7a92563a8b091da",
-            "c616d98ff5933c4a14a6569a30b7b346b44ee804b795652419c976f37ae1f48a"
-          ]
-        },
-        {
-          "name": "Clothes Dryer Gas Power (therms/hour)",
-          "digest": "ac851662e0f690ee4da072d75338696faa1f56431b6324bd7ac96afa67c6e73f",
-          "blocks": [
-            "aa45c9f48cd479cb24f2e93c00e62199e2dbd1803278b04e5a2fd489523e0ccc",
-            "72dffba066858fd2bc0540bc50cafe2e9c814a83ad8794848460ceedbaab88e1"
-          ]
-        },
-        {
-          "name": "Refrigerator #1 Electric Power (kW)",
-          "digest": "558181ee59a588de7e522e922cc4b9d398abacf7df6348e30d6ef9caab6a40cb",
-          "blocks": [
-            "eca50e2ff0c189c021b1bb1aac9f19304866fcae52e48b67e38e47c8deef9414",
-            "a6b405b7ee6372258ca67ceead8405716148c60cd5c722f07d3f9cf1fb9a9f74"
-          ]
-        },
-        {
-          "name": "Refrigerator #2 Electric Power (kW)",
-          "digest": "a3d0d063551be0194975d01b90bc39e4047fb64d152ccee4d126ea6b393c1582",
-          "blocks": [
-            "c9c8abaec01bb93585e6cbda6d8114d8a569542bfd0c1f5011df582e2f9b0cf6",
-            "c98a548c4136ecab63ef38b01b36398047b56fb2841b74be0e866472e7459ae0"
-          ]
-        },
-        {
-          "name": "Garage Lighting Electric Power (kW)",
-          "digest": "e035365251c686b5e7e8ad9313faf5c39b22437ae197766d93c98279117f00e4",
-          "blocks": [
-            "3056b5dc207df3e11e3d61cc6b55d266988edfc6ff571d7b7b3faa5db066b938",
-            "b1cfd019e80cf4eaea2c752025ead6342b3ccd8fc1e2985c052f4f10f0ca7681"
-          ]
-        },
-        {
-          "name": "PV End Use Electric Power (kW)",
-          "digest": "b5ce9b7b7907b5df0fdb3a0778b675bc198742be28d09f87f6be0b36ad96cfee",
-          "blocks": [
-            "75490e4e77dee90a131a591d3695bb8140fc99bc8815dd31a7a92563a8b091da",
-            "c616d98ff5933c4a14a6569a30b7b346b44ee804b795652419c976f37ae1f48a"
-          ]
-        },
-        {
-          "name": "Temperature - Zone_2 (C)",
-          "digest": "d132326ca29c90d1e9d2efeaa58435398e709c1ae10155b5119cc81720955744",
-          "blocks": [
-            "c2e6ec06bfec02a5ac5f9a52cde96b476206550e9442a0510f920f584b71b5b6",
-            "46b4768ced00fe7272c43fc457898d17e2611403b1ac476dadb8be1169c705b0"
-          ]
-        },
-        {
-          "name": "Temperature - Zone_3 (C)",
-          "digest": "ad58bf6d2b06eccb62dfa880109b50fb046399cbd4ca0ad5cc45c06d875cc49c",
-          "blocks": [
-            "860dff6189bbaad8c705078e5c94f420bd4560d989aedf6d94d09b88184d56ce",
-            "445d6ebb9559249e4f2e60f4d041378db5ce9e73b4598522b5405e88401bd8e6"
+            "69c01e75a709c17170b499e050e82d3f4e20963ba829aa1cd01770bbee173a58",
+            "fdd8cc798b74060928424567368cbeac847f5eb29af5fb79c07067525832a9af"
           ]
         }
       ]
     },
     "covered_weight": {
-      "num_rows": 165,
+      "num_rows": 167,
       "schema": [
         {
           "name": "Time",
@@ -1345,422 +1202,279 @@
           "name": "Dishwasher Electric Power (kW)",
           "arrow_type": "Float64",
           "nullable": false
-        },
-        {
-          "name": "Gas Furnace Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Gas Furnace Gas Power (therms/hour)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Air Conditioner Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "PV Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Clothes Dryer Gas Power (therms/hour)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Refrigerator #1 Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Refrigerator #2 Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Garage Lighting Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "PV End Use Electric Power (kW)",
-          "arrow_type": "Float64",
-          "nullable": false
-        },
-        {
-          "name": "Temperature - Zone_2 (C)",
-          "arrow_type": "Float64",
-          "nullable": true
-        },
-        {
-          "name": "Temperature - Zone_3 (C)",
-          "arrow_type": "Float64",
-          "nullable": true
         }
       ],
       "columns": [
         {
           "name": "Time",
-          "digest": "81ca70df200b9f43667b64cbb0cfc14b5e316b612a137c1af1e8f0409ffa5203",
+          "digest": "368d22e72947c0bda1d02aca13b7a73bed8f5f5d7f450ff743e4ee582f99866f",
           "blocks": [
-            "890816e7013d6c52615b9773f4ce22348a797c64b61c22ca222b58a6144ce994",
-            "27a235974db50df4e5e91280e4038e30fb7ce91a31561f5212018cfd8f9b6401"
+            "b9430420e67262de1ae6b5e7e84b13dff6f35b2afbaf0efbdd701385dac7ee4c",
+            "9dd9bd4c659b0e0b1ae694ad8a89f50e2900e86a766b57fbd51c703f5188f1f1"
           ]
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Total Gas Power (therms/hour)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Outdoor Dry Bulb (C)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Temperature - Indoor (C)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Gas Boiler Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Gas Boiler Gas Power (therms/hour)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Room AC Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Gas Water Heater Electric Power (kW)",
-          "digest": "8cb8b97a3f890632b2fad7b85aebf76f84710783c18871ae8114061ebbb2e195",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
-            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
-            "7d49ab7dc24f81b88fe63e4bfb9ab919ef504169ebb02aedb15507db34c8257a"
+            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Gas Water Heater Gas Power (therms/hour)",
-          "digest": "8cb8b97a3f890632b2fad7b85aebf76f84710783c18871ae8114061ebbb2e195",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
-            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
-            "7d49ab7dc24f81b88fe63e4bfb9ab919ef504169ebb02aedb15507db34c8257a"
+            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Clothes Washer Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Clothes Dryer Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Refrigerator Electric Power (kW)",
-          "digest": "8cb8b97a3f890632b2fad7b85aebf76f84710783c18871ae8114061ebbb2e195",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
             "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
-            "7d49ab7dc24f81b88fe63e4bfb9ab919ef504169ebb02aedb15507db34c8257a"
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Cooking Range Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Exterior Lighting Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Indoor Lighting Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Ceiling Fan Electric Power (kW)",
-          "digest": "8cb8b97a3f890632b2fad7b85aebf76f84710783c18871ae8114061ebbb2e195",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
             "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
-            "7d49ab7dc24f81b88fe63e4bfb9ab919ef504169ebb02aedb15507db34c8257a"
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "TV Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "MELs Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "HVAC Heating End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "HVAC Cooling End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Other End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Refrigeration End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Lighting End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Ceiling Fan End Use Electric Power (kW)",
-          "digest": "8cb8b97a3f890632b2fad7b85aebf76f84710783c18871ae8114061ebbb2e195",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
             "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
-            "7d49ab7dc24f81b88fe63e4bfb9ab919ef504169ebb02aedb15507db34c8257a"
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Plug Loads End Use Electric Power (kW)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "81be5df41807a821ee8078960af1613f6d3d7d3267156801493a527ad66199f2",
+          "digest": "870d531202267c40a02b378a18dc62e48e29e3ff841694b7f885cb708e0d56d1",
           "blocks": [
             "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
-            "4a24eee18faf58b9efac59c8c40eb55ea1f38c5f4814976a416000e02d4c2d8e"
+            "7f7c38f81a92a28e5c541f3178c9389eaad3bcd739c623a8b10c693d27ae22e6"
           ]
         },
         {
           "name": "Temperature - Ground (C)",
-          "digest": "f5fb7946ee1d64ced1518a962d8c379803c40330d979839c95d593b2be2daf8c",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "5978803b433b6f446fc025814eb9a8c70db04372b9ce9c382204b7349b998663",
-            "6176e45205702913236067ded6d658a2fb784508888a081a7fa7af7d3788447e"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {
           "name": "ASHP Heater Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "ASHP Cooler Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Electric Resistance Water Heater Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         },
         {
           "name": "Dishwasher Electric Power (kW)",
-          "digest": "8cb8b97a3f890632b2fad7b85aebf76f84710783c18871ae8114061ebbb2e195",
-          "blocks": [
-            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
-            "7d49ab7dc24f81b88fe63e4bfb9ab919ef504169ebb02aedb15507db34c8257a"
-          ]
-        },
-        {
-          "name": "Gas Furnace Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
+          "digest": "a764fb36dc99c29b40cb122d28461d09beee38b9efaf4d512774dabc3463b491",
           "blocks": [
             "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Gas Furnace Gas Power (therms/hour)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Air Conditioner Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "PV Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Clothes Dryer Gas Power (therms/hour)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Refrigerator #1 Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Refrigerator #2 Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Garage Lighting Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "PV End Use Electric Power (kW)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Temperature - Zone_2 (C)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
-          ]
-        },
-        {
-          "name": "Temperature - Zone_3 (C)",
-          "digest": "15199e988cbbd0d1328e281745735aa28801d34b2ed05ae745116cb5bcff61d3",
-          "blocks": [
-            "07be496ad2395aa6788a10dd3430f7204c0952ae035e680b2ac4992db2207c43",
-            "e883763bffa1fd1c23a01a8e174de49202208825f24482afee5ce1c7dcaf0bca"
+            "2309eecf4c0cd5168df6289e13d08361c37a38ae97fd2cfce19bbb84ed42080a"
           ]
         }
       ]
@@ -1871,16 +1585,16 @@
         },
         {
           "name": "status",
-          "digest": "73432e712fa7a6a5343cfb080584e4606f11956f603d3f604d88e1661f203474",
+          "digest": "14838214d1eb779694b7b044b1aaa79c99b44761650aa74e4ef4b255125a7ec5",
           "blocks": [
-            "73432e712fa7a6a5343cfb080584e4606f11956f603d3f604d88e1661f203474"
+            "14838214d1eb779694b7b044b1aaa79c99b44761650aa74e4ef4b255125a7ec5"
           ]
         },
         {
           "name": "reason",
-          "digest": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96",
+          "digest": "e387276b10cd326deb5c58a253b30f196528c6cd15d764381ee39a95d8da2149",
           "blocks": [
-            "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+            "e387276b10cd326deb5c58a253b30f196528c6cd15d764381ee39a95d8da2149"
           ]
         },
         {
@@ -1892,9 +1606,9 @@
         },
         {
           "name": "periods_folded",
-          "digest": "e165f49bedf17fc28818cf621764e30752a0054375d99e82635b7394a9419c1f",
+          "digest": "cb02799b067aa2203a2590a0ac6bd77fd345c0f90edafbd3c719a326ccbe6a41",
           "blocks": [
-            "e165f49bedf17fc28818cf621764e30752a0054375d99e82635b7394a9419c1f"
+            "cb02799b067aa2203a2590a0ac6bd77fd345c0f90edafbd3c719a326ccbe6a41"
           ]
         },
         {

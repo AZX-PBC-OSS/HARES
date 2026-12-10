@@ -12,6 +12,15 @@ use hares_input::hpxml::BoundaryType;
 use hares_input::{SetpointSource, SiteLocation};
 use hares_types::{EndUse, EquipmentId, HaresError, ResolvedParameter, Warning};
 
+/// The envelope LUT provenance types a [`ResolvedBoundary::lut`] carries, so a
+/// caller reads a boundary's selected construction through [`crate::resolved`]
+/// without depending on `hares-input` directly. These are exactly the types
+/// reachable from [`EnvelopeLutProvenance`]: the row reference, the selection,
+/// the per-filter outcome, and the filter column.
+pub use hares_input::{
+    EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutRowRef, RowSelection,
+};
+
 /// The envelope half of the read-back, computed where the RC network is
 /// assembled (`build_default_solvers`) and carried to the dwelling's
 /// assembly, which adds the equipment's half.
@@ -151,6 +160,14 @@ pub struct ResolvedBoundary {
     /// the F-factor slab method.
     pub r_source: RValueSource,
     pub layers: Vec<ResolvedLayer>,
+    /// The selected envelope LUT row's full provenance: the row identity,
+    /// how it was chosen, and what each supplied filter did. `None` when
+    /// the boundary selected no LUT row (fenestration, slab, explicit
+    /// material layers, an absent LUT, or a relaxed unknown/unresolved
+    /// boundary-name fallback). Relaxed filter misses, ambiguity, and
+    /// high-R minimal fallbacks still select a row and carry populated
+    /// provenance.
+    pub lut: Option<EnvelopeLutProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +238,7 @@ pub(crate) fn resolved_envelope(
         hares_envelope::thermal_solver::WindowSolarProperties,
     >,
     window_ids_sorted: &[u32],
+    lut_provenance: &[Option<EnvelopeLutProvenance>],
 ) -> Result<ResolvedEnvelope, HaresError> {
     let mut boundaries = Vec::with_capacity(diagnostics.len());
     for diagnostic in diagnostics {
@@ -251,6 +269,10 @@ pub(crate) fn resolved_envelope(
         // inside face plus the one interior film. The read-back's layers are
         // the same kept layers, so `sum(layers) + films` equals it exactly.
         let r_effective_m2k_w = diagnostic.r_total_m2_k_w;
+        // The LUT provenance is index-aligned with the boundary inputs (and
+        // thus with `building.boundaries`), so it is read strictly by the
+        // diagnostic's `boundary_idx`, never by output position.
+        let lut = lut_provenance.get(idx).cloned().flatten();
         boundaries.push(ResolvedBoundary {
             id: bd.id.clone(),
             kind: bd.boundary_type.clone(),
@@ -261,6 +283,7 @@ pub(crate) fn resolved_envelope(
             same_zone,
             r_source,
             layers,
+            lut,
         });
     }
     // The resolved windows, in the thermal config's sorted surface-id
@@ -399,7 +422,7 @@ pub(crate) fn resolved_infiltration(
 
 #[cfg(test)]
 mod tests {
-    use super::{ResolvedLayer, resolved_layers, same_zone_kept_layers};
+    use super::{ResolvedLayer, resolved_envelope, resolved_layers, same_zone_kept_layers};
     use hares_envelope::{BoundaryInput, ExteriorTarget, LayerInput};
 
     fn layer(r_m2k_w: f64, c_j_m2k: f64) -> ResolvedLayer {
@@ -442,6 +465,75 @@ mod tests {
         let fraction = 6.875_f64 / 8.0;
         assert_eq!(kept[0].r_m2k_w.to_bits(), (1.5 * fraction).to_bits());
         assert_eq!(kept[0].c_j_m2k.to_bits(), (8.0 * fraction).to_bits());
+    }
+
+    /// A compacted diagnostic list still reads provenance by the original
+    /// boundary index, not by the resolved output position.
+    #[test]
+    fn resolved_envelope_reads_lut_by_diagnostic_boundary_index() {
+        use hares_envelope::boundary_rc::{BoundaryDiagnostic, RCPath};
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("the base fixture reads");
+        let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let defaults = hares_input::DefaultsStore::load(&root.join("python/hares/defaults"))
+            .expect("the defaults tree loads");
+        let conversion = crate::dwelling::convert_building_boundaries(
+            &building,
+            building.zones.len(),
+            &defaults,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the fixture converts");
+        let idx = conversion
+            .lut_provenance
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(idx, lut)| {
+                (lut.is_some() && *lut != conversion.lut_provenance[0]).then_some(idx)
+            })
+            .expect("a later boundary has provenance distinct from boundary zero");
+        let input = &conversion.inputs[idx];
+        let diagnostic = BoundaryDiagnostic {
+            boundary_idx: idx,
+            ua_w_per_k: 1.0,
+            r_total_m2_k_w: 1.0,
+            capacitance_j_k: 1.0,
+            n_rc_nodes: input.precomputed_rc.len(),
+            interior_zone_idx: input.interior_zone_idx,
+            exterior_target: input.exterior,
+            area_m2: input.area_m2,
+            r_film_int_m2_k_w: input.r_film_interior_m2_k_w,
+            r_film_ext_m2_k_w: input.r_film_exterior_m2_k_w,
+            r_zone_to_inner_m2_k_w: None,
+            r_outer_half_m2_k_w: None,
+            r_inner_half_m2_k_w: None,
+            path: RCPath::Precomputed,
+            inner_node: None,
+            interior_emissivity: input.interior_emissivity,
+            foundation_depth_m: input.foundation_depth_m,
+            #[cfg(feature = "observe")]
+            same_zone_kept_half: None,
+            #[cfg(feature = "observe")]
+            same_zone_film_r_m2_k_w: None,
+        };
+        let resolved = resolved_envelope(
+            &building,
+            &conversion.inputs,
+            &[diagnostic],
+            &std::collections::HashMap::new(),
+            &[],
+            &conversion.lut_provenance,
+        )
+        .expect("the non-contiguous diagnostic resolves");
+        assert_eq!(resolved.boundaries.len(), 1);
+        assert_eq!(resolved.boundaries[0].id, building.boundaries[idx].id);
+        assert_eq!(resolved.boundaries[0].lut, conversion.lut_provenance[idx]);
     }
 
     #[test]

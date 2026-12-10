@@ -53,6 +53,7 @@ fn cz5a_config(master_seed: u64, warmup: bool) -> DwellingConfig {
                 } else {
                     hares_input::Warmup::Disabled
                 },
+                strict_envelope_lut: false,
             },
             None,
             1,

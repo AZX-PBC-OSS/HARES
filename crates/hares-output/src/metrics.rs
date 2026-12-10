@@ -2273,6 +2273,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
+            strict_envelope_lut: false,
         }
     }
 
@@ -2309,6 +2310,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
+            strict_envelope_lut: false,
         }
     }
 

@@ -9,7 +9,7 @@ import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
 from hares import DwellingBlueprint, SimulationConfig
-from hares._hares import HaresEquipmentError
+from hares._hares import HaresConfigError, HaresEquipmentError
 
 
 def _blueprint(duration_s=48 * 3600, time_res=3600, overrides=None):
@@ -69,6 +69,56 @@ def test_validate_returns_the_resolved_model_dict():
         }
         for layer in boundary["layers"]:
             assert set(layer) == {"r_m2k_w", "c_j_m2k"}
+
+
+def test_validate_exposes_lut_provenance_with_pascal_case_kind():
+    """`validate()` exposes each LUT-backed boundary's provenance under
+    `"lut"` and keeps the PascalCase `kind` spelling the blueprint read-back
+    already carried. The provenance dict is the same one
+    `Dwelling.resolved_model()` returns for the same boundary, since both
+    surfaces serialize it through one helper."""
+    blueprint = _blueprint()
+    model = blueprint.validate()
+    kinds = {b["kind"] for b in model["boundaries"]}
+    assert "Wall" in kinds and "Window" in kinds, (
+        "the blueprint read-back keeps the PascalCase kind spelling"
+    )
+    wall = next(b for b in model["boundaries"] if b["id"] == "Wall1")
+    lut = wall["lut"]
+    assert lut is not None
+    assert set(lut) == {"row", "selection", "filter_outcomes"}
+    windows = [b for b in model["boundaries"] if b["kind"] == "Window"]
+    assert windows and all(b["lut"] is None for b in windows)
+    dwelling_lut = next(
+        b["lut"]
+        for b in blueprint.build().resolved_model()["boundaries"]
+        if b["id"] == "Wall1"
+    )
+    assert lut == dwelling_lut, (
+        "both surfaces serialize the one LUT provenance shape"
+    )
+
+
+def test_validate_rejects_the_base_fixture_under_strict_envelope_lut():
+    """`strict_envelope_lut=True` makes `validate()` fail the assembly,
+    naming the Foundation Wall whose declared R9 insulation matches no row
+    instead of relaxing to a fallback."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            duration=300,
+            time_res=60,
+            start_time="2019-01-01T00:00:00",
+            strict_envelope_lut=True,
+        ),
+    )
+    with pytest.raises(HaresConfigError, match=r"FoundationWall1.*R9") as exc:
+        blueprint.validate()
+    assert "FoundationWall1" in str(exc.value)
 
 
 def test_validate_readback_names_each_equipments_end_use():

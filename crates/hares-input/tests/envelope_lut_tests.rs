@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use hares_input::envelope_lut::{
-    BoundarySurfaceClass, EnvelopeLookup, EnvelopeLutError, resolve_boundary_name,
+    BoundarySurfaceClass, EnvelopeLookup, EnvelopeLookupError, EnvelopeLutError, FilterOutcome,
+    LutFilterColumn, LutFilterPolicy, RowSelection, resolve_boundary_name,
 };
 use hares_input::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
 
@@ -15,6 +16,30 @@ fn defaults_envelope_dir() -> std::path::PathBuf {
         .join("envelope")
 }
 
+const BOUNDARY_TYPES_HEADER: &str = "Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,Assembly R Value\n";
+const MATERIALS_HEADER: &str =
+    "Boundary Name,Boundary Type,Resistance (m^2-K/W),Capacitance (kJ/m^2-K)\n";
+const BOUNDARIES: &str = "Boundary Name,Boundary Label,Exterior Zone Label,Interior Zone Label\n\
+                          Exterior Wall,EW,EXT,LIV\n";
+
+/// A scratch `defaults/envelope` directory from three CSV bodies.
+fn scratch_lut_dir(boundary_types: &str, materials: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create scratch defaults dir");
+    std::fs::write(
+        dir.path().join("Envelope Boundary Types.csv"),
+        format!("{BOUNDARY_TYPES_HEADER}{boundary_types}"),
+    )
+    .expect("write boundary types CSV");
+    std::fs::write(
+        dir.path().join("Envelope Materials.csv"),
+        format!("{MATERIALS_HEADER}{materials}"),
+    )
+    .expect("write materials CSV");
+    std::fs::write(dir.path().join("Envelope Boundaries.csv"), BOUNDARIES)
+        .expect("write boundaries CSV");
+    dir
+}
+
 // ── Loading ─────────────────────────────────────────────────────────────────
 
 #[test]
@@ -22,11 +47,11 @@ fn loads_real_envelope_csvs() {
     let dir = defaults_envelope_dir();
     let lut = EnvelopeLookup::load(&dir).expect("load envelope CSVs");
     // Spot-check: "Exterior Wall" should have at least one boundary type entry.
-    let result = lut.lookup("Exterior Wall", None, None, None, Some(10.0));
-    assert!(result.is_some(), "Exterior Wall should match something");
-    let r = result.unwrap();
-    assert!(!r.layers.is_empty(), "should have material layers");
-    assert!(r.matched_r_value > 0.0);
+    let result = lut
+        .lookup("Exterior Wall", None, None, None, Some(10.0))
+        .expect("Exterior Wall should match something");
+    assert!(!result.layers.is_empty(), "should have material layers");
+    assert!(result.provenance.row.assembly_r_value_m2_k_w > 0.0);
 }
 
 #[test]
@@ -44,9 +69,9 @@ fn exterior_wall_woodstud_matches_by_construction_type() {
         .lookup("Exterior Wall", Some("WoodStud"), None, None, Some(15.0))
         .expect("should match WoodStud exterior wall");
     assert!(
-        result.matched_boundary_type.contains("WoodStud"),
+        result.provenance.row.boundary_type.contains("WoodStud"),
         "matched type should contain WoodStud, got: {}",
-        result.matched_boundary_type
+        result.provenance.row.boundary_type
     );
     assert!(!result.layers.is_empty());
 }
@@ -84,19 +109,42 @@ fn attic_floor_r_value_picks_closest() {
 }
 
 #[test]
-fn unknown_boundary_name_returns_none() {
+fn unknown_boundary_name_fails_closed() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
-    assert!(
-        lut.lookup("Nonexistent Boundary", None, None, None, None)
-            .is_none()
-    );
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let err = lut
+            .lookup_with_policy("Nonexistent Boundary", None, None, None, None, policy)
+            .expect_err("an unknown boundary name must fail closed");
+        assert_eq!(
+            err,
+            EnvelopeLookupError::UnknownBoundaryName {
+                boundary_name: "Nonexistent Boundary".to_string(),
+            }
+        );
+    }
 }
 
 #[test]
-fn window_boundary_not_in_lut() {
+fn window_boundary_type_rows_have_no_materials_and_fail_closed() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
-    // Windows use U-factor path, not LUT
-    assert!(lut.lookup("Window", None, None, None, None).is_none());
+    // Windows use the U-factor path; the LUT carries their vintage rows but
+    // no material stack, so every lookup fails closed rather than returning
+    // an empty layer set.
+    let err = lut
+        .lookup("Window", None, None, None, None)
+        .expect_err("a Window lookup must fail closed");
+    assert!(matches!(err, EnvelopeLookupError::AmbiguousRows { .. }));
+    let err = lut
+        .lookup_with_policy(
+            "Window",
+            None,
+            None,
+            None,
+            None,
+            LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("a Window lookup must fail closed in both policies");
+    assert!(matches!(err, EnvelopeLookupError::MissingMaterials { .. }));
 }
 
 #[test]
@@ -116,29 +164,33 @@ fn foundation_wall_has_layers() {
 #[test]
 fn rim_joist_lookup_succeeds() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
-    let result = lut.lookup("Rim Joist", None, None, None, Some(10.0));
-    assert!(result.is_some(), "Rim Joist should be in the LUT");
+    let result = lut
+        .lookup("Rim Joist", None, None, None, Some(10.0))
+        .expect("Rim Joist should be in the LUT");
+    assert!(!result.layers.is_empty());
 }
 
 #[test]
 fn foundation_floor_lookup_succeeds() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
-    let result = lut.lookup("Foundation Floor", None, None, None, Some(2.0));
-    assert!(result.is_some(), "Foundation Floor should be in the LUT");
+    let result = lut
+        .lookup("Foundation Floor", None, None, None, Some(2.0))
+        .expect("Foundation Floor should be in the LUT");
+    assert!(!result.layers.is_empty());
 }
 
 #[test]
 fn high_r_value_treated_as_minimal() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
     // OCHRE: R >= 100 → minimal at R500
-    let result = lut.lookup("Attic Floor", None, None, None, Some(150.0));
-    assert!(result.is_some(), "high R should match Minimal");
-    let r = result.unwrap();
+    let r = lut
+        .lookup("Attic Floor", None, None, None, Some(150.0))
+        .expect("high R should match Minimal");
     // Minimal attic floor has very high matched R-value (>80 m²·K/W)
     assert!(
-        r.matched_r_value > 80.0,
+        r.provenance.row.assembly_r_value_m2_k_w > 80.0,
         "should match Minimal variant, got R={}",
-        r.matched_r_value
+        r.provenance.row.assembly_r_value_m2_k_w
     );
 }
 
@@ -321,21 +373,790 @@ fn both_zones_missing_uses_defaults() {
 #[test]
 fn high_r_clamps_to_minimal_regardless_of_construction_type() {
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
-    // R=20.0 exceeds the 17.6 threshold → should clamp to 88.0 and match Minimal,
-    // even though construction_type filters to WoodStud rows first.
+    // R=20.0 exceeds the 17.6 threshold. The sentinel would discard the
+    // WoodStud filter, so it fails closed by default and only clamps under
+    // the explicit legacy policy.
+    let err = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, None, Some(20.0))
+        .expect_err("a filtered minimal-R request must fail closed");
+    assert!(matches!(err, EnvelopeLookupError::HighRFilterBypass { .. }));
+
+    let result = lut
+        .lookup_with_policy(
+            "Exterior Wall",
+            Some("WoodStud"),
+            None,
+            None,
+            Some(20.0),
+            LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("high R with WoodStud should still match Minimal under the legacy policy");
+    assert!(
+        result.provenance.row.boundary_type.contains("Minimal"),
+        "expected Minimal variant, got: {}",
+        result.provenance.row.boundary_type
+    );
+    assert!(
+        result.provenance.row.assembly_r_value_m2_k_w > 80.0,
+        "expected high R-value for Minimal, got: {}",
+        result.provenance.row.assembly_r_value_m2_k_w
+    );
+    assert!(matches!(
+        result.provenance.selection,
+        RowSelection::HighRMinimalFallback {
+            requested_r_m2_k_w: 20.0,
+            clamped_target_r_m2_k_w: 88.0,
+            ref bypassed_filters,
+        } if bypassed_filters == &[(LutFilterColumn::ConstructionType, "WoodStud".to_string())]
+    ));
+}
+
+// ── Lookup policy and provenance ─────────────────────────────────────────────
+
+/// A filter value no row carries must not silently fail open: the default
+/// policy reports the unmatched filter, and the relaxed policy records the
+/// miss and keeps the wider candidate set.
+#[test]
+fn unmatched_construction_filter_fails_closed_and_relaxes_under_policy() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,WoodStud,,WoodStud,R-13,2.2900\n\
+         Exterior Wall,ConcreteMasonryUnit,,ConcreteMasonryUnit,R-7,1.6000\n",
+        "Exterior Wall,WoodStud,2.2900,10.0\n\
+         Exterior Wall,ConcreteMasonryUnit,1.6000,40.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    for r_hint in [None, Some(1.6)] {
+        let err = lut
+            .lookup("Exterior Wall", Some("SteelStud"), None, None, r_hint)
+            .expect_err("an unmatched construction filter must not fail open");
+        match err {
+            EnvelopeLookupError::UnmatchedFilter {
+                column,
+                requested,
+                available_in_scope,
+                matched_filters,
+                ..
+            } => {
+                assert_eq!(column, LutFilterColumn::ConstructionType);
+                assert_eq!(requested, "SteelStud");
+                assert_eq!(
+                    available_in_scope,
+                    vec!["ConcreteMasonryUnit".to_string(), "WoodStud".to_string()],
+                    "available values must be sorted and unique"
+                );
+                assert!(matched_filters.is_empty());
+            }
+            other => panic!("expected UnmatchedFilter, got {other:?}"),
+        }
+    }
+
+    for r_hint in [None, Some(1.6)] {
+        let result = lut
+            .lookup_with_policy(
+                "Exterior Wall",
+                Some("SteelStud"),
+                None,
+                None,
+                r_hint,
+                LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect("the relaxed policy keeps the wider candidate set");
+        assert!(
+            matches!(
+                result.provenance.filter_outcomes.as_slice(),
+                [FilterOutcome::NoMatch {
+                    column: LutFilterColumn::ConstructionType,
+                    requested,
+                    available_in_scope,
+                }]
+                    if requested == "SteelStud"
+                        && available_in_scope == &["ConcreteMasonryUnit".to_string(), "WoodStud".to_string()]
+            ),
+            "got {:?}",
+            result.provenance.filter_outcomes
+        );
+        assert_eq!(result.provenance.row.boundary_type, "ConcreteMasonryUnit");
+        match (r_hint, &result.provenance.selection) {
+            (None, RowSelection::AmbiguousLastRow { candidate_rows }) => {
+                assert_eq!(candidate_rows.len(), 2);
+            }
+            (
+                Some(target),
+                RowSelection::NearestR {
+                    target_r_m2_k_w,
+                    delta_r_m2_k_w,
+                    tied_rows,
+                },
+            ) => {
+                assert_eq!(*target_r_m2_k_w, target);
+                assert!((*delta_r_m2_k_w - 0.1585).abs() < f64::EPSILON);
+                assert_eq!(tied_rows.len(), 1);
+                assert_eq!(tied_rows[0].boundary_type, "ConcreteMasonryUnit");
+            }
+            other => panic!("unexpected selection for R hint {r_hint:?}: {other:?}"),
+        }
+    }
+}
+
+/// A later filter reports values from the rows left by earlier filters, not
+/// from the whole boundary-name group, and retains the filters that did match.
+#[test]
+fn unmatched_filter_reports_the_current_progressive_scope() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,WoodBrick,brick,WoodStud,R-13,2.2900\n\
+         Exterior Wall,WoodVinyl,vinyl,WoodStud,R-19,3.5000\n\
+         Exterior Wall,ConcreteStucco,stucco,ConcreteMasonryUnit,R-7,1.6000\n",
+        "Exterior Wall,WoodBrick,2.2900,10.0\n\
+         Exterior Wall,WoodVinyl,3.5000,10.0\n\
+         Exterior Wall,ConcreteStucco,1.6000,40.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let err = lut
+        .lookup(
+            "Exterior Wall",
+            Some("WoodStud"),
+            Some("stucco"),
+            None,
+            None,
+        )
+        .expect_err("stucco is unavailable within the WoodStud scope");
+    match err {
+        EnvelopeLookupError::UnmatchedFilter {
+            column,
+            available_in_scope,
+            matched_filters,
+            ..
+        } => {
+            assert_eq!(column, LutFilterColumn::FinishType);
+            assert_eq!(available_in_scope, vec!["brick", "vinyl"]);
+            assert_eq!(
+                matched_filters,
+                vec![(LutFilterColumn::ConstructionType, "WoodStud".to_string())]
+            );
+        }
+        other => panic!("expected UnmatchedFilter, got {other:?}"),
+    }
+
+    let result = lut
+        .lookup_with_policy(
+            "Exterior Wall",
+            Some("WoodStud"),
+            Some("stucco"),
+            None,
+            None,
+            LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the relaxed policy retains the current WoodStud scope");
+    assert_eq!(result.provenance.row.boundary_type, "WoodVinyl");
+    assert!(matches!(
+        result.provenance.filter_outcomes.as_slice(),
+        [
+            FilterOutcome::Matched {
+                column: LutFilterColumn::ConstructionType,
+                remaining_rows: 2,
+                ..
+            },
+            FilterOutcome::NoMatch {
+                column: LutFilterColumn::FinishType,
+                available_in_scope,
+                ..
+            }
+        ] if available_in_scope == &["brick".to_string(), "vinyl".to_string()]
+    ));
+}
+
+/// An appended row reusing `(Boundary Name, Boundary Type)` replaces the
+/// earlier row in both policies, with and without an R hint, and records the
+/// row it shadowed.
+#[test]
+fn appended_same_key_row_replaces_earlier_row_in_both_policies() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard,,WoodStud,R-13,2.2900\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\n",
+        "Exterior Wall,Standard,2.2900,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        for r_hint in [None, Some(1.6)] {
+            let result = lut
+                .lookup_with_policy(
+                    "Exterior Wall",
+                    Some("WoodStud"),
+                    None,
+                    None,
+                    r_hint,
+                    policy,
+                )
+                .expect("the appended overlay row wins");
+            assert_eq!(result.provenance.row.csv_line, 3);
+            assert_eq!(result.provenance.row.assembly_r_value_m2_k_w, 3.7000);
+            match &result.provenance.selection {
+                RowSelection::OverlayLastRow { shadowed_rows } => {
+                    assert_eq!(shadowed_rows.len(), 1);
+                    assert_eq!(shadowed_rows[0].csv_line, 2);
+                }
+                other => panic!("expected OverlayLastRow, got {other:?}"),
+            }
+        }
+    }
+
+    // An explicit R-13 filter still selects the first row uniquely.
+    let result = lut
+        .lookup("Exterior Wall", None, None, Some("R-13"), None)
+        .expect("the R-13 filter matches the first row");
+    assert_eq!(result.provenance.row.csv_line, 2);
+    assert_eq!(result.provenance.row.assembly_r_value_m2_k_w, 2.2900);
+    assert_eq!(result.provenance.selection, RowSelection::ExactSingleRow);
+}
+
+/// Every filter column matches ASCII case-insensitively under both policies.
+#[test]
+fn filters_match_case_insensitively_across_all_three_columns() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard,WoodSiding,WoodStud,R-13,2.2900\n",
+        "Exterior Wall,Standard,2.2900,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let result = lut
+            .lookup_with_policy(
+                "Exterior Wall",
+                Some("woodstud"),
+                Some("woodsiding"),
+                Some("r-13"),
+                None,
+                policy,
+            )
+            .expect("ASCII case-insensitive filters match");
+        let matched: Vec<LutFilterColumn> = result
+            .provenance
+            .filter_outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                FilterOutcome::Matched { column, .. } => Some(*column),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            matched,
+            vec![
+                LutFilterColumn::ConstructionType,
+                LutFilterColumn::FinishType,
+                LutFilterColumn::InsulationDetails
+            ]
+        );
+    }
+}
+
+/// A filter naming a column every candidate leaves blank is unused, not a
+/// miss, and succeeds cleanly in both policies.
+#[test]
+fn unused_filter_column_succeeds_with_column_unused_in_both_policies() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard,,WoodStud,,2.2900\n",
+        "Exterior Wall,Standard,2.2900,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let result = lut
+            .lookup_with_policy(
+                "Exterior Wall",
+                None,
+                Some("any finish"),
+                None,
+                None,
+                policy,
+            )
+            .expect("a filter on an all-blank column is unused, not a miss");
+        assert_eq!(
+            result.provenance.filter_outcomes,
+            vec![FilterOutcome::ColumnUnused {
+                column: LutFilterColumn::FinishType,
+                provided: "any finish".to_string(),
+            }]
+        );
+        assert_eq!(result.provenance.selection, RowSelection::ExactSingleRow);
+
+        let blank = lut
+            .lookup_with_policy(
+                "Exterior Wall",
+                Some(""),
+                Some(" \t"),
+                Some("\n"),
+                None,
+                policy,
+            )
+            .expect("blank optional filters are ignored");
+        assert!(blank.provenance.filter_outcomes.is_empty());
+        assert_eq!(blank.provenance.selection, RowSelection::ExactSingleRow);
+    }
+}
+
+/// Whether a column is unused is evaluated within the rows left by earlier
+/// filters, even when rows outside that scope carry values in the column.
+#[test]
+fn unused_filter_column_is_determined_in_the_current_progressive_scope() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,WoodStud,,WoodStud,,2.2900\n\
+         Exterior Wall,ConcreteStucco,stucco,ConcreteMasonryUnit,,1.6000\n",
+        "Exterior Wall,WoodStud,2.2900,10.0\n\
+         Exterior Wall,ConcreteStucco,1.6000,40.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let result = lut
+            .lookup_with_policy(
+                "Exterior Wall",
+                Some("WoodStud"),
+                Some("stucco"),
+                None,
+                None,
+                policy,
+            )
+            .expect("the WoodStud scope leaves finish type unused");
+        assert_eq!(result.provenance.row.boundary_type, "WoodStud");
+        assert!(matches!(
+            result.provenance.filter_outcomes.as_slice(),
+            [
+                FilterOutcome::Matched {
+                    column: LutFilterColumn::ConstructionType,
+                    remaining_rows: 1,
+                    ..
+                },
+                FilterOutcome::ColumnUnused {
+                    column: LutFilterColumn::FinishType,
+                    provided,
+                }
+            ] if provided == "stucco"
+        ));
+    }
+}
+
+/// Distinct `boundary_type`s with no R hint cannot be chosen between: the
+/// default policy fails closed and the relaxed policy keeps the last row.
+#[test]
+fn distinct_rows_without_an_r_hint_are_ambiguous() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,WoodStud,,WoodStud,,2.2900\n\
+         Exterior Wall,ConcreteMasonryUnit,,ConcreteMasonryUnit,,1.6000\n",
+        "Exterior Wall,WoodStud,2.2900,10.0\n\
+         Exterior Wall,ConcreteMasonryUnit,1.6000,40.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let err = lut
+        .lookup("Exterior Wall", None, None, None, None)
+        .expect_err("two distinct constructions with no R hint are ambiguous");
+    match err {
+        EnvelopeLookupError::AmbiguousRows {
+            r_hint,
+            candidate_rows,
+            ..
+        } => {
+            assert_eq!(r_hint, None);
+            assert_eq!(candidate_rows.len(), 2);
+        }
+        other => panic!("expected AmbiguousRows, got {other:?}"),
+    }
+
+    let result = lut
+        .lookup_with_policy(
+            "Exterior Wall",
+            None,
+            None,
+            None,
+            None,
+            LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the relaxed policy keeps the last row");
+    assert_eq!(result.provenance.row.boundary_type, "ConcreteMasonryUnit");
+    assert!(matches!(
+        result.provenance.selection,
+        RowSelection::AmbiguousLastRow { .. }
+    ));
+}
+
+/// Nearest-R tied rows that are physically equivalent are not ambiguous: the
+/// first tied CSV row is preserved and both policies succeed.
+#[test]
+fn equivalent_nearest_r_tie_succeeds_in_both_policies_preserving_the_first_row() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard-A,,WoodStud,,1.6796502604\n\
+         Exterior Wall,Standard-B,,WoodStud,,1.6796502604\n",
+        "Exterior Wall,Standard-A,0.8,10.0\n\
+         Exterior Wall,Standard-A,0.8796502604,12.0\n\
+         Exterior Wall,Standard-B,0.8,10.0\n\
+         Exterior Wall,Standard-B,0.8796502604,12.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let result = lut
+            .lookup_with_policy("Exterior Wall", None, None, None, Some(2.0), policy)
+            .expect("physically equivalent tied rows are not ambiguous");
+        assert_eq!(result.provenance.row.boundary_type, "Standard-A");
+        match &result.provenance.selection {
+            RowSelection::NearestR { tied_rows, .. } => {
+                assert_eq!(tied_rows.len(), 2);
+                assert_eq!(tied_rows[0].boundary_type, "Standard-A");
+                assert_eq!(tied_rows[1].boundary_type, "Standard-B");
+            }
+            other => panic!("expected NearestR, got {other:?}"),
+        }
+    }
+}
+
+/// Nearest-R tied rows whose material stacks differ are ambiguous: the
+/// default policy fails closed and the relaxed policy keeps the first row.
+#[test]
+fn physically_different_nearest_r_tie_is_ambiguous() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard-A,,WoodStud,,1.6796502604\n\
+         Exterior Wall,Standard-B,,WoodStud,,1.6796502604\n",
+        "Exterior Wall,Standard-A,0.8,10.0\n\
+         Exterior Wall,Standard-B,1.2,40.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let err = lut
+        .lookup("Exterior Wall", None, None, None, Some(2.0))
+        .expect_err("tied rows with different material stacks are ambiguous");
+    match err {
+        EnvelopeLookupError::AmbiguousRows {
+            r_hint,
+            candidate_rows,
+            ..
+        } => {
+            assert_eq!(r_hint, Some(2.0));
+            assert_eq!(candidate_rows.len(), 2);
+        }
+        other => panic!("expected AmbiguousRows, got {other:?}"),
+    }
+
+    let result = lut
+        .lookup_with_policy(
+            "Exterior Wall",
+            None,
+            None,
+            None,
+            Some(2.0),
+            LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the relaxed policy keeps the first tied row");
+    assert_eq!(result.provenance.row.boundary_type, "Standard-A");
+    assert!(matches!(
+        result.provenance.selection,
+        RowSelection::AmbiguousRTie { .. }
+    ));
+}
+
+/// Physical equivalence at a nearest-R tie includes the raw assembly R bits,
+/// thickness, and layer order, not merely equal resistance and capacitance.
+#[test]
+fn nearest_r_tie_equivalence_checks_raw_r_thickness_and_layer_order() {
+    const HEADER: &str =
+        "Boundary Name,Boundary Type,Resistance (m^2-K/W),Capacitance (kJ/m^2-K),Thickness (m)\n";
+    let cases = [
+        (
+            "different raw assembly R values",
+            "Exterior Wall,Standard-A,,WoodStud,,1.0000\n\
+             Exterior Wall,Standard-B,,WoodStud,,3.0000\n",
+            "Exterior Wall,Standard-A,0.8,10.0,0.1\n\
+             Exterior Wall,Standard-B,0.8,10.0,0.1\n",
+            2.1585,
+        ),
+        (
+            "different material thicknesses",
+            "Exterior Wall,Standard-A,,WoodStud,,1.6796502604\n\
+             Exterior Wall,Standard-B,,WoodStud,,1.6796502604\n",
+            "Exterior Wall,Standard-A,0.8,10.0,0.1\n\
+             Exterior Wall,Standard-B,0.8,10.0,0.2\n",
+            2.0,
+        ),
+        (
+            "different material layer order",
+            "Exterior Wall,Standard-A,,WoodStud,,1.6796502604\n\
+             Exterior Wall,Standard-B,,WoodStud,,1.6796502604\n",
+            "Exterior Wall,Standard-A,0.8,10.0,0.1\n\
+             Exterior Wall,Standard-A,0.8796502604,12.0,0.2\n\
+             Exterior Wall,Standard-B,0.8796502604,12.0,0.2\n\
+             Exterior Wall,Standard-B,0.8,10.0,0.1\n",
+            2.0,
+        ),
+    ];
+
+    for (description, boundary_types, materials, target_r) in cases {
+        let dir = scratch_lut_dir(boundary_types, "");
+        std::fs::write(
+            dir.path().join("Envelope Materials.csv"),
+            format!("{HEADER}{materials}"),
+        )
+        .expect("write materials with thickness");
+        let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+        let err = lut
+            .lookup("Exterior Wall", None, None, None, Some(target_r))
+            .expect_err(description);
+        assert!(
+            matches!(
+                err,
+                EnvelopeLookupError::AmbiguousRows {
+                    r_hint: Some(value),
+                    ref candidate_rows,
+                    ..
+                } if value == target_r && candidate_rows.len() == 2
+            ),
+            "{description}: {err:?}"
+        );
+
+        let result = lut
+            .lookup_with_policy(
+                "Exterior Wall",
+                None,
+                None,
+                None,
+                Some(target_r),
+                LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect("the relaxed policy selects the first physically different tied row");
+        assert_eq!(result.provenance.row.boundary_type, "Standard-A");
+        assert!(
+            matches!(
+                result.provenance.selection,
+                RowSelection::AmbiguousRTie { ref tied_rows, .. } if tied_rows.len() == 2
+            ),
+            "{description}: {:?}",
+            result.provenance.selection
+        );
+    }
+}
+
+/// The minimal-R sentinel runs after progressive filtering and before the
+/// single-row match: a matched filter is never silently discarded, while an
+/// unused column or a filter-free query still selects the minimal row.
+#[test]
+fn high_r_sentinel_runs_after_filtering_and_before_single_row_selection() {
+    // A single WoodStud row: the matched filter must still reject the
+    // sentinel rather than being shadowed by the single-row branch.
+    let single = scratch_lut_dir(
+        "Exterior Wall,WoodStud,,WoodStud,,2.2900\n",
+        "Exterior Wall,WoodStud,2.2900,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(single.path()).unwrap();
+    let err = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, None, Some(20.0))
+        .expect_err("the sentinel must run before the single-row match");
+    assert!(matches!(err, EnvelopeLookupError::HighRFilterBypass { .. }));
+
+    // A filter on an all-blank column is unused, so the sentinel is allowed.
+    let unused = scratch_lut_dir(
+        "Exterior Wall,Standard,,,,2.2900\n",
+        "Exterior Wall,Standard,2.2900,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(unused.path()).unwrap();
     let result = lut
         .lookup("Exterior Wall", Some("WoodStud"), None, None, Some(20.0))
-        .expect("high R with WoodStud should still match Minimal");
-    assert!(
-        result.matched_boundary_type.contains("Minimal"),
-        "expected Minimal variant, got: {}",
-        result.matched_boundary_type
+        .expect("an unused filter column does not bypass a real filter");
+    assert!(matches!(
+        result.provenance.selection,
+        RowSelection::HighRMinimalFallback { .. }
+    ));
+
+    // A filter-free minimal-R request is allowed in both policies.
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let result = lut
+            .lookup_with_policy("Exterior Wall", None, None, None, Some(20.0), policy)
+            .expect("a filter-free minimal-R request selects the minimal row");
+        assert!(matches!(
+            result.provenance.selection,
+            RowSelection::HighRMinimalFallback { .. }
+        ));
+    }
+
+    // An unmatched filter is reported before the sentinel can trigger.
+    let two = scratch_lut_dir(
+        "Exterior Wall,WoodStud,,WoodStud,,2.2900\n\
+         Exterior Wall,ConcreteMasonryUnit,,ConcreteMasonryUnit,,1.6000\n",
+        "Exterior Wall,WoodStud,2.2900,10.0\n\
+         Exterior Wall,ConcreteMasonryUnit,1.6000,40.0\n",
     );
-    assert!(
-        result.matched_r_value > 80.0,
-        "expected high R-value for Minimal, got: {}",
-        result.matched_r_value
+    let lut = EnvelopeLookup::load(two.path()).unwrap();
+    let err = lut
+        .lookup("Exterior Wall", Some("SteelStud"), None, None, Some(20.0))
+        .expect_err("the unmatched filter is reported before the sentinel");
+    assert!(matches!(err, EnvelopeLookupError::UnmatchedFilter { .. }));
+
+    let result = lut
+        .lookup_with_policy(
+            "Exterior Wall",
+            Some("SteelStud"),
+            None,
+            None,
+            Some(20.0),
+            LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the relaxed policy records the miss before applying the sentinel");
+    assert!(matches!(
+        result.provenance.filter_outcomes.as_slice(),
+        [FilterOutcome::NoMatch {
+            column: LutFilterColumn::ConstructionType,
+            requested,
+            ..
+        }] if requested == "SteelStud"
+    ));
+    assert!(matches!(
+        result.provenance.selection,
+        RowSelection::HighRMinimalFallback {
+            requested_r_m2_k_w: 20.0,
+            clamped_target_r_m2_k_w: 88.0,
+            ref bypassed_filters,
+        } if bypassed_filters.is_empty()
+    ));
+}
+
+/// A winning row with no material stack fails closed in both policies.
+#[test]
+fn missing_materials_fail_closed_in_both_policies() {
+    let dir = scratch_lut_dir("Exterior Wall,WoodStud,,WoodStud,,2.2900\n", "");
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        let err = lut
+            .lookup_with_policy("Exterior Wall", None, None, None, None, policy)
+            .expect_err("a row with no material stack must fail closed");
+        assert!(matches!(err, EnvelopeLookupError::MissingMaterials { .. }));
+    }
+}
+
+/// A non-finite declared assembly R-value fails closed in both policies.
+#[test]
+fn non_finite_r_value_fails_closed_in_both_policies() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,WoodStud,,WoodStud,,2.2900\n",
+        "Exterior Wall,WoodStud,2.2900,10.0\n",
     );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+    for policy in [LutFilterPolicy::FailClosed, LutFilterPolicy::RelaxAndWarn] {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = lut
+                .lookup_with_policy("Exterior Wall", None, None, None, Some(value), policy)
+                .expect_err("a non-finite assembly R-value must fail closed");
+            match err {
+                EnvelopeLookupError::InvalidRValue {
+                    value: reported, ..
+                } => {
+                    assert_eq!(reported.to_bits(), value.to_bits());
+                }
+                other => panic!("expected InvalidRValue, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// `csv_line` is the row's physical 1-based line, unaffected by a preceding
+/// record whose quoted field contains newlines.
+#[test]
+fn csv_line_is_physical_even_across_quoted_newlines() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,\"Standard\nWith Newline\",,WoodStud,,2.2900\n\
+         Exterior Wall,Standard,,WoodStud,,3.7000\n",
+        "Exterior Wall,Standard,3.7000,10.0\n\
+         Exterior Wall,\"Standard\nWith Newline\",2.2900,10.0\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+    let err = lut
+        .lookup("Exterior Wall", None, None, None, None)
+        .expect_err("two distinct boundary types with no R hint are ambiguous");
+    match err {
+        EnvelopeLookupError::AmbiguousRows { candidate_rows, .. } => {
+            let lines: Vec<u64> = candidate_rows.iter().map(|row| row.csv_line).collect();
+            assert_eq!(lines, vec![2, 4]);
+        }
+        other => panic!("expected AmbiguousRows, got {other:?}"),
+    }
+}
+
+/// The shipped construction tables are CRLF: `csv_line` stays the row's
+/// physical 1-based line there too (the csv crate's own position counter
+/// lags one terminator behind on CRLF rows, because a \r\n pair's \n is
+/// consumed by the next record's read).
+#[test]
+fn csv_line_is_physical_on_crlf_tables() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,\"Standard\r\nWith Newline\",,WoodStud,,2.2900\r\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r\n",
+        "Exterior Wall,Standard,2.2900,10.0\r\n\
+         Exterior Wall,Standard,3.7000,10.0\r\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    // The quoted-newline row spans physical lines 2 and 3; the R-21 row is
+    // physical line 4.
+    let err = lut
+        .lookup("Exterior Wall", None, None, None, None)
+        .expect_err("two distinct boundary types with no R hint are ambiguous");
+    match err {
+        EnvelopeLookupError::AmbiguousRows { candidate_rows, .. } => {
+            let lines: Vec<u64> = candidate_rows.iter().map(|row| row.csv_line).collect();
+            assert_eq!(lines, vec![2, 4]);
+        }
+        other => panic!("expected AmbiguousRows, got {other:?}"),
+    }
+
+    // The appended-style second row is selected at its physical line.
+    let result = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, Some("R-21"), None)
+        .expect("the R-21 row matches");
+    assert_eq!(result.provenance.row.csv_line, 4);
+}
+
+/// A custom table may use CR record terminators, which the CSV reader accepts
+/// alongside LF and CRLF. Physical line provenance covers that encoding too.
+#[test]
+fn csv_line_is_physical_on_cr_only_tables() {
+    let dir = scratch_lut_dir("", "Exterior Wall,Standard,3.7000,10.0\n");
+    let source = format!(
+        "{}Exterior Wall,Standard,,WoodStud,R-13,2.2900\r\r\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r",
+        BOUNDARY_TYPES_HEADER.replace('\n', "\r")
+    );
+    std::fs::write(dir.path().join("Envelope Boundary Types.csv"), source)
+        .expect("write CR-only boundary types CSV");
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let result = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, Some("R-21"), None)
+        .expect("the R-21 row matches");
+
+    // Header line 1, the R-13 row line 2, an empty line 3, then R-21 on line 4.
+    assert_eq!(result.provenance.row.csv_line, 4);
+}
+
+/// Empty lines are skipped records, and on a CRLF table the reader consumes
+/// their terminators with the next record's read: `csv_line` still names the
+/// row's physical line.
+#[test]
+fn csv_line_skips_empty_lines_on_crlf_tables() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard,,WoodStud,R-13,2.2900\r\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r\n",
+        "Exterior Wall,Standard,2.2900,10.0\r\n",
+    );
+    let path = dir.path().join("Envelope Boundary Types.csv");
+    let with_blanks = "Exterior Wall,Standard,,WoodStud,R-13,2.2900\r\n\r\n\r\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r\n";
+    std::fs::write(&path, format!("{BOUNDARY_TYPES_HEADER}{with_blanks}"))
+        .expect("rewrite boundary types CSV");
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let result = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, Some("R-21"), None)
+        .expect("the R-21 row matches");
+    // Header line 1, the R-13 row line 2, two empty lines 3 and 4, the
+    // R-21 row line 5.
+    assert_eq!(result.provenance.row.csv_line, 5);
 }
 
 // ── CSV data integrity ──────────────────────────────────────────────────────
@@ -1296,10 +2117,23 @@ fn foundation_wall_walkout_lookup_returns_concrete_assemblies() {
     // wood-framed assemblies that are inappropriate for foundation construction.
     let lut = EnvelopeLookup::load(&defaults_envelope_dir()).unwrap();
 
-    // Verify the walkout boundary name resolves through the lookup.
+    // Verify the walkout boundary name resolves through the lookup. Five
+    // distinct constructions share the name and the test supplies no R hint,
+    // so the last CSV row is the relaxed-policy selection.
     let result = lut
-        .lookup("Foundation Wall (Walkout)", None, None, None, None)
+        .lookup_with_policy(
+            "Foundation Wall (Walkout)",
+            None,
+            None,
+            None,
+            None,
+            LutFilterPolicy::RelaxAndWarn,
+        )
         .expect("Foundation Wall (Walkout) should have at least one assembly");
+    assert!(matches!(
+        result.provenance.selection,
+        RowSelection::AmbiguousLastRow { .. }
+    ));
 
     assert!(!result.layers.is_empty(), "should have material layers");
 
@@ -1312,16 +2146,18 @@ fn foundation_wall_walkout_lookup_returns_concrete_assemblies() {
     );
 
     // Assembly R-value should be positive (not a zero-thickness placeholder).
-    assert!(result.matched_r_value > 0.0);
+    assert!(result.provenance.row.assembly_r_value_m2_k_w > 0.0);
 
     // Spot-check that construction is concrete-based, not wood-framed.
     assert!(
         !result
-            .matched_boundary_type
+            .provenance
+            .row
+            .boundary_type
             .to_lowercase()
             .contains("woodstud"),
         "walkout foundation wall matched a wood-framed assembly: {}",
-        result.matched_boundary_type
+        result.provenance.row.boundary_type
     );
 }
 

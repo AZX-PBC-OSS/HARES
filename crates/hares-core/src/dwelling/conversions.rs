@@ -27,23 +27,20 @@ use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, FixedOffset};
-use hares_envelope::longwave_radiation::{
-    EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW,
-};
 use hares_envelope::{
-    BoundaryInput, ExteriorTarget, HUMIDITY_PAYLOAD_ALPHA_OFFSET, HUMIDITY_PAYLOAD_STRIDE,
-    HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, LayerInput, ZoneInput,
+    ExteriorTarget, HUMIDITY_PAYLOAD_ALPHA_OFFSET, HUMIDITY_PAYLOAD_STRIDE,
+    HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, ZoneInput,
 };
 use hares_equipment::{ConfigPayload, EquipmentConfig, config::ConfigValue};
-use hares_input::{Building, DefaultsStore, EnvelopeScales};
+use hares_input::{Building, EnvelopeScales};
 use hares_types::{
     DomainUpdate, EnvironmentState, ExecutionStage, HaresError, TelemetrySlotCache, ZoneId,
 };
 use serde_json::{Map, Value};
 
 use super::Result;
-
-const DEFAULT_R_M2_K_W: f64 = hares_envelope::boundary_rc::DEFAULT_R_M2_K_W;
+#[cfg(test)]
+pub(super) use super::envelope_lut::building_to_boundary_inputs;
 
 /// Convert building zones to envelope-crate ZoneInput.
 ///
@@ -75,7 +72,7 @@ pub fn building_to_zone_inputs(building: &Building, n_zones: usize) -> Vec<ZoneI
 /// override drives the default, non-default, and bare-stud shapes alike.
 /// Fails closed naming the boundary when the row is not the expected
 /// three-layer stack or a face carries no usable thickness.
-fn derive_partition_finish_layers(
+pub(super) fn derive_partition_finish_layers(
     boundary_id: &str,
     finish: hares_input::hpxml::PartitionWallFinish,
     layers: &[hares_input::PrecomputedLayer],
@@ -138,500 +135,6 @@ fn derive_partition_finish_layers(
             Ok(derived)
         }
     }
-}
-
-/// Convert building boundaries to envelope-crate BoundaryInput with pre-resolved zone indices.
-///
-/// When the defaults store contains an envelope LUT, attempts to resolve each
-/// boundary to OCHRE pre-computed RC layers. Non-same-zone boundaries retain
-/// the existing fallback on a LUT miss; same-zone opaque misses fail closed.
-pub fn building_to_boundary_inputs(
-    building: &Building,
-    n_zones: usize,
-    defaults: &DefaultsStore,
-    avg_wind_m_s: f64,
-    avg_ambient_c: f64,
-    avg_ground_c: f64,
-) -> Result<Vec<BoundaryInput>> {
-    use hares_envelope::PrecomputedRCLayer;
-    use hares_input::hpxml::{BoundaryType, ZoneType};
-    use hares_physics::film_coefficients::film_resistances;
-    use hares_physics::ground::f2_coefficient;
-    use hares_physics::solar::window_u_factor_decomposition;
-
-    let envelope_lut = defaults.envelope_lut();
-
-    building
-        .boundaries
-        .iter()
-        .map(|bd| {
-            let interior_zone_idx = find_zone_idx(building, Some(&bd.id), bd.interior_zone.as_ref(), n_zones)?;
-            let exterior = resolve_exterior(building, bd, n_zones)?;
-
-            // Film resistances first -- needed to strip from assembly R-value.
-            let tilt_deg = bd.tilt_deg.unwrap_or(90.0);
-            let interior_label = zone_type_to_label(&bd.id, bd.interior_zone.as_ref())?;
-            let exterior_label = zone_type_to_label(&bd.id, bd.exterior_zone.as_ref())?;
-            let (r_film_int, r_film_ext) = film_resistances(
-                tilt_deg,
-                interior_label,
-                exterior_label,
-                avg_wind_m_s,
-                avg_ground_c,
-                avg_ambient_c,
-                boundary_outside_roughness(bd, exterior_label)?.0,
-            );
-
-            // fallback_r is material-only R (no film). HPXML AssemblyEffectiveRValue
-            // includes film per spec, so subtract computed film R to get material-only.
-            // NominalRValue layers are already material-only. Film R is added back in
-            // boundary_rc.rs for all three construction paths.
-            //
-            // The declared assembly R is the opaque-R precedence's winner
-            // (the numeric-fixes ledger's opaque-R precedence entry): on the
-            // LUT path it sets the
-            // matched row's layer resistances below, and here it feeds the
-            // single-resistor fallback. Its old `.max(1e-6)` clamp is gone:
-            // a declared R that leaves no material resistance is the
-            // film-sum error checked on the LUT path, not a silent near-zero.
-            let material_r = match bd.assembly_r_value_m2_k_w {
-                Some(r) => Some(r - r_film_int - r_film_ext),
-                None => {
-                    let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
-                    if sum > 0.0 { Some(sum) } else { None }
-                }
-            };
-
-            // The envelope's own view of the material layers, mapped once so
-            // the RC planner and this module's fallback decision read the same
-            // usable-layer predicate: the fallback log and observe-mode count
-            // must fire exactly when the assembly takes the default.
-            let material_layers: Vec<LayerInput> = bd
-                .material_layers
-                .iter()
-                .map(|l| LayerInput {
-                    thickness_m: l.thickness_m,
-                    conductivity_w_m_k: l.conductivity_w_m_k,
-                    density_kg_m3: l.density_kg_m3,
-                    specific_heat_j_kg_k: l.specific_heat_j_kg_k,
-                    area_m2: l.area_m2,
-                })
-                .collect();
-
-            // A boundary whose material layers carry a usable resistance
-            // derives its resistance from them, so the 2.5 m²·K/W default is
-            // never selected and neither the fallback log nor the observe-mode
-            // count applies. A boundary with no usable R data at all (no
-            // declared assembly R, no nominal layers, no usable layer) takes
-            // the default. The decision itself waits until the slab, LUT, and
-            // fenestration resolutions below have had their chance to supply
-            // the boundary's resistance.
-            let has_valid_material_layers = material_layers.iter().any(LayerInput::is_usable);
-
-            let fallback_r = material_r.unwrap_or(DEFAULT_R_M2_K_W).max(1e-6);
-
-            // ASHRAE F-factor perimeter method for slab-on-grade boundaries.
-            // Replaces area-UA conduction with F2 × P × ΔT per ASHRAE HoF 2021
-            // Ch. 17. The F-factor method accounts for 3-D edge heat flow
-            // around the slab perimeter rather than 1-D conduction through the
-            // full floor area, which can overstate loss by 2–2.5×.
-            // Ref: ANSI/ASHRAE 90.1-2022 Table A6.3.1;
-            // EnergyPlus Eng.Ref "Slab-on-grade and Underground Floors Defined
-            // with F-factors".
-            let precomputed_rc = if bd.boundary_type == BoundaryType::Slab {
-                let perimeter_m = bd.perimeter_m.unwrap_or_else(|| {
-                    // Square-plan approximation: P ≈ 4 × √(area).
-                    // ASHRAE 90.1-2022 §A6.3 permits this as a fallback when
-                    // exposed perimeter is not explicitly documented.
-                    let derived = 4.0 * bd.area_m2.sqrt();
-                    tracing::warn!(
-                        slab_id = %bd.id,
-                        area_m2 = bd.area_m2,
-                        derived_perimeter_m = derived,
-                        "slab <Perimeter> element not provided; using square-plan approximation P ≈ 4 × √(area)"
-                    );
-                    derived
-                });
-                let insulation_r = bd.perimeter_insulation_r_m2_k_w.unwrap_or(0.0);
-                let f2 = f2_coefficient(insulation_r, false); // unheated residential slab
-                let g_w_per_k = f2 * perimeter_m;
-
-                tracing::trace!(
-                    slab_id = %bd.id,
-                    area_m2 = bd.area_m2,
-                    perimeter_m,
-                    insulation_r_m2_k_w = insulation_r,
-                    f2_w_per_m_k = f2,
-                    conductance_w_per_k = g_w_per_k,
-                    r_film_int_m2_k_w = r_film_int,
-                    "slab F-factor perimeter method: ASHRAE 90.1-2022 Table A6.3.1"
-                );
-
-                // Q = F2 × P × (T_indoor - T_ground) → G = F2 × P [W/K].
-                // build_precomputed_boundary adds film_int to the interior-side
-                // resistor, so the layer resistance must be reduced by film_int
-                // to keep total R from interior → ground = 1/(F2×P).
-                let r_slab_m2_k_w = if g_w_per_k > 1e-9 && bd.area_m2 > 1e-9 {
-                    (bd.area_m2 / g_w_per_k - r_film_int).max(1e-6)
-                } else {
-                    DEFAULT_R_M2_K_W
-                };
-
-                // Concrete slab thermal mass capacitance per unit area [kJ/(m²·K)].
-                // Density 2400 kg/m³, Cp 880 J/(kg·K), thickness 0.1 m for typical
-                // 4-inch residential slab. Ref: ASHRAE HoF 2021 Ch. 33, Table 1.
-                // C = ρ × Cp × t / 1000 = 2400 × 880 × 0.1 / 1000 ≈ 211.2 kJ/(m²·K).
-                const TYPICAL_SLAB_THICKNESS_M: f64 = 0.1;
-                let slab_cap_kj_m2_k = hares_physics::constants::CONCRETE_DENSITY_KG_M3
-                    * hares_physics::constants::CONCRETE_CP_J_KG_K
-                    * TYPICAL_SLAB_THICKNESS_M
-                    / 1000.0;
-
-                tracing::trace!(
-                    slab_id = %bd.id,
-                    r_slab_layer_m2_k_w = r_slab_m2_k_w,
-                    r_total_m2_k_w = r_slab_m2_k_w + r_film_int,
-                    slab_cap_kj_m2_k,
-                    "slab precomputed RC layer: single resistor node via F-factor perimeter method"
-                );
-
-                vec![PrecomputedRCLayer {
-                    resistance_m2_k_w: r_slab_m2_k_w,
-                    capacitance_kj_m2_k: slab_cap_kj_m2_k,
-                }]
-            } else if !bd.material_layers.is_empty() {
-                // Skip LUT when the boundary has explicit material layers (BESTEST
-                // synthetic configs define their own layer stack).
-                Vec::new()
-            } else {
-                // The opaque-R precedence (the numeric-fixes ledger's
-                // opaque-R precedence entry): the row selection is unchanged - by the
-                // construction and finish filters, then the row whose
-                // assembly R plus the convention films is nearest the
-                // declared R - and a declared `AssemblyEffectiveRValue`
-                // then sets the matched row's resistance: every layer
-                // resistance of the row is multiplied by
-                // `k = (declared R - convention films) / sum(row layer
-                // resistances)`, so the layers plus the convention films
-                // equal the declared R in the convention the declaration
-                // and the row selection speak. The row's layer
-                // capacitances are kept (they are mass, not resistance).
-                // The convention films are the LUT's row-selection films,
-                // not the weather's convection-only films: the declared
-                // assembly R includes the standard films per HPXML, and
-                // HARES's convection-only film sums (the radiative part
-                // rides the LWR network) exceed legitimate declared
-                // assembly R values - the corpus's low-R roofs and
-                // floors among them - so the network's films cannot be
-                // the scaling's or the error's measure.
-                match envelope_lut {
-                    Some(lut) => {
-                        let boundary_name = bd
-                            .lut_boundary_name
-                            .clone()
-                            .or_else(|| {
-                                lut.resolve_name(
-                                    &bd.boundary_type,
-                                    bd.interior_zone.as_ref(),
-                                    bd.exterior_zone.as_ref(),
-                                    bd.floor_or_ceiling,
-                                )
-                                .map(str::to_string)
-                            });
-                        // A same-zone (adiabatic) opaque surface must resolve a
-                        // construction; a silent empty layer stack would drop
-                        // its thermal mass without a trace. Fenestration takes
-                        // its own U-factor path and is exempt.
-                        let is_same_zone = bd.interior_zone.is_some()
-                            && bd.interior_zone == bd.exterior_zone
-                            && !matches!(
-                                bd.boundary_type,
-                                BoundaryType::Window | BoundaryType::Skylight
-                            );
-                        match boundary_name {
-                            Some(boundary_name) => {
-                                // A declared R at or below the convention film
-                                // sum leaves no material resistance: a
-                                // construction error naming the boundary, the
-                                // declared R and the film sum, where the old
-                                // clamp scaled the LUT layers to almost no
-                                // resistance without a word.
-                                if let Some(declared) = bd.assembly_r_value_m2_k_w {
-                                    let films = lut.convention_films(&boundary_name);
-                                    if declared <= films {
-                                        return Err(HaresError::Dwelling(format!(
-                                            "boundary '{}': the declared assembly R-value {declared} m²·K/W \
-                                             is at or below the film resistance sum {films} m²·K/W, so the \
-                                             films alone leave no material resistance for the construction",
-                                            bd.id
-                                        )));
-                                    }
-                                }
-                                let r_value = bd.assembly_r_value_m2_k_w.or_else(|| {
-                                    let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
-                                    if sum > 0.0 { Some(sum) } else { None }
-                                });
-                                let result = lut.lookup(
-                                    &boundary_name,
-                                    bd.construction_type.as_deref(),
-                                    bd.finish_type.as_deref(),
-                                    bd.insulation_details.as_deref(),
-                                    r_value,
-                                );
-                                match result {
-                                    Some(result) => {
-                                        tracing::debug!(
-                                            boundary = boundary_name,
-                                            layers = result.layers.len(),
-                                            matched_type = %result.matched_boundary_type,
-                                            "envelope LUT match"
-                                        );
-                                        // LUT layers are exterior→interior (OCHRE CSV convention),
-                                        // matching boundary_rc's expected ordering. A non-default
-                                        // partition finish derives its faces from the same loaded
-                                        // rows, so an override of `Interior Wall,Standard` drives
-                                        // the default, non-default, and bare-stud shapes alike.
-                                        let mut layers = match bd.partition_finish {
-                                            Some(finish) => derive_partition_finish_layers(
-                                                &bd.id,
-                                                finish,
-                                                &result.layers,
-                                            )?,
-                                            None => result
-                                                .layers
-                                                .into_iter()
-                                                .map(|l| PrecomputedRCLayer {
-                                                    resistance_m2_k_w: l.resistance_m2_k_w,
-                                                    capacitance_kj_m2_k: l.capacitance_kj_m2_k,
-                                                })
-                                                .collect(),
-                                        };
-                                        if let Some(declared) = bd.assembly_r_value_m2_k_w {
-                                            let films = lut.convention_films(&boundary_name);
-                                            let row_sum: f64 =
-                                                layers.iter().map(|l| l.resistance_m2_k_w).sum();
-                                            if row_sum > 0.0 {
-                                                let k = (declared - films) / row_sum;
-                                                for layer in &mut layers {
-                                                    layer.resistance_m2_k_w *= k;
-                                                }
-                                                tracing::debug!(
-                                                    boundary = boundary_name,
-                                                    row = %result.matched_boundary_type,
-                                                    declared_r_m2_k_w = declared,
-                                                    k,
-                                                    "opaque-R precedence: the declared assembly R \
-                                                     scales the matched LUT row's layer resistances"
-                                                );
-                                            }
-                                        }
-                                        layers
-                                    }
-                                    None => {
-                                        tracing::debug!(
-                                            boundary = boundary_name,
-                                            construction = ?bd.construction_type,
-                                            finish = ?bd.finish_type,
-                                            insulation = ?bd.insulation_details,
-                                            r_value = ?r_value,
-                                            "envelope LUT lookup miss"
-                                        );
-                                        if is_same_zone {
-                                            return Err(HaresError::Dwelling(format!(
-                                                "boundary '{}': no envelope LUT construction \
-                                                 matches '{boundary_name}' for a same-zone \
-                                                 (adiabatic) surface; the surface would \
-                                                 silently drop to an empty layer stack",
-                                                bd.id
-                                            )));
-                                        }
-                                        Vec::new()
-                                    }
-                                }
-                            }
-                            None => {
-                                if is_same_zone {
-                                    return Err(HaresError::Dwelling(format!(
-                                        "boundary '{}': a same-zone (adiabatic) opaque surface \
-                                         resolves no envelope construction name, so it would \
-                                         silently drop to an empty layer stack",
-                                        bd.id
-                                    )));
-                                }
-                                Vec::new()
-                            }
-                        }
-                    }
-                    None => {
-                        // A non-default partition finish has no source of truth
-                        // without the construction table: its faces and core
-                        // derive from the loaded `Interior Wall,Standard` rows,
-                        // so an absent LUT must fail closed rather than drop
-                        // the partition's thermal mass.
-                        if bd.partition_finish.is_some() {
-                            return Err(HaresError::Dwelling(format!(
-                                "boundary '{}': a non-default partition finish requires the \
-                                 envelope construction table to derive its layers, but no \
-                                 envelope LUT is loaded",
-                                bd.id
-                            )));
-                        }
-                        Vec::new()
-                    }
-                }
-            };
-
-            // Window / Skylight U-factor decomposition: EnergyPlus Simple Window
-            // Model Step 1. Overrides fallback_r and film resistances for
-            // fenestration boundaries.
-            let is_fenestration = matches!(
-                bd.boundary_type,
-                BoundaryType::Window | BoundaryType::Skylight
-            );
-            let (fallback_r, r_film_int, r_film_ext) = if is_fenestration {
-                let u_factor = building
-                    .windows
-                    .iter()
-                    .chain(building.skylights.iter())
-                    .find(|w| w.id == bd.id)
-                    .and_then(|w| w.u_factor_w_m2_k);
-                if let Some(u) = u_factor.filter(|&u| u > 0.0) {
-                    let (r_glass, r_int, r_ext) = window_u_factor_decomposition(u)?;
-                    (r_glass, r_int, r_ext)
-                } else {
-                    return Err(HaresError::Dwelling(format!(
-                        "fenestration boundary '{}' has missing or non-positive U-factor; \
-                         <UFactor> must be present with a positive value per HPXML §6.5",
-                        bd.id
-                    )));
-                }
-            } else {
-                (fallback_r, r_film_int, r_film_ext)
-            };
-
-            // For slab-on-grade boundaries, zero the exterior film resistance.
-            // Ground is a fixed-temperature node — no convective exterior film
-            // applies. The F-factor perimeter conductance G = F2 × P captures
-            // the entire slab-to-ground pathway; adding an exterior film would
-            // over-resist it. Per ASHRAE HoF 2021 Ch. 17.
-            let r_film_ext = if bd.boundary_type == BoundaryType::Slab {
-                0.0
-            } else {
-                r_film_ext
-            };
-
-            // Interior-facing longwave emissivity for star-mesh LWR conductance.
-            // The E+ Simple Window Model Step 1 polynomial (E+ Eng.Ref
-            // §Window Heat Transfer Calculations) was derived at glass thermal
-            // emissivity ε = 0.84 (NFRC rating value). For total interior
-            // coupling = h_si exactly, both the R_conv decomposition
-            // (boundary_rc.rs) and the star-mesh radiation conductance
-            // must use the same ε that was implicit in h_si. Using ε = 0.9
-            // for the star-mesh would over-couple the window by
-            // h_rad(0.9) − h_rad(0.84) ≈ 0.34 W/(m²·K).
-            //
-            // ASHRAE 140-2017 §5.3.1.9 specifies ε_ir = 0.9 for ALL interior
-            // surfaces, but this applies to opaque surfaces with ε = 0.9.
-            // Glass has a physical infrared emissivity of 0.84; specifying
-            // 0.9 for glass LWR exchange is inconsistent with the U-factor
-            // model that underlies the window boundary.
-            // Reference: E+ Eng.Ref §Window Heat Transfer Calculations;
-            // OCHRE Envelope.py uses ε = 0.84 for window radiation_frac.
-            let interior_emissivity = if matches!(
-                bd.boundary_type,
-                BoundaryType::Window | BoundaryType::Skylight
-            ) {
-                EMISSIVITY_WINDOW // 0.84 glass thermal emissivity (NFRC)
-            } else if bd.has_radiant_barrier && bd.interior_zone.as_ref() == Some(&ZoneType::Attic)
-            {
-                EMISSIVITY_RADIANT_BARRIER
-            } else {
-                bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
-            };
-
-            // Guard: SteelFrame without geometry on LUT-miss path.
-            // ASHRAE HoF 2021 Ch. 27 requires the zone method for metal
-            // framing. Without explicit <StudSpacing>, <StudWidth>, or
-            // <FramingFactor>, and when the pre-computed construction LUT
-            // does not match, the parallel-path method (which uses softwood
-            // conductivity) cannot be applied correctly. Fail loudly rather
-            // than silently understate the steel thermal bridge.
-            if bd.construction_type.as_deref() == Some("SteelFrame")
-                && bd.framing_factor.is_none()
-                && precomputed_rc.is_empty()
-            {
-                return Err(HaresError::Io(format!(
-                    "SteelFrame boundary '{}' requires explicit <StudSpacing> and <StudWidth> \
-                     for the ASHRAE zone method (HoF 2021 Ch. 27); no stud geometry provided, \
-                     no explicit <FramingFactor> found, and the pre-computed construction LUT \
-                     did not match this assembly",
-                    bd.id,
-                )));
-            }
-
-            // The default 2.5 m²·K/W resistance is wired only when no other
-            // path supplies one: a fenestration boundary takes its U-factor
-            // decomposition, a slab its F-factor layer, and a LUT match its
-            // row's layers. Only a positive-area, non-same-zone boundary has a
-            // lumped fallback branch; assembly skips zero-area boundaries and
-            // rejects an unusable same-zone stack. Deciding after all three,
-            // and after the fail-closed guards above, keeps the warning and the
-            // observe-mode count off boundaries that never use the default.
-            let same_zone = matches!(
-                exterior,
-                ExteriorTarget::Zone(zone_idx) if zone_idx == interior_zone_idx
-            );
-            let uses_default_r = bd.area_m2 > 0.0
-                && !same_zone
-                && !is_fenestration
-                && precomputed_rc.is_empty()
-                && !has_valid_material_layers
-                && material_r.is_none();
-            #[cfg(feature = "observe")]
-            let used_default_r = uses_default_r;
-            if uses_default_r {
-                tracing::warn!(
-                    boundary_id = %bd.id,
-                    "No R-value specified for boundary; applying default 2.5 m²·K/W (R-14 IP). Results may significantly understate heat loss."
-                );
-            }
-
-            // Fenestration boundaries (windows, skylights) must not receive
-            // pre-computed RC layers from the envelope LUT; they use the
-            // Window struct's U-factor code path. Debug-build check of the
-            // assembler logic.
-            #[cfg(debug_assertions)]
-            if matches!(
-                bd.boundary_type,
-                BoundaryType::Window | BoundaryType::Skylight
-            ) {
-                debug_assert!(
-                    precomputed_rc.is_empty(),
-                    "{} boundary '{}' received pre-computed RC layers from envelope LUT; \
-                     fenestration must use the Window struct U-factor path (EnergyPlus Simple \
-                     Window Model Step 1), not the LUT",
-                    if bd.boundary_type == BoundaryType::Window { "Window" } else { "Skylight" },
-                    bd.id,
-                );
-            }
-
-            Ok(BoundaryInput {
-                area_m2: bd.area_m2,
-                interior_zone_idx,
-                exterior,
-                material_layers,
-                precomputed_rc,
-                fallback_r_m2_k_w: fallback_r,
-                r_film_interior_m2_k_w: r_film_int,
-                r_film_exterior_m2_k_w: r_film_ext,
-                framing_factor: bd.framing_factor,
-                interior_emissivity,
-                foundation_depth_m: bd.foundation_depth_m.unwrap_or(0.0),
-                #[cfg(feature = "observe")]
-                used_default_r,
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, HaresError>>()
 }
 
 /// Map HPXML ZoneType to film-coefficient ZoneLabel.
@@ -2331,7 +1834,7 @@ pub(crate) fn site_type_to_terrain(
 /// from the U-factor decomposition in any case). Doors, floors and slabs
 /// have no material element in HPXML and take OS-HPXML v1.12.0's `Rough`
 /// (model.rb:49, :95) without a warning, since no input is missing.
-fn boundary_outside_roughness(
+pub(super) fn boundary_outside_roughness(
     bd: &hares_input::hpxml::Boundary,
     exterior: hares_physics::film_coefficients::ZoneLabel,
 ) -> Result<(
@@ -2633,7 +2136,7 @@ pub(crate) fn json_value_to_config_value(value: &serde_json::Value) -> Option<Co
     }
 }
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::{Map, Value, json};
 
     use hares_equipment::{
@@ -2653,7 +2156,10 @@ mod tests {
 
     // ── zone capacitance multiplier tests ──────────────────────────────
 
-    fn minimal_building(zones: Vec<Zone>, boundaries: Vec<Boundary>) -> hares_input::Building {
+    pub(crate) fn minimal_building(
+        zones: Vec<Zone>,
+        boundaries: Vec<Boundary>,
+    ) -> hares_input::Building {
         hares_input::Building {
             site: hares_input::hpxml::Site {
                 elevation_m: None,
@@ -5491,7 +4997,7 @@ mod tests {
     }
 
     /// Build a minimal DefaultsStore for tests that need one.
-    fn load_defaults_store() -> hares_input::DefaultsStore {
+    pub(crate) fn load_defaults_store() -> hares_input::DefaultsStore {
         let defaults_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../python/hares/defaults");
         hares_input::DefaultsStore::load(&defaults_path)

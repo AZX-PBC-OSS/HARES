@@ -156,12 +156,15 @@ class TestSimulationConfig:
         assert cfg.setpoint_deadband_c == 1.5
 
     def test_repr_includes_key_info(self):
-        cfg = SimulationConfig(start_time=START, duration=3600, master_seed=42)
+        cfg = SimulationConfig(
+            start_time=START, duration=3600, master_seed=42, strict_envelope_lut=True
+        )
         r = repr(cfg)
         assert "SimulationConfig" in r
         assert "2024-01-01" in r
         assert "3600" in r
         assert "master_seed=42" in r
+        assert "strict_envelope_lut=true" in r
 
     def test_invalid_start_time_string_raises_value_error(self):
         with pytest.raises(ValueError, match="invalid start_time format"):
@@ -222,6 +225,37 @@ class TestSimulationConfig:
         assert cfg.max_consecutive_step_failures == 0
         cfg.max_consecutive_step_failures = 5
         assert cfg.max_consecutive_step_failures == 5
+
+    def test_strict_envelope_lut_defaults_false_and_round_trips(self):
+        """The fail-closed envelope LUT switch defaults off, the getter and
+        setter round-trip it, and the TOML path carries the same default and
+        the same value."""
+        cfg = SimulationConfig(**required_kwargs())
+        assert cfg.strict_envelope_lut is False
+        cfg.strict_envelope_lut = True
+        assert cfg.strict_envelope_lut is True
+        assert SimulationConfig.from_toml(cfg.to_toml()).strict_envelope_lut is True
+        default = SimulationConfig.from_toml(f'start_time = "{START}"\nduration = 3600\n')
+        assert default.strict_envelope_lut is False
+
+    def test_strict_envelope_lut_keyword_on_a_dwelling_names_the_typed_config(self):
+        """The fail-closed switch is a config field, not a dwelling keyword:
+        the unexpected-keyword guidance names
+        ``SimulationConfig(strict_envelope_lut=...)`` on both dwelling
+        constructors."""
+        cfg = SimulationConfig(**required_kwargs())
+        for constructor in (Dwelling.from_hpxml, DwellingBlueprint.from_hpxml):
+            with pytest.raises(
+                TypeError, match=r"SimulationConfig\(strict_envelope_lut=\.\.\.\)"
+            ) as exc:
+                constructor(
+                    HPXML,
+                    SCHEDULE,
+                    WEATHER,
+                    config=cfg,
+                    strict_envelope_lut=True,
+                )
+            assert "strict_envelope_lut" in str(exc.value)
 
     def test_max_memory_rows_cap_rejects_an_over_cap_memory_report(self):
         """The memory reports' soft row cap: a Memory report whose run

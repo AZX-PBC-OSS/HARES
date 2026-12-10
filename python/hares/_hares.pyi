@@ -27,6 +27,15 @@ from ._hares_types import (
     StepResult,
 )
 from ._hares_types import (
+    LutFilterOutcomeDict as LutFilterOutcomeDict,
+)
+from ._hares_types import (
+    LutRowRefDict as LutRowRefDict,
+)
+from ._hares_types import (
+    ResolvedLutDict as ResolvedLutDict,
+)
+from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
 )
 
@@ -2701,6 +2710,7 @@ class SimulationConfig:
         first_hour_interpolation: str = ...,
         weather_year: str = ...,
         grid: GridServiceConfig | None = ...,
+        strict_envelope_lut: bool = ...,
         **unexpected: object,
     ) -> None: ...
     @property
@@ -2763,6 +2773,10 @@ class SimulationConfig:
     def grid(self) -> GridServiceConfig: ...
     @grid.setter
     def grid(self, value: GridServiceConfig) -> None: ...
+    @property
+    def strict_envelope_lut(self) -> bool: ...
+    @strict_envelope_lut.setter
+    def strict_envelope_lut(self, value: bool) -> None: ...
     @property
     def site_location(self) -> SiteLocationOverride: ...
     @site_location.setter
@@ -3492,9 +3506,10 @@ class DwellingBlueprint:
     def validate(self) -> dict[str, Any]:
         """Run the assembly alone and read the resolved model back as a
         dict, with no warm-up and no step: the site with its per-field
-        sources, the clock, the boundaries' layers, each equipment's typed
-        parameters, the active setpoint sources and the assembly's
-        construction-time ``warnings`` (one ``"{source}: {message}"``
+        sources, the clock, the boundaries' layers and each boundary's
+        ``lut`` LUT provenance (a ``ResolvedLutDict`` or ``None``), each
+        equipment's typed parameters, the active setpoint sources and the
+        assembly's construction-time ``warnings`` (one ``"{source}: {message}"``
         string each, as ``Dwelling.take_warnings()`` returns them).
         ``Dwelling.resolved_model()`` is the fuller read-back."""
     def catalogue(self) -> Catalogue: ...
@@ -3550,8 +3565,9 @@ class Dwelling:
         floats and strings throughout: ``equipment`` (each entry's
         ``parameters`` as ``name``/``value``/``unit`` dicts and the active
         ``heating_setpoint``/``cooling_setpoint`` provenance labels),
-        ``boundaries`` (the RC network's effective R, films, C and layers),
-        ``windows``, ``infiltration``, ``site``, ``clock`` (the run's
+        ``boundaries`` (the RC network's effective R, films, C and layers,
+        and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
+        or ``None``), ``windows``, ``infiltration``, ``site``, ``clock`` (the run's
         first step's local wall clock, the site offset, the step and the
         simulated step count of the configured horizon) and ``warnings``
         (the assembly's construction-time warnings, one

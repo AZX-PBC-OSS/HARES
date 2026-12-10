@@ -5,6 +5,7 @@ pub mod blueprint;
 mod checkpointing;
 pub(crate) mod conversions;
 mod dispatcher;
+mod envelope_lut;
 mod loop_allocator;
 mod premise_zip;
 mod recording;
@@ -32,7 +33,10 @@ pub use blueprint::site_offset;
 pub use blueprint::site_offset_cached_with_diagnostics;
 pub use blueprint::site_offset_from_inputs;
 pub use blueprint::{DwellingBlueprint, DwellingBlueprintBuilder};
-pub use conversions::{building_to_boundary_inputs, building_to_zone_inputs, stage_rank};
+pub use conversions::{building_to_zone_inputs, stage_rank};
+pub use envelope_lut::{
+    BoundaryConversion, building_to_boundary_inputs, convert_building_boundaries,
+};
 
 /// The repo's shipped `defaults/` tree, carried inside the Python package
 /// at `python/hares/defaults/` (the packaged copy the wheel ships and the
@@ -1780,6 +1784,7 @@ impl Dwelling {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
+            strict_envelope_lut: false,
         };
 
         let config = DwellingConfig {
@@ -2423,6 +2428,7 @@ fn assemble_from_blueprint_with_seed(
             envelope_scales: &envelope_scales,
             interior_lwr_method,
         },
+        warnings,
     )?;
 
     // ── Zone thermal capacitances for EBM ─────────────────────────────────
@@ -7188,6 +7194,7 @@ destination = "memory"
                     first_hour_interpolation: Default::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 Some(serde_json::json!({
                     "Battery": {"bms_mode": "{\"SelfConsumption\": {\"min_soc\": 0.1, \
@@ -19053,6 +19060,7 @@ latent_gain_fraction = 0.08
                     first_hour_interpolation: Default::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup,
+                    strict_envelope_lut: false,
                 },
                 None,
                 1,
