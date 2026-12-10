@@ -153,7 +153,7 @@ fn wall1_row(r_ip: f64) -> Wall1Row {
         )
         .expect("Wall1's filters match a LUT row");
     Wall1Row {
-        matched_type: result.matched_boundary_type.clone(),
+        matched_type: result.provenance.row.boundary_type.clone(),
         films_m2k_w: films,
         layers: result
             .layers

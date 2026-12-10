@@ -617,9 +617,13 @@ mod tests {
                     bd.insulation_details.as_deref(),
                     r_value,
                 )
+                .ok()
             });
             let (matched_type, matched_r) = match &result {
-                Some(r) => (r.matched_boundary_type.as_str(), r.matched_r_value),
+                Some(r) => (
+                    r.provenance.row.boundary_type.as_str(),
+                    r.provenance.row.assembly_r_value_m2_k_w,
+                ),
                 None => ("MISS", 0.0),
             };
             eprintln!(

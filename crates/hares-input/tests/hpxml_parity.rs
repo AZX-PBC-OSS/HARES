@@ -2937,7 +2937,7 @@ fn multifamily_party_surface_mass_matches_the_adjacent_rows() {
                 bd.insulation_details.as_deref(),
                 bd.assembly_r_value_m2_k_w,
             )
-            .unwrap_or_else(|| panic!("'{id}' matches a LUT row"));
+            .unwrap_or_else(|err| panic!("'{id}' matches a LUT row: {err}"));
         row.layers
             .iter()
             .map(|l| l.capacitance_kj_m2_k)

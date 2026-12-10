@@ -49,7 +49,9 @@ pub use draw_profile::{
     normalize_draw_profile,
 };
 pub use envelope_lut::{
-    EnvelopeLookup, EnvelopeLookupResult, EnvelopeLutError, PrecomputedLayer, resolve_boundary_name,
+    EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupResult, EnvelopeLutError,
+    EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy, LutRowRef,
+    PrecomputedLayer, RowSelection, resolve_boundary_name,
 };
 pub use envelope_scales::{ENVELOPE_OVERRIDE_KEY, EnvelopeScales};
 pub use epw::{

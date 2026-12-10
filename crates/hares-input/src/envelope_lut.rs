@@ -10,7 +10,7 @@
 //! Boundary name resolution consults the CSV-derived map first and falls back
 //! to the built-in hardcoded mapping (see `resolve_boundary_name`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -100,7 +100,7 @@ pub struct BoundaryLookupKey {
 // ── Public types ────────────────────────────────────────────────────────────
 
 /// Pre-computed RC layer from OCHRE's material database.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PrecomputedLayer {
     pub resistance_m2_k_w: f64,
     pub capacitance_kj_m2_k: f64,
@@ -109,12 +109,161 @@ pub struct PrecomputedLayer {
     pub thickness_m: Option<f64>,
 }
 
+/// How a lookup treats a supplied filter that matches no candidate row.
+///
+/// [`LutFilterPolicy::FailClosed`] is the default for [`EnvelopeLookup::lookup`]:
+/// a filter that matches nothing is an error, so a caller never silently
+/// receives a construction the input did not ask for.
+/// [`LutFilterPolicy::RelaxAndWarn`] records the miss in the returned
+/// provenance and keeps the wider candidate set, for callers that
+/// deliberately preserve the legacy fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LutFilterPolicy {
+    RelaxAndWarn,
+    FailClosed,
+}
+
+/// One of the three construction filters applied in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LutFilterColumn {
+    ConstructionType,
+    FinishType,
+    InsulationDetails,
+}
+
+/// What one supplied filter did to the candidate set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterOutcome {
+    /// The filter narrowed the candidates to `remaining_rows` rows.
+    Matched {
+        column: LutFilterColumn,
+        value: String,
+        remaining_rows: usize,
+    },
+    /// Every candidate in scope leaves the column blank, so the filter
+    /// selected nothing and the candidates are unchanged.
+    ColumnUnused {
+        column: LutFilterColumn,
+        provided: String,
+    },
+    /// No candidate in scope carried the value. The candidates are
+    /// unchanged; `available_in_scope` lists the values that were present.
+    NoMatch {
+        column: LutFilterColumn,
+        requested: String,
+        available_in_scope: Vec<String>,
+    },
+}
+
+/// Identity of one `Envelope Boundary Types.csv` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LutRowRef {
+    /// 1-based physical line of the row in its CSV file.
+    pub csv_line: u64,
+    pub boundary_name: String,
+    pub boundary_type: String,
+    /// The row's material-only `Assembly R Value` [m²·K/W].
+    pub assembly_r_value_m2_k_w: f64,
+}
+
+/// How the winning row was selected from its candidate set.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RowSelection {
+    /// Exactly one candidate row matched.
+    ExactSingleRow,
+    /// One candidate survived post-filter deduplication; `shadowed_rows`
+    /// are the same-`boundary_type` rows it replaced.
+    OverlayLastRow { shadowed_rows: Vec<LutRowRef> },
+    /// A unique nearest-R match, or a tie whose rows are physically
+    /// equivalent. `tied_rows` are the rows at `delta_r_m2_k_w`.
+    NearestR {
+        target_r_m2_k_w: f64,
+        delta_r_m2_k_w: f64,
+        tied_rows: Vec<LutRowRef>,
+    },
+    /// Several distinct constructions matched and the input carried no R
+    /// hint; the last CSV row was selected under [`LutFilterPolicy::RelaxAndWarn`].
+    AmbiguousLastRow { candidate_rows: Vec<LutRowRef> },
+    /// Nearest-R tied rows that differ physically; the first tied row was
+    /// selected under [`LutFilterPolicy::RelaxAndWarn`].
+    AmbiguousRTie {
+        target_r_m2_k_w: f64,
+        delta_r_m2_k_w: f64,
+        tied_rows: Vec<LutRowRef>,
+    },
+    /// A declared R at or above the minimal-R threshold was clamped to the
+    /// minimal construction, discarding `bypassed_filters`.
+    HighRMinimalFallback {
+        requested_r_m2_k_w: f64,
+        clamped_target_r_m2_k_w: f64,
+        bypassed_filters: Vec<(LutFilterColumn, String)>,
+    },
+}
+
+/// Full provenance of one successful envelope LUT lookup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvelopeLutProvenance {
+    /// The winning row.
+    pub row: LutRowRef,
+    /// How the winner was chosen.
+    pub selection: RowSelection,
+    /// What each supplied filter did, in application order.
+    pub filter_outcomes: Vec<FilterOutcome>,
+}
+
 /// Result of an envelope LUT lookup.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnvelopeLookupResult {
     pub layers: Vec<PrecomputedLayer>,
-    pub matched_boundary_type: String,
-    pub matched_r_value: f64,
+    pub provenance: EnvelopeLutProvenance,
+}
+
+/// Why an envelope LUT lookup failed.
+#[derive(Debug, Clone, PartialEq, Error)]
+#[non_exhaustive]
+pub enum EnvelopeLookupError {
+    /// No `Envelope Boundary Types.csv` row carries the boundary name.
+    #[error("no envelope LUT construction is named '{boundary_name}'")]
+    UnknownBoundaryName { boundary_name: String },
+    /// The declared assembly R-value is not finite.
+    #[error("boundary '{boundary_name}' has a non-finite assembly R-value {value}")]
+    InvalidRValue { boundary_name: String, value: f64 },
+    /// A supplied filter matched no candidate row.
+    #[error(
+        "boundary '{boundary_name}': the {column:?} filter '{requested}' matched no row; \
+         available values are {available_in_scope:?}"
+    )]
+    UnmatchedFilter {
+        boundary_name: String,
+        column: LutFilterColumn,
+        requested: String,
+        available_in_scope: Vec<String>,
+        matched_filters: Vec<(LutFilterColumn, String)>,
+    },
+    /// Several distinct rows matched and the input could not choose one.
+    #[error(
+        "boundary '{boundary_name}': {candidate_rows:?} matched but the input is ambiguous \
+         (R hint {r_hint:?})"
+    )]
+    AmbiguousRows {
+        boundary_name: String,
+        r_hint: Option<f64>,
+        candidate_rows: Vec<LutRowRef>,
+    },
+    /// A minimal-R request would discard filters that did match.
+    #[error(
+        "boundary '{boundary_name}': assembly R-value {requested_r_m2_k_w} is at or above the \
+         minimal threshold and would discard filters {bypassed_filters:?}"
+    )]
+    HighRFilterBypass {
+        boundary_name: String,
+        requested_r_m2_k_w: f64,
+        bypassed_filters: Vec<(LutFilterColumn, String)>,
+    },
+    /// The winning row has no material layers.
+    #[error("no envelope LUT materials exist for {row:?}")]
+    MissingMaterials { row: LutRowRef },
 }
 
 // ── CSV row types ───────────────────────────────────────────────────────────
@@ -133,6 +282,11 @@ struct BoundaryTypeRow {
     insulation_details: String,
     #[serde(rename = "Assembly R Value")]
     assembly_r_value: f64,
+    /// 1-based physical line of the row in its CSV file, filled from the
+    /// record's position after deserialization so a preceding record with
+    /// quoted newlines cannot shift it.
+    #[serde(default)]
+    csv_line: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -224,6 +378,13 @@ const FILM_R_FLOOR_CEILING: f64 = 0.2642;
 /// Film R-value for wall/roof boundaries [m²·K/W].
 const FILM_R_WALL_ROOF: f64 = 0.1585;
 
+/// A declared assembly R at or above this [m²·K/W] selects OCHRE's
+/// "Minimal" construction (the 100 IP threshold).
+const HIGH_R_CLAMP_THRESHOLD_M2_K_W: f64 = 17.6;
+/// The target R the minimal construction is selected against [m²·K/W]
+/// (OCHRE's 500 IP clamp).
+const HIGH_R_CLAMP_TARGET_M2_K_W: f64 = 88.0;
+
 // ── EnvelopeLookup ──────────────────────────────────────────────────────────
 
 /// Split a variant label into (prefix, insulation_rank).
@@ -257,6 +418,14 @@ fn split_r_variant(variant: &str) -> Option<(&str, u32)> {
 }
 
 /// Loaded and indexed envelope lookup tables.
+///
+/// Overlay semantics differ between the two tables. A row appended to
+/// `Envelope Boundary Types.csv` that reuses `(Boundary Name, Boundary Type)`
+/// replaces the earlier row for that type, so an override wins in both
+/// policies (see [`Self::lookup_with_policy`]). `Envelope Materials.csv`
+/// layers append per key instead, so an overlay there must replace the full
+/// `(Boundary Name, Boundary Type)` block or introduce a distinct
+/// `Boundary Type`.
 #[derive(Debug, Clone)]
 pub struct EnvelopeLookup {
     /// Boundary type rows grouped by boundary name.
@@ -689,6 +858,14 @@ impl EnvelopeLookup {
     }
 
     /// Implements OCHRE's `get_boundary_rc_values` matching algorithm.
+    ///
+    /// Fails closed ([`LutFilterPolicy::FailClosed`]): an unmatched filter,
+    /// an ambiguous candidate set, or a minimal-R request that would discard
+    /// matched filters returns a typed [`EnvelopeLookupError`] rather than
+    /// silently selecting a construction the input did not ask for. Callers
+    /// that deliberately preserve the legacy fallback use
+    /// [`Self::lookup_with_policy`] with [`LutFilterPolicy::RelaxAndWarn`].
+    #[must_use = "the result carries the selected construction's provenance"]
     pub fn lookup(
         &self,
         boundary_name: &str,
@@ -696,90 +873,213 @@ impl EnvelopeLookup {
         finish_type: Option<&str>,
         insulation_details: Option<&str>,
         assembly_r_value: Option<f64>,
-    ) -> Option<EnvelopeLookupResult> {
-        let candidates = self.boundary_types.get(boundary_name)?;
-        if candidates.is_empty() {
-            return None;
+    ) -> Result<EnvelopeLookupResult, EnvelopeLookupError> {
+        self.lookup_with_policy(
+            boundary_name,
+            construction_type,
+            finish_type,
+            insulation_details,
+            assembly_r_value,
+            LutFilterPolicy::FailClosed,
+        )
+    }
+
+    /// [`Self::lookup`] with an explicit [`LutFilterPolicy`].
+    ///
+    /// The pipeline is: validate the input; apply the three filters
+    /// case-insensitively and progressively; deduplicate same-`boundary_type`
+    /// overlay rows keeping the last CSV row; check the minimal-R sentinel
+    /// before a single-row match; then select the row and its material stack.
+    #[must_use = "the result carries the selected construction's provenance"]
+    pub fn lookup_with_policy(
+        &self,
+        boundary_name: &str,
+        construction_type: Option<&str>,
+        finish_type: Option<&str>,
+        insulation_details: Option<&str>,
+        assembly_r_value: Option<f64>,
+        policy: LutFilterPolicy,
+    ) -> Result<EnvelopeLookupResult, EnvelopeLookupError> {
+        let candidates = self
+            .boundary_types
+            .get(boundary_name)
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| EnvelopeLookupError::UnknownBoundaryName {
+                boundary_name: boundary_name.to_string(),
+            })?;
+
+        if let Some(value) = assembly_r_value
+            && !value.is_finite()
+        {
+            return Err(EnvelopeLookupError::InvalidRValue {
+                boundary_name: boundary_name.to_string(),
+                value,
+            });
         }
 
-        // Progressive filtering
+        // Step 1: progressive ASCII case-insensitive filtering.
         let mut filtered: Vec<&BoundaryTypeRow> = candidates.iter().collect();
-
-        if let Some(ct) = construction_type
-            && !ct.is_empty()
-        {
-            let narrowed: Vec<_> = filtered
+        let mut filter_outcomes: Vec<FilterOutcome> = Vec::new();
+        for (column, provided) in [
+            (LutFilterColumn::ConstructionType, construction_type),
+            (LutFilterColumn::FinishType, finish_type),
+            (LutFilterColumn::InsulationDetails, insulation_details),
+        ] {
+            let Some(provided) = provided.filter(|value| !value.trim().is_empty()) else {
+                continue;
+            };
+            if filtered
                 .iter()
-                .filter(|r| r.construction_type == ct)
+                .all(|row| column_value(column, row).is_empty())
+            {
+                filter_outcomes.push(FilterOutcome::ColumnUnused {
+                    column,
+                    provided: provided.to_string(),
+                });
+                continue;
+            }
+            let narrowed: Vec<&BoundaryTypeRow> = filtered
+                .iter()
+                .filter(|row| column_value(column, row).eq_ignore_ascii_case(provided))
                 .copied()
                 .collect();
-            if !narrowed.is_empty() {
+            if narrowed.is_empty() {
+                let available_in_scope = sorted_column_values(&filtered, column);
+                match policy {
+                    LutFilterPolicy::FailClosed => {
+                        return Err(EnvelopeLookupError::UnmatchedFilter {
+                            boundary_name: boundary_name.to_string(),
+                            column,
+                            requested: provided.to_string(),
+                            available_in_scope,
+                            matched_filters: matched_filters(&filter_outcomes),
+                        });
+                    }
+                    LutFilterPolicy::RelaxAndWarn => {
+                        filter_outcomes.push(FilterOutcome::NoMatch {
+                            column,
+                            requested: provided.to_string(),
+                            available_in_scope,
+                        });
+                    }
+                }
+            } else {
+                filter_outcomes.push(FilterOutcome::Matched {
+                    column,
+                    value: provided.to_string(),
+                    remaining_rows: narrowed.len(),
+                });
                 filtered = narrowed;
             }
         }
 
-        if let Some(ft) = finish_type
-            && !ft.is_empty()
+        // Step 2: collapse same-`boundary_type` overlay rows, last CSV row wins.
+        let (deduped, shadowed_by_type) = deduplicate_by_boundary_type(&filtered);
+
+        // Steps 3 and 4: select the winning row.
+        let (winner, selection) = if let Some(r_val) = assembly_r_value
+            && r_val >= HIGH_R_CLAMP_THRESHOLD_M2_K_W
         {
-            let narrowed: Vec<_> = filtered
-                .iter()
-                .filter(|r| r.finish_type == ft)
-                .copied()
-                .collect();
-            if !narrowed.is_empty() {
-                filtered = narrowed;
+            let bypassed_filters = matched_filters(&filter_outcomes);
+            if policy == LutFilterPolicy::FailClosed && !bypassed_filters.is_empty() {
+                return Err(EnvelopeLookupError::HighRFilterBypass {
+                    boundary_name: boundary_name.to_string(),
+                    requested_r_m2_k_w: r_val,
+                    bypassed_filters,
+                });
             }
-        }
-
-        if let Some(ins) = insulation_details
-            && !ins.is_empty()
-        {
-            let narrowed: Vec<_> = filtered
-                .iter()
-                .filter(|r| r.insulation_details == ins)
-                .copied()
-                .collect();
-            if !narrowed.is_empty() {
-                filtered = narrowed;
-            }
-        }
-
-        if filtered.is_empty() {
-            return None;
-        }
-
-        let matched = if filtered.len() == 1 {
-            filtered[0]
+            // The sentinel is checked before a single-row match and selects
+            // against the full post-dedup group, not the narrowed set.
+            let full: Vec<&BoundaryTypeRow> = candidates.iter().collect();
+            let (full_deduped, _) = deduplicate_by_boundary_type(&full);
+            let (tied, _) = nearest_rows(
+                &full_deduped,
+                self.convention_films(boundary_name),
+                HIGH_R_CLAMP_TARGET_M2_K_W,
+            );
+            (
+                pool_head(&tied, boundary_name)?,
+                RowSelection::HighRMinimalFallback {
+                    requested_r_m2_k_w: r_val,
+                    clamped_target_r_m2_k_w: HIGH_R_CLAMP_TARGET_M2_K_W,
+                    bypassed_filters,
+                },
+            )
+        } else if deduped.len() == 1 {
+            let row = pool_head(&deduped, boundary_name)?;
+            let shadowed_rows = shadowed_by_type
+                .get(&row.boundary_type)
+                .cloned()
+                .unwrap_or_default();
+            let selection = if shadowed_rows.is_empty() {
+                RowSelection::ExactSingleRow
+            } else {
+                RowSelection::OverlayLastRow { shadowed_rows }
+            };
+            (row, selection)
         } else if let Some(r_val) = assembly_r_value {
-            // OCHRE clamps R >= 17.6 m²·K/W (100 IP) to ~88 m²·K/W (500 IP) for "Minimal" boundaries.
-            // When clamping, clear all type filters so the Minimal row is reachable.
-            let mut r_val = r_val;
-            if r_val >= 17.6 {
-                filtered = candidates.iter().collect();
-                r_val = 88.0;
+            let (tied, delta_r_m2_k_w) =
+                nearest_rows(&deduped, self.convention_films(boundary_name), r_val);
+            let winner = pool_head(&tied, boundary_name)?;
+            let tied_rows: Vec<LutRowRef> = tied.iter().map(|row| lut_row_ref(row)).collect();
+            if tied.len() == 1 || self.tied_rows_equivalent(boundary_name, &tied) {
+                (
+                    winner,
+                    RowSelection::NearestR {
+                        target_r_m2_k_w: r_val,
+                        delta_r_m2_k_w,
+                        tied_rows,
+                    },
+                )
+            } else {
+                match policy {
+                    LutFilterPolicy::FailClosed => {
+                        return Err(EnvelopeLookupError::AmbiguousRows {
+                            boundary_name: boundary_name.to_string(),
+                            r_hint: Some(r_val),
+                            candidate_rows: tied_rows,
+                        });
+                    }
+                    LutFilterPolicy::RelaxAndWarn => (
+                        winner,
+                        RowSelection::AmbiguousRTie {
+                            target_r_m2_k_w: r_val,
+                            delta_r_m2_k_w,
+                            tied_rows,
+                        },
+                    ),
+                }
             }
-
-            let film_r = self.convention_films(boundary_name);
-
-            // Find closest adjusted R-value
-            filtered
-                .iter()
-                .min_by(|a, b| {
-                    let da = ((a.assembly_r_value + film_r) - r_val).abs();
-                    let db = ((b.assembly_r_value + film_r) - r_val).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .copied()?
         } else {
-            filtered[0]
+            let candidate_rows: Vec<LutRowRef> =
+                deduped.iter().map(|row| lut_row_ref(row)).collect();
+            match policy {
+                LutFilterPolicy::FailClosed => {
+                    return Err(EnvelopeLookupError::AmbiguousRows {
+                        boundary_name: boundary_name.to_string(),
+                        r_hint: None,
+                        candidate_rows,
+                    });
+                }
+                LutFilterPolicy::RelaxAndWarn => (
+                    deduped.last().copied().ok_or_else(|| {
+                        EnvelopeLookupError::UnknownBoundaryName {
+                            boundary_name: boundary_name.to_string(),
+                        }
+                    })?,
+                    RowSelection::AmbiguousLastRow { candidate_rows },
+                ),
+            }
         };
 
-        // Extract material layers
-        let key = (boundary_name.to_string(), matched.boundary_type.clone());
-        let mat_rows = self.materials.get(&key)?;
-        if mat_rows.is_empty() {
-            return None;
-        }
+        // Step 5: material lookup.
+        let mat_rows = self
+            .materials
+            .get(&(boundary_name.to_string(), winner.boundary_type.clone()))
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| EnvelopeLookupError::MissingMaterials {
+                row: lut_row_ref(winner),
+            })?;
 
         let layers: Vec<PrecomputedLayer> = mat_rows
             .iter()
@@ -790,11 +1090,45 @@ impl EnvelopeLookup {
             })
             .collect();
 
-        Some(EnvelopeLookupResult {
+        Ok(EnvelopeLookupResult {
             layers,
-            matched_boundary_type: matched.boundary_type.clone(),
-            matched_r_value: matched.assembly_r_value,
+            provenance: EnvelopeLutProvenance {
+                row: lut_row_ref(winner),
+                selection,
+                filter_outcomes,
+            },
         })
+    }
+
+    /// Whether every tied row names the same construction physically:
+    /// identical raw `Assembly R Value` bits and an identical ordered
+    /// `(resistance, capacitance, thickness_m)` material stack.
+    fn tied_rows_equivalent(&self, boundary_name: &str, rows: &[&BoundaryTypeRow]) -> bool {
+        let Some(first) = rows.first() else {
+            return true;
+        };
+        let first_bits = first.assembly_r_value.to_bits();
+        let first_stack = self.material_stack(boundary_name, first);
+        rows.iter().all(|row| {
+            row.assembly_r_value.to_bits() == first_bits
+                && self.material_stack(boundary_name, row) == first_stack
+        })
+    }
+
+    /// The ordered material stack of one row, empty when none is loaded.
+    fn material_stack(
+        &self,
+        boundary_name: &str,
+        row: &BoundaryTypeRow,
+    ) -> Vec<(f64, f64, Option<f64>)> {
+        self.materials
+            .get(&(boundary_name.to_string(), row.boundary_type.clone()))
+            .map(|rows| {
+                rows.iter()
+                    .map(|m| (m.resistance, m.capacitance, m.thickness_m))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn load_boundary_types(
@@ -802,18 +1136,43 @@ impl EnvelopeLookup {
         swap: Option<(&Path, &str)>,
     ) -> Result<HashMap<String, Vec<BoundaryTypeRow>>, EnvelopeLutError> {
         let mut rdr = csv_reader(path, swap)?;
+        let headers = rdr
+            .headers()
+            .map_err(|e| EnvelopeLutError::CsvParse {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            })?
+            .clone();
 
         let mut map: HashMap<String, Vec<BoundaryTypeRow>> = HashMap::new();
-        for result in rdr.deserialize() {
-            let row: BoundaryTypeRow = result.map_err(|e| EnvelopeLutError::CsvParse {
+        for result in rdr.records() {
+            let record = result.map_err(|e| EnvelopeLutError::CsvParse {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
             })?;
+            // The record's physical 1-based line, so a preceding record
+            // containing quoted newlines cannot shift it.
+            let csv_line = record.position().map(csv::Position::line).unwrap_or(0);
+            let mut row: BoundaryTypeRow =
+                record
+                    .deserialize(Some(&headers))
+                    .map_err(|e| EnvelopeLutError::CsvParse {
+                        path: path.to_path_buf(),
+                        reason: e.to_string(),
+                    })?;
+            row.csv_line = csv_line;
             map.entry(row.boundary_name.clone()).or_default().push(row);
         }
         Ok(map)
     }
 
+    /// Parse `Envelope Materials.csv` into a `(boundary name, boundary type)`
+    /// to ordered-layer map.
+    ///
+    /// Layers append per key, so two rows sharing a key contribute two layers
+    /// to one stack rather than replacing one another. An overlay that
+    /// replaces a construction must therefore replace the whole key block or
+    /// introduce a distinct `Boundary Type`.
     fn load_materials(
         path: &Path,
         swap: Option<(&Path, &str)>,
@@ -900,6 +1259,108 @@ impl EnvelopeLookup {
         }
         Ok(map)
     }
+}
+
+/// The value of `column` on `row`.
+fn column_value(column: LutFilterColumn, row: &BoundaryTypeRow) -> &str {
+    match column {
+        LutFilterColumn::ConstructionType => &row.construction_type,
+        LutFilterColumn::FinishType => &row.finish_type,
+        LutFilterColumn::InsulationDetails => &row.insulation_details,
+    }
+}
+
+/// The unique non-empty values `column` takes across `rows`, sorted.
+fn sorted_column_values(rows: &[&BoundaryTypeRow], column: LutFilterColumn) -> Vec<String> {
+    rows.iter()
+        .map(|row| column_value(column, row))
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The filters that narrowed the candidate set, in application order.
+fn matched_filters(outcomes: &[FilterOutcome]) -> Vec<(LutFilterColumn, String)> {
+    outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            FilterOutcome::Matched { column, value, .. } => Some((*column, value.clone())),
+            FilterOutcome::ColumnUnused { .. } | FilterOutcome::NoMatch { .. } => None,
+        })
+        .collect()
+}
+
+/// A row's identity for provenance.
+fn lut_row_ref(row: &BoundaryTypeRow) -> LutRowRef {
+    LutRowRef {
+        csv_line: row.csv_line,
+        boundary_name: row.boundary_name.clone(),
+        boundary_type: row.boundary_type.clone(),
+        assembly_r_value_m2_k_w: row.assembly_r_value,
+    }
+}
+
+/// Collapse rows sharing a `boundary_type`, keeping the last CSV row per
+/// type and recording the earlier rows it shadowed.
+fn deduplicate_by_boundary_type<'a>(
+    rows: &[&'a BoundaryTypeRow],
+) -> (Vec<&'a BoundaryTypeRow>, HashMap<String, Vec<LutRowRef>>) {
+    let mut last_index: HashMap<&str, usize> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        last_index.insert(row.boundary_type.as_str(), idx);
+    }
+    let mut kept = Vec::new();
+    let mut shadowed: HashMap<String, Vec<LutRowRef>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if last_index.get(row.boundary_type.as_str()).copied() == Some(idx) {
+            kept.push(*row);
+        } else {
+            shadowed
+                .entry(row.boundary_type.clone())
+                .or_default()
+                .push(lut_row_ref(row));
+        }
+    }
+    (kept, shadowed)
+}
+
+/// The rows whose film-inclusive R is nearest `target_r`, in CSV order,
+/// together with the smallest distance.
+fn nearest_rows<'a>(
+    rows: &[&'a BoundaryTypeRow],
+    film_r: f64,
+    target_r: f64,
+) -> (Vec<&'a BoundaryTypeRow>, f64) {
+    let mut best = f64::INFINITY;
+    let mut tied: Vec<&'a BoundaryTypeRow> = Vec::new();
+    for &row in rows {
+        let dist = ((row.assembly_r_value + film_r) - target_r).abs();
+        if dist < best {
+            best = dist;
+            tied.clear();
+            tied.push(row);
+        } else if dist == best {
+            tied.push(row);
+        }
+    }
+    (tied, best)
+}
+
+/// The first row of a candidate pool. The pool is non-empty by construction
+/// (it starts from a non-empty `boundary_types` entry and every step narrows
+/// or preserves it), so this fails closed on the unreachable empty case
+/// rather than panicking.
+fn pool_head<'a>(
+    rows: &[&'a BoundaryTypeRow],
+    boundary_name: &str,
+) -> Result<&'a BoundaryTypeRow, EnvelopeLookupError> {
+    rows.first()
+        .copied()
+        .ok_or_else(|| EnvelopeLookupError::UnknownBoundaryName {
+            boundary_name: boundary_name.to_string(),
+        })
 }
 
 /// Classify one `Envelope Boundaries.csv` boundary name into its surface

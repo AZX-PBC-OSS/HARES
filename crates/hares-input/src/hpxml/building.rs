@@ -1277,7 +1277,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 framing_factor: None,
                 construction_type: None,
                 finish_type: None,
-                insulation_details: Some("Standard".to_string()),
+                insulation_details: None,
                 has_radiant_barrier: false,
                 solar_absorptance: None,
                 emittance: None,
@@ -1338,7 +1338,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                     framing_factor: None,
                     construction_type: None,
                     finish_type: None,
-                    insulation_details: Some("Standard".to_string()),
+                    insulation_details: None,
                     has_radiant_barrier: false,
                     solar_absorptance: None,
                     emittance: None,
@@ -6724,6 +6724,10 @@ mod tests {
         assert_eq!(iw.lut_boundary_name.as_deref(), Some("Interior Wall"));
         assert_eq!(iw.interior_zone, Some(ZoneType::Conditioned));
         assert_eq!(iw.exterior_zone, Some(ZoneType::Conditioned));
+        // The shipped LUT leaves the Interior Wall insulation column blank,
+        // so the auto-generated boundary must not stamp a filter value the
+        // LUT cannot use.
+        assert!(iw.insulation_details.is_none());
     }
 
     #[test]
@@ -6752,6 +6756,19 @@ mod tests {
             ff.lut_boundary_name.as_deref(),
             Some("Foundation Furniture")
         );
+
+        // The shipped LUT leaves every furniture insulation column blank, so
+        // the auto-generated boundaries must not stamp a filter value the
+        // LUT cannot use.
+        for boundary in &building.boundaries {
+            if boundary.id.ends_with("_furniture") {
+                assert!(
+                    boundary.insulation_details.is_none(),
+                    "{} must not carry an insulation_details filter",
+                    boundary.id
+                );
+            }
+        }
     }
 
     #[test]

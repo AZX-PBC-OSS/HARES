@@ -35,7 +35,7 @@ use hares_envelope::{
     HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, LayerInput, ZoneInput,
 };
 use hares_equipment::{ConfigPayload, EquipmentConfig, config::ConfigValue};
-use hares_input::{Building, DefaultsStore, EnvelopeScales};
+use hares_input::{Building, DefaultsStore, EnvelopeScales, LutFilterPolicy};
 use hares_types::{
     DomainUpdate, EnvironmentState, ExecutionStage, HaresError, TelemetrySlotCache, ZoneId,
 };
@@ -371,19 +371,20 @@ pub fn building_to_boundary_inputs(
                                     let sum: f64 = bd.r_value_layers_m2_k_w.iter().sum();
                                     if sum > 0.0 { Some(sum) } else { None }
                                 });
-                                let result = lut.lookup(
+                                let result = lut.lookup_with_policy(
                                     &boundary_name,
                                     bd.construction_type.as_deref(),
                                     bd.finish_type.as_deref(),
                                     bd.insulation_details.as_deref(),
                                     r_value,
+                                    LutFilterPolicy::RelaxAndWarn,
                                 );
                                 match result {
-                                    Some(result) => {
+                                    Ok(result) => {
                                         tracing::debug!(
                                             boundary = boundary_name,
                                             layers = result.layers.len(),
-                                            matched_type = %result.matched_boundary_type,
+                                            matched_type = %result.provenance.row.boundary_type,
                                             "envelope LUT match"
                                         );
                                         // LUT layers are exterior→interior (OCHRE CSV convention),
@@ -417,7 +418,7 @@ pub fn building_to_boundary_inputs(
                                                 }
                                                 tracing::debug!(
                                                     boundary = boundary_name,
-                                                    row = %result.matched_boundary_type,
+                                                    row = %result.provenance.row.boundary_type,
                                                     declared_r_m2_k_w = declared,
                                                     k,
                                                     "opaque-R precedence: the declared assembly R \
@@ -427,13 +428,14 @@ pub fn building_to_boundary_inputs(
                                         }
                                         layers
                                     }
-                                    None => {
+                                    Err(err) => {
                                         tracing::debug!(
                                             boundary = boundary_name,
                                             construction = ?bd.construction_type,
                                             finish = ?bd.finish_type,
                                             insulation = ?bd.insulation_details,
                                             r_value = ?r_value,
+                                            error = %err,
                                             "envelope LUT lookup miss"
                                         );
                                         if is_same_zone {
