@@ -3271,6 +3271,13 @@ def test_a_configured_clamp_limit_falls_back_to_legacy_batch_step(
             health_policy=HealthPolicy(max_clamped_actions=0),
         ),
     )
+    # The fixture's construction notice (base.xml's Foundation Wall R9
+    # envelope LUT miss) is not a step's warning.
+    construction_warnings = dwelling.take_warnings()
+    assert len(construction_warnings) == 1
+    assert construction_warnings[0].startswith(
+        "envelope: envelope_lut.unmatched_filter:"
+    )
     env = _vec_env_with_dwellings([dwelling])
 
     calls = _watch_legacy_batch_step(monkeypatch)

@@ -149,8 +149,10 @@ class ResolvedLutDict(TypedDict):
     winner was chosen, and ``filter_outcomes`` is what each supplied filter
     did, in application order. Read from ``Dwelling.resolved_model()`` and
     ``DwellingBlueprint.validate()`` under a boundary's ``"lut"`` key, or
-    ``None`` where the boundary took no LUT row (fenestration, slab,
-    explicit material layers, or a relaxed lookup miss).
+    ``None`` when the boundary selected no LUT row (fenestration, slab,
+    explicit material layers, an absent LUT, or a relaxed unknown/unresolved
+    boundary-name fallback). Relaxed filter misses, ambiguity, and high-R
+    minimal fallbacks still select a row and return populated provenance.
     """
 
     row: LutRowRefDict

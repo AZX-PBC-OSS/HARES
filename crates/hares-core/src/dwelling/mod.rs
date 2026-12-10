@@ -5,6 +5,7 @@ pub mod blueprint;
 mod checkpointing;
 pub(crate) mod conversions;
 mod dispatcher;
+mod envelope_lut;
 mod loop_allocator;
 mod premise_zip;
 mod recording;
@@ -32,9 +33,9 @@ pub use blueprint::site_offset;
 pub use blueprint::site_offset_cached_with_diagnostics;
 pub use blueprint::site_offset_from_inputs;
 pub use blueprint::{DwellingBlueprint, DwellingBlueprintBuilder};
-pub use conversions::{
-    BoundaryConversion, building_to_boundary_inputs, building_to_zone_inputs,
-    convert_building_boundaries, stage_rank,
+pub use conversions::{building_to_zone_inputs, stage_rank};
+pub use envelope_lut::{
+    BoundaryConversion, building_to_boundary_inputs, convert_building_boundaries,
 };
 
 /// The repo's shipped `defaults/` tree, carried inside the Python package

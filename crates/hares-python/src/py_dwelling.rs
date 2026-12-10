@@ -3161,11 +3161,13 @@ fn row_selection_label(selection: &hares_input::RowSelection) -> PyResult<&'stat
 }
 
 /// One boundary's envelope LUT provenance as the Python read-back dict, or
-/// `None` where the boundary took no LUT row (fenestration, slab, explicit
-/// material layers, or a relaxed lookup miss): the winning row's identity,
-/// how it was selected, and what each supplied filter did. Shared by
-/// `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` so both
-/// surfaces expose the one shape.
+/// `None` when the boundary selected no LUT row (fenestration, slab,
+/// explicit material layers, an absent LUT, or a relaxed unknown/unresolved
+/// boundary-name fallback; relaxed filter misses, ambiguity, and high-R
+/// minimal fallbacks still select a row and carry populated provenance):
+/// the winning row's identity, how it was selected, and what each supplied
+/// filter did. Shared by `Dwelling.resolved_model()` and
+/// `DwellingBlueprint.validate()` so both surfaces expose the one shape.
 pub(crate) fn lut_provenance_to_py(
     py: Python<'_>,
     lut: Option<&hares_core::resolved::EnvelopeLutProvenance>,

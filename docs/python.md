@@ -658,16 +658,6 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
-- The envelope construction table's recorded `csv_line` is now the row's
-  true 1-based physical line: the CSV reader's reported position lagged one
-  row terminator behind on the CRLF tables the shipped defaults use, so
-  every recorded line number (and the `selected CSV line N` text in the
-  unmatched-filter warnings) was one short. `fleet_mixed_offset` was
-  re-captured for its garage-roof warning text alone (one `reason` cell per
-  run; per-home energy, peak power and the aggregate's numeric columns are
-  bitwise unchanged); the ten untouched manifests are bitwise identical in
-  the default and DST comparisons.
-
 - The envelope construction table's fail-open lookups are typed and
   auditable: a boundary whose construction, finish or insulation filter
   matches no row, whose candidate set is ambiguous, whose declared R is at or
@@ -677,18 +667,20 @@ Maturin builds against the Python in the active virtualenv. Verify with
   default `strict_envelope_lut = false`). Under `strict_envelope_lut = true`,
   an unmatched filter, ambiguity, an unknown or unresolved name, or a minimal-R
   clamp that would discard matched filters fails the build naming the HPXML
-  boundary. The selected row's
-  provenance reaches `ResolvedBoundary.lut`; fenestration bypasses the table
-  entirely. Two fleet goldens re-captured: `fleet_mixed_offset`, whose
-  `bldg0176227` home now degrades on the `envelope_lut.unmatched_filter`
-  warning for its flat garage roof and so leaves the aggregate (the aggregate
-  loses that home's unique columns and its all-homes intersection widens 165
-  to 167 periods, while its per-home energy and peak power are bitwise
-  unchanged), and `fleet_same_offset_300s`, whose three homes switch from the
-  warning-carrying `bldg0176227` to the warning-free `bldg0000002` with the
-  same three weather files and weights, so the single-offset fleet keeps a
-  non-zero ok weight and still exercises multi-home aggregation. The other
-  ten manifests are bitwise identical in the default and DST comparisons.
+  boundary. The selected row's provenance (carrying each row's true 1-based
+  physical `csv_line`, including on CRLF tables) reaches
+  `ResolvedBoundary.lut`; fenestration bypasses the table entirely. Two fleet
+  goldens re-captured: `fleet_mixed_offset`, whose `bldg0176227` home now
+  degrades on the `envelope_lut.unmatched_filter` warning for its flat garage
+  roof and so leaves the aggregate (the aggregate loses that home's unique
+  columns, dropping from 45 to 34 columns, and its all-homes intersection
+  widens 165 to 167 periods, while its per-home energy and peak power are
+  bitwise unchanged), and `fleet_same_offset_300s`, whose three homes switch
+  from the warning-carrying `bldg0176227` to the warning-free `bldg0000002`
+  with the same three weather files and weights, so the single-offset fleet
+  keeps a non-zero ok weight and still exercises multi-home aggregation. The
+  other ten manifests are bitwise identical in the default and DST
+  comparisons.
 
 - Explicitly timestamped schedule CSVs (a `timestamp` or `time` column) now
   address their rows by the elapsed seconds from their first timestamp rather

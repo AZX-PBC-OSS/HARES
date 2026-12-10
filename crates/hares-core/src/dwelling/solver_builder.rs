@@ -25,9 +25,10 @@ use super::Result;
 #[cfg(feature = "observe")]
 use super::conversions::zone_type_to_label;
 use super::conversions::{
-    boundary_zone_index, building_to_zone_inputs, check_multi_unit_zones,
-    convert_building_boundaries, has_vented_crawlspace, shielding_to_class, site_type_to_terrain,
+    boundary_zone_index, building_to_zone_inputs, check_multi_unit_zones, has_vented_crawlspace,
+    shielding_to_class, site_type_to_terrain,
 };
+use super::envelope_lut::convert_building_boundaries;
 
 // ── Intermediate representation ─────────────────────────────────────────────
 

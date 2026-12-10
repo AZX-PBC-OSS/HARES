@@ -270,16 +270,13 @@ fn bldg0176227_raises_one_envelope_warning_for_its_flat_garage_roof() {
 /// Its appended rows copy the fallback rows' `Boundary Type`, so the material
 /// stack they key into is unchanged; a row copied from the wrong table line
 /// silently drops a layer from those suites' physics while every mechanics
-/// assertion stays green.
+/// assertion stays green. Both closed-gap rows are pinned here: `bldg0176227`
+/// exercises the `Garage Roof` / `Flat` row, and `base.xml` exercises the
+/// `Foundation Wall` / `Finished Basement` / `R9` row.
 #[test]
 fn closed_gap_overlay_assembles_the_relaxed_fallbacks_own_layers() {
     let root = project_root();
     let repo_defaults = root.join("python/hares/defaults");
-    let xml =
-        std::fs::read_to_string(root.join("tests/fixtures/resstock/2025.1/bldg0176227/home.xml"))
-            .expect("the fixture reads");
-    let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
-    let zones = building.zones.len().max(1);
     let rc_bits = |inputs: &[hares_envelope::BoundaryInput]| -> Vec<Vec<(u64, u64)>> {
         inputs
             .iter()
@@ -299,45 +296,74 @@ fn closed_gap_overlay_assembles_the_relaxed_fallbacks_own_layers() {
     };
 
     let real = DefaultsStore::load(&repo_defaults).expect("the defaults tree loads");
-    let relaxed = convert_building_boundaries(
-        &building,
-        zones,
-        &real,
-        2.0,
-        10.0,
-        10.0,
-        hares_input::LutFilterPolicy::RelaxAndWarn,
-    )
-    .expect("the fixture converts on the real table");
-    assert_eq!(
-        relaxed.warnings.len(),
-        1,
-        "the flat garage roof still misses the real table: {:?}",
-        relaxed.warnings
-    );
-
     let overlay_dir = lut_gap_defaults::closed_gap_defaults(&repo_defaults);
     let overlay = DefaultsStore::load(overlay_dir.path()).expect("the overlay defaults tree loads");
-    let closed = convert_building_boundaries(
-        &building,
-        zones,
-        &overlay,
-        2.0,
-        10.0,
-        10.0,
-        hares_input::LutFilterPolicy::FailClosed,
-    )
-    .expect("the overlay closes the gap, so the strict policy assembles the fixture");
-    assert!(
-        closed.warnings.is_empty(),
-        "the overlay leaves nothing to relax: {:?}",
-        closed.warnings
-    );
 
-    assert_eq!(closed.inputs.len(), relaxed.inputs.len());
-    assert_eq!(
-        rc_bits(&closed.inputs),
-        rc_bits(&relaxed.inputs),
-        "every boundary assembles bit-identical RC under the overlay and the relaxed fallback"
-    );
+    let cases = [
+        (
+            "tests/fixtures/resstock/2025.1/bldg0176227/home.xml",
+            "'Garage Roof'",
+            "Flat",
+        ),
+        (
+            "tests/fixtures/hpxml/ochre_samples/base.xml",
+            "'Foundation Wall'",
+            "R9",
+        ),
+    ];
+
+    for (relative_fixture, expected_construction, expected_filter) in cases {
+        let xml = std::fs::read_to_string(root.join(relative_fixture)).expect("the fixture reads");
+        let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let zones = building.zones.len().max(1);
+
+        let relaxed = convert_building_boundaries(
+            &building,
+            zones,
+            &real,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .unwrap_or_else(|error| panic!("{relative_fixture} converts on the real table: {error}"));
+        assert_eq!(
+            relaxed.warnings.len(),
+            1,
+            "{relative_fixture}: expected one gap warning on the real table: {:?}",
+            relaxed.warnings
+        );
+        let warning_msg = &relaxed.warnings[0].message;
+        assert!(
+            warning_msg.starts_with("envelope_lut.unmatched_filter")
+                && warning_msg.contains(expected_construction)
+                && warning_msg.contains(expected_filter),
+            "{relative_fixture}: expected unmatched filter for {expected_construction} / {expected_filter}, got {warning_msg}"
+        );
+
+        let closed = convert_building_boundaries(
+            &building,
+            zones,
+            &overlay,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::FailClosed,
+        )
+        .unwrap_or_else(|error| {
+            panic!("{relative_fixture}: the overlay closes the gap under FailClosed: {error}")
+        });
+        assert!(
+            closed.warnings.is_empty(),
+            "{relative_fixture}: the overlay leaves nothing to relax: {:?}",
+            closed.warnings
+        );
+
+        assert_eq!(closed.inputs.len(), relaxed.inputs.len());
+        assert_eq!(
+            rc_bits(&closed.inputs),
+            rc_bits(&relaxed.inputs),
+            "{relative_fixture}: every boundary must assemble bit-identical RC under the overlay and the relaxed fallback"
+        );
+    }
 }

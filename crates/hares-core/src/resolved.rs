@@ -161,9 +161,12 @@ pub struct ResolvedBoundary {
     pub r_source: RValueSource,
     pub layers: Vec<ResolvedLayer>,
     /// The selected envelope LUT row's full provenance: the row identity,
-    /// how it was chosen, and what each supplied filter did. `None` where
-    /// the boundary took no LUT row (fenestration, slab, explicit material
-    /// layers, or a relaxed lookup miss).
+    /// how it was chosen, and what each supplied filter did. `None` when
+    /// the boundary selected no LUT row (fenestration, slab, explicit
+    /// material layers, an absent LUT, or a relaxed unknown/unresolved
+    /// boundary-name fallback). Relaxed filter misses, ambiguity, and
+    /// high-R minimal fallbacks still select a row and carry populated
+    /// provenance.
     pub lut: Option<EnvelopeLutProvenance>,
 }
 

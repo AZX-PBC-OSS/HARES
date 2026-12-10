@@ -421,11 +421,13 @@ fn split_r_variant(variant: &str) -> Option<(&str, u32)> {
 
 /// Loaded and indexed envelope lookup tables.
 ///
-/// Overlay semantics differ between the two tables. A row appended to
-/// `Envelope Boundary Types.csv` that reuses `(Boundary Name, Boundary Type)`
-/// replaces the earlier row for that type, so an override wins in both
-/// policies (see [`Self::lookup_with_policy`]). `Envelope Materials.csv`
-/// layers append per key instead, so an overlay there must replace the full
+/// Overlay semantics differ between the two tables. In
+/// `Envelope Boundary Types.csv`, same-key last-row replacement on
+/// `(Boundary Name, Boundary Type)` runs after filtering and applies only
+/// among rows that survive the supplied filters, so an appended override
+/// replaces the earlier row in both policies only when its filter columns
+/// match (see [`Self::lookup_with_policy`]). `Envelope Materials.csv` layers
+/// append per key instead, so an overlay there must replace the full
 /// `(Boundary Name, Boundary Type)` block or introduce a distinct
 /// `Boundary Type`.
 #[derive(Debug, Clone)]
