@@ -896,26 +896,11 @@ pub(super) fn resolve_scheduled_loads(
                             params.insert("target_rh".to_string(), json!(target_rh));
                         }
                     }
-                    ApplianceTag::Refrigerator => {
-                        let multiplier = node
-                            .child(&EXTENSION)
-                            .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                            .unwrap_or(1.0);
-                        if let Some(kwh) = params.get("annual_electric_j").and_then(|v| v.as_f64())
-                        {
-                            params.insert("annual_electric_j".to_string(), json!(kwh * multiplier));
-                        }
-                    }
-                    ApplianceTag::Freezer => {
-                        let multiplier = node
-                            .child(&EXTENSION)
-                            .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                            .unwrap_or(1.0);
-                        if let Some(kwh) = params.get("annual_electric_j").and_then(|v| v.as_f64())
-                        {
-                            params.insert("annual_electric_j".to_string(), json!(kwh * multiplier));
-                        }
-                    }
+                    // Refrigerator and Freezer keep their annual energy
+                    // unscaled: their `UsageMultiplier` flows through
+                    // `parse_schedule_extension_params` below and
+                    // `ScheduledLoad` applies it once at step time.
+                    ApplianceTag::Refrigerator | ApplianceTag::Freezer => {}
                 }
 
                 // Postcondition: after the explicit-energy and the
@@ -944,33 +929,6 @@ pub(super) fn resolve_scheduled_loads(
                             tag.name
                         ),
                     ));
-                }
-
-                #[cfg(debug_assertions)]
-                {
-                    let multiplier = node
-                        .child(&EXTENSION)
-                        .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                        .unwrap_or(1.0);
-                    if (multiplier - 1.0).abs() > f64::EPSILON
-                        && let Some(kwh) = params.get("annual_electric_j").and_then(|v| v.as_f64())
-                    {
-                        let unscaled_default = match tag.name {
-                            "Refrigerator" => Some(637.0 + 18.0 * n_bedrooms),
-                            "Freezer" => Some(319.8),
-                            _ => None,
-                        };
-                        if let Some(default) = unscaled_default
-                            && (kwh - default).abs() < 1e-6
-                        {
-                            tracing::warn!(
-                                appliance = tag.name,
-                                multiplier = %multiplier,
-                                unscaled_default_kwh = default,
-                                "appliance default energy was not scaled by UsageMultiplier"
-                            );
-                        }
-                    }
                 }
 
                 for (k, v) in parse_schedule_extension_params(node, "") {
@@ -3189,10 +3147,12 @@ mod tests {
     }
 
     #[test]
-    fn refrigerator_default_scaled_by_usage_multiplier() {
-        // Refrigerator missing RatedAnnualkWh and AdjustedAnnualkWh,
-        // with UsageMultiplier=2.0. Default = 637.0 + 18.0 * n_bedrooms.
-        // With 3 bedrooms: default = 691.0, scaled = 1382.0.
+    fn refrigerator_default_energy_is_unscaled_and_multiplier_flows_through() {
+        // Refrigerator missing RatedAnnualkWh and AdjustedAnnualkWh, with
+        // UsageMultiplier=2.0. Default = 637.0 + 18.0 * n_bedrooms.
+        // With 3 bedrooms: default = 691.0, left unscaled; the multiplier
+        // flows through to `ScheduledLoad`, which applies it once at step
+        // time instead of compounding it here.
         let xml = r#"
             <HPXML xmlns="http://hpxmlonline.com/2019/10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -3238,17 +3198,27 @@ mod tests {
             .get("annual_electric_j")
             .and_then(|v| v.as_f64())
             .expect("annual_electric_j should be present");
-        // Default for 3 bedrooms: 637.0 + 18.0 * 3.0 = 691.0. Scaled by 2.0 = 1382.0 (in joules).
+        // Default for 3 bedrooms: 637.0 + 18.0 * 3.0 = 691.0 (in joules,
+        // unscaled).
         assert!(
-            (annual_j - 1382.0 * 3.6e6).abs() < 100.0,
-            "expected ~1382.0 kWh in joules, got {annual_j}"
+            (annual_j - 691.0 * 3.6e6).abs() < 100.0,
+            "expected ~691.0 kWh in joules unscaled, got {annual_j}"
+        );
+        assert_eq!(
+            fridge
+                .parameters
+                .get("usage_multiplier")
+                .and_then(|v| v.as_f64()),
+            Some(2.0),
+            "the multiplier must flow through to the scheduled load"
         );
     }
 
     #[test]
-    fn freezer_default_scaled_by_usage_multiplier() {
-        // Freezer missing RatedAnnualkWh and AdjustedAnnualkWh,
-        // with UsageMultiplier=1.5. Default = 319.8, scaled = 479.7.
+    fn freezer_default_energy_is_unscaled_and_multiplier_flows_through() {
+        // Freezer missing RatedAnnualkWh and AdjustedAnnualkWh, with
+        // UsageMultiplier=1.5. Default = 319.8, left unscaled; the
+        // multiplier flows through to `ScheduledLoad`.
         let xml = r#"
             <HPXML xmlns="http://hpxmlonline.com/2019/10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -3294,18 +3264,28 @@ mod tests {
             .get("annual_electric_j")
             .and_then(|v| v.as_f64())
             .expect("annual_electric_j should be present");
-        // Default = 319.8, scaled by 1.5 = 479.7 (in joules).
+        // Default = 319.8 (in joules, unscaled).
         assert!(
-            (annual_j - 479.7 * 3.6e6).abs() < 100.0,
-            "expected ~479.7 kWh in joules, got {annual_j}"
+            (annual_j - 319.8 * 3.6e6).abs() < 100.0,
+            "expected ~319.8 kWh in joules unscaled, got {annual_j}"
+        );
+        assert_eq!(
+            freezer
+                .parameters
+                .get("usage_multiplier")
+                .and_then(|v| v.as_f64()),
+            Some(1.5),
+            "the multiplier must flow through to the scheduled load"
         );
     }
 
     #[test]
-    fn all_appliance_energies_doubled_by_usage_multiplier() {
+    fn appliance_usage_multiplier_scales_once_at_the_owning_layer() {
         // Run two identical HPXML buildings, one with UsageMultiplier=2.0
-        // and one with UsageMultiplier=1.0 (baseline), and verify that
-        // all six appliance annual_electric_kwh values are doubled.
+        // and one with UsageMultiplier=1.0 (baseline). The non-scheduled
+        // appliances resolve their annual energy doubled; Refrigerator and
+        // Freezer stay unscaled and carry the multiplier through to
+        // `ScheduledLoad`.
         let building_xml = |multiplier: f64| -> String {
             format!(
                 r#"
@@ -3364,7 +3344,7 @@ mod tests {
             )
         };
 
-        let resolve = |xml: &str| -> BTreeMap<String, f64> {
+        let resolve = |xml: &str| -> BTreeMap<String, (f64, Option<f64>)> {
             let building = parse_building(xml).expect("building should parse");
             let mut specs = Vec::new();
             resolve_scheduled_loads(
@@ -3380,7 +3360,13 @@ mod tests {
                     s.parameters
                         .get("annual_electric_j")
                         .and_then(|v| v.as_f64())
-                        .map(|kwh| (s.name, kwh))
+                        .map(|kwh| {
+                            let multiplier = s
+                                .parameters
+                                .get("usage_multiplier")
+                                .and_then(|v| v.as_f64());
+                            (s.name, (kwh, multiplier))
+                        })
                 })
                 .collect()
         };
@@ -3391,26 +3377,44 @@ mod tests {
         let baseline = resolve(&baseline_xml);
         let doubled = resolve(&doubled_xml);
 
-        let target_appliances = [
+        // The non-scheduled appliances still apply the multiplier in the
+        // resolver, so their resolved annual energy doubles.
+        for name in [
             "Clothes Washer",
             "Clothes Dryer",
             "Dishwasher",
-            "Refrigerator",
-            "Freezer",
             "Cooking Range",
-        ];
-
-        for name in target_appliances {
-            let base_kwh = baseline
+        ] {
+            let (base_j, _) = baseline
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} missing from baseline"));
-            let dbl_kwh = doubled
+            let (dbl_j, _) = doubled
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} missing from doubled run"));
-            let expected = base_kwh * 2.0;
             assert!(
-                (dbl_kwh - expected).abs() < 0.1,
-                "{name}: baseline={base_kwh}, doubled={dbl_kwh}, expected 2x={expected}"
+                (dbl_j - base_j * 2.0).abs() < 0.1,
+                "{name}: baseline={base_j}, doubled={dbl_j}, expected 2x"
+            );
+        }
+        // Refrigerator and Freezer stay unscaled in the resolver: the
+        // multiplier flows through to `ScheduledLoad`, which applies it once
+        // at step time, so their resolved annual energy is identical and the
+        // spec carries the multiplier.
+        for name in ["Refrigerator", "Freezer"] {
+            let (base_j, _) = baseline
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing from baseline"));
+            let (dbl_j, dbl_mult) = doubled
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing from doubled run"));
+            assert!(
+                (dbl_j - base_j).abs() < 0.1,
+                "{name}: annual energy must stay unscaled, baseline={base_j}, doubled={dbl_j}"
+            );
+            assert_eq!(
+                *dbl_mult,
+                Some(2.0),
+                "{name}: the doubled run must carry usage_multiplier=2.0"
             );
         }
     }

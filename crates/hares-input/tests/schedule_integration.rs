@@ -562,6 +562,220 @@ fn hpxml_appliance_flows_into_scheduled_load_producing_nonzero_gain() {
     );
 }
 
+/// Resolve an HPXML document into equipment specs with the empty defaults
+/// store, the same entry point the engine uses at assembly.
+fn resolve_specs(xml: &str) -> Vec<EquipmentSpec> {
+    let building = parse_building(xml).expect("HPXML parses");
+    resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("resolve_equipment")
+}
+
+/// Build a config from a spec with the dwelling's indoor zone map (as
+/// assembly injects it) and step one interval at the given schedule row.
+fn stepped_spec_power_w(
+    spec: &EquipmentSpec,
+    schedule: &ScheduleTimeSeries,
+    row: usize,
+    end_use: EndUse,
+    equipment_type: &'static str,
+) -> f64 {
+    let mut config = equipment_config_from_spec(spec);
+    let mut zone_map = hares_types::ZoneMap::new();
+    zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+    config.zone_map = Some(zone_map);
+    let mut load = ScheduledLoad::new(config.clone(), end_use, equipment_type);
+    let env = base_env(payload_for_row(schedule, row));
+    load.init(&config, &env).expect("scheduled load init");
+    let mut ports = PortSlots::from_declarations(load.ports());
+    load.step(&env, Duration::from_secs(3600), &mut ports)
+        .expect("scheduled load step");
+    ports.electrical.net_active_w()
+}
+
+const SECONDS_PER_YEAR: f64 = 31_536_000.0;
+const FLAT_24H: &str = "1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,\
+                        1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0";
+
+/// A `UsageMultiplier` must scale a scheduled load exactly once, whichever
+/// schedule source the resolver picked. On the daily-profile path the
+/// resolver must not pre-scale the annual energy while the load also applies
+/// the multiplier; on the column path the load must apply it at all.
+fn refrigerator_xml() -> String {
+    format!(
+        r#"
+        <HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building>
+            <BuildingDetails>
+              <BuildingSummary>
+                <Site><SiteType>suburban</SiteType></Site>
+                <BuildingConstruction>
+                  <ConditionedFloorArea>150</ConditionedFloorArea>
+                  <ConditionedBuildingVolume>375</ConditionedBuildingVolume>
+                  <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                  <NumberofBedrooms>3</NumberofBedrooms>
+                </BuildingConstruction>
+              </BuildingSummary>
+              <Enclosure><Walls /></Enclosure>
+              <Appliances>
+                <Refrigerator>
+                  <SystemIdentifier id="Fridge1"/>
+                  <RatedAnnualkWh>600.0</RatedAnnualkWh>
+                  <PrimaryIndicator>true</PrimaryIndicator>
+                  <extension>
+                    <UsageMultiplier>2.0</UsageMultiplier>
+                    <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>
+                    <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>
+                  </extension>
+                </Refrigerator>
+              </Appliances>
+            </BuildingDetails>
+          </Building>
+        </HPXML>
+        "#
+    )
+}
+
+fn mels_xml() -> &'static str {
+    r#"
+    <HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+      <Building>
+        <BuildingDetails>
+          <BuildingSummary>
+            <Site><SiteType>suburban</SiteType></Site>
+            <BuildingConstruction>
+              <ConditionedFloorArea>150</ConditionedFloorArea>
+              <ConditionedBuildingVolume>375</ConditionedBuildingVolume>
+              <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+              <NumberofBedrooms>3</NumberofBedrooms>
+            </BuildingConstruction>
+          </BuildingSummary>
+          <Enclosure><Walls /></Enclosure>
+          <MiscLoads>
+            <PlugLoad>
+              <SystemIdentifier id="PlugLoad1"/>
+              <PlugLoadType>other</PlugLoadType>
+              <Load>
+                <Units>kWh/year</Units>
+                <Value>1000.0</Value>
+              </Load>
+              <extension>
+                <UsageMultiplier>2.0</UsageMultiplier>
+              </extension>
+            </PlugLoad>
+          </MiscLoads>
+        </BuildingDetails>
+      </Building>
+    </HPXML>
+    "#
+}
+
+#[test]
+fn refrigerator_usage_multiplier_applies_once_on_the_daily_profile_path() {
+    let mut specs = resolve_specs(&refrigerator_xml());
+    let mut schedule = make_schedule(&[("occupants", &[1.0])]);
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+
+    let spec = specs
+        .iter()
+        .find(|s| s.name == "Refrigerator")
+        .expect("Refrigerator spec");
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("daily_profile"),
+        "this case must exercise the DailyProfile path"
+    );
+
+    let expected_w = 600.0 * 3.6e6 * 2.0 / SECONDS_PER_YEAR;
+    let actual_w = stepped_spec_power_w(spec, &schedule, 0, EndUse::REFRIGERATION, "Refrigerator");
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "Refrigerator at fraction 1.0 must draw {expected_w:.4} W (600 kWh x 2.0 / year); \
+         got {actual_w:.4} W, i.e. UsageMultiplier applied twice \
+         (annual_electric_j = {:?} J)",
+        spec.parameters.get("annual_electric_j")
+    );
+}
+
+#[test]
+fn mels_usage_multiplier_applies_on_the_column_path() {
+    let mut specs = resolve_specs(mels_xml());
+    let mut schedule = make_schedule(&[("plug_loads_other", &[1.0, 1.0])]);
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+
+    let spec = specs.iter().find(|s| s.name == "MELs").expect("MELs spec");
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("column"),
+        "this case must exercise the ColumnRef path"
+    );
+
+    let expected_w = 1000.0 * 3.6e6 * 2.0 / SECONDS_PER_YEAR;
+    let actual_w = stepped_spec_power_w(spec, &schedule, 0, EndUse::PLUG_LOADS, "MELs");
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "MELs at column fraction 1.0 must draw {expected_w:.4} W (1000 kWh x 2.0 / year); \
+         got {actual_w:.4} W, i.e. UsageMultiplier was dropped"
+    );
+}
+
+#[test]
+fn refrigerator_usage_multiplier_applies_once_on_the_column_path() {
+    let mut specs = resolve_specs(&refrigerator_xml());
+    let mut schedule = make_schedule(&[("refrigerator", &[1.0, 1.0])]);
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+
+    let spec = specs
+        .iter()
+        .find(|s| s.name == "Refrigerator")
+        .expect("Refrigerator spec");
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("column"),
+        "this case must exercise the ColumnRef path"
+    );
+    let expected_w = 600.0 * 3.6e6 * 2.0 / SECONDS_PER_YEAR;
+    let actual_w = stepped_spec_power_w(spec, &schedule, 0, EndUse::REFRIGERATION, "Refrigerator");
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "Refrigerator on a CSV column at fraction 1.0 must draw {expected_w:.4} W; \
+         got {actual_w:.4} W"
+    );
+}
+
 fn repo_defaults_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

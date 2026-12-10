@@ -17,6 +17,10 @@ Deterministic power consumption driven by time-indexed schedules (CSV columns or
   month factors included; a negative or non-finite multiplier is an error
   (OCHRE only zeroes a month whose multiplier is 0: divergence D-013 in
   [DIVERGENCES.md](../alignment/DIVERGENCES.md))
+- `usage_multiplier` scales both the electric and gas scheduled draw once, at
+  step time, whatever the schedule source (CSV column, daily profile,
+  stochastic distribution, shared series, time windows); a negative or
+  non-finite value is rejected at equipment init
 - ZIP voltage-dependent load model (full ZIP with byte-identical arithmetic per [power-factor.md](./power-factor.md)):
   ```
   P = P_base * (zp·V² + ip·V + pp)    where V = voltage_pu / v0
@@ -61,7 +65,7 @@ Heat distribution (`gain_fractions.rs`), per watt of electric plus fuel input:
 
 ### Port Interactions
 
-- **Electrical**: the scheduled power in W (schedule x load_fraction x ZIP), the reactive in VAR; the telemetry keys keep their kW/kvar reporting spellings with W/VAR values
+- **Electrical**: the scheduled power in W (schedule x usage_multiplier x load_fraction x ZIP), the reactive in VAR; the telemetry keys keep their kW/kvar reporting spellings with W/VAR values
 - **Fuel**: optional gas consumption
 - **Thermal**: sensible + latent to assigned zone
 

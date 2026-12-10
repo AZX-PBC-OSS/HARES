@@ -176,9 +176,16 @@ pub enum ExpectedMeanPower {
     /// Known expected mean draw (W, SI) from the equipment's own configuration.
     W(f64),
     /// The draw follows a column of the dwelling's schedule data (index
-    /// into the loaded schedule's columns); the mean must be computed from
-    /// that column by the caller.
-    ScheduleColumn(usize),
+    /// into the loaded schedule's columns), scaled by `scale`; the caller
+    /// computes the column mean and multiplies it by `scale`, rejecting a
+    /// non-finite product.
+    ScheduleColumn {
+        /// Index into the loaded schedule's columns.
+        col_idx: usize,
+        /// Linear factor the equipment applies to every column draw: its
+        /// usage multiplier and any uniform runtime month multiplier.
+        scale: f64,
+    },
 }
 
 /// Common interface implemented by all equipment models.
@@ -513,17 +520,18 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// How this equipment's expected mean real power (kW) over the loaded
+    /// How this equipment's expected mean real power (W, SI) over the loaded
     /// schedule horizon can be determined, for premise-level ZIP
     /// aggregation ([`hares_physics::zip::ResolvedZip`] mixes weighted by
     /// expected draw).
     ///
-    /// - `Some(ExpectedMeanPower::Kw(mean))` — the equipment's own
+    /// - `Some(ExpectedMeanPower::W(mean))`: the equipment's own
     ///   configuration determines its expected draw (constant, daily
-    ///   profile, stochastic, or a pre-extracted event kW series).
-    /// - `Some(ExpectedMeanPower::ScheduleColumn(col_idx))` — the draw
-    ///   follows column `col_idx` of the dwelling's schedule data; the
-    ///   caller must compute the mean from that data.
+    ///   profile, stochastic, or a pre-extracted event power series).
+    /// - `Some(ExpectedMeanPower::ScheduleColumn { col_idx, scale })`: the
+    ///   draw follows column `col_idx` of the dwelling's schedule data; the
+    ///   caller computes the mean from that data and multiplies it by
+    ///   `scale`, rejecting a non-finite product.
     /// - `None` (the default) — no schedule-expressible expectation exists.
     ///   Physics-modeled equipment (HVAC, water heaters, ventilation) and
     ///   DER draw according to weather, occupancy and control, knowable
