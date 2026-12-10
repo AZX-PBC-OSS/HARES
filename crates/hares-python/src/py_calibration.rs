@@ -44,7 +44,7 @@ use pyo3_arrow::PyTable;
 
 use crate::py_callback::{CallbackCauseSlot, PyBatchCallback};
 use crate::py_dwelling::{PyDwelling, to_py_err_msg};
-use crate::py_result::weather_format_name;
+use crate::py_result::{PyRunResult, weather_format_name};
 
 /// The metadata key the surface's IPC schema carries, one per contract
 /// item: the surface's name, the seed, the periods' bounds, the fields
@@ -323,7 +323,11 @@ pub struct PyCalibrationRun {
     seed: u64,
     steps_simulated: u64,
     warmups: Vec<hares_core::WarmupOutcome>,
-    results: Vec<(Arc<RunResult>, Arc<Catalogue>)>,
+    /// The periods' finished run results, built once here so each
+    /// period's rechunk caches live on the run object: every `results`
+    /// access clones these handles and shares the caches instead of
+    /// allocating fresh ones.
+    results: Vec<PyRunResult>,
     /// The IPC stream's bytes, serialised at the run's construction: a
     /// run that cannot produce its stream is a failed evaluation, and
     /// every read of these bytes is the same bytes.
@@ -396,16 +400,11 @@ impl PyCalibrationRun {
 
     /// The finished runs' results, one per period in period order: the
     /// reports the configuration declared ride every period's run, and
-    /// their delivered outputs read here.
+    /// their delivered outputs read here. Each access clones the run
+    /// handles, sharing the periods' rechunk caches.
     #[getter]
-    fn results(&self) -> Vec<crate::py_result::PyRunResult> {
-        self.results
-            .iter()
-            .map(|(result, catalogue)| crate::py_result::PyRunResult {
-                inner: Arc::clone(result),
-                catalogue: Arc::clone(catalogue),
-            })
-            .collect()
+    fn results(&self) -> Vec<PyRunResult> {
+        self.results.clone()
     }
 
     fn __repr__(&self) -> String {
@@ -799,7 +798,7 @@ fn build_calibration_run(
         warmups,
         results: runs
             .into_iter()
-            .map(|run| (run.result, run.catalogue))
+            .map(|run| PyRunResult::new(run.result, run.catalogue))
             .collect(),
         ipc: ipc_bytes,
     })

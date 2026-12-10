@@ -1257,10 +1257,7 @@ impl PyDwelling {
         }
 
         let catalogue = { self.acquire()?.catalogue() };
-        Ok(PyRunResult {
-            inner: result,
-            catalogue,
-        })
+        Ok(PyRunResult::new(result, catalogue))
     }
 
     /// Finalises the run in place: the billing close, the post-hoc
@@ -1300,10 +1297,7 @@ impl PyDwelling {
         match finish_result {
             Ok(result) => {
                 let catalogue = { self.acquire()?.catalogue() };
-                Ok(PyRunResult {
-                    inner: result,
-                    catalogue,
-                })
+                Ok(PyRunResult::new(result, catalogue))
             }
             Err(e) => {
                 if self.poisoned.load(Ordering::Acquire) {

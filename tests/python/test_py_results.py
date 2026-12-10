@@ -329,6 +329,69 @@ def test_rechunk_false_keeps_batch_boundaries() -> None:
     assert rechunked.n_chunks() == 1, "one rechunked batch"
     assert unchunked.equals(rechunked), "both reads hold the same rows"
 
+    unchunked_after_rechunk = pl.DataFrame(report.arrow(rechunk=False))
+    assert unchunked_after_rechunk.n_chunks() == 3, (
+        "rechunk=False bypasses an already-populated rechunk cache"
+    )
+    assert unchunked_after_rechunk.equals(rechunked)
+
+
+def arrow_buffer_addresses_and_bytes(table: Any) -> list[tuple[int, bytes]]:
+    """Every non-null buffer of the imported table, column by column:
+    the address proves which memory the export shares and the bytes are
+    the row bits it holds."""
+    buffers: list[tuple[int, bytes]] = []
+    for column in table.columns:
+        for chunk in column.chunks:
+            for buffer in chunk.buffers():
+                if buffer is not None:
+                    buffers.append((buffer.address, buffer.to_pybytes()))
+    return buffers
+
+
+def test_reports_access_shares_rechunk_cache() -> None:
+    """The run owns one rechunk cache per report, so two separate
+    result.reports accesses hand back the same concatenated batch: the
+    second reports[0].arrow() shares the first's Arrow buffers instead
+    of re-concatenating. rechunk=False keeps the built batch boundaries
+    and leaves the cache empty, so a following rechunk=True export
+    holds the whole report rather than the first batch a wrongly filled
+    cache would. The report is multi-batch (96 rows at
+    output_chunk_size=40: batches of 40, 40 and 16), so an uncached
+    concatenation allocates new buffers and the address comparison
+    fails."""
+    import pyarrow as pa
+
+    dw = build(result_config())
+    result = dw.simulate()
+
+    def read_report(rechunk: bool = True) -> Any:
+        return pa.RecordBatchReader.from_stream(
+            result.reports[0].arrow(rechunk)
+        ).read_all()
+
+    unchunked = read_report(rechunk=False)
+    assert unchunked.num_rows == 96
+    assert len(unchunked.column("Time").chunks) == 3, "one chunk per built batch"
+
+    first = read_report()
+    second = read_report()
+    assert first.num_rows == second.num_rows == 96, (
+        "rechunk=False left the cache empty and the export holds every row"
+    )
+    assert len(first.column("Time").chunks) == 1, "the rechunked export is one batch"
+    assert first.schema == second.schema, "the schema is unchanged across accesses"
+
+    first_buffers = arrow_buffer_addresses_and_bytes(first)
+    second_buffers = arrow_buffer_addresses_and_bytes(second)
+    assert first_buffers, "the export has buffers"
+    assert [address for address, _ in first_buffers] == [
+        address for address, _ in second_buffers
+    ], "the second reports access shares the first's rechunked buffers"
+    assert [bits for _, bits in first_buffers] == [
+        bits for _, bits in second_buffers
+    ], "the row bits are identical across accesses"
+
 
 def test_file_report_export_raises_naming_destination(tmp_path) -> None:
     """arrow() and table() on a file report raise HaresSimulationError

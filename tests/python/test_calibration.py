@@ -832,6 +832,54 @@ class TestBaselineParity:
         assert period.metrics == direct.metrics, "the run metrics must agree"
 
 
+class TestReportBufferSharing:
+    """A period's delivered report shares one rechunked batch across
+    repeated accesses: the RunResult owns the cache, so reading
+    run.results again hands back the same Arrow buffers."""
+
+    def test_repeated_results_access_shares_rechunked_report_buffers(self):
+        """Two separate run.results accesses hand back the same
+        concatenated report batch: the second
+        results[0].reports[0].arrow() shares the first's Arrow buffers
+        instead of re-concatenating. The report is multi-batch (24 steps
+        at output_chunk_size=5), so an uncached concatenation allocates
+        new buffers and the address comparison fails."""
+        from hares import Destination, ReportSpec, Selection
+
+        config = SimulationConfig(
+            start_time=START,
+            duration=6 * 3600,
+            time_res=900,
+            warmup=None,
+            output_chunk_size=5,
+            reports=[ReportSpec("frame", Selection.verbosity(0), Destination.memory())],
+        )
+        source = make_source(schedule=None, config=config)
+        run = evaluate(source, periods=[(START, 6 * 3600)], seed=42)
+
+        def read_period_report() -> Any:
+            reader = pa.RecordBatchReader.from_stream(run.results[0].reports[0].arrow())
+            return reader.read_all()
+
+        first = read_period_report()
+        second = read_period_report()
+        assert first.num_rows == 24, "the period's report holds every step"
+        assert len(first.column("Time").chunks) == 1, "one rechunked batch"
+
+        def buffer_addresses(table: Any) -> list[int]:
+            return [
+                buffer.address
+                for column in table.columns
+                for chunk in column.chunks
+                for buffer in chunk.buffers()
+                if buffer is not None
+            ]
+
+        assert buffer_addresses(first) == buffer_addresses(second), (
+            "the second results access shares the first's rechunked buffers"
+        )
+
+
 class TestReusedPeriodZero:
     """With period 0's warm-up disabled the freeze build is reused as
     period 0: callbacks attach to it before its steps, so the reused
