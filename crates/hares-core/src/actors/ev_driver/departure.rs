@@ -173,6 +173,9 @@ mod tests {
             next_departure_minute: Some(420),
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         }
     }
 
@@ -373,6 +376,9 @@ mod tests {
             next_departure_minute: Some(420),
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         let ctx_large = DecisionContext {
@@ -385,6 +391,9 @@ mod tests {
             next_departure_minute: Some(420),
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         let result_small = pref.constraint(&ctx_small);
@@ -430,6 +439,9 @@ mod tests {
             next_departure_minute: None,
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         // Context A with same SOC=0.8: next_departure=360, 60 min left
@@ -445,6 +457,9 @@ mod tests {
             next_departure_minute: Some(360),
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         let result_a = pref.constraint(&ctx_a_high_soc);
@@ -475,6 +490,9 @@ mod tests {
             next_departure_minute: None,
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
         assert!(
             matches!(pref.constraint(&ctx_c), Constraint::Inactive),

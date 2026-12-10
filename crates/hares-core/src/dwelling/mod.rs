@@ -6567,6 +6567,7 @@ pub(crate) fn build_actors_from_seeds(
                 capacity_j,
                 max_charge_w,
                 fuel_economy_j_per_m,
+                pack_preconditioning,
             } => {
                 let actor_name = format!("EvDriver:{name}");
                 if existing_names.contains(actor_name.as_str()) {
@@ -6640,7 +6641,8 @@ pub(crate) fn build_actors_from_seeds(
                             crate::actors::ev_driver::defaults::AWAY_CHARGE_POWER_W,
                     },
                     ev_seed,
-                );
+                )
+                .with_pack_preconditioning(pack_preconditioning);
 
                 if let Some(ref prices) = price_schedule {
                     actor = actor.with_price_schedule(Arc::clone(prices), steps_per_day);
@@ -11257,6 +11259,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
 
@@ -11268,6 +11271,143 @@ occupancy = 1.0
         );
         assert_eq!(actors.len(), 1);
         assert_eq!(actors[0].name(), "EvDriver:EV1");
+    }
+
+    /// The dwelling's built-in driver receives the EV's pack-preconditioning
+    /// capability from `ActorSeed::Ev`: a cold, derated pack on a connected,
+    /// energized home session is estimated by the supply-aware two-term hours,
+    /// not the ambient fallback the same seed produces without the capability.
+    /// This runs the real composition path (`build_actors_from_seeds`), so
+    /// dropping the `with_pack_preconditioning` wiring fails it.
+    #[test]
+    fn built_in_ev_driver_receives_and_retains_seed_pack_preconditioning() {
+        let capability = hares_equipment::PackPreconditioning {
+            heater_power_w: 5000.0,
+            pack_thermal_mass_j_per_k: 480_000.0,
+            pack_ua_w_per_k: 15.7,
+            heater_threshold_c: 5.0,
+            charge_derate_at_threshold: 0.5,
+            charging_efficiency: 0.9,
+        };
+        let seed = |pack_preconditioning| ActorSeed::Ev {
+            strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
+            plug_in_policy: hares_types::PlugInPolicy::Always,
+            capacity_j: 60.0 * 3.6e6,
+            max_charge_w: 7200.0,
+            fuel_economy_j_per_m: 626.6045505724814,
+            pack_preconditioning,
+        };
+        let eq_with: Box<dyn Equipment> = Box::new(SeedableTestEquipment::new(
+            "EV1",
+            Some(seed(Some(capability))),
+        ));
+        let eq_without: Box<dyn Equipment> =
+            Box::new(SeedableTestEquipment::new("EV2", Some(seed(None))));
+
+        let mut id_by_name = HashMap::new();
+        id_by_name.insert("EV1".to_string(), EquipmentId(7));
+        id_by_name.insert("EV2".to_string(), EquipmentId(8));
+
+        let rng = derive_dwelling_rng(0, 0);
+        let mut actors = build_actors_from_seeds(
+            &[eq_with, eq_without],
+            &[],
+            ActorPricing {
+                has_tariff: false,
+                price_schedule: None,
+                steps_per_day: 24,
+            },
+            &id_by_name,
+            &mut ActorSeedState {
+                rng: &rng,
+                next_stream: 0,
+                rebuilt: &[],
+            },
+        )
+        .expect("build the built-in actors");
+        assert_eq!(actors.len(), 2);
+
+        // A cold, derated, connected home session with a 0.2 -> 1.0 gap.
+        let mut env = crate::actor::testing::TestEnvBuilder::new()
+            .outdoor_temp(-20.0)
+            .build();
+        let mut telemetry = hares_types::Telemetry::new();
+        telemetry.insert(hares_types::telemetry_keys::CHARGE_DERATE, 0.0);
+        telemetry.insert(hares_types::telemetry_keys::BATTERY_TEMP_C, -20.0);
+        for name in ["EV1", "EV2"] {
+            env.equipment_telemetry
+                .insert(name.to_string(), telemetry.clone());
+        }
+        for id in [EquipmentId(7), EquipmentId(8)] {
+            env.equipment_core.insert(
+                id,
+                CoreOutput {
+                    state: hares_types::CoreState {
+                        soc: Some(hares_types::Soc::try_from(0.2).expect("valid test soc")),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut out = Vec::new();
+        for actor in actors.iter_mut() {
+            out.clear();
+            actor.decide(&env, &mut out);
+        }
+        let needed = |actor: &dyn crate::Actor| {
+            actor
+                .telemetry()
+                .expect("driver telemetry")
+                .get("needed_charge_hours")
+                .expect("needed_charge_hours key")
+        };
+        let with = needed(actors[0].as_ref());
+        let without = needed(actors[1].as_ref());
+        assert!(
+            with.is_finite() && without.is_finite(),
+            "both drivers publish a finite telemetry encoding, got with={with}, \
+             without={without}"
+        );
+        assert!(
+            (with - without).abs() > 0.5,
+            "the preconditioned driver must report a different estimate from the ambient \
+             fallback; got with={with}, without={without} (the capability did not reach the \
+             live actor)"
+        );
+
+        // A tariff rebuild constructs a fresh driver from the live seed and
+        // then takes over the predecessor's state. The nameplate capability
+        // belongs to the fresh construction, not the checkpointed state.
+        let eq_with: Box<dyn Equipment> = Box::new(SeedableTestEquipment::new(
+            "EV1",
+            Some(seed(Some(capability))),
+        ));
+        let predecessors = [actors[0].as_ref()];
+        let mut rebuilt = build_actors_from_seeds(
+            &[eq_with],
+            &[],
+            ActorPricing {
+                has_tariff: true,
+                price_schedule: Some(Arc::from(vec![0.10; 24])),
+                steps_per_day: 24,
+            },
+            &id_by_name,
+            &mut ActorSeedState {
+                rng: &rng,
+                next_stream: 0,
+                rebuilt: &predecessors,
+            },
+        )
+        .expect("rebuild the built-in driver");
+        assert_eq!(rebuilt.len(), 1);
+        rebuilt[0].decide(&env, &mut out);
+        assert_eq!(
+            needed(rebuilt[0].as_ref()).to_bits(),
+            with.to_bits(),
+            "the rebuilt driver must retain the live equipment's capability"
+        );
     }
 
     #[test]
@@ -11318,6 +11458,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
 
@@ -11346,6 +11487,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             })
         };
         let eq1: Box<dyn Equipment> = Box::new(SeedableTestEquipment::new("EV1", seed()));
@@ -11404,6 +11546,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
 
@@ -11528,6 +11671,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
         let eq2: Box<dyn Equipment> = Box::new(SeedableTestEquipment::new(
@@ -11541,6 +11685,7 @@ occupancy = 1.0
                 capacity_j: 75.0 * 3.6e6,
                 max_charge_w: 11_500.0,
                 fuel_economy_j_per_m: 727.4055060172144,
+                pack_preconditioning: None,
             }),
         ));
 
@@ -11564,6 +11709,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
 
@@ -11582,6 +11728,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
         let eq2: Box<dyn Equipment> = Box::new(SeedableTestEquipment::new(
@@ -11592,6 +11739,7 @@ occupancy = 1.0
                 capacity_j: 60.0 * 3.6e6,
                 max_charge_w: 7600.0,
                 fuel_economy_j_per_m: 626.6045505724814,
+                pack_preconditioning: None,
             }),
         ));
 
@@ -16578,6 +16726,7 @@ destination = "memory"
             capacity_j: 60.0 * 3.6e6,
             max_charge_w: 7600.0,
             fuel_economy_j_per_m: 626.6045505724814,
+            pack_preconditioning: None,
         }
     }
 

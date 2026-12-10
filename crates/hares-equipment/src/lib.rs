@@ -43,6 +43,38 @@ use hares_types::{
     OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning, ensure_signal_supported,
 };
 
+/// Nameplate pack-preconditioning capability an EV publishes so its driver
+/// can bound a cold-charge estimate by the supply-aware time to warm the
+/// pack and hold it at the chargeable threshold, instead of the
+/// `1/derate` singularity that reads a temporarily zero charge capability
+/// as an infinite wait.
+///
+/// All fields are SI: heater and loss powers in W, thermal mass in J/K,
+/// temperatures in degrees Celsius, and the efficiency is a dimensionless
+/// (0, 1] factor. The capability is immutable nameplate data rebuilt from
+/// the equipment's `actor_seed()` on every assembly, never persisted in an
+/// actor checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackPreconditioning {
+    /// Pack-heater nameplate power [W]. Zero when the vehicle has no heater.
+    pub heater_power_w: f64,
+    /// Pack thermal mass [J/K]: the energy to raise the pack one kelvin.
+    pub pack_thermal_mass_j_per_k: f64,
+    /// Pack-to-ambient loss coefficient [W/K].
+    pub pack_ua_w_per_k: f64,
+    /// Temperature [°C] the heater holds the pack at (the chargeable
+    /// threshold the preconditioning estimate warms to).
+    pub heater_threshold_c: f64,
+    /// Charge derate factor at `heater_threshold_c`, from the equipment's
+    /// own `min_charge_temp_c`/`full_power_temp_c` ramp. Zero when the
+    /// heater threshold sits at or below the plating cutoff, in which case
+    /// preconditioning cannot make the pack chargeable.
+    pub charge_derate_at_threshold: f64,
+    /// Onboard charger AC-to-DC efficiency (0, 1], the same figure the
+    /// equipment's own charge leg applies.
+    pub charging_efficiency: f64,
+}
+
 /// Configuration seed for auto-registering an actor for this equipment.
 /// Equipment that wants a built-in actor overrides `actor_seed()`.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +92,10 @@ pub enum ActorSeed {
         capacity_j: f64,
         max_charge_w: f64,
         fuel_economy_j_per_m: f64,
+        /// The vehicle's nameplate preconditioning capability, `Some` when
+        /// the equipment publishes one. `None` leaves the driver's
+        /// cold-charge estimate on its instantaneous bound.
+        pack_preconditioning: Option<PackPreconditioning>,
     },
 }
 

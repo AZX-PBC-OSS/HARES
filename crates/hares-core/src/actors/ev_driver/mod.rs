@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
+use hares_equipment::PackPreconditioning;
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     ChargingStrategy, ControlCapabilities, ControlSignal, EnvironmentState, EquipmentId,
@@ -456,6 +457,12 @@ pub struct EvDriverActor {
     range_anxiety_distance_m: f64,
     away_charge_fraction: f64,
     away_charge_power_w: f64,
+    /// The target EV's nameplate pack-preconditioning capability, attached
+    /// from its `ActorSeed::Ev` on assembly (and rebuilt on tariff
+    /// rebuilds). Immutable nameplate data, never checkpointed: a restore
+    /// keeps the actor built for the live equipment. `None` leaves the
+    /// cold-charge estimate on its instantaneous bound.
+    pack_preconditioning: Option<PackPreconditioning>,
 
     // Composer for per-step charging decisions
     composer: ChargingComposer,
@@ -616,6 +623,7 @@ impl EvDriverActor {
             range_anxiety_distance_m,
             away_charge_fraction,
             away_charge_power_w,
+            pack_preconditioning: None,
             composer,
             rng,
             current_day_ordinal: -1,
@@ -642,6 +650,22 @@ impl EvDriverActor {
             steps_per_day,
         );
         self.composer = ChargingComposer::new(prefs, &target);
+        self
+    }
+
+    /// Attaches the target EV's nameplate pack-preconditioning capability,
+    /// carried from its `ActorSeed::Ev`. `None` leaves no capability attached
+    /// (the driver's cold-charge estimate stays on its instantaneous bound).
+    /// Paired EV construction sites use this so a cold derated pack on a
+    /// connected, energized home session is
+    /// estimated by its supply-aware preheat plus hold-charge time rather
+    /// than the `1/derate` singularity.
+    #[must_use]
+    pub fn with_pack_preconditioning(
+        mut self,
+        preconditioning: Option<PackPreconditioning>,
+    ) -> Self {
+        self.pack_preconditioning = preconditioning;
         self
     }
 
@@ -1333,6 +1357,9 @@ impl EvDriverActor {
             next_departure_minute: self.todays_event.map(|e| e.departure_minute),
             time_res_minutes: self.time_res_minutes,
             observed_charge_derate: self.observed_charge_derate(env),
+            pack_preconditioning: self.pack_preconditioning,
+            pack_temp_c: self.observed_pack_temp(env),
+            home_plugged_in: matches!(self.phase, DriverPhase::HomePluggedIn),
         }
     }
 
@@ -1371,6 +1398,20 @@ impl EvDriverActor {
         env.equipment_telemetry
             .get(self.target_name())
             .and_then(|t| t.get(tk::CHARGE_DERATE))
+    }
+
+    /// The target equipment's live pack temperature (`BATTERY_TEMP_C`
+    /// telemetry) when observable: the preconditioning estimate's warm-up
+    /// basis. `None` when the equipment telemetry is not live, so the
+    /// estimate falls back to its instantaneous bound.
+    fn observed_pack_temp(&self, env: &EnvironmentState) -> Option<f64> {
+        // allowed: BATTERY_TEMP_C is the equipment's published pack
+        // temperature, telemetry-only (CoreOutput carries no pack
+        // temperature); the same name-keyed telemetry contract
+        // `observed_charge_derate` reads under.
+        env.equipment_telemetry
+            .get(self.target_name())
+            .and_then(|t| t.get(tk::BATTERY_TEMP_C))
     }
 
     /// Build the context that feeds the `needed_charge_hours` **telemetry**
@@ -2122,6 +2163,17 @@ mod tests {
             },
             seed_from_u64(seed),
         )
+    }
+
+    fn preconditioning_capability() -> PackPreconditioning {
+        PackPreconditioning {
+            heater_power_w: 5000.0,
+            pack_thermal_mass_j_per_k: 480_000.0,
+            pack_ua_w_per_k: 15.7,
+            heater_threshold_c: 5.0,
+            charge_derate_at_threshold: 0.5,
+            charging_efficiency: 0.9,
+        }
     }
 
     /// Drive the actor through departure, driving, arrival, then one more
@@ -3861,6 +3913,104 @@ mod tests {
         );
     }
 
+    /// The warm-up term reads the equipment's current pack-temperature
+    /// telemetry, not a fixed construction-time temperature. A warmer
+    /// observed pack needs less preheating on the same cold session.
+    #[test]
+    fn preconditioning_estimate_tracks_live_pack_temperature() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        )
+        .with_pack_preconditioning(Some(preconditioning_capability()));
+        actor.estimated_soc = 0.2;
+        actor.phase = DriverPhase::HomePluggedIn;
+
+        let mut env = env_at_minute_temp(22 * 60, -20.0);
+        let mut telemetry = Telemetry::with_capacity(2);
+        telemetry.insert(tk::CHARGE_DERATE, 0.0);
+        telemetry.insert(tk::BATTERY_TEMP_C, -20.0);
+        env.equipment_telemetry.insert("EV1".to_string(), telemetry);
+        let estimate = |actor: &EvDriverActor, env: &EnvironmentState| {
+            needed_charge_hours_to_target(
+                0.9,
+                CHARGING_EFFICIENCY,
+                &actor.decision_context(env, 22 * 60),
+            )
+            .expect("valid estimate")
+        };
+        let cold = estimate(&actor, &env);
+
+        env.equipment_telemetry
+            .get_mut("EV1")
+            .expect("live EV telemetry")
+            .set(tk::BATTERY_TEMP_C, 0.0);
+        let warmer = estimate(&actor, &env);
+
+        assert!(
+            cold > warmer + 0.5,
+            "raising the observed pack temperature from -20 to 0 C must shorten the \
+             preheat estimate: cold={cold}, warmer={warmer}"
+        );
+    }
+
+    /// Only the truthful home-connected phase may activate the home-supply
+    /// estimate. At zero observed derate, every disconnected phase keeps
+    /// the instantaneous +inf result instead of promising home heating.
+    #[test]
+    fn preconditioning_estimate_requires_home_plugged_in_phase() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        )
+        .with_pack_preconditioning(Some(preconditioning_capability()));
+        actor.estimated_soc = 0.2;
+        let mut env = env_at_minute_temp(22 * 60, -20.0);
+        let mut telemetry = Telemetry::with_capacity(2);
+        telemetry.insert(tk::CHARGE_DERATE, 0.0);
+        telemetry.insert(tk::BATTERY_TEMP_C, -20.0);
+        env.equipment_telemetry.insert("EV1".to_string(), telemetry);
+        let plan = DayEvent {
+            departure_minute: 480,
+            arrival_minute: 1080,
+            drive_j: 0.0,
+        };
+        let phases = [
+            (DriverPhase::HomePluggedIn, true),
+            (DriverPhase::HomeUnplugged, false),
+            (
+                DriverPhase::Driving {
+                    remaining_j: 0.0,
+                    total_steps: 1,
+                    steps_done: 0,
+                    plan,
+                },
+                false,
+            ),
+            (DriverPhase::Away { plan }, false),
+        ];
+
+        for (phase, home_connected) in phases {
+            actor.phase = phase;
+            let ctx = actor.decision_context(&env, 22 * 60);
+            let estimate = needed_charge_hours_to_target(0.9, CHARGING_EFFICIENCY, &ctx)
+                .expect("valid estimate");
+            if home_connected {
+                assert!(
+                    estimate.is_finite(),
+                    "a connected, energized session has a bounded estimate"
+                );
+            } else {
+                assert!(
+                    estimate.is_infinite() && estimate.is_sign_positive(),
+                    "{phase:?} must retain the disconnected +inf fallback, got {estimate}"
+                );
+            }
+        }
+    }
+
     /// The needed-hours estimate keys on the equipment's own published
     /// cold-charge capability (`CHARGE_DERATE` telemetry) when observable —
     /// one source of truth with the model that actually moves the power —
@@ -3936,6 +4086,9 @@ mod tests {
             next_departure_minute: None,
             time_res_minutes: 1.0,
             observed_charge_derate: Some(0.0),
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
         let estimate = needed_charge_hours_to_target(0.9, 0.9, &ctx).unwrap();
         assert!(
@@ -9105,6 +9258,9 @@ mod tests {
             next_departure_minute: Some(480),
             time_res_minutes: 5.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         let strategy = ChargingStrategy::V2G {
@@ -9142,6 +9298,9 @@ mod tests {
             next_departure_minute: Some(480),
             time_res_minutes: 5.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         let strategy = ChargingStrategy::V2H {
