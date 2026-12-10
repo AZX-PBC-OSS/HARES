@@ -116,6 +116,12 @@ fn table_and_per_step_frames(config: DwellingConfig) -> (RecordBatch, RecordBatc
 
 fn run_frame(config: &DwellingConfig) -> RecordBatch {
     let mut dwelling = Dwelling::from_config(config.clone()).expect("build");
+    run_frame_from_dwelling(&mut dwelling)
+}
+
+/// Runs one already-built dwelling and returns its concatenated memory
+/// frames: the frame the cache's eviction tests compare.
+fn run_frame_from_dwelling(dwelling: &mut Dwelling) -> RecordBatch {
     let result = dwelling.simulate().expect("run");
     let batches: Vec<_> = result
         .reports
@@ -1067,5 +1073,514 @@ fn dropped_dwellings_drop_their_forcing_tables() {
         before_computations + DISTINCT_WEATHERS as u64,
         "one computation per distinct weather content, got {}",
         after_computations - before_computations,
+    );
+}
+
+/// A parsed-weather handle for the cz4a fixture: the forcing cache's own
+/// state, without the HPXML and defaults a dwelling build also parses.
+fn cz4a_weather() -> hares_input::ParsedWeather {
+    hares_input::ParsedWeather::parse(&hares_input::WeatherInput::Path(cz4a().join("weather.epw")))
+        .expect("weather parses")
+}
+
+/// A distinct forcing key per start date: the fixture's grid shape, so the
+/// cache tests can address tables directly without building a dwelling.
+fn forcing_key_at(start: &str) -> hares_input::ForcingKey {
+    let start = start_at(start);
+    hares_input::ForcingKey {
+        time_res_secs: 900,
+        local_start: start.naive_local(),
+        first_hour_interpolation: hares_input::FirstHour::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        utc_offset_secs: start.offset().local_minus_utc(),
+        horizon_steps: 96,
+        latitude_bits: 39.74f64.to_bits(),
+        longitude_bits: (-104.99f64).to_bits(),
+        elevation_bits: 1609.3f64.to_bits(),
+        civil_timezone: None,
+    }
+}
+
+/// A distinct forcing key per marker: the fixture's grid shape with the
+/// latitude bits varied, so the sweep test can publish many keys.
+fn forcing_key_marker(marker: u32) -> hares_input::ForcingKey {
+    let mut key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    key.latitude_bits = f64::from(marker).to_bits();
+    key
+}
+
+/// A one-row table tagged by `marker`: the cache tests compare tables by
+/// identity and by bits without building a real forcing.
+fn tagged_table(marker: f64) -> hares_input::ForcingTable {
+    hares_input::ForcingTable::from_rows(vec![hares_input::ForcingRow {
+        humidity_ratio: marker,
+        wet_bulb_c: marker,
+        enthalpy_j_kg: marker,
+        day_of_year: 1,
+        weather_row_idx: 0,
+        solar_altitude_deg: marker,
+        solar_azimuth_deg: marker,
+        mains_temp_c: marker,
+        #[cfg(feature = "observe")]
+        raw_day_of_year: 1,
+        #[cfg(feature = "observe")]
+        utc_day_of_year: 1,
+    }])
+}
+
+/// The cache retains a table after the only dwelling that used it drops:
+/// a second dwelling on the same grid reuses the retained table instead of
+/// recomputing the forcing.
+#[test]
+fn forcing_cache_reuses_a_key_after_the_dwelling_drops() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let before = hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed);
+
+    let shared = SharedCz4a::new();
+    let settings = cz4a_settings(start_at("2024-02-27T00:00:00-07:00"), 1);
+    drop(
+        shared
+            .blueprint(settings.clone())
+            .build()
+            .expect("the first dwelling"),
+    );
+    let second = shared
+        .blueprint(settings)
+        .build()
+        .expect("the second dwelling");
+
+    let after = hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed);
+    assert_eq!(
+        after - before,
+        1,
+        "the retained table serves the reuse, so the forcing is computed once"
+    );
+    drop(second);
+}
+
+/// Reusing a key makes it most recently used: once the caller drops its
+/// own handle, the retained table survives the next capacity eviction.
+#[test]
+fn forcing_cache_reuse_promotes_a_key_before_capacity_eviction() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let weather = cz4a_weather();
+    let reused_key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let reused = weather
+        .forcing_table(&reused_key, || Ok(tagged_table(1.0)))
+        .expect("the reused table");
+    for marker in 1..4u32 {
+        drop(
+            weather
+                .forcing_table(&forcing_key_marker(marker), || Ok(tagged_table(2.0)))
+                .expect("a filler table"),
+        );
+    }
+
+    let promoted = weather
+        .forcing_table(&reused_key, || Ok(tagged_table(9.0)))
+        .expect("the cache hit");
+    assert!(Arc::ptr_eq(&reused, &promoted));
+    drop(reused);
+    drop(promoted);
+
+    // The fifth distinct key evicts the least recently used filler, not the
+    // reused key. Only the cache's strong reference keeps that table alive.
+    drop(
+        weather
+            .forcing_table(&forcing_key_marker(4), || Ok(tagged_table(2.0)))
+            .expect("the capacity-evicting table"),
+    );
+    let retained = weather
+        .forcing_table(&reused_key, || Ok(tagged_table(9.0)))
+        .expect("the retained table");
+    assert_eq!(
+        retained.row(0).humidity_ratio.to_bits(),
+        1.0f64.to_bits(),
+        "the cache hit promoted the key instead of leaving it oldest"
+    );
+}
+
+/// The strong retention is bounded: more than four distinct keys on one
+/// handle leave at most four tables resident after the dwellings drop, and
+/// dropping the handle releases the rest.
+#[test]
+fn forcing_cache_bounds_strong_retention_and_releases_on_handle_drop() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let before_live = hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed);
+
+    let shared = SharedCz4a::new();
+    let mut dwellings = Vec::new();
+    for day in 0..6u32 {
+        let start = format!("2024-02-{:02}T00:00:00-07:00", 20 + day);
+        dwellings.push(
+            shared
+                .blueprint(cz4a_settings(start_at(&start), 1))
+                .build()
+                .expect("build"),
+        );
+    }
+    assert_eq!(
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before_live,
+        6,
+        "one table per distinct key while the dwellings are held"
+    );
+
+    drop(dwellings);
+    assert_eq!(
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before_live,
+        4,
+        "the cache retains at most four tables once the dwellings drop"
+    );
+
+    drop(shared);
+    assert_eq!(
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before_live,
+        0,
+        "dropping the handle releases every table it retained"
+    );
+}
+
+/// A table that fell out of the recent set is still served while its owner
+/// holds it: the cache upgrades the weak entry rather than rebuilding.
+#[test]
+fn forcing_cache_serves_a_table_evicted_from_recent() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let weather = cz4a_weather();
+    let held_key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let held = weather
+        .forcing_table(&held_key, || Ok(tagged_table(1.0)))
+        .expect("the held table");
+    for day in 0..4u32 {
+        let key = forcing_key_at(&format!("2024-03-{:02}T00:00:00-07:00", 1 + day));
+        weather
+            .forcing_table(&key, || Ok(tagged_table(2.0)))
+            .expect("a filler table");
+    }
+
+    // The held table fell out of the recent set, but the caller's `Arc`
+    // keeps it alive: the cache serves it rather than calling `build`.
+    let again = weather
+        .forcing_table(&held_key, || Ok(tagged_table(9.0)))
+        .expect("the held table again");
+    assert!(
+        Arc::ptr_eq(&held, &again),
+        "the cache serves the still-owned table instead of rebuilding"
+    );
+}
+
+/// With no owner left, a table that fell out of the recent set rebuilds on
+/// the next request: the dead weak entry is replaced by the caller's build.
+#[test]
+fn forcing_cache_rebuilds_a_dead_weak_entry() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let weather = cz4a_weather();
+    let held_key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let held = weather
+        .forcing_table(&held_key, || Ok(tagged_table(1.0)))
+        .expect("the held table");
+    for day in 0..4u32 {
+        let key = forcing_key_at(&format!("2024-03-{:02}T00:00:00-07:00", 1 + day));
+        weather
+            .forcing_table(&key, || Ok(tagged_table(2.0)))
+            .expect("a filler table");
+    }
+    drop(held);
+
+    let rebuilt = weather
+        .forcing_table(&held_key, || Ok(tagged_table(3.0)))
+        .expect("the rebuild");
+    assert_eq!(
+        rebuilt.row(0).humidity_ratio.to_bits(),
+        3.0f64.to_bits(),
+        "the dead weak entry rebuilds from the caller's build"
+    );
+}
+
+/// The cache's periodic sweep of dead entries runs without disturbing a
+/// live table: a table built before the sweep is still served without a
+/// rebuild once the sweep has fired.
+#[test]
+fn forcing_cache_sweep_does_not_disturb_live_tables() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let weather = cz4a_weather();
+    let held_key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let held = weather
+        .forcing_table(&held_key, || Ok(tagged_table(1.0)))
+        .expect("the held table");
+    // Publish well past the sweep interval, dropping each table so its
+    // entry is dead when the sweep runs.
+    for marker in 0..70u32 {
+        drop(
+            weather
+                .forcing_table(&forcing_key_marker(marker), || Ok(tagged_table(2.0)))
+                .expect("a filler table"),
+        );
+    }
+
+    let again = weather
+        .forcing_table(&held_key, || Ok(tagged_table(9.0)))
+        .expect("the held table after the sweep");
+    assert!(
+        Arc::ptr_eq(&held, &again),
+        "the sweep must not disturb a live table"
+    );
+}
+
+/// Eight concurrent callers of one key build it once: the first is the
+/// leader and the rest wait, so the forcing computation counter moves by
+/// exactly one and every caller shares the leader's table.
+#[test]
+fn forcing_cache_concurrent_same_key_builds_once() {
+    use std::sync::Barrier;
+
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let before = hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed);
+
+    let weather = cz4a_weather();
+    let key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let builds = std::sync::atomic::AtomicUsize::new(0);
+    let start = Barrier::new(8);
+    let tables: Vec<Arc<hares_input::ForcingTable>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    weather
+                        .forcing_table(&key, || {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            Ok(tagged_table(1.0))
+                        })
+                        .expect("the table")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join"))
+            .collect()
+    });
+
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        1,
+        "eight concurrent callers of one key run the build once"
+    );
+    assert_eq!(
+        hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed) - before,
+        1,
+        "one computation per published table, not one per waiter"
+    );
+    for table in &tables[1..] {
+        assert!(
+            Arc::ptr_eq(&tables[0], table),
+            "every caller shares the leader's table"
+        );
+    }
+}
+
+/// A leader's build error wakes the waiters, caches nothing, and lets the
+/// next caller rebuild successfully.
+#[test]
+fn forcing_cache_builder_error_wakes_waiters_and_allows_retry() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let weather = Arc::new(cz4a_weather());
+    let key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let leader_weather = Arc::clone(&weather);
+    let leader_attempts = Arc::clone(&attempts);
+    let leader_key = key.clone();
+    let leader = thread::spawn(move || {
+        leader_weather.forcing_table(&leader_key, || {
+            leader_attempts.fetch_add(1, Ordering::SeqCst);
+            in_build_tx.send(()).expect("announce the build");
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the waiter arrives");
+            Err::<hares_input::ForcingTable, hares_types::HaresError>(hares_types::HaresError::Io(
+                "injected build failure".to_string(),
+            ))
+        })
+    });
+
+    in_build_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the leader is in its build");
+    let waiter_weather = Arc::clone(&weather);
+    let waiter_attempts = Arc::clone(&attempts);
+    let waiter = thread::spawn(move || {
+        waiter_weather.forcing_table(&key, || {
+            waiter_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(tagged_table(1.0))
+        })
+    });
+    release_tx.send(()).expect("release the leader");
+
+    let leader_result = leader.join().expect("the leader joins");
+    let message = leader_result
+        .expect_err("the leader's build error propagates to its caller")
+        .to_string();
+    assert!(
+        message.contains("injected build failure"),
+        "the error keeps its cause: {message}"
+    );
+    let waiter_result = waiter
+        .join()
+        .expect("the waiter joins")
+        .expect("the retry succeeds after the failed build");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the failed build caches nothing: the retry runs a second attempt"
+    );
+    assert_eq!(
+        waiter_result.row(0).humidity_ratio.to_bits(),
+        1.0f64.to_bits()
+    );
+}
+
+/// A leader's build panic wakes the waiters and caches nothing, so a later
+/// caller rebuilds successfully instead of hanging on the dead slot.
+#[test]
+fn forcing_cache_builder_panic_wakes_waiters_and_allows_retry() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let weather = Arc::new(cz4a_weather());
+    let key = forcing_key_at("2024-02-27T00:00:00-07:00");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let leader_weather = Arc::clone(&weather);
+    let leader_attempts = Arc::clone(&attempts);
+    let leader_key = key.clone();
+    let leader = thread::spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            leader_weather.forcing_table(&leader_key, || {
+                leader_attempts.fetch_add(1, Ordering::SeqCst);
+                in_build_tx.send(()).expect("announce the build");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the waiter arrives");
+                panic!("injected build panic");
+            })
+        }))
+    });
+
+    in_build_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the leader is in its build");
+    let waiter_weather = Arc::clone(&weather);
+    let waiter_attempts = Arc::clone(&attempts);
+    let waiter = thread::spawn(move || {
+        waiter_weather.forcing_table(&key, || {
+            waiter_attempts.fetch_add(1, Ordering::SeqCst);
+            Ok(tagged_table(1.0))
+        })
+    });
+    release_tx.send(()).expect("release the leader");
+
+    assert!(
+        leader.join().expect("the leader thread joins").is_err(),
+        "the build panic propagates to its caller"
+    );
+    let waiter_result = waiter
+        .join()
+        .expect("the waiter joins")
+        .expect("the retry succeeds after the panicked build");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "the panic cached nothing: the retry runs a second attempt"
+    );
+    assert_eq!(
+        waiter_result.row(0).humidity_ratio.to_bits(),
+        1.0f64.to_bits()
+    );
+}
+
+/// A dwelling's table that the cache evicted from its recent set still
+/// produces bitwise-identical output: the dwelling's own `Arc` owns the
+/// table, so eviction cannot change or drop it.
+#[test]
+fn forcing_table_evicted_from_recent_still_runs_bitwise_identically() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let shared = SharedCz4a::new();
+    let mut held = shared
+        .blueprint(cz4a_settings(start_at("2024-02-27T00:00:00-07:00"), 1))
+        .build()
+        .expect("the held dwelling");
+    let held_table = held
+        .environment
+        .forcing_table()
+        .expect("the held table")
+        .clone();
+
+    // Fill the cache past its capacity so the held key falls out of the
+    // recent set.
+    for day in 0..4u32 {
+        let start = format!("2024-03-{:02}T00:00:00-07:00", 1 + day);
+        drop(
+            shared
+                .blueprint(cz4a_settings(start_at(&start), 1))
+                .build()
+                .expect("a filler dwelling"),
+        );
+    }
+    assert!(
+        Arc::ptr_eq(
+            held.environment.forcing_table().expect("the held table"),
+            &held_table
+        ),
+        "the dwelling still holds its table after the eviction"
+    );
+
+    let table_frame = run_frame_from_dwelling(&mut held);
+    let config = cz4a_config(start_at("2024-02-27T00:00:00-07:00"), 1, None, None);
+    FORCE_PER_STEP_FORCING.store(true, Ordering::SeqCst);
+    let per_step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_frame(&config)));
+    FORCE_PER_STEP_FORCING.store(false, Ordering::SeqCst);
+    assert_frames_bitwise_equal(
+        &per_step.expect("the per-step run"),
+        &table_frame,
+        "an evicted-from-recent held table",
     );
 }

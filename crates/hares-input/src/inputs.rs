@@ -4,10 +4,11 @@
 //! unique input: a handle parsed once is reused by reference, and the
 //! blueprint build reads the shared handles, never the files again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
@@ -343,7 +344,9 @@ impl ParsedHpxml {
 /// resolved once per grid key and cached on the handle. The handle is the
 /// weather content's identity, so the tables live and die with it: a
 /// dropped handle drops its tables, and a re-parse of a changed file is a
-/// new handle with its own.
+/// new handle with its own. The forcing cache is bounded and single-flight:
+/// concurrent callers of one grid build it once, and only the most
+/// recently used tables are retained strongly.
 #[derive(Debug)]
 pub struct ParsedWeather {
     series: Arc<WeatherTimeSeries>,
@@ -352,7 +355,7 @@ pub struct ParsedWeather {
     /// records the run's steps read), so blueprints on one grid share
     /// one copy.
     resampled: Mutex<HashMap<ResampleKey, Arc<WeatherTimeSeries>>>,
-    forcing: Mutex<HashMap<ForcingKey, Arc<ForcingTable>>>,
+    forcing: ForcingCache,
     source: WeatherInput,
 }
 
@@ -388,7 +391,7 @@ impl ParsedWeather {
         Ok(Self {
             series: Arc::new(series),
             resampled: Mutex::new(HashMap::new()),
-            forcing: Mutex::new(HashMap::new()),
+            forcing: ForcingCache::default(),
             source: source.clone(),
         })
     }
@@ -400,7 +403,7 @@ impl ParsedWeather {
         Self {
             series: Arc::new(series),
             resampled: Mutex::new(HashMap::new()),
-            forcing: Mutex::new(HashMap::new()),
+            forcing: ForcingCache::default(),
             source: WeatherInput::Path(PathBuf::new()),
         }
     }
@@ -462,11 +465,11 @@ impl ParsedWeather {
     /// `Arc`. The key is the grid key alone, because this handle is the
     /// weather content's identity: a table belongs to the weather it was
     /// built from, and a table built from another handle's weather is that
-    /// handle's, never shared through a process-global map. The lock is
-    /// held only for the map's own operations, once per construction,
-    /// never on the step path, where the table is an `Arc` read-only. A
-    /// dropped handle drops its map and every table in it, so the resident
-    /// tables are bounded by the handles' lifetimes.
+    /// handle's, never shared through a process-global map. Concurrent
+    /// callers of one key run `build` once and share its table. A dropped
+    /// handle drops its cache and every table it retains, so the resident
+    /// tables are bounded by the handle's lifetime and the cache's
+    /// four-table strong-retention bound.
     ///
     /// # Errors
     ///
@@ -476,16 +479,159 @@ impl ParsedWeather {
         key: &ForcingKey,
         build: impl FnOnce() -> Result<ForcingTable, HaresError>,
     ) -> Result<Arc<ForcingTable>, HaresError> {
-        if let Some(table) = self.forcing.lock().expect("forcing cache").get(key) {
-            return Ok(Arc::clone(table));
+        self.forcing.get_or_build(key, build)
+    }
+}
+
+/// How many forcing tables one [`ForcingCache`] retains strongly: the
+/// recently used set, most recently used last. A table a dwelling still
+/// holds stays alive through the dwelling's own `Arc` past this bound; the
+/// bound caps what the handle itself pins.
+const FORCING_STRONG_CAPACITY: usize = 4;
+
+/// How many table publications one [`ForcingCache`] serves between sweeps
+/// of its dead weak entries. The sweep is amortised: a stale key costs one
+/// dead map entry until the next sweep, and the sweep never removes an
+/// in-flight build.
+const FORCING_WEAK_PRUNE_INTERVAL: usize = 64;
+
+/// A key's forcing-cache entry: an in-flight build other callers wait on,
+/// or a weak handle to the published table. The table is held strongly in
+/// [`ForcingCacheState::recent`], so a ready entry whose weak has died is
+/// a table no owner kept: the next caller rebuilds it.
+#[derive(Debug, Clone)]
+enum ForcingEntry {
+    InFlight(Arc<InFlight>),
+    Ready(Weak<ForcingTable>),
+}
+
+/// The bounded single-flight cache of forcing tables on one
+/// [`ParsedWeather`] handle: one build per key however many concurrent
+/// callers request it, and at most [`FORCING_STRONG_CAPACITY`] tables
+/// retained strongly. The entries map keys to a weak reference (a ready
+/// table) or an in-flight signal, and `recent` holds the strong
+/// references, most recently used last, so a table no dwelling holds and
+/// that has fallen out of `recent` is freed even though its key stays in
+/// the map until the next sweep.
+#[derive(Debug, Default)]
+struct ForcingCache {
+    state: Mutex<ForcingCacheState>,
+}
+
+#[derive(Debug, Default)]
+struct ForcingCacheState {
+    entries: HashMap<ForcingKey, ForcingEntry>,
+    recent: VecDeque<(ForcingKey, Arc<ForcingTable>)>,
+    inserts_since_prune: usize,
+}
+
+impl ForcingCache {
+    /// The table for `key`, built by `build` exactly once while no caller
+    /// can race a second build of the same key. `build` runs outside the
+    /// cache lock. A build that returns `Err` caches nothing and wakes the
+    /// waiters to retry; a build that panics removes its slot and wakes
+    /// the waiters before the panic resumes, so no waiter hangs.
+    fn get_or_build(
+        &self,
+        key: &ForcingKey,
+        build: impl FnOnce() -> Result<ForcingTable, HaresError>,
+    ) -> Result<Arc<ForcingTable>, HaresError> {
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.entries.get(key).cloned() {
+                Some(ForcingEntry::Ready(weak)) => match weak.upgrade() {
+                    Some(table) => {
+                        state.promote(key.clone(), Arc::clone(&table));
+                        return Ok(table);
+                    }
+                    // The table died while its key stayed cached: claim the
+                    // build for this key.
+                    None => {
+                        state.entries.remove(key);
+                    }
+                },
+                Some(ForcingEntry::InFlight(in_flight)) => {
+                    drop(state);
+                    in_flight.wait();
+                    continue;
+                }
+                None => {}
+            }
+            let in_flight = Arc::new(InFlight::new());
+            state
+                .entries
+                .insert(key.clone(), ForcingEntry::InFlight(Arc::clone(&in_flight)));
+            drop(state);
+            return self.lead(key, in_flight, build);
         }
-        let built = Arc::new(build()?);
-        crate::forcing::FORCING_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.forcing
-            .lock()
-            .expect("forcing cache")
-            .insert(key.clone(), Arc::clone(&built));
-        Ok(built)
+    }
+
+    /// Performs the leader's build and publishes its outcome: the table is
+    /// stored weakly for the waiters and strongly in `recent`, a failure
+    /// removes the slot so a retry rebuilds, and a panic removes the slot
+    /// before the panic resumes.
+    fn lead(
+        &self,
+        key: &ForcingKey,
+        in_flight: Arc<InFlight>,
+        build: impl FnOnce() -> Result<ForcingTable, HaresError>,
+    ) -> Result<Arc<ForcingTable>, HaresError> {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(build));
+        match outcome {
+            Ok(Ok(table)) => {
+                crate::forcing::FORCING_COMPUTATIONS.fetch_add(1, Ordering::Relaxed);
+                let table = Arc::new(table);
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state
+                    .entries
+                    .insert(key.clone(), ForcingEntry::Ready(Arc::downgrade(&table)));
+                state.promote(key.clone(), Arc::clone(&table));
+                state.inserts_since_prune += 1;
+                if state.inserts_since_prune >= FORCING_WEAK_PRUNE_INTERVAL {
+                    state.inserts_since_prune = 0;
+                    state.prune_dead_ready();
+                }
+                drop(state);
+                in_flight.finish();
+                Ok(table)
+            }
+            Ok(Err(err)) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.entries.remove(key);
+                drop(state);
+                in_flight.finish();
+                Err(err)
+            }
+            Err(payload) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.entries.remove(key);
+                drop(state);
+                in_flight.finish();
+                panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl ForcingCacheState {
+    /// Moves `key` to the most-recently-used position and drops the oldest
+    /// strong reference when the retained set is full. `recent` holds at
+    /// most one entry per key.
+    fn promote(&mut self, key: ForcingKey, table: Arc<ForcingTable>) {
+        self.recent.retain(|(existing, _)| existing != &key);
+        self.recent.push_back((key, table));
+        while self.recent.len() > FORCING_STRONG_CAPACITY {
+            self.recent.pop_front();
+        }
+    }
+
+    /// Removes ready entries whose table no owner kept. In-flight builds
+    /// are never removed: a waiter still needs the slot's signal.
+    fn prune_dead_ready(&mut self) {
+        self.entries.retain(|_, entry| match entry {
+            ForcingEntry::InFlight(_) => true,
+            ForcingEntry::Ready(weak) => weak.strong_count() > 0,
+        });
     }
 }
 
@@ -712,6 +858,14 @@ where
                 }
             }
         }
+    }
+
+    /// Drops every ready value, keeping the in-flight reads so a caller
+    /// already waiting still receives its leader's outcome. The next
+    /// request for an evicted key reads again.
+    fn evict_ready(&self) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, entry| matches!(entry, Entry::InFlight(_)));
     }
 
     /// Performs the leader's read and publishes its outcome: the value is
@@ -1140,20 +1294,22 @@ fn collect_tree_files(dir: &Path, relative: &str, out: &mut Vec<String>) -> std:
 /// The weather cache's key: the input's identity and the format a content
 /// input parses as.
 type WeatherCacheKey = (SourceIdentity, Option<WeatherFormat>);
-type WeatherCache = Mutex<HashMap<WeatherCacheKey, Arc<ParsedWeather>>>;
 
 /// The many-home construction's parse cache: one parse per unique input.
 /// The weather and the defaults live for the cache's lifetime (a fleet's
 /// homes share them); the HPXML and the schedule documents are the homes'
 /// own, dropped by the caller's chunk scope through
 /// [`ParsedInputsCache::evict_documents`], so a streaming construction
-/// holds one chunk's documents at most.
+/// holds one chunk's documents at most. Every map is a single-flight
+/// cache, so distinct keys parse concurrently while a second caller of a
+/// key already being parsed waits for that one parse rather than starting
+/// a duplicate.
 #[derive(Debug, Default)]
 pub struct ParsedInputsCache {
-    weather: WeatherCache,
-    defaults: Mutex<HashMap<DefaultsIdentity, Arc<ParsedDefaults>>>,
-    hpxml: Mutex<HashMap<SourceIdentity, Arc<ParsedHpxml>>>,
-    schedules: Mutex<HashMap<SourceIdentity, Arc<ParsedSchedule>>>,
+    weather: SingleFlight<WeatherCacheKey, ParsedWeather>,
+    defaults: SingleFlight<DefaultsIdentity, ParsedDefaults>,
+    hpxml: SingleFlight<SourceIdentity, ParsedHpxml>,
+    schedules: SingleFlight<SourceIdentity, ParsedSchedule>,
 }
 
 impl ParsedInputsCache {
@@ -1166,10 +1322,11 @@ impl ParsedInputsCache {
     /// Drop the HPXML and the schedule documents (the per-home inputs);
     /// the weather and the defaults stay shared. The streaming
     /// construction calls this once per chunk, so the documents held are
-    /// one chunk's.
+    /// one chunk's. An in-flight parse is kept so a caller already waiting
+    /// still receives it.
     pub fn evict_documents(&self) {
-        self.hpxml.lock().expect("parse cache").clear();
-        self.schedules.lock().expect("parse cache").clear();
+        self.hpxml.evict_ready();
+        self.schedules.evict_ready();
     }
 
     /// The inputs one config's blueprint is built from: every unique
@@ -1187,56 +1344,19 @@ impl ParsedInputsCache {
         defaults: &DefaultsSource,
         generation: Option<ScheduleGeneration>,
     ) -> Result<ParsedInputs, HaresError> {
-        let weather_handle = {
-            let key = weather.identity();
-            let mut cache = self.weather.lock().expect("parse cache");
-            match cache.get(&key) {
-                Some(handle) => Arc::clone(handle),
-                None => {
-                    let handle = Arc::new(ParsedWeather::parse(weather)?);
-                    cache.insert(key, Arc::clone(&handle));
-                    handle
-                }
-            }
-        };
-        let defaults_handle = {
-            let key = defaults.identity();
-            let mut cache = self.defaults.lock().expect("parse cache");
-            match cache.get(&key) {
-                Some(handle) => Arc::clone(handle),
-                None => {
-                    let handle = Arc::new(ParsedDefaults::parse(defaults)?);
-                    cache.insert(key, Arc::clone(&handle));
-                    handle
-                }
-            }
-        };
-        let hpxml_handle = {
-            let key = hpxml.identity();
-            let mut cache = self.hpxml.lock().expect("parse cache");
-            match cache.get(&key) {
-                Some(handle) => Arc::clone(handle),
-                None => {
-                    let handle = Arc::new(ParsedHpxml::parse(hpxml)?);
-                    cache.insert(key, Arc::clone(&handle));
-                    handle
-                }
-            }
-        };
+        let weather_handle = self
+            .weather
+            .get_or_try_init(weather.identity(), || ParsedWeather::parse(weather))?;
+        let defaults_handle = self
+            .defaults
+            .get_or_try_init(defaults.identity(), || ParsedDefaults::parse(defaults))?;
+        let hpxml_handle = self
+            .hpxml
+            .get_or_try_init(hpxml.identity(), || ParsedHpxml::parse(hpxml))?;
         let schedule_handle = match schedule {
-            Some(source) => {
-                let key = source.identity();
-                let mut cache = self.schedules.lock().expect("parse cache");
-                match cache.get(&key) {
-                    Some(handle) => Some(Arc::clone(handle)),
-                    None => {
-                        let handle =
-                            Arc::new(ParsedSchedule::parse(source, Some(weather_handle.meta()))?);
-                        cache.insert(key, Arc::clone(&handle));
-                        Some(handle)
-                    }
-                }
-            }
+            Some(source) => Some(self.schedules.get_or_try_init(source.identity(), || {
+                ParsedSchedule::parse(source, Some(weather_handle.meta()))
+            })?),
             None => None,
         };
         ParsedInputs::from_handles(
@@ -1880,6 +2000,186 @@ mod tests {
             reads.load(Ordering::SeqCst),
             2,
             "the leader's panic cached nothing: the follower re-read"
+        );
+    }
+
+    /// `evict_ready` drops the ready values so the next request reads
+    /// again: the primitive `ParsedInputsCache::evict_documents` composes.
+    #[test]
+    fn single_flight_evict_ready_forces_a_reread() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache: SingleFlight<u32, u32> = SingleFlight::default();
+        let reads = AtomicUsize::new(0);
+        let first = cache
+            .get_or_try_init(1, || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, ()>(1)
+            })
+            .expect("the first read");
+        cache.evict_ready();
+        let second = cache
+            .get_or_try_init(1, || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, ()>(2)
+            })
+            .expect("the read after eviction");
+        assert_eq!(*first, 1);
+        assert_eq!(*second, 2);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "evict_ready forces the next request to read again"
+        );
+    }
+
+    /// `evict_ready` never removes an in-flight read: a caller arriving
+    /// after the eviction waits for the leader and shares its value rather
+    /// than starting a duplicate read.
+    #[test]
+    fn single_flight_evict_ready_keeps_an_in_flight_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (in_read_tx, in_read_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (duplicate_tx, duplicate_rx) = mpsc::channel::<()>();
+        let leader_cache = Arc::clone(&cache);
+        let leader_reads = Arc::clone(&reads);
+        let leader = thread::spawn(move || {
+            leader_cache
+                .get_or_try_init(1, || {
+                    leader_reads.fetch_add(1, Ordering::SeqCst);
+                    in_read_tx.send(()).expect("announce the read");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the follower joins the in-flight read");
+                    Ok::<u32, ()>(7)
+                })
+                .expect("the leader's read")
+        });
+
+        in_read_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the leader is in its read");
+        // The signal clone lets the test hold the leader open until the
+        // follower has joined it; the assertions below observe only the
+        // values and read count returned to the two callers.
+        let in_flight = {
+            let entries = cache.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            match entries.get(&1) {
+                Some(Entry::InFlight(in_flight)) => Arc::clone(in_flight),
+                _ => panic!("the leader's read is in flight"),
+            }
+        };
+        cache.evict_ready();
+        let owners_before_follower = Arc::strong_count(&in_flight);
+
+        let follower_cache = Arc::clone(&cache);
+        let follower_reads = Arc::clone(&reads);
+        let follower = thread::spawn(move || {
+            follower_cache
+                .get_or_try_init(1, || {
+                    follower_reads.fetch_add(1, Ordering::SeqCst);
+                    duplicate_tx.send(()).expect("announce a duplicate read");
+                    Ok::<u32, ()>(8)
+                })
+                .expect("the follower's read")
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let follower_joined = loop {
+            if Arc::strong_count(&in_flight) > owners_before_follower {
+                break true;
+            }
+            if duplicate_rx.try_recv().is_ok() || Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+        release_tx.send(()).expect("release the leader");
+        let leader_value = leader.join().expect("the leader joins");
+        let follower_value = follower.join().expect("the follower joins");
+
+        assert!(
+            follower_joined,
+            "the follower must join the read retained across eviction, not start another"
+        );
+        assert!(Arc::ptr_eq(&leader_value, &follower_value));
+        assert_eq!(*leader_value, 7);
+        assert_eq!(*follower_value, 7);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// `evict_documents` drops the HPXML and schedule documents so the next
+    /// request re-parses them, while the weather and defaults handles stay
+    /// cached and shared.
+    #[test]
+    fn evict_documents_reparses_documents_and_keeps_shared_parses() {
+        let hpxml =
+            InputSource::Path(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"));
+        let schedule =
+            InputSource::from_path(repo_root().join("data/examples/BEopt_example_schedule.csv"));
+        let weather = WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        );
+        let defaults = DefaultsSource::directory(repo_root().join("python/hares/defaults"));
+
+        let cache = ParsedInputsCache::new();
+        let first = cache
+            .parsed_inputs(&hpxml, Some(&schedule), &weather, &defaults, None)
+            .expect("the first parse");
+        let before = crate::parse_counts::parse_counts_thread();
+        let second = cache
+            .parsed_inputs(&hpxml, Some(&schedule), &weather, &defaults, None)
+            .expect("the cached parse");
+        let after = crate::parse_counts::parse_counts_thread();
+        assert_eq!(after, before, "a repeated request parses nothing");
+        assert!(
+            Arc::ptr_eq(&first.hpxml, &second.hpxml),
+            "the repeated request shares the HPXML parse"
+        );
+
+        cache.evict_documents();
+        let third = cache
+            .parsed_inputs(&hpxml, Some(&schedule), &weather, &defaults, None)
+            .expect("the re-parse");
+        let after_evict = crate::parse_counts::parse_counts_thread();
+        assert_eq!(
+            after_evict.hpxml - after.hpxml,
+            1,
+            "evict_documents forces an HPXML re-parse"
+        );
+        assert_eq!(
+            after_evict.schedule - after.schedule,
+            1,
+            "evict_documents forces a schedule re-parse"
+        );
+        assert_eq!(
+            after_evict.weather - after.weather,
+            0,
+            "the weather stays cached across evict_documents"
+        );
+        assert_eq!(
+            after_evict.defaults - after.defaults,
+            0,
+            "the defaults stay cached across evict_documents"
+        );
+        assert!(
+            !Arc::ptr_eq(&first.hpxml, &third.hpxml),
+            "the document is a fresh parse"
+        );
+        assert!(
+            Arc::ptr_eq(&first.weather, &third.weather),
+            "the weather handle is shared"
+        );
+        assert!(
+            Arc::ptr_eq(&first.defaults, &third.defaults),
+            "the defaults handle is shared"
         );
     }
 }
