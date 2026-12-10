@@ -1397,141 +1397,43 @@ fn forcing_cache_concurrent_same_key_builds_once() {
     }
 }
 
-/// A leader's build error wakes the waiters, caches nothing, and lets the
-/// next caller rebuild successfully.
+/// Cloning a `ForcingTable` balances `FORCING_TABLES_LIVE`: constructing
+/// and cloning raises the live count by two, and dropping both tables
+/// returns the count to its baseline.
 #[test]
-fn forcing_cache_builder_error_wakes_waiters_and_allows_retry() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
-
+fn forcing_table_clone_keeps_live_count_balanced() {
     let _counter_exclusive = COUNTER_EXCLUSIVITY
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let before_live = hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed);
 
-    let weather = Arc::new(cz4a_weather());
-    let key = forcing_key_at("2024-02-27T00:00:00-07:00");
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-
-    let leader_weather = Arc::clone(&weather);
-    let leader_attempts = Arc::clone(&attempts);
-    let leader_key = key.clone();
-    let leader = thread::spawn(move || {
-        leader_weather.forcing_table(&leader_key, || {
-            leader_attempts.fetch_add(1, Ordering::SeqCst);
-            in_build_tx.send(()).expect("announce the build");
-            release_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("the waiter arrives");
-            Err::<hares_input::ForcingTable, hares_types::HaresError>(hares_types::HaresError::Io(
-                "injected build failure".to_string(),
-            ))
-        })
-    });
-
-    in_build_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the leader is in its build");
-    let waiter_weather = Arc::clone(&weather);
-    let waiter_attempts = Arc::clone(&attempts);
-    let waiter = thread::spawn(move || {
-        waiter_weather.forcing_table(&key, || {
-            waiter_attempts.fetch_add(1, Ordering::SeqCst);
-            Ok(tagged_table(1.0))
-        })
-    });
-    release_tx.send(()).expect("release the leader");
-
-    let leader_result = leader.join().expect("the leader joins");
-    let message = leader_result
-        .expect_err("the leader's build error propagates to its caller")
-        .to_string();
-    assert!(
-        message.contains("injected build failure"),
-        "the error keeps its cause: {message}"
-    );
-    let waiter_result = waiter
-        .join()
-        .expect("the waiter joins")
-        .expect("the retry succeeds after the failed build");
+    let original = tagged_table(1.0);
     assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "the failed build caches nothing: the retry runs a second attempt"
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed),
+        before_live + 1,
+        "from_rows increments FORCING_TABLES_LIVE by one"
     );
+
+    let cloned = original.clone();
+    assert_eq!(cloned, original);
     assert_eq!(
-        waiter_result.row(0).humidity_ratio.to_bits(),
-        1.0f64.to_bits()
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed),
+        before_live + 2,
+        "cloning a ForcingTable increments FORCING_TABLES_LIVE by one"
     );
-}
 
-/// A leader's build panic wakes the waiters and caches nothing, so a later
-/// caller rebuilds successfully instead of hanging on the dead slot.
-#[test]
-fn forcing_cache_builder_panic_wakes_waiters_and_allows_retry() {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
-    use std::thread;
-    use std::time::Duration;
-
-    let _counter_exclusive = COUNTER_EXCLUSIVITY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-
-    let weather = Arc::new(cz4a_weather());
-    let key = forcing_key_at("2024-02-27T00:00:00-07:00");
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-
-    let leader_weather = Arc::clone(&weather);
-    let leader_attempts = Arc::clone(&attempts);
-    let leader_key = key.clone();
-    let leader = thread::spawn(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            leader_weather.forcing_table(&leader_key, || {
-                leader_attempts.fetch_add(1, Ordering::SeqCst);
-                in_build_tx.send(()).expect("announce the build");
-                release_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("the waiter arrives");
-                panic!("injected build panic");
-            })
-        }))
-    });
-
-    in_build_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the leader is in its build");
-    let waiter_weather = Arc::clone(&weather);
-    let waiter_attempts = Arc::clone(&attempts);
-    let waiter = thread::spawn(move || {
-        waiter_weather.forcing_table(&key, || {
-            waiter_attempts.fetch_add(1, Ordering::SeqCst);
-            Ok(tagged_table(1.0))
-        })
-    });
-    release_tx.send(()).expect("release the leader");
-
-    assert!(
-        leader.join().expect("the leader thread joins").is_err(),
-        "the build panic propagates to its caller"
-    );
-    let waiter_result = waiter
-        .join()
-        .expect("the waiter joins")
-        .expect("the retry succeeds after the panicked build");
+    drop(cloned);
     assert_eq!(
-        attempts.load(Ordering::SeqCst),
-        2,
-        "the panic cached nothing: the retry runs a second attempt"
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed),
+        before_live + 1,
+        "dropping the clone decrements FORCING_TABLES_LIVE by one"
     );
+
+    drop(original);
     assert_eq!(
-        waiter_result.row(0).humidity_ratio.to_bits(),
-        1.0f64.to_bits()
+        hares_input::FORCING_TABLES_LIVE.load(Ordering::Relaxed),
+        before_live,
+        "dropping both tables returns FORCING_TABLES_LIVE to baseline"
     );
 }
 

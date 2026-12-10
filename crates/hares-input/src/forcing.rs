@@ -105,9 +105,15 @@ pub static FORCING_COMPUTATIONS: std::sync::atomic::AtomicU64 =
 /// dwelling on the grid reads the same table concurrently during stepping,
 /// so the type is plain data (`Send + Sync`) and is never written after
 /// construction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ForcingTable {
     rows: Vec<ForcingRow>,
+}
+
+impl Clone for ForcingTable {
+    fn clone(&self) -> Self {
+        Self::from_rows(self.rows.clone())
+    }
 }
 
 impl Drop for ForcingTable {

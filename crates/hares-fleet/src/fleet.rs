@@ -3580,12 +3580,11 @@ mod tests {
         );
     }
 
-    /// The fleet's step-handoff zone-temperature allocation, the witness
-    /// for the census site the P1 record names (the by-value `step()`
-    /// handoff at the fleet's per-dwelling step loop): each dwelling-step
-    /// paid one fresh `StepResult`, one zone-temperature vector. The
-    /// loop steps through the caller's reused results (the into-form),
-    /// so the reused form's steady state pays nothing for the result.
+    /// Verifies that the fleet's per-dwelling step handoff allocates no
+    /// zone-temperature vector after the first step when stepping through
+    /// caller-owned reused `StepResult` buffers (`step_into`), whereas the
+    /// by-value `step()` handoff allocates one fresh `StepResult`
+    /// zone-temperature vector per dwelling-step.
     ///
     /// The site accumulator (`FLEET_STEP_HANDOFF_SITE`) brackets exactly
     /// the step call inside the per-dwelling closure, so the counts
@@ -3600,11 +3599,7 @@ mod tests {
     /// result buffer the step writes into. The assertion is therefore
     /// exact: the by-value leg's site total exceeds the reused leg's by
     /// one zone-temperature vector per dwelling-step, and the reused
-    /// leg's own per-step delta is flat across its steps. RED with the
-    /// into-form delegating to the by-value body: the difference read
-    /// zero (126 and 126 over the 8 dwelling-steps) and every
-    /// dwelling-step still paid its fresh result. GREEN at the commit:
-    /// the difference is exactly the dwelling-steps' vectors.
+    /// leg's own per-step delta is flat across its steps.
     #[test]
     fn fleet_step_handoff_zone_temperature_allocation_free_after_first_step() {
         let _step_exclusive = FLEET_STEP_EXCLUSIVITY
@@ -3693,10 +3688,10 @@ mod tests {
         );
     }
 
-    /// The P1 reviewer's lockstep shape: two identical fleets, one
-    /// stepped through the by-value form and one through the reused
-    /// results, steps side by side, every per-dwelling `StepResult`
-    /// content-identical every step.
+    /// Lockstep equivalence: two identical fleets, one stepped through
+    /// the by-value `step()` form and one through reused `StepResult`
+    /// buffers (`step_into`), step side by side with every per-dwelling
+    /// `StepResult` content-identical on every step.
     #[test]
     fn fleet_reused_results_match_the_by_value_form_step_for_step() {
         let _step_exclusive = FLEET_STEP_EXCLUSIVITY

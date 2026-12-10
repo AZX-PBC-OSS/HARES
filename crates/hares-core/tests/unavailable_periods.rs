@@ -5,7 +5,7 @@
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use hares_types::telemetry_keys as tk;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -23,7 +23,9 @@ warmup = "disabled"
     .expect("the sim config parses")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dwelling_config(
+    dir: &Path,
     name: &str,
     hpxml: &str,
     schedule: Option<PathBuf>,
@@ -32,10 +34,7 @@ fn dwelling_config(
     duration_s: i64,
     step_s: i64,
 ) -> DwellingConfig {
-    let path = std::env::temp_dir().join(format!(
-        "hares-unavailable-periods-{name}-{}.xml",
-        std::process::id()
-    ));
+    let path = dir.join(format!("hares-unavailable-periods-{name}.xml"));
     std::fs::write(&path, hpxml).expect("write the edited HPXML");
     DwellingConfig {
         hpxml: InputSource::Path(path),
@@ -61,7 +60,7 @@ fn power_outage_period_snippet() -> &'static str {
 /// Heating` column zeroed: the differential run the setpoint comparison
 /// reads (the period removed from the HPXML, the column zeroed, so the
 /// file still matches the periods).
-fn no_space_heating_differential_inputs() -> (String, PathBuf) {
+fn no_space_heating_differential_inputs(dir: &Path) -> (String, PathBuf) {
     let fixture = repo_root().join("tests/fixtures/resstock/2025.1/bldg0000003");
     let xml = std::fs::read_to_string(fixture.join("home.xml")).expect("home.xml reads");
     let xml = xml
@@ -101,10 +100,7 @@ fn no_space_heating_differential_inputs() -> (String, PathBuf) {
         }
         out.push('\n');
     }
-    let csv_path = std::env::temp_dir().join(format!(
-        "hares-unavailable-periods-b3-zeroed-{}.csv",
-        std::process::id()
-    ));
+    let csv_path = dir.join("hares-unavailable-periods-b3-zeroed.csv");
     std::fs::write(&csv_path, out).expect("write the zeroed schedule");
     (xml, csv_path)
 }
@@ -117,12 +113,14 @@ fn no_space_heating_differential_inputs() -> (String, PathBuf) {
 /// zeroed; on 2018-01-30 and 2018-02-03 heating is delivered.
 #[test]
 fn no_space_heating_stops_heating_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let fixture = repo_root().join("tests/fixtures/resstock/2025.1/bldg0000003");
     let weather = repo_root().join("tests/fixtures/resstock/2025.1/weather/G2500170_2018.csv");
-    let (differential_xml, differential_csv) = no_space_heating_differential_inputs();
+    let (differential_xml, differential_csv) = no_space_heating_differential_inputs(dir.path());
 
     let run = |name: &str, hpxml: &str, schedule: &PathBuf| {
         let config = dwelling_config(
+            dir.path(),
             name,
             hpxml,
             Some(schedule.clone()),
@@ -202,9 +200,11 @@ fn no_space_heating_stops_heating_only() {
 /// and HVAC are not.
 #[test]
 fn vacancy_zeroes_the_occupant_loads() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let fixture = repo_root().join("tests/fixtures/resstock/2025.1/bldg0527060");
     let weather = repo_root().join("tests/fixtures/resstock/2025.1/weather/G5300330_2018.csv");
     let config = dwelling_config(
+        dir.path(),
         "vacant",
         &std::fs::read_to_string(fixture.join("home.xml")).expect("reads"),
         None,
@@ -303,6 +303,7 @@ fn vacancy_zeroes_the_occupant_loads() {
 /// heater's element never fires into a warm tank through the period.
 #[test]
 fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let root = repo_root();
     let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
         .expect("base-pv.xml reads");
@@ -315,6 +316,7 @@ fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
 
     let run = |name: &str, hpxml: &str| {
         let config = dwelling_config(
+            dir.path(),
             name,
             hpxml,
             Some(root.join("data/examples/BEopt_example_schedule.csv")),
@@ -402,6 +404,7 @@ fn power_outage_keeps_pv_and_holds_the_water_heater_at_2c() {
 /// step.
 #[test]
 fn power_outage_stops_the_dehumidifier() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let root = repo_root();
     let xml = std::fs::read_to_string(
         root.join("tests/fixtures/hpxml/ochre_samples/base-appliances-dehumidifier.xml"),
@@ -415,6 +418,7 @@ fn power_outage_stops_the_dehumidifier() {
     assert!(outaged.contains("Power Outage"), "the made period is in");
 
     let config = dwelling_config(
+        dir.path(),
         "outage-dehum",
         &outaged,
         Some(root.join("data/examples/BEopt_example_schedule.csv")),
@@ -473,6 +477,7 @@ fn power_outage_stops_the_dehumidifier() {
 /// row.
 #[test]
 fn upsampled_schedule_publishes_the_source_rows_state_on_every_sub_step() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let root = repo_root();
     let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
         .expect("base-pv.xml reads");
@@ -483,6 +488,7 @@ fn upsampled_schedule_publishes_the_source_rows_state_on_every_sub_step() {
     );
     assert!(outaged.contains("Power Outage"), "the made period is in");
     let config = dwelling_config(
+        dir.path(),
         "outage-flags",
         &outaged,
         Some(root.join("data/examples/BEopt_example_schedule.csv")),
@@ -540,6 +546,7 @@ fn materialized_upsample_preserves_period_flags_on_sub_steps_and_wrap() {
     }
     std::fs::write(&schedule, unaligned).expect("write the unaligned schedule");
     let config = dwelling_config(
+        dir.path(),
         "unaligned-outage-flags",
         &outaged,
         Some(schedule),
@@ -564,6 +571,7 @@ fn materialized_upsample_preserves_period_flags_on_sub_steps_and_wrap() {
 /// carries a flag.
 #[test]
 fn no_periods_publish_the_default_state_on_every_step() {
+    let dir = tempfile::tempdir().expect("temp dir");
     let root = repo_root();
     let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml"))
         .expect("base-pv.xml reads");
@@ -572,6 +580,7 @@ fn no_periods_publish_the_default_state_on_every_step() {
         "the fixture declares no periods"
     );
     let config = dwelling_config(
+        dir.path(),
         "no-periods",
         &xml,
         Some(root.join("data/examples/BEopt_example_schedule.csv")),

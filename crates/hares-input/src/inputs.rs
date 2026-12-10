@@ -874,9 +874,12 @@ where
         }
     }
 
-    /// Drops every ready value, keeping the in-flight reads so a caller
-    /// already waiting still receives its leader's outcome. The next
-    /// request for an evicted key reads again.
+    /// Drops every ready value while keeping in-flight slots intact so
+    /// concurrent callers arriving before publication still join the
+    /// in-flight read. If eviction runs after publication and before a
+    /// woken waiter re-checks the map, that waiter re-reads on its next
+    /// loop iteration; any subsequent request for an evicted key reads
+    /// again.
     fn evict_ready(&self) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|_, entry| matches!(entry, Entry::InFlight(_)));
@@ -1336,11 +1339,13 @@ impl ParsedInputsCache {
         Self::default()
     }
 
-    /// Drop the HPXML and the schedule documents (the per-home inputs);
+    /// Drop the ready HPXML and schedule documents (the per-home inputs);
     /// the weather and the defaults stay shared. The streaming
     /// construction calls this once per chunk, so the documents held are
-    /// one chunk's. An in-flight parse is kept so a caller already waiting
-    /// still receives it.
+    /// one chunk's. In-flight slots stay intact so concurrent callers
+    /// arriving before publication still join them; a waiter waking after
+    /// publication and a concurrent eviction re-reads on its next loop
+    /// iteration.
     pub fn evict_documents(&self) {
         self.hpxml.evict_ready();
         self.schedules.evict_ready();
@@ -2421,5 +2426,329 @@ mod tests {
             .expect("the regeneration is a no-op");
         assert!(Arc::ptr_eq(&inputs.schedule, &regenerated.schedule));
         assert!(Arc::ptr_eq(&inputs.hpxml, &regenerated.hpxml));
+    }
+
+    fn forcing_key_marker(marker: u32) -> ForcingKey {
+        ForcingKey {
+            time_res_secs: 900,
+            local_start: NaiveDateTime::parse_from_str("2024-02-27 00:00:00", "%Y-%m-%d %H:%M:%S")
+                .expect("the start parses"),
+            first_hour_interpolation: crate::weather::FirstHour::default(),
+            weather_year: crate::weather::WeatherYear::default(),
+            utc_offset_secs: -7 * 3600,
+            horizon_steps: 96,
+            latitude_bits: f64::from(marker).to_bits(),
+            longitude_bits: (-104.99f64).to_bits(),
+            elevation_bits: 1609.3f64.to_bits(),
+            civil_timezone: None,
+        }
+    }
+
+    fn tagged_forcing_table(marker: f64) -> ForcingTable {
+        ForcingTable::from_rows(vec![crate::forcing::ForcingRow {
+            humidity_ratio: marker,
+            wet_bulb_c: marker,
+            enthalpy_j_kg: marker,
+            day_of_year: 1,
+            weather_row_idx: 0,
+            solar_altitude_deg: marker,
+            solar_azimuth_deg: marker,
+            mains_temp_c: marker,
+            #[cfg(feature = "observe")]
+            raw_day_of_year: 1,
+            #[cfg(feature = "observe")]
+            utc_day_of_year: 1,
+        }])
+    }
+
+    /// A leader's build error wakes waiters that joined its in-flight slot,
+    /// caches nothing, and lets the woken waiter rebuild successfully.
+    #[test]
+    fn forcing_cache_builder_error_wakes_waiters_and_allows_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let cache = Arc::new(ForcingCache::default());
+        let key = forcing_key_marker(1);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (follower_tx, follower_rx) = mpsc::channel();
+
+        let leader_cache = Arc::clone(&cache);
+        let leader_attempts = Arc::clone(&attempts);
+        let leader_key = key.clone();
+        let leader = thread::spawn(move || {
+            leader_cache.get_or_build(&leader_key, || {
+                leader_attempts.fetch_add(1, Ordering::SeqCst);
+                in_build_tx.send(()).expect("announce the build");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release the leader");
+                Err(HaresError::Io("injected build failure".to_string()))
+            })
+        });
+
+        in_build_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the leader is in its build");
+        let in_flight = {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.entries.get(&key) {
+                Some(ForcingEntry::InFlight(in_flight)) => Arc::clone(in_flight),
+                _ => panic!("the leader's build is in flight"),
+            }
+        };
+        let owners_before = Arc::strong_count(&in_flight);
+
+        let follower_cache = Arc::clone(&cache);
+        let follower_attempts = Arc::clone(&attempts);
+        let follower_key = key.clone();
+        let follower = thread::spawn(move || {
+            let result = follower_cache.get_or_build(&follower_key, || {
+                follower_attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(tagged_forcing_table(7.0))
+            });
+            follower_tx
+                .send(result)
+                .expect("report the follower result");
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let follower_joined = loop {
+            if Arc::strong_count(&in_flight) > owners_before {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+
+        release_tx.send(()).expect("release the leader");
+
+        let leader_result = leader.join().expect("the leader joins");
+        let message = leader_result
+            .expect_err("the leader's build error propagates to its caller")
+            .to_string();
+        assert!(
+            message.contains("injected build failure"),
+            "the error keeps its cause: {message}"
+        );
+        let follower_table = follower_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the follower wakes after the leader error")
+            .expect("the retry succeeds after the failed build");
+        follower.join().expect("the follower joins");
+
+        assert!(
+            follower_joined,
+            "the follower must join the in-flight slot before the leader is released"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the failed build caches nothing: the retry runs a second attempt"
+        );
+        assert_eq!(
+            follower_table.row(0).humidity_ratio.to_bits(),
+            7.0f64.to_bits()
+        );
+    }
+
+    /// A leader's build panic wakes waiters that joined its in-flight slot,
+    /// removes the slot before resuming the panic, and lets the woken waiter
+    /// rebuild successfully instead of hanging.
+    #[test]
+    fn forcing_cache_builder_panic_wakes_waiters_and_allows_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let cache = Arc::new(ForcingCache::default());
+        let key = forcing_key_marker(2);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (follower_tx, follower_rx) = mpsc::channel();
+
+        let leader_cache = Arc::clone(&cache);
+        let leader_attempts = Arc::clone(&attempts);
+        let leader_key = key.clone();
+        let leader = thread::spawn(move || {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                leader_cache.get_or_build(&leader_key, || {
+                    leader_attempts.fetch_add(1, Ordering::SeqCst);
+                    in_build_tx.send(()).expect("announce the build");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release the leader");
+                    panic!("injected build panic");
+                })
+            }))
+        });
+
+        in_build_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the leader is in its build");
+        let in_flight = {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.entries.get(&key) {
+                Some(ForcingEntry::InFlight(in_flight)) => Arc::clone(in_flight),
+                _ => panic!("the leader's build is in flight"),
+            }
+        };
+        let owners_before = Arc::strong_count(&in_flight);
+
+        let follower_cache = Arc::clone(&cache);
+        let follower_attempts = Arc::clone(&attempts);
+        let follower_key = key.clone();
+        let follower = thread::spawn(move || {
+            let result = follower_cache.get_or_build(&follower_key, || {
+                follower_attempts.fetch_add(1, Ordering::SeqCst);
+                Ok(tagged_forcing_table(11.0))
+            });
+            follower_tx
+                .send(result)
+                .expect("report the follower result");
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let follower_joined = loop {
+            if Arc::strong_count(&in_flight) > owners_before {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+
+        release_tx.send(()).expect("release the leader");
+
+        assert!(
+            leader.join().expect("the leader thread joins").is_err(),
+            "the build panic propagates to its caller"
+        );
+        let follower_table = follower_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the follower wakes after the leader panic")
+            .expect("the retry succeeds after the panicked build");
+        follower.join().expect("the follower joins");
+
+        assert!(
+            follower_joined,
+            "the follower must join the in-flight slot before the leader is released"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the panic cached nothing: the retry runs a second attempt"
+        );
+        assert_eq!(
+            follower_table.row(0).humidity_ratio.to_bits(),
+            11.0f64.to_bits()
+        );
+    }
+
+    /// The amortised prune sweeps dead weak entries at the prune interval
+    /// while preserving strongly retained recent tables, externally held
+    /// tables, and in-flight slots.
+    #[test]
+    fn forcing_cache_prune_reclaims_dead_entries_and_keeps_live_and_in_flight() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache = Arc::new(ForcingCache::default());
+        let held_key = forcing_key_marker(0);
+        let held = cache
+            .get_or_build(&held_key, || Ok(tagged_forcing_table(1.0)))
+            .expect("the held table");
+
+        let in_flight_key = forcing_key_marker(1);
+        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let in_flight_cache = Arc::clone(&cache);
+        let in_flight_thread_key = in_flight_key.clone();
+        let in_flight_thread = thread::spawn(move || {
+            in_flight_cache.get_or_build(&in_flight_thread_key, || {
+                in_build_tx.send(()).expect("announce the in-flight build");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release the in-flight build");
+                Ok(tagged_forcing_table(2.0))
+            })
+        });
+
+        in_build_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the in-flight entry is installed");
+
+        // Publish FORCING_WEAK_PRUNE_INTERVAL - 2 transient keys (total
+        // publications = FORCING_WEAK_PRUNE_INTERVAL - 1), so prune has not
+        // fired yet.
+        for offset in 0..(FORCING_WEAK_PRUNE_INTERVAL - 2) {
+            let key = forcing_key_marker(2 + offset as u32);
+            drop(
+                cache
+                    .get_or_build(&key, || Ok(tagged_forcing_table(3.0)))
+                    .expect("a transient table"),
+            );
+        }
+
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                state.entries.len(),
+                FORCING_WEAK_PRUNE_INTERVAL,
+                "before the prune interval, held + in-flight + transient entries all remain"
+            );
+        }
+
+        // The next publication hits FORCING_WEAK_PRUNE_INTERVAL and triggers
+        // prune_dead_ready.
+        let trigger_key = forcing_key_marker(FORCING_WEAK_PRUNE_INTERVAL as u32);
+        drop(
+            cache
+                .get_or_build(&trigger_key, || Ok(tagged_forcing_table(4.0)))
+                .expect("the prune-triggering table"),
+        );
+
+        {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                state.entries.len(),
+                FORCING_STRONG_CAPACITY + 2,
+                "prune reclaims dead weak entries and retains recent + held + in-flight"
+            );
+            assert!(
+                matches!(
+                    state.entries.get(&in_flight_key),
+                    Some(ForcingEntry::InFlight(_))
+                ),
+                "prune must never remove an in-flight slot"
+            );
+        }
+
+        let again = cache
+            .get_or_build(&held_key, || Ok(tagged_forcing_table(9.0)))
+            .expect("the held table survives the prune");
+        assert!(
+            Arc::ptr_eq(&held, &again),
+            "the externally held table is still served after the prune"
+        );
+
+        release_tx.send(()).expect("release the in-flight build");
+        assert!(
+            in_flight_thread
+                .join()
+                .expect("the in-flight thread joins")
+                .is_ok(),
+            "the in-flight build finishes cleanly"
+        );
     }
 }

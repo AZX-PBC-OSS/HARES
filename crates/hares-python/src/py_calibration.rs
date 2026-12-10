@@ -515,8 +515,10 @@ impl PyCalibrationDwelling {
     /// field fails here, with zero run steps simulated and zero steps of
     /// any kind simulated: the freeze build runs no warm-up), then the
     /// periods run, each from a fresh immutable blueprint carrying the
-    /// overrides and the seed. The same seed, overrides and periods
-    /// reproduce byte-identical IPC.
+    /// overrides and the seed (period 0 reuses the no-warm-up
+    /// plan-freeze build when period 0 also disables warm-up, producing
+    /// results bit-identical to a fresh build). The same seed, overrides
+    /// and periods reproduce byte-identical IPC.
     #[pyo3(signature = (overrides, observation_fields, periods, seed))]
     pub fn evaluate(
         &self,
