@@ -1049,6 +1049,16 @@ mod tests {
         assert_eq!(summary.actual_pv_w, 0.0);
     }
 
+    /// `SurfaceIrradiance` is the fixed 40-byte record (one `u32` surface
+    /// id and four `f64`s, with 4 bytes of alignment padding after the id)
+    /// published for every surface each step. Pin its size so a change to the
+    /// record's size is a deliberate, version-reviewed change rather than a
+    /// silent drift in the hot path.
+    #[test]
+    fn surface_irradiance_layout_is_pinned() {
+        assert_eq!(std::mem::size_of::<SurfaceIrradiance>(), 40);
+    }
+
     #[test]
     fn environment_state_backward_compat() {
         // JSON without price_signal or electrical fields should deserialize

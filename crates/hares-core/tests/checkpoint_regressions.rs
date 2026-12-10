@@ -16,7 +16,7 @@ use hares_equipment::config::ConfigValue;
 use hares_equipment::ev::Ev;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{Equipment, EquipmentConfig};
-use hares_types::{EndUse, EquipmentId};
+use hares_types::{AmbientLocation, AmbientOtherSpaceTemps, EndUse, EquipmentId, ZoneState};
 
 /// Write a minimal synthetic-TOML dwelling (no equipment, just envelope).
 fn write_minimal_toml(path: &Path) {
@@ -78,6 +78,15 @@ fn build_dwelling_with_base_load(dir: &Path) -> (PathBuf, Dwelling) {
         .expect("add_equipment must succeed");
 
     (toml_path, dwelling)
+}
+
+fn dwelling_with_scheduled_space(dir: &Path) -> Dwelling {
+    let (_toml, mut dwelling) = build_dwelling_with_base_load(dir);
+    dwelling
+        .environment
+        .set_ambient_locations([AmbientLocation::OtherHousingUnit])
+        .expect("the building has a conditioned zone");
+    dwelling
 }
 
 /// If `prior_electrical_summary` is not checkpointed, the first post-restore
@@ -717,6 +726,332 @@ fn resumed_run_equals_continuous_run() {
     });
 }
 
+/// A dwelling with an occupied scheduled space restores its zones and the
+/// next step's scheduled-space air bitwise. The free-floating conditioned
+/// zone drifts from its construction value as the base load heats it, so the
+/// first post-restore step must blend the scheduled-space air from the
+/// restored state, never from the construction-time zones the manager's
+/// internal buffer still holds once the step pipeline stops feeding it.
+#[test]
+fn restored_zones_drive_the_next_step_scheduled_space_air() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let k = 5;
+
+    let initial_zones = dwelling_with_scheduled_space(dir.path())
+        .latest_env()
+        .zones
+        .clone();
+
+    // The uninterrupted run through the first post-checkpoint step.
+    let mut continuous = dwelling_with_scheduled_space(dir.path());
+    for _ in 0..=k {
+        continuous.step().expect("continuous step");
+    }
+    let continuous_zones = continuous.latest_env().zones.clone();
+    let continuous_air = continuous.latest_env().ambient_other_space_c;
+    assert_ne!(
+        continuous_zones, initial_zones,
+        "the conditioned zone must drift from its construction value, or the comparison is vacuous"
+    );
+
+    // The interrupted run: k steps, checkpoint, restore into a fresh
+    // dwelling, one more step.
+    let mut interrupted = dwelling_with_scheduled_space(dir.path());
+    for _ in 0..k {
+        interrupted.step().expect("interrupted step");
+    }
+    let checkpoint = interrupted.save_checkpoint().expect("save checkpoint");
+    let mut resumed = dwelling_with_scheduled_space(dir.path());
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("restore checkpoint");
+
+    // The restored snapshot is immediately available to equipment joining
+    // before the next step. Its scheduled-space air must agree with the
+    // restored conditioned zone, not the fresh restore target's old zone.
+    let restored_zone = resumed
+        .latest_env()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("the conditioned zone restored");
+    let restored_air = resumed
+        .latest_env()
+        .ambient_other_space_c
+        .other_housing_unit
+        .expect("the occupied placement has air immediately after restore");
+    assert_eq!(
+        restored_air.dry_bulb_c.to_bits(),
+        restored_zone.temperature_c.to_bits(),
+        "the restored snapshot mixes zones from the checkpoint with air from the restore target"
+    );
+    let expected_wet_bulb = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+        restored_zone.temperature_c,
+        restored_zone.humidity_ratio,
+        resumed.latest_env().weather.pressure_pa(),
+    );
+    assert_eq!(
+        restored_air.wet_bulb_c.to_bits(),
+        expected_wet_bulb.to_bits(),
+        "the restored snapshot's air must use the checkpoint's humidity as well as temperature"
+    );
+
+    resumed.step().expect("post-restore step");
+
+    assert_zones_bitwise_equal(
+        &resumed.latest_env().zones,
+        &continuous_zones,
+        "the restored run's zones at the first post-restore step are the continuous run's",
+    );
+    assert_ambient_air_bitwise_equal(&resumed.latest_env().ambient_other_space_c, &continuous_air);
+}
+
+/// A checkpoint taken before the first step restores the initial environment
+/// even when the target has already run: equipment joining immediately after
+/// the load must not see the target's later clock, weather, or space air.
+#[test]
+fn run_start_checkpoint_restores_the_initial_environment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let donor = dwelling_with_scheduled_space(dir.path());
+    let checkpoint = donor.save_checkpoint().expect("save run-start checkpoint");
+    let mut restored = dwelling_with_scheduled_space(dir.path());
+    for _ in 0..5 {
+        restored.step().expect("target step before restore");
+    }
+
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore run-start checkpoint");
+
+    let zone = restored
+        .latest_env()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("the conditioned zone restored");
+    let air = restored
+        .latest_env()
+        .ambient_other_space_c
+        .other_housing_unit
+        .expect("the occupied placement has air immediately after restore");
+    assert_eq!(
+        air.dry_bulb_c.to_bits(),
+        zone.temperature_c.to_bits(),
+        "the run-start snapshot mixes initial zones with the target's later air"
+    );
+    assert_eq!(
+        restored.latest_env().current_time,
+        donor.latest_env().current_time,
+        "the run-start checkpoint must restore the initial environment timestamp"
+    );
+    assert_eq!(
+        format!("{:?}", restored.latest_env().weather),
+        format!("{:?}", donor.latest_env().weather),
+        "the run-start checkpoint must restore the initial weather"
+    );
+}
+
+/// Without warm-up, a run-start checkpoint restores step 0 rather than the
+/// final replay day's environment. The target has already advanced and uses a
+/// different seed, so the case covers the donor's randomized conditioned start
+/// as well as its deterministic unconditioned-zone defaults and later weather.
+#[test]
+fn run_start_checkpoint_without_warmup_restores_step_zero_environment() {
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 0,
+    };
+    let config = resumable_dwelling_config(&case);
+    assert_eq!(
+        config.settings.sim_config.warmup,
+        hares_input::Warmup::Disabled
+    );
+
+    let mut donor = Dwelling::from_config(config.clone()).expect("build donor dwelling");
+    let checkpoint = donor.save_checkpoint().expect("save run-start checkpoint");
+    let mut target_config = config;
+    target_config.settings.sim_config.master_seed = 1;
+    let mut restored = Dwelling::from_config(target_config).expect("build restore target");
+    assert_ne!(
+        restored.latest_env().zones,
+        donor.latest_env().zones,
+        "the target's different seed must make its initial conditioned zone differ"
+    );
+    for _ in 0..5 {
+        restored.step().expect("target step before restore");
+    }
+
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore run-start checkpoint");
+
+    assert_eq!(
+        restored.latest_env().current_time,
+        donor.latest_env().current_time,
+        "the no-warm-up run-start checkpoint must restore step 0's timestamp"
+    );
+    assert_eq!(
+        format!("{:?}", restored.latest_env().weather),
+        format!("{:?}", donor.latest_env().weather),
+        "the no-warm-up run-start checkpoint must restore step 0's weather"
+    );
+    assert_zones_bitwise_equal(
+        &restored.latest_env().zones,
+        &donor.latest_env().zones,
+        "the no-warm-up run-start checkpoint must restore the published initial zones",
+    );
+
+    let expected = donor.step().expect("continuous first step");
+    let actual = restored.step().expect("restored first step");
+    assert_eq!(
+        actual, expected,
+        "the no-warm-up restored run's first observable step must match the continuous run"
+    );
+    assert_zones_bitwise_equal(
+        &restored.latest_env().zones,
+        &donor.latest_env().zones,
+        "the no-warm-up restored run's first step must match the continuous run",
+    );
+    assert_eq!(
+        format!("{:?}", restored.latest_env().weather),
+        format!("{:?}", donor.latest_env().weather),
+        "the no-warm-up restored run's first-step weather must match the continuous run"
+    );
+}
+
+/// A prior-segment restore publishes one coherent snapshot to the segment's
+/// post-build equipment initialization: scheduled-space air is recomputed
+/// from the transferred zones before that callback can add equipment.
+#[test]
+fn building_state_restore_refreshes_scheduled_space_air() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut donor = dwelling_with_scheduled_space(dir.path());
+    for _ in 0..5 {
+        donor.step().expect("donor step");
+    }
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+    let mut restored = dwelling_with_scheduled_space(dir.path());
+    assert_ne!(
+        restored.latest_env().zones,
+        donor.latest_env().zones,
+        "the donor zones must drift from the fresh segment's initial state"
+    );
+
+    restored
+        .restore_building_state(&checkpoint)
+        .expect("restore building state");
+
+    let zone = restored
+        .latest_env()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("the conditioned zone restored");
+    let air = restored
+        .latest_env()
+        .ambient_other_space_c
+        .other_housing_unit
+        .expect("the occupied placement has air immediately after restore");
+    assert_eq!(
+        air.dry_bulb_c.to_bits(),
+        zone.temperature_c.to_bits(),
+        "the restored snapshot mixes transferred zones with the fresh target's air"
+    );
+    let expected_wet_bulb = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+        zone.temperature_c,
+        zone.humidity_ratio,
+        restored.latest_env().weather.pressure_pa(),
+    );
+    assert_eq!(
+        air.wet_bulb_c.to_bits(),
+        expected_wet_bulb.to_bits(),
+        "the restored snapshot's air must use the transferred humidity as well as temperature"
+    );
+}
+
+/// Asserts two zone-state slices are bit-identical, distinguishing `-0.0`
+/// from `0.0` and NaN payloads.
+fn assert_zones_bitwise_equal(actual: &[ZoneState], expected: &[ZoneState], context: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: zone counts differ"
+    );
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.id, expected.id, "{context}: zone ids differ");
+        assert_eq!(
+            actual.temperature_c.to_bits(),
+            expected.temperature_c.to_bits(),
+            "{context}: zone {} temperature bits differ",
+            actual.id.0
+        );
+        assert_eq!(
+            actual.humidity_ratio.to_bits(),
+            expected.humidity_ratio.to_bits(),
+            "{context}: zone {} humidity bits differ",
+            actual.id.0
+        );
+        assert_eq!(
+            actual.volume_m3.to_bits(),
+            expected.volume_m3.to_bits(),
+            "{context}: zone {} volume bits differ",
+            actual.id.0
+        );
+    }
+}
+
+/// Asserts two scheduled-space air results are bit-identical, distinguishing
+/// `-0.0` from `0.0` and requiring the same placements to be present.
+fn assert_ambient_air_bitwise_equal(
+    actual: &AmbientOtherSpaceTemps,
+    expected: &AmbientOtherSpaceTemps,
+) {
+    let slots = [
+        (
+            "other_heated_space",
+            actual.other_heated_space,
+            expected.other_heated_space,
+        ),
+        (
+            "other_multifamily_buffer_space",
+            actual.other_multifamily_buffer_space,
+            expected.other_multifamily_buffer_space,
+        ),
+        (
+            "other_non_freezing_space",
+            actual.other_non_freezing_space,
+            expected.other_non_freezing_space,
+        ),
+        (
+            "other_housing_unit",
+            actual.other_housing_unit,
+            expected.other_housing_unit,
+        ),
+    ];
+    for (name, actual, expected) in slots {
+        match (actual, expected) {
+            (Some(actual), Some(expected)) => {
+                assert_eq!(
+                    actual.dry_bulb_c.to_bits(),
+                    expected.dry_bulb_c.to_bits(),
+                    "{name} dry bulb bits differ"
+                );
+                assert_eq!(
+                    actual.wet_bulb_c.to_bits(),
+                    expected.wet_bulb_c.to_bits(),
+                    "{name} wet bulb bits differ"
+                );
+            }
+            (None, None) => {}
+            _ => panic!("{name} presence differs between the two runs"),
+        }
+    }
+}
+
 /// The resume equality of `resumed_run_equals_continuous_run` on the same
 /// building with a whole-building heat recovery ventilator, in cold weather
 /// where defrost derates the ventilator's recovery effectiveness. A step
@@ -953,12 +1288,12 @@ fn assert_resume_equals_continuous(
 ///
 /// The scenario: a boiler home runs past the fluid domain's first publish
 /// (the boiler reads the published payload from the next step on), then
-/// checkpoints. A freshly built dwelling's fluid slot has published nothing,
-/// so the resumed run's first step reads an absent payload: the restored
-/// marker must make that absence a warned, counted degradation, not a silent
-/// one. Restoring `false` in place of the decoded marker fails this test:
-/// the resumed run would treat every absence as a pre-publish one and stay
-/// silent forever.
+/// checkpoints. A restored dwelling's fluid slot has no checkpoint payload to
+/// publish, whether its target was fresh or had already stepped, so the resumed
+/// run's first step reads an absent payload: the restored marker must make that
+/// absence a warned, counted degradation, not a silent one. Restoring `false`
+/// in place of the decoded marker fails this test: the resumed run would treat
+/// every absence as a pre-publish one and stay silent forever.
 #[test]
 fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
     let bldg_dir = repo_root().join("tests/fixtures/resstock/2025.1/bldg0000002");
@@ -1033,27 +1368,35 @@ fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
     );
     let checkpoint = dwelling_a.save_checkpoint().expect("save checkpoint");
 
-    let mut resumed = Dwelling::from_config(config).expect("build resumed dwelling");
-    resumed
-        .load_checkpoint(checkpoint)
-        .expect("load checkpoint");
+    for target_steps in [0, 3] {
+        let mut resumed = Dwelling::from_config(config.clone()).expect("build resumed dwelling");
+        for _ in 0..target_steps {
+            resumed.step().expect("step restore target");
+        }
+        resumed
+            .load_checkpoint(checkpoint.clone())
+            .expect("load checkpoint");
+        assert!(
+            resumed.latest_env().domains.fluid.get().is_none(),
+            "a target that ran {target_steps} steps must not retain its later fluid payload"
+        );
 
-    // The first post-restore step: the fresh environment's fluid slot has
-    // published nothing, the restored marker is true, so the absence warns
-    // and counts.
-    resumed.step().expect("first post-restore step");
+        // The first post-restore step: the restored marker is true, so the
+        // absent fluid payload warns and counts.
+        resumed.step().expect("first post-restore step");
 
-    let warnings = resumed.take_warnings();
-    assert!(
-        warnings.len() == 1
-            && warnings[0]
-                .message
-                .contains("the fluid domain published no payload"),
-        "the resumed run must warn on the starved payload exactly once: {warnings:?}"
-    );
-    assert_eq!(
-        resumed.health().fluid_payload_absences,
-        1,
-        "the resumed run must count the starved payload in the run's health"
-    );
+        let warnings = resumed.take_warnings();
+        assert!(
+            warnings.len() == 1
+                && warnings[0]
+                    .message
+                    .contains("the fluid domain published no payload"),
+            "the resumed run must warn on the starved payload exactly once: {warnings:?}"
+        );
+        assert_eq!(
+            resumed.health().fluid_payload_absences,
+            1,
+            "the resumed run must count the starved payload in the run's health"
+        );
+    }
 }

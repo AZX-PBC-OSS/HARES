@@ -8,6 +8,9 @@ use hares_core::{COLLECTOR_AREA_PER_W, Dwelling, DwellingConfig, DwellingSetting
 use hares_equipment::pv::PvArraySpec;
 use hares_equipment::{EquipmentConfig, EquipmentRegistry, PvConfig};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use hares_physics::solar::{
+    SkyIrradiance, SunPosition, SurfaceOrientation, perez_tilted_irradiance,
+};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -31,6 +34,14 @@ time_res = 900
 /// so tests editing the document (the roof's azimuth, a system's tilt or
 /// capacity) never share a file and the system temp directory is left clean.
 fn base_pv_dwelling(name: &str, xml: &str) -> Result<Dwelling, hares_types::HaresError> {
+    base_pv_dwelling_with_config(name, xml, sim_config())
+}
+
+fn base_pv_dwelling_with_config(
+    name: &str,
+    xml: &str,
+    sim_config: hares_input::SimulationConfig,
+) -> Result<Dwelling, hares_types::HaresError> {
     let root = repo_root();
     let dir = tempfile::tempdir().expect("temp dir for the edited base-pv.xml");
     let path = dir.path().join(format!("{name}.xml"));
@@ -44,7 +55,7 @@ fn base_pv_dwelling(name: &str, xml: &str) -> Result<Dwelling, hares_types::Hare
             root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
-        settings: DwellingSettings::new(sim_config(), Some(json!({})), 1, None),
+        settings: DwellingSettings::new(sim_config, Some(json!({})), 1, None),
     })
 }
 
@@ -106,8 +117,18 @@ fn roof_attached_pv_at_orientation(
     tilt_deg: f64,
     azimuth_deg: f64,
 ) -> EquipmentConfig {
+    roof_attached_pv_named("PV #1", capacity_w, roof_id, tilt_deg, azimuth_deg)
+}
+
+fn roof_attached_pv_named(
+    name: &str,
+    capacity_w: f64,
+    roof_id: u32,
+    tilt_deg: f64,
+    azimuth_deg: f64,
+) -> EquipmentConfig {
     EquipmentConfig::from_typed(
-        "PV #1".to_string(),
+        name.to_string(),
         "PV".to_string(),
         PvConfig {
             equipment_id: None,
@@ -273,12 +294,29 @@ fn clearing_pv_releases_its_roof_coverage() {
         "the assembled arrays cover the roof"
     );
 
+    let removed_surface_ids: Vec<u32> = dwelling
+        .equipment()
+        .iter()
+        .flat_map(|equipment| equipment.pv_orientations())
+        .map(|orientation| orientation.surface_id)
+        .collect();
     dwelling.clear_equipment().expect("the roster clears");
 
     assert_eq!(
         dwelling.environment.pv_roof_coverage(roof.surface_id),
         None,
         "no panel remains, so the roof carries no shading"
+    );
+    dwelling.step().expect("the cleared dwelling steps");
+    assert_published_surfaces_match_registration(&dwelling);
+    assert!(
+        dwelling
+            .latest_env()
+            .weather
+            .solar_irradiance
+            .iter()
+            .all(|irr| !removed_surface_ids.contains(&irr.surface_id)),
+        "clearing the roster must remove every PV row from the published irradiance"
     );
 }
 
@@ -316,8 +354,12 @@ fn replacing_pv_uses_the_replacement_capacity() {
 /// follow the replacement rather than the evicted panel.
 #[test]
 fn replacing_pv_updates_geometry_when_surface_id_is_unchanged() {
+    let mut daylight_config = sim_config();
+    daylight_config.start_time = chrono::DateTime::parse_from_rfc3339("2023-06-01T12:00:00-07:00")
+        .expect("the daylight start parses");
     let mut dwelling =
-        base_pv_dwelling("replace-geometry", &base_pv_xml()).expect("the dwelling builds");
+        base_pv_dwelling_with_config("replace-geometry", &base_pv_xml(), daylight_config)
+            .expect("the dwelling builds");
     let roof = omni_roof(&dwelling);
     let old_orientation = dwelling
         .equipment()
@@ -355,6 +397,65 @@ fn replacing_pv_updates_geometry_when_surface_id_is_unchanged() {
         (geometry.tilt_deg, geometry.azimuth_deg),
         (new_orientation.tilt_deg, new_orientation.azimuth_deg),
         "the unchanged ID must not retain the evicted panel's geometry"
+    );
+
+    // Geometry read-back alone cannot catch a stale projection plan. A daylight
+    // step must publish the replacement's orientation, bit for bit, rather than
+    // the evicted panel's.
+    dwelling.step().expect("the replacement steps");
+    let state = dwelling.latest_env();
+    let weather = &state.weather;
+    let actual = weather
+        .solar_irradiance
+        .iter()
+        .find(|irr| irr.surface_id == new_orientation.surface_id)
+        .expect("the replacement's irradiance is published");
+    let sky = SkyIrradiance {
+        ghi: weather.ghi_w_m2,
+        dni: weather.dni_w_m2,
+        dhi: weather.dhi_w_m2,
+    };
+    let sun = SunPosition {
+        zenith_deg: (90.0 - weather.solar_altitude_deg).max(0.0),
+        azimuth_deg: weather.solar_azimuth_deg,
+        day_of_year: weather.day_of_year as u32,
+    };
+    let evaluate = |tilt_deg, azimuth_deg| {
+        perez_tilted_irradiance(
+            new_orientation.surface_id,
+            sky,
+            sun,
+            SurfaceOrientation {
+                tilt_deg,
+                azimuth_deg,
+            },
+            weather.ground_albedo,
+            dwelling.environment.weather_meta().elevation_m,
+        )
+    };
+    let expected = evaluate(new_orientation.tilt_deg, new_orientation.azimuth_deg);
+    let superseded = evaluate(old_orientation.tilt_deg, old_orientation.azimuth_deg);
+    assert!(
+        expected.direct_w_m2 > 0.0,
+        "the comparison needs direct sun"
+    );
+    assert_ne!(
+        expected.direct_w_m2.to_bits(),
+        superseded.direct_w_m2.to_bits(),
+        "the two orientations must be distinguishable in this fixture"
+    );
+    assert_eq!(actual.direct_w_m2.to_bits(), expected.direct_w_m2.to_bits());
+    assert_eq!(
+        actual.diffuse_w_m2.to_bits(),
+        expected.diffuse_w_m2.to_bits()
+    );
+    assert_eq!(
+        actual.reflected_w_m2.to_bits(),
+        expected.reflected_w_m2.to_bits()
+    );
+    assert_eq!(
+        actual.angle_of_incidence_rad.to_bits(),
+        expected.angle_of_incidence_rad.to_bits()
     );
 }
 
@@ -763,5 +864,91 @@ fn multi_array_pv_reconciles_roof_coverage_on_add_and_remove() {
         dwelling.environment.pv_roof_coverage(roof.surface_id),
         Some(before),
         "removing the multi-array PV must release exactly its roof shading"
+    );
+}
+
+/// The published per-surface irradiance mirrors the registered surfaces, in
+/// registration order: every roster change rebuilds the on-the-fly projection
+/// plan, so a step never publishes a surface the roster no longer implies.
+fn assert_published_surfaces_match_registration(dwelling: &Dwelling) {
+    let registered: Vec<u32> = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .map(|surface| surface.surface_id)
+        .collect();
+    let published: Vec<u32> = dwelling
+        .latest_env()
+        .weather
+        .solar_irradiance
+        .iter()
+        .map(|irr| irr.surface_id)
+        .collect();
+    assert_eq!(
+        published, registered,
+        "the published irradiance must mirror the registered surfaces, in order"
+    );
+}
+
+/// A panel that joins publishes its own orientation surface on the next step,
+/// and a panel that leaves takes its surface with it: the projection plan
+/// follows the live roster through `add_equipment` and `remove_equipment`.
+#[test]
+fn published_irradiance_follows_the_live_pv_roster() {
+    let mut dwelling =
+        base_pv_dwelling("roster-irradiance", &base_pv_xml()).expect("the dwelling builds");
+    let roof = omni_roof(&dwelling);
+    let config = roof_attached_pv_named("PV Added", 1000.0, roof.surface_id, 45.0, 90.0);
+    let added_surface_id = config
+        .require_typed::<PvConfig>("PV")
+        .and_then(|typed| typed.array_orientations("PV Added"))
+        .expect("the added orientation resolves")[0]
+        .surface_id;
+    let mut pv = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the added PV");
+    // The panel's initialization reads its orientation surface, which the
+    // roster change itself registers: seed the live environment with a
+    // placeholder, as the replace path does.
+    let mut init_env = dwelling.latest_env().clone();
+    init_env
+        .weather
+        .solar_irradiance
+        .push(hares_types::SurfaceIrradiance {
+            surface_id: added_surface_id,
+            direct_w_m2: 0.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        });
+    pv.init(&config, &init_env)
+        .expect("the added PV initializes against the live environment");
+
+    dwelling.add_equipment(pv).expect("the added PV joins");
+    dwelling.step().expect("the dwelling steps");
+    assert_published_surfaces_match_registration(&dwelling);
+    assert!(
+        dwelling
+            .latest_env()
+            .weather
+            .solar_irradiance
+            .iter()
+            .any(|irr| irr.surface_id == added_surface_id),
+        "the added panel's orientation surface {added_surface_id} must be published"
+    );
+
+    dwelling
+        .remove_equipment("PV Added")
+        .expect("the added PV leaves");
+    dwelling.step().expect("the dwelling steps");
+    assert_published_surfaces_match_registration(&dwelling);
+    assert!(
+        dwelling
+            .latest_env()
+            .weather
+            .solar_irradiance
+            .iter()
+            .all(|irr| irr.surface_id != added_surface_id),
+        "the departed panel's orientation surface {added_surface_id} must leave the published irradiance"
     );
 }

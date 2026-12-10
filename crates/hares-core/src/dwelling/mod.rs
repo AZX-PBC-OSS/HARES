@@ -86,8 +86,8 @@ use hares_types::{
     ALL_FUEL_TYPES, BmsMode, ChargingStrategy, ControlSignal, DomainSolver, ElectricalSummary,
     EndUse, EnvironmentState, EquipmentId, ExecutionStage, GridState, HaresError, HealthEvent,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
-    ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap, ZoneRole, telemetry_keys as tk,
-    validate_core_contract,
+    ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap, ZoneRole, ZoneState,
+    telemetry_keys as tk, validate_core_contract,
 };
 use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
 #[cfg(test)]
@@ -1387,6 +1387,11 @@ pub struct Dwelling {
     tariff_evaluator: Option<TariffEvaluator>,
     billing_summaries: Vec<BillingPeriodSummary>,
     prior_electrical_summary: ElectricalSummary,
+    /// The zone vector published by assembly before the first solver step.
+    /// A no-warm-up step-0 checkpoint needs this exact vector: the thermal
+    /// snapshot intentionally steady-state initialises unconditioned zones,
+    /// which is not the same pre-step environment.
+    initial_environment_zones: Vec<ZoneState>,
     latest_env: EnvironmentState,
     /// The finished run's result, `Some` from the first `finish()` on:
     /// every later `finish()` returns the same Arc, and a step past it is
@@ -2251,7 +2256,6 @@ fn assemble_from_blueprint_with_seed(
             weather_year: config.sim_config.weather_year,
             grid: config.sim_config.grid,
         },
-        Some(&bp.per_surface_irradiance),
     )
     .map_err(|err| HaresError::Io(format!("environment initialization failed: {err}")))?;
 
@@ -3104,6 +3108,7 @@ fn assemble_from_blueprint_with_seed(
         tariff_evaluator: None,
         billing_summaries: Vec::new(),
         prior_electrical_summary: ElectricalSummary::default(),
+        initial_environment_zones: initial_env.zones.clone(),
         latest_env: initial_env,
         run_result: None,
         tariff_record: None,
