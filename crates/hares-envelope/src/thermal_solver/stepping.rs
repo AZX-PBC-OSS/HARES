@@ -20,6 +20,7 @@ use hares_types::{
 };
 use nalgebra::DVector;
 
+use super::ActiveModelToken;
 use super::ThermalSolver;
 use super::config::{FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
 #[cfg(any(test, debug_assertions))]
@@ -456,6 +457,11 @@ impl ThermalSolver {
             };
             model.fill_shared_prefix(&self.x, &self.last_u, &mut self.solve_scratch);
             self.shared_prefix_valid = true;
+            // The fill computed `N·x` from the current `x` and active model:
+            // the same step's integrate phase may reuse it (the token guards a
+            // model switch) until the post-step swap changes `x`.
+            self.n_x_valid = true;
+            self.n_x_model = ActiveModelToken(self.active_flow_model);
             #[cfg(test)]
             {
                 self.shared_prefix_fills += 1;
@@ -827,9 +833,11 @@ impl ThermalSolver {
         env: &EnvironmentState,
         out: &mut DomainUpdate,
     ) -> Result<(), HaresError> {
-        // x (swapped below) and last_u (rebuilt here) change on this path:
-        // any shared ideal-capacity prefix is stale.
-        self.invalidate_shared_prefix();
+        // last_u (rebuilt here) changes on this path, so the u-dependent
+        // ideal-capacity prefix is stale. `x` does not change until the swap
+        // below, so the cached `N·x` survives into the step and balance; the
+        // step's token check guards a model switch from `build_input_vector`.
+        self.invalidate_solve_prefix();
 
         let (u, latent_by_zone) = self.build_input_vector(ports, env, false)?;
 
@@ -857,27 +865,51 @@ impl ThermalSolver {
             self.non_hvac_zone_input_w.insert(acc.zone, non_hvac_w);
         }
 
+        // The step's state product `N·x`, shared with the balance
+        // decomposition below. An ideal-capacity solve for this step may have
+        // filled it from this `x`; reuse it when the active model variant is
+        // unchanged (the token guards a schedule-driven switch), otherwise
+        // refill once.
+        let step_model_token = ActiveModelToken(self.active_flow_model);
+        if !(self.n_x_valid && self.n_x_model == step_model_token) {
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            model.fill_n_x(&self.x, &mut self.solve_scratch);
+            self.n_x_valid = true;
+            self.n_x_model = step_model_token;
+            #[cfg(test)]
+            {
+                self.step_n_x_fills += 1;
+            }
+        }
+
         if !self.coupling_buf.is_empty() {
             let model = match self.active_flow_model {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
                 None => &self.model,
             };
-            model.step_with_identity_coupling_into_scratch(
+            model.step_with_identity_coupling_from_nx_into_scratch(
                 &self.x,
+                self.solve_scratch.n_x(),
                 &u,
                 &mut self.rhs_buf,
                 &self.coupling_buf,
-                &mut self.d_agg_buf,
+                &mut self.balance_d_agg,
             );
         } else {
             let model = match self.active_flow_model {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
                 None => &self.model,
             };
-            model.step_into(&self.x, &u, &mut self.rhs_buf);
+            model.step_from_nx_into(self.solve_scratch.n_x(), &u, &mut self.rhs_buf);
         }
 
         std::mem::swap(&mut self.x, &mut self.rhs_buf);
+        // `self.x` is now the next state: the cached `N·x` describes the
+        // previous one and must not be reused by the next step.
+        self.invalidate_n_x();
 
         // Zero-allocation output: y_next = C·x + D·u into the persistent
         // `y_buf`, with `du_buf` holding the D·u half. The buffer is swapped
@@ -1164,17 +1196,17 @@ impl ThermalSolver {
             self.thermal_balance_q_loss = 0.0;
             let n_states = self.x.len();
             let dt_s = self.dt_s;
-            let x_zero = &self.balance_x_zero;
-            let u_zero = &self.balance_u_zero;
 
             if self.coupling_buf.is_empty() {
-                // Uncoupled step: external = B_d·u, internal = (A_d−I)·x_prev
+                // Uncoupled step: external = B_d·u, internal = (A_d−I)·x_prev.
+                // The zero-state input product reuses the model's precomputed
+                // `N·0`; the state product reuses the step's `N·x`.
                 let b_d_u = &mut self.balance_buf_a;
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                model.step_into(x_zero, &u, b_d_u);
+                model.step_u_only_into(&u, b_d_u);
 
                 let mut external_w = 0.0_f64;
                 for &(idx, c_j_k) in &self.balance_node_terms {
@@ -1188,7 +1220,7 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                model.step_into(&self.rhs_buf, u_zero, a_d_x);
+                model.step_from_nx_u_zero_into(self.solve_scratch.n_x(), a_d_x);
                 let mut internal_w = 0.0_f64;
                 for &(idx, c_j_k) in &self.balance_node_terms {
                     internal_w += c_j_k * (a_d_x[idx] - self.rhs_buf[idx]) / dt_s;
@@ -1217,33 +1249,21 @@ impl ThermalSolver {
                     None => &self.model,
                 };
 
-                // Aggregate diagonal damping per state index before dividing.
-                //
-                // Multiple coupling entries for the same state must be summed
-                // before the implicit division so the semi-implicit scheme
-                // gives `rhs[i] / (1 + Σ d_j)` rather than the buggy
-                // `rhs[i] / Π(1 + d_j)`. See `state_space.rs` for the same
-                // fix on the step and scalar-solve paths.
-                //
-                // `balance_d_agg` is pre-allocated and reused each call.
-                let d_agg = &mut self.balance_d_agg;
-                d_agg[..n_states].fill(0.0);
-                for &(idx, d, _) in &self.coupling_buf {
-                    if idx < n_states {
-                        d_agg[idx] += d;
-                    }
-                }
+                // The step already aggregated `balance_d_agg` from the same
+                // `coupling_buf` (see `apply_identity_coupling_divide`); the
+                // three balance terms divide by the same per-state damping.
+                let d_agg = &self.balance_d_agg;
 
-                // h  = coupled_step(0, 0)
-                model.build_coupled_rhs(x_zero, u_zero, h, &self.coupling_buf);
+                // h  = coupled_step(0, 0): reuses the precomputed N·0 and B·0.
+                model.build_coupled_rhs_zero(h, &self.coupling_buf);
                 for i in 0..n_states {
                     if d_agg[i] != 0.0 {
                         h[i] /= 1.0 + d_agg[i];
                     }
                 }
 
-                // g_u = coupled_step(0, u) − h
-                model.build_coupled_rhs(x_zero, &u, g_u, &self.coupling_buf);
+                // g_u = coupled_step(0, u) − h: reuses N·0, computes B·u.
+                model.build_coupled_rhs_u_only(&u, g_u, &self.coupling_buf);
                 for i in 0..n_states {
                     if d_agg[i] != 0.0 {
                         g_u[i] /= 1.0 + d_agg[i];
@@ -1253,8 +1273,14 @@ impl ThermalSolver {
                     g_u[i] -= h[i];
                 }
 
-                // f_minus_i_x = coupled_step(x_prev, 0) − h − x_prev
-                model.build_coupled_rhs(&self.rhs_buf, u_zero, f_minus_i_x, &self.coupling_buf);
+                // f_minus_i_x = coupled_step(x_prev, 0) − h − x_prev: reuses
+                // the step's N·x and the precomputed B·0.
+                model.build_coupled_rhs_from_nx_u_zero(
+                    &self.rhs_buf,
+                    self.solve_scratch.n_x(),
+                    f_minus_i_x,
+                    &self.coupling_buf,
+                );
                 for i in 0..n_states {
                     if d_agg[i] != 0.0 {
                         f_minus_i_x[i] /= 1.0 + d_agg[i];
@@ -1327,19 +1353,14 @@ impl ThermalSolver {
                     None => &self.model,
                 };
                 if self.coupling_buf.is_empty() {
-                    model.step_into(&self.balance_x_zero, &u_port, &mut b_d_port);
+                    model.step_u_only_into(&u_port, &mut b_d_port);
                 } else {
                     // The port-only response through the same coupled
                     // operator the step applies: `(I + D)⁻¹·B_d·u`, the
                     // `u`-dependent half of the balance block's `g_u`. The
                     // affine term `h` is `u`-independent and is subtracted
                     // so only the ports' share remains.
-                    model.build_coupled_rhs(
-                        &self.balance_x_zero,
-                        &u_port,
-                        &mut b_d_port,
-                        &self.coupling_buf,
-                    );
+                    model.build_coupled_rhs_u_only(&u_port, &mut b_d_port, &self.coupling_buf);
                     for i in 0..b_d_port.len() {
                         let d = self.balance_d_agg[i];
                         if d != 0.0 {

@@ -69,6 +69,13 @@ use solar::resnet_is_winter;
 
 const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 
+/// Names the flow-model variant a cached `N·x` product was computed against.
+/// [`ThermalSolver::model_for_step`] selects a variant by this same index, so
+/// a product cached under one variant can never be consumed under another: a
+/// model switch that leaves `x` unchanged still invalidates the reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveModelToken(Option<usize>);
+
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -106,10 +113,27 @@ pub struct ThermalSolver {
     /// validity window is exactly "same x and u as when the prefix was
     /// filled".
     shared_prefix_valid: bool,
+    /// Whether `solve_scratch.n_x` holds `N·x` for the current `x` and the
+    /// model named by `n_x_model`. Unlike the full solve prefix, `N·x` does
+    /// not depend on `u`, so the ideal solve's fill survives into the same
+    /// step's integrate phase when neither `x` nor the model changed; the
+    /// post-step swap and `restore_state` clear it. The step and balance
+    /// decomposition share one fill through it.
+    n_x_valid: bool,
+    /// The model variant `solve_scratch.n_x` was computed against. Only a
+    /// matching [`ActiveModelToken`] may consume the cached product.
+    n_x_model: ActiveModelToken,
     /// Test-visible instrumentation for `shared_terms_computed_once_per_step`:
     /// number of shared-prefix fills in `solve_ideal_capacity_for_target`.
     #[cfg(test)]
     shared_prefix_fills: usize,
+    /// Test-visible instrumentation: number of `N·x` fills in the step, i.e.
+    /// reuses missed because the ideal solve did not run, the model token
+    /// changed, or `x` was restored. Read by
+    /// `production_step_matches_dense_path_bit_for_bit` and
+    /// `step_refills_n_x_when_the_flow_model_switches`.
+    #[cfg(test)]
+    step_n_x_fills: usize,
     /// Test-visible instrumentation: number of target-dependent tails run by
     /// `solve_ideal_capacity_for_target` (one per call that reaches the solve).
     #[cfg(test)]
@@ -252,10 +276,6 @@ pub struct ThermalSolver {
     zone_temps_buf: Vec<(ZoneId, f64)>,
     latent_pairs_buf: Vec<(ZoneId, f64)>,
     custom_payload_buf: Vec<f64>,
-    /// Pre-allocated aggregation buffer for the semi-implicit coupling diagonal
-    /// damping in `step_with_identity_coupling_into_scratch`. Sized to
-    /// `state_dim` at construction, avoiding per-timestep heap allocation.
-    d_agg_buf: Vec<f64>,
     /// Per-surface linearised exterior LWR coupling data for semi-implicit
     /// integration: `(state_idx, input_idx, h_rad_w_k, t_eff_c)`.
     ///
@@ -315,12 +335,10 @@ pub struct ThermalSolver {
     /// identity-M coupled balance decomposition. Holds `Σ d_j` for all
     /// coupling entries sharing a state index, so the semi-implicit solve
     /// applies `rhs[i] / (1 + Σ d_j)` rather than the buggy sequential
-    /// `rhs[i] / Π(1 + d_j)`. Kept zeroed and refilled each invocation.
+    /// `rhs[i] / Π(1 + d_j)`. The coupled step fills it from the step's
+    /// coupling list; the balance decomposition and the port receipt reuse
+    /// the same per-state damping.
     balance_d_agg: Vec<f64>,
-    /// Zero vector for the input dimension (avoids per-step allocation).
-    balance_u_zero: DVector<f64>,
-    /// Zero vector for the state dimension (avoids per-step allocation).
-    balance_x_zero: DVector<f64>,
     /// The network solve's receipt of the thermal ports' delivery, in W,
     /// from the most recent `integrate`: the port-only input vector's
     /// capacitance-weighted account through the operator the step actually
@@ -1586,8 +1604,12 @@ impl ThermalSolver {
             du_buf,
             solve_scratch,
             shared_prefix_valid: false,
+            n_x_valid: false,
+            n_x_model: ActiveModelToken(None),
             #[cfg(test)]
             shared_prefix_fills: 0,
+            #[cfg(test)]
+            step_n_x_fills: 0,
             #[cfg(test)]
             solve_tail_calls: 0,
             coupling_buf,
@@ -1697,7 +1719,6 @@ impl ThermalSolver {
             zone_temps_buf,
             latent_pairs_buf: Vec::with_capacity(n_zones_for_latent),
             custom_payload_buf: Vec::with_capacity(n_zones_for_latent * 5),
-            d_agg_buf: vec![0.0f64; n_states],
             lwr_coupling_buf: Vec::with_capacity(n_ext_surfaces),
             full_system_stored_energy_w: 0.0,
             thermal_balance_q_gains: Vec::with_capacity(n_zones_for_latent.max(1)),
@@ -1706,8 +1727,6 @@ impl ThermalSolver {
             balance_buf_b: DVector::<f64>::zeros(n_states),
             balance_buf_c: DVector::<f64>::zeros(n_states),
             balance_d_agg: vec![0.0f64; n_states],
-            balance_u_zero: DVector::<f64>::zeros(n_inputs),
-            balance_x_zero: DVector::<f64>::zeros(n_states),
             #[cfg(any(test, debug_assertions))]
             port_receipt_w: 0.0,
             #[cfg(any(test, debug_assertions))]
@@ -1815,13 +1834,29 @@ impl ThermalSolver {
 
     /// Clears the shared ideal-capacity solve prefix: the caller is about to
     /// change (or has changed) the step's `x` or `last_u` that the prefix was
-    /// computed from, so a cached prefix would be stale. Called by every
-    /// mutation path of `x`/`last_u` (`prepare_inputs_inner`,
-    /// `integrate_inner`, `restore_state`), which makes the prefix's
-    /// validity window exactly "same x and u as when the prefix was filled".
+    /// computed from, so a cached prefix would be stale. The cached `N·x` is
+    /// cleared with it because it depends on `x`; callers that only change
+    /// `u` use [`Self::invalidate_solve_prefix`] to keep the `N·x` reuse.
     #[inline]
     fn invalidate_shared_prefix(&mut self) {
         self.shared_prefix_valid = false;
+        self.n_x_valid = false;
+    }
+
+    /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
+    /// cached `N·x`. The `integrate` phase rebuilds `u` but not `x`, so its
+    /// `N·x` survives into the step and balance; the token check in the step
+    /// guards a model switch.
+    #[inline]
+    fn invalidate_solve_prefix(&mut self) {
+        self.shared_prefix_valid = false;
+    }
+
+    /// Clears the cached `N·x` after the step's state swap: the next step's
+    /// `x` differs, so the product is stale.
+    #[inline]
+    fn invalidate_n_x(&mut self) {
+        self.n_x_valid = false;
     }
 
     /// Assembles the full input vector from outdoor, solar, LWR, and port
@@ -9814,6 +9849,315 @@ mod tests {
             );
             assert_eq!(solver.solve_tail_calls, 1);
         }
+    }
+
+    /// Asserts two state vectors are equal bit for bit.
+    fn assert_state_bits_equal(actual: &DVector<f64>, expected: &DVector<f64>, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        for i in 0..actual.len() {
+            assert_eq!(
+                actual[i].to_bits(),
+                expected[i].to_bits(),
+                "{label}: state {i} differs: production={} ({:#018x}) dense={} ({:#018x})",
+                actual[i],
+                actual[i].to_bits(),
+                expected[i],
+                expected[i].to_bits()
+            );
+        }
+    }
+
+    /// Recomputes a step's next state through the original dense
+    /// `step_with_identity_coupling_into_scratch` path (which computes `N·x`
+    /// fresh and, with no couplings, is `step_into`), from the solver's
+    /// post-step `rhs_buf` (the pre-step state), `last_u` and `last_coupling`,
+    /// on the model the step actually used.
+    fn dense_step_reference(solver: &ThermalSolver) -> DVector<f64> {
+        let model = solver.model_for_step();
+        let n = model.state_dim();
+        let mut buf = DVector::zeros(n);
+        let mut d_agg = vec![0.0f64; n];
+        model.step_with_identity_coupling_into_scratch(
+            &solver.rhs_buf,
+            &solver.last_u,
+            &mut buf,
+            &solver.last_coupling,
+            &mut d_agg,
+        );
+        buf
+    }
+
+    /// The production step reuses the ideal-capacity solve's `N·x` and the
+    /// construction-time zero products; the resulting state must be bitwise
+    /// the dense `build_coupled_rhs`/`step_into` path's. Covers coupled and
+    /// uncoupled steps, with and without an ideal solve, and after a
+    /// `restore_state`.
+    #[test]
+    fn production_step_matches_dense_path_bit_for_bit() {
+        let env = env_for_temp(20.0, -10.0);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        for (scenario, coupled) in [("uncoupled", false), ("coupled (infiltration)", true)] {
+            let mut solver = if coupled {
+                solver_with_infiltration(&env, InfiltrationMethod::Ach { ach: 0.5 })
+            } else {
+                one_zone_solver(&env)
+            };
+
+            // With an ideal solve: the step reuses the solve's `N·x`, so it
+            // refills nothing.
+            solver.prepare_inputs(&ports, &env).unwrap();
+            let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+            solver.step_n_x_fills = 0;
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            assert_state_bits_equal(
+                &solver.x,
+                &dense_step_reference(&solver),
+                &format!("{scenario}: step after ideal solve"),
+            );
+            assert_eq!(
+                solver.step_n_x_fills, 0,
+                "{scenario}: the step must reuse the ideal solve's N·x"
+            );
+
+            // Without an ideal solve: the step fills `N·x` exactly once.
+            solver.prepare_inputs(&ports, &env).unwrap();
+            solver.step_n_x_fills = 0;
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            assert_state_bits_equal(
+                &solver.x,
+                &dense_step_reference(&solver),
+                &format!("{scenario}: step without ideal solve"),
+            );
+            assert_eq!(
+                solver.step_n_x_fills, 1,
+                "{scenario}: the step must fill N·x exactly once when no ideal solve ran"
+            );
+
+            // Restore over a valid cache for a different state, then integrate
+            // directly: no prepare call may mask restore's invalidation.
+            let snapshot = solver.snapshot_state();
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            solver.prepare_inputs(&ports, &env).unwrap();
+            let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+            assert!(solver.n_x_valid);
+            solver.restore_state(&snapshot).unwrap();
+            solver.step_n_x_fills = 0;
+            solver.integrate(&ports, &env, &mut out).unwrap();
+            assert_state_bits_equal(
+                &solver.x,
+                &dense_step_reference(&solver),
+                &format!("{scenario}: direct step after restore_state"),
+            );
+            assert_eq!(
+                solver.step_n_x_fills, 1,
+                "{scenario}: restore_state must invalidate the cached N·x"
+            );
+        }
+    }
+
+    /// Recomputes the public balance terms and port receipt through the
+    /// original dense operations from the completed step's saved inputs.
+    fn assert_balance_and_receipt_match_dense(solver: &ThermalSolver, label: &str) {
+        let model = solver.model_for_step();
+        let n = model.state_dim();
+        let x_zero = DVector::zeros(n);
+        let u_zero = DVector::zeros(model.input_dim());
+        let x_prev = &solver.rhs_buf;
+        let u = &solver.last_u;
+        let couplings = &solver.last_coupling;
+        let mut expected_gains = Vec::new();
+        let mut h = DVector::zeros(n);
+        let mut d_agg = vec![0.0; n];
+
+        let expected_loss = if couplings.is_empty() {
+            let mut b_d_u = DVector::zeros(n);
+            model.step_into(&x_zero, u, &mut b_d_u);
+            let mut external_w = 0.0;
+            for &(idx, capacitance) in &solver.balance_node_terms {
+                external_w += capacitance * b_d_u[idx] / solver.dt_s;
+            }
+            expected_gains.push(external_w);
+
+            let mut a_d_x = DVector::zeros(n);
+            model.step_into(x_prev, &u_zero, &mut a_d_x);
+            let mut internal_w = 0.0;
+            for &(idx, capacitance) in &solver.balance_node_terms {
+                internal_w += capacitance * (a_d_x[idx] - x_prev[idx]) / solver.dt_s;
+            }
+            -internal_w
+        } else {
+            for &(idx, d, _) in couplings {
+                d_agg[idx] += d;
+            }
+            model.build_coupled_rhs(&x_zero, &u_zero, &mut h, couplings);
+            let mut g_u = DVector::zeros(n);
+            model.build_coupled_rhs(&x_zero, u, &mut g_u, couplings);
+            let mut f_minus_i_x = DVector::zeros(n);
+            model.build_coupled_rhs(x_prev, &u_zero, &mut f_minus_i_x, couplings);
+            for i in 0..n {
+                if d_agg[i] != 0.0 {
+                    h[i] /= 1.0 + d_agg[i];
+                    g_u[i] /= 1.0 + d_agg[i];
+                    f_minus_i_x[i] /= 1.0 + d_agg[i];
+                }
+                g_u[i] -= h[i];
+                f_minus_i_x[i] = f_minus_i_x[i] - h[i] - x_prev[i];
+            }
+
+            let mut external_w = 0.0;
+            let mut internal_w = 0.0;
+            let mut affine_w = 0.0;
+            for &(idx, capacitance) in &solver.balance_node_terms {
+                external_w += capacitance * g_u[idx] / solver.dt_s;
+                internal_w += capacitance * f_minus_i_x[idx] / solver.dt_s;
+                affine_w += capacitance * h[idx] / solver.dt_s;
+            }
+            expected_gains.push(external_w);
+            expected_gains.push(affine_w);
+            -internal_w
+        };
+
+        let (actual_gains, _, actual_loss) = solver.thermal_balance_terms();
+        assert_eq!(actual_gains.len(), expected_gains.len(), "{label}");
+        for (i, (&actual, &expected)) in actual_gains.iter().zip(&expected_gains).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{label}: gain {i}");
+        }
+        assert_eq!(
+            actual_loss.to_bits(),
+            expected_loss.to_bits(),
+            "{label}: loss"
+        );
+
+        let u_port = &solver.port_receipt_u_buf;
+        let mut port_response = DVector::zeros(n);
+        if couplings.is_empty() {
+            model.step_into(&x_zero, u_port, &mut port_response);
+        } else {
+            model.build_coupled_rhs(&x_zero, u_port, &mut port_response, couplings);
+            for i in 0..n {
+                if d_agg[i] != 0.0 {
+                    port_response[i] /= 1.0 + d_agg[i];
+                }
+                port_response[i] -= h[i];
+            }
+        }
+        let mut expected_receipt = 0.0;
+        for &(idx, capacitance) in &solver.balance_node_terms {
+            expected_receipt += capacitance * port_response[idx] / solver.dt_s;
+        }
+        assert_eq!(
+            solver.port_receipt_w().to_bits(),
+            expected_receipt.to_bits(),
+            "{label}: port receipt"
+        );
+        // These fixtures have no windows or short-wave port input, so the
+        // explained gap is exactly the port total less the network receipt.
+        let expected_gap = u_port.iter().sum::<f64>() - expected_receipt;
+        assert_eq!(
+            solver.port_receipt_gap_w().to_bits(),
+            expected_gap.to_bits(),
+            "{label}: port receipt gap"
+        );
+    }
+
+    /// The optimized balance decomposition and port receipt must reproduce the
+    /// original dense products bit for bit, not merely close within a tolerance.
+    /// Nonzero node capacitance and port delivery make every term observable.
+    #[test]
+    fn production_balance_and_port_receipt_match_dense_path_bit_for_bit() {
+        let env = env_for_temp(20.0, -10.0);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        ports.thermal[0].sensible_gain_w = 250.0;
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        for coupled in [false, true] {
+            for with_ideal_solve in [false, true] {
+                let mut solver = if coupled {
+                    solver_with_infiltration(&env, InfiltrationMethod::Ach { ach: 0.5 })
+                } else {
+                    one_zone_solver(&env)
+                };
+                solver
+                    .wiring
+                    .node_capacitances
+                    .insert(crate::NodeId(0), 50_000.0);
+                solver.wiring.node_index.insert(crate::NodeId(0), 0);
+                solver.balance_node_terms.push((0, 50_000.0));
+
+                solver.prepare_inputs(&ports, &env).unwrap();
+                if with_ideal_solve {
+                    let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+                }
+                solver.integrate(&ports, &env, &mut out).unwrap();
+                assert_eq!(
+                    !solver.last_coupling.is_empty(),
+                    coupled,
+                    "the fixture must select its intended coupling path"
+                );
+                assert_balance_and_receipt_match_dense(
+                    &solver,
+                    &format!("coupled={coupled}, ideal_solve={with_ideal_solve}"),
+                );
+            }
+        }
+    }
+
+    /// A flow-model switch between the ideal solve and the step invalidates
+    /// the cached `N·x`: the step must refill against the step's model and
+    /// produce that model's dense result, never the prepare model's product.
+    #[test]
+    fn step_refills_n_x_when_the_flow_model_switches() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env_flow = env_for_temp(30.0, 10.0);
+        env_flow.domains.schedule.payload_mut().push(flow_m3_s);
+        let mut env_off = env_for_temp(30.0, 10.0);
+        env_off.domains.schedule.payload_mut().push(0.0);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        ports.thermal[0].sensible_gain_w = 250.0;
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        let mut solver = flow_variant_solver(&env_flow, &[flow_m3_s]);
+        solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+        solver.wiring.node_capacitances =
+            HashMap::from([(crate::NodeId(0), 129_262.0), (crate::NodeId(1), 1.0e6)]);
+        solver.wiring.node_index = HashMap::from([(crate::NodeId(0), 0), (crate::NodeId(1), 1)]);
+        solver.balance_node_terms = vec![(0, 129_262.0), (1, 1.0e6)];
+        solver.x[0] = 30.0;
+        solver.x[1] = 30.0;
+
+        // Prepare selects the fan-on variant and the ideal solve caches its
+        // `N·x`; the integrate phase's zero schedule selects the base model.
+        solver.prepare_inputs(&ports, &env_flow).unwrap();
+        assert_eq!(solver.active_flow_model, Some(0));
+        let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 25.0);
+        solver.step_n_x_fills = 0;
+        solver.integrate(&ports, &env_off, &mut out).unwrap();
+        assert_eq!(solver.active_flow_model, None);
+        assert!(
+            !solver.last_coupling.is_empty(),
+            "the base-model step must exercise the coupled balance path"
+        );
+        assert_eq!(
+            solver.step_n_x_fills, 1,
+            "a flow-model switch must invalidate the cached N·x and force a refill"
+        );
+        assert_state_bits_equal(
+            &solver.x,
+            &dense_step_reference(&solver),
+            "flow-model switch: base-model step",
+        );
+        assert_balance_and_receipt_match_dense(&solver, "flow-model switch");
     }
 
     /// A solver shaped like the standing step bench, at test scale: one
