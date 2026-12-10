@@ -15542,6 +15542,49 @@ occupancy = 0.0
         restoring.step().expect("the run steps on");
     }
 
+    /// A metrics section whose end-use key set does not match the run's is
+    /// refused before anything changes: the plan, resolution and ring can
+    /// all agree while a hand-edited map lost or gained an end use, and a
+    /// restore that reached the accumulator would have applied the
+    /// checkpoint's physics, clock and RNG already.
+    #[test]
+    fn restore_with_mismatched_end_use_keys_changes_nothing() {
+        let mut source = cz4a_with_metrics_chunk(true, 900, 4);
+        for _ in 0..3 {
+            source.step().expect("step");
+        }
+        let mut checkpoint = source.save_checkpoint().expect("checkpoint");
+        checkpoint
+            .metrics
+            .as_mut()
+            .expect("the section is present")
+            .accumulators
+            .energy_by_end_use
+            .insert("ghost".to_string(), 0.0);
+
+        let mut restoring = cz4a_with_metrics_chunk(true, 900, 4);
+        restoring.step().expect("step");
+        let state_before = restoring
+            .save_checkpoint()
+            .expect("the pre-restore state saves");
+
+        let err = restoring
+            .load_checkpoint(checkpoint)
+            .expect_err("the end-use key set refuses the restore");
+        assert!(
+            err.to_string().contains("end use"),
+            "the refusal names the end-use key set: {err}"
+        );
+        assert_eq!(
+            restoring
+                .save_checkpoint()
+                .expect("the refused state saves"),
+            state_before,
+            "the refused restore leaves the complete checkpointed dwelling state unchanged"
+        );
+        restoring.step().expect("the run steps on");
+    }
+
     /// A report section whose batch count disagrees with its rows' flushed
     /// shape is refused before anything changes, like the section's other
     /// fit refusals: a restore that reached the recorder would already

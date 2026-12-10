@@ -237,11 +237,11 @@ impl Dwelling {
         // own tariff as assembly does.
         self.tariff_evaluator = tariff_evaluator;
         self.billing_summaries = billing_summaries;
-        // The metrics accumulator's state restores exactly: the fresh
-        // calculator this run built keeps its own plan and config, and the
-        // checkpoint's accumulators overwrite its (zeroed) state, so the
-        // resumed run's finish() is the continuous run's. The plan was
-        // validated equal before anything changed.
+        // The metrics accumulator's state restores exactly: the calculator
+        // keeps its own plan and config, and the checkpoint's accumulators
+        // replace its current state, so the resumed run's finish() is the
+        // continuous run's. The whole metrics
+        // section was validated before anything changed.
         if let (Some(calculator), Some(snapshot)) =
             (self.metrics_calculator.as_mut(), cp.metrics.as_ref())
         {
@@ -442,7 +442,7 @@ impl Dwelling {
 
     /// The run-surface sections' validation, before anything changes: the
     /// reports' destinations and names, the row streams' fit, the metrics
-    /// section's presence and plan, and the billing summaries' presence
+    /// section's presence and fit, and the billing summaries' presence
     /// against the tariff section.
     ///
     /// Returns the decoded tariff snapshot (the evaluator rebuild reuses
@@ -489,37 +489,15 @@ impl Dwelling {
             })?;
         }
         // The metrics section's presence must match the request, and its
-        // plan must resolve the same slots the fresh calculator's does;
-        // its time resolution must be this run's (the plan is
-        // resolution-free and two resolutions can size the rolling
-        // peak's ring identically, so the resolution itself is the
-        // gate), and the ring must be the resolution's (the corrupted
-        // section the resolution gate cannot see).
+        // plan, time resolution, rolling peak ring and end-use key sets
+        // must fit this run's calculator. The calculator owns that whole
+        // check, so this pre-mutation gate cannot drift from the restore
+        // it fronts.
         match (&cp.metrics, &self.metrics_calculator) {
             (Some(snapshot), Some(calculator)) => {
-                if snapshot.plan != calculator.plan_snapshot() {
-                    return Err(HaresError::InvalidState(
-                        "checkpoint restore: the metrics section's input plan does not \
-                         resolve the same producer slots this run's does"
-                            .to_string(),
-                    ));
-                }
-                if snapshot.time_res_secs != calculator.time_res_secs() {
-                    return Err(HaresError::InvalidState(format!(
-                        "checkpoint restore: the metrics section was written at time \
-                         resolution {} s, this run's is {} s",
-                        snapshot.time_res_secs,
-                        calculator.time_res_secs()
-                    )));
-                }
-                let ring = calculator.rolling_peak_ring_len();
-                if snapshot.accumulators.rolling_peak.buffer.len() != ring {
-                    return Err(HaresError::InvalidState(format!(
-                        "checkpoint restore: the metrics section's rolling peak ring \
-                         holds {} readings, this run's time resolution needs {ring}",
-                        snapshot.accumulators.rolling_peak.buffer.len()
-                    )));
-                }
+                calculator.validate_snapshot(snapshot).map_err(|err| {
+                    HaresError::InvalidState(format!("checkpoint restore: {err}"))
+                })?;
             }
             (Some(_), None) => {
                 return Err(HaresError::InvalidState(

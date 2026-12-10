@@ -318,7 +318,7 @@ impl FullSimulationMetrics {
 /// 15-minute, 30-minute, and 60-minute demand windows.
 #[derive(Debug, Clone)]
 struct RollingPeakBuffer {
-    /// Circular buffer of recent total grid power readings [kW].
+    /// Circular buffer of recent total grid power readings [W].
     buffer: Vec<f64>,
     /// Write head position.
     head: usize,
@@ -362,35 +362,48 @@ impl RollingPeakBuffer {
         self.head = (self.head + 1) % self.buffer.len();
         self.count = (self.count + 1).min(self.buffer.len());
 
-        let avg15 = self.window_average(self.window_15min);
-        let avg30 = self.window_average(self.window_30min);
-        let avg60 = self.window_average(self.window_60min);
-
-        if avg15 > self.peak_15min_w {
-            self.peak_15min_w = avg15;
-        }
-        if avg30 > self.peak_30min_w {
-            self.peak_30min_w = avg30;
-        }
-        if avg60 > self.peak_60min_w {
-            self.peak_60min_w = avg60;
-        }
-    }
-
-    /// Average over the last `window` values (or fewer if not enough data yet).
-    fn window_average(&self, window: usize) -> f64 {
-        let n = window.min(self.count);
-        if n == 0 {
-            return 0.0;
-        }
+        // One reverse walk from the last written position fills all three
+        // window sums: each sum sees its window's readings in the same
+        // most-recent-first order the three separate walks did, so the
+        // averages are bitwise what they were. The window lengths are
+        // monotonic (15 <= 30 <= 60 min), so the longest walk's prefix
+        // carries the shorter two.
         let cap = self.buffer.len();
-        let mut sum = 0.0;
-        for i in 0..n {
-            // Walk backwards from the last written position.
-            let idx = (self.head + cap - 1 - i) % cap;
-            sum += self.buffer[idx];
+        let n15 = self.window_15min.min(self.count);
+        let n30 = self.window_30min.min(self.count);
+        let n60 = self.window_60min.min(self.count);
+        let (mut sum15, mut sum30, mut sum60) = (0.0, 0.0, 0.0);
+        for i in 0..n60 {
+            let reading = self.buffer[(self.head + cap - 1 - i) % cap];
+            if i < n15 {
+                sum15 += reading;
+            }
+            if i < n30 {
+                sum30 += reading;
+            }
+            sum60 += reading;
         }
-        sum / n as f64
+
+        // A window with no readings yet leaves its peak at zero, as the
+        // per-window average of nothing did.
+        if n15 > 0 {
+            let avg15 = sum15 / n15 as f64;
+            if avg15 > self.peak_15min_w {
+                self.peak_15min_w = avg15;
+            }
+        }
+        if n30 > 0 {
+            let avg30 = sum30 / n30 as f64;
+            if avg30 > self.peak_30min_w {
+                self.peak_30min_w = avg30;
+            }
+        }
+        if n60 > 0 {
+            let avg60 = sum60 / n60 as f64;
+            if avg60 > self.peak_60min_w {
+                self.peak_60min_w = avg60;
+            }
+        }
     }
 
     fn finish(&self) -> RollingPeakKw {
@@ -417,13 +430,12 @@ impl RollingPeakBuffer {
     }
 
     /// Restores the buffer's mutable state from its snapshot. The window
-    /// sizes are the receiver's own (derived from the time resolution),
-    /// and the snapshot's ring must have been built at the same
-    /// resolution: the plan comparison ahead of the restore pins the
-    /// calculator's identity, and a same-plan rebuild sizes the ring
-    /// identically. A snapshot whose ring was built at another resolution
-    /// is refused in both debug and release: restoring it would leave the
-    /// resumed run's peaks zeroed.
+    /// sizes are the receiver's own (derived from the time resolution).
+    /// `MetricsCalculator::validate_snapshot` has already pinned the
+    /// snapshot's resolution, ring length, head and count to the receiver.
+    /// The length check here remains the restore's own backstop in both
+    /// debug and release, so `copy_from_slice` cannot panic on mismatched
+    /// rings.
     ///
     /// # Errors
     ///
@@ -667,6 +679,31 @@ impl MetricsInputPlan {
             battery_kw_slot: self.battery_kw_slot,
         }
     }
+
+    /// The distinct end-use keys the plan's columns fold into, in ascending
+    /// order, and each column's `(producer slot, dense key index)` binding in
+    /// plan order. Several columns may share a key (they accumulate into one
+    /// dense slot, in this order).
+    fn end_use_slots(&self) -> (Vec<String>, Vec<(usize, usize)>) {
+        let mut keys: Vec<String> = self
+            .end_use_columns
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let bindings = self
+            .end_use_columns
+            .iter()
+            .map(|(key, slot)| {
+                let index = keys
+                    .binary_search(key)
+                    .expect("the key is in the canonical set collected above");
+                (*slot, index)
+            })
+            .collect();
+        (keys, bindings)
+    }
 }
 
 /// The metrics input plan's resolved slots, as a checkpoint section: the
@@ -720,7 +757,7 @@ pub enum MetricsDeadbandSnapshot {
 /// to the continuous run's, every float on bits.
 ///
 /// A non-finite peak value is the one state the JSON cannot carry: the
-/// calculator's `peak_by_end_use` holds a `NEG_INFINITY` sentinel for
+/// calculator's dense peak slots hold a `NEG_INFINITY` sentinel for
 /// every end use that has read no finite power yet, so peaks travel as
 /// `Option<f64>` with `None` for a non-finite value (the sentinel; no
 /// other non-finite can sit there, and a non-finite accumulator elsewhere
@@ -798,8 +835,10 @@ pub struct MetricsCalculator {
     total_pv_generation_j_abs: f64,
     peak_import_w: f64,
     peak_export_w: f64,
-    energy_by_end_use: BTreeMap<String, f64>,
-    peak_by_end_use: BTreeMap<String, f64>,
+    end_use_keys: Vec<String>,
+    energy_by_end_use_j: Vec<f64>,
+    peak_by_end_use_w: Vec<f64>,
+    end_use_bindings: Vec<(usize, usize)>,
     comfort_step_count: f64,
     unmet_step_count: f64,
     rolling_peak: RollingPeakBuffer,
@@ -884,16 +923,9 @@ impl MetricsCalculator {
 
         let timestep_h = f64::from(time_res_secs) / 3600.0;
         let timestep_s = f64::from(time_res_secs);
-        let energy_by_end_use = plan
-            .end_use_columns
-            .iter()
-            .map(|(name, _)| (name.clone(), 0.0))
-            .collect();
-        let peak_by_end_use = plan
-            .end_use_columns
-            .iter()
-            .map(|(name, _)| (name.clone(), f64::NEG_INFINITY))
-            .collect();
+        let (end_use_keys, end_use_bindings) = plan.end_use_slots();
+        let energy_by_end_use_j = vec![0.0; end_use_keys.len()];
+        let peak_by_end_use_w = vec![f64::NEG_INFINITY; end_use_keys.len()];
         let rolling_peak = RollingPeakBuffer::new(timestep_h);
 
         let has_envelope_columns = plan.window_solar_w_slot.is_some()
@@ -920,8 +952,10 @@ impl MetricsCalculator {
             total_pv_generation_j_abs: 0.0,
             peak_import_w: 0.0,
             peak_export_w: 0.0,
-            energy_by_end_use,
-            peak_by_end_use,
+            end_use_keys,
+            energy_by_end_use_j,
+            peak_by_end_use_w,
+            end_use_bindings,
             comfort_step_count: 0.0,
             unmet_step_count: 0.0,
             rolling_peak,
@@ -969,11 +1003,17 @@ impl MetricsCalculator {
                 total_pv_generation_j_abs: self.total_pv_generation_j_abs,
                 peak_import_w: self.peak_import_w,
                 peak_export_w: self.peak_export_w,
-                energy_by_end_use: self.energy_by_end_use.clone(),
-                peak_by_end_use: self
-                    .peak_by_end_use
+                energy_by_end_use: self
+                    .end_use_keys
                     .iter()
-                    .map(|(name, peak)| (name.clone(), peak_finite(*peak)))
+                    .cloned()
+                    .zip(self.energy_by_end_use_j.iter().copied())
+                    .collect(),
+                peak_by_end_use: self
+                    .end_use_keys
+                    .iter()
+                    .cloned()
+                    .zip(self.peak_by_end_use_w.iter().map(|peak| peak_finite(*peak)))
                     .collect(),
                 comfort_step_count: self.comfort_step_count,
                 unmet_step_count: self.unmet_step_count,
@@ -1000,17 +1040,18 @@ impl MetricsCalculator {
         }
     }
 
-    /// Restores the accumulator's mutable state from its checkpoint
-    /// section: the fresh calculator this run built keeps its own plan,
-    /// config and time resolution, and the checkpoint's plan must resolve
-    /// exactly the same slots — a mismatch means the checkpoint was fed
-    /// from a different producer surface, and the refusal names it.
+    /// Validates a checkpoint's metrics section against this calculator
+    /// before any state changes: the input plan resolves the same producer
+    /// slots, the time resolution is this run's, the rolling peak's ring is
+    /// the length this resolution produces with a position and count inside
+    /// it, and both end-use maps carry exactly this run's keys. Any mismatch
+    /// is a typed refusal, so a caller can gate a restore on it and leave
+    /// the calculator untouched.
     ///
     /// # Errors
     ///
-    /// [`MetricsError::Snapshot`] when the checkpoint's input plan differs
-    /// from this run's.
-    pub fn apply_snapshot(&mut self, snapshot: &MetricsSnapshot) -> Result<(), MetricsError> {
+    /// [`MetricsError::Snapshot`] naming the first section that differs.
+    pub fn validate_snapshot(&self, snapshot: &MetricsSnapshot) -> Result<(), MetricsError> {
         if snapshot.plan != self.plan.snapshot() {
             return Err(MetricsError::Snapshot(
                 "the checkpoint's metrics input plan does not resolve the same \
@@ -1026,6 +1067,59 @@ impl MetricsCalculator {
             )));
         }
         let restored = &snapshot.accumulators;
+        let ring_len = self.rolling_peak.buffer.len();
+        if restored.rolling_peak.buffer.len() != ring_len {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's rolling peak ring holds {} readings, \
+                 this run's time resolution needs {ring_len}",
+                restored.rolling_peak.buffer.len()
+            )));
+        }
+        // A ring position or count outside the ring is corrupted state: the
+        // restore's clamp would otherwise fold it into a plausible-looking
+        // ring, silently scoring the resumed run's peaks from a mixed ring.
+        if restored.rolling_peak.head >= ring_len || restored.rolling_peak.count > ring_len {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's rolling peak ring is inconsistent: head {} \
+                 and count {} do not fit {ring_len} readings",
+                restored.rolling_peak.head, restored.rolling_peak.count
+            )));
+        }
+        // The ordered keys of both maps must be this run's canonical keys:
+        // a section whose maps lost or gained an end use would fold a
+        // different run's columns into the resumed totals.
+        if !restored
+            .energy_by_end_use
+            .keys()
+            .eq(self.end_use_keys.iter())
+        {
+            return Err(MetricsError::Snapshot(
+                "the checkpoint's energy by end use keys do not match this run's".to_string(),
+            ));
+        }
+        if !restored.peak_by_end_use.keys().eq(self.end_use_keys.iter()) {
+            return Err(MetricsError::Snapshot(
+                "the checkpoint's peak by end use keys do not match this run's".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restores the accumulator's mutable state from its checkpoint
+    /// section: the calculator keeps its own plan, config and time
+    /// resolution, and the checkpoint's plan must resolve
+    /// exactly the same slots; a mismatch means the checkpoint was fed
+    /// from a different producer surface, and the refusal names it.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsError::Snapshot`] when the checkpoint's metrics section
+    /// does not fit this calculator ([`Self::validate_snapshot`]).
+    pub fn apply_snapshot(&mut self, snapshot: &MetricsSnapshot) -> Result<(), MetricsError> {
+        // The whole section validates before anything changes, so a refused
+        // restore leaves every accumulator as it was.
+        self.validate_snapshot(snapshot)?;
+        let restored = &snapshot.accumulators;
         // The rolling peak's ring is the backstop behind the resolution
         // gate above: a section whose ring this resolution cannot produce
         // refuses before anything changes, so the accumulators below take
@@ -1038,11 +1132,13 @@ impl MetricsCalculator {
         self.total_pv_generation_j_abs = restored.total_pv_generation_j_abs;
         self.peak_import_w = restored.peak_import_w;
         self.peak_export_w = restored.peak_export_w;
-        self.energy_by_end_use = restored.energy_by_end_use.clone();
-        self.peak_by_end_use = restored
+        // validate_snapshot pinned both maps' ordered keys to end_use_keys,
+        // so their values align with the canonical dense slots.
+        self.energy_by_end_use_j = restored.energy_by_end_use.values().copied().collect();
+        self.peak_by_end_use_w = restored
             .peak_by_end_use
-            .iter()
-            .map(|(name, peak)| (name.clone(), peak_non_finite_or(*peak)))
+            .values()
+            .map(|peak| peak_non_finite_or(*peak))
             .collect();
         self.comfort_step_count = restored.comfort_step_count;
         self.unmet_step_count = restored.unmet_step_count;
@@ -1065,33 +1161,6 @@ impl MetricsCalculator {
         self.setpoint_missing_row_count = restored.setpoint_missing_row_count;
         self.nan_step_count = restored.nan_step_count;
         Ok(())
-    }
-
-    /// The input plan's resolved slots, without the accumulator state: the
-    /// half a restore validates against the checkpoint's section before
-    /// any state changes.
-    #[must_use]
-    pub fn plan_snapshot(&self) -> MetricsPlanSnapshot {
-        self.plan.snapshot()
-    }
-
-    /// The time resolution the calculator was built at, in seconds: what
-    /// a metrics snapshot carries, and what a restore refuses a mismatch
-    /// with (the input plan is resolution-free, and two distinct
-    /// resolutions can size the rolling peak's ring identically, so the
-    /// resolution itself is what the gate compares).
-    #[must_use]
-    pub fn time_res_secs(&self) -> u32 {
-        self.time_res_secs
-    }
-
-    /// The rolling peak ring's capacity, the length a snapshot's ring
-    /// must have at this resolution: a pre-mutation validator reads it to
-    /// refuse a corrupted section before any state changes (the restore's
-    /// own check refuses it too).
-    #[must_use]
-    pub fn rolling_peak_ring_len(&self) -> usize {
-        self.rolling_peak.buffer.len()
     }
 
     /// Read the total electric power slot's value, returning `Some` for
@@ -1199,15 +1268,11 @@ impl MetricsCalculator {
             self.rolling_peak.push(grid_w);
         }
 
-        for (name, slot) in &self.plan.end_use_columns {
-            if let Some(value_w) = value_at_slot(row, *slot).map(|v| Unit::Kilowatt.to_si(v)) {
-                if let Some(sum_j) = self.energy_by_end_use.get_mut(name) {
-                    *sum_j += value_w * self.timestep_s;
-                }
-                if let Some(peak_w) = self.peak_by_end_use.get_mut(name)
-                    && value_w > *peak_w
-                {
-                    *peak_w = value_w;
+        for &(slot, index) in &self.end_use_bindings {
+            if let Some(value_w) = value_at_slot(row, slot).map(|v| Unit::Kilowatt.to_si(v)) {
+                self.energy_by_end_use_j[index] += value_w * self.timestep_s;
+                if value_w > self.peak_by_end_use_w[index] {
+                    self.peak_by_end_use_w[index] = value_w;
                 }
             } else {
                 self.nan_step_count += 1;
@@ -1384,7 +1449,7 @@ impl MetricsCalculator {
         #[cfg(feature = "observe")]
         self.log_end_use_diagnostics();
         tracing::debug!(
-            end_uses = self.energy_by_end_use.len(),
+            end_uses = self.end_use_keys.len(),
             gas = self.plan.total_gas_power_slot.is_some(),
             pv = self.plan.pv_power_slot.is_some(),
             setpoints = self.plan.setpoints.is_some(),
@@ -1394,12 +1459,20 @@ impl MetricsCalculator {
             battery = self.plan.battery_kw_slot.is_some(),
             "metric groups computed at finish"
         );
-        let mut peak_by_end_use = self.peak_by_end_use;
-        for value in peak_by_end_use.values_mut() {
-            if *value == f64::NEG_INFINITY {
-                *value = 0.0;
-            }
-        }
+        // The NEG_INFINITY sentinel an end use holds before its first finite
+        // reading finalizes as 0.0.
+        let peak_by_end_use: BTreeMap<String, f64> = self
+            .end_use_keys
+            .iter()
+            .cloned()
+            .zip(self.peak_by_end_use_w.iter().map(|peak| {
+                if *peak == f64::NEG_INFINITY {
+                    0.0
+                } else {
+                    *peak
+                }
+            }))
+            .collect();
 
         let renewable_energy_fraction = self.plan.pv_power_slot.map(|_| {
             if self.total_consumption_j <= 0.0 {
@@ -1517,9 +1590,14 @@ impl MetricsCalculator {
         let total_consumption_j = self.total_consumption_j * leap_factor;
         let total_pv_generation_j = self.total_pv_generation_j_abs * leap_factor;
         let energy_by_end_use_j: BTreeMap<String, f64> = self
-            .energy_by_end_use
-            .into_iter()
-            .map(|(k, v)| (k, v * leap_factor))
+            .end_use_keys
+            .iter()
+            .cloned()
+            .zip(
+                self.energy_by_end_use_j
+                    .iter()
+                    .map(|energy_j| energy_j * leap_factor),
+            )
             .collect();
 
         let gas_energy = self.plan.total_gas_power_slot.map(|_| {
@@ -1670,8 +1748,8 @@ impl MetricsCalculator {
     #[cfg(feature = "observe")]
     fn log_end_use_diagnostics(&self) {
         let mut parts: Vec<String> = Vec::new();
-        for (key, val) in &self.energy_by_end_use {
-            parts.push(format!("{key}={val:.3}kWh"));
+        for (key, val) in self.end_use_keys.iter().zip(&self.energy_by_end_use_j) {
+            parts.push(format!("{key}={val:.3}J"));
         }
         for (key, count) in &self.plan.end_use_equipment_counts {
             parts.push(format!("n_{key}={count}"));
@@ -2969,7 +3047,7 @@ mod tests {
     // ── End‑use aggregate column tests ─────────────────────────────────
 
     /// Aggregate columns are discovered with EndUse keys, per-equipment
-    /// columns are skipped. Verifies that `discover_end_use_columns` correctly
+    /// columns are skipped. Verifies that `discover_end_use_slots` correctly
     /// maps aggregate column display names back to EndUse category strings.
     #[test]
     fn discover_end_use_columns_maps_aggregate_not_per_equipment() {
@@ -4215,5 +4293,352 @@ mod tests {
             err.contains("time resolution 900 s") && err.contains("is 1000 s"),
             "the refusal names both resolutions: {err}"
         );
+    }
+
+    /// Several columns that resolve to one end-use key fold into a single
+    /// dense slot, and the other end uses keep their own slots.
+    #[test]
+    fn duplicate_end_use_columns_fold_into_one_dense_slot() {
+        let config = test_config(None);
+        let names: Vec<String> = [
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "Battery End Use Electric Power (kW)",
+            "HVAC Heating End Use Electric Power (kW)",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        let plan = MetricsInputPlan::build(&names, &config, &[]).expect("plan builds");
+        let mut calc = MetricsCalculator::new(plan, 3600, &config).expect("calculator builds");
+
+        // Slots 1 and 3 both resolve to `hvac_heating`; slot 2 is `battery`.
+        calc.accumulate_row(&[10.0, 2.0, 5.0, 3.0])
+            .expect("one row");
+        let metrics = calc.finish().expect("finish");
+
+        assert_eq!(
+            metrics.total_energy_kwh.per_end_use["hvac_heating"], 5.0,
+            "the two hvac_heating columns fold into one slot (2 kW + 3 kW over 1 h)"
+        );
+        assert_eq!(
+            metrics.total_energy_kwh.per_end_use["battery"], 5.0,
+            "the other end use accumulates independently"
+        );
+        assert_eq!(
+            metrics.total_energy_kwh.per_end_use.len(),
+            2,
+            "the folded columns leave two distinct keys"
+        );
+    }
+
+    /// Duplicate columns accumulate in producer order, not merely into the
+    /// right key. Ordinary fractional-kW readings make reordering visible in
+    /// the sum's bits.
+    #[test]
+    fn duplicate_end_use_columns_accumulate_in_producer_order_bitwise() {
+        let config = test_config(None);
+        let names: Vec<String> = [
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating End Use Electric Power (kW)",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        let plan = MetricsInputPlan::build(&names, &config, &[]).expect("plan builds");
+        let mut calc = MetricsCalculator::new(plan, 1, &config).expect("calculator builds");
+        let duplicate_kw = [1.0001, 2.0002, 3.0003, 4.0004];
+        calc.accumulate_row(&[
+            1.0,
+            duplicate_kw[0],
+            duplicate_kw[1],
+            duplicate_kw[2],
+            duplicate_kw[3],
+        ])
+        .expect("one row");
+
+        let readings_w = duplicate_kw.map(|value| Unit::Kilowatt.to_si(value));
+        let expected_j = readings_w.into_iter().fold(0.0, |sum, value| sum + value);
+        let reversed_j = readings_w
+            .into_iter()
+            .rev()
+            .fold(0.0, |sum, value| sum + value);
+        assert_ne!(
+            expected_j.to_bits(),
+            reversed_j.to_bits(),
+            "the fixture distinguishes producer order from reverse order"
+        );
+        assert_eq!(
+            calc.snapshot().accumulators.energy_by_end_use["hvac_heating"].to_bits(),
+            expected_j.to_bits(),
+            "the dense fold preserves the old map loop's column order"
+        );
+    }
+
+    /// An end use that reads no finite value keeps the `NEG_INFINITY` peak
+    /// sentinel, travels through the snapshot as `None`, restores back to
+    /// the sentinel, and finalizes as `0.0`.
+    #[test]
+    fn end_use_peak_sentinel_round_trips_through_snapshot() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 900, &config);
+        source
+            .accumulate_row(&[1.0, f64::NAN])
+            .expect("a non-finite end-use value is skipped, not fatal");
+
+        let snapshot = source.snapshot();
+        assert_eq!(
+            snapshot.accumulators.peak_by_end_use["hvac_heating"], None,
+            "an end use with no finite reading travels as None"
+        );
+
+        let mut resumed = calc_for(&schema, 900, &config);
+        resumed
+            .apply_snapshot(&snapshot)
+            .expect("the sentinel restores");
+        let metrics = resumed.finish().expect("finish");
+        assert_eq!(
+            metrics.metrics.peak_power_kw.per_end_use["hvac_heating"], 0.0,
+            "the restored sentinel finalizes as 0.0"
+        );
+        assert_eq!(
+            metrics.metrics.total_energy_kwh.per_end_use["hvac_heating"], 0.0,
+            "the skipped reading contributed no energy"
+        );
+    }
+
+    /// A cloned calculator owns its dense end-use slots: advancing the
+    /// original leaves the clone at the clone point, and feeding both the
+    /// same post-clone rows then finishes bitwise equal.
+    #[test]
+    fn a_cloned_calculator_continues_independently_bitwise() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "Battery End Use Electric Power (kW)",
+        ]);
+        let config = test_config(None);
+        let mut original = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut original,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 2.0]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![0.5, 0.25]),
+                ("Battery End Use Electric Power (kW)", vec![0.0, 1.5]),
+            ]),
+        )
+        .unwrap();
+
+        let mut cloned = original.clone();
+        let at_clone = cloned.snapshot();
+        let post = build_batch(vec![
+            (TOTAL_ELECTRIC_POWER_KW, vec![3.0, 4.0]),
+            ("HVAC Heating End Use Electric Power (kW)", vec![1.0, 0.0]),
+            ("Battery End Use Electric Power (kW)", vec![2.0, 0.0]),
+        ]);
+        accumulate(&mut original, &post).unwrap();
+        assert_eq!(
+            cloned.snapshot(),
+            at_clone,
+            "advancing the original must not advance the clone's slots or ring"
+        );
+        accumulate(&mut cloned, &post).unwrap();
+
+        let a = serde_json::to_string(&original.finish().unwrap()).unwrap();
+        let b = serde_json::to_string(&cloned.finish().unwrap()).unwrap();
+        assert_eq!(
+            a, b,
+            "the clone's dense slots copy, so it continues bitwise"
+        );
+    }
+
+    /// The pre-fold rolling peak: each of the 15/30/60-minute averages is a
+    /// separate most-recent-first walk of the ring.
+    fn three_walk_rolling_peaks(timestep_h: f64, values: &[f64]) -> (f64, f64, f64) {
+        let cap = ((1.0 / timestep_h).ceil() as usize).max(1);
+        let window_15min = ((0.25 / timestep_h).ceil() as usize).max(1);
+        let window_30min = ((0.5 / timestep_h).ceil() as usize).max(1);
+        let window_60min = cap;
+        let mut buffer = vec![0.0; cap];
+        let mut head = 0usize;
+        let mut count = 0usize;
+        let (mut peak15, mut peak30, mut peak60) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for &value in values {
+            buffer[head] = value;
+            head = (head + 1) % cap;
+            count = (count + 1).min(cap);
+            for (window, peak) in [
+                (window_15min, &mut peak15),
+                (window_30min, &mut peak30),
+                (window_60min, &mut peak60),
+            ] {
+                let n = window.min(count);
+                let avg = if n == 0 {
+                    0.0
+                } else {
+                    let mut sum = 0.0;
+                    for i in 0..n {
+                        sum += buffer[(head + cap - 1 - i) % cap];
+                    }
+                    sum / n as f64
+                };
+                if avg > *peak {
+                    *peak = avg;
+                }
+            }
+        }
+        (peak15, peak30, peak60)
+    }
+
+    /// The single-pass ring walk is bitwise the three separate walks it
+    /// replaced, across partial, full, wrapped, negative, signed-zero and
+    /// NaN rings.
+    #[test]
+    fn rolling_peak_push_matches_three_window_walks_bitwise() {
+        let cases: [&[f64]; 7] = [
+            &[],
+            &[1.0],
+            &[1.0, 2.0, 3.0, 4.0, 5.0],
+            &[-1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0, 10.0],
+            &[0.0, -0.0, 0.0, -0.0],
+            &[f64::NAN, 1.0, f64::NAN, 2.0],
+            // Increasing averages keep each new sum observable in the peak;
+            // unlike the integer cases, these sums depend on addition order.
+            &[0.1, 0.2, 0.3, 0.4],
+        ];
+        for timestep_h in [0.25, 0.5, 1.0, 2.0, 1000.0 / 3600.0] {
+            for values in cases {
+                let (want15, want30, want60) = three_walk_rolling_peaks(timestep_h, values);
+                let mut buffer = RollingPeakBuffer::new(timestep_h);
+                for &value in values {
+                    buffer.push(value);
+                }
+                assert_eq!(
+                    buffer.peak_15min_w.to_bits(),
+                    want15.to_bits(),
+                    "15-min peak at dt={timestep_h} for {values:?}"
+                );
+                assert_eq!(
+                    buffer.peak_30min_w.to_bits(),
+                    want30.to_bits(),
+                    "30-min peak at dt={timestep_h} for {values:?}"
+                );
+                assert_eq!(
+                    buffer.peak_60min_w.to_bits(),
+                    want60.to_bits(),
+                    "60-min peak at dt={timestep_h} for {values:?}"
+                );
+            }
+        }
+    }
+
+    /// `apply_snapshot` refuses `bad` before mutating `calc`: the refusal
+    /// names `needle` and the calculator's complete snapshot is unchanged.
+    fn assert_snapshot_refused(calc: &mut MetricsCalculator, bad: &MetricsSnapshot, needle: &str) {
+        let before = calc.snapshot();
+        assert!(
+            calc.validate_snapshot(bad).is_err(),
+            "validate_snapshot itself refuses the section"
+        );
+        let err = calc
+            .apply_snapshot(bad)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "the refusal names the section: {err}");
+        assert_eq!(
+            calc.snapshot(),
+            before,
+            "a refused snapshot leaves the accumulator unchanged"
+        );
+    }
+
+    /// A snapshot whose end-use maps are missing, extra or mismatched keys
+    /// is refused atomically, leaving the calculator untouched.
+    #[test]
+    fn validate_snapshot_rejects_missing_extra_and_mismatched_end_use_keys() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "Battery End Use Electric Power (kW)",
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut source,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 2.0]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![0.5, 0.25]),
+                ("Battery End Use Electric Power (kW)", vec![0.0, 1.5]),
+            ]),
+        )
+        .unwrap();
+        let snapshot = source.snapshot();
+
+        let mut missing = snapshot.clone();
+        missing.accumulators.energy_by_end_use.remove("battery");
+        assert_snapshot_refused(&mut source, &missing, "energy by end use");
+
+        let mut extra = snapshot.clone();
+        extra
+            .accumulators
+            .energy_by_end_use
+            .insert("ghost".to_string(), 0.0);
+        assert_snapshot_refused(&mut source, &extra, "energy by end use");
+
+        // Replacing a key preserves the map's length: exact key-set equality,
+        // not just a count check, must reject both maps.
+        let mut mismatched_energy = snapshot.clone();
+        mismatched_energy
+            .accumulators
+            .energy_by_end_use
+            .remove("hvac_heating");
+        mismatched_energy
+            .accumulators
+            .energy_by_end_use
+            .insert("ghost".to_string(), 0.0);
+        assert_snapshot_refused(&mut source, &mismatched_energy, "energy by end use");
+
+        let mut mismatched_peak = snapshot.clone();
+        mismatched_peak
+            .accumulators
+            .peak_by_end_use
+            .remove("hvac_heating");
+        mismatched_peak
+            .accumulators
+            .peak_by_end_use
+            .insert("ghost".to_string(), Some(0.0));
+        assert_snapshot_refused(&mut source, &mismatched_peak, "peak by end use");
+    }
+
+    /// A ring position or count outside the ring is refused atomically
+    /// rather than silently clamped into a plausible ring.
+    #[test]
+    fn validate_snapshot_rejects_an_inconsistent_ring_position() {
+        let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut source,
+            &build_batch(vec![(TOTAL_ELECTRIC_POWER_KW, vec![5.0])]),
+        )
+        .unwrap();
+        let snapshot = source.snapshot();
+        let ring_len = snapshot.accumulators.rolling_peak.buffer.len();
+
+        let mut bad_head = snapshot.clone();
+        bad_head.accumulators.rolling_peak.head = ring_len;
+        assert_snapshot_refused(&mut source, &bad_head, "inconsistent");
+
+        let mut bad_count = snapshot.clone();
+        bad_count.accumulators.rolling_peak.count = ring_len + 1;
+        assert_snapshot_refused(&mut source, &bad_count, "inconsistent");
     }
 }

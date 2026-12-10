@@ -525,3 +525,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `C` is exactly one-hot and `D` is exactly zero, bitwise identical to the
   dense `C·x + D·u` output including signed zero and falling back to the dense
   products for non-finite inputs.
+- Changed: the Rust `hares-output` `MetricsCalculator` folds end uses through
+  lexicographically sorted dense slots instead of per-step `BTreeMap` lookups,
+  and a checkpoint's metrics section is validated by one fail-closed
+  `validate_snapshot` (called by both `apply_snapshot` and the dwelling's
+  restore gate) before any state changes. The superseded `plan_snapshot`,
+  `time_res_secs` and `rolling_peak_ring_len` accessors are removed; the
+  `MetricsAccumulatorsSnapshot` checkpoint wire format is unchanged.
