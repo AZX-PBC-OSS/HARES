@@ -29,7 +29,8 @@ const SKIN_LAG_WARN_THRESHOLD_K: f64 = 1.0;
 /// [`super::ThermalSolver::resolve_solar_windows`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparedExteriorSurface {
-    /// Unshaded sky view factor from tilt, retained for future overhang work.
+    /// Unshaded sky view factor from tilt, consumed by the iterative exterior
+    /// longwave full-flux diagnostic and retained for future overhang work.
     f_sky: f64,
     beta: f64,
     /// `β · F_sky`, the air/sky blend weight.

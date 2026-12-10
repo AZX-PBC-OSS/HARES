@@ -258,9 +258,9 @@ impl ThermalSolver {
     ///
     /// Returns the total injected into `u` [W] (exact by construction).
     /// Irradiance goes through each surface's pre-resolved slot in
-    /// `prepared_exterior_surfaces` (refreshed once per timestep by
-    /// `build_input_vector`) instead of rescanning the irradiance vec per
-    /// surface: O(S) per step total, not O(S²).
+    /// `prepared_exterior_surfaces` (refreshed by `resolve_solar_windows`
+    /// whenever the weather irradiance surface-id sequence changes) instead of
+    /// rescanning the irradiance vec per surface: O(S) per step total, not O(S²).
     pub(super) fn apply_exterior_solar_inputs(
         &self,
         u: &mut DVector<f64>,
