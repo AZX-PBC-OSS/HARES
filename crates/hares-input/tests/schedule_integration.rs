@@ -562,6 +562,209 @@ fn hpxml_appliance_flows_into_scheduled_load_producing_nonzero_gain() {
     );
 }
 
+/// Resolve an HPXML document into equipment specs with the empty defaults
+/// store, the same entry point the engine uses at assembly.
+fn resolve_specs(xml: &str) -> Vec<EquipmentSpec> {
+    let building = parse_building(xml).expect("HPXML parses");
+    resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("resolve_equipment")
+}
+
+/// Step one interval at the given schedule row and return its electric draw.
+fn stepped_spec_power_w(
+    spec: &EquipmentSpec,
+    schedule: &ScheduleTimeSeries,
+    row: usize,
+    end_use: EndUse,
+    equipment_type: &'static str,
+) -> f64 {
+    step_scheduled_load(spec, schedule, row, end_use, equipment_type).electrical_w
+}
+
+const SECONDS_PER_YEAR: f64 = 31_536_000.0;
+const FLAT_24H: &str = "1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,\
+                        1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0";
+
+/// A `UsageMultiplier` must scale a scheduled load exactly once, whichever
+/// schedule source the resolver picked. On the daily-profile path the
+/// resolver must not pre-scale the annual energy while the load also applies
+/// the multiplier; on the column path the load must apply it at all.
+fn refrigerator_xml() -> String {
+    format!(
+        r#"
+        <HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+          <Building>
+            <BuildingDetails>
+              <BuildingSummary>
+                <Site><SiteType>suburban</SiteType></Site>
+                <BuildingConstruction>
+                  <ConditionedFloorArea>150</ConditionedFloorArea>
+                  <ConditionedBuildingVolume>375</ConditionedBuildingVolume>
+                  <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                  <NumberofBedrooms>3</NumberofBedrooms>
+                </BuildingConstruction>
+              </BuildingSummary>
+              <Enclosure><Walls /></Enclosure>
+              <Appliances>
+                <Refrigerator>
+                  <SystemIdentifier id="Fridge1"/>
+                  <RatedAnnualkWh>600.0</RatedAnnualkWh>
+                  <PrimaryIndicator>true</PrimaryIndicator>
+                  <extension>
+                    <UsageMultiplier>2.0</UsageMultiplier>
+                    <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>
+                    <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>
+                  </extension>
+                </Refrigerator>
+              </Appliances>
+            </BuildingDetails>
+          </Building>
+        </HPXML>
+        "#
+    )
+}
+
+fn mels_xml() -> &'static str {
+    r#"
+    <HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+      <Building>
+        <BuildingDetails>
+          <BuildingSummary>
+            <Site><SiteType>suburban</SiteType></Site>
+            <BuildingConstruction>
+              <ConditionedFloorArea>150</ConditionedFloorArea>
+              <ConditionedBuildingVolume>375</ConditionedBuildingVolume>
+              <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+              <NumberofBedrooms>3</NumberofBedrooms>
+            </BuildingConstruction>
+          </BuildingSummary>
+          <Enclosure><Walls /></Enclosure>
+          <MiscLoads>
+            <PlugLoad>
+              <SystemIdentifier id="PlugLoad1"/>
+              <PlugLoadType>other</PlugLoadType>
+              <Load>
+                <Units>kWh/year</Units>
+                <Value>1000.0</Value>
+              </Load>
+              <extension>
+                <UsageMultiplier>2.0</UsageMultiplier>
+              </extension>
+            </PlugLoad>
+          </MiscLoads>
+        </BuildingDetails>
+      </Building>
+    </HPXML>
+    "#
+}
+
+#[test]
+fn refrigerator_usage_multiplier_applies_once_on_the_daily_profile_path() {
+    let mut specs = resolve_specs(&refrigerator_xml());
+    let mut schedule = make_schedule(&[("occupants", &[1.0])]);
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+
+    let spec = specs
+        .iter()
+        .find(|s| s.name == "Refrigerator")
+        .expect("Refrigerator spec");
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("daily_profile"),
+        "this case must exercise the DailyProfile path"
+    );
+
+    let expected_w = 600.0 * 3.6e6 * 2.0 / SECONDS_PER_YEAR;
+    let actual_w = stepped_spec_power_w(spec, &schedule, 0, EndUse::REFRIGERATION, "Refrigerator");
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "Refrigerator at fraction 1.0 must draw {expected_w:.4} W (600 kWh x 2.0 / year); \
+         got {actual_w:.4} W, i.e. UsageMultiplier applied twice \
+         (annual_electric_j = {:?} J)",
+        spec.parameters.get("annual_electric_j")
+    );
+}
+
+#[test]
+fn mels_usage_multiplier_applies_on_the_column_path() {
+    let mut specs = resolve_specs(mels_xml());
+    let mut schedule = make_schedule(&[("plug_loads_other", &[1.0, 1.0])]);
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+
+    let spec = specs.iter().find(|s| s.name == "MELs").expect("MELs spec");
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("column"),
+        "this case must exercise the ColumnRef path"
+    );
+
+    let expected_w = 1000.0 * 3.6e6 * 2.0 / SECONDS_PER_YEAR;
+    let actual_w = stepped_spec_power_w(spec, &schedule, 0, EndUse::PLUG_LOADS, "MELs");
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "MELs at column fraction 1.0 must draw {expected_w:.4} W (1000 kWh x 2.0 / year); \
+         got {actual_w:.4} W, i.e. UsageMultiplier was dropped"
+    );
+}
+
+#[test]
+fn refrigerator_usage_multiplier_applies_once_on_the_column_path() {
+    let mut specs = resolve_specs(&refrigerator_xml());
+    let mut schedule = make_schedule(&[("refrigerator", &[1.0, 1.0])]);
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+
+    let spec = specs
+        .iter()
+        .find(|s| s.name == "Refrigerator")
+        .expect("Refrigerator spec");
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("column"),
+        "this case must exercise the ColumnRef path"
+    );
+    let expected_w = 600.0 * 3.6e6 * 2.0 / SECONDS_PER_YEAR;
+    let actual_w = stepped_spec_power_w(spec, &schedule, 0, EndUse::REFRIGERATION, "Refrigerator");
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "Refrigerator on a CSV column at fraction 1.0 must draw {expected_w:.4} W; \
+         got {actual_w:.4} W"
+    );
+}
+
 fn repo_defaults_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -838,4 +1041,619 @@ fn write_default_profile_csv_different_weekend(path: &std::path::Path) {
     );
     std::fs::write(path.join("Default Schedule Parameters.csv"), csv)
         .expect("write default profile csv");
+}
+
+const FLAT_12M: &str = "1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0";
+
+/// The usage multiplier every integration case applies, distinct from 1.0
+/// so a dropped or doubled application is visible.
+const CASE_MULTIPLIER: f64 = 2.5;
+
+/// One HPXML scheduled-load family, electric or gas, whose `UsageMultiplier`
+/// must reach `ScheduledLoad` unscaled and be applied exactly once and whose
+/// energy must route onto the carrier's own source. `body` is the
+/// `<BuildingDetails>` content after the standard summary, with `{m}` the
+/// usage multiplier and flat schedule fractions so either schedule tier
+/// evaluates to fraction 1.0.
+struct LoadFamilyCase {
+    spec_name: &'static str,
+    end_use: EndUse,
+    equipment_type: &'static str,
+    csv_column: &'static str,
+    body: String,
+}
+
+fn lighting_body(enclosure: &str, location: &str, prefix: &str) -> String {
+    format!(
+        "{enclosure}<Lighting>\
+         <LightingGroup><Location>{location}</Location>\
+         <LightingType><LightEmittingDiode/></LightingType>\
+         <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>\
+         <Load><Units>kWh/year</Units><Value>1000</Value></Load></LightingGroup>\
+         <extension><{prefix}UsageMultiplier>{{m}}</{prefix}UsageMultiplier>\
+         <{prefix}WeekdayScheduleFractions>{FLAT_24H}</{prefix}WeekdayScheduleFractions>\
+         <{prefix}WeekendScheduleFractions>{FLAT_24H}</{prefix}WeekendScheduleFractions>\
+         <{prefix}MonthlyScheduleMultipliers>{FLAT_12M}</{prefix}MonthlyScheduleMultipliers>\
+         </extension></Lighting>"
+    )
+}
+
+/// The HPXML bodies for every electric load family a `UsageMultiplier`
+/// must scale once: an explicit-energy appliance, each lighting location,
+/// the ceiling fan, and the pool pump.
+fn usage_multiplier_cases() -> Vec<LoadFamilyCase> {
+    let slab = "<Enclosure><Walls/><Foundations><Foundation>\
+                <FoundationType><SlabOnGrade/></FoundationType>\
+                </Foundation></Foundations></Enclosure>";
+    let garage = "<Enclosure><Walls/><Garages><Garage>\
+                  <FloorArea units=\"ft2\">400</FloorArea></Garage></Garages>\
+                  <Foundations><Foundation>\
+                  <FoundationType><SlabOnGrade/></FoundationType>\
+                  </Foundation></Foundations></Enclosure>";
+    let finished_basement = "<Enclosure><Walls/><Foundations><Foundation>\
+                             <FoundationType><Basement><Conditioned>true</Conditioned>\
+                             </Basement></FoundationType></Foundation></Foundations></Enclosure>";
+    vec![
+        LoadFamilyCase {
+            spec_name: "Freezer",
+            end_use: EndUse::REFRIGERATION,
+            equipment_type: "Freezer",
+            csv_column: "freezer",
+            body: format!(
+                "{slab}<Appliances><Freezer><SystemIdentifier id=\"Freezer1\"/>\
+                 <RatedAnnualkWh>500</RatedAnnualkWh><extension>\
+                 <UsageMultiplier>{{m}}</UsageMultiplier>\
+                 <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+                 <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+                 <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+                 </extension></Freezer></Appliances>"
+            ),
+        },
+        LoadFamilyCase {
+            spec_name: "Indoor Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Indoor Lighting",
+            csv_column: "lighting_interior",
+            body: lighting_body(slab, "interior", "Interior"),
+        },
+        LoadFamilyCase {
+            spec_name: "Exterior Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Exterior Lighting",
+            csv_column: "lighting_exterior",
+            body: lighting_body(slab, "exterior", "Exterior"),
+        },
+        LoadFamilyCase {
+            spec_name: "Garage Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Garage Lighting",
+            csv_column: "lighting_garage",
+            body: lighting_body(garage, "garage", "Garage"),
+        },
+        LoadFamilyCase {
+            spec_name: "Basement Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Basement Lighting",
+            csv_column: "lighting_basement",
+            // A basement lighting group reads the interior multiplier and
+            // schedule fractions.
+            body: lighting_body(finished_basement, "basement", "Interior"),
+        },
+        LoadFamilyCase {
+            spec_name: "Ceiling Fan",
+            end_use: EndUse::CEILING_FAN,
+            equipment_type: "Ceiling Fan",
+            csv_column: "ceiling_fan",
+            body: format!(
+                "{slab}<Lighting><CeilingFan><SystemIdentifier id=\"CeilingFan1\"/>\
+                 <Count>1</Count><Airflow><Efficiency>70.0</Efficiency></Airflow>\
+                 <extension><UsageMultiplier>{{m}}</UsageMultiplier>\
+                 <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+                 <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+                 <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+                 </extension></CeilingFan></Lighting>"
+            ),
+        },
+        LoadFamilyCase {
+            spec_name: "Pool Pump",
+            end_use: EndUse::POOL_PUMP,
+            equipment_type: "Pool Pump",
+            csv_column: "pool_pump",
+            body: format!(
+                "{slab}<Pools><Pool><Type>unknown</Type><Pumps><Pump>\
+                 <SystemIdentifier id=\"PoolPump1\"/>\
+                 <Load><Units>kWh/year</Units><Value>2700</Value></Load>\
+                 <extension><UsageMultiplier>{{m}}</UsageMultiplier>\
+                 <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+                 <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+                 <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+                 </extension></Pump></Pumps></Pool></Pools>"
+            ),
+        },
+    ]
+}
+
+/// Wrap a `<BuildingDetails>` body in the standard summary every load
+/// family needs.
+fn load_document(body: &str) -> String {
+    format!(
+        r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+             <Building><BuildingDetails>
+               <BuildingSummary>
+                 <Site><SiteType>suburban</SiteType></Site>
+                 <BuildingConstruction>
+                   <ConditionedFloorArea>1000</ConditionedFloorArea>
+                   <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
+                   <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                   <NumberofBedrooms>3</NumberofBedrooms>
+                 </BuildingConstruction>
+               </BuildingSummary>
+               {body}
+             </BuildingDetails></Building>
+           </HPXML>"#
+    )
+}
+
+/// Resolve a case's document at `multiplier` and inject the schedule on the
+/// requested tier, returning the resolved spec and the mutated schedule.
+fn resolve_case(
+    case: &LoadFamilyCase,
+    multiplier: f64,
+    use_column: bool,
+) -> (EquipmentSpec, ScheduleTimeSeries) {
+    let body = case.body.replace("{m}", &multiplier.to_string());
+    let mut specs = resolve_specs(&load_document(&body));
+    let mut schedule = if use_column {
+        make_schedule(&[(case.csv_column, &[1.0, 1.0])])
+    } else {
+        make_schedule(&[("occupants", &[1.0])])
+    };
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+    let spec = specs
+        .into_iter()
+        .find(|s| s.name == case.spec_name)
+        .unwrap_or_else(|| panic!("{} spec", case.spec_name));
+    (spec, schedule)
+}
+
+/// The multiplier must reach the scheduled load unscaled and be applied
+/// exactly once: the `m` run's annual energy equals the `1.0` run's, and
+/// its stepped power is `m` times the baseline's, i.e.
+/// `P = annual_J * m / 31_536_000` with `annual_J` the unscaled energy.
+///
+/// Reading `annual_J` from the multiplier run alone would not catch a
+/// resolver that folded `m` into the annual energy, because both sides
+/// would then carry the extra factor; the `1.0` baseline pins the unscaled
+/// reference independently.
+fn assert_multiplier_scales_once(case: &LoadFamilyCase, use_column: bool, source: &str) {
+    let (spec, schedule) = resolve_case(case, CASE_MULTIPLIER, use_column);
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some(source),
+        "{}: expected the {source} tier",
+        case.spec_name
+    );
+    assert_eq!(
+        spec.parameters
+            .get("usage_multiplier")
+            .and_then(Value::as_f64),
+        Some(CASE_MULTIPLIER),
+        "{}: the multiplier must reach the scheduled load",
+        case.spec_name
+    );
+    let annual_j = spec
+        .parameters
+        .get("annual_electric_j")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{}: annual_electric_j must be present", case.spec_name));
+
+    let (baseline_spec, baseline_schedule) = resolve_case(case, 1.0, use_column);
+    let baseline_j = baseline_spec
+        .parameters
+        .get("annual_electric_j")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{}: baseline annual_electric_j", case.spec_name));
+    assert!(
+        (annual_j - baseline_j).abs() <= 1e-12 * baseline_j,
+        "{}: the resolved annual energy must not include the multiplier \
+         (m={CASE_MULTIPLIER} gave {annual_j}, m=1.0 gave {baseline_j})",
+        case.spec_name
+    );
+
+    let actual_w = stepped_spec_power_w(
+        &spec,
+        &schedule,
+        0,
+        case.end_use.clone(),
+        case.equipment_type,
+    );
+    let expected_w = baseline_j * CASE_MULTIPLIER / SECONDS_PER_YEAR;
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "{}: expected {expected_w} W = annual_J({baseline_j}) * m({CASE_MULTIPLIER}) / year, \
+         got {actual_w} W",
+        case.spec_name
+    );
+
+    let baseline_w = stepped_spec_power_w(
+        &baseline_spec,
+        &baseline_schedule,
+        0,
+        case.end_use.clone(),
+        case.equipment_type,
+    );
+    let expected_baseline_w = baseline_j / SECONDS_PER_YEAR;
+    assert!(
+        (baseline_w - expected_baseline_w).abs() <= 1e-9 * expected_baseline_w,
+        "{}: the multiplier-1.0 baseline must draw annual_J / year ({expected_baseline_w} W), \
+         got {baseline_w} W",
+        case.spec_name
+    );
+}
+
+/// The HPXML profile tier: with no CSV column for the equipment, the
+/// spec's flat HPXML fractions drive a `daily_profile` source.
+#[test]
+fn electric_load_families_apply_usage_multiplier_once_on_the_profile_path() {
+    for case in usage_multiplier_cases() {
+        assert_multiplier_scales_once(&case, false, "daily_profile");
+    }
+}
+
+/// The CSV column tier: a flat column for the equipment drives a `column`
+/// source and must yield the same single application.
+#[test]
+fn electric_load_families_apply_usage_multiplier_once_on_the_column_path() {
+    for case in usage_multiplier_cases() {
+        assert_multiplier_scales_once(&case, true, "column");
+    }
+}
+
+/// The stepped result of a gas-capable scheduled load: the observable
+/// outputs the gas routing contract is stated in.
+struct SteppedLoad {
+    electrical_w: f64,
+    gas_w: f64,
+    fuel: FuelType,
+    expected_mean_w: Option<hares_equipment::ExpectedMeanPower>,
+    zone_sensible_gain_w: Option<f64>,
+}
+
+/// Step one interval of a resolved scheduled load and collect its electric
+/// draw, fuel draw, carrier, expected mean power, and sensible zone gain.
+fn step_scheduled_load(
+    spec: &EquipmentSpec,
+    schedule: &ScheduleTimeSeries,
+    row: usize,
+    end_use: EndUse,
+    equipment_type: &'static str,
+) -> SteppedLoad {
+    let mut config = equipment_config_from_spec(spec);
+    let mut zone_map = hares_types::ZoneMap::new();
+    zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+    zone_map.insert(hares_types::ZoneRole::Garage, ZoneId(1));
+    zone_map.insert(hares_types::ZoneRole::Basement, ZoneId(1));
+    config.zone_map = Some(zone_map);
+    let mut load = ScheduledLoad::new(config.clone(), end_use, equipment_type);
+    let env = base_env(payload_for_row(schedule, row));
+    load.init(&config, &env).expect("scheduled load init");
+    let mut ports = PortSlots::from_declarations(load.ports());
+    load.step(&env, Duration::from_secs(3600), &mut ports)
+        .expect("scheduled load step");
+    SteppedLoad {
+        electrical_w: ports.electrical.net_active_w(),
+        gas_w: ports.fuel.get(FuelType::Gas),
+        fuel: load.descriptor().fuel,
+        expected_mean_w: load.expected_mean_power_w(),
+        zone_sensible_gain_w: ports
+            .thermal
+            .first()
+            .map(|thermal| thermal.heat().sensible_w()),
+    }
+}
+
+/// The HPXML bodies for every gas load family whose `annual_gas_j` must
+/// route onto `gas_schedule_source` and scale with `UsageMultiplier` exactly
+/// once.
+fn gas_scheduled_load_cases() -> Vec<LoadFamilyCase> {
+    let slab = "<Enclosure><Walls/><Foundations><Foundation>\
+                <FoundationType><SlabOnGrade/></FoundationType>\
+                </Foundation></Foundations></Enclosure>";
+    let extension = format!(
+        "<extension><UsageMultiplier>{{m}}</UsageMultiplier>\
+         <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+         <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+         <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+         </extension>"
+    );
+    vec![
+        LoadFamilyCase {
+            spec_name: "Gas Grill",
+            end_use: EndUse::COOKING,
+            equipment_type: "Gas Grill",
+            csv_column: "fuel_loads_grill",
+            body: format!(
+                "{slab}<MiscLoads><FuelLoad><SystemIdentifier id=\"grill1\"/>\
+                 <FuelLoadType>grill</FuelLoadType>\
+                 <Load><Units>therm/year</Units><Value>100</Value></Load>\
+                 {extension}</FuelLoad></MiscLoads>"
+            ),
+        },
+        LoadFamilyCase {
+            spec_name: "Gas Fireplace",
+            end_use: EndUse::OTHER,
+            equipment_type: "Gas Fireplace",
+            csv_column: "fuel_loads_fireplace",
+            body: format!(
+                "{slab}<MiscLoads><FuelLoad><SystemIdentifier id=\"fireplace1\"/>\
+                 <FuelLoadType>fireplace</FuelLoadType>\
+                 <Load><Units>therm/year</Units><Value>80</Value></Load>\
+                 {extension}</FuelLoad></MiscLoads>"
+            ),
+        },
+        LoadFamilyCase {
+            spec_name: "Gas Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Gas Lighting",
+            csv_column: "fuel_loads_lighting",
+            body: format!(
+                "{slab}<MiscLoads><FuelLoad><SystemIdentifier id=\"gaslight1\"/>\
+                 <FuelLoadType>lighting</FuelLoadType>\
+                 <Load><Units>therm/year</Units><Value>30</Value></Load>\
+                 {extension}</FuelLoad></MiscLoads>"
+            ),
+        },
+        LoadFamilyCase {
+            spec_name: "Pool Heater",
+            end_use: EndUse::POOL_HEATER,
+            equipment_type: "Pool Heater",
+            csv_column: "pool_heater",
+            body: format!(
+                "{slab}<Pools><Pool><Type>unknown</Type><Heater>\
+                 <SystemIdentifier id=\"poolheater1\"/>\
+                 <Load><Units>therm/year</Units><Value>200</Value></Load>\
+                 {extension}</Heater></Pool></Pools>"
+            ),
+        },
+        LoadFamilyCase {
+            spec_name: "Spa Heater",
+            end_use: EndUse::SPA_HEATER,
+            equipment_type: "Spa Heater",
+            csv_column: "permanent_spa_heater",
+            body: format!(
+                "{slab}<HotTubs><HotTub><Type>unknown</Type><Heater>\
+                 <SystemIdentifier id=\"spaheater1\"/>\
+                 <Load><Units>therm/year</Units><Value>50</Value></Load>\
+                 {extension}</Heater></HotTub></HotTubs>"
+            ),
+        },
+    ]
+}
+
+/// A gas scheduled load must route `annual_gas_j` onto `gas_schedule_source`,
+/// draw zero electric power, classify as `FuelType::Gas`, report a zero
+/// expected mean power, and scale `ports.fuel` linearly with the usage
+/// multiplier: `P = annual_gas_j * m / 31_536_000`.
+fn assert_gas_load_routes_and_scales(case: &LoadFamilyCase, use_column: bool) -> SteppedLoad {
+    let (spec, schedule) = resolve_case(case, CASE_MULTIPLIER, use_column);
+    let expected_source = if use_column {
+        "column"
+    } else {
+        "daily_profile"
+    };
+    assert_eq!(
+        spec.parameters
+            .get("gas_schedule_source")
+            .and_then(Value::as_str),
+        Some(expected_source),
+        "{}: expected the {expected_source} gas tier",
+        case.spec_name
+    );
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some("constant"),
+        "{}: a gas-only load must draw no electric power",
+        case.spec_name
+    );
+    assert_eq!(
+        spec.parameters
+            .get("power_constant_w")
+            .and_then(Value::as_f64),
+        Some(0.0),
+        "{}: the electric carrier must be an explicit zero",
+        case.spec_name
+    );
+    assert_eq!(
+        spec.parameters
+            .get("usage_multiplier")
+            .and_then(Value::as_f64),
+        Some(CASE_MULTIPLIER),
+        "{}: the multiplier must reach the scheduled load",
+        case.spec_name
+    );
+    let annual_gas_j = spec
+        .parameters
+        .get("annual_gas_j")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{}: annual_gas_j must be present", case.spec_name));
+    let (baseline_spec, baseline_schedule) = resolve_case(case, 1.0, use_column);
+    let baseline_annual_gas_j = baseline_spec
+        .parameters
+        .get("annual_gas_j")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{}: baseline annual_gas_j", case.spec_name));
+    assert!(
+        (annual_gas_j - baseline_annual_gas_j).abs()
+            <= 1e-12 * baseline_annual_gas_j.abs().max(1.0),
+        "{}: the resolved annual gas energy must not include the multiplier \
+         (m={CASE_MULTIPLIER} gave {annual_gas_j}, m=1.0 gave {baseline_annual_gas_j})",
+        case.spec_name
+    );
+
+    let stepped = step_scheduled_load(
+        &spec,
+        &schedule,
+        0,
+        case.end_use.clone(),
+        case.equipment_type,
+    );
+    assert_eq!(
+        stepped.fuel,
+        FuelType::Gas,
+        "{}: the load must classify as gas",
+        case.spec_name
+    );
+    assert_eq!(
+        stepped.expected_mean_w,
+        Some(hares_equipment::ExpectedMeanPower::W(0.0)),
+        "{}: a gas-only load has zero expected electric mean",
+        case.spec_name
+    );
+    assert_eq!(
+        stepped.electrical_w, 0.0,
+        "{}: a gas-only load must draw zero electric power",
+        case.spec_name
+    );
+    let expected_gas_w = baseline_annual_gas_j * CASE_MULTIPLIER / SECONDS_PER_YEAR;
+    assert!(
+        (stepped.gas_w - expected_gas_w).abs() <= 1e-9 * expected_gas_w,
+        "{}: expected ports.fuel {expected_gas_w} W = annual_gas_j({baseline_annual_gas_j}) * m({CASE_MULTIPLIER}) / year, got {}",
+        case.spec_name,
+        stepped.gas_w
+    );
+
+    let baseline = step_scheduled_load(
+        &baseline_spec,
+        &baseline_schedule,
+        0,
+        case.end_use.clone(),
+        case.equipment_type,
+    );
+    let expected_baseline_w = baseline_annual_gas_j / SECONDS_PER_YEAR;
+    assert!(
+        (baseline.gas_w - expected_baseline_w).abs() <= 1e-9 * expected_baseline_w,
+        "{}: the multiplier-1.0 baseline must draw annual_gas_j / year \
+         ({expected_baseline_w} W), got {} W",
+        case.spec_name,
+        baseline.gas_w
+    );
+    stepped
+}
+
+/// The HPXML profile tier: with no CSV column for the equipment, the spec's
+/// flat HPXML fractions drive a `daily_profile` gas source.
+#[test]
+fn gas_load_families_route_onto_gas_schedule_source_on_the_profile_path() {
+    for case in gas_scheduled_load_cases() {
+        assert_gas_load_routes_and_scales(&case, false);
+    }
+}
+
+/// The CSV column tier: a flat column for the equipment drives a `column`
+/// gas source and must yield the same routing and scaling.
+#[test]
+fn gas_load_families_route_onto_gas_schedule_source_on_the_column_path() {
+    for case in gas_scheduled_load_cases() {
+        assert_gas_load_routes_and_scales(&case, true);
+    }
+}
+
+/// A declared zero gas load still has gas identity and a gas source, but
+/// neither carrier draws power on either schedule tier.
+#[test]
+fn declared_zero_gas_load_has_no_draw_on_either_schedule_tier() {
+    let mut case = gas_scheduled_load_cases()
+        .into_iter()
+        .find(|c| c.spec_name == "Gas Fireplace")
+        .expect("Gas Fireplace case");
+    case.body = case.body.replace("<Value>80</Value>", "<Value>0</Value>");
+    for use_column in [false, true] {
+        let stepped = assert_gas_load_routes_and_scales(&case, use_column);
+        assert_eq!(
+            stepped.gas_w, 0.0,
+            "a declared zero gas load must draw no fuel"
+        );
+    }
+}
+
+/// A gas fireplace keeps its zone heat gain: the combustion draw flows
+/// through the fuel port and the load's sensible gain fraction, so the
+/// thermal zone gain is preserved rather than billed as electric power.
+#[test]
+fn gas_fireplace_zone_gain_is_preserved() {
+    let case = gas_scheduled_load_cases()
+        .into_iter()
+        .find(|c| c.spec_name == "Gas Fireplace")
+        .expect("Gas Fireplace case");
+    let (spec, schedule) = resolve_case(&case, 1.0, true);
+    let stepped = step_scheduled_load(&spec, &schedule, 0, EndUse::OTHER, "Gas Fireplace");
+
+    let sensible_fraction = spec
+        .parameters
+        .get("sensible_gain_fraction")
+        .and_then(Value::as_f64)
+        .expect("Gas Fireplace sensible gain fraction");
+    let gain = stepped
+        .zone_sensible_gain_w
+        .expect("Gas Fireplace thermal zone port");
+    assert!(
+        gain > 0.0,
+        "a gas fireplace must still deliver its zone gain; got {gain} W"
+    );
+    assert!(
+        (gain - stepped.gas_w * sensible_fraction).abs() <= 1e-9 * gain,
+        "the zone gain ({gain} W) must equal the fuel draw ({}) times the sensible fraction \
+         ({sensible_fraction})",
+        stepped.gas_w
+    );
+}
+
+/// An unsupported `FuelLoadType` (including the HPXML catch-all `other`) fails
+/// closed at HPXML equipment resolution before schedule injection is reached.
+#[test]
+fn unsupported_fuel_load_type_fails_closed_at_hpxml_resolution() {
+    let xml = load_document(
+        "<Enclosure><Foundations><Foundation><SystemIdentifier id=\"f1\"/>\
+         <FoundationType><SlabOnGrade/></FoundationType>\
+         <Slab><SystemIdentifier id=\"s1\"/><Area>1000</Area></Slab>\
+         </Foundation></Foundations></Enclosure>\
+         <MiscLoads><FuelLoad><SystemIdentifier id=\"other1\"/>\
+         <FuelLoadType>other</FuelLoadType>\
+         <Load><Units>therm/year</Units><Value>50</Value></Load>\
+         </FuelLoad></MiscLoads>",
+    );
+    let building = parse_building(&xml).expect("HPXML parses");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("FuelLoadType=other must fail closed at equipment resolution");
+    assert!(
+        matches!(
+            err,
+            hares_input::hpxml::HpxmlError::InvalidField {
+                path: "MiscLoads/FuelLoad/FuelLoadType",
+                system_kind: "Fuel Load",
+                system_id: ref id,
+                value_received: ref received,
+                ..
+            } if id == "other1" && received == "other"
+        ),
+        "expected InvalidField naming MiscLoads/FuelLoad/FuelLoadType and \"other\", got {err:?}"
+    );
 }

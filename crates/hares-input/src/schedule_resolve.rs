@@ -1,8 +1,8 @@
-//! Resolve index-based schedule CSV columns into per-equipment kW schedules.
+//! Resolve index-based schedule CSV columns into per-equipment watt schedules.
 //!
 //! Mirrors OCHRE's `SCHEDULE_NAMES` mapping and `convert_power_column` logic:
-//! normalized schedule fractions are scaled to kW using
-//! `max_w = annual_kwh / 8760 / mean(fraction)`.
+//! normalized schedule fractions are scaled to watts using
+//! `max_w = annual_j / SECONDS_PER_YEAR / mean(fraction)`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -30,8 +30,9 @@ use crate::defaults::DefaultsStore;
 use crate::draw_profile::normalize_draw_profile_at_mean;
 use crate::hpxml::{MICROWAVE_DEFAULT_ANNUAL_KWH, build_spec};
 use crate::schedule::{
-    ColumnAggregation, ScheduleColumn, ScheduleFormatFamily, ScheduleTimeSeries,
-    resolve_occupancy_column, schedule_format_family,
+    ColumnAggregation, PhysicalLineIndex, ScheduleColumn, ScheduleFormatFamily, ScheduleTimeSeries,
+    csv_record_reader, ends_inside_unterminated_quote, next_record_span, resolve_occupancy_column,
+    schedule_format_family,
 };
 use crate::setpoint_source::SetpointSource;
 
@@ -395,7 +396,7 @@ const COLUMN_MAPPINGS: &[ColumnMapping] = &[
 /// `inject_occupancy_schedule`.
 pub const DEFAULT_SCHEDULES_CSV: &str = "Default Schedule Parameters.csv";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DefaultScheduleProfile {
     /// The 24 hourly fractions for weekdays.
     pub weekday_fractions: [f64; 24],
@@ -496,12 +497,18 @@ impl ProfileRow<'_> {
 /// `Default Schedule Parameters.csv` in `defaults_dir`, keyed by "OCHRE Name"
 /// (e.g. "Indoor Lighting", "MELs").
 ///
-/// Strict: an unreadable file, a row with fewer than five fields, a value
-/// that does not parse, a value count other than 24 (fractions) or 12
-/// (monthly multipliers), a second row for the same profile and element,
-/// and a profile missing any of its
+/// Strict: an unreadable file, a file with no records at all, a row with
+/// fewer than five fields, a value that does not parse, a value count other
+/// than 24 (fractions) or 12 (monthly multipliers), a second row for the
+/// same profile and element, and a profile missing any of its
 /// `weekday_fractions` / `weekend_fractions` / `month_multipliers` rows are
-/// all errors naming the file, the line, the profile and the element.
+/// all errors. Every error names the file; record errors also name the
+/// physical 1-based line and, where available, the profile and element.
+/// Blank lines between records are skipped; otherwise the file is parsed as
+/// RFC 4180 CSV through the same record reader as the schedule files. The
+/// single-line header must name `OCHRE Name`, `OCHRE Element`, and `Values`
+/// in columns three through five, with `Data Source` optional in column six;
+/// additional trailing columns are ignored.
 pub fn load_default_profiles(defaults_dir: &Path) -> Result<DefaultProfiles, HaresError> {
     crate::parse_counts::bump_profiles();
     let csv_path = defaults_dir.join(DEFAULT_SCHEDULES_CSV);
@@ -531,15 +538,82 @@ fn parse_profiles_csv(content: &str, csv_path: &Path) -> Result<DefaultProfiles,
     let mut weekend_map: HashMap<String, (usize, [f64; 24])> = HashMap::new();
     let mut month_map: HashMap<String, (usize, [f64; 12])> = HashMap::new();
 
-    for (idx, line) in content.lines().enumerate().skip(1) {
-        let line_no = idx + 1;
+    let (content, mut reader) = csv_record_reader(content);
+    let lines = PhysicalLineIndex::new(content.as_bytes());
+    let mut record = csv::StringRecord::new();
 
-        // Parse CSV line handling quoted "Values" field
-        let fields = parse_csv_line(line);
+    // An unterminated quoted field swallows every remaining byte through
+    // EOF, so only the record whose span reaches the end of the input can be
+    // truncated; `ends_inside_unterminated_quote` owns that check and its
+    // rationale. Applied to the header record too: an unterminated header
+    // quote swallows the rest of the file.
+    let unterminated_quote = |start: usize, end: usize, line_no: usize| {
+        ends_inside_unterminated_quote(content, start, end).then(|| {
+            HaresError::Io(format!(
+                "'{}' line {line_no}: unterminated quoted field at end of CSV",
+                csv_path.display()
+            ))
+        })
+    };
+
+    // The first non-blank record is the header.
+    let (header_start, header_end) = next_record_span(&mut reader, &mut record, content)
+        .map_err(|err| profiles_csv_error(csv_path, err, &lines))?
+        .ok_or_else(|| {
+            HaresError::Io(format!(
+                "'{}': the default schedule profiles CSV is empty",
+                csv_path.display()
+            ))
+        })?;
+    let header_line = lines.line_at(header_start as u64) as usize;
+    if let Some(err) = unterminated_quote(header_start, header_end, header_line) {
+        return Err(err);
+    }
+    // The EOF guard cannot infer intent when a quote left open in the header
+    // is closed by a later record's quoted values. The header is single-line:
+    // this rejects that malformed record even when the quote opens in an
+    // ignored trailing column. Validate the columns the loader relies on too,
+    // so a malformed header cannot silently discard its first data record.
+    let valid_header = record.len() >= 5
+        && record
+            .iter()
+            .all(|field| !field.contains('\n') && !field.contains('\r'))
+        && ["OCHRE Name", "OCHRE Element", "Values"]
+            .iter()
+            .enumerate()
+            .all(|(index, expected)| {
+                record
+                    .get(index + 2)
+                    .is_some_and(|actual| actual.trim() == *expected)
+            })
+        && (record.len() == 5
+            || record
+                .get(5)
+                .is_some_and(|actual| actual.trim() == "Data Source"));
+    if !valid_header {
+        return Err(HaresError::Io(format!(
+            "'{}' line {header_line}: malformed CSV header: expected a single-line header \
+             with OCHRE Name, OCHRE Element, and Values in columns 3 through 5, with \
+             optional Data Source in column 6",
+            csv_path.display()
+        )));
+    }
+
+    while let Some((start, end)) = next_record_span(&mut reader, &mut record, content)
+        .map_err(|err| profiles_csv_error(csv_path, err, &lines))?
+    {
+        let line_no = lines.line_at(start as u64) as usize;
+        if let Some(err) = unterminated_quote(start, end, line_no) {
+            return Err(err);
+        }
+
+        // Parse CSV record handling quoted "Values" field
+        let fields: Vec<&str> = record.iter().collect();
         if fields.len() < 5 {
+            let raw = content.get(start..end).unwrap_or_default();
             return Err(HaresError::Io(format!(
                 "'{}' line {line_no}: row has {} fields, expected at least 5 \
-                 (Schedule Name, Element, OCHRE Name, OCHRE Element, Values, Data Source): '{line}'",
+                 (Schedule Name, Element, OCHRE Name, OCHRE Element, Values, Data Source): '{raw}'",
                 csv_path.display(),
                 fields.len(),
             )));
@@ -660,24 +734,18 @@ fn parse_profiles_csv(content: &str, csv_path: &Path) -> Result<DefaultProfiles,
     })
 }
 
-/// Parse a single CSV line, respecting double-quoted fields.
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in line.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(current.clone());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    fields.push(current);
-    fields
+/// Map a `csv::Error` to a profiles parse error naming the file and the
+/// 1-based physical line the reader reported.
+fn profiles_csv_error(csv_path: &Path, err: csv::Error, lines: &PhysicalLineIndex) -> HaresError {
+    let line = err
+        .position()
+        .map_or("unknown line".to_string(), |position| {
+            format!("line {}", lines.line_at(position.byte()))
+        });
+    HaresError::Io(format!(
+        "'{}' {line}: malformed CSV: {err}",
+        csv_path.display()
+    ))
 }
 
 /// Compute the annual mean of a schedule profile analytically.
@@ -1928,23 +1996,221 @@ fn inject_power_schedule(
     profiles: &DefaultProfiles,
     pre_period_columns: Option<&[ScheduleColumn]>,
 ) -> Result<(), HaresError> {
-    // Skip if equipment already has power schedule source keys.
-    if spec.parameters.keys().any(|k| {
-        k.starts_with("power_schedule_")
-            || k.starts_with("power_profile_")
-            || k == "power_constant_w"
-    }) {
+    // Skip if equipment already has any electric or gas schedule source key.
+    if spec_has_power_or_gas_schedule_source(spec) {
         return Ok(());
     }
 
-    let col_name = normalize_schedule_col_name(mapping.csv_column);
-    let schedule_len = schedule.len();
+    let Some(resolved) = resolve_power_schedule_tier(
+        spec,
+        mapping,
+        csv_col_map,
+        schedule,
+        upsample_factor,
+        profiles,
+        pre_period_columns,
+    )?
+    else {
+        return Ok(());
+    };
 
+    let has_electric = spec_declares_electric_power_field(spec);
+    let has_gas = spec.parameters.contains_key("annual_gas_j");
+    let mean_fraction = resolved.mean_fraction;
+
+    // The electric carrier: an electric-only (or power-less) load keeps the
+    // existing single-carrier behavior, fail-closed error included. A
+    // gas-only load draws no electric power, and a dual-fuel load with no
+    // positive electric peak falls back to the same explicit zero: a
+    // constant-zero electric source is the one shape `ScheduledLoad::init`
+    // reads as "no electric draw", which classifies the load as `Gas`.
+    let electric_max_w = match (has_electric, has_gas) {
+        (true, false) | (false, false) => {
+            Some(resolve_max_w(spec, mean_fraction, &resolved.source)?)
+        }
+        (false, true) => None,
+        (true, true) => determine_electric_max_w(spec, mean_fraction).filter(|max_w| *max_w > 0.0),
+    };
+    match electric_max_w {
+        Some(max_w) => {
+            resolved
+                .tier
+                .inject_carrier(spec, PowerCarrier::Electric, max_w, schedule)?
+        }
+        None => inject_compact_constant_power(spec, 0.0),
+    }
+
+    if has_gas {
+        // A declared gas load (a declared zero included) bills through the
+        // fuel port: its peak is the annual gas energy over the schedule's
+        // mean fraction, an explicit zero when the schedule never runs it.
+        let gas_max_w = determine_gas_max_w(spec, mean_fraction).unwrap_or(0.0);
+        resolved
+            .tier
+            .inject_carrier(spec, PowerCarrier::Gas, gas_max_w, schedule)?;
+    }
+
+    Ok(())
+}
+
+/// Whether the spec already carries any electric or gas schedule source key:
+/// the resolver leaves a spec another stage (or an override) already wired
+/// alone.
+fn spec_has_power_or_gas_schedule_source(spec: &EquipmentSpec) -> bool {
+    spec.parameters.keys().any(|k| {
+        k.starts_with("power_schedule_")
+            || k.starts_with("power_profile_")
+            || k == "power_constant_w"
+            || k.starts_with("gas_schedule_")
+            || k.starts_with("gas_profile_")
+            || k == "gas_constant_w"
+    })
+}
+
+/// Whether the spec declares an electric power field (even at zero):
+/// `max_electric_power_w` or `annual_electric_j`.
+fn spec_declares_electric_power_field(spec: &EquipmentSpec) -> bool {
+    spec.parameters.contains_key("max_electric_power_w")
+        || spec.parameters.contains_key("annual_electric_j")
+}
+
+/// A power-category scheduled load's carrier, whose schedule source keys the
+/// resolver records under that carrier's names.
+#[derive(Clone, Copy)]
+enum PowerCarrier {
+    Electric,
+    Gas,
+}
+
+impl PowerCarrier {
+    /// The carrier's raw-key prefix and derived-column diagnostic label.
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Electric => "power",
+            Self::Gas => "gas",
+        }
+    }
+
+    /// The derived CSV column's name for this carrier and spec.
+    fn derived_column_name(self, spec_name: &str) -> String {
+        format!(
+            "{}_schedule_w_{}",
+            self.key_prefix(),
+            normalize_schedule_col_name(spec_name)
+        )
+    }
+
+    /// Record the compact column-source keys for this carrier.
+    fn set_column_source(self, spec: &mut EquipmentSpec, col_idx: usize) {
+        let prefix = self.key_prefix();
+        spec.parameters
+            .insert(format!("{prefix}_schedule_source"), Value::from("column"));
+        spec.parameters.insert(
+            format!("{prefix}_schedule_col"),
+            Value::from(col_idx as u64),
+        );
+    }
+
+    /// Record the compact daily-profile source keys for this carrier.
+    fn set_profile_source(
+        self,
+        spec: &mut EquipmentSpec,
+        profile: &DefaultScheduleProfile,
+        max_w: f64,
+    ) {
+        let prefix = self.key_prefix();
+        spec.parameters.insert(
+            format!("{prefix}_schedule_source"),
+            Value::from("daily_profile"),
+        );
+        // The derived max is W (SI) already.
+        spec.parameters
+            .insert(format!("{prefix}_profile_max_w"), Value::from(max_w));
+        for (suffix, values) in [
+            ("profile_weekday", &profile.weekday_fractions[..]),
+            ("profile_weekend", &profile.weekend_fractions[..]),
+            ("profile_month", &profile.month_multipliers[..]),
+        ] {
+            spec.parameters.insert(
+                format!("{prefix}_{suffix}"),
+                Value::Array(values.iter().map(|v| Value::from(*v)).collect()),
+            );
+        }
+    }
+}
+
+/// A power-category load's schedule source, resolved once and shared by every
+/// carrier the load declares.
+enum PowerScheduleTier {
+    /// The schedule's own CSV fraction column: the per-step fractions each
+    /// derived carrier column is built from.
+    Column(ScheduleColumn),
+    /// A daily profile, from the spec's HPXML fractions or the defaults store.
+    /// Boxed: a profile is far larger than the column variant's `Arc`.
+    Profile(Box<DefaultScheduleProfile>),
+}
+
+impl PowerScheduleTier {
+    /// Inject one carrier from this tier at the given peak power: a derived
+    /// per-step column for the CSV tier, a daily profile for the profile tier.
+    fn inject_carrier(
+        &self,
+        spec: &mut EquipmentSpec,
+        carrier: PowerCarrier,
+        max_w: f64,
+        schedule: &mut ScheduleTimeSeries,
+    ) -> Result<(), HaresError> {
+        match self {
+            Self::Column(fraction_series) => {
+                let column_name = carrier.derived_column_name(&spec.name);
+                let w_series: Vec<f64> = fraction_series.iter().map(|f| f * max_w).collect();
+                let derived_col_idx = schedule
+                    .append_derived_column(&column_name, w_series, ColumnAggregation::Mean)
+                    .map_err(|err| {
+                        let msg = format!(
+                            "failed to append derived {} column for {}: {err}",
+                            carrier.key_prefix(),
+                            spec.name
+                        );
+                        tracing::error!(equipment = %spec.name, error = %err, "{msg}");
+                        HaresError::Io(msg)
+                    })?;
+                carrier.set_column_source(spec, derived_col_idx);
+            }
+            Self::Profile(profile) => carrier.set_profile_source(spec, profile, max_w),
+        }
+        Ok(())
+    }
+}
+
+/// A power-category load's resolved schedule source: the tier, its annual mean
+/// fraction, and a description for the fail-closed power error.
+struct ResolvedPowerSchedule {
+    tier: PowerScheduleTier,
+    mean_fraction: f64,
+    source: String,
+}
+
+/// Resolve a power-category load's schedule source through the three-tier
+/// chain: the schedule's own CSV fraction column, then the spec's HPXML
+/// extension fractions, then the defaults store's profile. `Ok(None)` when the
+/// schedule is empty (nothing to wire); `Err` when the schedule runs but no
+/// tier supplies a source.
+fn resolve_power_schedule_tier(
+    spec: &EquipmentSpec,
+    mapping: &ColumnMapping,
+    csv_col_map: &HashMap<String, usize>,
+    schedule: &ScheduleTimeSeries,
+    upsample_factor: u32,
+    profiles: &DefaultProfiles,
+    pre_period_columns: Option<&[ScheduleColumn]>,
+) -> Result<Option<ResolvedPowerSchedule>, HaresError> {
+    let col_name = normalize_schedule_col_name(mapping.csv_column);
     if let Some(&col_idx) = csv_col_map.get(col_name.as_str()) {
-        // CSV column exists -- use it directly and add a derived kW column.
+        // CSV column exists -- use it directly and add a derived W column.
         let fraction_series = schedule.columns[col_idx].clone();
         if fraction_series.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         // The design level's mean comes from the pre-period column
@@ -1956,78 +2222,61 @@ fn inject_power_schedule(
             &fraction_series,
             upsample_factor,
         );
-
-        let max_w = resolve_max_w(
-            spec,
+        return Ok(Some(ResolvedPowerSchedule {
+            tier: PowerScheduleTier::Column(fraction_series),
             mean_fraction,
-            &format!("the schedule column '{col_name}'"),
-        )?;
-
-        let w_series: Vec<f64> = fraction_series.iter().map(|f| f * max_w).collect();
-        let derived_col_idx = schedule
-            .append_derived_column(
-                &format!(
-                    "power_schedule_w_{}",
-                    normalize_schedule_col_name(spec.name.as_str())
-                ),
-                w_series,
-                ColumnAggregation::Mean,
-            )
-            .map_err(|err| {
-                let msg = format!(
-                    "failed to append derived power column for {}: {err}",
-                    spec.name
-                );
-                tracing::error!(equipment = %spec.name, error = %err, "{msg}");
-                HaresError::Io(msg)
-            })?;
-        inject_compact_column_power(spec, derived_col_idx);
-    } else if schedule_len > 0 {
-        // No CSV column -- prefer building-specific HPXML profile, then generic defaults.
-        if let Some(profile) = resolve_hpxml_profile(spec) {
-            // Routine 3-tier resolution: ResStock and BEopt schedules
-            // intentionally run on HPXML profile fractions, so this is a
-            // debug-level provenance note, not a warning.
-            tracing::debug!(
-                "schedule_resolve: no CSV column '{}' for '{}'; using HPXML profile fractions",
-                col_name,
-                mapping.equipment_name
-            );
-            let max_w = resolve_max_w(
-                spec,
-                annual_mean_fraction(&profile),
-                "the HPXML schedule fractions on the spec",
-            )?;
-            inject_compact_profile_power(spec, &profile, max_w);
-        } else if let Some(profile) = profiles.find(mapping.equipment_name) {
-            // Routine 3-tier resolution: ResStock and BEopt schedules
-            // intentionally run on the default profiles, so this is a
-            // debug-level provenance note, not a warning.
-            tracing::debug!(
-                "schedule_resolve: no CSV column '{}' for '{}'; using default profile",
-                col_name,
-                mapping.equipment_name
-            );
-            let max_w = resolve_max_w(
-                spec,
-                annual_mean_fraction(profile),
-                &format!(
-                    "the default schedule profile for '{}'",
-                    mapping.equipment_name
-                ),
-            )?;
-            inject_compact_profile_power(spec, profile, max_w);
-        } else {
-            return Err(HaresError::Io(format!(
-                "equipment '{}' has no schedule source: no '{}' column in the \
-                 schedule file, no HPXML schedule fractions on the spec, and {}",
-                spec.name,
-                col_name,
-                profiles.missing_profile(mapping.equipment_name),
-            )));
-        }
+            source: format!("the schedule column '{col_name}'"),
+        }));
     }
-    Ok(())
+
+    if schedule.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(profile) = resolve_hpxml_profile(spec) {
+        // Routine 3-tier resolution: ResStock and BEopt schedules
+        // intentionally run on HPXML profile fractions, so this is a
+        // debug-level provenance note, not a warning.
+        tracing::debug!(
+            "schedule_resolve: no CSV column '{}' for '{}'; using HPXML profile fractions",
+            col_name,
+            mapping.equipment_name
+        );
+        let mean_fraction = annual_mean_fraction(&profile);
+        return Ok(Some(ResolvedPowerSchedule {
+            tier: PowerScheduleTier::Profile(Box::new(profile)),
+            mean_fraction,
+            source: "the HPXML schedule fractions on the spec".to_string(),
+        }));
+    }
+
+    if let Some(profile) = profiles.find(mapping.equipment_name) {
+        // Routine 3-tier resolution: ResStock and BEopt schedules
+        // intentionally run on the default profiles, so this is a
+        // debug-level provenance note, not a warning.
+        tracing::debug!(
+            "schedule_resolve: no CSV column '{}' for '{}'; using default profile",
+            col_name,
+            mapping.equipment_name
+        );
+        let mean_fraction = annual_mean_fraction(profile);
+        return Ok(Some(ResolvedPowerSchedule {
+            tier: PowerScheduleTier::Profile(Box::new(profile.clone())),
+            mean_fraction,
+            source: format!(
+                "the default schedule profile for '{}'",
+                mapping.equipment_name
+            ),
+        }));
+    }
+
+    Err(HaresError::Io(format!(
+        "equipment '{}' has no schedule source: no '{}' column in the \
+         schedule file, no HPXML schedule fractions on the spec, and {}",
+        spec.name,
+        col_name,
+        profiles.missing_profile(mapping.equipment_name),
+    )))
 }
 
 /// Inject occupancy schedule data into the schedule timeseries using a three-tier
@@ -2317,6 +2566,44 @@ fn determine_max_w(spec: &EquipmentSpec, mean_fraction: f64) -> Option<f64> {
     Some((annual_j / SECONDS_PER_YEAR) / mean_fraction)
 }
 
+/// Derive the electric peak power [W] from the spec's electric fields alone:
+/// the declared `max_electric_power_w`, else the annual electric energy over
+/// the schedule's mean fraction. `None` when neither is present or the
+/// declared annual energy is not positive.
+fn determine_electric_max_w(spec: &EquipmentSpec, mean_fraction: f64) -> Option<f64> {
+    if let Some(max_w) = spec
+        .parameters
+        .get("max_electric_power_w")
+        .and_then(|v| v.as_f64())
+    {
+        return Some(max_w);
+    }
+    let annual_electric_j = spec
+        .parameters
+        .get("annual_electric_j")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if annual_electric_j <= 0.0 || mean_fraction <= 0.0 {
+        return None;
+    }
+    Some((annual_electric_j / SECONDS_PER_YEAR) / mean_fraction)
+}
+
+/// Derive the gas peak power [W] from the spec's declared `annual_gas_j` over
+/// the schedule's mean fraction. `None` when the field is absent or not
+/// positive.
+fn determine_gas_max_w(spec: &EquipmentSpec, mean_fraction: f64) -> Option<f64> {
+    let annual_gas_j = spec
+        .parameters
+        .get("annual_gas_j")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if annual_gas_j <= 0.0 || mean_fraction <= 0.0 {
+        return None;
+    }
+    Some((annual_gas_j / SECONDS_PER_YEAR) / mean_fraction)
+}
+
 /// Determine an equipment's peak power from its schedule source, or fail
 /// when the power is undeterminable.
 ///
@@ -2488,59 +2775,6 @@ fn fan_rated_power_w(spec: &EquipmentSpec) -> Option<f64> {
         .get("exhaust_fan_power_w")
         .and_then(|v| v.as_f64());
     total(supply, exhaust).or_else(|| spec.parameters.get("fan_power_w").and_then(|v| v.as_f64()))
-}
-
-fn inject_compact_column_power(spec: &mut EquipmentSpec, col_idx: usize) {
-    spec.parameters
-        .insert("power_schedule_source".to_string(), Value::from("column"));
-    spec.parameters.insert(
-        "power_schedule_col".to_string(),
-        Value::from(col_idx as u64),
-    );
-}
-
-fn inject_compact_profile_power(
-    spec: &mut EquipmentSpec,
-    profile: &DefaultScheduleProfile,
-    max_w: f64,
-) {
-    spec.parameters.insert(
-        "power_schedule_source".to_string(),
-        Value::from("daily_profile"),
-    );
-    // The derived max is W (SI) already.
-    spec.parameters
-        .insert("power_profile_max_w".to_string(), Value::from(max_w));
-    spec.parameters.insert(
-        "power_profile_weekday".to_string(),
-        Value::Array(
-            profile
-                .weekday_fractions
-                .iter()
-                .map(|v| Value::from(*v))
-                .collect(),
-        ),
-    );
-    spec.parameters.insert(
-        "power_profile_weekend".to_string(),
-        Value::Array(
-            profile
-                .weekend_fractions
-                .iter()
-                .map(|v| Value::from(*v))
-                .collect(),
-        ),
-    );
-    spec.parameters.insert(
-        "power_profile_month".to_string(),
-        Value::Array(
-            profile
-                .month_multipliers
-                .iter()
-                .map(|v| Value::from(*v))
-                .collect(),
-        ),
-    );
 }
 
 fn inject_compact_constant_power(spec: &mut EquipmentSpec, constant_w: f64) {
@@ -2848,23 +3082,7 @@ mod tests {
     }
 
     fn make_schedule_with_lighting_column(values: &[f64]) -> ScheduleTimeSeries {
-        let start =
-            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid datetime");
-        let timestamps = (0..values.len())
-            .map(|i| start + Duration::hours(i as i64))
-            .collect::<Vec<_>>();
-
-        let mut column_index = HashMap::new();
-        column_index.insert("lighting_interior".to_string(), 0);
-        ScheduleTimeSeries {
-            timestamps: Arc::new(timestamps),
-            column_names: vec!["lighting_interior".to_string()],
-            columns: vec![Arc::new(values.to_vec())],
-            column_index,
-            source_step_secs: 3600,
-            column_aggregations: vec![crate::ColumnAggregation::Mean],
-            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
-        }
+        make_schedule_with_column("lighting_interior", values)
     }
 
     fn make_schedule_with_water_heater_columns(
@@ -3004,6 +3222,36 @@ mod tests {
             instance_name: None,
             name: name.to_string(),
             fuel_type: FuelType::Electric,
+            parameters,
+            zip_params: None,
+            typed_overrides: serde_json::Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        }
+    }
+
+    /// A fuel spec with the declared annual energy fields (J) and the gas
+    /// carrier the HPXML resolver builds.
+    fn make_fuel_spec(
+        name: &str,
+        annual_electric_j: Option<f64>,
+        annual_gas_j: Option<f64>,
+    ) -> EquipmentSpec {
+        let mut parameters = Map::new();
+        if let Some(j) = annual_electric_j {
+            parameters.insert("annual_electric_j".to_string(), Value::from(j));
+        }
+        if let Some(j) = annual_gas_j {
+            parameters.insert("annual_gas_j".to_string(), Value::from(j));
+        }
+        EquipmentSpec {
+            instance_name: None,
+            name: name.to_string(),
+            fuel_type: FuelType::Gas,
             parameters,
             zip_params: None,
             typed_overrides: serde_json::Map::new(),
@@ -4519,6 +4767,418 @@ mod tests {
         );
     }
 
+    // ── HPXML fuel scheduled-load gas_schedule_source routing ──
+
+    /// The declared gas peak [W] for a gas carrier at the given mean fraction.
+    fn expected_gas_max_w(annual_gas_j: f64, mean_fraction: f64) -> f64 {
+        (annual_gas_j / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction
+    }
+
+    fn assert_series_approx(got: &[f64], want: &[f64], context: &str) {
+        assert_eq!(got.len(), want.len(), "{context}: length mismatch");
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            let tol = 1e-9 * w.abs().max(1.0);
+            assert!(
+                (g - w).abs() <= tol,
+                "{context}: index {i}: got {g}, want {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn gas_only_load_routes_onto_gas_schedule_source_on_the_column_tier() {
+        let annual_gas_j = 100.0 * 3.6e6;
+        let fractions = [0.2, 1.0, 0.4];
+        let mean_fraction: f64 = fractions.iter().sum::<f64>() / fractions.len() as f64;
+        let mut schedule = make_schedule_with_column("fuel_loads_grill", &fractions);
+        let mut specs = vec![make_fuel_spec("Gas Grill", None, Some(annual_gas_j))];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("a gas-only load on a CSV column must inject");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("constant"),
+            "a gas-only load draws no electric power"
+        );
+        assert_eq!(
+            spec.parameters
+                .get("power_constant_w")
+                .and_then(Value::as_f64),
+            Some(0.0)
+        );
+        assert!(
+            !spec.parameters.contains_key("power_schedule_col"),
+            "a gas-only load must not wire an electric column"
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_schedule_source")
+                .and_then(Value::as_str),
+            Some("column")
+        );
+        let gas_col = spec
+            .parameters
+            .get("gas_schedule_col")
+            .and_then(Value::as_u64)
+            .expect("gas_schedule_col") as usize;
+        assert_eq!(schedule.column_names[gas_col], "gas_schedule_w_gas_grill");
+        let gas_max_w = expected_gas_max_w(annual_gas_j, mean_fraction);
+        let want: Vec<f64> = fractions.iter().map(|f| f * gas_max_w).collect();
+        assert_series_approx(
+            schedule.columns[gas_col].as_slice(),
+            &want,
+            "derived gas column",
+        );
+    }
+
+    #[test]
+    fn gas_only_load_routes_onto_gas_schedule_source_on_the_profile_tier() {
+        let annual_gas_j = 100.0 * 3.6e6;
+        let mut spec = make_fuel_spec("Gas Fireplace", None, Some(annual_gas_j));
+        for key in ["weekday_schedule_fractions", "weekend_schedule_fractions"] {
+            spec.parameters.insert(
+                key.to_string(),
+                Value::Array((0..24).map(|_| Value::from(1.0)).collect()),
+            );
+        }
+        let mut schedule = make_schedule(24);
+        let mut specs = vec![spec];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("a gas-only load on the HPXML profile tier must inject");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("constant")
+        );
+        assert_eq!(
+            spec.parameters
+                .get("power_constant_w")
+                .and_then(Value::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_schedule_source")
+                .and_then(Value::as_str),
+            Some("daily_profile")
+        );
+        let gas_max_w = spec
+            .parameters
+            .get("gas_profile_max_w")
+            .and_then(Value::as_f64)
+            .expect("gas_profile_max_w");
+        let want = annual_gas_j / hares_physics::constants::SECONDS_PER_YEAR;
+        assert!(
+            (gas_max_w - want).abs() <= 1e-9 * want.abs(),
+            "flat fractions give gas_profile_max_w = annual_gas_j / year, got {gas_max_w}"
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_profile_weekday")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn declared_zero_gas_load_still_routes_onto_gas_schedule_source() {
+        let mut schedule = make_schedule_with_column("fuel_loads_lighting", &[0.2, 1.0, 0.4]);
+        let mut specs = vec![make_fuel_spec("Gas Lighting", None, Some(0.0))];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("a declared zero gas load must still inject its gas source");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("constant")
+        );
+        assert_eq!(
+            spec.parameters
+                .get("power_constant_w")
+                .and_then(Value::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_schedule_source")
+                .and_then(Value::as_str),
+            Some("column")
+        );
+        let gas_col = spec
+            .parameters
+            .get("gas_schedule_col")
+            .and_then(Value::as_u64)
+            .expect("gas_schedule_col") as usize;
+        assert!(
+            schedule.columns[gas_col].iter().all(|v| *v == 0.0),
+            "a declared zero gas load derives an all-zero gas column"
+        );
+    }
+
+    #[test]
+    fn dual_fuel_load_injects_both_carriers() {
+        let annual_electric_j = 44.0 * 3.6e6;
+        let annual_gas_j = 153.0 * 3.6e6;
+        let fractions = [0.2, 1.0, 0.4];
+        let mean_fraction: f64 = fractions.iter().sum::<f64>() / fractions.len() as f64;
+        let mut schedule = make_schedule_with_column("pool_heater", &fractions);
+        let mut specs = vec![make_fuel_spec(
+            "Pool Heater",
+            Some(annual_electric_j),
+            Some(annual_gas_j),
+        )];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("a dual-fuel load must inject both carriers");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("column")
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_schedule_source")
+                .and_then(Value::as_str),
+            Some("column")
+        );
+        let power_col = spec
+            .parameters
+            .get("power_schedule_col")
+            .and_then(Value::as_u64)
+            .expect("power_schedule_col") as usize;
+        let power_max_w =
+            annual_electric_j / hares_physics::constants::SECONDS_PER_YEAR / mean_fraction;
+        let want_power: Vec<f64> = fractions.iter().map(|f| f * power_max_w).collect();
+        assert_series_approx(
+            schedule.columns[power_col].as_slice(),
+            &want_power,
+            "derived power column",
+        );
+        let gas_col = spec
+            .parameters
+            .get("gas_schedule_col")
+            .and_then(Value::as_u64)
+            .expect("gas_schedule_col") as usize;
+        let gas_max_w = expected_gas_max_w(annual_gas_j, mean_fraction);
+        let want_gas: Vec<f64> = fractions.iter().map(|f| f * gas_max_w).collect();
+        assert_series_approx(
+            schedule.columns[gas_col].as_slice(),
+            &want_gas,
+            "derived gas column",
+        );
+    }
+
+    #[test]
+    fn dual_fuel_load_injects_both_carriers_on_the_profile_tier() {
+        let annual_electric_j = 44.0 * 3.6e6;
+        let annual_gas_j = 153.0 * 3.6e6;
+        let mut spec = make_fuel_spec("Pool Heater", Some(annual_electric_j), Some(annual_gas_j));
+        for key in ["weekday_schedule_fractions", "weekend_schedule_fractions"] {
+            spec.parameters.insert(
+                key.to_string(),
+                Value::Array((0..24).map(|_| Value::from(1.0)).collect()),
+            );
+        }
+        let mut schedule = make_schedule(24);
+        let mut specs = vec![spec];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("a dual-fuel load on the profile tier must inject both carriers");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("daily_profile")
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_schedule_source")
+                .and_then(Value::as_str),
+            Some("daily_profile")
+        );
+        let seconds_per_year = hares_physics::constants::SECONDS_PER_YEAR;
+        let power_max_w = spec
+            .parameters
+            .get("power_profile_max_w")
+            .and_then(Value::as_f64)
+            .expect("power_profile_max_w");
+        let gas_max_w = spec
+            .parameters
+            .get("gas_profile_max_w")
+            .and_then(Value::as_f64)
+            .expect("gas_profile_max_w");
+        assert!(
+            (power_max_w - annual_electric_j / seconds_per_year).abs() <= 1e-9 * power_max_w.abs(),
+            "flat fractions give power_profile_max_w = annual_electric_j / year"
+        );
+        assert!(
+            (gas_max_w - annual_gas_j / seconds_per_year).abs() <= 1e-9 * gas_max_w.abs(),
+            "flat fractions give gas_profile_max_w = annual_gas_j / year"
+        );
+    }
+
+    #[test]
+    fn dual_fuel_with_zero_electric_falls_back_to_constant_power() {
+        let mut schedule = make_schedule_with_column("pool_heater", &[0.2, 1.0, 0.4]);
+        let mut specs = vec![make_fuel_spec(
+            "Pool Heater",
+            Some(0.0),
+            Some(100.0 * 3.6e6),
+        )];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("a dual-fuel load with no electric peak must still inject");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("constant"),
+            "a zero electric peak falls back to a constant-zero electric source"
+        );
+        assert_eq!(
+            spec.parameters
+                .get("power_constant_w")
+                .and_then(Value::as_f64),
+            Some(0.0)
+        );
+        assert_eq!(
+            spec.parameters
+                .get("gas_schedule_source")
+                .and_then(Value::as_str),
+            Some("column")
+        );
+    }
+
+    #[test]
+    fn electric_only_load_does_not_route_onto_gas_schedule_source() {
+        let mut schedule = make_schedule_with_column("lighting_interior", &[0.2, 1.0, 0.4]);
+        let mut specs = vec![make_spec("Indoor Lighting", 100.0)];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("an electric-only load injects its electric source");
+
+        let spec = &specs[0];
+        assert_eq!(
+            spec.parameters
+                .get("power_schedule_source")
+                .and_then(Value::as_str),
+            Some("column")
+        );
+        let power_col = spec
+            .parameters
+            .get("power_schedule_col")
+            .and_then(Value::as_u64)
+            .expect("power_schedule_col") as usize;
+        assert_eq!(
+            schedule.column_names[power_col],
+            "power_schedule_w_indoor_lighting"
+        );
+        assert!(
+            !spec.parameters.contains_key("gas_schedule_source"),
+            "an electric-only load must not wire a gas source"
+        );
+        assert!(!spec.parameters.contains_key("gas_profile_max_w"));
+    }
+
+    #[test]
+    fn power_schedule_short_circuits_when_any_carrier_source_key_is_present() {
+        for (key, value) in [
+            ("power_schedule_source", Value::from("constant")),
+            ("power_profile_max_w", Value::from(0.0)),
+            ("power_constant_w", Value::from(0.0)),
+            ("gas_schedule_source", Value::from("constant")),
+            ("gas_profile_max_w", Value::from(0.0)),
+            ("gas_constant_w", Value::from(0.0)),
+        ] {
+            let mut spec = make_fuel_spec("Gas Grill", None, Some(100.0 * 3.6e6));
+            spec.parameters.insert(key.to_string(), value);
+            let original_parameters = spec.parameters.clone();
+            let mut schedule = make_schedule_with_column("fuel_loads_grill", &[0.2, 1.0, 0.4]);
+            let original_columns = schedule.columns.len();
+            let mut specs = vec![spec];
+
+            inject_schedule_into_specs(
+                &mut specs,
+                &mut schedule,
+                None,
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+            )
+            .expect("a pre-wired carrier source must be left alone");
+
+            assert_eq!(
+                specs[0].parameters, original_parameters,
+                "{key}: injection changed the pre-wired spec"
+            );
+            assert_eq!(
+                schedule.columns.len(),
+                original_columns,
+                "{key}: injection appended a derived column"
+            );
+        }
+    }
+
     // ── Helper: produce a defaults CSV that includes setpoint profiles ──
 
     fn write_defaults_csv_with_setpoints(path: &std::path::Path) {
@@ -4554,27 +5214,339 @@ mod tests {
     }
 
     /// A second row for the same profile and element is an error naming
-    /// both lines, never a silent override by the later row.
+    /// both lines, never a silent override by the later row, for both LF and
+    /// CRLF files.
     #[test]
     fn load_default_profiles_rejects_a_duplicate_profile_row() {
         let dir = tempdir().expect("create temp dir");
         write_defaults_csv_with_setpoints(dir.path());
         let path = dir.path().join("Default Schedule Parameters.csv");
-        let mut csv = std::fs::read_to_string(&path).expect("read the written csv");
-        csv.push_str(
-            "Schedules,Lighting,Indoor Lighting,month_multipliers,\"1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0\"\n",
+        let base = std::fs::read_to_string(&path).expect("read the written csv");
+        let content = format!(
+            "{base}Schedules,Lighting,Indoor Lighting,month_multipliers,\"1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0\"\n"
         );
-        std::fs::write(&path, csv).expect("rewrite the csv");
 
-        let err = super::load_default_profiles(dir.path())
-            .expect_err("a duplicate profile row must not override the first");
+        for terminator in ["\n", "\r\n"] {
+            std::fs::write(&path, content.replace('\n', terminator)).expect("rewrite the csv");
+            let err = super::load_default_profiles(dir.path())
+                .expect_err("a duplicate profile row must not override the first");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Indoor Lighting")
+                    && msg.contains("month_multipliers")
+                    && msg.contains("line 4")
+                    && msg.contains("line 11"),
+                "terminator {terminator:?}: the error names the profile, the element and both \
+                 lines, got: {msg}"
+            );
+        }
+    }
+
+    // ── Default-profile CSV record handling (RFC 4180 constructs) ──
+
+    /// A profiles CSV header plus one complete Indoor Lighting profile.
+    fn minimal_profiles_csv() -> String {
+        let weekday = ["0.5"; 24].join(",");
+        let weekend = ["0.25"; 24].join(",");
+        let months = ["1.0"; 12].join(",");
+        format!(
+            "Category,Name,OCHRE Name,OCHRE Element,Values,Data Source\n\
+             Schedules,Lighting,Indoor Lighting,weekday_fractions,\"{weekday}\"\n\
+             Schedules,Lighting,Indoor Lighting,weekend_fractions,\"{weekend}\"\n\
+             Schedules,Lighting,Indoor Lighting,month_multipliers,\"{months}\"\n"
+        )
+    }
+
+    fn parsed_lighting_profile(content: &str) -> super::DefaultScheduleProfile {
+        super::parse_default_profiles_str(content, std::path::Path::new("profiles.csv"))
+            .expect("the profiles CSV must parse")
+            .get("Indoor Lighting")
+            .expect("the Indoor Lighting profile must be loaded")
+            .clone()
+    }
+
+    /// A leading UTF-8 BOM is stripped before parsing, so a BOM-prefixed
+    /// profiles file parses like the same bytes without it (`str::trim`
+    /// does not remove U+FEFF).
+    #[test]
+    fn profiles_csv_accepts_a_leading_utf8_bom() {
+        let plain = minimal_profiles_csv();
+        let bommed = format!("\u{FEFF}{plain}");
+        assert_eq!(
+            parsed_lighting_profile(&bommed),
+            parsed_lighting_profile(&plain),
+            "a BOM-prefixed profiles file must parse to the same profiles"
+        );
+    }
+
+    /// CRLF line endings parse like LF: a Windows-authored profiles file
+    /// must not leave a trailing carriage return on its last field.
+    #[test]
+    fn profiles_csv_accepts_crlf_line_endings() {
+        let content = minimal_profiles_csv().replace('\n', "\r\n");
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+    }
+
+    /// Blank (and whitespace-only) lines between records are skipped, not
+    /// read as one-field rows.
+    #[test]
+    fn profiles_csv_accepts_blank_lines_between_records() {
+        let content = format!(
+            "\n{}\n   \n",
+            minimal_profiles_csv()
+                .trim_end_matches('\n')
+                .replace("\n", "\n\n")
+        );
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekend_fractions, [0.25; 24]);
+    }
+
+    /// Additional trailing metadata columns are ignored just as they are on
+    /// data rows; validating the known header prefix must not narrow that
+    /// existing replacement-file behaviour.
+    #[test]
+    fn profiles_csv_accepts_additional_trailing_columns() {
+        let content = minimal_profiles_csv().replace('\n', ",extra\n");
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+    }
+
+    /// A doubled quote inside a quoted profile name parses as one literal
+    /// quote (RFC 4180 escaping), never as a field terminator or two quotes
+    /// in the name used to retrieve the profile.
+    #[test]
+    fn profiles_csv_accepts_doubled_quotes_in_a_field() {
+        let content =
+            minimal_profiles_csv().replace("Indoor Lighting", "\"Indoor \"\"Lighting\"\"\"");
+        let profiles =
+            super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+                .expect("a profile name containing escaped quotes must parse");
+        let profile = profiles
+            .get("Indoor \"Lighting\"")
+            .expect("the escaped quotes decode to one literal quote each");
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+    }
+
+    /// A quoted Data Source field spanning physical lines is one record,
+    /// and the records after it still parse with their values intact: the
+    /// multiline field must not swallow or shift the following rows.
+    #[test]
+    fn profiles_csv_accepts_a_multiline_quoted_data_source_field() {
+        let weekday_field = format!("\"{}\"", ["0.5"; 24].join(","));
+        let content = minimal_profiles_csv().replace(
+            &weekday_field,
+            &format!("{weekday_field},\"Table C.3(5),\ncited in the\n2010 protocol\""),
+        );
+        let profile = parsed_lighting_profile(&content);
+        assert_eq!(profile.weekday_fractions, [0.5; 24]);
+        assert_eq!(profile.weekend_fractions, [0.25; 24]);
+        assert_eq!(profile.month_multipliers, [1.0; 12]);
+    }
+
+    /// A file with no records at all (empty or whitespace-only) fails
+    /// closed naming the file, instead of parsing to an empty profile set
+    /// that only surfaces later as per-name lookup errors.
+    #[test]
+    fn profiles_csv_rejects_a_file_with_no_records() {
+        for content in ["", "\n   \n"] {
+            let err =
+                super::parse_default_profiles_str(content, std::path::Path::new("profiles.csv"))
+                    .expect_err("a profiles file with no records must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("profiles.csv") && msg.contains("empty"),
+                "the error must name the file and the missing records, got: {msg}"
+            );
+        }
+    }
+
+    /// An unterminated quoted field in the header record fails closed,
+    /// naming the file and the 1-based line, instead of silently closing
+    /// the quote at end of input.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_quoted_field_in_the_header() {
+        // The header's third field opens a quoted field that end of input
+        // truncates: an unterminated header quote would swallow the rest of
+        // the file, so there is no data row to lean on, the parse itself
+        // must fail naming the header line.
+        let content = "Category,Name,\"OCHRE Name,OCHRE Element,Values,Data Source";
+        let err = super::parse_default_profiles_str(content, std::path::Path::new("profiles.csv"))
+            .expect_err("an unterminated quoted field in the header must fail closed");
         let msg = err.to_string();
         assert!(
-            msg.contains("Indoor Lighting")
-                && msg.contains("month_multipliers")
-                && msg.contains("line 4")
-                && msg.contains("line 11"),
-            "the error names the profile, the element and both lines, got: {msg}"
+            msg.contains("profiles.csv")
+                && msg.contains("unterminated quoted field")
+                && msg.contains("line 1"),
+            "the error must name the file and the header line, got: {msg}"
+        );
+    }
+
+    /// A missing closing quote in the header must still fail when later
+    /// records contain quoted values. Their quotes must not make the
+    /// truncated header look like a valid multiline record and return the
+    /// remaining profiles as though the input were valid.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_header_quote_before_data_rows() {
+        for header_column in [
+            "Category",
+            "Name",
+            "OCHRE Name",
+            "OCHRE Element",
+            "Values",
+            "Data Source",
+        ] {
+            let mut content =
+                minimal_profiles_csv().replacen(header_column, &format!("\"{header_column}"), 1);
+            let first_data_row = content
+                .find('\n')
+                .map(|index| index + 1)
+                .expect("the fixture has a header line");
+            content.insert_str(
+                first_data_row,
+                "Schedules,Constant,N/A,ConstantScheduleCoefficients,\"0.1\"\n",
+            );
+            let err =
+                super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+                    .expect_err("an unterminated header quote before data rows must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("profiles.csv")
+                    && msg.contains("malformed CSV header")
+                    && msg.contains("line 1"),
+                "{header_column}: the error must name the file and header line, got: {msg}"
+            );
+        }
+    }
+
+    /// Additional header metadata is ignored, but an open quote there must
+    /// not swallow a skipped row and launder the malformed header into a
+    /// successful parse.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_quote_in_an_additional_header_column() {
+        let content = minimal_profiles_csv().replacen(
+            "Data Source\n",
+            "Data Source,\"Metadata\n\
+             Schedules,Constant,N/A,ConstantScheduleCoefficients,\"0.1\"\n",
+            1,
+        );
+        let err = super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+            .expect_err("an unterminated quote in any header column must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("profiles.csv")
+                && msg.contains("malformed CSV header")
+                && msg.contains("line 1"),
+            "the error must name the file and header line, got: {msg}"
+        );
+    }
+
+    /// An unterminated quoted field in a data row fails closed, naming the
+    /// file and the record's first 1-based line, instead of swallowing the
+    /// remaining rows into the open quote.
+    #[test]
+    fn profiles_csv_rejects_an_unterminated_quoted_field_in_a_data_row() {
+        // Truncate the last record's quoted values field mid-way: the
+        // closing quote is gone and the record reaches end of input.
+        let content = minimal_profiles_csv()
+            .strip_suffix("\"\n")
+            .expect("the fixture ends with a quoted values field")
+            .to_string();
+        let last_record_line = content.lines().count();
+        let err = super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+            .expect_err("an unterminated quoted field in a data row must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("profiles.csv")
+                && msg.contains("unterminated quoted field")
+                && msg.contains(&format!("line {last_record_line}")),
+            "the error must name the file and the truncated record's first line, got: {msg}"
+        );
+    }
+
+    /// The migration preserves the row-boundary validations and their
+    /// physical, 1-based source lines through the public content parser,
+    /// for both LF and CRLF terminators. The final case puts the same defect
+    /// behind a blank line, where the terminator remainder and the blank
+    /// line are consumed by the next record's read, so a naive
+    /// position-based line drifts wider than one.
+    #[test]
+    fn profiles_csv_row_validation_errors_keep_file_and_line_context() {
+        let complete_profiles = minimal_profiles_csv();
+        let mut short_row_lines: Vec<&str> = complete_profiles.lines().collect();
+        short_row_lines[1] = "Schedules,Lighting,Indoor Lighting,weekday_fractions";
+        let short_row = short_row_lines.join("\n");
+        let non_numeric = minimal_profiles_csv().replacen("\"0.5,0.5", "\"0.5,nope", 1);
+        let weekday_field = format!("\"{}\"", ["0.5"; 24].join(","));
+        let wrong_count = minimal_profiles_csv().replacen(&weekday_field, "\"0.5\"", 1);
+        let unknown_element =
+            minimal_profiles_csv().replacen("weekday_fractions", "daily_fractions", 1);
+        let non_numeric_after_blank = {
+            let mut lines: Vec<&str> = non_numeric.lines().collect();
+            lines.insert(1, "");
+            lines.join("\n")
+        };
+
+        for terminator in ["\n", "\r\n"] {
+            for (content, expected_line, expected) in [
+                (&short_row, 2usize, "row has 4 fields"),
+                (
+                    &non_numeric,
+                    2,
+                    "value 'nope' does not parse as a finite number",
+                ),
+                (&wrong_count, 2, "1 values, expected 24"),
+                (&unknown_element, 2, "unknown element 'daily_fractions'"),
+                (
+                    &non_numeric_after_blank,
+                    3,
+                    "value 'nope' does not parse as a finite number",
+                ),
+            ] {
+                let content = content.replace('\n', terminator);
+                let err = super::parse_default_profiles_str(
+                    &content,
+                    std::path::Path::new("profiles.csv"),
+                )
+                .expect_err("an invalid profile row must be rejected");
+                assert!(
+                    matches!(err, hares_types::HaresError::Io(_)),
+                    "profile row errors remain I/O errors: {err}"
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("profiles.csv")
+                        && msg.contains(&format!("line {expected_line}"))
+                        && msg.contains(expected),
+                    "terminator {terminator:?}: the error must retain its file, line, and \
+                     validation detail, got: {msg}"
+                );
+            }
+        }
+    }
+
+    /// A profile with only some of its three required rows is rejected as
+    /// incomplete rather than returned with zero-filled defaults.
+    #[test]
+    fn profiles_csv_rejects_a_profile_with_a_missing_element() {
+        let content = minimal_profiles_csv()
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| (index != 1).then_some(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err = super::parse_default_profiles_str(&content, std::path::Path::new("profiles.csv"))
+            .expect_err("a profile without weekday fractions must be rejected");
+        assert!(matches!(err, hares_types::HaresError::Io(_)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("profiles.csv")
+                && msg.contains("Indoor Lighting")
+                && msg.contains("has no weekday_fractions row"),
+            "the error must name the file, profile, and missing element, got: {msg}"
         );
     }
 
@@ -6556,16 +7528,23 @@ mod tests {
     /// data source). The profile parser skips the rows whose OCHRE Name is
     /// "N/A" or empty, so the citation census and the Table C.3(2)
     /// coefficient pins, which must cover every row including those, read
-    /// the file's raw rows through the engine's own CSV line parser.
+    /// the file's raw records through the engine's own record-span reader.
     fn vendored_default_schedules_rows() -> Vec<(String, String, String, String)> {
         let content = std::fs::read_to_string(vendored_default_schedules_csv_path())
             .expect("the vendored OCHRE defaults CSV is readable (is the submodule checked out?)");
+        let (content, mut reader) = super::csv_record_reader(&content);
+        let mut record = csv::StringRecord::new();
+        super::next_record_span(&mut reader, &mut record, content)
+            .expect("the vendored OCHRE defaults CSV parses");
         let mut rows = Vec::new();
-        for line in content.lines().skip(1) {
-            let fields = super::parse_csv_line(line);
+        while super::next_record_span(&mut reader, &mut record, content)
+            .expect("the vendored OCHRE defaults CSV parses")
+            .is_some()
+        {
+            let fields: Vec<&str> = record.iter().collect();
             assert!(
                 fields.len() >= 5,
-                "a vendored CSV row has fewer than five fields: {line}"
+                "a vendored CSV row has fewer than five fields: {fields:?}"
             );
             rows.push((
                 fields[0].trim().to_string(),
@@ -6790,21 +7769,16 @@ mod tests {
         );
     }
 
-    /// The vendored CSV's Data Source census, the red-team-corrected
-    /// counts (the original research entry reversed the C.3(2) and C.3(4)
-    /// counts and omitted the blanks; the corrected census is 12 rows
-    /// Table C.3(5), 12 Table C.3(1), 6 Table C.3(3), 4 Table C.3(2),
-    /// 3 Table C.3(4), 2 Equation 4.2-43a, 29 rows citing Figures 16, 23
-    /// or 24 of the 2010 Building America House Simulation Protocols, and
-    /// 19 with no citation). The file has 88 lines: one header plus the 87
-    /// data rows the census counts over, which reconciles the two
-    /// records' counts (the research file counts lines, row 57's record
-    /// counts rows). A silent re-sourcing of any row, a new citation form
-    /// or a new uncited row fails here. No row cites ATUS: the file
-    /// carries the 301 Addendum C and BAHSP fraction profiles, not the
-    /// Markov chain data.
+    /// Pins the vendored default-profiles CSV's 87-row `Data Source` breakdown
+    /// (88 lines: one header plus 87 data rows): 12 rows citing ANSI/RESNET 301
+    /// Addendum C Table C.3(5), 12 Table C.3(1), 6 Table C.3(3), 4 Table C.3(2),
+    /// 3 Table C.3(4), 2 Equation 4.2-43a, 29 rows citing Figures 16, 23, or 24
+    /// of the 2010 Building America House Simulation Protocols (BAHSP), and 19
+    /// uncited rows. No row cites ATUS: the file carries the 301 Addendum C and
+    /// BAHSP fraction profiles, not Markov chain data. Any re-sourcing, new
+    /// citation form, or added uncited row fails this census.
     #[test]
-    fn citation_census_pins_the_red_team_corrected_counts() {
+    fn citation_census_pins_vendored_data_source_counts() {
         let rows = vendored_default_schedules_rows();
         assert_eq!(
             rows.len(),

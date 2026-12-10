@@ -17,9 +17,9 @@ use super::wet_appliance::{
     calc_clothes_washer_energy_gpd, calc_dishwasher_energy_gpd,
 };
 use super::xml_helpers::{
-    AnnualEnergyCarrier, capitalize, child_annual_energy_j, child_annual_energy_with_carrier,
+    AnnualEnergyCarrier, child_annual_energy_j, child_annual_energy_with_carrier,
     child_annual_fuel_energy_j, child_bool, child_f64, child_text, element_id, parse_fuel,
-    parse_schedule_extension_params,
+    parse_schedule_extension_params, parse_usage_multiplier,
 };
 use hares_physics::units as conv;
 
@@ -152,11 +152,24 @@ pub(super) fn adjusted_bedroom_count(
     }
 }
 
-/// The `extension/UsageMultiplier` of an appliance element, 1.0 when absent.
-fn usage_multiplier_of(node: &XmlNode) -> f64 {
-    node.child(&EXTENSION)
-        .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-        .unwrap_or(1.0)
+/// The `extension/UsageMultiplier` of a load element, 1.0 when absent.
+///
+/// A present value is validated fail-closed: a malformed, non-finite or
+/// negative multiplier is an `InvalidField` rather than a silent 1.0.
+fn usage_multiplier_of(node: &XmlNode, system_kind: &'static str) -> Result<f64, HpxmlError> {
+    let Some(multiplier) = node
+        .child(&EXTENSION)
+        .and_then(|ext| ext.child(&USAGE_MULTIPLIER))
+    else {
+        return Ok(1.0);
+    };
+    let system_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
+    parse_usage_multiplier(
+        multiplier,
+        "extension/UsageMultiplier",
+        system_kind,
+        &system_id,
+    )
 }
 
 /// The occupancy inputs the OpenStudio-HPXML wet-appliance formulas read:
@@ -461,7 +474,7 @@ pub(super) fn resolve_scheduled_loads(
                 "occupant count imputed from bedroom count"
             );
         }
-        for (k, v) in parse_schedule_extension_params(occupancy, "") {
+        for (k, v) in parse_schedule_extension_params(occupancy, "", "Occupancy")? {
             params.insert(k, v);
         }
         if !params.is_empty() {
@@ -624,7 +637,7 @@ pub(super) fn resolve_scheduled_loads(
                             label_electric_rate: washer_label.label_electric_rate,
                             label_gas_rate: washer_label.label_gas_rate,
                             label_annual_gas_cost: washer_label.label_annual_gas_cost,
-                            usage_multiplier: usage_multiplier_of(node),
+                            usage_multiplier: usage_multiplier_of(node, name)?,
                             occupancy: occupancy_inputs,
                         };
                         let (annual_kwh, gpd) =
@@ -707,10 +720,6 @@ pub(super) fn resolve_scheduled_loads(
                                         .map(|ef| ef / 1.15)
                                 })
                                 .unwrap_or(3.01);
-                            let multiplier = node
-                                .child(&EXTENSION)
-                                .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                                .unwrap_or(1.0);
                             let washer_capacity = washer_capacity_ft3;
                             let rmc = (0.97 * (washer_capacity / washer_imef)
                                 - washer_rated_kwh / 312.0)
@@ -719,19 +728,21 @@ pub(super) fn resolve_scheduled_loads(
                             let acy = (164.0 + 46.5 * n_bedrooms)
                                 * ((3.0 * 2.08 + 1.59) / (washer_capacity * 2.08 + 1.59));
                             let base_kwh = (((rmc - 0.04) * 100.0) / 55.5) * (8.45 / cef) * acy;
+                            // The usage multiplier is applied once below,
+                            // after both the explicit-energy and formula
+                            // stages, so this base energy stays unscaled.
                             if fuel == FuelType::Electric {
                                 params.insert(
                                     "annual_electric_j".to_string(),
-                                    json!(base_kwh * multiplier * 3.6e6),
+                                    json!(base_kwh * 3.6e6),
                                 );
                             } else {
                                 // Gas dryer: ~7% electric parasitic, ~93% gas combustion
                                 // OCHRE hpxml.py:1312-1313
-                                let annual_kwh = base_kwh * 0.07 * (3.73 / 3.30) * multiplier;
+                                let annual_kwh = base_kwh * 0.07 * (3.73 / 3.30);
                                 let annual_therm =
                                     base_kwh * BTU_PER_KWH * (1.0 - 0.07) * (3.73 / 3.30)
-                                        / 100_000.0
-                                        * multiplier;
+                                        / 100_000.0;
                                 // One conversion at the write: kWh to J,
                                 // therms through the HARES therm.
                                 params.insert(
@@ -774,7 +785,7 @@ pub(super) fn resolve_scheduled_loads(
                             label_electric_rate: dishwasher_label.label_electric_rate,
                             label_gas_rate: dishwasher_label.label_gas_rate,
                             label_annual_gas_cost: dishwasher_label.label_annual_gas_cost,
-                            usage_multiplier: usage_multiplier_of(node),
+                            usage_multiplier: usage_multiplier_of(node, name)?,
                             occupancy: occupancy_inputs,
                         };
                         let (annual_kwh, gpd) =
@@ -820,22 +831,20 @@ pub(super) fn resolve_scheduled_loads(
                                 "Cooking Range",
                             )?
                             .unwrap_or(false);
-                            let multiplier = node
-                                .child(&EXTENSION)
-                                .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                                .unwrap_or(1.0);
+                            // The usage multiplier is applied once below,
+                            // after both the explicit-energy and formula
+                            // stages, so this base energy stays unscaled.
                             let burner_ef = if is_induction { 0.91_f64 } else { 1.0_f64 };
                             let oven_ef = 1.0_f64;
                             if fuel == FuelType::Electric {
-                                let annual_kwh =
-                                    burner_ef * oven_ef * (331.0 + 39.0 * n_bedrooms) * multiplier;
+                                let annual_kwh = burner_ef * oven_ef * (331.0 + 39.0 * n_bedrooms);
                                 params.insert(
                                     "annual_electric_j".to_string(),
                                     json!(annual_kwh * 3.6e6),
                                 );
                             } else {
-                                let annual_kwh = (22.6 + 2.7 * n_bedrooms) * multiplier;
-                                let annual_therm = oven_ef * (22.6 + 2.7 * n_bedrooms) * multiplier;
+                                let annual_kwh = 22.6 + 2.7 * n_bedrooms;
+                                let annual_therm = oven_ef * (22.6 + 2.7 * n_bedrooms);
                                 params.insert(
                                     "annual_electric_j".to_string(),
                                     json!(annual_kwh * 3.6e6),
@@ -857,12 +866,9 @@ pub(super) fn resolve_scheduled_loads(
                             // ANSI/RESNET 301-2014 §4.2.2.5.2: microwave oven default.
                             // HPXML Microwave element typically carries RatedAnnualkWh or
                             // extension/AdjustedAnnualkWh; this arm applies the default only
-                            // when neither is present.
-                            let multiplier = node
-                                .child(&EXTENSION)
-                                .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                                .unwrap_or(1.0);
-                            let annual_kwh = MICROWAVE_DEFAULT_ANNUAL_KWH * multiplier;
+                            // when neither is present. The usage multiplier is applied
+                            // once below, after both stages.
+                            let annual_kwh = MICROWAVE_DEFAULT_ANNUAL_KWH;
                             params
                                 .insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
                         }
@@ -896,24 +902,30 @@ pub(super) fn resolve_scheduled_loads(
                             params.insert("target_rh".to_string(), json!(target_rh));
                         }
                     }
-                    ApplianceTag::Refrigerator => {
-                        let multiplier = node
-                            .child(&EXTENSION)
-                            .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                            .unwrap_or(1.0);
-                        if let Some(kwh) = params.get("annual_electric_j").and_then(|v| v.as_f64())
-                        {
-                            params.insert("annual_electric_j".to_string(), json!(kwh * multiplier));
-                        }
-                    }
-                    ApplianceTag::Freezer => {
-                        let multiplier = node
-                            .child(&EXTENSION)
-                            .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                            .unwrap_or(1.0);
-                        if let Some(kwh) = params.get("annual_electric_j").and_then(|v| v.as_f64())
-                        {
-                            params.insert("annual_electric_j".to_string(), json!(kwh * multiplier));
+                    // Refrigerator and Freezer keep their annual energy
+                    // unscaled: their `UsageMultiplier` flows through
+                    // `parse_schedule_extension_params` below and
+                    // `ScheduledLoad` applies it once at step time.
+                    ApplianceTag::Refrigerator | ApplianceTag::Freezer => {}
+                }
+
+                // ClothesDryer, CookingRange and Microwave are non-ScheduledLoad
+                // classes: their UsageMultiplier is folded into the resolved
+                // annual energy once, uniformly across the explicit-element and
+                // formula stages and across both carriers. ClothesWasher and
+                // Dishwasher already apply it inside their wet-appliance calc;
+                // Refrigerator and Freezer are ScheduledLoad classes whose
+                // multiplier is applied at step time.
+                if matches!(
+                    kind,
+                    ApplianceTag::ClothesDryer
+                        | ApplianceTag::CookingRange
+                        | ApplianceTag::Microwave
+                ) {
+                    let multiplier = usage_multiplier_of(node, name)?;
+                    for key in ["annual_electric_j", "annual_gas_j"] {
+                        if let Some(joules) = params.get(key).and_then(Value::as_f64) {
+                            params.insert(key.to_string(), json!(joules * multiplier));
                         }
                     }
                 }
@@ -946,34 +958,18 @@ pub(super) fn resolve_scheduled_loads(
                     ));
                 }
 
-                #[cfg(debug_assertions)]
-                {
-                    let multiplier = node
-                        .child(&EXTENSION)
-                        .and_then(|e| child_f64(e, &USAGE_MULTIPLIER))
-                        .unwrap_or(1.0);
-                    if (multiplier - 1.0).abs() > f64::EPSILON
-                        && let Some(kwh) = params.get("annual_electric_j").and_then(|v| v.as_f64())
+                for (k, v) in parse_schedule_extension_params(node, "", name)? {
+                    // Refrigerator and Freezer are ScheduledLoad classes: the
+                    // multiplier flows through to the load and is applied at
+                    // step time. The other equipment classes do not read a
+                    // runtime multiplier, so leaving the key would be a dead
+                    // parameter on a WetAppliance, EventBasedLoad or
+                    // Dehumidifier spec.
+                    if k == "usage_multiplier"
+                        && !matches!(kind, ApplianceTag::Refrigerator | ApplianceTag::Freezer)
                     {
-                        let unscaled_default = match tag.name {
-                            "Refrigerator" => Some(637.0 + 18.0 * n_bedrooms),
-                            "Freezer" => Some(319.8),
-                            _ => None,
-                        };
-                        if let Some(default) = unscaled_default
-                            && (kwh - default).abs() < 1e-6
-                        {
-                            tracing::warn!(
-                                appliance = tag.name,
-                                multiplier = %multiplier,
-                                unscaled_default_kwh = default,
-                                "appliance default energy was not scaled by UsageMultiplier"
-                            );
-                        }
+                        continue;
                     }
-                }
-
-                for (k, v) in parse_schedule_extension_params(node, "") {
                     params.insert(k, v);
                 }
 
@@ -1109,6 +1105,17 @@ pub(super) fn resolve_scheduled_loads(
             }
         }
 
+        // The Lighting extension is shared by every location. Parse each
+        // supported prefix once even if no group emits that location, so an
+        // unused or skipped location cannot hide an invalid multiplier.
+        let mut extension_params_by_prefix = BTreeMap::new();
+        for prefix in ["Interior", "Exterior", "Garage"] {
+            extension_params_by_prefix.insert(
+                prefix,
+                parse_schedule_extension_params(lighting, prefix, "Lighting")?,
+            );
+        }
+
         for (location, fractions) in by_location {
             let name = match location.as_str() {
                 "interior" => "Indoor Lighting",
@@ -1128,6 +1135,12 @@ pub(super) fn resolve_scheduled_loads(
                 }
             }
             .to_string();
+
+            // Basement and Indoor Lighting share the Interior params.
+            let extension_params = extension_params_by_prefix
+                .get(lighting_extension_prefix(&location))
+                .cloned()
+                .expect("every lighting location has parsed extension params");
 
             // OCHRE hpxml.py:1695-1698: Basement Lighting is only created when
             // Foundation Type == "Finished Basement". Unconditioned foundations
@@ -1196,34 +1209,20 @@ pub(super) fn resolve_scheduled_loads(
             // (e.g. `InteriorWeekdayScheduleFractions`) take precedence over
             // the Default Schedule Parameters profiles; the schedule injector
             // prefers them via `resolve_hpxml_profile`. The usage multiplier
-            // is not a schedule parameter — OCHRE applies it to the annual
-            // kWh inside `parse_lighting`, so fold it in here instead of
-            // leaving an unconsumed spec parameter.
-            let mut usage_multiplier = 1.0;
-            let mut schedule_params = Vec::new();
-            for (key, value) in parse_schedule_extension_params(lighting, &capitalize(&location)) {
-                if key == "usage_multiplier" {
-                    usage_multiplier = value.as_f64().unwrap_or(1.0);
-                } else {
-                    schedule_params.push((key, value));
-                }
-            }
+            // flows through as a spec parameter so `ScheduledLoad` owns it:
+            // folding it into `annual_electric_j` here would hide it from
+            // `resolved_parameters()` and let a scenario override compound
+            // instead of replace.
             let annual_j = match fractions.explicit_j {
-                // The explicit Load is read in joules (one conversion at the
-                // read): the multiplier applies in J directly.
-                Some(explicit_j) => explicit_j * usage_multiplier,
-                None => {
-                    derive_lighting_annual_kwh(&location, area_ft2, &fractions)
-                        * usage_multiplier
-                        * 3.6e6
-                }
+                // The explicit Load is read in joules already.
+                Some(explicit_j) => explicit_j,
+                // One conversion at the write for the derived-kWh path.
+                None => derive_lighting_annual_kwh(&location, area_ft2, &fractions) * 3.6e6,
             };
 
             let mut params = Map::new();
-            // One conversion at the write for the derived-kWh path; the
-            // explicit path arrives in joules already.
             params.insert("annual_electric_j".to_string(), json!(annual_j));
-            for (key, value) in schedule_params {
+            for (key, value) in extension_params {
                 params.insert(key, value);
             }
             specs.push(build_spec(name, FuelType::Electric, params, defaults));
@@ -1239,24 +1238,25 @@ pub(super) fn resolve_scheduled_loads(
                 .unwrap_or(3000.0 / 42.6);
             let annual_kwh = n_fans * 3000.0 / efficiency_cfm_per_w * 10.5 * 365.0 / 1000.0;
             params.insert("count".to_string(), json!(n_fans));
-            // One conversion at the write: the fan algebra is kWh.
+            // One conversion at the write: the fan algebra is kWh. The
+            // usage multiplier flows through the extension params and is
+            // applied once by `ScheduledLoad`.
             params.insert("annual_electric_j".to_string(), json!(annual_kwh * 3.6e6));
-            params.insert(
-                "month_multipliers".to_string(),
-                Value::Array(
-                    read_extension_month_multipliers(ceiling_fan.child(&EXTENSION), "")
-                        .or_else(|| {
-                            read_extension_month_multipliers(
-                                lighting.child(&EXTENSION),
-                                "CeilingFan",
-                            )
-                        })
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(Value::from)
-                        .collect(),
-                ),
-            );
+            for (key, value) in parse_schedule_extension_params(ceiling_fan, "", "Ceiling Fan")? {
+                params.insert(key, value);
+            }
+            // `CeilingFan/extension` month multipliers take precedence; when
+            // it omits them, the `Lighting/extension`
+            // `CeilingFanMonthlyScheduleMultipliers` fallback applies.
+            if !params.contains_key("month_multipliers") {
+                let fallback =
+                    read_extension_month_multipliers(lighting.child(&EXTENSION), "CeilingFan")
+                        .unwrap_or_default();
+                params.insert(
+                    "month_multipliers".to_string(),
+                    Value::Array(fallback.into_iter().map(Value::from).collect()),
+                );
+            }
             specs.push(build_spec(
                 "Ceiling Fan".to_string(),
                 FuelType::Electric,
@@ -1278,6 +1278,10 @@ pub(super) fn resolve_scheduled_loads(
                 // definition, so it is recognized and silent.
                 "other" => ("MELs", FuelType::Electric),
                 "electric vehicle charging" => {
+                    // EV sizing deliberately does not consume UsageMultiplier,
+                    // but a present value still crosses the same fail-closed
+                    // validation boundary as every other plug load.
+                    usage_multiplier_of(plug, "Electric Vehicle")?;
                     if let Some(annual_j) = child_annual_energy_j(plug) {
                         // Splits the two EV size options from ResStock (matches OCHRE parse_ev).
                         // The read is J per year; the threshold is the parent's
@@ -1369,48 +1373,54 @@ pub(super) fn resolve_scheduled_loads(
             if let Some(kwh) = child_annual_energy_j(plug) {
                 params.insert("annual_electric_j".to_string(), json!(kwh));
             }
-            for (k, v) in parse_schedule_extension_params(plug, "") {
+            for (k, v) in parse_schedule_extension_params(plug, "", name)? {
                 params.insert(k, v);
             }
             specs.push(build_spec(name.to_string(), fuel, params, defaults));
         }
 
         for fuel_load in misc_loads.children_named(&FUEL_LOAD) {
-            let load_type = child_text(fuel_load, &FUEL_LOAD_TYPE)
-                .unwrap_or_else(|| "other".to_string())
-                .to_ascii_lowercase();
-            let name = match load_type.as_str() {
-                "grill" => "Gas Grill",
-                "fireplace" => "Gas Fireplace",
-                "lighting" => "Gas Lighting",
-                // The HPXML enumeration's own catch-all maps to the 'Other'
-                // fuel load, so it is recognized and silent.
-                "other" => "Other",
-                other => {
-                    tracing::warn!(
-                        fuel_load_type = other,
-                        "Unrecognized FuelLoadType; defaulting to 'Other'"
-                    );
-                    warnings.push(Warning::new(
-                        "hpxml",
-                        format!(
-                            "FuelLoadType '{other}' is not a recognized HPXML value; \
-                             defaulting to 'Other'"
-                        ),
-                    ));
-                    "Other"
+            let system_id = element_id(fuel_load).unwrap_or_else(|| "unknown".to_string());
+            let raw_type = child_text(fuel_load, &FUEL_LOAD_TYPE);
+            let normalized = raw_type.as_deref().map(str::to_ascii_lowercase);
+            let name: &'static str = match normalized.as_deref() {
+                Some("grill") => "Gas Grill",
+                Some("fireplace") => "Gas Fireplace",
+                Some("lighting") => "Gas Lighting",
+                None => {
+                    return Err(HpxmlError::MissingField {
+                        path: "MiscLoads/FuelLoad/FuelLoadType",
+                        system_kind: "Fuel Load",
+                        system_id,
+                        reason: "a FuelLoad must specify FuelLoadType (grill, fireplace, or lighting)",
+                    });
                 }
-            }
-            .to_string();
+                Some(_) => {
+                    return Err(HpxmlError::InvalidField {
+                        path: "MiscLoads/FuelLoad/FuelLoadType",
+                        system_kind: "Fuel Load",
+                        system_id,
+                        value_received: raw_type.unwrap_or_default(),
+                        reason: "unsupported FuelLoadType; only grill, fireplace, and lighting \
+                                 have schedule and equipment mappings"
+                            .into(),
+                    });
+                }
+            };
 
             let mut params = Map::new();
             if let Some(therms) = child_annual_fuel_energy_j(fuel_load) {
                 params.insert("annual_gas_j".to_string(), json!(therms));
             }
-            for (k, v) in parse_schedule_extension_params(fuel_load, "") {
+            for (k, v) in parse_schedule_extension_params(fuel_load, "", name)? {
                 params.insert(k, v);
             }
-            specs.push(build_spec(name, FuelType::Gas, params, defaults));
+            specs.push(build_spec(
+                name.to_string(),
+                FuelType::Gas,
+                params,
+                defaults,
+            ));
         }
     }
 
@@ -1802,6 +1812,22 @@ fn derive_lighting_annual_kwh(location: &str, area_ft2: f64, fractions: &Lightin
 fn lighting_group_type(group: &XmlNode) -> Option<String> {
     let ty = group.child(&LIGHTING_TYPE)?;
     ty.children.first().map(|n| n.name.to_ascii_lowercase())
+}
+
+/// The `<extension>` prefix a lighting location's schedule fractions and
+/// usage multiplier carry. Basement lighting uses the interior schedule
+/// fractions and `InteriorUsageMultiplier` (OCHRE hpxml.py:1695-1698,
+/// matching the OpenStudio Schematron's `InteriorUsageMultiplier` rule).
+fn lighting_extension_prefix(location: &str) -> &'static str {
+    match location {
+        "interior" | "basement" => "Interior",
+        "exterior" => "Exterior",
+        "garage" => "Garage",
+        other => unreachable!(
+            "lighting location '{other}' passed the name match above, so the \
+             two matches over the location must agree"
+        ),
+    }
 }
 
 fn read_extension_month_multipliers(ext: Option<&XmlNode>, prefix: &str) -> Option<Vec<f64>> {
@@ -2871,10 +2897,12 @@ mod tests {
         );
     }
 
-    /// `UsageMultiplier` scales the annual kWh (OCHRE parse_lighting), and
-    /// must not be left on the spec as an unconsumed parameter.
+    /// `UsageMultiplier` flows through to `ScheduledLoad` as an unscaled
+    /// annual energy plus a `usage_multiplier` parameter (OCHRE parse_lighting
+    /// applies it once); it must not be folded into `annual_electric_j`, which
+    /// would hide it from `resolved_parameters()` and let an override compound.
     #[test]
-    fn lighting_extension_usage_multiplier_scales_annual_kwh() {
+    fn lighting_extension_usage_multiplier_flows_through_unscaled() {
         let xml = r#"
             <HPXML xmlns="http://hpxmlonline.com/2019/10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -2924,10 +2952,41 @@ mod tests {
             .get("annual_electric_j")
             .and_then(|v| v.as_f64())
             .expect("annual_electric_j");
-        assert!((annual - 1250.0 * 3.6e6).abs() < 1e-3, "annual: {annual}");
         assert!(
-            !indoor.parameters.contains_key("usage_multiplier"),
-            "usage multiplier must be folded into annual kWh, not left as a param"
+            (annual - 1000.0 * 3.6e6).abs() < 1e-3,
+            "the explicit load must stay unscaled, got {annual}"
+        );
+        assert_eq!(
+            indoor
+                .parameters
+                .get("usage_multiplier")
+                .and_then(|v| v.as_f64()),
+            Some(1.25),
+            "the multiplier must flow through to the scheduled load"
+        );
+
+        // The formula-derived path has the same ownership contract. Compare
+        // against an independently resolved identity-multiplier document so
+        // folding the multiplier into only this branch would fail.
+        let derived_xml = xml.replace(
+            "<Load>\n                        <Units>kWh/year</Units>\n                        <Value>1000</Value>\n                      </Load>",
+            "",
+        );
+        let derived = resolve_lighting_specs(&derived_xml);
+        let derived = derived
+            .iter()
+            .find(|s| s.name == "Indoor Lighting")
+            .expect("derived Indoor Lighting spec");
+        let baseline = resolve_lighting_specs(&derived_xml.replace("1.25", "1.0"));
+        let baseline = baseline
+            .iter()
+            .find(|s| s.name == "Indoor Lighting")
+            .expect("baseline Indoor Lighting spec");
+        assert_eq!(param(derived, "usage_multiplier"), Some(1.25));
+        assert_eq!(
+            param(derived, "annual_electric_j"),
+            param(baseline, "annual_electric_j"),
+            "derived annual energy must stay unscaled"
         );
     }
 
@@ -3189,10 +3248,12 @@ mod tests {
     }
 
     #[test]
-    fn refrigerator_default_scaled_by_usage_multiplier() {
-        // Refrigerator missing RatedAnnualkWh and AdjustedAnnualkWh,
-        // with UsageMultiplier=2.0. Default = 637.0 + 18.0 * n_bedrooms.
-        // With 3 bedrooms: default = 691.0, scaled = 1382.0.
+    fn refrigerator_default_energy_is_unscaled_and_multiplier_flows_through() {
+        // Refrigerator missing RatedAnnualkWh and AdjustedAnnualkWh, with
+        // UsageMultiplier=2.0. Default = 637.0 + 18.0 * n_bedrooms.
+        // With 3 bedrooms: default = 691.0, left unscaled; the multiplier
+        // flows through to `ScheduledLoad`, which applies it once at step
+        // time instead of compounding it here.
         let xml = r#"
             <HPXML xmlns="http://hpxmlonline.com/2019/10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -3238,17 +3299,27 @@ mod tests {
             .get("annual_electric_j")
             .and_then(|v| v.as_f64())
             .expect("annual_electric_j should be present");
-        // Default for 3 bedrooms: 637.0 + 18.0 * 3.0 = 691.0. Scaled by 2.0 = 1382.0 (in joules).
+        // Default for 3 bedrooms: 637.0 + 18.0 * 3.0 = 691.0 (in joules,
+        // unscaled).
         assert!(
-            (annual_j - 1382.0 * 3.6e6).abs() < 100.0,
-            "expected ~1382.0 kWh in joules, got {annual_j}"
+            (annual_j - 691.0 * 3.6e6).abs() < 100.0,
+            "expected ~691.0 kWh in joules unscaled, got {annual_j}"
+        );
+        assert_eq!(
+            fridge
+                .parameters
+                .get("usage_multiplier")
+                .and_then(|v| v.as_f64()),
+            Some(2.0),
+            "the multiplier must flow through to the scheduled load"
         );
     }
 
     #[test]
-    fn freezer_default_scaled_by_usage_multiplier() {
-        // Freezer missing RatedAnnualkWh and AdjustedAnnualkWh,
-        // with UsageMultiplier=1.5. Default = 319.8, scaled = 479.7.
+    fn freezer_default_energy_is_unscaled_and_multiplier_flows_through() {
+        // Freezer missing RatedAnnualkWh and AdjustedAnnualkWh, with
+        // UsageMultiplier=1.5. Default = 319.8, left unscaled; the
+        // multiplier flows through to `ScheduledLoad`.
         let xml = r#"
             <HPXML xmlns="http://hpxmlonline.com/2019/10" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -3294,18 +3365,28 @@ mod tests {
             .get("annual_electric_j")
             .and_then(|v| v.as_f64())
             .expect("annual_electric_j should be present");
-        // Default = 319.8, scaled by 1.5 = 479.7 (in joules).
+        // Default = 319.8 (in joules, unscaled).
         assert!(
-            (annual_j - 479.7 * 3.6e6).abs() < 100.0,
-            "expected ~479.7 kWh in joules, got {annual_j}"
+            (annual_j - 319.8 * 3.6e6).abs() < 100.0,
+            "expected ~319.8 kWh in joules unscaled, got {annual_j}"
+        );
+        assert_eq!(
+            freezer
+                .parameters
+                .get("usage_multiplier")
+                .and_then(|v| v.as_f64()),
+            Some(1.5),
+            "the multiplier must flow through to the scheduled load"
         );
     }
 
     #[test]
-    fn all_appliance_energies_doubled_by_usage_multiplier() {
+    fn appliance_usage_multiplier_scales_once_at_the_owning_layer() {
         // Run two identical HPXML buildings, one with UsageMultiplier=2.0
-        // and one with UsageMultiplier=1.0 (baseline), and verify that
-        // all six appliance annual_electric_kwh values are doubled.
+        // and one with UsageMultiplier=1.0 (baseline). The non-scheduled
+        // appliances resolve their annual energy doubled; Refrigerator and
+        // Freezer stay unscaled and carry the multiplier through to
+        // `ScheduledLoad`.
         let building_xml = |multiplier: f64| -> String {
             format!(
                 r#"
@@ -3356,6 +3437,11 @@ mod tests {
                         <UsageMultiplier>{multiplier}</UsageMultiplier>
                       </extension>
                     </CookingRange>
+                    <Microwave>
+                      <extension>
+                        <UsageMultiplier>{multiplier}</UsageMultiplier>
+                      </extension>
+                    </Microwave>
                   </Appliances>
                 </BuildingDetails>
               </Building>
@@ -3364,7 +3450,7 @@ mod tests {
             )
         };
 
-        let resolve = |xml: &str| -> BTreeMap<String, f64> {
+        let resolve = |xml: &str| -> BTreeMap<String, (f64, Option<f64>)> {
             let building = parse_building(xml).expect("building should parse");
             let mut specs = Vec::new();
             resolve_scheduled_loads(
@@ -3380,7 +3466,13 @@ mod tests {
                     s.parameters
                         .get("annual_electric_j")
                         .and_then(|v| v.as_f64())
-                        .map(|kwh| (s.name, kwh))
+                        .map(|kwh| {
+                            let multiplier = s
+                                .parameters
+                                .get("usage_multiplier")
+                                .and_then(|v| v.as_f64());
+                            (s.name, (kwh, multiplier))
+                        })
                 })
                 .collect()
         };
@@ -3391,26 +3483,50 @@ mod tests {
         let baseline = resolve(&baseline_xml);
         let doubled = resolve(&doubled_xml);
 
-        let target_appliances = [
+        // The non-scheduled appliances apply the multiplier in the
+        // resolver, so their resolved annual energy doubles and no dead
+        // `usage_multiplier` key survives on the spec.
+        for name in [
             "Clothes Washer",
             "Clothes Dryer",
             "Dishwasher",
-            "Refrigerator",
-            "Freezer",
             "Cooking Range",
-        ];
-
-        for name in target_appliances {
-            let base_kwh = baseline
+            "Microwave",
+        ] {
+            let (base_j, _) = baseline
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} missing from baseline"));
-            let dbl_kwh = doubled
+            let (dbl_j, dbl_mult) = doubled
                 .get(name)
                 .unwrap_or_else(|| panic!("{name} missing from doubled run"));
-            let expected = base_kwh * 2.0;
             assert!(
-                (dbl_kwh - expected).abs() < 0.1,
-                "{name}: baseline={base_kwh}, doubled={dbl_kwh}, expected 2x={expected}"
+                (dbl_j - base_j * 2.0).abs() < 0.1,
+                "{name}: baseline={base_j}, doubled={dbl_j}, expected 2x"
+            );
+            assert_eq!(
+                *dbl_mult, None,
+                "{name}: the multiplier is folded in, not a spec key"
+            );
+        }
+        // Refrigerator and Freezer stay unscaled in the resolver: the
+        // multiplier flows through to `ScheduledLoad`, which applies it once
+        // at step time, so their resolved annual energy is identical and the
+        // spec carries the multiplier.
+        for name in ["Refrigerator", "Freezer"] {
+            let (base_j, _) = baseline
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing from baseline"));
+            let (dbl_j, dbl_mult) = doubled
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing from doubled run"));
+            assert!(
+                (dbl_j - base_j).abs() < 0.1,
+                "{name}: annual energy must stay unscaled, baseline={base_j}, doubled={dbl_j}"
+            );
+            assert_eq!(
+                *dbl_mult,
+                Some(2.0),
+                "{name}: the doubled run must carry usage_multiplier=2.0"
             );
         }
     }
@@ -4181,35 +4297,70 @@ mod tests {
         assert!(warnings.is_empty(), "got {warnings:?}");
     }
 
-    /// An unrecognized `FuelLoadType` is a genuine fallback to `Other` and
-    /// carries a structured warning; the enumeration's own `other` value is
-    /// recognized and silent.
+    /// Unsupported `FuelLoadType` values (including the HPXML catch-all `other`,
+    /// unrecognized names, and blank elements) fail closed with `InvalidField`
+    /// naming the path, system kind, and received value.
     #[test]
-    fn unrecognized_fuel_load_type_warns_and_falls_back_to_other() {
-        let (specs, warnings) = resolve_details_with_warnings(
-            "<BuildingDetails><MiscLoads><FuelLoad>\
-             <FuelLoadType>charcoal</FuelLoadType></FuelLoad></MiscLoads></BuildingDetails>",
-            vec![conditioned_zone()],
-        );
-        assert!(specs.iter().any(|s| s.name == "Other"));
-        assert_eq!(warnings.len(), 1, "got {warnings:?}");
-        assert_eq!(warnings[0].source.as_ref(), "hpxml");
-        assert!(
-            warnings[0].message.contains("charcoal"),
-            "the warning must name the value, got: {}",
-            warnings[0].message
-        );
+    fn unsupported_fuel_load_type_is_rejected() {
+        for value in ["other", "charcoal", ""] {
+            let details = format!(
+                "<BuildingDetails><MiscLoads><FuelLoad>\
+                 <SystemIdentifier id=\"fuel1\"/>\
+                 <FuelLoadType>{value}</FuelLoadType>\
+                 </FuelLoad></MiscLoads></BuildingDetails>"
+            );
+            let building = building_with_details(&details, vec![conditioned_zone()]);
+            let err = resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect_err("an unsupported FuelLoadType must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "MiscLoads/FuelLoad/FuelLoadType",
+                        system_kind: "Fuel Load",
+                        system_id: ref id,
+                        value_received: ref received,
+                        ..
+                    } if id == "fuel1" && received == value
+                ),
+                "expected InvalidField for FuelLoadType `{value}`, got {err:?}"
+            );
+        }
     }
 
+    /// A `FuelLoad` omitting `<FuelLoadType>` fails closed with `MissingField`.
     #[test]
-    fn fuel_load_type_other_is_recognized_and_silent() {
-        let (specs, warnings) = resolve_details_with_warnings(
+    fn missing_fuel_load_type_is_rejected() {
+        let building = building_with_details(
             "<BuildingDetails><MiscLoads><FuelLoad>\
-             <FuelLoadType>other</FuelLoadType></FuelLoad></MiscLoads></BuildingDetails>",
+             <SystemIdentifier id=\"fuel1\"/>\
+             </FuelLoad></MiscLoads></BuildingDetails>",
             vec![conditioned_zone()],
         );
-        assert!(specs.iter().any(|s| s.name == "Other"));
-        assert!(warnings.is_empty(), "got {warnings:?}");
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("a FuelLoad without FuelLoadType must fail closed");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::MissingField {
+                    path: "MiscLoads/FuelLoad/FuelLoadType",
+                    system_kind: "Fuel Load",
+                    system_id: ref id,
+                    ..
+                } if id == "fuel1"
+            ),
+            "expected MissingField for absent FuelLoadType, got {err:?}"
+        );
     }
 
     /// Interior and exterior lighting take the indoor floor area without a
@@ -4305,5 +4456,586 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert!(warnings.is_empty(), "got {warnings:?}");
         assert!(log.is_empty(), "a recognized fan stays silent, got:\n{log}");
+    }
+
+    /// Every malformed, non-finite or negative `UsageMultiplier` under an
+    /// appliance fails the resolve with an `InvalidField` naming the element
+    /// and the received value, rather than silently falling back to 1.0.
+    #[test]
+    fn appliance_usage_multiplier_rejects_invalid_values() {
+        for (system, element) in [
+            ("Clothes Washer", "ClothesWasher"),
+            ("Clothes Dryer", "ClothesDryer"),
+            ("Dishwasher", "Dishwasher"),
+            ("Refrigerator", "Refrigerator"),
+            ("Freezer", "Freezer"),
+            ("Cooking Range", "CookingRange"),
+            ("Microwave", "Microwave"),
+            ("Dehumidifier", "Dehumidifier"),
+        ] {
+            for value in ["abc", "NaN", "Inf", "-Inf", "-1.0"] {
+                let err = try_resolve_appliances(
+                    &format!(
+                        "<{element}><extension><UsageMultiplier>{value}</UsageMultiplier>\
+                         </extension></{element}>"
+                    ),
+                    vec![conditioned_zone()],
+                )
+                .expect_err("an invalid UsageMultiplier must fail the resolve");
+                match err {
+                    HpxmlError::InvalidField {
+                        path,
+                        system_kind,
+                        value_received,
+                        ..
+                    } => {
+                        assert_eq!(path, "extension/UsageMultiplier");
+                        assert_eq!(system_kind, system);
+                        assert_eq!(value_received, value);
+                    }
+                    other => panic!("{system}: expected InvalidField, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// An absent `UsageMultiplier` is not an error: the load resolves with its
+    /// default energy and no multiplier parameter.
+    #[test]
+    fn absent_usage_multiplier_is_not_an_error() {
+        let specs = resolve_appliances(
+            "<Freezer><RatedAnnualkWh>500</RatedAnnualkWh></Freezer>",
+            vec![conditioned_zone()],
+        );
+        let freezer = specs.iter().find(|s| s.name == "Freezer").expect("Freezer");
+        assert_eq!(param(freezer, "annual_electric_j"), Some(500.0 * 3.6e6));
+        assert_eq!(param(freezer, "usage_multiplier"), None);
+    }
+
+    /// The non-`ScheduledLoad` appliances have no runtime multiplier reader,
+    /// so no dead `usage_multiplier` key may survive on the spec.
+    #[test]
+    fn non_scheduled_appliances_drop_the_dead_usage_multiplier_key() {
+        let specs = resolve_appliances(
+            "<ClothesWasher><extension><UsageMultiplier>2</UsageMultiplier></extension></ClothesWasher>\
+             <ClothesDryer><FuelType>electricity</FuelType>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></ClothesDryer>\
+             <Dishwasher><extension><UsageMultiplier>2</UsageMultiplier></extension></Dishwasher>\
+             <CookingRange><FuelType>electricity</FuelType>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></CookingRange>\
+             <Microwave><extension><UsageMultiplier>2</UsageMultiplier></extension></Microwave>\
+             <Dehumidifier><extension><UsageMultiplier>2</UsageMultiplier></extension></Dehumidifier>",
+            vec![conditioned_zone()],
+        );
+        for name in [
+            "Clothes Washer",
+            "Clothes Dryer",
+            "Dishwasher",
+            "Cooking Range",
+            "Microwave",
+            "Dehumidifier",
+        ] {
+            let spec = specs.iter().find(|s| s.name == name).expect(name);
+            assert!(
+                !spec.parameters.contains_key("usage_multiplier"),
+                "{name} must not leak a dead usage_multiplier key"
+            );
+        }
+    }
+
+    /// ClothesDryer, CookingRange and Microwave scale both explicit-energy
+    /// and formula energy by `UsageMultiplier` exactly once, across electric
+    /// and gas carriers.
+    #[test]
+    fn explicit_energy_appliances_apply_usage_multiplier_once() {
+        let dryer = resolve_appliances(
+            "<ClothesDryer><FuelType>electricity</FuelType><RatedAnnualkWh>500</RatedAnnualkWh>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></ClothesDryer>",
+            vec![conditioned_zone()],
+        );
+        let dryer = dryer
+            .iter()
+            .find(|s| s.name == "Clothes Dryer")
+            .expect("dryer");
+        assert_eq!(param(dryer, "annual_electric_j"), Some(1000.0 * 3.6e6));
+
+        let adjusted_dryer = resolve_appliances(
+            "<ClothesDryer><FuelType>electricity</FuelType>\
+             <extension><AdjustedAnnualkWh>500</AdjustedAnnualkWh>\
+             <UsageMultiplier>2</UsageMultiplier></extension></ClothesDryer>",
+            vec![conditioned_zone()],
+        );
+        let adjusted_dryer = adjusted_dryer
+            .iter()
+            .find(|s| s.name == "Clothes Dryer")
+            .expect("adjusted dryer");
+        assert_eq!(
+            param(adjusted_dryer, "annual_electric_j"),
+            Some(1000.0 * 3.6e6)
+        );
+
+        let gas_dryer = resolve_appliances(
+            "<ClothesDryer><FuelType>natural gas</FuelType>\
+             <Load><Units>therm/year</Units><Value>30</Value></Load>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></ClothesDryer>",
+            vec![conditioned_zone()],
+        );
+        let gas_dryer = gas_dryer
+            .iter()
+            .find(|s| s.name == "Clothes Dryer")
+            .expect("gas dryer");
+        let expected_j = uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(60.0)
+            .get::<uom::si::energy::joule>();
+        assert_eq!(param(gas_dryer, "annual_gas_j"), Some(expected_j));
+
+        let range = resolve_appliances(
+            "<CookingRange><FuelType>electricity</FuelType>\
+             <Load><Units>kWh/year</Units><Value>300</Value></Load>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></CookingRange>",
+            vec![conditioned_zone()],
+        );
+        let range = range
+            .iter()
+            .find(|s| s.name == "Cooking Range")
+            .expect("range");
+        assert_eq!(param(range, "annual_electric_j"), Some(600.0 * 3.6e6));
+
+        let microwave = resolve_appliances(
+            "<Microwave><RatedAnnualkWh>100</RatedAnnualkWh>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></Microwave>",
+            vec![conditioned_zone()],
+        );
+        let microwave = microwave
+            .iter()
+            .find(|s| s.name == "Microwave")
+            .expect("microwave");
+        assert_eq!(param(microwave, "annual_electric_j"), Some(200.0 * 3.6e6));
+
+        let microwave_load = resolve_appliances(
+            "<Microwave><Load><Units>kWh/year</Units><Value>100</Value></Load>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></Microwave>",
+            vec![conditioned_zone()],
+        );
+        let microwave_load = microwave_load
+            .iter()
+            .find(|s| s.name == "Microwave")
+            .expect("microwave annual load");
+        assert_eq!(
+            param(microwave_load, "annual_electric_j"),
+            Some(200.0 * 3.6e6)
+        );
+
+        // A gas CookingRange explicit Load scales the gas carrier once.
+        let gas_range = resolve_appliances(
+            "<CookingRange><FuelType>natural gas</FuelType>\
+             <Load><Units>therm/year</Units><Value>30</Value></Load>\
+             <extension><UsageMultiplier>2</UsageMultiplier></extension></CookingRange>",
+            vec![conditioned_zone()],
+        );
+        let gas_range = gas_range
+            .iter()
+            .find(|s| s.name == "Cooking Range")
+            .expect("gas range");
+        let expected_j = uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(60.0)
+            .get::<uom::si::energy::joule>();
+        let actual_j = param(gas_range, "annual_gas_j").expect("annual_gas_j");
+        assert!(
+            (actual_j - expected_j).abs() < 1.0,
+            "the gas carrier must scale once, expected {expected_j}, got {actual_j}"
+        );
+        assert_eq!(param(gas_range, "annual_electric_j"), None);
+    }
+
+    /// A malformed, non-finite or negative prefixed `UsageMultiplier` under
+    /// lighting fails with the prefixed path.
+    #[test]
+    fn lighting_usage_multiplier_rejects_invalid_values() {
+        for value in ["abc", "NaN", "Inf", "-Inf", "-1.0"] {
+            let details = format!(
+                "<BuildingDetails>\
+                 <BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+                 <Enclosure><Walls/></Enclosure>\
+                 <Lighting><LightingGroup><Location>interior</Location>\
+                 <LightingType><LightEmittingDiode/></LightingType>\
+                 <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>\
+                 <Load><Units>kWh/year</Units><Value>1000</Value></Load></LightingGroup>\
+                 <extension><InteriorUsageMultiplier>{value}</InteriorUsageMultiplier>\
+                 </extension></Lighting></BuildingDetails>"
+            );
+            let building = building_with_details(&details, vec![conditioned_zone()]);
+            let mut specs = Vec::new();
+            let err = resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut Vec::new(),
+            )
+            .expect_err("an invalid lighting multiplier must fail");
+            match err {
+                HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "extension/InteriorUsageMultiplier");
+                    assert_eq!(system_kind, "Lighting");
+                    assert_eq!(value_received, value);
+                }
+                other => panic!("expected InvalidField, got {other:?}"),
+            }
+        }
+    }
+
+    /// A plug load's malformed `UsageMultiplier` fails with the plug's own
+    /// system label.
+    #[test]
+    fn plug_load_usage_multiplier_rejects_invalid_values() {
+        let details = "<BuildingDetails>\
+             <MiscLoads><PlugLoad><PlugLoadType>other</PlugLoadType>\
+             <Load><Units>kWh/year</Units><Value>1000</Value></Load>\
+             <extension><UsageMultiplier>bad</UsageMultiplier></extension>\
+             </PlugLoad></MiscLoads></BuildingDetails>";
+        let building = building_with_details(details, vec![conditioned_zone()]);
+        let mut specs = Vec::new();
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("an invalid plug load multiplier must fail");
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "extension/UsageMultiplier");
+                assert_eq!(system_kind, "MELs");
+                assert_eq!(value_received, "bad");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    /// Fuel loads use the same fail-closed boundary as electric plug loads.
+    #[test]
+    fn fuel_load_usage_multiplier_rejects_invalid_values() {
+        let details = "<BuildingDetails><MiscLoads><FuelLoad>\
+             <SystemIdentifier id=\"fireplace1\"/><FuelLoadType>fireplace</FuelLoadType>\
+             <Load><Units>therm/year</Units><Value>100</Value></Load>\
+             <extension><UsageMultiplier>bad</UsageMultiplier></extension>\
+             </FuelLoad></MiscLoads></BuildingDetails>";
+        let building = building_with_details(details, vec![conditioned_zone()]);
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("an invalid fuel-load multiplier must fail");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "extension/UsageMultiplier",
+                    system_kind: "Gas Fireplace",
+                    system_id: ref id,
+                    value_received: ref received,
+                    ..
+                } if id == "fireplace1" && received == "bad"
+            ),
+            "expected a fuel-load InvalidField, got {err:?}"
+        );
+    }
+
+    /// The Ceiling Fan parses its own extension (usage multiplier and schedule
+    /// fractions) and fails closed on an invalid multiplier.
+    #[test]
+    fn ceiling_fan_reads_its_extension_and_rejects_invalid_multipliers() {
+        let valid = "<BuildingDetails>\
+             <BuildingSummary><BuildingConstruction>\
+             <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+             <Lighting><CeilingFan><SystemIdentifier id=\"cf1\"/><Count>1</Count>\
+             <Airflow><Efficiency>70</Efficiency></Airflow>\
+             <extension><UsageMultiplier>2.5</UsageMultiplier>\
+             <WeekdayScheduleFractions>0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1</WeekdayScheduleFractions>\
+             </extension></CeilingFan></Lighting></BuildingDetails>";
+        let (specs, _) = resolve_details_with_warnings(valid, vec![conditioned_zone()]);
+        let fan = specs
+            .iter()
+            .find(|s| s.name == "Ceiling Fan")
+            .expect("Ceiling Fan spec");
+        assert_eq!(param(fan, "usage_multiplier"), Some(2.5));
+        assert!(param(fan, "annual_electric_j").is_some_and(|j| j > 0.0));
+        assert!(param_f64s(fan, "weekday_schedule_fractions").is_some());
+
+        for value in ["abc", "NaN", "-1"] {
+            let details = format!(
+                "<BuildingDetails>\
+                 <BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+                 <Lighting><CeilingFan><SystemIdentifier id=\"cf1\"/><Count>1</Count>\
+                 <Airflow><Efficiency>70</Efficiency></Airflow>\
+                 <extension><UsageMultiplier>{value}</UsageMultiplier></extension>\
+                 </CeilingFan></Lighting></BuildingDetails>"
+            );
+            let building = building_with_details(&details, vec![conditioned_zone()]);
+            let mut specs = Vec::new();
+            let err = resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut Vec::new(),
+            )
+            .expect_err("an invalid ceiling fan multiplier must fail");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        system_kind: "Ceiling Fan",
+                        ..
+                    }
+                ),
+                "expected an InvalidField naming Ceiling Fan, got {err:?}"
+            );
+        }
+    }
+
+    /// Basement lighting reads `InteriorUsageMultiplier` and the interior
+    /// schedule fractions, and keeps its annual energy unscaled.
+    #[test]
+    fn basement_lighting_reads_the_interior_multiplier_and_fractions() {
+        let xml = r#"
+            <HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <Site><SiteType>suburban</SiteType></Site>
+                    <BuildingConstruction>
+                      <ConditionedFloorArea>1000</ConditionedFloorArea>
+                      <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
+                      <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <Enclosure>
+                    <Walls />
+                    <Foundations>
+                      <Foundation>
+                        <FoundationType><Basement><Conditioned>true</Conditioned></Basement></FoundationType>
+                      </Foundation>
+                    </Foundations>
+                  </Enclosure>
+                  <Lighting>
+                    <LightingGroup>
+                      <Location>basement</Location>
+                      <LightingType><LightEmittingDiode/></LightingType>
+                      <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>
+                      <Load>
+                        <Units>kWh/year</Units>
+                        <Value>1000</Value>
+                      </Load>
+                    </LightingGroup>
+                    <extension>
+                      <InteriorUsageMultiplier>1.5</InteriorUsageMultiplier>
+                      <InteriorWeekdayScheduleFractions>0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1</InteriorWeekdayScheduleFractions>
+                    </extension>
+                  </Lighting>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let building = parse_building(xml).expect("building should parse");
+        let mut specs = Vec::new();
+        resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("resolve_scheduled_loads");
+        let basement = specs
+            .iter()
+            .find(|s| s.name == "Basement Lighting")
+            .expect("Basement Lighting spec");
+        assert_eq!(param(basement, "usage_multiplier"), Some(1.5));
+        assert_eq!(param(basement, "annual_electric_j"), Some(1000.0 * 3.6e6));
+        assert!(
+            param_f64s(basement, "weekday_schedule_fractions").is_some(),
+            "basement lighting must read the interior schedule fractions"
+        );
+    }
+
+    /// The ceiling fan's own `MonthlyScheduleMultipliers` takes precedence,
+    /// and the `Lighting/extension/CeilingFanMonthlyScheduleMultipliers`
+    /// fallback applies when it omits them.
+    #[test]
+    fn ceiling_fan_month_multipliers_prefer_its_own_extension_with_a_lighting_fallback() {
+        let details = |fan_extension: &str| {
+            format!(
+                "<BuildingDetails>\
+                 <BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+                 <Lighting><CeilingFan><SystemIdentifier id=\"cf1\"/><Count>1</Count>\
+                 <Airflow><Efficiency>70</Efficiency></Airflow>\
+                 <extension><UsageMultiplier>1.0</UsageMultiplier>{fan_extension}</extension>\
+                 </CeilingFan>\
+                 <extension><CeilingFanMonthlyScheduleMultipliers>0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5</CeilingFanMonthlyScheduleMultipliers></extension>\
+                 </Lighting></BuildingDetails>"
+            )
+        };
+        let resolve = |xml: &str| {
+            let (specs, _) = resolve_details_with_warnings(xml, vec![conditioned_zone()]);
+            let fan = specs
+                .iter()
+                .find(|s| s.name == "Ceiling Fan")
+                .expect("Ceiling Fan spec");
+            param_f64s(fan, "month_multipliers").expect("month_multipliers")
+        };
+
+        // Its own extension wins over the Lighting fallback.
+        assert_eq!(
+            resolve(&details(
+                "<MonthlyScheduleMultipliers>1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0</MonthlyScheduleMultipliers>"
+            )),
+            vec![1.0; 12]
+        );
+        // With none of its own, the Lighting extension's prefixed form applies.
+        assert_eq!(resolve(&details("")), vec![0.5; 12]);
+    }
+
+    /// Gas appliance formulas scale both their electric parasitic energy and
+    /// their combustion energy once.
+    #[test]
+    fn gas_appliance_formulas_scale_both_energy_carriers_once() {
+        for (name, element) in [
+            ("Clothes Dryer", "ClothesDryer"),
+            ("Cooking Range", "CookingRange"),
+        ] {
+            let resolve = |multiplier: f64| {
+                let xml = format!(
+                    "<{element}><FuelType>natural gas</FuelType>\
+                     <extension><UsageMultiplier>{multiplier}</UsageMultiplier></extension>\
+                     </{element}>"
+                );
+                let specs = resolve_appliances(&xml, vec![conditioned_zone()]);
+                let spec = specs.iter().find(|s| s.name == name).expect(name);
+                (
+                    param(spec, "annual_electric_j").expect("electric formula energy"),
+                    param(spec, "annual_gas_j").expect("gas formula energy"),
+                )
+            };
+            let baseline = resolve(1.0);
+            let doubled = resolve(2.0);
+            for (key, base, scaled) in [
+                ("annual_electric_j", baseline.0, doubled.0),
+                ("annual_gas_j", baseline.1, doubled.1),
+            ] {
+                assert!(
+                    (scaled - base * 2.0).abs() <= 1e-12 * base,
+                    "{name} {key}: baseline={base}, doubled={scaled}"
+                );
+            }
+        }
+    }
+
+    /// An EV plug load does not use the multiplier for vehicle sizing, but a
+    /// present malformed value still fails closed at the HPXML boundary.
+    #[test]
+    fn electric_vehicle_plug_load_rejects_invalid_usage_multiplier() {
+        for value in ["bad", "NaN", "Inf", "-Inf", "-1"] {
+            let details = format!(
+                "<BuildingDetails><MiscLoads><PlugLoad>\
+                 <SystemIdentifier id=\"ev1\"/>\
+                 <PlugLoadType>electric vehicle charging</PlugLoadType>\
+                 <Load><Units>kWh/year</Units><Value>2000</Value></Load>\
+                 <extension><UsageMultiplier>{value}</UsageMultiplier></extension>\
+                 </PlugLoad></MiscLoads></BuildingDetails>"
+            );
+            let building = building_with_details(&details, vec![conditioned_zone()]);
+            let err = resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect_err("an invalid EV plug-load multiplier must fail");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "extension/UsageMultiplier",
+                        system_kind: "Electric Vehicle",
+                        system_id: ref id,
+                        value_received: ref received,
+                        ..
+                    } if id == "ev1" && received == value
+                ),
+                "{value}: expected an EV InvalidField, got {err:?}"
+            );
+        }
+    }
+
+    /// A lighting extension is validated even when no location emits a load.
+    #[test]
+    fn unused_lighting_extension_rejects_invalid_usage_multiplier() {
+        let details = "<BuildingDetails><Lighting><extension>\
+             <InteriorUsageMultiplier>bad</InteriorUsageMultiplier>\
+             </extension></Lighting></BuildingDetails>";
+        let building = building_with_details(details, vec![conditioned_zone()]);
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("an invalid lighting multiplier must fail without a lighting group");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "extension/InteriorUsageMultiplier",
+                    system_kind: "Lighting",
+                    value_received: ref received,
+                    ..
+                } if received == "bad"
+            ),
+            "expected an interior-lighting InvalidField, got {err:?}"
+        );
+    }
+
+    /// A lighting group skipped because its space is absent still has its
+    /// declared multiplier validated rather than silently accepting bad input.
+    #[test]
+    fn skipped_lighting_rejects_invalid_usage_multiplier() {
+        let details = "<BuildingDetails><Enclosure><Walls/></Enclosure>\
+             <Lighting><LightingGroup><Location>garage</Location>\
+             <LightingType><LightEmittingDiode/></LightingType>\
+             <FractionofUnitsInLocation>1</FractionofUnitsInLocation></LightingGroup>\
+             <extension><GarageUsageMultiplier>bad</GarageUsageMultiplier></extension>\
+             </Lighting></BuildingDetails>";
+        let building = building_with_details(details, vec![conditioned_zone()]);
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("an invalid multiplier on skipped garage lighting must fail");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "extension/GarageUsageMultiplier",
+                    system_kind: "Lighting",
+                    value_received: ref received,
+                    ..
+                } if received == "bad"
+            ),
+            "expected a garage-lighting InvalidField, got {err:?}"
+        );
     }
 }

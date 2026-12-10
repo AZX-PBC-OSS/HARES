@@ -434,6 +434,177 @@ fn ochre_fixtures_reconcile_every_end_use() {
     );
 }
 
+/// The HARES per-equipment columns OCHRE aggregates under its `Other`
+/// end-use, per `tests/python/ochre_names.py`'s `OCHRE_TO_HARES` mapping for
+/// `Other Electric Power (kW)`. A run carries the members its dwelling has;
+/// an absent member contributes nothing to OCHRE's bucket either.
+const OCHRE_OTHER_EQUIPMENT: &[&str] = &[
+    "Ventilation Fan",
+    "Refrigerator",
+    "Freezer",
+    "Dishwasher",
+    "Clothes Washer",
+    "Clothes Dryer",
+    "Cooking Range",
+    "MELs",
+    "TV",
+    "Well Pump",
+    "Pool Pump",
+    "Pool Heater",
+    "Spa Pump",
+    "Spa Heater",
+    "Ceiling Fan",
+];
+
+/// The OCHRE `Other` bucket's HARES side: the sum of the run's per-equipment
+/// electric power columns for the members OCHRE aggregates, integrated over
+/// the window in kWh. Null cells (a member's documented pre-reconcile
+/// absence) contribute nothing.
+fn ochre_other_kwh(columns: &BTreeMap<String, Vec<Option<f64>>>) -> f64 {
+    OCHRE_OTHER_EQUIPMENT
+        .iter()
+        .filter_map(|name| columns.get(&format!("{name} Electric Power (kW)")))
+        .map(|series| integrate_kw_series(&option_series(series)))
+        .sum()
+}
+
+/// One run's per-equipment column as a plain series, nulls read as zero.
+fn option_series(series: &[Option<f64>]) -> Vec<f64> {
+    series.iter().map(|value| value.unwrap_or(0.0)).collect()
+}
+
+/// Runs one parity fixture at its declared report verbosity with `extra`
+/// overrides merged over the fixture's own, returning the run's frame
+/// columns. The MELs parity check needs the per-equipment columns the
+/// corpus comparison does not read, at two multiplier settings.
+fn run_fixture_columns(
+    fixture: &ParityFixture,
+    extra: Option<serde_json::Value>,
+) -> Result<BTreeMap<String, Vec<Option<f64>>>, String> {
+    let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
+        format!(
+            "failed to read fixture config '{}': {err}",
+            fixture.config_toml.display()
+        )
+    })?;
+    let config = parse_fixture_config(&config_contents)?;
+    let output_dir =
+        tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
+    let frame_path = output_dir.path().join(format!("{}.parquet", fixture.id));
+    let dwelling_config =
+        fixture_dwelling_config(fixture, &config, &config_contents, &frame_path, extra)?;
+    let engine = SimulationEngine::new();
+    let outcome = engine
+        .run(dwelling_config)
+        .map_err(|err| format!("simulation failed: {err}"))?;
+    let timeseries_path = outcome
+        .reports
+        .iter()
+        .find_map(|report| report.path().cloned());
+    read_parquet_option_columns(timeseries_path.as_deref().unwrap_or(frame_path.as_path()))
+}
+
+/// The fixture's declared MELs `UsageMultiplier` (its `PlugLoad1`
+/// `other` plug load carries `0.91`), the scale the parity improvement is
+/// measured at.
+const RESSTOCK_MELS_DECLARED_MULTIPLIER: f64 = 0.91;
+
+/// The ResStock parity fixture's MELs load carries a declared
+/// `<UsageMultiplier>0.91</UsageMultiplier>`, and OCHRE applies it to the
+/// same schedule-backed load. The check pins both halves of that contract:
+/// HARES's stepped `MELs Electric Power (kW)` is exactly `0.91` times the
+/// unscaled (`1.0`) baseline the same fixture produces, and the OCHRE
+/// `Other` bucket's error against the committed reference is strictly
+/// smaller at the declared multiplier than at the unscaled baseline.
+#[test]
+fn resstock_mels_usage_multiplier_improves_other_parity() {
+    let fixture = discover_fixtures()
+        .expect("failed to discover parity fixtures")
+        .into_iter()
+        .find_map(|fixture| match fixture {
+            DiscoveredFixture::Complete(complete) if complete.id == "resstock_bldg0112631_24h" => {
+                Some(complete)
+            }
+            _ => None,
+        })
+        .expect("the resstock_bldg0112631_24h parity fixture is committed");
+
+    let scaled = run_fixture_columns(&fixture, None).expect("the declared-multiplier run");
+    let unscaled = run_fixture_columns(
+        &fixture,
+        Some(serde_json::json!({"MELs": {"usage_multiplier": 1.0}})),
+    )
+    .expect("the unscaled baseline run");
+
+    let mels = |columns: &BTreeMap<String, Vec<Option<f64>>>| -> f64 {
+        let series = columns
+            .get("MELs Electric Power (kW)")
+            .unwrap_or_else(|| panic!("the run carries 'MELs Electric Power (kW)'"));
+        integrate_kw_series(&option_series(series))
+    };
+    let scaled_mels_kwh = mels(&scaled);
+    let unscaled_mels_kwh = mels(&unscaled);
+    assert!(
+        unscaled_mels_kwh > 0.0,
+        "the unscaled MELs baseline must draw power, got {unscaled_mels_kwh} kWh"
+    );
+    let measured_ratio = scaled_mels_kwh / unscaled_mels_kwh;
+    assert!(
+        (measured_ratio - RESSTOCK_MELS_DECLARED_MULTIPLIER).abs() <= 1e-9,
+        "the fixture's 0.91 MELs UsageMultiplier must scale the stepped MELs draw: \
+         {scaled_mels_kwh} kWh against the unscaled {unscaled_mels_kwh} kWh is {measured_ratio}, \
+         not {RESSTOCK_MELS_DECLARED_MULTIPLIER}"
+    );
+    let scaled_series = option_series(
+        scaled
+            .get("MELs Electric Power (kW)")
+            .expect("the scaled run carries its MELs series"),
+    );
+    let unscaled_series = option_series(
+        unscaled
+            .get("MELs Electric Power (kW)")
+            .expect("the unscaled run carries its MELs series"),
+    );
+    assert_eq!(scaled_series.len(), unscaled_series.len());
+    for (row, (scaled_kw, unscaled_kw)) in scaled_series.iter().zip(&unscaled_series).enumerate() {
+        let expected_kw = RESSTOCK_MELS_DECLARED_MULTIPLIER * unscaled_kw;
+        assert!(
+            (scaled_kw - expected_kw).abs() <= 1e-9 * unscaled_kw.abs().max(1.0),
+            "row {row}: the declared multiplier must scale every stepped MELs draw: \
+             {scaled_kw} kW against {unscaled_kw} kW unscaled, expected {expected_kw} kW"
+        );
+    }
+
+    let reference = read_parquet_option_columns(&fixture.reference_output_parquet)
+        .expect("the committed reference reads");
+    let reference_other_kwh = {
+        let series = reference
+            .get("Other Electric Power (kW)")
+            .expect("the reference carries 'Other Electric Power (kW)'");
+        integrate_kw_series(&option_series(series))
+    };
+    assert!(
+        reference_other_kwh > 0.0,
+        "the reference Other bucket must be non-zero, got {reference_other_kwh} kWh"
+    );
+    let scaled_other_kwh = ochre_other_kwh(&scaled);
+    let unscaled_other_kwh = ochre_other_kwh(&unscaled);
+    let scaled_error = (scaled_other_kwh - reference_other_kwh).abs() / reference_other_kwh;
+    let unscaled_error = (unscaled_other_kwh - reference_other_kwh).abs() / reference_other_kwh;
+    eprintln!(
+        "[parity] resstock_bldg0112631_24h MELs 0.91x: OCHRE Other {reference_other_kwh:.6} kWh, \
+         HARES {unscaled_other_kwh:.6} kWh at 1.0 (error {unscaled_error:.6}) -> \
+         {scaled_other_kwh:.6} kWh at 0.91 (error {scaled_error:.6})"
+    );
+    assert!(
+        scaled_error < unscaled_error,
+        "the fixture's 0.91 MELs multiplier must move HARES closer to the OCHRE Other \
+         reference: 0.91 error {scaled_error:.6} is not below the unscaled error \
+         {unscaled_error:.6} (reference {reference_other_kwh:.6} kWh, HARES \
+         {scaled_other_kwh:.6} vs {unscaled_other_kwh:.6} kWh)"
+    );
+}
+
 /// Runs one fixture at a verbosity-8 frame and reconciles it. All
 /// failures come back as strings so one fixture's violations report
 /// beside the others instead of stopping the corpus at the first.
@@ -1306,25 +1477,21 @@ fn copy_kept_output(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
-fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, String> {
-    let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
-        format!(
-            "failed to read fixture config '{}': {err}",
-            fixture.config_toml.display()
-        )
-    })?;
-    let config = parse_fixture_config(&config_contents)?;
-
-    let mut sim_config = parse_simulation_config(&config_contents, &config)?;
-    let output_dir =
-        tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
-    let csv_path = output_dir.path().join(format!("{}.parquet", fixture.id));
-    // The harness reads the run's parquet file: the fixture's report (its
-    // verbosity selection) redirected to the harness's own destination.
+/// Builds one parity fixture's dwelling config: the fixture's report (its
+/// verbosity selection) redirected to `frame_path`, and `extra` overrides
+/// merged over the fixture's own `[overrides]`/`[ev]` map.
+fn fixture_dwelling_config(
+    fixture: &ParityFixture,
+    config: &FixtureConfig,
+    config_contents: &str,
+    frame_path: &Path,
+    extra: Option<serde_json::Value>,
+) -> Result<DwellingConfig, String> {
+    let mut sim_config = parse_simulation_config(config_contents, config)?;
     sim_config.reports = match sim_config.reports.first().cloned() {
         Some(report) => vec![hares_input::ReportSpec {
             destination: hares_input::Destination::Parquet {
-                path: csv_path.clone(),
+                path: frame_path.to_path_buf(),
                 overwrite: false,
             },
             ..report
@@ -1334,7 +1501,7 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
 
     let defaults_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
-    let dwelling_config = DwellingConfig {
+    Ok(DwellingConfig {
         hpxml: InputSource::Path(fixture.building_xml.clone()),
         schedule: Some(InputSource::Path(fixture.schedule_csv.clone())),
         weather: WeatherInput::Path(
@@ -1355,11 +1522,55 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
             // scenario both simulators charge identically (the reference's
             // event file pins the OCHRE side; initial SOC, a warm pack, and an
             // Immediate strategy pin the HARES side).
-            dwelling_overrides(&config, &fixture.building_xml)?,
+            merge_override_maps(dwelling_overrides(config, &fixture.building_xml)?, extra),
             config.bldg_id.unwrap_or(1),
             None,
         ),
-    };
+    })
+}
+
+/// Merges `extra` over `base` at the equipment-key level: a key both name is
+/// an error (one equipment, one override source). Either side absent passes
+/// the other through.
+fn merge_override_maps(
+    base: Option<serde_json::Value>,
+    extra: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    match (base, extra) {
+        (base, None) => base,
+        (None, Some(extra)) => Some(extra),
+        (Some(mut base), Some(extra)) => {
+            let (Some(base_obj), Some(extra_obj)) = (base.as_object_mut(), extra.as_object())
+            else {
+                panic!("override maps must be JSON objects, got {base} and {extra}");
+            };
+            for (key, value) in extra_obj {
+                assert!(
+                    base_obj.insert(key.clone(), value.clone()).is_none(),
+                    "override map names '{key}' twice: one equipment, one override source"
+                );
+            }
+            Some(base)
+        }
+    }
+}
+
+fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, String> {
+    let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
+        format!(
+            "failed to read fixture config '{}': {err}",
+            fixture.config_toml.display()
+        )
+    })?;
+    let config = parse_fixture_config(&config_contents)?;
+
+    let output_dir =
+        tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
+    let csv_path = output_dir.path().join(format!("{}.parquet", fixture.id));
+    // The harness reads the run's parquet file: the fixture's report (its
+    // verbosity selection) redirected to the harness's own destination.
+    let dwelling_config =
+        fixture_dwelling_config(fixture, &config, &config_contents, &csv_path, None)?;
 
     // A pinned start must still be the temperature HARES starts from, or the
     // reference no longer starts where HARES does.
@@ -1461,43 +1672,12 @@ fn parse_simulation_config(
 }
 
 fn read_parquet_columns(path: &Path) -> Result<BTreeMap<String, Vec<f64>>, String> {
-    let file = fs::File::open(path)
-        .map_err(|err| format!("unable to open parquet '{}': {err}", path.display()))?;
-    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|err| format!("unable to build parquet reader '{}': {err}", path.display()))?
-        .build()
-        .map_err(|err| format!("unable to read parquet '{}': {err}", path.display()))?;
-
-    let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for next_batch in &mut reader {
-        let batch = next_batch.map_err(|err| {
-            format!(
-                "unable to consume parquet batch '{}': {err}",
-                path.display()
-            )
-        })?;
-
-        let schema = batch.schema();
-        for (idx, field) in schema.fields().iter().enumerate() {
-            if field.name() == "Time" {
-                continue;
-            }
-
-            let Some(float_array) = batch.column(idx).as_any().downcast_ref::<Float64Array>()
-            else {
-                continue;
-            };
-
-            let values = columns.entry(field.name().to_string()).or_default();
-            for row in 0..float_array.len() {
-                if float_array.is_valid(row) {
-                    values.push(float_array.value(row));
-                }
-            }
-        }
-    }
-
-    Ok(columns)
+    // The corpus comparison historically drops null cells; the row-aligned
+    // reader owns the Parquet traversal shared with the per-equipment checks.
+    Ok(read_parquet_option_columns(path)?
+        .into_iter()
+        .map(|(name, values)| (name, values.into_iter().flatten().collect()))
+        .collect())
 }
 
 fn compare_metrics(

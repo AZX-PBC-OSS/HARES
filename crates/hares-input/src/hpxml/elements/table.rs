@@ -2254,6 +2254,22 @@ pub static POOLS: HpxmlElement = HpxmlElement {
     description: "the <Pools> element the parser reads under its parent",
 };
 
+/// the `<Pump>` element the parser reads under its parent
+pub static PUMP: HpxmlElement = HpxmlElement {
+    name: "Pump",
+    context: "BuildingDetails/Pools/Pool/Pumps/Pump | BuildingDetails/HotTubs/HotTub/Pumps/Pump",
+    unit: None,
+    description: "the <Pump> element the parser reads under its parent",
+};
+
+/// the `<Pumps>` element the parser reads under its parent
+pub static PUMPS: HpxmlElement = HpxmlElement {
+    name: "Pumps",
+    context: "BuildingDetails/Pools/Pool/Pumps | BuildingDetails/HotTubs/HotTub/Pumps",
+    unit: None,
+    description: "the <Pumps> element the parser reads under its parent",
+};
+
 /// the `<PortableElectricSpa>` element the parser reads under its parent
 pub static PORTABLE_ELECTRIC_SPA: HpxmlElement = HpxmlElement {
     name: "PortableElectricSpa",
@@ -3477,6 +3493,8 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &PRIMARY_HEATING_SYSTEM,
     &PRIMARY_INDICATOR,
     &PRIMARY_SYSTEMS,
+    &PUMP,
+    &PUMPS,
     &PV_SYSTEM,
     &RADIANT_BARRIER,
     &RATED_ANNUALK_WH,

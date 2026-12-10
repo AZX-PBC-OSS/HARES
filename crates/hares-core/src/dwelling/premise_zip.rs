@@ -105,7 +105,7 @@ pub struct PremiseZip {
     pub deep_sag_scale: Option<f64>,
 }
 
-/// Mean of a schedule column over the loaded schedule data [kW], matching
+/// Mean of a schedule column over the loaded schedule data [W], matching
 /// the load-side semantics (finite values at or below zero draw no power).
 /// `None` when the column index is out of range, the column is empty, or
 /// the column contains non-finite (NaN/±inf) values: corrupt schedule data
@@ -323,8 +323,11 @@ pub(crate) fn aggregate_premise_zip(
             MomentDraw::Stepped { weight_w: None, .. } => None,
             MomentDraw::NotReported if bus_voltage_pu > 0.0 => match eq.expected_mean_power_w() {
                 Some(ExpectedMeanPower::W(w)) => Some(w),
-                Some(ExpectedMeanPower::ScheduleColumn(col_idx)) => {
-                    schedule_column_mean_w(schedule, col_idx, upsample_factor)
+                Some(ExpectedMeanPower::ScheduleColumn { col_idx, scale }) => {
+                    schedule_column_mean_w(schedule, col_idx, upsample_factor).and_then(|mean| {
+                        let scaled = mean * scale;
+                        scaled.is_finite().then_some(scaled)
+                    })
                 }
                 None => None,
             },
@@ -1530,7 +1533,10 @@ mod tests {
             governing_load(
                 "Indoor Lighting",
                 lighting,
-                Some(ExpectedMeanPower::ScheduleColumn(0)),
+                Some(ExpectedMeanPower::ScheduleColumn {
+                    col_idx: 0,
+                    scale: 1.0,
+                }),
             ),
             governing_load(
                 "Always On",
@@ -1626,10 +1632,9 @@ mod tests {
 
     #[test]
     fn nan_schedule_data_must_not_degrade_to_a_silently_skewed_mean() {
-        // A schedule column containing NaN (reachable: the CSV loader parses
-        // with `str::parse::<f64>()`, which accepts "nan") must not be
-        // averaged as if the NaN timesteps were zero draw — that publishes a
-        // plausible but wrong premise weight with no signal to the caller.
+        // A hand-built schedule column containing NaN must not be averaged
+        // as if the NaN timesteps were zero draw: that publishes a plausible
+        // but wrong premise weight with no signal to the caller.
         // The honest degradation is `None` (expected draw not computable):
         // the equipment is then rostered with `mean_power_w: None`, which
         // is distinguishable from a real weight.
@@ -1652,8 +1657,7 @@ mod tests {
 
     #[test]
     fn infinite_schedule_data_is_also_not_a_computable_mean() {
-        // "inf" parses through the CSV loader exactly like "nan"; the
-        // non-finite guard must reject it the same way.
+        // Infinity must be rejected just like NaN.
         for bad in [f64::INFINITY, f64::NEG_INFINITY] {
             let schedule = ScheduleTimeSeries {
                 timestamps: Arc::new(Vec::new()),
@@ -1689,7 +1693,10 @@ mod tests {
             governing_load(
                 "Indoor Lighting",
                 lighting,
-                Some(ExpectedMeanPower::ScheduleColumn(0)),
+                Some(ExpectedMeanPower::ScheduleColumn {
+                    col_idx: 0,
+                    scale: 1.0,
+                }),
             ),
             governing_load(
                 "Always On",
@@ -1712,18 +1719,11 @@ mod tests {
 
     #[test]
     fn non_finite_coefficients_are_never_published_as_an_aggregate() {
-        // The aggregation guards its weights against NaN (the
-        // `total_weight.partial_cmp` arm) but not its coefficients: a
-        // governing load with a NaN coefficient (reachable — the defaults
-        // TOML sidecar parses `nan` and `validate_zip_sums`'s
-        // comparison-based checks pass NaN) yields a finite, positive
-        // total_weight, so the weight guard does not trip and the
-        // published aggregate carries NaN where numbers belong — a
-        // normal-looking dict (roster, weights, `real_power_zip_applies`)
-        // wrapping garbage, the exact "silently aggregating garbage
-        // coefficients" hazard the weight guard's comment names. A
-        // published `Some` must be all-finite; refusing (None) is the
-        // honest alternative.
+        // A hand-built equipment implementation can bypass init-time ZIP
+        // validation and publish a NaN coefficient. The aggregate must not
+        // wrap that garbage in a normal-looking roster and coefficient set:
+        // a published `Some` must be all-finite, with the corrupt load's
+        // weight absent rather than silently ignored.
         let lighting = hares_physics::zip::zip_defaults_for_class("Lighting").expect("row");
         let corrupt = hares_physics::zip::ZipLoad {
             zp: f64::NAN,
@@ -1847,5 +1847,83 @@ mod tests {
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         };
         assert_eq!(schedule_column_mean_w(&schedule, 0, 1), None);
+    }
+
+    #[test]
+    fn schedule_column_scale_weights_the_aggregate_proportionally() {
+        // The deferred column scale multiplies the column mean before it
+        // weights the aggregate: a scale of 2.0 doubles the load's premise
+        // weight, and a scale of 0.0 contributes none.
+        let lighting = hares_physics::zip::zip_defaults_for_class("Lighting").expect("row");
+        let scaled_equipment: Vec<Box<dyn Equipment>> = vec![
+            governing_load(
+                "Scaled Lighting",
+                lighting,
+                Some(ExpectedMeanPower::ScheduleColumn {
+                    col_idx: 0,
+                    scale: 2.0,
+                }),
+            ),
+            governing_load(
+                "Always On",
+                ZipLoad::constant_power(),
+                Some(ExpectedMeanPower::W(3.0)),
+            ),
+        ];
+        // Column mean = (1 + 3)/2 = 2 W; scale 2.0 makes the weight 4 W.
+        let premise = aggregate_premise_zip(&scaled_equipment, &empty_schedule(), 1, 1.0)
+            .expect("positive governing weights aggregate");
+        assert_eq!(
+            premise.governing[0],
+            ("Scaled Lighting".to_string(), Some(4.0))
+        );
+        let total = 7.0;
+        assert_eq!(premise.zip.pp, (4.0 * lighting.pp + 3.0 * 1.0) / total);
+
+        let zero_equipment: Vec<Box<dyn Equipment>> = vec![governing_load(
+            "Zero Lighting",
+            lighting,
+            Some(ExpectedMeanPower::ScheduleColumn {
+                col_idx: 0,
+                scale: 0.0,
+            }),
+        )];
+        assert!(
+            aggregate_premise_zip(&zero_equipment, &empty_schedule(), 1, 1.0).is_none(),
+            "a zero-scaled column load carries no weight, so no aggregate forms"
+        );
+    }
+
+    #[test]
+    fn schedule_column_scale_overflow_is_not_a_weight() {
+        // A finite column mean times a finite scale can overflow to a
+        // non-finite weight; the load must roster with an absent weight
+        // rather than poisoning the aggregate with `inf`.
+        let lighting = hares_physics::zip::zip_defaults_for_class("Lighting").expect("row");
+        let equipment: Vec<Box<dyn Equipment>> = vec![
+            governing_load(
+                "Overflow Lighting",
+                lighting,
+                Some(ExpectedMeanPower::ScheduleColumn {
+                    col_idx: 0,
+                    scale: f64::MAX,
+                }),
+            ),
+            governing_load(
+                "Always On",
+                ZipLoad::constant_power(),
+                Some(ExpectedMeanPower::W(2.0)),
+            ),
+        ];
+        let premise =
+            aggregate_premise_zip(&equipment, &empty_schedule(), 1, 1.0).expect("aggregates");
+        assert_eq!(
+            premise.governing[0],
+            ("Overflow Lighting".to_string(), None)
+        );
+        assert_eq!(
+            (premise.zip.zp, premise.zip.ip, premise.zip.pp),
+            (0.0, 0.0, 1.0)
+        );
     }
 }

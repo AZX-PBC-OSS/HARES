@@ -658,6 +658,31 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- `usage_multiplier` is applied exactly once, at the load that draws the
+  power, so a schedule-backed load's multiplier reaches its stepped draw
+  instead of being dropped on the CSV-column path or squared on the
+  pre-scaled path. A column-backed `MELs`/`TV` now scales with its declared
+  multiplier (`1.88` for the `bldg0176227` home, `2.42` for `bldg0000002`,
+  `2.46` for `bldg0000004`), a `Refrigerator`/`Freezer` applies its
+  multiplier once rather than squared, and the non-scheduled appliances
+  (`ClothesDryer`, `CookingRange`, `Microwave`) apply `UsageMultiplier` on
+  their explicit-energy paths too. The current `Pumps/Pump` HPXML spelling is
+  also resolved for pool and hot-tub pumps, so previously omitted pump loads
+  now appear. `WaterFixturesUsageMultiplier` is now read
+  from its standard `Systems/WaterHeating/extension` parent, so the declared
+  hot-water multipliers also reach the draw (`1.1` for `bldg0000002` and
+  `bldg0000004`, `1.7` for `bldg0176227`, and `0.7`/`1.0`/`1.2` across the
+  `resstock_2025_fleet` homes). Four ResStock-backed goldens were
+  re-captured: `consumer_shape_900s`, `fleet_same_offset_300s`,
+  `fleet_mixed_offset`, and `resstock_2025_fleet`,
+  whose plug loads rise and refrigeration falls by that class (the changed
+  internal gains move the heating and cooling loads the other way). The
+  other eight manifests are bitwise identical in the default and DST
+  comparisons. On the ResStock parity fixture, whose `PlugLoad1` declares a
+  `0.91` multiplier, the applied multiplier closes the OCHRE `Other`
+  bucket's residual from 4.89 percent to 0.05 percent over the 24-hour
+  window.
+
 - The envelope construction table's fail-open lookups are typed and
   auditable: a boundary whose construction, finish or insulation filter
   matches no row, whose candidate set is ambiguous, whose declared R is at or
