@@ -3,7 +3,8 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use hares_envelope::{
-    NodeId, OutputMapping, RCNetwork, StateSpaceModel, discretize_zoh, van_loan_discretize,
+    NodeId, OutputMapping, RCNetwork, StateSpaceModel, discretize_auto, discretize_zoh,
+    van_loan_discretize,
 };
 use nalgebra::DVector;
 
@@ -220,6 +221,31 @@ fn bench_discretize(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_discretize_auto(c: &mut Criterion) {
+    // Construction-time cost of the automatic discretization path
+    // (`from_continuous` calls this once per model build): it factors A_c for
+    // the condition estimate and then solves B_d. Measured on the same 6- and
+    // 12-node networks as the other discretization groups.
+    let dt = 60.0;
+    let networks = [
+        ("6node", build_6node_network()),
+        ("12node", build_12node_network()),
+    ];
+
+    let mut group = c.benchmark_group("discretize_auto");
+    for (label, net) in &networks {
+        let (a_c, b_c, _) = net.build_matrices().expect("matrix assembly");
+        group.bench_function(*label, |b| {
+            b.iter(|| {
+                let result = discretize_auto(black_box(&a_c), black_box(&b_c), black_box(dt))
+                    .expect("auto discretization");
+                black_box(result);
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_rc_network_build_matrices(c: &mut Criterion) {
     let net_6 = build_6node_network();
     let net_12 = build_12node_network();
@@ -332,6 +358,7 @@ criterion_group!(
     bench_state_space_step,
     bench_state_space_step_12node,
     bench_discretize,
+    bench_discretize_auto,
     bench_rc_network_build_matrices,
     bench_full_construction,
     bench_state_space_output,

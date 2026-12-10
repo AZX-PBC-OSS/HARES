@@ -1,6 +1,7 @@
 //! State-space representation with ZOH discretization and semi-implicit coupling support.
 
-use nalgebra::{Complex, DMatrix, DVector};
+use nalgebra::linalg::LU;
+use nalgebra::{Complex, DMatrix, DVector, Dyn};
 use thiserror::Error;
 
 const RCOND_THRESHOLD: f64 = 1.0e-12;
@@ -1336,13 +1337,21 @@ pub fn discretize_auto(
         ));
     }
 
+    // Validate before factoring: `LU::solve` asserts its matrix is square, so a
+    // non-square `A_c` must be rejected here rather than panicking inside the
+    // condition estimate.
+    validate_continuous_dimensions(a_c, b_c)?;
+
     let lu = a_c.clone().lu();
     let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
 
     if let Some(a_inv) = lu.solve(&identity) {
         let rcond = reciprocal_condition_estimate_1_norm(a_c, &a_inv);
         if rcond > RCOND_THRESHOLD {
-            return discretize_zoh(a_c, b_c, dt);
+            // Reuse the factorization already computed for the condition
+            // estimate instead of refactoring A_c inside `discretize_zoh`.
+            validate_zoh_timestep(dt)?;
+            return discretize_zoh_with_lu(a_c, b_c, dt, &lu, &identity);
         }
         tracing::warn!(
             rcond,
@@ -1356,6 +1365,16 @@ pub fn discretize_auto(
     van_loan_discretize(a_c, b_c, dt)
 }
 
+/// Rejects a non-finite or negative timestep. The dimension check is
+/// separate so callers can run it before factoring `A_c`; `discretize_zoh`
+/// runs both in the order callers observe them.
+fn validate_zoh_timestep(dt: f64) -> Result<()> {
+    if !dt.is_finite() || dt < 0.0 {
+        return Err(StateSpaceError::InvalidTimestep(dt));
+    }
+    Ok(())
+}
+
 /// Zero-order hold discretization, using direct LU solve for B_d.
 pub fn discretize_zoh(
     a_c: &DMatrix<f64>,
@@ -1363,9 +1382,7 @@ pub fn discretize_zoh(
     dt: f64,
 ) -> Result<(DMatrix<f64>, DMatrix<f64>)> {
     validate_continuous_dimensions(a_c, b_c)?;
-    if !dt.is_finite() || dt < 0.0 {
-        return Err(StateSpaceError::InvalidTimestep(dt));
-    }
+    validate_zoh_timestep(dt)?;
     if dt == 0.0 {
         let n = a_c.nrows();
         return Ok((
@@ -1374,10 +1391,28 @@ pub fn discretize_zoh(
         ));
     }
 
-    let a_d = matrix_exp(&(a_c * dt))?;
-    let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
-    let rhs = (&a_d - identity) * b_c;
     let lu = a_c.clone().lu();
+    let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
+    discretize_zoh_with_lu(a_c, b_c, dt, &lu, &identity)
+}
+
+/// Core of the ZOH discretization with an already-factored `A_c`.
+///
+/// `discretize_auto` factors `A_c` once for the reciprocal-condition
+/// estimate and forwards that same `lu` here, so `B_d` is solved with
+/// `lu.solve(&rhs)` exactly as `discretize_zoh` does, never through an
+/// explicit inverse. Callers must have validated the dimensions and
+/// established `dt != 0.0` (see [`validate_zoh_timestep`]).
+fn discretize_zoh_with_lu(
+    a_c: &DMatrix<f64>,
+    b_c: &DMatrix<f64>,
+    dt: f64,
+    lu: &LU<f64, Dyn, Dyn>,
+    identity: &DMatrix<f64>,
+) -> Result<(DMatrix<f64>, DMatrix<f64>)> {
+    debug_assert!(dt != 0.0, "discretize_zoh_with_lu requires dt != 0");
+    let a_d = matrix_exp(&(a_c * dt))?;
+    let rhs = (&a_d - identity) * b_c;
     let b_d = lu
         .solve(&rhs)
         .ok_or(StateSpaceError::SingularContinuousMatrix)?;
@@ -1629,6 +1664,25 @@ mod tests {
                     "matrix mismatch at ({row}, {col}): actual={}, expected={}, delta={delta}",
                     actual[(row, col)],
                     expected[(row, col)]
+                );
+            }
+        }
+    }
+
+    /// Asserts two matrices are equal bit for bit, reporting the first
+    /// mismatching entry with both values and their bit patterns.
+    fn assert_matrix_bits_equal(actual: &DMatrix<f64>, expected: &DMatrix<f64>, label: &str) {
+        assert_eq!(actual.shape(), expected.shape(), "{label}: shape mismatch");
+        for row in 0..actual.nrows() {
+            for col in 0..actual.ncols() {
+                assert_eq!(
+                    actual[(row, col)].to_bits(),
+                    expected[(row, col)].to_bits(),
+                    "{label}: ({row},{col}) differs: actual={} ({:#018x}) expected={} ({:#018x})",
+                    actual[(row, col)],
+                    actual[(row, col)].to_bits(),
+                    expected[(row, col)],
+                    expected[(row, col)].to_bits()
                 );
             }
         }
@@ -2537,6 +2591,142 @@ mod tests {
             result.is_ok(),
             "from_continuous should succeed for ill-conditioned A_c via van_loan fallback"
         );
+    }
+
+    /// `discretize_auto` reuses the factorization it computed for the
+    /// reciprocal-condition estimate to solve `B_d`. For every well-conditioned
+    /// `A_c` that must stay bit-for-bit identical to a direct `discretize_zoh`,
+    /// across matrix shapes, coupling structure, and timesteps.
+    #[test]
+    fn discretize_auto_matches_zoh_bit_for_bit_when_well_conditioned() {
+        let cases: [(&str, DMatrix<f64>, DMatrix<f64>); 4] = [
+            (
+                "scalar",
+                DMatrix::from_row_slice(1, 1, &[-0.01]),
+                DMatrix::from_row_slice(1, 2, &[0.01, 0.005]),
+            ),
+            (
+                "wide conductance spread",
+                DMatrix::from_row_slice(
+                    3,
+                    3,
+                    &[-1.0e-2, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -100.0],
+                ),
+                DMatrix::from_row_slice(3, 1, &[1.0e-2, 1.0, 100.0]),
+            ),
+            (
+                "coupled",
+                DMatrix::from_row_slice(2, 2, &[-0.9, 0.3, 0.4, -0.5]),
+                DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.25]),
+            ),
+            (
+                "star-mesh shaped",
+                DMatrix::from_row_slice(
+                    4,
+                    4,
+                    &[
+                        -0.5, 0.1, 0.1, 0.1, 0.1, -0.7, 0.0, 0.0, 0.1, 0.0, -0.6, 0.0, 0.1, 0.0,
+                        0.0, -0.8,
+                    ],
+                ),
+                DMatrix::from_row_slice(4, 1, &[0.0, 0.2, 0.2, 0.2]),
+            ),
+        ];
+
+        for (label, a_c, b_c) in &cases {
+            for dt in [0.0_f64, 1.0, 60.0, 900.0] {
+                let (a_auto, b_auto) = discretize_auto(a_c, b_c, dt).expect("discretize_auto");
+                let (a_zoh, b_zoh) = discretize_zoh(a_c, b_c, dt).expect("discretize_zoh");
+                assert_matrix_bits_equal(&a_auto, &a_zoh, &format!("{label} dt={dt} A_d"));
+                assert_matrix_bits_equal(&b_auto, &b_zoh, &format!("{label} dt={dt} B_d"));
+            }
+        }
+    }
+
+    /// Singular and severely ill-conditioned `A_c` keep the unchanged Van Loan
+    /// fallback: `discretize_auto` returns exactly what `van_loan_discretize`
+    /// returns, never a ZOH solve through the condition-estimate factorization.
+    #[test]
+    fn discretize_auto_matches_van_loan_for_singular_and_ill_conditioned_matrices() {
+        let singular_a = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, -1.0]);
+        let singular_b = DMatrix::from_row_slice(2, 1, &[1.0, 2.0]);
+        // diag(-1e-13, -1.0): 1-norm rcond = 1e-13, below RCOND_THRESHOLD.
+        let ill_a = DMatrix::from_row_slice(2, 2, &[-1.0e-13_f64, 0.0, 0.0, -1.0]);
+        let ill_b = DMatrix::from_row_slice(2, 1, &[1.0e-13, 1.0]);
+
+        for (label, a_c, b_c) in [
+            ("singular", &singular_a, &singular_b),
+            ("ill-conditioned", &ill_a, &ill_b),
+        ] {
+            let (a_auto, b_auto) = discretize_auto(a_c, b_c, 60.0).expect("discretize_auto");
+            let (a_van, b_van) = van_loan_discretize(a_c, b_c, 60.0).expect("van_loan");
+            assert_matrix_bits_equal(&a_auto, &a_van, &format!("{label} A_d"));
+            assert_matrix_bits_equal(&b_auto, &b_van, &format!("{label} B_d"));
+        }
+    }
+
+    /// Validation order and error variants are unchanged: dimension mismatches
+    /// are reported before the timestep checks, and a negative or non-finite
+    /// timestep is rejected on both well-conditioned direct and automatic paths.
+    #[test]
+    fn discretize_auto_preserves_zoh_validation_errors() {
+        let square = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, -2.0]);
+        let non_square = DMatrix::from_row_slice(2, 3, &[-1.0, 0.0, 0.0, 0.0, -2.0, 0.0]);
+        let b_ok = DMatrix::from_row_slice(2, 1, &[1.0, 1.0]);
+        let b_bad = DMatrix::from_row_slice(3, 1, &[1.0, 1.0, 1.0]);
+
+        assert!(matches!(
+            discretize_zoh(&non_square, &b_ok, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+        assert!(matches!(
+            discretize_zoh(&square, &b_bad, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+        assert!(matches!(
+            discretize_auto(&square, &b_bad, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+
+        // The automatic path rejects a non-square A_c cleanly rather than
+        // panicking inside the condition-estimate solve.
+        assert!(matches!(
+            discretize_auto(&non_square, &b_ok, 1.0),
+            Err(StateSpaceError::DimensionMismatch(_))
+        ));
+
+        for dt in [-1.0_f64, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (a_c, b_c) in [(&non_square, &b_ok), (&square, &b_bad)] {
+                assert!(
+                    matches!(
+                        discretize_zoh(a_c, b_c, dt),
+                        Err(StateSpaceError::DimensionMismatch(_))
+                    ),
+                    "discretize_zoh must report dimensions before dt={dt}"
+                );
+                assert!(
+                    matches!(
+                        discretize_auto(a_c, b_c, dt),
+                        Err(StateSpaceError::DimensionMismatch(_))
+                    ),
+                    "discretize_auto must report dimensions before dt={dt}"
+                );
+            }
+            assert!(
+                matches!(
+                    discretize_zoh(&square, &b_ok, dt),
+                    Err(StateSpaceError::InvalidTimestep(_))
+                ),
+                "discretize_zoh dt={dt}"
+            );
+            assert!(
+                matches!(
+                    discretize_auto(&square, &b_ok, dt),
+                    Err(StateSpaceError::InvalidTimestep(_))
+                ),
+                "discretize_auto dt={dt}"
+            );
+        }
     }
 
     #[test]
