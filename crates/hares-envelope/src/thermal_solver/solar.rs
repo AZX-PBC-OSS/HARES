@@ -1,10 +1,15 @@
+use std::collections::HashMap;
+
 use chrono::Datelike;
-use hares_physics::solar::window_iam;
+use hares_physics::solar::{GlazingCurve, window_iam};
 use hares_types::{EnvironmentState, ZoneId};
 use nalgebra::DVector;
 
 use super::ThermalSolver;
-use super::config::{InteriorSolarSurfaceInfo, InteriorSurfaceInfo, WindowDiffuseShare};
+use super::config::{
+    InteriorSolarSurfaceInfo, InteriorSurfaceInfo, ThermalSolverConfig, WindowDiffuseShare,
+    WindowSolarProperties,
+};
 
 /// The winter months for the window optics (ANSI/RESNET 301): October
 /// through April.
@@ -33,6 +38,10 @@ pub(crate) fn resnet_is_winter(month: u32) -> bool {
 /// Geometrically exact for a convex zone with a point-aperture window,
 /// agnostic to window position and shape (that is E+'s
 /// FullInteriorAndExterior polygon projection, a possible later refinement).
+///
+/// Retained as the reference oracle for the prepared path's precomputed
+/// `sin_tau`/`cos_tau` beam weights: the differential tests compare the two.
+#[cfg(test)]
 #[inline]
 fn beam_cosine_factor(
     tilt_deg: f64,
@@ -69,88 +78,86 @@ impl ThermalSolver {
         let month = env.current_time.month();
         let is_winter = resnet_is_winter(month);
 
-        for irr in &env.weather.solar_irradiance {
-            let Some(&idx) = self.wiring.solar_input_indices.get(&irr.surface_id) else {
+        // Stamp the per-zone beam weights for this step. Every window of a
+        // zone shares the step's sun position, so the cosine pass runs once
+        // per zone here and is reused across the zone's windows below.
+        self.solar_beam_stamp = self.solar_beam_stamp.wrapping_add(1);
+        let stamp = self.solar_beam_stamp;
+
+        for (slot, irr) in env.weather.solar_irradiance.iter().enumerate() {
+            let Some(win) = self.resolved_windows.get(slot).copied().flatten() else {
                 continue;
             };
-            if idx >= u.len() {
+            if win.solar_input_index >= u.len() {
                 continue;
             }
 
-            if let Some(win) = self.config.window_properties.get(&irr.surface_id) {
-                let curve = win.glazing_curve;
-                let iam_beam = window_iam(irr.angle_of_incidence_rad, curve);
-                let iam_diffuse = curve.diffuse_iam();
+            let iam_beam = window_iam(irr.angle_of_incidence_rad, win.glazing_curve);
+            let iam_diffuse = win.glazing_curve.diffuse_iam();
 
-                let poa_beam = irr.direct_w_m2 * iam_beam;
-                let poa_diffuse = (irr.diffuse_w_m2 + irr.reflected_w_m2) * iam_diffuse;
-                let poa_w_m2 = poa_beam + poa_diffuse;
+            let poa_beam = irr.direct_w_m2 * iam_beam;
+            let poa_diffuse = (irr.diffuse_w_m2 + irr.reflected_w_m2) * iam_diffuse;
+            let poa_w_m2 = poa_beam + poa_diffuse;
 
-                let transmittance = if is_winter {
-                    win.winter_transmittance
-                } else {
-                    win.transmittance
-                };
-                let shgc = if is_winter { win.winter_shgc } else { win.shgc };
+            let (transmittance, absorbed_inward) = if is_winter {
+                (win.transmittance_winter, win.absorbed_inward_winter)
+            } else {
+                (win.transmittance_summer, win.absorbed_inward_summer)
+            };
 
-                let transmitted_beam_w = win.area_m2 * transmittance * poa_beam;
-                let transmitted_diffuse_w = win.area_m2 * transmittance * poa_diffuse;
-                let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
-                through_glass_w += transmitted_total_w;
+            let transmitted_beam_w = win.area_m2 * transmittance * poa_beam;
+            let transmitted_diffuse_w = win.area_m2 * transmittance * poa_diffuse;
+            let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
+            through_glass_w += transmitted_total_w;
 
-                // N_i: inward-flowing fraction of glass-absorbed solar (EnergyPlus window model).
-                // Distinct from surface radiation_frac used for LWR exchange.
-                // SHGC >= transmittance is validated at construction
-                // (ThermalSolverConfig::validate), so the clamp below only
-                // guards the arithmetic; an inverted pair never reaches a step.
-                let absorbed_inward = (shgc - transmittance).max(0.0) * win.radiation_frac;
-                let absorbed_zone_w = win.area_m2 * absorbed_inward * poa_w_m2;
+            // N_i: inward-flowing fraction of glass-absorbed solar (EnergyPlus window model).
+            // Distinct from surface radiation_frac used for LWR exchange.
+            // SHGC >= transmittance is validated at construction
+            // (ThermalSolverConfig::validate), so the clamp below only
+            // guards the arithmetic; an inverted pair never reaches a step.
+            let absorbed_zone_w = win.area_m2 * absorbed_inward * poa_w_m2;
 
-                let zone_id = self.config.window_zone_ids.get(&irr.surface_id).copied();
-                let air_idx = zone_id
-                    .and_then(|zid| self.wiring.zone_sensible_input_indices.get(&zid).copied())
-                    .unwrap_or(idx);
+            u[win.air_input_index] += absorbed_zone_w;
+            total_w += absorbed_zone_w;
 
-                u[air_idx] += absorbed_zone_w;
-                total_w += absorbed_zone_w;
+            let injected_transmitted_w = win.zone_slot.map(|zone_slot| {
+                self.distribute_prepared_zone(
+                    u,
+                    zone_slot,
+                    is_winter,
+                    transmitted_beam_w,
+                    transmitted_diffuse_w,
+                    env.weather.solar_altitude_deg,
+                    env.weather.solar_azimuth_deg,
+                    stamp,
+                )
+            });
 
-                let injected_transmitted_w = match zone_id {
-                    Some(zid) => {
-                        self.fill_window_diffuse_shares(zid, is_winter);
-                        self.distribute_transmitted_solar(
-                            u,
-                            zid,
-                            transmitted_beam_w,
-                            transmitted_diffuse_w,
-                            env.weather.solar_altitude_deg,
-                            env.weather.solar_azimuth_deg,
-                        )
-                    }
-                    None => None,
-                };
+            total_w += match injected_transmitted_w {
+                Some((w, _glazing_out_w)) => w,
+                None => {
+                    u[win.air_input_index] += transmitted_total_w;
+                    transmitted_total_w
+                }
+            };
 
-                total_w += match injected_transmitted_w {
-                    Some((w, _glazing_out_w)) => w,
-                    None => {
-                        u[air_idx] += transmitted_total_w;
-                        transmitted_total_w
-                    }
-                };
-
-                #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-                self.window_solar_diag_buf
-                    .push(super::config::WindowSolarDiag {
-                        surface_id: irr.surface_id,
-                        poa_beam_w_m2: poa_beam,
-                        poa_diffuse_w_m2: poa_diffuse,
-                        iam_beam,
-                        iam_diffuse,
-                        transmitted_beam_w,
-                        transmitted_diffuse_w,
-                        absorbed_zone_w,
-                        shgc,
-                    });
-            }
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            self.window_solar_diag_buf
+                .push(super::config::WindowSolarDiag {
+                    surface_id: irr.surface_id,
+                    poa_beam_w_m2: poa_beam,
+                    poa_diffuse_w_m2: poa_diffuse,
+                    iam_beam,
+                    iam_diffuse,
+                    transmitted_beam_w,
+                    transmitted_diffuse_w,
+                    absorbed_zone_w,
+                    shgc: if is_winter {
+                        win.shgc_winter
+                    } else {
+                        win.shgc_summer
+                    },
+                });
         }
         super::config::WindowSolarTotals {
             injected_w: total_w,
@@ -168,124 +175,78 @@ impl ThermalSolver {
     /// The angles place the beam only; a diffuse-only call (short-wave
     /// internal gain) passes zero beam and any angles.
     ///
-    /// The caller must have called [`Self::fill_window_diffuse_shares`] for
-    /// `zone_id` first: the diffuse pool loses each window's
+    /// The zone's window diffuse shares are precomputed per season on the
+    /// prepared zone; the diffuse pool loses each window's
     /// transmittance-weighted share back out through the glazing
     /// (EnergyPlus `HeatBalanceSurfaceManager.cc` `solVMULT`, cited on
     /// [`DiffuseSplit`]); the lost watts are not injected.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the window-solar inputs are all scalar or borrowed; bundling them into a struct would add a one-use type"
+    )]
     pub(super) fn distribute_transmitted_solar(
         &mut self,
         u: &mut DVector<f64>,
         zone_id: ZoneId,
+        is_winter: bool,
         beam_w: f64,
         diffuse_w: f64,
         solar_altitude_deg: f64,
         solar_azimuth_deg: f64,
     ) -> Option<(f64, f64)> {
-        // Prefer interior_lwr_zones (populated in ScriptF mode, which has
-        // full InteriorSurfaceInfo), fall back to interior_solar_zones
-        // (populated in StarMesh mode).
-        let lwr_zone = self
-            .config
-            .interior_lwr_zones
-            .iter()
-            .find(|z| z.zone_id == zone_id);
-        if let Some(zone_cfg) = lwr_zone
-            && !zone_cfg.surfaces.is_empty()
-        {
-            let split = compute_solar_distribution_into(
-                &zone_cfg.surfaces,
-                &self.window_share_buf,
-                beam_w,
-                diffuse_w,
-                solar_altitude_deg,
-                solar_azimuth_deg,
-                &mut self.solar_absorbed_buf,
-            );
-            let (nodes_w, air_spillover) =
-                deposit_solar_to_surface_nodes(&zone_cfg.surfaces, &self.solar_absorbed_buf, u);
-            let mut injected_w = nodes_w;
-            if let Some(&air_idx) = self.wiring.zone_sensible_input_indices.get(&zone_id) {
-                let air_total = split.undistributed_w + air_spillover + split.window_air_w;
-                if air_idx < u.len() && air_total > 0.0 {
-                    u[air_idx] += air_total;
-                    injected_w += air_total;
-                }
-            }
-            return Some((injected_w, split.window_out_w));
-        }
-
-        // StarMesh mode: use interior_solar_zones for distribution.
-        let solar_zone = self
-            .config
-            .interior_solar_zones
-            .iter()
-            .find(|z| z.zone_id == zone_id);
-        let zone_cfg = solar_zone?;
-        if zone_cfg.surfaces.is_empty() {
-            return None;
-        }
-
-        let split = compute_solar_distribution_into_solar(
-            &zone_cfg.surfaces,
-            &self.window_share_buf,
+        let zone_slot = *self.prepared_solar_zone_index.get(&zone_id)?;
+        Some(self.distribute_prepared_zone(
+            u,
+            zone_slot,
+            is_winter,
             beam_w,
             diffuse_w,
             solar_altitude_deg,
             solar_azimuth_deg,
-            &mut self.solar_absorbed_buf,
-        );
-        let (nodes_w, air_spillover) =
-            deposit_solar_to_solar_surfaces(&zone_cfg.surfaces, &self.solar_absorbed_buf, u);
+            self.solar_beam_stamp,
+        ))
+    }
+
+    /// Distributes a transmitted solar pool over one prepared zone's surfaces
+    /// and windows, returning `(injected_w, glazing_out_w)`.
+    ///
+    /// `stamp` identifies the step whose sun position the zone's beam weights
+    /// belong to; the first window of the zone in a step stamps them, later
+    /// windows reuse the buffer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the distribution inputs are all scalar or borrowed slices; bundling them into a struct would add a one-use type"
+    )]
+    fn distribute_prepared_zone(
+        &mut self,
+        u: &mut DVector<f64>,
+        zone_slot: usize,
+        is_winter: bool,
+        beam_w: f64,
+        diffuse_w: f64,
+        solar_altitude_deg: f64,
+        solar_azimuth_deg: f64,
+        stamp: u64,
+    ) -> (f64, f64) {
+        if beam_w > 0.0 {
+            self.prepared_solar_zones[zone_slot].stamp_beam_weights(
+                solar_altitude_deg,
+                solar_azimuth_deg,
+                stamp,
+            );
+        }
+        let zone = &self.prepared_solar_zones[zone_slot];
+        let split = zone.distribute(is_winter, beam_w, diffuse_w, &mut self.solar_absorbed_buf);
+        let (nodes_w, air_spillover) = zone.deposit(&self.solar_absorbed_buf, u);
         let mut injected_w = nodes_w;
-        if let Some(&air_idx) = self.wiring.zone_sensible_input_indices.get(&zone_id) {
+        if let Some(air_idx) = zone.air_input_index {
             let air_total = split.undistributed_w + air_spillover + split.window_air_w;
             if air_idx < u.len() && air_total > 0.0 {
                 u[air_idx] += air_total;
                 injected_w += air_total;
             }
         }
-        Some((injected_w, split.window_out_w))
-    }
-
-    /// Fills `window_share_buf` with `zone_id`'s windows' shares of the
-    /// zone's diffuse short-wave distribution and returns their total
-    /// weight [m²].
-    ///
-    /// Per EnergyPlus each window joins the enclosure's diffuse denominator
-    /// with `Area × (TransDiff + AbsDiffBack)`
-    /// (`HeatBalanceSurfaceManager.cc:4272`): the effective diffuse
-    /// transmittance this window's pool arrived through (the season's
-    /// transmittance times the glazing curve's diffuse IAM) and the glass
-    /// absorptance `SHGC - τ` the window model decomposes the SHGC into,
-    /// split by the window's inward-flowing fraction N_i.
-    pub(super) fn fill_window_diffuse_shares(&mut self, zone_id: ZoneId, is_winter: bool) -> f64 {
-        self.window_share_buf.clear();
-        let mut weight_sum = 0.0;
-        for &surface_id in &self.config.window_ids_sorted {
-            if self.config.window_zone_ids.get(&surface_id) != Some(&zone_id) {
-                continue;
-            }
-            let Some(win) = self.config.window_properties.get(&surface_id) else {
-                continue;
-            };
-            let transmittance = if is_winter {
-                win.winter_transmittance
-            } else {
-                win.transmittance
-            };
-            let shgc = if is_winter { win.winter_shgc } else { win.shgc };
-            let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
-            let alpha = (shgc - transmittance).max(0.0);
-            let share = WindowDiffuseShare {
-                tau_weight: win.area_m2 * tau_diff,
-                alpha_weight: win.area_m2 * alpha,
-                n_i: win.radiation_frac,
-            };
-            weight_sum += share.weight();
-            self.window_share_buf.push(share);
-        }
-        weight_sum
+        (injected_w, split.window_out_w)
     }
 
     /// Delivers opaque solar gain to exterior surfaces via [`ExteriorSurfaceInfo`].
@@ -296,26 +257,32 @@ impl ThermalSolver {
     /// and surfaces with `rad_frac > 0` (handled by the iterative LWR path).
     ///
     /// Returns the total injected into `u` [W] (exact by construction).
-    /// Irradiance lookup goes through `solar_irr_slot_buf` (rebuilt once per
-    /// timestep by `build_input_vector`) instead of rescanning the irradiance
-    /// vec per surface — O(S) per step total, not O(S²).
+    /// Irradiance goes through each surface's pre-resolved slot in
+    /// `prepared_exterior_surfaces` (refreshed once per timestep by
+    /// `build_input_vector`) instead of rescanning the irradiance vec per
+    /// surface: O(S) per step total, not O(S²).
     pub(super) fn apply_exterior_solar_inputs(
         &self,
         u: &mut DVector<f64>,
         env: &EnvironmentState,
     ) -> f64 {
         let mut total_w = 0.0;
-        for info in &self.config.exterior_surfaces {
+        for (info, prep) in self
+            .config
+            .exterior_surfaces
+            .iter()
+            .zip(self.prepared_exterior_surfaces.iter())
+        {
             if info.input_index >= u.len() {
                 continue;
             }
             if info.rad_frac > 0.0 {
                 continue;
             }
-            if self.config.window_properties.contains_key(&info.surface_id) {
+            if prep.is_window {
                 continue;
             }
-            let Some(&slot) = self.solar_irr_slot_buf.get(&info.surface_id) else {
+            let Some(slot) = prep.irr_slot else {
                 continue;
             };
             let Some(irr) = env.weather.solar_irradiance.get(slot) else {
@@ -327,6 +294,414 @@ impl ThermalSolver {
             total_w += q_w;
         }
         total_w
+    }
+}
+
+/// One weather irradiance slot resolved to its configured window's static
+/// solar optics, parallel to `env.weather.solar_irradiance`.
+///
+/// Built by [`ThermalSolver::resolve_solar_windows`] only when the surface-id
+/// sequence changes, so the per-step solar pass performs no `HashMap`
+/// lookups. `None` for a slot whose `surface_id` is not a configured window
+/// with a solar input column.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ResolvedSolarWindow {
+    /// Index into `u` for the window's own solar input column.
+    solar_input_index: usize,
+    /// Index into `u` of the zone air node (or `solar_input_index` when the
+    /// window declares no zone).
+    air_input_index: usize,
+    /// Index into `ThermalSolver::prepared_solar_zones` when the window's zone
+    /// has an interior distribution, else `None`.
+    zone_slot: Option<usize>,
+    area_m2: f64,
+    transmittance_summer: f64,
+    transmittance_winter: f64,
+    /// `(shgc − τ).max(0) · radiation_frac` per season.
+    absorbed_inward_summer: f64,
+    absorbed_inward_winter: f64,
+    /// Effective SHGC per season, retained for the window solar diagnostic.
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    shgc_summer: f64,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    shgc_winter: f64,
+    glazing_curve: GlazingCurve,
+}
+
+/// One interior distribution surface with its static geometry precomputed.
+#[derive(Debug, Clone)]
+struct PreparedSolarSurface {
+    /// Index into `u` for the surface RC node; `None` when the source surface
+    /// declares no input (StarMesh window surfaces).
+    input_index: Option<usize>,
+    radiation_frac: f64,
+    /// Outward azimuth [°] for the per-step beam cosine.
+    azimuth_deg: f64,
+    /// `sin(tilt)` and `cos(tilt)`, precomputed from `tilt_deg`.
+    sin_tau: f64,
+    cos_tau: f64,
+}
+
+/// Solver-owned, construction-time preparation of one zone's interior solar
+/// distribution: precomputed tilt trig, the zone's window diffuse shares per
+/// season, and the per-step beam-weight buffer stamped once per zone per step.
+#[derive(Debug, Clone)]
+pub(super) struct PreparedSolarZone {
+    surfaces: Vec<PreparedSolarSurface>,
+    /// Zone-air input for surface spillover and the windows' inward share.
+    air_input_index: Option<usize>,
+    /// Per-surface area [m²] and solar absorptance [-], kept separate because
+    /// the beam fallback's `beam_w · area · absorptance` association must stay
+    /// exactly the reference's.
+    area_m2: Vec<f64>,
+    solar_absorptance: Vec<f64>,
+    /// `Σ area × absorptance`.
+    total_wa: f64,
+    summer_windows: Vec<WindowDiffuseShare>,
+    winter_windows: Vec<WindowDiffuseShare>,
+    summer_window_weight: f64,
+    winter_window_weight: f64,
+    /// Per-surface beam cosine weights for the step identified by `beam_stamp`.
+    beam_weights: Vec<f64>,
+    beam_weight_sum: f64,
+    beam_stamp: u64,
+}
+
+impl PreparedSolarZone {
+    fn new(
+        zone_id: ZoneId,
+        surfaces: Vec<PreparedSolarSurface>,
+        area_m2: Vec<f64>,
+        solar_absorptance: Vec<f64>,
+        config: &ThermalSolverConfig,
+        air_input_index: Option<usize>,
+    ) -> Self {
+        let total_wa: f64 = area_m2
+            .iter()
+            .zip(solar_absorptance.iter())
+            .map(|(area, absorptance)| area * absorptance)
+            .sum();
+        let (summer_windows, winter_windows) = build_zone_windows(config, zone_id);
+        let summer_window_weight: f64 = summer_windows.iter().map(WindowDiffuseShare::weight).sum();
+        let winter_window_weight: f64 = winter_windows.iter().map(WindowDiffuseShare::weight).sum();
+        let beam_weights = vec![0.0; surfaces.len()];
+        Self {
+            surfaces,
+            air_input_index,
+            area_m2,
+            solar_absorptance,
+            total_wa,
+            summer_windows,
+            winter_windows,
+            summer_window_weight,
+            winter_window_weight,
+            beam_weights,
+            beam_weight_sum: 0.0,
+            // `solar_beam_stamp` starts at 0 and the first
+            // `apply_solar_inputs` stamps 1, so the first window of each zone
+            // always computes its weights.
+            beam_stamp: u64::MAX,
+        }
+    }
+
+    /// Stamps the zone's per-surface beam cosine weights for `stamp`, reusing
+    /// the buffer when the step's weights are already present.
+    fn stamp_beam_weights(&mut self, altitude_deg: f64, azimuth_deg: f64, stamp: u64) {
+        if self.beam_stamp == stamp {
+            return;
+        }
+        let alpha = altitude_deg.to_radians();
+        let cos_alpha = libm::cos(alpha);
+        let sin_alpha = libm::sin(alpha);
+        let mut sum = 0.0;
+        for (i, surface) in self.surfaces.iter().enumerate() {
+            let delta = (azimuth_deg - surface.azimuth_deg).to_radians();
+            let factor = (-cos_alpha * surface.sin_tau * libm::cos(delta)
+                - sin_alpha * surface.cos_tau)
+                .max(0.0);
+            let weight = self.area_m2[i] * self.solar_absorptance[i] * factor;
+            self.beam_weights[i] = weight;
+            sum += weight;
+        }
+        self.beam_weight_sum = sum;
+        self.beam_stamp = stamp;
+    }
+
+    fn distribute(
+        &self,
+        is_winter: bool,
+        beam_w: f64,
+        diffuse_w: f64,
+        absorbed: &mut Vec<f64>,
+    ) -> DiffuseSplit {
+        let (windows, window_weight) = if is_winter {
+            (&self.winter_windows, self.winter_window_weight)
+        } else {
+            (&self.summer_windows, self.summer_window_weight)
+        };
+        distribute_solar_weights(
+            &self.area_m2,
+            &self.solar_absorptance,
+            &self.beam_weights,
+            self.beam_weight_sum,
+            self.total_wa,
+            windows,
+            window_weight,
+            beam_w,
+            diffuse_w,
+            absorbed,
+        )
+    }
+
+    /// Deposit per-surface absorbed solar [W] into `u`, splitting each share
+    /// via `radiation_frac`. Returns `(nodes_w, air_w)`.
+    fn deposit(&self, absorbed: &[f64], u: &mut DVector<f64>) -> (f64, f64) {
+        let mut nodes_w = 0.0;
+        let mut air_total = 0.0;
+        for (surface, &q) in self.surfaces.iter().zip(absorbed.iter()) {
+            if q > 0.0 {
+                if let Some(idx) = surface.input_index
+                    && idx < u.len()
+                {
+                    let q_node = q * surface.radiation_frac;
+                    u[idx] += q_node;
+                    nodes_w += q_node;
+                }
+                air_total += q * (1.0 - surface.radiation_frac);
+            }
+        }
+        (nodes_w, air_total)
+    }
+}
+
+/// Builds the per-zone prepared solar structures and the zone -> slot index
+/// used to resolve the port short-wave path. Zones with no interior
+/// distribution surfaces are absent (their windows inject the lump sum to
+/// zone air). `interior_lwr_zones` (ScriptF) take precedence over
+/// `interior_solar_zones` (StarMesh), matching `distribute_transmitted_solar`.
+pub(super) fn build_prepared_solar_zones(
+    config: &ThermalSolverConfig,
+    zone_sensible_input_indices: &HashMap<ZoneId, usize>,
+) -> (Vec<PreparedSolarZone>, HashMap<ZoneId, usize>) {
+    let mut zones: Vec<PreparedSolarZone> = Vec::new();
+    let mut index: HashMap<ZoneId, usize> = HashMap::new();
+
+    for zone_cfg in &config.interior_lwr_zones {
+        if zone_cfg.surfaces.is_empty() || index.contains_key(&zone_cfg.zone_id) {
+            continue;
+        }
+        let surfaces = zone_cfg.surfaces.iter().map(prepared_surface_lwr).collect();
+        let area_m2 = zone_cfg.surfaces.iter().map(|s| s.area_m2).collect();
+        let solar_absorptance = zone_cfg
+            .surfaces
+            .iter()
+            .map(|s| s.solar_absorptance)
+            .collect();
+        let slot = zones.len();
+        zones.push(PreparedSolarZone::new(
+            zone_cfg.zone_id,
+            surfaces,
+            area_m2,
+            solar_absorptance,
+            config,
+            zone_sensible_input_indices.get(&zone_cfg.zone_id).copied(),
+        ));
+        index.insert(zone_cfg.zone_id, slot);
+    }
+    for zone_cfg in &config.interior_solar_zones {
+        if zone_cfg.surfaces.is_empty() || index.contains_key(&zone_cfg.zone_id) {
+            continue;
+        }
+        let surfaces = zone_cfg
+            .surfaces
+            .iter()
+            .map(prepared_surface_solar)
+            .collect();
+        let area_m2 = zone_cfg.surfaces.iter().map(|s| s.area_m2).collect();
+        let solar_absorptance = zone_cfg
+            .surfaces
+            .iter()
+            .map(|s| s.solar_absorptance)
+            .collect();
+        let slot = zones.len();
+        zones.push(PreparedSolarZone::new(
+            zone_cfg.zone_id,
+            surfaces,
+            area_m2,
+            solar_absorptance,
+            config,
+            zone_sensible_input_indices.get(&zone_cfg.zone_id).copied(),
+        ));
+        index.insert(zone_cfg.zone_id, slot);
+    }
+    (zones, index)
+}
+
+fn prepared_surface_lwr(s: &InteriorSurfaceInfo) -> PreparedSolarSurface {
+    let tau = s.tilt_deg.to_radians();
+    PreparedSolarSurface {
+        input_index: Some(s.input_index),
+        radiation_frac: s.radiation_frac,
+        azimuth_deg: s.azimuth_deg,
+        sin_tau: libm::sin(tau),
+        cos_tau: libm::cos(tau),
+    }
+}
+
+fn prepared_surface_solar(s: &InteriorSolarSurfaceInfo) -> PreparedSolarSurface {
+    let tau = s.tilt_deg.to_radians();
+    PreparedSolarSurface {
+        input_index: s.input_index,
+        radiation_frac: s.radiation_frac,
+        azimuth_deg: s.azimuth_deg,
+        sin_tau: libm::sin(tau),
+        cos_tau: libm::cos(tau),
+    }
+}
+
+/// The zone's window diffuse shares for both seasons, in the sorted
+/// `window_ids_sorted` order the per-step pass used before preparation.
+fn build_zone_windows(
+    config: &ThermalSolverConfig,
+    zone_id: ZoneId,
+) -> (Vec<WindowDiffuseShare>, Vec<WindowDiffuseShare>) {
+    let mut summer = Vec::new();
+    let mut winter = Vec::new();
+    for &surface_id in &config.window_ids_sorted {
+        if config.window_zone_ids.get(&surface_id) != Some(&zone_id) {
+            continue;
+        }
+        let Some(win) = config.window_properties.get(&surface_id) else {
+            continue;
+        };
+        summer.push(window_diffuse_share(win, false));
+        winter.push(window_diffuse_share(win, true));
+    }
+    (summer, winter)
+}
+
+fn window_diffuse_share(win: &WindowSolarProperties, is_winter: bool) -> WindowDiffuseShare {
+    let transmittance = if is_winter {
+        win.winter_transmittance
+    } else {
+        win.transmittance
+    };
+    let shgc = if is_winter { win.winter_shgc } else { win.shgc };
+    let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
+    let alpha = (shgc - transmittance).max(0.0);
+    WindowDiffuseShare {
+        tau_weight: win.area_m2 * tau_diff,
+        alpha_weight: win.area_m2 * alpha,
+        n_i: win.radiation_frac,
+    }
+}
+
+/// Shared solar distribution arithmetic over precomputed weights.
+///
+/// The prepared production path passes its stamped per-zone beam weights; the
+/// reference oracle in tests derives them from tilt/azimuth. Keeping the
+/// arithmetic in one place makes the differential test target the weight
+/// precomputation (the only part that can diverge). `area` and `absorptance`
+/// stay separate so the beam fallback's `beam_w · area · absorptance`
+/// association matches the reference bit for bit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the distribution inputs are all scalar or borrowed slices; bundling them into a struct would add a one-use type"
+)]
+fn distribute_solar_weights(
+    area: &[f64],
+    absorptance: &[f64],
+    beam_weights: &[f64],
+    beam_weight_sum: f64,
+    total_wa: f64,
+    windows: &[WindowDiffuseShare],
+    window_weight: f64,
+    beam_w: f64,
+    diffuse_w: f64,
+    absorbed: &mut Vec<f64>,
+) -> DiffuseSplit {
+    absorbed.clear();
+    absorbed.resize(area.len(), 0.0);
+    let mut diffuse_split = DiffuseSplit::default();
+
+    if beam_w > 0.0 {
+        if beam_weight_sum > 0.0 {
+            for (slot, &weight) in absorbed.iter_mut().zip(beam_weights.iter()) {
+                *slot += beam_w * weight / beam_weight_sum;
+            }
+        } else if total_wa > 0.0 {
+            for (i, slot) in absorbed.iter_mut().enumerate() {
+                *slot += beam_w * area[i] * absorptance[i] / total_wa;
+            }
+        }
+    }
+
+    let sum1 = total_wa + window_weight;
+    if diffuse_w > 0.0 && sum1 > 0.0 {
+        for (i, slot) in absorbed.iter_mut().enumerate() {
+            let factor = area[i] * absorptance[i] / sum1;
+            *slot += diffuse_w * factor;
+        }
+        for w in windows {
+            diffuse_split.window_out_w +=
+                diffuse_w * (w.tau_weight + w.alpha_weight * (1.0 - w.n_i)) / sum1;
+            diffuse_split.window_air_w += diffuse_w * w.alpha_weight * w.n_i / sum1;
+        }
+    }
+
+    let total_distributed: f64 = absorbed.iter().sum();
+    diffuse_split.undistributed_w =
+        (beam_w + diffuse_w) - total_distributed - diffuse_split.total();
+    diffuse_split
+}
+
+impl ThermalSolver {
+    /// Resolves the static window solar optics for every weather irradiance
+    /// slot, parallel to `env.weather.solar_irradiance`, and re-resolves the
+    /// exterior surfaces' irradiance slots. Called from
+    /// [`Self::refresh_solar_slot_map`] only when the surface-id sequence
+    /// changes, so per-step irradiance resolution performs no `HashMap` lookups.
+    pub(super) fn resolve_solar_windows(&mut self, env: &EnvironmentState) {
+        self.resolved_windows.clear();
+        self.resolved_windows
+            .reserve(env.weather.solar_irradiance.len());
+        for irr in &env.weather.solar_irradiance {
+            self.resolved_windows
+                .push(self.resolve_one_window(irr.surface_id));
+        }
+        for (prep, info) in self
+            .prepared_exterior_surfaces
+            .iter_mut()
+            .zip(self.config.exterior_surfaces.iter())
+        {
+            prep.irr_slot = self.solar_irr_slot_buf.get(&info.surface_id).copied();
+        }
+    }
+
+    fn resolve_one_window(&self, surface_id: u32) -> Option<ResolvedSolarWindow> {
+        let solar_input_index = *self.wiring.solar_input_indices.get(&surface_id)?;
+        let win = self.config.window_properties.get(&surface_id)?;
+        let zone_id = self.config.window_zone_ids.get(&surface_id).copied();
+        let air_input_index = zone_id
+            .and_then(|zid| self.wiring.zone_sensible_input_indices.get(&zid).copied())
+            .unwrap_or(solar_input_index);
+        let zone_slot = zone_id.and_then(|zid| self.prepared_solar_zone_index.get(&zid).copied());
+        Some(ResolvedSolarWindow {
+            solar_input_index,
+            air_input_index,
+            zone_slot,
+            area_m2: win.area_m2,
+            transmittance_summer: win.transmittance,
+            transmittance_winter: win.winter_transmittance,
+            absorbed_inward_summer: (win.shgc - win.transmittance).max(0.0) * win.radiation_frac,
+            absorbed_inward_winter: (win.winter_shgc - win.winter_transmittance).max(0.0)
+                * win.radiation_frac,
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            shgc_summer: win.shgc,
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            shgc_winter: win.winter_shgc,
+            glazing_curve: win.glazing_curve,
+        })
     }
 }
 
@@ -365,6 +740,9 @@ pub(crate) fn compute_solar_distribution(
 /// Both `InteriorSurfaceInfo` (ScriptF mode) and `InteriorSolarSurfaceInfo`
 /// (StarMesh mode) implement this, enabling a single generic distribution
 /// function that eliminates the ~60-line duplication between the two paths.
+///
+/// Retained as the reference oracle for the prepared production path.
+#[cfg(test)]
 pub(crate) trait SolarDistributableSurface {
     fn area_m2(&self) -> f64;
     fn solar_absorptance(&self) -> f64;
@@ -372,6 +750,7 @@ pub(crate) trait SolarDistributableSurface {
     fn azimuth_deg(&self) -> f64;
 }
 
+#[cfg(test)]
 impl SolarDistributableSurface for InteriorSurfaceInfo {
     #[inline]
     fn area_m2(&self) -> f64 {
@@ -391,6 +770,7 @@ impl SolarDistributableSurface for InteriorSurfaceInfo {
     }
 }
 
+#[cfg(test)]
 impl SolarDistributableSurface for InteriorSolarSurfaceInfo {
     #[inline]
     fn area_m2(&self) -> f64 {
@@ -457,6 +837,11 @@ impl DiffuseSplit {
 /// through the glazing and its absorptance-weighted share splits by the
 /// window's inward-flowing fraction. When every weight is zero, all solar
 /// is returned as reflected to zone air.
+///
+/// Reference oracle for the prepared production path: it derives the beam
+/// weights from each surface's tilt/azimuth and delegates the shared
+/// arithmetic to [`distribute_solar_weights`].
+#[cfg(test)]
 fn compute_solar_distribution_into_generic<S: SolarDistributableSurface>(
     surfaces: &[S],
     windows: &[WindowDiffuseShare],
@@ -466,86 +851,50 @@ fn compute_solar_distribution_into_generic<S: SolarDistributableSurface>(
     solar_azimuth_deg: f64,
     absorbed: &mut Vec<f64>,
 ) -> DiffuseSplit {
-    let n = surfaces.len();
-    absorbed.clear();
-    absorbed.resize(n, 0.0);
-
-    let total_wa: f64 = surfaces
+    let area: Vec<f64> = surfaces.iter().map(|s| s.area_m2()).collect();
+    let absorptance: Vec<f64> = surfaces.iter().map(|s| s.solar_absorptance()).collect();
+    let total_wa: f64 = area
         .iter()
-        .map(|s| s.area_m2() * s.solar_absorptance())
+        .zip(absorptance.iter())
+        .map(|(a, b)| a * b)
         .sum();
     let window_weight: f64 = windows.iter().map(WindowDiffuseShare::weight).sum();
-    let mut diffuse_split = DiffuseSplit::default();
 
-    // Beam: cosine-weighted parallel-flood distribution. Each interior
-    // face is illuminated in proportion to area × absorptance × the cosine
-    // of the beam's incidence on the face — geometrically exact for a convex
-    // zone, no floor/wall heuristics.
+    let mut beam_weights = vec![0.0; surfaces.len()];
+    let mut beam_weight_sum = 0.0;
     if beam_w > 0.0 {
-        // Two passes over the weights instead of a materialized Vec: the
-        // cosine factor is a few float ops, cheaper than an allocation in
-        // this per-window per-step path (zero-alloc rule).
-        let weight_of = |s: &S| {
-            s.area_m2()
-                * s.solar_absorptance()
+        for (i, s) in surfaces.iter().enumerate() {
+            beam_weights[i] = area[i]
+                * absorptance[i]
                 * beam_cosine_factor(
                     s.tilt_deg(),
                     s.azimuth_deg(),
                     solar_altitude_deg,
                     solar_azimuth_deg,
-                )
-        };
-        let weight_sum: f64 = surfaces.iter().map(&weight_of).sum();
-        if weight_sum > 0.0 {
-            for (i, s) in surfaces.iter().enumerate() {
-                absorbed[i] += beam_w * weight_of(s) / weight_sum;
-            }
-        } else {
-            // No face is geometrically lit (e.g. sun at the horizon with the
-            // zone's surfaces all back-facing) — the beam still entered the
-            // zone, so distribute it isotropically (area × absorptance) as
-            // the diffuse term already is. Conserves energy either way.
-            if total_wa > 0.0 {
-                for (i, s) in surfaces.iter().enumerate() {
-                    absorbed[i] += beam_w * s.area_m2() * s.solar_absorptance() / total_wa;
-                }
-            }
+                );
+            beam_weight_sum += beam_weights[i];
         }
     }
 
-    // Diffuse: the enclosure's pool distributes over the opaque surfaces
-    // and the windows by weight; the windows' transmittance-weighted share
-    // leaves back out through the glazing (EnergyPlus `solVMULT`, cited
-    // above) and their absorptance-weighted share splits by each window's
-    // inward-flowing fraction.
-    let sum1 = total_wa + window_weight;
-    if diffuse_w > 0.0 && sum1 > 0.0 {
-        for (i, s) in surfaces.iter().enumerate() {
-            let factor = s.area_m2() * s.solar_absorptance() / sum1;
-            absorbed[i] += diffuse_w * factor;
-        }
-        for w in windows {
-            // The window's transmittance-weighted slice of the pool leaves
-            // back out; its absorptance-weighted slice splits by the
-            // inward-flowing fraction.
-            diffuse_split.window_out_w +=
-                diffuse_w * (w.tau_weight + w.alpha_weight * (1.0 - w.n_i)) / sum1;
-            diffuse_split.window_air_w += diffuse_w * w.alpha_weight * w.n_i / sum1;
-        }
-    }
-
-    // Any energy not distributed to surfaces is reflected back to zone air.
-    // This handles zero-absorptance surfaces and numerical edge cases.
-    let total_distributed: f64 = absorbed.iter().sum();
-    diffuse_split.undistributed_w =
-        (beam_w + diffuse_w) - total_distributed - diffuse_split.total();
-    diffuse_split
+    distribute_solar_weights(
+        &area,
+        &absorptance,
+        &beam_weights,
+        beam_weight_sum,
+        total_wa,
+        windows,
+        window_weight,
+        beam_w,
+        diffuse_w,
+        absorbed,
+    )
 }
 
 /// Like `compute_solar_distribution` but writes into a caller-owned buffer.
 ///
 /// Delegates to [`compute_solar_distribution_into_generic`] with
 /// [`InteriorSurfaceInfo`] (ScriptF mode).
+#[cfg(test)]
 pub(crate) fn compute_solar_distribution_into(
     surfaces: &[InteriorSurfaceInfo],
     windows: &[WindowDiffuseShare],
@@ -577,7 +926,8 @@ pub(crate) fn compute_solar_distribution_into(
 /// Returns `(nodes_w, air_w)` — the watts deposited into surface nodes and
 /// the watts destined for zone air (the caller applies the air share under
 /// its own guards); `nodes_w + air_w == Σ absorbed` over deposited entries.
-fn deposit_solar_to_surface_nodes(
+#[cfg(test)]
+pub(crate) fn deposit_solar_to_surface_nodes(
     surfaces: &[InteriorSurfaceInfo],
     absorbed: &[f64],
     u: &mut DVector<f64>,
@@ -600,6 +950,7 @@ fn deposit_solar_to_surface_nodes(
 /// Solar distribution for [`InteriorSolarSurfaceInfo`] (StarMesh mode).
 ///
 /// Delegates to [`compute_solar_distribution_into_generic`].
+#[cfg(test)]
 pub(crate) fn compute_solar_distribution_into_solar(
     surfaces: &[InteriorSolarSurfaceInfo],
     windows: &[WindowDiffuseShare],
@@ -623,6 +974,7 @@ pub(crate) fn compute_solar_distribution_into_solar(
 /// Deposit per-surface absorbed solar into `u` for [`InteriorSolarSurfaceInfo`].
 /// Returns `(nodes_w, air_w)` — `nodes_w + air_w == Σ absorbed` over
 /// deposited entries.
+#[cfg(test)]
 fn deposit_solar_to_solar_surfaces(
     surfaces: &[InteriorSolarSurfaceInfo],
     absorbed: &[f64],
@@ -1389,5 +1741,342 @@ mod tests {
             "E+ Step-5 inward fraction ({radiation_frac:.3}) should exceed \
              NFRC simple ratio ({ticket_n_i:.3})"
         );
+    }
+
+    // ── Prepared-path differential tests ─────────────────────────────────────
+
+    /// Builds a prepared zone from `InteriorSurfaceInfo` (ScriptF) surfaces.
+    fn prepared_lwr_zone(
+        surfaces: &[InteriorSurfaceInfo],
+        config: &ThermalSolverConfig,
+    ) -> PreparedSolarZone {
+        let prepared = surfaces.iter().map(prepared_surface_lwr).collect();
+        let area_m2 = surfaces.iter().map(|s| s.area_m2).collect();
+        let solar_absorptance = surfaces.iter().map(|s| s.solar_absorptance).collect();
+        PreparedSolarZone::new(
+            ZoneId(1),
+            prepared,
+            area_m2,
+            solar_absorptance,
+            config,
+            None,
+        )
+    }
+
+    /// Builds a prepared zone from `InteriorSolarSurfaceInfo` (StarMesh).
+    fn prepared_solar_zone(
+        surfaces: &[InteriorSolarSurfaceInfo],
+        config: &ThermalSolverConfig,
+    ) -> PreparedSolarZone {
+        let prepared = surfaces.iter().map(prepared_surface_solar).collect();
+        let area_m2 = surfaces.iter().map(|s| s.area_m2).collect();
+        let solar_absorptance = surfaces.iter().map(|s| s.solar_absorptance).collect();
+        PreparedSolarZone::new(
+            ZoneId(1),
+            prepared,
+            area_m2,
+            solar_absorptance,
+            config,
+            None,
+        )
+    }
+
+    /// The prepared path's precomputed `sin_tau`/`cos_tau` beam weights must
+    /// reproduce `beam_cosine_factor` bit for bit across sun positions and
+    /// surface orientations, including the clamped-to-zero low-sun cases.
+    #[test]
+    fn prepared_beam_weights_match_reference_bit_for_bit() {
+        let surfaces = [
+            make_surface(40.0, 0.6, true),                        // floor
+            make_surface_oriented(20.0, 0.5, false, 90.0, 0.0),   // north wall
+            make_surface_oriented(20.0, 0.5, false, 90.0, 180.0), // south wall
+            make_surface_oriented(40.0, 0.5, false, 0.0, 0.0),    // ceiling
+        ];
+        let config = ThermalSolverConfig::new(ZoneId(1));
+        let mut zone = prepared_lwr_zone(&surfaces, &config);
+
+        let suns = [
+            (45.0, 180.0),
+            (5.0, 90.0),
+            (0.0, 0.0),
+            (90.0, 180.0),
+            (70.0, 300.0),
+            (-5.0, 180.0),
+        ];
+        for (stamp, &(alt, az)) in suns.iter().enumerate() {
+            zone.stamp_beam_weights(alt, az, stamp as u64);
+            let mut expected_sum = 0.0;
+            for (i, s) in surfaces.iter().enumerate() {
+                let expected = s.area_m2
+                    * s.solar_absorptance
+                    * beam_cosine_factor(s.tilt_deg, s.azimuth_deg, alt, az);
+                assert_eq!(
+                    zone.beam_weights[i].to_bits(),
+                    expected.to_bits(),
+                    "beam weight {i} at (alt={alt}, az={az}) diverged from the reference"
+                );
+                expected_sum += expected;
+            }
+            assert_eq!(
+                zone.beam_weight_sum.to_bits(),
+                expected_sum.to_bits(),
+                "beam weight sum at (alt={alt}, az={az}) diverged"
+            );
+        }
+    }
+
+    /// The prepared distribution and deposit must reproduce the generic
+    /// reference for `InteriorSurfaceInfo` (ScriptF) bit for bit, across
+    /// beam-only, diffuse-only, mixed and zero pools.
+    #[test]
+    fn prepared_distribution_matches_reference_for_lwr_surfaces() {
+        let surfaces = vec![
+            make_surface_with_rad_frac(40.0, 0.6, true, 1, 0.2),
+            make_surface_with_rad_frac(20.0, 0.5, false, 2, 0.35),
+            make_surface_with_rad_frac(20.0, 0.7, false, 3, 0.5),
+        ];
+        let config = ThermalSolverConfig::new(ZoneId(1));
+        let mut zone = prepared_lwr_zone(&surfaces, &config);
+
+        let (alt, az) = (40.0, 200.0);
+        zone.stamp_beam_weights(alt, az, 7);
+
+        for &(beam, diffuse) in &[(800.0, 300.0), (0.0, 500.0), (500.0, 0.0), (0.0, 0.0)] {
+            let mut prepared_absorbed = Vec::new();
+            let prepared_split = zone.distribute(false, beam, diffuse, &mut prepared_absorbed);
+            let mut reference_absorbed = Vec::new();
+            let reference_split = compute_solar_distribution_into(
+                &surfaces,
+                &[],
+                beam,
+                diffuse,
+                alt,
+                az,
+                &mut reference_absorbed,
+            );
+            assert_eq!(prepared_absorbed.len(), reference_absorbed.len());
+            for (p, r) in prepared_absorbed.iter().zip(reference_absorbed.iter()) {
+                assert_eq!(
+                    p.to_bits(),
+                    r.to_bits(),
+                    "absorbed diverged at beam={beam}, diffuse={diffuse}"
+                );
+            }
+            assert_eq!(
+                prepared_split.undistributed_w.to_bits(),
+                reference_split.undistributed_w.to_bits()
+            );
+            assert_eq!(
+                prepared_split.window_out_w.to_bits(),
+                reference_split.window_out_w.to_bits()
+            );
+            assert_eq!(
+                prepared_split.window_air_w.to_bits(),
+                reference_split.window_air_w.to_bits()
+            );
+
+            let mut u_prepared = DVector::zeros(5);
+            let mut u_reference = DVector::zeros(5);
+            let (nodes_p, air_p) = zone.deposit(&prepared_absorbed, &mut u_prepared);
+            let (nodes_r, air_r) =
+                deposit_solar_to_surface_nodes(&surfaces, &reference_absorbed, &mut u_reference);
+            for i in 0..u_prepared.len() {
+                assert_eq!(u_prepared[i].to_bits(), u_reference[i].to_bits());
+            }
+            assert_eq!(nodes_p.to_bits(), nodes_r.to_bits());
+            assert_eq!(air_p.to_bits(), air_r.to_bits());
+        }
+    }
+
+    /// The beam fallback (no face geometrically lit) must reproduce the
+    /// reference's `beam_w · area · absorptance` association bit for bit: a
+    /// precomputed `area × absorptance` product would associate differently
+    /// and drift by a ULP.
+    #[test]
+    fn prepared_beam_fallback_matches_reference_bit_for_bit() {
+        // All faces parallel to the beam (sun due east at 45°, walls facing
+        // north): every cosine factor is zero, so the isotropic fallback runs.
+        let surfaces = vec![
+            make_surface_oriented(30.0, 0.5, false, 90.0, 0.0),
+            make_surface_oriented(10.0, 0.9, false, 90.0, 0.0),
+            make_surface_oriented(20.0, 0.7, false, 90.0, 0.0),
+        ];
+        let config = ThermalSolverConfig::new(ZoneId(1));
+        let mut zone = prepared_lwr_zone(&surfaces, &config);
+        let (alt, az) = (45.0, 90.0);
+        zone.stamp_beam_weights(alt, az, 1);
+        assert!(
+            zone.beam_weight_sum <= 0.0,
+            "the fixture must exercise the zero-weight fallback"
+        );
+
+        let mut prepared_absorbed = Vec::new();
+        let prepared_split = zone.distribute(false, 800.0, 0.0, &mut prepared_absorbed);
+        let mut reference_absorbed = Vec::new();
+        let reference_split = compute_solar_distribution_into(
+            &surfaces,
+            &[],
+            800.0,
+            0.0,
+            alt,
+            az,
+            &mut reference_absorbed,
+        );
+        for (p, r) in prepared_absorbed.iter().zip(reference_absorbed.iter()) {
+            assert_eq!(
+                p.to_bits(),
+                r.to_bits(),
+                "the beam fallback's area×absorptance association must match the reference"
+            );
+        }
+        assert_eq!(
+            prepared_split.undistributed_w.to_bits(),
+            reference_split.undistributed_w.to_bits()
+        );
+    }
+
+    /// The same differential for `InteriorSolarSurfaceInfo` (StarMesh), whose
+    /// optional node index must deposit identically to the reference.
+    #[test]
+    fn prepared_distribution_matches_reference_for_solar_surfaces() {
+        let surfaces = vec![
+            InteriorSolarSurfaceInfo {
+                input_index: Some(1),
+                area_m2: 30.0,
+                solar_absorptance: 0.6,
+                radiation_frac: 0.25,
+                is_floor: true,
+                tilt_deg: 180.0,
+                azimuth_deg: 0.0,
+            },
+            InteriorSolarSurfaceInfo {
+                input_index: None,
+                area_m2: 15.0,
+                solar_absorptance: 0.5,
+                radiation_frac: 0.4,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 90.0,
+            },
+        ];
+        let config = ThermalSolverConfig::new(ZoneId(1));
+        let mut zone = prepared_solar_zone(&surfaces, &config);
+
+        let (alt, az) = (55.0, 250.0);
+        zone.stamp_beam_weights(alt, az, 11);
+
+        let mut prepared_absorbed = Vec::new();
+        let prepared_split = zone.distribute(false, 600.0, 150.0, &mut prepared_absorbed);
+        let mut reference_absorbed = Vec::new();
+        let reference_split = compute_solar_distribution_into_solar(
+            &surfaces,
+            &[],
+            600.0,
+            150.0,
+            alt,
+            az,
+            &mut reference_absorbed,
+        );
+        for (p, r) in prepared_absorbed.iter().zip(reference_absorbed.iter()) {
+            assert_eq!(p.to_bits(), r.to_bits());
+        }
+        assert_eq!(
+            prepared_split.undistributed_w.to_bits(),
+            reference_split.undistributed_w.to_bits()
+        );
+
+        let mut u_prepared = DVector::zeros(4);
+        let mut u_reference = DVector::zeros(4);
+        let (nodes_p, air_p) = zone.deposit(&prepared_absorbed, &mut u_prepared);
+        let (nodes_r, air_r) =
+            deposit_solar_to_solar_surfaces(&surfaces, &reference_absorbed, &mut u_reference);
+        for i in 0..u_prepared.len() {
+            assert_eq!(u_prepared[i].to_bits(), u_reference[i].to_bits());
+        }
+        assert_eq!(nodes_p.to_bits(), nodes_r.to_bits());
+        assert_eq!(air_p.to_bits(), air_r.to_bits());
+    }
+
+    /// A zone with two windows stores both seasons' shares, in sorted
+    /// `window_ids_sorted` order, and `distribute` selects the requested
+    /// season's set.
+    #[test]
+    fn prepared_seasonal_shares_match_reference() {
+        let w1 = window_props(3.0, 0.5, 0.4, 0.42, 0.30, 0.45);
+        let w2 = window_props(2.0, 0.6, 0.5, 0.55, 0.40, 0.30);
+        let mut config = ThermalSolverConfig::new(ZoneId(1));
+        config.window_properties.insert(10, w1);
+        config.window_properties.insert(20, w2);
+        config.window_zone_ids.insert(10, ZoneId(1));
+        config.window_zone_ids.insert(20, ZoneId(1));
+        config.window_ids_sorted = vec![10, 20];
+
+        let surfaces = vec![
+            make_surface_with_rad_frac(30.0, 0.5, true, 1, 0.2),
+            make_surface_with_rad_frac(20.0, 0.6, false, 2, 0.3),
+        ];
+        let mut zone = prepared_lwr_zone(&surfaces, &config);
+
+        let (alt, az) = (35.0, 150.0);
+        zone.stamp_beam_weights(alt, az, 3);
+
+        for is_winter in [false, true] {
+            let windows: Vec<WindowDiffuseShare> = [&w1, &w2]
+                .into_iter()
+                .map(|w| window_diffuse_share(w, is_winter))
+                .collect();
+            let mut prepared_absorbed = Vec::new();
+            let prepared_split = zone.distribute(is_winter, 400.0, 250.0, &mut prepared_absorbed);
+            let mut reference_absorbed = Vec::new();
+            let reference_split = compute_solar_distribution_into(
+                &surfaces,
+                &windows,
+                400.0,
+                250.0,
+                alt,
+                az,
+                &mut reference_absorbed,
+            );
+            for (p, r) in prepared_absorbed.iter().zip(reference_absorbed.iter()) {
+                assert_eq!(p.to_bits(), r.to_bits(), "is_winter={is_winter}");
+            }
+            assert_eq!(
+                prepared_split.window_out_w.to_bits(),
+                reference_split.window_out_w.to_bits(),
+                "is_winter={is_winter}"
+            );
+            assert_eq!(
+                prepared_split.window_air_w.to_bits(),
+                reference_split.window_air_w.to_bits(),
+                "is_winter={is_winter}"
+            );
+            assert_eq!(
+                prepared_split.undistributed_w.to_bits(),
+                reference_split.undistributed_w.to_bits(),
+                "is_winter={is_winter}"
+            );
+        }
+    }
+
+    fn window_props(
+        area: f64,
+        shgc: f64,
+        winter_shgc: f64,
+        transmittance: f64,
+        winter_transmittance: f64,
+        radiation_frac: f64,
+    ) -> WindowSolarProperties {
+        WindowSolarProperties {
+            shgc,
+            winter_shgc,
+            u_factor_w_m2_k: 1.8,
+            area_m2: area,
+            transmittance,
+            winter_transmittance,
+            radiation_frac,
+            glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+        }
     }
 }

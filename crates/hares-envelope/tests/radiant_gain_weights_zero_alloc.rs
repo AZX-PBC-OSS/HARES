@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    FilmCoefficientModel, InfiltrationMethod, InteriorLwrZoneConfig, InteriorSurfaceInfo,
-    MechanicalVentilationParams, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver,
-    ThermalSolverConfig,
+    BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod,
+    InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams, OutputMapping,
+    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
 };
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
@@ -115,20 +115,12 @@ fn make_env(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
     }
 }
 
-/// Build a two-zone `ThermalSolver` with two interior LWR surfaces in zone 1
-/// so that `distribute_radiant_lwr_surfaces` is exercised on every step, and
-/// a sensible input per zone whose B column drives that zone's air so
-/// `solve_ideal_capacity_for_target` has a non-zero effective gain in each.
-///
-/// `infiltration` selects the coupling state of every step: non-empty produces
-/// infiltration couplings (the identity-coupled solve path), empty gives the
-/// uncoupled path.
-fn make_solver(
-    env: &EnvironmentState,
-    infiltration: Vec<(ZoneId, InfiltrationMethod)>,
-) -> ThermalSolver {
-    // 4-state model: state 0 = zone 1 air, states 1 & 2 = wall nodes,
-    // state 3 = zone 2 air.
+/// The 4-state, 5-input model shared by the zero-allocation fixtures:
+/// state 0 = zone 1 air, states 1 & 2 = wall nodes, state 3 = zone 2 air.
+/// Inputs: 0 outdoor temp, 1 zone 1 sensible (HVAC), 2 wall 1 surface,
+/// 3 wall 2 surface, 4 zone 2 sensible (HVAC). Each zone's sensible column
+/// drives its air so the ideal-capacity solve's effective gain is non-zero.
+fn step_model() -> StateSpaceModel {
     let a_c = DMatrix::from_row_slice(
         4,
         4,
@@ -151,10 +143,6 @@ fn make_solver(
             -1.0 / 60_000.0,
         ],
     );
-    // 5 inputs: outdoor temp, zone 1 sensible (HVAC), 2 surface heat inputs
-    // (indexed at 2 and 3), and zone 2 sensible (HVAC). Each zone's sensible
-    // column drives its air so the ideal-capacity solve's effective gain is
-    // non-zero.
     let b_c = DMatrix::from_row_slice(
         4,
         5,
@@ -186,12 +174,13 @@ fn make_solver(
         node_to_output: vec![(0, 0, 1.0), (1, 3, 1.0)],
         input_to_output: vec![],
     };
-    let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+    StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap()
+}
 
-    let wiring = StateSpaceWiring {
+fn step_wiring() -> StateSpaceWiring {
+    StateSpaceWiring {
         zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 3)]),
         zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
-        // Each zone's sensible input is its dedicated HVAC column.
         zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 4)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
@@ -201,9 +190,13 @@ fn make_solver(
         c_zone_j_k: HashMap::new(),
         node_capacitances: HashMap::new(),
         node_index: HashMap::new(),
-    };
+    }
+}
 
-    let mut interior_lwr_zone = InteriorLwrZoneConfig {
+/// Zone 1's two interior LWR surfaces, so the radiant and solar
+/// distributions are exercised on every step.
+fn two_surface_lwr_zone() -> InteriorLwrZoneConfig {
+    let mut zone = InteriorLwrZoneConfig {
         zone_id: ZoneId(1),
         surfaces: vec![
             InteriorSurfaceInfo {
@@ -235,15 +228,29 @@ fn make_solver(
         ],
         scriptf: None,
     };
-    interior_lwr_zone.compute_scriptf();
+    zone.compute_scriptf();
+    zone
+}
 
+/// Build a two-zone `ThermalSolver` with two interior LWR surfaces in zone 1
+/// so that `distribute_radiant_lwr_surfaces` is exercised on every step, and
+/// a sensible input per zone whose B column drives that zone's air so
+/// `solve_ideal_capacity_for_target` has a non-zero effective gain in each.
+///
+/// `infiltration` selects the coupling state of every step: non-empty produces
+/// infiltration couplings (the identity-coupled solve path), empty gives the
+/// uncoupled path.
+fn make_solver(
+    env: &EnvironmentState,
+    infiltration: Vec<(ZoneId, InfiltrationMethod)>,
+) -> ThermalSolver {
     let config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::new(),
         window_zone_ids: HashMap::new(),
         window_ids_sorted: Vec::new(),
         exterior_surfaces: vec![],
-        interior_lwr_zones: vec![interior_lwr_zone],
+        interior_lwr_zones: vec![two_surface_lwr_zone()],
         infiltration,
         ventilation_flow_m3_s: 0.0,
         ventilation: MechanicalVentilationParams::default(),
@@ -258,7 +265,15 @@ fn make_solver(
         ideal_capacity_degraded_threshold: 3,
     };
 
-    ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    ThermalSolver::new(
+        step_model(),
+        step_wiring(),
+        config,
+        60.0,
+        env,
+        env.zones[0].temperature_c,
+    )
+    .unwrap()
 }
 
 /// Ideal-capacity targets solved per zone per step: several equipment
@@ -266,6 +281,154 @@ fn make_solver(
 /// The first solve of a step fills the shared prefix; the later ones reuse
 /// it and run only the target-dependent tail.
 const ZONE_TARGETS_C: [f64; 3] = [20.0, 21.0, 22.0];
+
+/// A daytime environment with nonzero sun position and irradiance for two
+/// windows in one zone (surfaces 10 and 20) and two opaque exterior surfaces
+/// (11 simple, 12 iterative).
+fn make_daytime_env(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
+    let mut env = make_env(zone_temp, outdoor_temp);
+    env.weather.solar_altitude_deg = 45.0;
+    env.weather.solar_azimuth_deg = 180.0;
+    env.weather.sky_temp_c = outdoor_temp - 5.0;
+    env.weather.solar_irradiance = vec![
+        SurfaceIrradiance {
+            surface_id: 10,
+            direct_w_m2: 600.0,
+            diffuse_w_m2: 100.0,
+            reflected_w_m2: 50.0,
+            angle_of_incidence_rad: 0.3,
+        },
+        SurfaceIrradiance {
+            surface_id: 20,
+            direct_w_m2: 450.0,
+            diffuse_w_m2: 90.0,
+            reflected_w_m2: 40.0,
+            angle_of_incidence_rad: 0.5,
+        },
+        SurfaceIrradiance {
+            surface_id: 11,
+            direct_w_m2: 500.0,
+            diffuse_w_m2: 80.0,
+            reflected_w_m2: 40.0,
+            angle_of_incidence_rad: 0.0,
+        },
+        SurfaceIrradiance {
+            surface_id: 12,
+            direct_w_m2: 500.0,
+            diffuse_w_m2: 80.0,
+            reflected_w_m2: 40.0,
+            angle_of_incidence_rad: 0.0,
+        },
+    ];
+    env
+}
+
+fn window_props(area_m2: f64, shgc: f64, winter_shgc: f64) -> WindowSolarProperties {
+    WindowSolarProperties {
+        shgc,
+        winter_shgc,
+        u_factor_w_m2_k: 1.8,
+        area_m2,
+        transmittance: 0.34,
+        winter_transmittance: 0.28,
+        radiation_frac: 0.45,
+        glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
+        tilt_deg: 90.0,
+        azimuth_deg: 180.0,
+    }
+}
+
+/// The daytime fixture: two windows in zone 1, a window / simple-opaque /
+/// iterative-opaque exterior surface set, and the two-surface interior LWR
+/// zone, so one step exercises the prepared solar distribution and all three
+/// exterior-longwave branches.
+fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
+    let mut wiring = step_wiring();
+    wiring.solar_input_indices = HashMap::from([(10, 2), (20, 3)]);
+
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZoneId(1),
+        window_properties: HashMap::from([
+            (10, window_props(4.0, 0.4, 0.35)),
+            (20, window_props(3.0, 0.5, 0.45)),
+        ]),
+        window_zone_ids: HashMap::from([(10, ZoneId(1)), (20, ZoneId(1))]),
+        window_ids_sorted: vec![10, 20],
+        exterior_surfaces: vec![
+            ExteriorSurfaceInfo {
+                surface_id: 10,
+                state_index: 0,
+                input_index: 1,
+                area_m2: 4.0,
+                emissivity: 0.84,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                n_iter: 1,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Window),
+                u_factor_w_m2_k: 1.8,
+                h_out_w_m2_k: 20.0,
+            },
+            ExteriorSurfaceInfo {
+                surface_id: 11,
+                state_index: 1,
+                input_index: 2,
+                area_m2: 15.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                n_iter: 1,
+                absorptance: 0.7,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 0.0,
+            },
+            ExteriorSurfaceInfo {
+                surface_id: 12,
+                state_index: 2,
+                input_index: 3,
+                area_m2: 15.0,
+                emissivity: 0.9,
+                tilt_deg: 0.0,
+                azimuth_deg: 0.0,
+                rad_frac: 0.5,
+                rad_res_k_w: 0.01,
+                n_iter: 1,
+                absorptance: 0.7,
+                boundary_category: Some(BoundaryCategory::Roof),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 0.0,
+            },
+        ],
+        interior_lwr_zones: vec![two_surface_lwr_zone()],
+        infiltration: vec![],
+        ventilation_flow_m3_s: 0.0,
+        ventilation: MechanicalVentilationParams::default(),
+        natural_ventilation: None,
+        supply_duct_leakage_m3_s: 0.0,
+        return_duct_leakage_m3_s: 0.0,
+        interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
+        interior_solar_zones: Vec::new(),
+        boundary_diagnostics: Vec::new(),
+        film_coefficient_model: FilmCoefficientModel::default(),
+        interior_convection_injections: Vec::new(),
+        ideal_capacity_degraded_threshold: 3,
+    };
+
+    ThermalSolver::new(
+        step_model(),
+        wiring,
+        config,
+        60.0,
+        env,
+        env.zones[0].temperature_c,
+    )
+    .unwrap()
+}
 
 /// One step of the dwelling's sequence: `prepare_inputs`, then
 /// `solve_ideal_capacity_for_target` for every target of every zone with a
@@ -383,4 +546,83 @@ fn thermal_solver_step_allocation_free_after_first_step() {
              touch the heap)."
         );
     }
+}
+
+/// A daytime multi-window solar and exterior/interior-longwave step is
+/// allocation-free in steady state. The nighttime witness above covers the
+/// orchestration with empty `exterior_surfaces`/`interior_solar_zones`; this
+/// one drives the prepared per-zone beam weights, the pre-resolved irradiance
+/// slots, all three exterior-longwave branches, and the window diffuse
+/// distribution.
+#[test]
+fn daytime_solar_and_longwave_step_allocation_free() {
+    let env = make_daytime_env(20.0, 5.0);
+    let mut solver = make_daytime_solver(&env);
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    let sensible_zones: Vec<ZoneId> = solver
+        .wiring()
+        .zone_sensible_input_indices
+        .keys()
+        .copied()
+        .collect();
+    let ports = PortSlots {
+        thermal: vec![ThermalAccumulator {
+            zone: ZoneId(1),
+            sensible_gain_w: 50.0,
+            radiant_gain_w: 100.0,
+            latent_gain_w: 0.0,
+            shortwave_gain_w: 30.0,
+            sensible_by_category: [0.0; THERMAL_CATEGORY_COUNT],
+            radiant_by_category: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            latent_by_category: [0.0; THERMAL_CATEGORY_COUNT],
+        }],
+        ..Default::default()
+    };
+
+    // Warm-up step: grows the one-time buffers (diag vectors, the coupling
+    // vecs, the latent map's table) so the bracket below measures steady
+    // state.
+    run_dwelling_step(&mut solver, &sensible_zones, &ports, &env, &mut out);
+
+    // The fixture must actually drive the paths this witness guards, not just
+    // run a step that happens to allocate nothing.
+    let gains = solver.component_gains();
+    assert!(
+        gains.window_solar_w > 0.0,
+        "the daytime fixture must inject window solar, got {}",
+        gains.window_solar_w
+    );
+    assert!(
+        gains.opaque_solar_lwr_w > 0.0,
+        "the daytime fixture must inject opaque exterior solar/LWR, got {}",
+        gains.opaque_solar_lwr_w
+    );
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    for _ in 0..100 {
+        run_dwelling_step(&mut solver, &sensible_zones, &ports, &env, &mut out);
+    }
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    let step_allocs = after - before;
+    assert_eq!(
+        step_allocs, 0,
+        "the daytime per-step sequence (multi-window solar, exterior solar, \
+         all three exterior-longwave branches, interior longwave, and the \
+         short-wave port distribution) allocated {step_allocs} times over \
+         100 steps after the first; expected zero."
+    );
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    for _ in 0..100 {
+        solver
+            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
+            .unwrap();
+    }
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    let resolve_allocs = after - before;
+    assert_eq!(
+        resolve_allocs, 0,
+        "the daytime ThermalSolver::resolve allocated {resolve_allocs} times \
+         over 100 calls; expected zero."
+    );
 }

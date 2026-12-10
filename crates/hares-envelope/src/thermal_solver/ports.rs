@@ -160,9 +160,15 @@ impl ThermalSolver {
             if shortwave_w <= 0.0 {
                 continue;
             }
-            self.fill_window_diffuse_shares(thermal.zone, is_winter);
-            let distributed =
-                self.distribute_transmitted_solar(u, thermal.zone, 0.0, shortwave_w, 0.0, 0.0);
+            let distributed = self.distribute_transmitted_solar(
+                u,
+                thermal.zone,
+                is_winter,
+                0.0,
+                shortwave_w,
+                0.0,
+                0.0,
+            );
             match distributed {
                 Some((injected, glazing_out)) => {
                     injected_w += injected;

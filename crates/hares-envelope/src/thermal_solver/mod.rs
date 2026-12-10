@@ -65,7 +65,8 @@ use crate::state_space::{SolveScratch, StateSpaceModel};
 
 use infiltration::{InfiltrationCoupling, apply_infiltration_and_ventilation};
 use initialization::initialize_steady_state;
-use solar::resnet_is_winter;
+use longwave::PreparedExteriorSurface;
+use solar::{PreparedSolarZone, ResolvedSolarWindow, build_prepared_solar_zones, resnet_is_winter};
 
 const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 
@@ -229,16 +230,15 @@ pub struct ThermalSolver {
     /// steady-state boundary conduction that the exchange row's diagonal
     /// sinks. Paired with `zone_exchange_row_w`.
     zone_env_col_coeffs: Vec<(usize, f64)>,
-    /// Per-step lookup: `surface_id` → slot in `env.weather.solar_irradiance`.
-    /// Refreshed by [`Self::refresh_solar_slot_map`] on every environment-half
-    /// evaluation (an ordinary step evaluates it once, at the prepare phase's
-    /// capture; a missed reuse re-evaluates it) so the solar and exterior-LWR
-    /// apply passes index directly instead of rescanning
-    /// the irradiance vec per surface — O(S) per step total, not O(S²).
-    /// The map is rebuilt only when the incoming surface-id sequence changes;
-    /// capacity is retained across steps: no steady-state allocation.
-    /// Direct callers of the apply functions (tests, debug paths) must call
-    /// `refresh_solar_slot_map` first (or populate the map themselves).
+    /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
+    /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
+    /// the incoming surface-id sequence changes; capacity is retained across
+    /// steps. [`Self::refresh_solar_slot_map`] resolves the per-step
+    /// `resolved_windows` and each exterior surface's `irr_slot` from it, so
+    /// the solar and exterior-LWR apply passes index directly instead of
+    /// rescanning the irradiance vec per surface: O(S) per step total, not
+    /// O(S²). Direct callers of the apply functions (tests, debug paths) must
+    /// call `refresh_solar_slot_map` first.
     solar_irr_slot_buf: HashMap<u32, usize>,
     /// Surface-id sequence the slot map was last built from, parallel to
     /// `env.weather.solar_irradiance`. `refresh_solar_slot_map` compares the
@@ -268,10 +268,29 @@ pub struct ThermalSolver {
     /// Reused across `distribute_radiant_lwr_surfaces` and
     /// `distribute_radiant_solar_surfaces` to avoid per-timestep allocation.
     radiant_weights_buf: Vec<f64>,
-    /// Pre-allocated buffer for the zone's windows' shares of the diffuse
-    /// short-wave distribution (`solar.rs` `fill_window_diffuse_shares`),
-    /// refilled per call, never allocated per step.
-    window_share_buf: Vec<WindowDiffuseShare>,
+    /// Solver-owned construction-time solar preparation: one entry per zone
+    /// with interior distribution surfaces, holding precomputed tilt trig,
+    /// the zone's seasonal window diffuse shares, and a reusable per-step
+    /// beam-weight buffer stamped once per zone per step.
+    prepared_solar_zones: Vec<PreparedSolarZone>,
+    /// `zone_id` -> slot in `prepared_solar_zones`, resolving the port
+    /// short-wave path without scanning the zone list. The per-step solar
+    /// pass carries its slot directly on `resolved_windows`.
+    prepared_solar_zone_index: HashMap<ZoneId, usize>,
+    /// Per-weather-slot resolution of the window solar inputs, parallel to
+    /// `env.weather.solar_irradiance`; rebuilt by
+    /// [`Self::refresh_solar_slot_map`] only when the surface-id sequence
+    /// changes, so the per-step solar pass performs no `HashMap` lookups.
+    /// `None` for a slot that is not a configured window with a solar input.
+    resolved_windows: Vec<Option<ResolvedSolarWindow>>,
+    /// Wrapping stamp incremented once per `apply_solar_inputs` call: a
+    /// zone's cached beam weights are valid only for the matching stamp.
+    solar_beam_stamp: u64,
+    /// Static per-exterior-surface LWR preparation, parallel to
+    /// `config.exterior_surfaces`: precomputed unshaded sky view factor,
+    /// `β`, `ε·σ·A`, and the window sky-correction coefficient. `irr_slot` is
+    /// refreshed with the solar slot map.
+    prepared_exterior_surfaces: Vec<longwave::PreparedExteriorSurface>,
     /// Pre-sorted zone temperature buffer for format_domain_update; indexed parallel to sorted zone_output_indices.
     zone_temps_buf: Vec<(ZoneId, f64)>,
     latent_pairs_buf: Vec<(ZoneId, f64)>,
@@ -1591,6 +1610,24 @@ impl ThermalSolver {
             .collect();
         balance_node_terms.sort_unstable_by_key(|&(idx, _)| idx);
 
+        // Solver-owned solar preparation: per-zone distribution surfaces with
+        // precomputed tilt trig and seasonal window diffuse shares, plus the
+        // per-exterior-surface LWR view factors. The per-weather-slot indices
+        // (`resolved_windows`, `irr_slot`) are filled by the first
+        // `refresh_solar_slot_map` call.
+        let (prepared_solar_zones, prepared_solar_zone_index) =
+            build_prepared_solar_zones(&config, &wiring.zone_sensible_input_indices);
+        let prepared_exterior_surfaces: Vec<PreparedExteriorSurface> = config
+            .exterior_surfaces
+            .iter()
+            .map(|info| {
+                PreparedExteriorSurface::new(
+                    info,
+                    config.window_properties.contains_key(&info.surface_id),
+                )
+            })
+            .collect();
+
         Ok(Self {
             model,
             wiring,
@@ -1704,7 +1741,11 @@ impl ThermalSolver {
             per_boundary_static_r_film,
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
-            window_share_buf: Vec::with_capacity(env.weather.solar_irradiance.len()),
+            prepared_solar_zones,
+            prepared_solar_zone_index,
+            resolved_windows: Vec::with_capacity(env.weather.solar_irradiance.len()),
+            solar_beam_stamp: 0,
+            prepared_exterior_surfaces,
             lwr_surfaces_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_linearised_warned_zones: HashSet::new(),
             energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
@@ -2314,11 +2355,12 @@ impl ThermalSolver {
         }
     }
 
-    /// Rebuilds the per-step `surface_id` → irradiance-slot lookup used by
-    /// the solar and exterior-LWR apply passes. Called once per timestep from
-    /// `build_input_vector` before any of those passes run. The rebuild
-    /// happens only when the incoming surface-id sequence differs from the
-    /// one the map was last built from (compared id by id, no hashing), so
+    /// Rebuilds the `surface_id` → irradiance-slot lookup and re-resolves the
+    /// per-slot window optics (`resolved_windows`) and each exterior surface's
+    /// `irr_slot` for the solar and exterior-LWR apply passes. Called once per
+    /// timestep from `build_input_vector` before any of those passes run. The
+    /// rebuild happens only when the incoming surface-id sequence differs from
+    /// the one the map was last built from (compared id by id, no hashing), so
     /// a fixed environment performs no rebuild and no allocation per call;
     /// capacity is retained across steps.
     ///
@@ -2348,6 +2390,10 @@ impl ThermalSolver {
                 .or_insert(slot);
             self.solar_slot_map_keys.push(irr.surface_id);
         }
+        // Re-resolve the per-slot window optics and the exterior surfaces'
+        // irradiance slots from the freshly built map, so the per-step solar
+        // and exterior-LWR passes index directly.
+        self.resolve_solar_windows(env);
     }
 
     fn apply_outdoor_inputs(&mut self, u: &mut DVector<f64>, env: &EnvironmentState) {
@@ -2446,7 +2492,7 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use chrono::{FixedOffset, TimeZone};
+    use chrono::{Datelike as _, FixedOffset, TimeZone};
     use hares_types::{
         DomainSolver, DomainUpdate, EnvironmentState, GridState, PortSlots, SurfaceIrradiance,
         ThermalAccumulator, ThermalCategory, WeatherState, ZoneId, ZoneState,
@@ -2462,7 +2508,7 @@ mod tests {
         InfiltrationMethod, InteriorConvectionInjection, InteriorLwrZoneConfig,
         InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
         MechanicalVentilationParams, NaturalVentilationConfig, StateSpaceWiring, ThermalSolver,
-        ThermalSolverConfig, ThermalSolverError, WindowSolarProperties,
+        ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
     };
 
     fn env_for_temp(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
@@ -2987,7 +3033,10 @@ mod tests {
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
     }
 
-    fn interior_lwr_solver(env: &EnvironmentState) -> ThermalSolver {
+    /// The three-state (zone air plus two surface nodes), three-input model
+    /// and wiring shared by the interior-solar fixtures. All B columns are
+    /// zero: the short-wave distribution tests read `u` directly.
+    fn interior_lwr_model_and_wiring() -> (StateSpaceModel, StateSpaceWiring) {
         let a_c = DMatrix::from_row_slice(
             3,
             3,
@@ -3024,7 +3073,17 @@ mod tests {
             node_capacitances: HashMap::new(),
             node_index: HashMap::new(),
         };
+        (model, wiring)
+    }
 
+    /// A ScriptF interior-LWR solver whose two surfaces carry `solar`
+    /// (`(solar_absorptance, radiation_frac)` per surface). The config is
+    /// fixed at construction: the prepared solar structures are built from it.
+    fn interior_lwr_solver_with_solar(
+        env: &EnvironmentState,
+        solar: &[(f64, f64)],
+    ) -> ThermalSolver {
+        let (model, wiring) = interior_lwr_model_and_wiring();
         let mut interior_lwr_zone = InteriorLwrZoneConfig {
             zone_id: ZoneId(1),
             surfaces: vec![
@@ -3035,9 +3094,9 @@ mod tests {
                     azimuth_deg: 0.0,
                     tilt_deg: 90.0,
                     emissivity: 0.90,
-                    radiation_frac: 1.0,
+                    radiation_frac: solar[0].1,
                     rad_res_k_w: 250.0,
-                    solar_absorptance: 0.0,
+                    solar_absorptance: solar[0].0,
                     is_floor: false,
                     driving_temp: None,
                 },
@@ -3048,9 +3107,9 @@ mod tests {
                     azimuth_deg: 0.0,
                     tilt_deg: 90.0,
                     emissivity: 0.65,
-                    radiation_frac: 1.0,
+                    radiation_frac: solar[1].1,
                     rad_res_k_w: 175.0,
-                    solar_absorptance: 0.0,
+                    solar_absorptance: solar[1].0,
                     is_floor: false,
                     driving_temp: None,
                 },
@@ -3073,6 +3132,60 @@ mod tests {
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
+            boundary_diagnostics: Vec::new(),
+            film_coefficient_model: FilmCoefficientModel::default(),
+            interior_convection_injections: Vec::new(),
+            ideal_capacity_degraded_threshold: 3,
+        };
+        ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    }
+
+    fn interior_lwr_solver(env: &EnvironmentState) -> ThermalSolver {
+        interior_lwr_solver_with_solar(env, &[(0.0, 1.0), (0.0, 1.0)])
+    }
+
+    /// A StarMesh-mode interior-solar solver: `interior_solar_zones` carries
+    /// the distribution surfaces and `interior_lwr_zones` is empty.
+    fn star_mesh_solar_solver(env: &EnvironmentState, solar: &[(f64, f64)]) -> ThermalSolver {
+        let (model, wiring) = interior_lwr_model_and_wiring();
+        let surfaces = vec![
+            InteriorSolarSurfaceInfo {
+                input_index: Some(1),
+                area_m2: 12.0,
+                solar_absorptance: solar[0].0,
+                radiation_frac: solar[0].1,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 0.0,
+            },
+            InteriorSolarSurfaceInfo {
+                input_index: Some(2),
+                area_m2: 8.0,
+                solar_absorptance: solar[1].0,
+                radiation_frac: solar[1].1,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 0.0,
+            },
+        ];
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_properties: HashMap::new(),
+            window_zone_ids: HashMap::new(),
+            window_ids_sorted: Vec::new(),
+            exterior_surfaces: vec![],
+            interior_lwr_zones: Vec::new(),
+            infiltration: vec![],
+            ventilation_flow_m3_s: 0.0,
+            ventilation: MechanicalVentilationParams::default(),
+            natural_ventilation: None,
+            supply_duct_leakage_m3_s: 0.0,
+            return_duct_leakage_m3_s: 0.0,
+            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
+            interior_solar_zones: vec![InteriorSolarZoneConfig {
+                zone_id: ZoneId(1),
+                surfaces,
+            }],
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
@@ -7540,15 +7653,7 @@ mod tests {
     #[test]
     fn shortwave_gains_are_absorbed_like_transmitted_diffuse_solar() {
         let env = env_for_temp(20.0, 10.0);
-        let mut solver = interior_lwr_solver(&env);
-        for (surface, (absorptance, radiation_frac)) in solver.config.interior_lwr_zones[0]
-            .surfaces
-            .iter_mut()
-            .zip(SHORTWAVE_TEST_SURFACES)
-        {
-            surface.solar_absorptance = absorptance;
-            surface.radiation_frac = radiation_frac;
-        }
+        let mut solver = interior_lwr_solver_with_solar(&env, &SHORTWAVE_TEST_SURFACES);
         let surfaces: Vec<_> = solver.config.interior_lwr_zones[0]
             .surfaces
             .iter()
@@ -7616,25 +7721,9 @@ mod tests {
     #[test]
     fn shortwave_gains_are_absorbed_like_transmitted_diffuse_solar_in_star_mesh_mode() {
         let env = env_for_temp(20.0, 10.0);
-        let mut solver = interior_lwr_solver(&env);
-        let lwr_zone = solver.config.interior_lwr_zones.remove(0);
-        let surfaces: Vec<InteriorSolarSurfaceInfo> = lwr_zone
+        let mut solver = star_mesh_solar_solver(&env, &SHORTWAVE_TEST_SURFACES);
+        let expected: Vec<_> = solver.config.interior_solar_zones[0]
             .surfaces
-            .iter()
-            .zip(SHORTWAVE_TEST_SURFACES)
-            .map(
-                |(s, (solar_absorptance, radiation_frac))| InteriorSolarSurfaceInfo {
-                    input_index: Some(s.input_index),
-                    area_m2: s.area_m2,
-                    solar_absorptance,
-                    radiation_frac,
-                    is_floor: s.is_floor,
-                    tilt_deg: s.tilt_deg,
-                    azimuth_deg: s.azimuth_deg,
-                },
-            )
-            .collect();
-        let expected: Vec<_> = surfaces
             .iter()
             .map(|s| {
                 (
@@ -7645,10 +7734,6 @@ mod tests {
                 )
             })
             .collect();
-        solver.config.interior_solar_zones = vec![InteriorSolarZoneConfig {
-            zone_id: lwr_zone.zone_id,
-            surfaces,
-        }];
         assert_shortwave_absorbed_like_diffuse_solar(&mut solver, &expected);
     }
 
@@ -9376,6 +9461,308 @@ mod tests {
             &bad_snap,
             "non-finite interior_surface_temps[0][1]",
         );
+    }
+
+    /// A two-window, one-zone solar solver: the `interior_lwr_zones` surfaces
+    /// carry the distribution and both windows route through zone 1.
+    fn window_solar_solver(env: &EnvironmentState) -> ThermalSolver {
+        let (model, mut wiring) = interior_lwr_model_and_wiring();
+        wiring.solar_input_indices = HashMap::from([(10, 1), (20, 2)]);
+        let mut zone = InteriorLwrZoneConfig {
+            zone_id: ZoneId(1),
+            surfaces: vec![
+                InteriorSurfaceInfo {
+                    state_index: 1,
+                    input_index: 1,
+                    area_m2: 12.0,
+                    azimuth_deg: 0.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.9,
+                    radiation_frac: 0.6,
+                    rad_res_k_w: 250.0,
+                    solar_absorptance: 0.6,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+                InteriorSurfaceInfo {
+                    state_index: 2,
+                    input_index: 2,
+                    area_m2: 8.0,
+                    azimuth_deg: 180.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.65,
+                    radiation_frac: 0.4,
+                    rad_res_k_w: 175.0,
+                    solar_absorptance: 0.5,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+            ],
+            scriptf: None,
+        };
+        zone.compute_scriptf();
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_properties: HashMap::from([
+                (10, solar_test_window_props(3.0, 0.5, 0.4)),
+                (20, solar_test_window_props(2.0, 0.6, 0.5)),
+            ]),
+            window_zone_ids: HashMap::from([(10, ZoneId(1)), (20, ZoneId(1))]),
+            window_ids_sorted: vec![10, 20],
+            interior_lwr_zones: vec![zone],
+            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    }
+
+    fn solar_test_window_props(area_m2: f64, shgc: f64, winter_shgc: f64) -> WindowSolarProperties {
+        WindowSolarProperties {
+            shgc,
+            winter_shgc,
+            u_factor_w_m2_k: 1.8,
+            area_m2,
+            transmittance: 0.34,
+            winter_transmittance: 0.28,
+            radiation_frac: 0.45,
+            glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+        }
+    }
+
+    fn zone_window_shares(
+        config: &ThermalSolverConfig,
+        zone_id: ZoneId,
+        is_winter: bool,
+    ) -> Vec<WindowDiffuseShare> {
+        let mut shares = Vec::new();
+        for &surface_id in &config.window_ids_sorted {
+            if config.window_zone_ids.get(&surface_id) != Some(&zone_id) {
+                continue;
+            }
+            let Some(win) = config.window_properties.get(&surface_id) else {
+                continue;
+            };
+            let transmittance = if is_winter {
+                win.winter_transmittance
+            } else {
+                win.transmittance
+            };
+            let shgc = if is_winter { win.winter_shgc } else { win.shgc };
+            let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
+            let alpha = (shgc - transmittance).max(0.0);
+            shares.push(WindowDiffuseShare {
+                tau_weight: win.area_m2 * tau_diff,
+                alpha_weight: win.area_m2 * alpha,
+                n_i: win.radiation_frac,
+            });
+        }
+        shares
+    }
+
+    /// The pre-prepared window-solar reference: the window loop with the
+    /// generic distribution oracle, over the same weather the production
+    /// `apply_solar_inputs` sees.
+    fn reference_solar_inputs(
+        solver: &ThermalSolver,
+        env: &EnvironmentState,
+    ) -> (DVector<f64>, super::config::WindowSolarTotals) {
+        let mut u = DVector::zeros(solver.model.input_dim());
+        let mut total_w = 0.0;
+        let mut through_glass_w = 0.0;
+        let is_winter = super::solar::resnet_is_winter(env.current_time.month());
+        for irr in &env.weather.solar_irradiance {
+            let Some(&idx) = solver.wiring.solar_input_indices.get(&irr.surface_id) else {
+                continue;
+            };
+            if idx >= u.len() {
+                continue;
+            }
+            let Some(win) = solver.config.window_properties.get(&irr.surface_id) else {
+                continue;
+            };
+            let iam_beam =
+                hares_physics::solar::window_iam(irr.angle_of_incidence_rad, win.glazing_curve);
+            let iam_diffuse = win.glazing_curve.diffuse_iam();
+            let poa_beam = irr.direct_w_m2 * iam_beam;
+            let poa_diffuse = (irr.diffuse_w_m2 + irr.reflected_w_m2) * iam_diffuse;
+            let poa_w_m2 = poa_beam + poa_diffuse;
+            let transmittance = if is_winter {
+                win.winter_transmittance
+            } else {
+                win.transmittance
+            };
+            let shgc = if is_winter { win.winter_shgc } else { win.shgc };
+            let transmitted_beam_w = win.area_m2 * transmittance * poa_beam;
+            let transmitted_diffuse_w = win.area_m2 * transmittance * poa_diffuse;
+            let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
+            through_glass_w += transmitted_total_w;
+            let absorbed_inward = (shgc - transmittance).max(0.0) * win.radiation_frac;
+            let absorbed_zone_w = win.area_m2 * absorbed_inward * poa_w_m2;
+            let zone_id = solver.config.window_zone_ids.get(&irr.surface_id).copied();
+            let air_idx = zone_id
+                .and_then(|zid| solver.wiring.zone_sensible_input_indices.get(&zid).copied())
+                .unwrap_or(idx);
+            u[air_idx] += absorbed_zone_w;
+            total_w += absorbed_zone_w;
+
+            let distributed = zone_id.and_then(|zid| {
+                let zone_cfg = solver
+                    .config
+                    .interior_lwr_zones
+                    .iter()
+                    .find(|z| z.zone_id == zid && !z.surfaces.is_empty())?;
+                let windows = zone_window_shares(&solver.config, zid, is_winter);
+                let mut absorbed = Vec::new();
+                let split = super::solar::compute_solar_distribution_into(
+                    &zone_cfg.surfaces,
+                    &windows,
+                    transmitted_beam_w,
+                    transmitted_diffuse_w,
+                    env.weather.solar_altitude_deg,
+                    env.weather.solar_azimuth_deg,
+                    &mut absorbed,
+                );
+                let (nodes_w, air_spillover) = super::solar::deposit_solar_to_surface_nodes(
+                    &zone_cfg.surfaces,
+                    &absorbed,
+                    &mut u,
+                );
+                let mut injected = nodes_w;
+                if let Some(&ai) = solver.wiring.zone_sensible_input_indices.get(&zid) {
+                    let air_total = split.undistributed_w + air_spillover + split.window_air_w;
+                    if ai < u.len() && air_total > 0.0 {
+                        u[ai] += air_total;
+                        injected += air_total;
+                    }
+                }
+                Some(injected)
+            });
+            total_w += match distributed {
+                Some(injected) => injected,
+                None => {
+                    u[air_idx] += transmitted_total_w;
+                    transmitted_total_w
+                }
+            };
+        }
+        (
+            u,
+            super::config::WindowSolarTotals {
+                injected_w: total_w,
+                through_glass_w,
+            },
+        )
+    }
+
+    /// The production prepared solar pass must reproduce the generic
+    /// distribution reference bit for bit across summer and winter optics and
+    /// across a slot-map change (weather order swap), which re-resolves the
+    /// per-slot window optics.
+    #[test]
+    fn apply_solar_inputs_matches_reference_across_seasons_and_slot_map_changes() {
+        for is_winter in [false, true] {
+            let mut env = env_for_temp(20.0, 5.0);
+            env.current_time = if is_winter {
+                FixedOffset::east_opt(0)
+                    .unwrap()
+                    .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+                    .single()
+                    .unwrap()
+            } else {
+                FixedOffset::east_opt(0)
+                    .unwrap()
+                    .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+                    .single()
+                    .unwrap()
+            };
+            env.weather.solar_altitude_deg = 40.0;
+            env.weather.solar_azimuth_deg = 200.0;
+
+            let irradiance = |surface_id: u32, direct: f64| SurfaceIrradiance {
+                surface_id,
+                direct_w_m2: direct,
+                diffuse_w_m2: 120.0,
+                reflected_w_m2: 60.0,
+                angle_of_incidence_rad: 0.4,
+            };
+
+            let mut solver = window_solar_solver(&env);
+
+            // Weather order A.
+            env.weather.solar_irradiance = vec![irradiance(10, 600.0), irradiance(20, 450.0)];
+            solver.refresh_solar_slot_map(&env);
+            let mut u = DVector::zeros(3);
+            let totals = solver.apply_solar_inputs(&mut u, &env);
+            let (reference, reference_totals) = reference_solar_inputs(&solver, &env);
+            for i in 0..u.len() {
+                assert_eq!(
+                    u[i].to_bits(),
+                    reference[i].to_bits(),
+                    "season is_winter={is_winter}, order A, input {i}"
+                );
+            }
+            assert_eq!(
+                totals.injected_w.to_bits(),
+                reference_totals.injected_w.to_bits()
+            );
+            assert_eq!(
+                totals.through_glass_w.to_bits(),
+                reference_totals.through_glass_w.to_bits()
+            );
+
+            // Weather order B: the slot map changes, so the prepared window
+            // optics are re-resolved.
+            env.weather.solar_irradiance = vec![irradiance(20, 450.0), irradiance(10, 600.0)];
+            solver.refresh_solar_slot_map(&env);
+            let mut u_swapped = DVector::zeros(3);
+            let swapped_totals = solver.apply_solar_inputs(&mut u_swapped, &env);
+            let (reference_swapped, reference_swapped_totals) =
+                reference_solar_inputs(&solver, &env);
+            for i in 0..u_swapped.len() {
+                assert_eq!(
+                    u_swapped[i].to_bits(),
+                    reference_swapped[i].to_bits(),
+                    "season is_winter={is_winter}, order B, input {i}"
+                );
+            }
+            assert_eq!(
+                swapped_totals.injected_w.to_bits(),
+                reference_swapped_totals.injected_w.to_bits()
+            );
+            assert_eq!(
+                swapped_totals.through_glass_w.to_bits(),
+                reference_swapped_totals.through_glass_w.to_bits()
+            );
+
+            // Change only the season. The unchanged surface-id sequence must
+            // not leave the previous season's optics active.
+            env.current_time = env
+                .current_time
+                .with_month(if is_winter { 6 } else { 1 })
+                .unwrap();
+            solver.refresh_solar_slot_map(&env);
+            let mut u_transition = DVector::zeros(3);
+            let transition_totals = solver.apply_solar_inputs(&mut u_transition, &env);
+            let (reference_transition, reference_transition_totals) =
+                reference_solar_inputs(&solver, &env);
+            for i in 0..u_transition.len() {
+                assert_eq!(
+                    u_transition[i].to_bits(),
+                    reference_transition[i].to_bits(),
+                    "season transition from is_winter={is_winter}, input {i}"
+                );
+            }
+            assert_eq!(
+                transition_totals.injected_w.to_bits(),
+                reference_transition_totals.injected_w.to_bits()
+            );
+            assert_eq!(
+                transition_totals.through_glass_w.to_bits(),
+                reference_transition_totals.through_glass_w.to_bits()
+            );
+        }
     }
 
     /// The per-step irradiance slot map resolves duplicate `surface_id`s

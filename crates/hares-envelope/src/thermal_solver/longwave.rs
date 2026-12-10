@@ -23,6 +23,45 @@ use super::ThermalSolver;
 #[cfg(feature = "observe")]
 const SKIN_LAG_WARN_THRESHOLD_K: f64 = 1.0;
 
+/// Solver-owned, construction-time preparation of one exterior surface's
+/// longwave view factors. The view factors depend only on the surface tilt;
+/// `irr_slot` is refreshed with the solar slot map by
+/// [`super::ThermalSolver::resolve_solar_windows`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PreparedExteriorSurface {
+    /// Unshaded sky view factor from tilt, retained for future overhang work.
+    f_sky: f64,
+    beta: f64,
+    /// `β · F_sky`, the air/sky blend weight.
+    beta_f_sky: f64,
+    /// `ε · σ · A` for the opaque LWR branches.
+    e_factor: f64,
+    /// `ε · σ · β · F_sky` for the window sky-correction branch.
+    window_sky_coeff: f64,
+    /// Pre-resolved irradiance slot for the iterative branch; `None` when the
+    /// weather vector has no entry for this surface.
+    pub(super) irr_slot: Option<usize>,
+    /// Whether the surface is also a configured window (skipped by the opaque
+    /// exterior-solar pass).
+    pub(super) is_window: bool,
+}
+
+impl PreparedExteriorSurface {
+    pub(super) fn new(info: &super::config::ExteriorSurfaceInfo, is_window: bool) -> Self {
+        let f_sky = sky_view_factor(info.tilt_deg);
+        let beta = beta_factor(info.tilt_deg);
+        Self {
+            f_sky,
+            beta,
+            beta_f_sky: beta * f_sky,
+            e_factor: info.emissivity * STEFAN_BOLTZMANN * info.area_m2,
+            window_sky_coeff: info.emissivity * STEFAN_BOLTZMANN * beta * f_sky,
+            irr_slot: None,
+            is_window,
+        }
+    }
+}
+
 impl ThermalSolver {
     /// Iterative exterior longwave radiation solver.
     ///
@@ -66,7 +105,13 @@ impl ThermalSolver {
             self.max_skin_residual_k = 0.0;
         }
 
-        for (i, info) in self.config.exterior_surfaces.iter().enumerate() {
+        for (i, (info, prep)) in self
+            .config
+            .exterior_surfaces
+            .iter()
+            .zip(self.prepared_exterior_surfaces.iter())
+            .enumerate()
+        {
             if info.input_index >= u.len() || info.state_index >= self.x.len() {
                 continue;
             }
@@ -105,11 +150,7 @@ impl ThermalSolver {
                     continue;
                 }
 
-                let f_sky = sky_view_factor(info.tilt_deg);
-                let beta = beta_factor(info.tilt_deg);
-
-                let delta_q_w_m2 =
-                    info.emissivity * STEFAN_BOLTZMANN * beta * f_sky * (t_sky_eff_k4 - t_air_k4);
+                let delta_q_w_m2 = prep.window_sky_coeff * (t_sky_eff_k4 - t_air_k4);
 
                 // Use actual h_out from boundary film resistance when at or above
                 // the natural convection floor of 1.0 W/(m²·K) (ASHRAE HoF 2021
@@ -215,25 +256,22 @@ impl ThermalSolver {
                     continue;
                 }
 
-                let f_sky = sky_view_factor(info.tilt_deg);
-                let beta = beta_factor(info.tilt_deg);
-
                 // Full T⁴ flux for diagnostics.
                 let surface = ExteriorSurface {
                     area_m2: info.area_m2,
                     emissivity: info.emissivity,
-                    sky_view_factor: f_sky,
-                    beta,
+                    sky_view_factor: prep.f_sky,
+                    beta: prep.beta,
                 };
                 let q_lw_full = exterior_longwave_w(&surface, t_sky_raw, t_ext, t_node_c);
 
                 // Linearise the T⁴ exchange around the current surface temperature.
-                let e_factor = info.emissivity * STEFAN_BOLTZMANN * info.area_m2;
+                let e_factor = prep.e_factor;
                 let t_surf_k = t_node_c + CELSIUS_TO_KELVIN;
 
                 // Incoming radiative flux [W] (independent of T_surf).
-                let h_lwr_inj =
-                    e_factor * ((1.0 - beta * f_sky) * t_air_k4 + beta * f_sky * t_sky_eff_k4);
+                let h_lwr_inj = e_factor
+                    * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4);
 
                 // Linearised radiation coefficient [W/K].
                 let h_rad = 4.0 * e_factor * t_surf_k.powi(3);
@@ -288,9 +326,7 @@ impl ThermalSolver {
             // (Envelope.py:125-163) with heavy-ball damping; rad_res is the
             // exact parallel form, deliberately divergent from OCHRE's bare
             // film (docs/alignment/DIVERGENCES.md).
-            let e_factor = info.emissivity * STEFAN_BOLTZMANN * info.area_m2;
-            let f_sky = sky_view_factor(info.tilt_deg);
-            let beta = beta_factor(info.tilt_deg);
+            let e_factor = prep.e_factor;
             let t_node_c = self.x[info.state_index];
 
             if !t_node_c.is_finite() {
@@ -298,12 +334,11 @@ impl ThermalSolver {
             }
 
             // Per-surface solar gain [W] for the iteration (no allocation).
-            // Indexed through the per-step slot map rebuilt by
-            // `build_input_vector` — no per-surface rescan of the irradiance vec.
-            let solar_w = self
-                .solar_irr_slot_buf
-                .get(&info.surface_id)
-                .and_then(|&slot| env.weather.solar_irradiance.get(slot))
+            // Indexed through the surface's pre-resolved slot: no per-surface
+            // rescan of the irradiance vec and no `HashMap` lookup.
+            let solar_w = prep
+                .irr_slot
+                .and_then(|slot| env.weather.solar_irradiance.get(slot))
                 .map(|irr| {
                     info.absorptance
                         * info.area_m2
@@ -315,7 +350,7 @@ impl ThermalSolver {
             let h_lwr_inj = if !t_sky_valid {
                 e_factor * t_air_k4
             } else {
-                e_factor * ((1.0 - beta * f_sky) * t_air_k4 + beta * f_sky * t_sky_eff_k4)
+                e_factor * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4)
             };
 
             // Initial surface temperature estimate from linear interpolation.
@@ -474,20 +509,24 @@ impl ThermalSolver {
             // t_zone_c is the prior-step committed value from env.zones, which lags
             // the current-step zone temperature by one full timestep. The ScriptF
             // (primary) path does not use t_zone_c, so the lag only affects the
-            // linearised fallback path at sub-watt magnitude.
-            if let Some(&prev) = self.prev_zone_temps_c.get(&zone_cfg.zone_id) {
-                let delta = (t_zone_c - prev).abs();
-                if delta > 1e-6 {
-                    tracing::debug!(
-                        zone_id = ?zone_cfg.zone_id,
-                        t_zone_c = t_zone_c,
-                        prev_t_zone_c = prev,
-                        delta_c = t_zone_c - prev,
-                        "interior LWR: using prior-step committed zone temperature (lag observable)"
-                    );
+            // linearised fallback path at sub-watt magnitude. The bookkeeping is
+            // gated behind DEBUG so a production step pays nothing for telemetry
+            // no subscriber consumes.
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                if let Some(&prev) = self.prev_zone_temps_c.get(&zone_cfg.zone_id) {
+                    let delta = (t_zone_c - prev).abs();
+                    if delta > 1e-6 {
+                        tracing::debug!(
+                            zone_id = ?zone_cfg.zone_id,
+                            t_zone_c = t_zone_c,
+                            prev_t_zone_c = prev,
+                            delta_c = t_zone_c - prev,
+                            "interior LWR: using prior-step committed zone temperature (lag observable)"
+                        );
+                    }
                 }
+                self.prev_zone_temps_c.insert(zone_cfg.zone_id, t_zone_c);
             }
-            self.prev_zone_temps_c.insert(zone_cfg.zone_id, t_zone_c);
 
             tracing::trace!(
                 zone_id = ?zone_cfg.zone_id,
@@ -716,6 +755,10 @@ impl ThermalSolver {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/support/tracing_capture.rs"]
+mod tracing_capture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::longwave_radiation::{
@@ -723,6 +766,8 @@ mod tests {
     };
     use hares_types::EnvironmentState;
     use nalgebra::DVector;
+
+    use super::tracing_capture::WarningCapture;
 
     /// Verify: when T_sky < T_air (clear winter night), the window LWR delta is
     /// negative (additional cooling) and scaled by U/h_out per the T_eff approach.
@@ -1125,27 +1170,30 @@ mod tests {
             .apply_exterior_longwave_inputs_iterative(&mut u_0, &env)
             .unwrap();
 
-        let f_sky = sky_view_factor(90.0);
-        let beta = beta_factor(90.0);
-        let t_sky_k = -30.0 + CELSIUS_TO_KELVIN;
-        let t_air_k = -15.0 + CELSIUS_TO_KELVIN;
+        let info = solver_1_5.config.exterior_surfaces[0];
+        let f_sky = sky_view_factor(info.tilt_deg);
+        let beta = beta_factor(info.tilt_deg);
+        let t_sky_k = env.weather.sky_temp_c + CELSIUS_TO_KELVIN;
+        let t_air_k = env.weather.outdoor_temp_c + CELSIUS_TO_KELVIN;
         let delta_q_w_m2 =
-            0.84 * STEFAN_BOLTZMANN * beta * f_sky * (t_sky_k.powi(4) - t_air_k.powi(4));
+            info.emissivity * STEFAN_BOLTZMANN * beta * f_sky * (t_sky_k.powi(4) - t_air_k.powi(4));
 
-        let expected_1_5 = (3.0 / 1.5) * delta_q_w_m2 * 12.0;
-        let expected_ashrae = (3.0 / H_OUT_ASHRAE_PEAK) * delta_q_w_m2 * 12.0;
+        let expected_1_5 = (info.u_factor_w_m2_k / info.h_out_w_m2_k) * delta_q_w_m2 * info.area_m2;
+        let expected_ashrae =
+            (info.u_factor_w_m2_k / H_OUT_ASHRAE_PEAK) * delta_q_w_m2 * info.area_m2;
 
         let actual_1_5 = u_1_5[1];
-        assert!(
-            (actual_1_5 - expected_1_5).abs() < 1e-6,
-            "h_out=1.5: window LWR correction expected {expected_1_5:.6} W, got {actual_1_5:.6} W"
+        assert_eq!(
+            actual_1_5.to_bits(),
+            expected_1_5.to_bits(),
+            "the prepared window sky coefficient must preserve the direct arithmetic bit for bit"
         );
 
         let actual_0 = u_0[1];
-        assert!(
-            (actual_0 - expected_ashrae).abs() < 1e-6,
-            "h_out=0.0: window LWR correction expected ASHRAE fallback {expected_ashrae:.6} W, \
-             got {actual_0:.6} W"
+        assert_eq!(
+            actual_0.to_bits(),
+            expected_ashrae.to_bits(),
+            "the fallback branch must also preserve the direct arithmetic bit for bit"
         );
 
         let ratio = actual_1_5 / actual_0;
@@ -1187,9 +1235,6 @@ mod tests {
     /// exterior surface on the iterative skin-solve path (rad_frac > 0),
     /// with the caller's iteration budget and parallel rad_res.
     ///
-    /// Observe-gated like the only tests that call it, so the
-    /// default-feature clippy gate sees no dead helper.
-    #[cfg(feature = "observe")]
     fn iterative_wall_solver(
         n_iter: u32,
         env: &EnvironmentState,
@@ -1250,12 +1295,79 @@ mod tests {
     /// temperatures the caller picks: the mild case settles the warm start,
     /// the swung case displaces the skin's fixed point far past what one
     /// damped iteration can cross.
-    #[cfg(feature = "observe")]
     fn iterative_wall_env(t_air_c: f64, t_sky_c: f64) -> EnvironmentState {
         let mut env = window_lwr_env();
         env.weather.outdoor_temp_c = t_air_c;
         env.weather.sky_temp_c = t_sky_c;
         env
+    }
+
+    /// The prepared iterative branch must preserve the original skin solve's
+    /// arithmetic and irradiance-slot selection bit for bit, including its
+    /// warm-start update and component diagnostics.
+    #[test]
+    fn prepared_iterative_exterior_lwr_matches_direct_computation_bit_for_bit() {
+        let mut env = iterative_wall_env(-15.0, -30.0);
+        env.weather.solar_irradiance = vec![hares_types::SurfaceIrradiance {
+            surface_id: 200,
+            direct_w_m2: 400.0,
+            diffuse_w_m2: 50.0,
+            reflected_w_m2: 25.0,
+            angle_of_incidence_rad: 0.4,
+        }];
+        let mut solver = iterative_wall_solver(3, &env);
+        solver.refresh_solar_slot_map(&env);
+
+        let info = solver.config.exterior_surfaces[0];
+        let t_node_c = solver.x[0];
+        let t_air_k4 = (env.weather.outdoor_temp_c + CELSIUS_TO_KELVIN).powi(4);
+        let t_sky_k4 = (env.weather.sky_temp_c + CELSIUS_TO_KELVIN).powi(4);
+        let f_sky = sky_view_factor(info.tilt_deg);
+        let beta = beta_factor(info.tilt_deg);
+        let e_factor = info.emissivity * STEFAN_BOLTZMANN * info.area_m2;
+        let irr = &env.weather.solar_irradiance[0];
+        let solar_w = info.absorptance
+            * info.area_m2
+            * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2);
+        let h_lwr_inj = e_factor * ((1.0 - beta * f_sky) * t_air_k4 + beta * f_sky * t_sky_k4);
+        let t_surf_init =
+            info.rad_frac * t_node_c + (1.0 - info.rad_frac) * env.weather.outdoor_temp_c;
+
+        let mut expected_t_surf = solver.exterior_surface_temps[0];
+        let mut expected_t_prev = expected_t_surf;
+        for _ in 0..info.n_iter {
+            let lwr = h_lwr_inj - e_factor * (expected_t_surf + CELSIUS_TO_KELVIN).powi(4);
+            let t_new = t_surf_init + (solar_w + lwr) * info.rad_res_k_w;
+            let t_new = t_new.clamp(expected_t_surf - 2.0, expected_t_surf + 2.0);
+            let t_next = expected_t_surf
+                + 0.5 * (t_new - expected_t_surf)
+                + 0.1 * (expected_t_surf - expected_t_prev);
+            if !t_next.is_finite() {
+                break;
+            }
+            expected_t_prev = expected_t_surf;
+            expected_t_surf = t_next;
+            if (expected_t_surf - expected_t_prev).abs() < 0.01 {
+                break;
+            }
+        }
+        let expected_q_lw = h_lwr_inj - e_factor * (expected_t_surf + CELSIUS_TO_KELVIN).powi(4);
+        let expected_injected = (solar_w + expected_q_lw) * info.rad_frac;
+
+        let mut u = DVector::zeros(solver.model.input_dim());
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        assert_eq!(u[info.input_index].to_bits(), expected_injected.to_bits());
+        assert_eq!(
+            solver.exterior_surface_temps[0].to_bits(),
+            expected_t_surf.to_bits()
+        );
+        assert_eq!(solver.opaque_exterior_solar_w.to_bits(), solar_w.to_bits());
+        assert_eq!(
+            solver.opaque_exterior_lwr_w.to_bits(),
+            expected_q_lw.to_bits()
+        );
     }
 
     /// The convergence self-report: an iteration run out its budget (the
@@ -1514,6 +1626,11 @@ mod tests {
         };
         let q_lw_full = exterior_longwave_w(&surface, -30.0, -15.0, t_surf_c);
         let q_lw_linearised = h_rad * (t_eff_c - t_surf_c);
+        assert_eq!(
+            solver.opaque_exterior_lwr_w.to_bits(),
+            q_lw_full.to_bits(),
+            "the prepared view factors must preserve the full-flux diagnostic bit for bit"
+        );
 
         assert!(
             (q_lw_full - q_lw_linearised).abs() < 1e-3,
@@ -1526,9 +1643,19 @@ mod tests {
         let t_surf_k = t_surf_c + CELSIUS_TO_KELVIN;
         let e_factor = 0.9 * STEFAN_BOLTZMANN * 20.0;
         let h_rad_expected = 4.0 * e_factor * t_surf_k.powi(3);
-        assert!(
-            (h_rad - h_rad_expected).abs() < 1e-6,
-            "h_rad ({h_rad:.6}) must match 4·ε·σ·A·T³ ({h_rad_expected:.6})"
+        assert_eq!(
+            h_rad.to_bits(),
+            h_rad_expected.to_bits(),
+            "the prepared e_factor must preserve h_rad bit for bit"
+        );
+        let t_air_k4 = (-15.0 + CELSIUS_TO_KELVIN).powi(4);
+        let t_sky_k4 = (-30.0 + CELSIUS_TO_KELVIN).powi(4);
+        let h_lwr_inj = e_factor * ((1.0 - beta * f_sky) * t_air_k4 + beta * f_sky * t_sky_k4);
+        let t_eff_expected = (h_lwr_inj / h_rad_expected + 0.75 * t_surf_k) - CELSIUS_TO_KELVIN;
+        assert_eq!(
+            t_eff_c.to_bits(),
+            t_eff_expected.to_bits(),
+            "the prepared beta*f_sky factor must preserve T_eff bit for bit"
         );
     }
 
@@ -1704,10 +1831,10 @@ mod tests {
             crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, &env, 25.0)
                 .unwrap();
         solver.x[0] = t_node;
-        // Direct callers of the apply functions must populate the per-step
-        // irradiance slot map themselves (production path rebuilds it in
+        // Direct callers of the apply functions must refresh the per-step
+        // irradiance resolution first (production rebuilds it in
         // `build_input_vector`).
-        solver.solar_irr_slot_buf.insert(200, 0);
+        solver.refresh_solar_slot_map(&env);
 
         let mut u = DVector::zeros(2);
         solver
@@ -2228,6 +2355,157 @@ mod tests {
         assert!(
             msg.contains("duplicate") && msg.contains("input_index 1"),
             "error must name the duplicated column, got: {msg}"
+        );
+    }
+
+    /// The prepared view factors must reproduce the direct tilt/area
+    /// computations bit for bit: the substitution of precomputed constants
+    /// for the per-step expressions must not perturb a single ULP.
+    #[test]
+    fn prepared_exterior_view_factors_match_direct_computation_bit_for_bit() {
+        use crate::thermal_solver::{BoundaryCategory, ExteriorSurfaceInfo};
+
+        for &(tilt_deg, area_m2, emissivity) in
+            &[(90.0, 12.0, 0.84), (0.0, 20.0, 0.9), (45.0, 5.0, 0.7)]
+        {
+            let info = ExteriorSurfaceInfo {
+                surface_id: 100,
+                state_index: 0,
+                input_index: 1,
+                area_m2,
+                emissivity,
+                tilt_deg,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                n_iter: 1,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+            };
+            let prep = PreparedExteriorSurface::new(&info, false);
+            let f_sky = sky_view_factor(tilt_deg);
+            let beta = beta_factor(tilt_deg);
+            assert_eq!(prep.f_sky.to_bits(), f_sky.to_bits());
+            assert_eq!(prep.beta.to_bits(), beta.to_bits());
+            assert_eq!(prep.beta_f_sky.to_bits(), (beta * f_sky).to_bits());
+            assert_eq!(
+                prep.e_factor.to_bits(),
+                (emissivity * STEFAN_BOLTZMANN * area_m2).to_bits()
+            );
+            assert_eq!(
+                prep.window_sky_coeff.to_bits(),
+                (emissivity * STEFAN_BOLTZMANN * beta * f_sky).to_bits()
+            );
+        }
+    }
+
+    /// A minimal one-zone solver with an interior two-surface LWR zone, for
+    /// the lag-telemetry gate test. The surfaces share one input column; the
+    /// test reads the lag map, not the injection.
+    fn interior_lwr_debug_solver(env: &EnvironmentState) -> crate::thermal_solver::ThermalSolver {
+        use std::collections::HashMap;
+
+        use crate::state_space::{OutputMapping, StateSpaceModel};
+        use crate::thermal_solver::{
+            InteriorLwrZoneConfig, InteriorSurfaceInfo, StateSpaceWiring, ThermalSolverConfig,
+        };
+        use hares_types::ZoneId;
+        use nalgebra::DMatrix;
+
+        let a_c = DMatrix::from_row_slice(2, 2, &[-1.0 / 50_000.0, 0.0, 0.0, -1.0 / 40_000.0]);
+        let b_c = DMatrix::zeros(2, 2);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+        let mut zone = InteriorLwrZoneConfig {
+            zone_id: ZoneId(1),
+            surfaces: vec![
+                InteriorSurfaceInfo {
+                    state_index: 0,
+                    input_index: 1,
+                    area_m2: 10.0,
+                    azimuth_deg: 0.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.9,
+                    radiation_frac: 0.5,
+                    rad_res_k_w: 100.0,
+                    solar_absorptance: 0.0,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+                InteriorSurfaceInfo {
+                    state_index: 1,
+                    input_index: 1,
+                    area_m2: 10.0,
+                    azimuth_deg: 0.0,
+                    tilt_deg: 90.0,
+                    emissivity: 0.9,
+                    radiation_frac: 0.5,
+                    rad_res_k_w: 100.0,
+                    solar_absorptance: 0.0,
+                    is_floor: false,
+                    driving_temp: None,
+                },
+            ],
+            scriptf: None,
+        };
+        zone.compute_scriptf();
+        let config = ThermalSolverConfig {
+            interior_lwr_zones: vec![zone],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, env, 20.0).unwrap()
+    }
+
+    /// The interior-LWR zone-temperature lag map is bookkeeping for a DEBUG
+    /// event no production subscriber consumes. With DEBUG disabled the pass
+    /// leaves it at its construction-time value; with a DEBUG subscriber
+    /// installed the pass records the step's committed zone temperature.
+    #[test]
+    fn interior_lwr_lag_map_is_gated_behind_debug() {
+        let zone = hares_types::ZoneId(1);
+        let env = window_lwr_env();
+        let mut solver = interior_lwr_debug_solver(&env);
+        let seeded = solver.prev_zone_temps_c.get(&zone).copied();
+
+        // No subscriber: DEBUG is disabled, so the map does not advance even
+        // though the committed zone temperature has changed.
+        let mut changed = env.clone();
+        changed.zones[0].temperature_c = env.zones[0].temperature_c + 4.0;
+        let mut u = DVector::zeros(2);
+        solver.apply_interior_longwave_inputs(&mut u, &changed);
+        assert_eq!(
+            solver.prev_zone_temps_c.get(&zone).copied(),
+            seeded,
+            "with DEBUG disabled the lag map must not advance"
+        );
+
+        // A DEBUG subscriber enables the gate: the pass records the current
+        // committed zone temperature and emits the lag event.
+        let subscriber = WarningCapture::new("lag observable");
+        let guard = tracing::subscriber::set_default(subscriber.clone());
+        solver.apply_interior_longwave_inputs(&mut u, &changed);
+        drop(guard);
+        assert_eq!(
+            solver.prev_zone_temps_c.get(&zone).copied(),
+            Some(changed.zones[0].temperature_c),
+            "with DEBUG enabled the lag map must record the committed zone temperature"
+        );
+        assert!(
+            subscriber.count() > 0,
+            "with DEBUG enabled the changed zone temperature must emit the lag event"
         );
     }
 }
