@@ -61,6 +61,43 @@ def test_python_default_defaults_are_the_packaged_tree(tmp_path, monkeypatch):
     assert default_inputs["defaults_files_sha256"], "the defaults digest is recorded"
 
 
+@pytest.mark.parametrize("chained", [False, True], ids=["constructor", "chained"])
+def test_multiple_envelope_file_replacements_preserve_the_first_overlay(chained: bool):
+    """Two envelope CSV replacements must compose instead of the second
+    group reload discarding the first replacement."""
+    import hares
+
+    boundary_path = HARES_DEFAULTS / "envelope/Envelope Boundary Types.csv"
+    material_path = HARES_DEFAULTS / "envelope/Envelope Materials.csv"
+    original_layer = (
+        "Interior Wall,Standard,,,,GYPSUM BOARD REV,0.0127,0.16,801,,"
+        "0.07923,8.51861898,,837.4"
+    )
+    replacement_layer = original_layer.replace("8.51861898", "9.0")
+    material_text = material_path.read_text()
+    assert original_layer in material_text, "the interior face's material row exists"
+    files = {
+        "envelope/Envelope Boundary Types.csv": (
+            boundary_path.read_text() + "Interior Wall,Standard,,,,overlay,3.0\n"
+        ),
+        "envelope/Envelope Materials.csv": material_text.replace(
+            original_layer, replacement_layer, 1
+        ),
+    }
+    if chained:
+        defaults = hares.ParsedDefaults(str(HARES_DEFAULTS))
+        for path, content in files.items():
+            defaults = defaults.with_file(path, content)
+    else:
+        defaults = hares.ParsedDefaults(str(HARES_DEFAULTS), files=files)
+
+    model = _build_dwelling(defaults=defaults).resolved_model()
+
+    interior = next(b for b in model["boundaries"] if b["id"] == "interior_wall")
+    assert interior["lut"]["row"]["assembly_r_value_m2_k_w"] == 3.0
+    assert interior["layers"][-1]["c_j_m2k"] == 9000.0
+
+
 def test_an_explicit_defaults_path_overrides_the_packaged_tree(tmp_path):
     """An explicit path that does not exist is a construction error even
     though the packaged tree is available: the explicit path wins."""

@@ -522,6 +522,42 @@ impl EnvelopeLookup {
         })
     }
 
+    /// Replace only the construction rows, preserving replacements already
+    /// applied to the other envelope CSVs on this handle.
+    pub(crate) fn with_boundary_types_swap(
+        &self,
+        path: &Path,
+        swap: Option<(&Path, &str)>,
+    ) -> Result<Self, EnvelopeLutError> {
+        let mut replaced = self.clone();
+        replaced.boundary_types = Self::load_boundary_types(path, swap)?;
+        Ok(replaced)
+    }
+
+    /// Replace only the material rows, preserving replacements already
+    /// applied to the other envelope CSVs on this handle.
+    pub(crate) fn with_materials_swap(
+        &self,
+        path: &Path,
+        swap: Option<(&Path, &str)>,
+    ) -> Result<Self, EnvelopeLutError> {
+        let mut replaced = self.clone();
+        replaced.materials = Self::load_materials(path, swap)?;
+        Ok(replaced)
+    }
+
+    /// Replace only the boundary-name rows, preserving replacements already
+    /// applied to the other envelope CSVs on this handle.
+    pub(crate) fn with_boundaries_swap(
+        &self,
+        path: &Path,
+        swap: Option<(&Path, &str)>,
+    ) -> Result<Self, EnvelopeLutError> {
+        let mut replaced = self.clone();
+        replaced.boundary_names = Self::load_boundaries(path, swap)?;
+        Ok(replaced)
+    }
+
     /// Resolve a boundary name from the CSV-derived lookup table.
     ///
     /// When `Envelope Boundaries.csv` was loaded, this returns the boundary

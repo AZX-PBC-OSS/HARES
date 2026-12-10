@@ -25,6 +25,7 @@ const SIM_CONFIG_FIELD_KEYWORDS: &[&str] = &[
     "grid",
     "max_consecutive_step_failures",
     "warmup",
+    "strict_envelope_lut",
 ];
 
 /// Whether the keyword names a `SimulationConfig` field: the error names

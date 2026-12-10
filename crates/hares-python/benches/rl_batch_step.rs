@@ -95,6 +95,7 @@ impl BatchFleet {
                 "hour24",
                 "typical",
                 None,
+                false,
                 None,
             )?;
             let mut dwelling = PyDwelling::from_hpxml(

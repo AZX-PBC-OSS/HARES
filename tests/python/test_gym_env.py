@@ -285,8 +285,8 @@ def test_vec_env_bounds_a_deadband_by_each_dwelling_s_target_class():
     from hares._hares import MAX_HVAC_THERMOSTAT_BAND_C, MIN_THERMOSTAT_BAND_C
 
     dwellings = [_make_dwelling(seed=i) for i in range(2)]
-    # The fixture's construction notices (base.xml gives no ShieldingofHome,
-    # which takes OS-HPXML's default) are not a step's warnings.
+    # The fixture's construction notice (base.xml's Foundation Wall R9
+    # envelope LUT miss) is not a step's warning.
     for dwelling in dwellings:
         dwelling.take_warnings()
     env = VecDwellingGymEnv(

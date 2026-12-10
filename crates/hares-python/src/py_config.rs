@@ -475,6 +475,7 @@ impl PySimulationConfig {
         first_hour_interpolation = "hour24",
         weather_year = "typical",
         grid = None,
+        strict_envelope_lut = false,
         **unexpected
     ))]
     // PyO3 #[new] with kwargs maps 1:1 to Python kwargs; builder adds no value here.
@@ -500,6 +501,7 @@ impl PySimulationConfig {
         first_hour_interpolation: &str,
         weather_year: &str,
         grid: Option<PyGridServiceConfig>,
+        strict_envelope_lut: bool,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if let Some(unexpected) = unexpected {
@@ -587,7 +589,7 @@ impl PySimulationConfig {
             first_hour_interpolation: first_hour,
             weather_year,
             grid: grid.map(|g| g.0).unwrap_or_default(),
-            strict_envelope_lut: false,
+            strict_envelope_lut,
         };
         inner
             .validate()
@@ -860,6 +862,19 @@ impl PySimulationConfig {
         self.assign(move |cfg| cfg.grid = grid)
     }
 
+    /// Whether an envelope construction-table (LUT) lookup that cannot
+    /// select a construction fails the build instead of relaxing to a
+    /// fallback with a structured warning (default: `false`).
+    #[getter]
+    pub fn strict_envelope_lut(&self) -> bool {
+        self.0.strict_envelope_lut
+    }
+
+    #[setter]
+    pub fn set_strict_envelope_lut(&mut self, value: bool) -> PyResult<()> {
+        self.assign(|cfg| cfg.strict_envelope_lut = value)
+    }
+
     #[getter]
     pub fn max_consecutive_step_failures(&self) -> u32 {
         self.0.max_consecutive_step_failures
@@ -883,12 +898,14 @@ impl PySimulationConfig {
 
     pub fn __repr__(&self) -> String {
         format!(
-            "SimulationConfig(start_time='{}', duration={}, time_res={}, reports={}, master_seed={})",
+            "SimulationConfig(start_time='{}', duration={}, time_res={}, reports={}, \
+             master_seed={}, strict_envelope_lut={})",
             self.0.start_time.to_rfc3339(),
             self.0.duration.num_seconds(),
             self.0.time_res.num_seconds(),
             self.0.reports.len(),
             self.0.master_seed,
+            self.0.strict_envelope_lut,
         )
     }
 }
@@ -1217,6 +1234,7 @@ mod tests {
             "hour24",
             "typical",
             None,
+            false,
             None,
         )?;
         Ok(cfg.0)
@@ -1286,6 +1304,7 @@ mod tests {
                     "hour24",
                     "typical",
                     None,
+                    false,
                     Some(&dict),
                 )
                 .expect_err("a removed keyword is an error");
@@ -1322,6 +1341,7 @@ mod tests {
                 "hour24",
                 "typical",
                 None,
+                false,
                 Some(&dict),
             )
             .expect_err("an unknown keyword is an error");
@@ -1360,6 +1380,7 @@ mod tests {
                 "hour24",
                 "typical",
                 None,
+                false,
                 Some(&dict),
             )
             .expect_err("duration_s is a removed keyword");

@@ -906,6 +906,7 @@ mod tests {
             "hour24",
             "typical",
             None,
+            false,
             None,
         )
         .expect("the sim config builds");

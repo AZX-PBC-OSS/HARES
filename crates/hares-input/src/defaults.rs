@@ -947,8 +947,9 @@ impl DefaultsStore {
         Ok(())
     }
 
-    /// The envelope LUT re-parsed with one replaced CSV: a load failure is
-    /// the base load's own error, never a warning plus a degraded store.
+    /// The envelope LUT with one replaced CSV. Replacing only that CSV's
+    /// parsed map preserves earlier replacements of the group's other files.
+    /// A parse failure returns its typed error rather than degrading the store.
     fn reload_envelope_lut(
         &mut self,
         display: &Path,
@@ -958,9 +959,17 @@ impl DefaultsStore {
             .parent()
             .expect("the file has a parent")
             .to_path_buf();
-        Ok(crate::envelope_lut::EnvelopeLookup::load_with_swap(
-            &dir, swap,
-        )?)
+        let Some(lut) = self.envelope_lut.as_ref() else {
+            return Ok(crate::envelope_lut::EnvelopeLookup::load_with_swap(
+                &dir, swap,
+            )?);
+        };
+        Ok(match display.file_name().and_then(|name| name.to_str()) {
+            Some("Envelope Boundary Types.csv") => lut.with_boundary_types_swap(display, swap)?,
+            Some("Envelope Materials.csv") => lut.with_materials_swap(display, swap)?,
+            Some("Envelope Boundaries.csv") => lut.with_boundaries_swap(display, swap)?,
+            _ => crate::envelope_lut::EnvelopeLookup::load_with_swap(&dir, swap)?,
+        })
     }
 
     /// Look up ZIP parameters by equipment type name.
