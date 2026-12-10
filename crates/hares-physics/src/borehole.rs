@@ -360,16 +360,18 @@ fn grout_resistance_per_unit_length(config: &BoreholeConfig) -> f64 {
 
 /// Exponential integral E₁(x) = ∫_x^∞ e^{-t} / t dt  for x > 0.
 ///
-/// Computed via a rational approximation valid for all positive x.
+/// Computed piecewise: a convergent series for x ≤ 1 and a rational fit
+/// for x > 1.
 ///
 /// For x ≤ 1: series expansion
 ///   E₁(x) = -γ - ln(x) - Σ_{k=1}^∞ (-x)^k / (k · k!)
 ///
-/// For x > 1: continued-fraction approximation
-///   E₁(x) = e^{-x} · (a₀ + a₁·x + a₂·x² + a₃·x³ + x⁴) /
-///                    (b₀ + b₁·x + b₂·x² + b₃·x³ + x⁴)
+/// For x > 1: rational approximation in Horner form
+///   x·eˣ·E₁(x) = (x⁴ + a₁x³ + a₂x² + a₃x + a₄) /
+///                (x⁴ + b₁x³ + b₂x² + b₃x + b₄) + ε(x)
 ///
-/// Approximation error < 2×10⁻⁷ (Abramowitz & Stegun 1964, § 5.1).
+/// The x > 1 rational fit has |ε(x)| < 2×10⁻⁸ (Abramowitz & Stegun 1964,
+/// Eq. 5.1.56); the series branch converges to near machine precision.
 fn exp_int_e1(x: f64) -> f64 {
     if x <= 0.0 {
         return f64::INFINITY;
@@ -394,18 +396,20 @@ fn exp_int_e1(x: f64) -> f64 {
         }
         e1
     } else {
-        // Abramowitz & Stegun 1964, Eq. 5.1.56: rational approximation for x ≥ 1
-        // E₁(x) = x⁴ + a₁·x³ + a₂·x² + a₃·x + a₄ / (x⁴ + b₁·x³ + b₂·x² + b₃·x + b₄)
-        // times (e^{-x} / x)
-        // Actually using the simplified form from 5.1.56:
-        // x e^x E₁(x) = (x² + a₁·x + a₂) / (x² + b₁·x + b₂) + ε(x)
-        let a0 = 2.334_733;
-        let a1 = 0.250_621;
-        let b0 = 3.330_657;
-        let b1 = 1.681_534;
-        let numer = x * x + a1 * x + a0;
-        let denom = x * x + b1 * x + b0;
-        libm::exp(-x) * numer / (x * denom)
+        // e^{-x} underflows to 0 for huge finite x and +inf; E₁ is then zero
+        // at double precision, so return before the polynomials, which would
+        // otherwise overflow to inf and make the ratio NaN.
+        let exp_neg_x = libm::exp(-x);
+        if exp_neg_x == 0.0 {
+            return 0.0;
+        }
+        // Abramowitz & Stegun 1964, Eq. 5.1.56 (4/4), verbatim coefficients:
+        // x e^x E₁(x) = N(x)/D(x) + ε(x), |ε(x)| < 2e-8
+        let numer = (((x + 8.573_328_740_1) * x + 18.059_016_973_0) * x + 8.634_760_892_5) * x
+            + 0.267_773_734_3;
+        let denom = (((x + 9.573_322_345_4) * x + 25.632_956_148_6) * x + 21.099_653_082_7) * x
+            + 3.958_496_922_8;
+        exp_neg_x * numer / (x * denom)
     }
 }
 
@@ -649,53 +653,117 @@ mod tests {
 
     // --- E₁ function accuracy ---
 
-    /// E₁(0.1) ≈ 1.822923958... (from Abramowitz & Stegun table)
+    /// Reference values for E₁ computed with mpmath at 50 decimal digits,
+    /// rounded to the nearest f64. The literals round-trip exactly.
+    const E1_REFERENCE_POINTS: &[(f64, f64)] = &[
+        (0.1, 1.822_923_958_419_390_6),
+        (0.5, 0.559_773_594_776_160_8),
+        (1.0 - 1e-12, 0.219_383_934_395_888_16),
+        (1.0, 0.219_383_934_395_520_29),
+        (1.0 + 1e-12, 0.219_383_934_395_152_36),
+        (2.0, 0.048_900_510_708_061_12),
+        (5.0, 0.001_148_295_591_275_325_7),
+        (10.0, 4.156_968_929_685_325e-6),
+        (20.0, 9.835_525_290_649_882e-11),
+        (100.0, 3.683_597_761_682_032e-46),
+        (700.0, 1.406_518_766_234_033e-307),
+        (710.0, 6.295_773_636_739_05e-312),
+        (720.0, 2.818_633_44e-316),
+        (738.0, 5e-324),
+        (750.0, 0.0), // e^{-750} underflows: true value < 1e-325
+    ];
+
+    /// Tolerance for the x > 1 branch: the A&S Eq. 5.1.56 fitted error bound
+    /// scaled by e^{-x}/x, plus the declared representation and rounding slack.
+    fn e1_oracle_tolerance(x: f64, actual: f64, reference: f64) -> f64 {
+        2e-8 * libm::exp(-x) / x + 64.0 * f64::EPSILON * actual.abs().max(reference.abs())
+    }
+
+    /// E₁ matches a 50-digit reference oracle at small-x series points.
     #[test]
-    fn e1_small_argument_accuracy() {
-        let val = exp_int_e1(0.1);
-        let expected = 1.822_923_958;
+    fn e1_matches_reference_on_series_branch() {
+        for &(x, reference) in E1_REFERENCE_POINTS.iter().filter(|&&(x, _)| x <= 1.0) {
+            let val = exp_int_e1(x);
+            // The 20-term series converges to near machine precision.
+            assert!(
+                (val - reference).abs() <= 4.0 * f64::EPSILON * reference.abs(),
+                "E₁({x}) = {val}, reference {reference}"
+            );
+        }
+    }
+
+    /// E₁ matches a 50-digit reference oracle at rational-fit points,
+    /// including huge x where e^{-x} underflows and both agree on 0.0.
+    #[test]
+    fn e1_matches_reference_on_rational_fit_branch() {
+        for &(x, reference) in E1_REFERENCE_POINTS.iter().filter(|&&(x, _)| x > 1.0) {
+            let val = exp_int_e1(x);
+            assert!(
+                (val - reference).abs() <= e1_oracle_tolerance(x, val, reference),
+                "E₁({x}) = {val}, reference {reference}"
+            );
+        }
+    }
+
+    /// E₁ is continuous across the x = 1 seam between the series and the
+    /// rational fit.
+    #[test]
+    fn e1_is_continuous_across_the_seam_at_one() {
+        let below = exp_int_e1(1.0 - 1e-12);
+        let at = exp_int_e1(1.0);
+        let above = exp_int_e1(1.0 + 1e-12);
+        // dE₁/dx = -e^{-x}/x, so over ±1e-12 the true change is ~3.7e-13;
+        // 1e-11 leaves float slack while still catching any seam jump.
+        let max_step = 1e-11;
         assert!(
-            (val - expected).abs() < 1e-6,
-            "E₁(0.1) should be ~{expected}, got {val}"
+            below > at && at > above,
+            "E₁ must decrease monotonically through x = 1: below={below}, at={at}, above={above}"
+        );
+        assert!(
+            (below - at).abs() <= max_step && (at - above).abs() <= max_step,
+            "E₁ must be continuous at x = 1: below={below}, at={at}, above={above}"
         );
     }
 
-    /// E₁(1.0) ≈ 0.219383934... (from Abramowitz & Stegun table)
+    /// E₁ returns 0.0 for +inf and huge finite x (where e^{-x} underflows)
+    /// instead of a NaN from an inf/inf polynomial ratio.
     #[test]
-    fn e1_unity_accuracy() {
-        let val = exp_int_e1(1.0);
-        let expected = 0.219_383_934;
-        assert!(
-            (val - expected).abs() < 1e-6,
-            "E₁(1.0) should be ~{expected}, got {val}"
-        );
+    fn e1_underflows_to_zero_for_huge_arguments() {
+        assert_eq!(exp_int_e1(f64::INFINITY), 0.0);
+        assert_eq!(exp_int_e1(1e308), 0.0);
+        assert_eq!(exp_int_e1(1e4), 0.0);
     }
 
-    /// E₁(5.0) ≈ 0.001148295... (from Abramowitz & Stegun table).
-    /// Our rational approximation gives ~0.001049, within engineering tolerance.
+    /// E₁ is +inf for x <= 0 and NaN for NaN input.
     #[test]
-    fn e1_large_argument_decays_quickly() {
-        let val = exp_int_e1(5.0);
-        // A&S 1964 Table 5.1 gives E₁(5) ≈ 0.001148295.
-        // The Abramowitz & Stegun §5.1.56 rational approximation over x ∈ [1, ∞)
-        // has |ε(x)| < 2×10⁻⁷, but the specific fitted coefficients used here
-        // give ~0.001049 at x=5 — a 9% relative error that is acceptable for
-        // the thermal model (where E₁ appears inside the g-function logarithm,
-        // and borehole temperatures are insensitive to sub-1% absolute error).
-        assert!(
-            val > 0.0005 && val < 0.002,
-            "E₁(5.0) should decay near zero, got {val}"
-        );
+    fn e1_extreme_domain_inputs() {
+        assert_eq!(exp_int_e1(0.0), f64::INFINITY);
+        assert_eq!(exp_int_e1(-1.0), f64::INFINITY);
+        assert!(exp_int_e1(f64::NAN).is_nan());
     }
 
-    /// E₁ is strictly decreasing for x > 0.
+    /// E₁ decreases strictly across densely log-spaced positive x until
+    /// e^{-x} underflows to 0.0, after which it stays at 0.0.
     #[test]
-    fn e1_monotonic_decreasing() {
-        let v05 = exp_int_e1(0.5);
-        let v10 = exp_int_e1(1.0);
-        let v20 = exp_int_e1(2.0);
-        assert!(v05 > v10, "E₁ must decrease: E₁(0.5) > E₁(1.0)");
-        assert!(v10 > v20, "E₁ must decrease: E₁(1.0) > E₁(2.0)");
+    fn e1_strictly_decreasing_across_log_spaced_domain() {
+        let n = 4_000;
+        let mut prev = exp_int_e1(1e-6);
+        assert!(prev > 0.0);
+        for k in 1..=n {
+            let x = 1e-6 * 1e10_f64.powf(k as f64 / n as f64);
+            let val = exp_int_e1(x);
+            assert!(val >= 0.0, "E₁({x}) = {val} must be non-negative");
+            if prev > 0.0 {
+                assert!(val < prev, "E₁ must decrease: E₁({x}) = {val} after {prev}");
+            } else {
+                assert!(
+                    val <= prev,
+                    "E₁ must be non-increasing after underflow: E₁({x}) = {val} after {prev}"
+                );
+            }
+            prev = val;
+        }
+        assert_eq!(prev, 0.0, "E₁ must reach the underflow plateau by x = 1e4");
     }
 
     // --- g-function ---
