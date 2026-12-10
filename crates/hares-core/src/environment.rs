@@ -41,11 +41,11 @@ use crate::ambient_air::{MoistAir, scheduled_space_air};
 /// (the humidity ratio, wet bulb, enthalpy, day of year, solar position and
 /// mains temperature that depend only on the weather and the time grid):
 /// [`hares_input::forcing::FORCING_COMPUTATIONS`], re-exported where the
-/// forcing tests read it. One increment per forcing table built (a
-/// parsed-weather handle resolves one table per grid key), or per step on
-/// the per-step path [`FORCE_PER_STEP_FORCING`] selects. Dwellings over
-/// one handle and time grid move it by one construction in total, not one
-/// step each.
+/// forcing tests read it. One increment per successful forcing-table build
+/// (a retained table serves every dwelling on its grid), or per step on the
+/// per-step path [`FORCE_PER_STEP_FORCING`] selects. Dwellings over one
+/// handle and time grid move it by one construction in total while the table
+/// remains live, not one step each.
 pub use hares_input::forcing::FORCING_COMPUTATIONS;
 
 /// The surface-independent forcing's accumulated computation time,
@@ -1021,8 +1021,8 @@ impl EnvironmentManager {
     }
 
     /// The blueprint build's constructor: the weather and schedule already
-    /// resampled to the blueprint's step (shared parses, one resample per
-    /// unique input), the resolved site location the manager's own
+    /// resampled to the blueprint's step (shared parses and the handle's
+    /// bounded resample cache), the resolved site location the manager's own
     /// metadata copy carries (the shared series are never mutated). The
     /// schedule is the build's own copy, cloned from the blueprint's
     /// shared series: the copy shares every column and the timestamps by
@@ -1045,9 +1045,9 @@ impl EnvironmentManager {
         if step_secs == 0 {
             return Err(EnvironmentManagerError::ZeroTimeResolution);
         }
-        // The resampled series is the handle's cached one (one resample
-        // per unique grid), and the forcing table resolves on the
-        // handle's map, shared with every construction from the handle.
+        // The resampled series comes from the handle's bounded cache, and
+        // the forcing table resolves on the handle's cache, shared with every
+        // construction from the handle.
         let file = weather_handle.series();
         let weather = weather_handle.resampled(
             step_secs,

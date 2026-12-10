@@ -393,6 +393,46 @@ def test_reports_access_shares_rechunk_cache() -> None:
     ], "the row bits are identical across accesses"
 
 
+def test_rechunk_caches_are_isolated_per_report() -> None:
+    """One run's reports have independent rechunk caches. Populating the
+    summary report's cache must not serve its schema or rows for the detail
+    report, and the detail report's later accesses still share its own
+    buffers."""
+    import pyarrow as pa
+
+    from hares import Destination, ReportSpec, Selection, SimulationConfig
+
+    result = build(
+        SimulationConfig(
+            start_time="2023-01-01T00:00:00-07:00",
+            duration=86400,
+            time_res=900,
+            output_chunk_size=40,
+            reports=[
+                ReportSpec("summary", Selection.verbosity(0), Destination.memory()),
+                ReportSpec("detail", Selection.verbosity(2), Destination.memory()),
+            ],
+        )
+    ).simulate()
+
+    def read_report(index: int, rechunk: bool = True) -> Any:
+        return pa.RecordBatchReader.from_stream(
+            result.reports[index].arrow(rechunk)
+        ).read_all()
+
+    expected_detail = read_report(1, rechunk=False)
+    read_report(0)
+    detail = read_report(1)
+    repeated_detail = read_report(1)
+
+    assert detail.equals(expected_detail), (
+        "the detail report must not reuse the summary report's cached batch"
+    )
+    assert arrow_buffer_addresses_and_bytes(detail) == arrow_buffer_addresses_and_bytes(
+        repeated_detail
+    ), "separate accesses must share the detail report's own rechunked buffers"
+
+
 def test_file_report_export_raises_naming_destination(tmp_path) -> None:
     """arrow() and table() on a file report raise HaresSimulationError
     naming the report and its destination (the file's path), never an

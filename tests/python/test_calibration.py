@@ -775,6 +775,32 @@ class TestGeneratedSchedule:
             .equals(ipc_frame(solo_second).drop("period"))
         ), "a later period's rows must be its own span's schedule"
 
+    def test_periods_regenerate_distinct_durations_at_the_same_start(self):
+        """Duration is part of a generated schedule's span, independently
+        of its start. Two periods beginning together but running for three
+        and nine hours must produce their own row counts and values; the
+        nine-hour period also extends beyond the source's six-hour span."""
+        source = make_source(schedule=None, config=cal_config(schedule_diversity="off"))
+        periods = [(START, 3 * 3600), (START, 9 * 3600)]
+
+        both = evaluate(source, periods=periods, seed=42)
+        frame = ipc_frame(both)
+        metadata = json.loads(schema_metadata(both)["hares:periods"])
+        assert [period["duration_s"] for period in metadata] == [3 * 3600, 9 * 3600]
+        assert [period["steps"] for period in metadata] == [12, 36]
+
+        for index, (start, duration) in enumerate(periods):
+            native = make_source(
+                schedule=None,
+                config=cal_config(duration=duration, schedule_diversity="off"),
+            )
+            solo = evaluate(native, periods=[(start, duration)], seed=42)
+            assert (
+                frame.filter(pl.col("period") == index)
+                .drop("period")
+                .equals(ipc_frame(solo).drop("period"))
+            ), f"period {index} must match a source native to its own duration"
+
 
 class TestScheduleDiversity:
     """The generated schedule's behavioral diversity layer rides the reuse

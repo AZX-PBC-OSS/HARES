@@ -340,8 +340,8 @@ impl ParsedHpxml {
 /// One weather file, parsed once and shared by reference; each target
 /// step's resampled series is cached on the handle, so blueprints on a
 /// retained grid share one copy, and so is the surface-independent
-/// forcing: one [`ForcingTable`] per time grid,
-/// resolved once per grid key and cached on the handle. The handle is the
+/// forcing: a [`ForcingTable`] is built on demand per time grid and cached
+/// on the handle, with bounded strong retention. The handle is the
 /// weather content's identity, so the tables live and die with it: a
 /// dropped handle drops its tables, and a re-parse of a changed file is a
 /// new handle with its own. The forcing cache is bounded and single-flight:
