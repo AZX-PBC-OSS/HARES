@@ -666,7 +666,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `2.46` for `bldg0000004`), a `Refrigerator`/`Freezer` applies its
   multiplier once rather than squared, and the non-scheduled appliances
   (`ClothesDryer`, `CookingRange`, `Microwave`) apply `UsageMultiplier` on
-  their explicit-energy paths too. `WaterFixturesUsageMultiplier` is now read
+  their explicit-energy paths too. The current `Pumps/Pump` HPXML spelling is
+  also resolved for pool and hot-tub pumps, so previously omitted pump loads
+  now appear. `WaterFixturesUsageMultiplier` is now read
   from its standard `Systems/WaterHeating/extension` parent, so the declared
   hot-water multipliers also reach the draw (`1.1` for `bldg0000002` and
   `bldg0000004`, `1.7` for `bldg0176227`, and `0.7`/`1.0`/`1.2` across the

@@ -1672,43 +1672,12 @@ fn parse_simulation_config(
 }
 
 fn read_parquet_columns(path: &Path) -> Result<BTreeMap<String, Vec<f64>>, String> {
-    let file = fs::File::open(path)
-        .map_err(|err| format!("unable to open parquet '{}': {err}", path.display()))?;
-    let mut reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|err| format!("unable to build parquet reader '{}': {err}", path.display()))?
-        .build()
-        .map_err(|err| format!("unable to read parquet '{}': {err}", path.display()))?;
-
-    let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for next_batch in &mut reader {
-        let batch = next_batch.map_err(|err| {
-            format!(
-                "unable to consume parquet batch '{}': {err}",
-                path.display()
-            )
-        })?;
-
-        let schema = batch.schema();
-        for (idx, field) in schema.fields().iter().enumerate() {
-            if field.name() == "Time" {
-                continue;
-            }
-
-            let Some(float_array) = batch.column(idx).as_any().downcast_ref::<Float64Array>()
-            else {
-                continue;
-            };
-
-            let values = columns.entry(field.name().to_string()).or_default();
-            for row in 0..float_array.len() {
-                if float_array.is_valid(row) {
-                    values.push(float_array.value(row));
-                }
-            }
-        }
-    }
-
-    Ok(columns)
+    // The corpus comparison historically drops null cells; the row-aligned
+    // reader owns the Parquet traversal shared with the per-equipment checks.
+    Ok(read_parquet_option_columns(path)?
+        .into_iter()
+        .map(|(name, values)| (name, values.into_iter().flatten().collect()))
+        .collect())
 }
 
 fn compare_metrics(

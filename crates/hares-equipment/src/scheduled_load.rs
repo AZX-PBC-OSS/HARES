@@ -3439,15 +3439,12 @@ mod tests {
 
     #[test]
     fn nan_schedule_value_must_not_degrade_to_silent_zero_draw() {
-        // A NaN schedule value is concretely reachable: the CSV loader
-        // (`hares-input/src/schedule.rs`) parses with `str::parse::<f64>()`,
-        // which accepts "nan", with no is_nan/is_finite check at that
-        // boundary. At the consumption site below, `raw_schedule_w > 0.0`
-        // is false for NaN, so corrupted data silently becomes "no load" —
-        // the dwelling under-reports consumption with no signal to the
-        // caller, the same failure class the premise-ZIP NaN guard was
-        // added to eliminate. The honest degradation is an error or an
-        // explicit signal, not 0.0 kW indistinguishable from a real zero.
+        // A caller can construct a constant source containing NaN directly.
+        // Without the source's finiteness guard, `raw_schedule_w > 0.0` is
+        // false for NaN, so corrupted data silently becomes "no load": the
+        // dwelling under-reports consumption with no signal to the caller.
+        // The honest degradation is an error, not 0.0 kW indistinguishable
+        // from a real zero.
         let config = config_with_schedule("s", "Lighting", &[f64::NAN]);
         let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
         let env = base_env();

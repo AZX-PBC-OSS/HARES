@@ -1632,10 +1632,9 @@ mod tests {
 
     #[test]
     fn nan_schedule_data_must_not_degrade_to_a_silently_skewed_mean() {
-        // A schedule column containing NaN (reachable: the CSV loader parses
-        // with `str::parse::<f64>()`, which accepts "nan") must not be
-        // averaged as if the NaN timesteps were zero draw — that publishes a
-        // plausible but wrong premise weight with no signal to the caller.
+        // A hand-built schedule column containing NaN must not be averaged
+        // as if the NaN timesteps were zero draw: that publishes a plausible
+        // but wrong premise weight with no signal to the caller.
         // The honest degradation is `None` (expected draw not computable):
         // the equipment is then rostered with `mean_power_w: None`, which
         // is distinguishable from a real weight.
@@ -1658,8 +1657,7 @@ mod tests {
 
     #[test]
     fn infinite_schedule_data_is_also_not_a_computable_mean() {
-        // "inf" parses through the CSV loader exactly like "nan"; the
-        // non-finite guard must reject it the same way.
+        // Infinity must be rejected just like NaN.
         for bad in [f64::INFINITY, f64::NEG_INFINITY] {
             let schedule = ScheduleTimeSeries {
                 timestamps: Arc::new(Vec::new()),
@@ -1721,18 +1719,11 @@ mod tests {
 
     #[test]
     fn non_finite_coefficients_are_never_published_as_an_aggregate() {
-        // The aggregation guards its weights against NaN (the
-        // `total_weight.partial_cmp` arm) but not its coefficients: a
-        // governing load with a NaN coefficient (reachable — the defaults
-        // TOML sidecar parses `nan` and `validate_zip_sums`'s
-        // comparison-based checks pass NaN) yields a finite, positive
-        // total_weight, so the weight guard does not trip and the
-        // published aggregate carries NaN where numbers belong — a
-        // normal-looking dict (roster, weights, `real_power_zip_applies`)
-        // wrapping garbage, the exact "silently aggregating garbage
-        // coefficients" hazard the weight guard's comment names. A
-        // published `Some` must be all-finite; refusing (None) is the
-        // honest alternative.
+        // A hand-built equipment implementation can bypass init-time ZIP
+        // validation and publish a NaN coefficient. The aggregate must not
+        // wrap that garbage in a normal-looking roster and coefficient set:
+        // a published `Some` must be all-finite, with the corrupt load's
+        // weight absent rather than silently ignored.
         let lighting = hares_physics::zip::zip_defaults_for_class("Lighting").expect("row");
         let corrupt = hares_physics::zip::ZipLoad {
             zp: f64::NAN,
