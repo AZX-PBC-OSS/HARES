@@ -198,6 +198,7 @@ pub fn build_dwelling_config(
                 first_hour_interpolation: hares_input::FirstHour::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             bldg_id,

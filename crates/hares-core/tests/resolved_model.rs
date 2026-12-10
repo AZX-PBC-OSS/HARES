@@ -7,10 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, TimeZone};
-use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_core::{Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource};
 use hares_input::{
-    DefaultsSource, InputSource, SetpointSource, SimulationConfig, SiteLocationOverride,
-    WeatherInput,
+    DefaultsSource, InputSource, RowSelection, SetpointSource, SimulationConfig,
+    SiteLocationOverride, WeatherInput,
 };
 
 #[path = "../../../tests/support/denver_offset.rs"]
@@ -62,6 +62,7 @@ fn config(hpxml: &Path) -> DwellingConfig {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             1,
@@ -1923,4 +1924,237 @@ fn partition_wall_mass_derives_materials_from_defaults_store() {
          DefaultsStore:\n{}",
         failures.join("\n")
     );
+}
+
+// ===========================================================================
+// Envelope LUT provenance through the real dwelling and blueprint
+// ===========================================================================
+
+/// The LUT provenance the read-back attaches: a LUT-backed opaque boundary
+/// carries its selected row's provenance, while a window and a slab carry
+/// none. The blueprint's `validate()` returns the same read-back.
+#[test]
+fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
+    let cfg = config(&fixture("base.xml"));
+    let dwelling = Dwelling::from_config(cfg.clone()).expect("the base dwelling builds");
+    let model = dwelling.resolved_model();
+    let boundary = |id: &str| {
+        model
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == id)
+            .unwrap_or_else(|| panic!("'{id}' is in the read-back"))
+    };
+    let foundation = boundary("FoundationWall1");
+    let lut = foundation
+        .lut
+        .as_ref()
+        .expect("the foundation wall takes a LUT row");
+    assert_eq!(lut.row.boundary_name, "Foundation Wall");
+    assert!(
+        lut.row.csv_line > 0,
+        "the selected row records its CSV line"
+    );
+    assert!(
+        boundary("Window1").lut.is_none(),
+        "a window bypasses the LUT"
+    );
+    assert!(
+        boundary("Slab1").lut.is_none(),
+        "a slab takes the F-factor path"
+    );
+
+    let blueprint = DwellingBlueprint::from_config(cfg).expect("the blueprint builds");
+    let validated = blueprint.validate().expect("the blueprint validates");
+    assert_eq!(
+        &validated, model,
+        "the blueprint read-back equals the dwelling's"
+    );
+    let foundation = validated
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "FoundationWall1")
+        .expect("FoundationWall1 is in the blueprint read-back");
+    assert!(
+        foundation.lut.is_some(),
+        "the blueprint read-back carries the LUT provenance too"
+    );
+}
+
+/// The simulation setting reaches the production assembly path: the default
+/// keeps the real fixture's relaxed foundation-wall row and reports it, while
+/// strict mode rejects the same input with the boundary and filter named.
+#[test]
+fn strict_envelope_lut_config_controls_real_dwelling_assembly() {
+    let relaxed = Dwelling::from_config(config(&fixture("base.xml")))
+        .expect("the default policy accepts the relaxed fixture");
+    assert!(
+        relaxed.resolved_model().warnings.iter().any(|warning| {
+            warning.source.as_ref() == "envelope"
+                && warning.message.starts_with("envelope_lut.unmatched_filter")
+                && warning.message.contains("FoundationWall1")
+                && warning.message.contains("R9")
+        }),
+        "the relaxed construction warning reaches the resolved model"
+    );
+
+    let mut strict = config(&fixture("base.xml"));
+    strict.settings.sim_config.strict_envelope_lut = true;
+    let error = match Dwelling::from_config(strict) {
+        Err(error) => error,
+        Ok(_) => panic!("strict mode must reject the unmatched foundation-wall filter"),
+    };
+    let message = error.to_string();
+    for needle in ["FoundationWall1", "R9", "available values"] {
+        assert!(
+            message.contains(needle),
+            "the strict assembly error must name {needle}: {message}"
+        );
+    }
+}
+
+/// A boundary whose resistance comes from explicit material layers carries no
+/// LUT provenance: the LUT path is skipped entirely.
+#[test]
+fn explicit_material_layer_boundaries_carry_no_lut_provenance() {
+    let xml = furnace_without_heating_capacity_hpxml().replace(
+        "<AssemblyEffectiveRValue>13.0</AssemblyEffectiveRValue>",
+        "<Layer><Thickness units=\"m\">0.09</Thickness>\
+         <Conductivity units=\"W/m-K\">0.05</Conductivity>\
+         <Density units=\"kg/m3\">500.0</Density>\
+         <SpecificHeat units=\"J/kg-K\">900.0</SpecificHeat></Layer>",
+    );
+    let (_dir, hpxml_path) = write_hpxml(&xml);
+    let dwelling =
+        Dwelling::from_config(config(&hpxml_path)).expect("the explicit-layer dwelling builds");
+    let model = dwelling.resolved_model();
+    let material = model
+        .boundaries
+        .iter()
+        .filter(|boundary| boundary.r_source == RValueSource::MaterialLayers)
+        .collect::<Vec<_>>();
+    assert!(
+        !material.is_empty(),
+        "the synthetic wall declares explicit material layers"
+    );
+    for boundary in material {
+        assert!(
+            boundary.lut.is_none(),
+            "boundary '{}' declares explicit layers and must not carry LUT provenance",
+            boundary.id
+        );
+    }
+}
+
+/// Mirror `dir` under `into` with per-file symlinks, so a test can replace
+/// one file without copying the (large) defaults tree.
+fn symlink_tree(dir: &Path, into: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let source = entry.path();
+        let target = into.join(&name);
+        if source.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            symlink_tree(&source, &target)?;
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&source, &target)?;
+            #[cfg(not(unix))]
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// A defaults directory overlaying the shipped tree with a replacement for
+/// the `(Interior Wall, Standard)` row and its material block: an appended
+/// same-key row wins via `OverlayLastRow`, and the replaced layers change the
+/// assembled RC.
+fn overlaid_interior_wall_defaults() -> (tempfile::TempDir, PathBuf) {
+    let repo = project_root().join("python/hares/defaults");
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    symlink_tree(&repo, temp.path()).expect("the defaults tree mirrors");
+
+    let boundary_types_path = temp.path().join("envelope/Envelope Boundary Types.csv");
+    std::fs::remove_file(&boundary_types_path).expect("remove the boundary types symlink");
+    let mut boundary_types =
+        std::fs::read_to_string(repo.join("envelope/Envelope Boundary Types.csv"))
+            .expect("the boundary types CSV reads");
+    boundary_types.push_str("Interior Wall,Standard,,,,overlay,3.0\n");
+    std::fs::write(&boundary_types_path, boundary_types).expect("write the boundary types CSV");
+
+    let materials_path = temp.path().join("envelope/Envelope Materials.csv");
+    std::fs::remove_file(&materials_path).expect("remove the materials symlink");
+    let materials = std::fs::read_to_string(repo.join("envelope/Envelope Materials.csv"))
+        .expect("the materials CSV reads");
+    let overlaid: String = materials
+        .lines()
+        .filter(|line| !line.starts_with("Interior Wall,Standard,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let overlaid = format!(
+        "{overlaid}\n\
+         Interior Wall,Standard,,,,GYPSUM BOARD,0.0127,0.16,801,,0.15846,17.03723796,,837.4\n\
+         Interior Wall,Standard,,,,WALL STUD AND CAVITY,0.0889,0.391803,83.034,,0.4538,17.8884827,,1211.674\n\
+         Interior Wall,Standard,,,,GYPSUM BOARD REV,0.0127,0.16,801,,0.15846,17.03723796,,837.4\n"
+    );
+    std::fs::write(&materials_path, overlaid).expect("write the materials CSV");
+    let path = temp.path().to_path_buf();
+    (temp, path)
+}
+
+/// The interior wall's read-back layers as bit patterns, so a change is
+/// detected exactly.
+fn interior_wall_layers(model: &hares_core::ResolvedModel) -> Vec<(u64, u64)> {
+    let boundary = model
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "interior_wall")
+        .expect("interior_wall is in the read-back");
+    boundary
+        .layers
+        .iter()
+        .map(|layer| (layer.r_m2k_w.to_bits(), layer.c_j_m2k.to_bits()))
+        .collect()
+}
+
+/// A coherent overlay replacing an existing `(Boundary Name, Boundary Type)`
+/// row succeeds in both policies via `OverlayLastRow` and changes the
+/// assembled `ResolvedBoundary` RC layers.
+#[test]
+fn overlay_replacing_an_interior_wall_row_changes_the_resolved_layers_in_both_policies() {
+    let baseline = Dwelling::from_config(config(&fixture("base-bldgtype-multifamily.xml")))
+        .expect("the baseline multifamily dwelling builds");
+    let baseline_layers = interior_wall_layers(baseline.resolved_model());
+
+    let (_temp, defaults_dir) = overlaid_interior_wall_defaults();
+    for strict in [false, true] {
+        let mut cfg = config(&fixture("base-bldgtype-multifamily.xml"));
+        cfg.defaults = DefaultsSource::directory(defaults_dir.clone());
+        cfg.settings.sim_config.strict_envelope_lut = strict;
+        let dwelling = Dwelling::from_config(cfg)
+            .unwrap_or_else(|err| panic!("strict={strict}: the overlaid dwelling builds: {err}"));
+        let model = dwelling.resolved_model();
+        let boundary = model
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "interior_wall")
+            .expect("interior_wall is in the read-back");
+        let lut = boundary
+            .lut
+            .as_ref()
+            .expect("the overlay row carries provenance");
+        assert!(
+            matches!(lut.selection, RowSelection::OverlayLastRow { .. }),
+            "strict={strict}: the appended same-key row wins via OverlayLastRow, got {:?}",
+            lut.selection
+        );
+        assert_eq!(lut.row.assembly_r_value_m2_k_w, 3.0);
+        let overlaid_layers = interior_wall_layers(model);
+        assert_ne!(
+            overlaid_layers, baseline_layers,
+            "strict={strict}: the overlay must change the assembled RC layers"
+        );
+    }
 }

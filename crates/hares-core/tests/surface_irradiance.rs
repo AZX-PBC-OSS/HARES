@@ -77,6 +77,7 @@ fn sim_config(start_time: DateTime<chrono::FixedOffset>, days: i64) -> Simulatio
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
     }
 }
 

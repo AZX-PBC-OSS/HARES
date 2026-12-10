@@ -70,6 +70,7 @@ fn config_with_chunk(csv_path: &Path, config_chunk_size: usize) -> DwellingConfi
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             100,

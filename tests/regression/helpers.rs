@@ -18,6 +18,9 @@ use day_schedule_csv::day_schedule_csv;
 #[path = "../support/fixture_start.rs"]
 mod fixture_start;
 use fixture_start::fixture_start;
+#[path = "../support/lut_gap_defaults.rs"]
+mod lut_gap_defaults;
+use std::sync::OnceLock;
 
 fn csv_path(output_dir: &Path, bldg_id: i64) -> PathBuf {
     output_dir.join(format!("dwelling-{bldg_id}.csv"))
@@ -27,11 +30,22 @@ fn examples_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples")
 }
 
-/// The repo's defaults directory: equipment whose schedule source is missing
-/// (no schedule column, no HPXML fractions) resolves its default profile
-/// there instead of erroring.
+/// The repo's defaults directory with the two envelope construction-table
+/// gaps the corpus homes hit closed to the row the relaxed lookup selected
+/// before the table was typed (see `lut_gap_defaults`). The regression suites
+/// measure determinism and aggregation, not the construction table, so a
+/// mechanical home must not degrade on a construction warning. Equipment
+/// whose schedule source is missing (no schedule column, no HPXML fractions)
+/// resolves its default profile there instead of erring.
 fn repo_defaults_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults")
+    static OVERLAY: OnceLock<PathBuf> = OnceLock::new();
+    OVERLAY
+        .get_or_init(|| {
+            let repo =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+            lut_gap_defaults::closed_gap_defaults(&repo)
+        })
+        .clone()
 }
 
 pub fn ochre_hpxml_path() -> PathBuf {
@@ -124,6 +138,7 @@ pub fn build_beopt_dwelling_config(
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             bldg_id,
@@ -185,6 +200,7 @@ pub fn build_resstock_dwelling_config(
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             bldg_id,
@@ -346,6 +362,7 @@ pub fn build_dwelling_config(
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             bldg_id,

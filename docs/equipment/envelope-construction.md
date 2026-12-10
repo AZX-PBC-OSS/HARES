@@ -161,7 +161,24 @@ HPXML zone-pair adjacency maps to OCHRE boundary names:
 
 ### Fallback Behavior
 
-If LUT loading fails (CSV files missing), system logs a warning and falls back entirely to raw material layer computation. This is non-fatal.
+If LUT loading fails because a CSV is missing or malformed, loading the
+defaults tree fails with an error naming the CSV. It does not silently fall
+back to raw material-layer computation.
+
+The lookup itself is typed and policy-driven in `hares-input`:
+`EnvelopeLookup::lookup` returns
+`Result<EnvelopeLookupResult, EnvelopeLookupError>` and carries the selected
+row's `EnvelopeLutProvenance` (row identity, selection rule, and each supplied
+filter's outcome). `SimulationConfig::strict_envelope_lut` (default `false`)
+selects the policy: off, a lookup degradation relaxes to the legacy row
+selection or boundary fallback and records a structured `envelope` warning
+naming the HPXML boundary, the construction, the filter context and any
+selected CSV row; on, an unmatched filter, ambiguity, an unknown or unresolved
+name, or a minimal-R clamp that would discard matched filters fails the build
+naming the boundary. A missing material stack and a non-finite declared R-value
+fail closed in both modes.
+Fenestration (`Window`/`Skylight`) bypasses the table above name resolution,
+and the selected provenance reaches `ResolvedBoundary.lut`.
 
 ---
 
@@ -183,10 +200,14 @@ pub struct BoundaryInput {
 ```
 
 **Priority logic**:
-1. Attempt LUT lookup using boundary name + construction metadata + assembly R-value
-2. If LUT returns results: populate `precomputed_rc`, raw `material_layers` ignored during RC construction
-3. If LUT fails: use raw `material_layers` from HPXML
-4. If no material layers: use `fallback_r_m2_k_w` (assembly R or default 2.5 m2*K/W)
+1. Slabs, fenestration, and boundaries with explicit `material_layers` bypass
+   the LUT; explicit layers populate `material_layers` directly
+2. Other opaque boundaries attempt a LUT lookup using boundary name +
+   construction metadata + assembly R-value
+3. If the LUT returns a row: populate `precomputed_rc`
+4. Under the relaxed policy, a lookup miss uses `fallback_r_m2_k_w` (assembly
+   R, nominal-layer R, or default 2.5 m2*K/W); under the strict policy, it
+   fails assembly
 
 ---
 

@@ -504,6 +504,7 @@ fn dwelling_config_resstock(time_res_s: u64, days: u64) -> DwellingConfig {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             100,

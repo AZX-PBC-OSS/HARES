@@ -71,6 +71,7 @@ fn base_xml_config(month: u32, time_res_s: i64) -> DwellingConfig {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::default(),
+                strict_envelope_lut: false,
             },
             Some(serde_json::json!({
                 "Air Conditioner": {"setpoint": {"cooling_setpoint_c": 24.0}},

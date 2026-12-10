@@ -658,6 +658,28 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- The envelope construction table's fail-open lookups are typed and
+  auditable: a boundary whose construction, finish or insulation filter
+  matches no row, whose candidate set is ambiguous, whose declared R is at or
+  above the minimal-R sentinel, whose construction name is not in the table,
+  or whose construction name does not resolve now reports a structured
+  `envelope` warning in the run record instead of relaxing silently (the
+  default `strict_envelope_lut = false`). Under `strict_envelope_lut = true`,
+  an unmatched filter, ambiguity, an unknown or unresolved name, or a minimal-R
+  clamp that would discard matched filters fails the build naming the HPXML
+  boundary. The selected row's
+  provenance reaches `ResolvedBoundary.lut`; fenestration bypasses the table
+  entirely. Two fleet goldens re-captured: `fleet_mixed_offset`, whose
+  `bldg0176227` home now degrades on the `envelope_lut.unmatched_filter`
+  warning for its flat garage roof and so leaves the aggregate (the aggregate
+  loses that home's unique columns and its all-homes intersection widens 165
+  to 167 periods, while its per-home energy and peak power are bitwise
+  unchanged), and `fleet_same_offset_300s`, whose three homes switch from the
+  warning-carrying `bldg0176227` to the warning-free `bldg0000002` with the
+  same three weather files and weights, so the single-offset fleet keeps a
+  non-zero ok weight and still exercises multi-home aggregation. The other
+  ten manifests are bitwise identical in the default and DST comparisons.
+
 - Explicitly timestamped schedule CSVs (a `timestamp` or `time` column) now
   address their rows by the elapsed seconds from their first timestamp rather
   than from Jan 1, so a mid-year file reads its row 0 at the run's first

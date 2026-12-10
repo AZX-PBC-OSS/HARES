@@ -66,6 +66,7 @@ fn cz2a_config(
                 } else {
                     hares_input::Warmup::Disabled
                 },
+                strict_envelope_lut: false,
             },
             None,
             1,

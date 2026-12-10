@@ -2404,6 +2404,7 @@ fn resstock_sim_config(
         first_hour_interpolation: hares_input::FirstHour::default(),
         weather_year,
         warmup: hares_input::Warmup::default(),
+        strict_envelope_lut: false,
     }
 }
 
@@ -2652,6 +2653,10 @@ fn validate_fleet_building_zone(
 mod fixture_start;
 
 #[cfg(test)]
+#[path = "../../../tests/support/lut_gap_defaults.rs"]
+mod lut_gap_defaults;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::DateTime;
@@ -2666,7 +2671,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
     use std::thread;
     use std::time::{Duration as StdDuration, Instant};
 
@@ -2834,11 +2839,22 @@ mod tests {
             .join("../../tests/fixtures/hpxml/ochre_samples/base.xml")
     }
 
-    /// The repo's defaults directory: equipment whose schedule source is
-    /// missing (no schedule column, no HPXML fractions) resolves its default
-    /// profile there instead of erroring.
+    /// The repo's defaults directory with the two envelope construction-table
+    /// gaps the corpus homes hit closed to the row the relaxed lookup selected
+    /// before the table was typed (see `lut_gap_defaults`). These tests
+    /// exercise the fleet's fold and status mechanics, not the construction
+    /// table, so a mechanical home must not degrade on a construction warning.
+    /// Equipment whose schedule source is missing (no schedule column, no
+    /// HPXML fractions) resolves its default profile there instead of erring.
     fn repo_defaults_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults")
+        static OVERLAY: OnceLock<PathBuf> = OnceLock::new();
+        OVERLAY
+            .get_or_init(|| {
+                let repo =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+                lut_gap_defaults::closed_gap_defaults(&repo)
+            })
+            .clone()
     }
 
     fn simulation_config(csv_path: PathBuf) -> SimulationConfig {
@@ -2871,6 +2887,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
         }
     }
 
@@ -5251,7 +5268,10 @@ mod tests {
     /// One home of the same-offset golden fleet: three copies of the
     /// bldg0176227 building, one weather county each, all UTC-8, so the
     /// homes share one column set and differ in value. The weight rides
-    /// `with_sample_weights` after construction.
+    /// `with_sample_weights` after construction. The building is the one the
+    /// manifest carried before its corpus construction warning moved the
+    /// manifest to a warning-free home; these tests use the closed-gap defaults
+    /// overlay instead, so their assembled physics is unchanged.
     fn golden_fleet_config(bldg_id: i64, weather: &str) -> DwellingConfig {
         DwellingConfig {
             hpxml: InputSource::Path(resstock_fixture("bldg0176227/home.xml")),
@@ -5292,6 +5312,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::default(),
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -5300,7 +5321,7 @@ mod tests {
         }
     }
 
-    /// The golden fleet: the same-offset manifest's homes and weights.
+    /// The golden fleet: the same-offset manifest's shape and weights.
     fn golden_fleet() -> Fleet {
         Fleet::from_buildings(vec![
             golden_fleet_config(1, "G0600770_2018.csv"),
@@ -5662,6 +5683,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -6100,6 +6122,7 @@ mod tests {
                         first_hour_interpolation: hares_input::FirstHour::default(),
                         weather_year: hares_input::WeatherYear::default(),
                         warmup: hares_input::Warmup::Disabled,
+                        strict_envelope_lut: false,
                     },
                     None,
                     bldg_id,
@@ -6356,6 +6379,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -6417,6 +6441,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -6737,6 +6762,7 @@ mod tests {
                         first_hour_interpolation: hares_input::FirstHour::default(),
                         weather_year: hares_input::WeatherYear::default(),
                         warmup: hares_input::Warmup::Disabled,
+                        strict_envelope_lut: false,
                     },
                     overrides,
                     bldg_id,
@@ -6971,6 +6997,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 None,
                 1,
@@ -7198,6 +7225,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -7297,6 +7325,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::default(),
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -7786,6 +7815,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::default(),
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -7982,6 +8012,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 None,
                 bldg_id,
@@ -8321,10 +8352,13 @@ mod tests {
     // acceptance.
     // -------------------------------------------------------------------
 
-    /// One of the `fleet_same_offset_300s` manifest's homes as a config:
-    /// the manifest's inputs and sim config (2 days at 300 s from local
-    /// midnight 2018-01-01 -08:00, warm-up disabled, the manifest's
-    /// metrics request), the manifest's empty override map.
+    /// One home of the `fleet_same_offset_300s` manifest's shape as a config:
+    /// the manifest's sim config (2 days at 300 s from local midnight
+    /// 2018-01-01 -08:00, warm-up disabled, the manifest's metrics request)
+    /// and its empty override map, on the bldg0176227 building the manifest
+    /// carried before its corpus construction warning moved the manifest to a
+    /// warning-free home. These tests use the closed-gap defaults overlay, so
+    /// their assembled physics is unchanged.
     fn fleet_same_offset_config(bldg_id: i64, weather: &str) -> DwellingConfig {
         let root = repo_root();
         DwellingConfig {
@@ -8362,6 +8396,7 @@ mod tests {
                     first_hour_interpolation: hares_input::FirstHour::default(),
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
+                    strict_envelope_lut: false,
                 },
                 Some(serde_json::json!({})),
                 bldg_id,

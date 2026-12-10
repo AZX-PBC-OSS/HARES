@@ -59,6 +59,7 @@ fn ach50_infiltration_without_floors_above_grade_is_an_error() {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             1,

@@ -60,6 +60,7 @@ fn sim_config(duration_s: i64, step_s: i64) -> SimulationConfig {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
     }
 }
 

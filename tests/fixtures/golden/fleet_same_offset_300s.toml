@@ -21,24 +21,24 @@ destination = "memory"
 
 [[home]]
 bldg_id = 1
-hpxml = "tests/fixtures/resstock/2025.1/bldg0176227/home.xml"
-schedule = "tests/fixtures/resstock/2025.1/bldg0176227/in.schedules.csv"
+hpxml = "tests/fixtures/resstock/2025.1/bldg0000002/home.xml"
+schedule = "tests/fixtures/resstock/2025.1/bldg0000002/in.schedules.csv"
 weather = "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"
 weight = 1.0
 overrides = {}
 
 [[home]]
 bldg_id = 2
-hpxml = "tests/fixtures/resstock/2025.1/bldg0176227/home.xml"
-schedule = "tests/fixtures/resstock/2025.1/bldg0176227/in.schedules.csv"
+hpxml = "tests/fixtures/resstock/2025.1/bldg0000002/home.xml"
+schedule = "tests/fixtures/resstock/2025.1/bldg0000002/in.schedules.csv"
 weather = "tests/fixtures/resstock/2025.1/weather/G0600650_2018.csv"
 weight = 2.5
 overrides = {}
 
 [[home]]
 bldg_id = 3
-hpxml = "tests/fixtures/resstock/2025.1/bldg0176227/home.xml"
-schedule = "tests/fixtures/resstock/2025.1/bldg0176227/in.schedules.csv"
+hpxml = "tests/fixtures/resstock/2025.1/bldg0000002/home.xml"
+schedule = "tests/fixtures/resstock/2025.1/bldg0000002/in.schedules.csv"
 weather = "tests/fixtures/resstock/2025.1/weather/G0600790_2018.csv"
 weight = 0.5
 overrides = {}

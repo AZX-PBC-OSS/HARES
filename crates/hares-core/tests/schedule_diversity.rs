@@ -71,6 +71,7 @@ fn config(bldg_id: i64, master_seed: u64, scenario_seed: Option<u64>) -> Dwellin
                 first_hour_interpolation: hares_input::FirstHour::Hour24,
                 weather_year: hares_input::WeatherYear::Actual,
                 warmup: hares_input::Warmup::default(),
+                strict_envelope_lut: false,
             },
             None,
             bldg_id,

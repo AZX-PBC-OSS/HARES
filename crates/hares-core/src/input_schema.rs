@@ -149,6 +149,7 @@ mod tests {
             first_hour_interpolation: hares_input::FirstHour::default(),
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
+            strict_envelope_lut: false,
         };
         let toml = toml::to_string(&config).expect("the config serialises to TOML");
         let table: toml::Table = toml.parse().expect("the TOML parses");

@@ -587,6 +587,7 @@ impl PySimulationConfig {
             first_hour_interpolation: first_hour,
             weather_year,
             grid: grid.map(|g| g.0).unwrap_or_default(),
+            strict_envelope_lut: false,
         };
         inner
             .validate()

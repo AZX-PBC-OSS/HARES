@@ -6,8 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use hares_core::dwelling::building_to_boundary_inputs;
+use hares_core::dwelling::{building_to_boundary_inputs, convert_building_boundaries};
 use hares_input::DefaultsStore;
+use hares_input::hpxml::BoundaryType;
 
 /// The one committed document that deliberately omits the NFRC-rated window
 /// U-factor and SHGC, declaring physical window properties instead. The
@@ -82,6 +83,122 @@ fn committed_fixtures_resolve_their_envelope_boundary_inputs() {
     );
 }
 
+/// The accepted corpus fixtures' envelope conversion under the default
+/// relaxed policy raises exactly the documented LUT warnings: 15 unmatched
+/// filters, 12 of them the `Foundation Wall` / `Finished Basement` / `R9`
+/// miss and 3 the `Garage Roof` / `Flat` miss. Every other construction
+/// warning is unexpected. The 12 `tests/fixtures/parity` fixtures raise none,
+/// the one fixture with physically equivalent nearest-R ties
+/// (`bldg0000022`) raises none, and no fenestration boundary ever carries
+/// LUT provenance.
+#[test]
+fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
+    let root = project_root();
+    let mut fixtures = Vec::new();
+    collect_xml_fixtures(&root.join("tests/fixtures"), &mut fixtures);
+    collect_xml_fixtures(
+        &root.join("crates/hares-input/tests/fixtures"),
+        &mut fixtures,
+    );
+    collect_xml_fixtures(&root.join("data/examples"), &mut fixtures);
+
+    let defaults =
+        DefaultsStore::load(&root.join("python/hares/defaults")).expect("the defaults tree loads");
+
+    let mut accepted = 0usize;
+    let mut unmatched_filter = 0usize;
+    let mut foundation_wall = 0usize;
+    let mut garage_roof = 0usize;
+    let mut parity_fixtures = 0usize;
+    let mut unexpected = Vec::new();
+
+    for fixture in &fixtures {
+        let xml = std::fs::read_to_string(fixture).expect("fixture should be readable");
+        let Ok(building) = hares_input::hpxml::parse_hpxml_str(&xml) else {
+            continue;
+        };
+        accepted += 1;
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &defaults,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", fixture.display()));
+
+        for (boundary, lut) in building.boundaries.iter().zip(&conversion.lut_provenance) {
+            if matches!(
+                boundary.boundary_type,
+                BoundaryType::Window | BoundaryType::Skylight
+            ) {
+                assert!(
+                    lut.is_none(),
+                    "{}: fenestration '{}' carries LUT provenance",
+                    fixture.display(),
+                    boundary.id
+                );
+            }
+        }
+
+        let is_parity = fixture
+            .components()
+            .any(|part| part.as_os_str() == "parity");
+        let is_equivalent_tie_fixture = fixture.to_string_lossy().contains("bldg0000022");
+        for warning in &conversion.warnings {
+            assert_eq!(warning.source.as_ref(), "envelope");
+            if let Some(detail) = warning
+                .message
+                .strip_prefix("envelope_lut.unmatched_filter")
+            {
+                unmatched_filter += 1;
+                if detail.contains("'Foundation Wall'") && detail.contains("R9") {
+                    foundation_wall += 1;
+                } else if detail.contains("'Garage Roof'") && detail.contains("Flat") {
+                    garage_roof += 1;
+                } else {
+                    unexpected.push((fixture.display().to_string(), warning.message.clone()));
+                }
+            } else {
+                unexpected.push((fixture.display().to_string(), warning.message.clone()));
+            }
+            assert!(
+                !is_parity,
+                "{}: a parity fixture must raise no envelope LUT warning: {}",
+                fixture.display(),
+                warning.message
+            );
+            assert!(
+                !is_equivalent_tie_fixture,
+                "{}: the equivalent nearest-R tie fixture must raise no envelope LUT warning: {}",
+                fixture.display(),
+                warning.message
+            );
+        }
+        if is_parity {
+            parity_fixtures += 1;
+        }
+    }
+
+    assert_eq!(accepted, 67, "the accepted corpus size is pinned");
+    assert_eq!(parity_fixtures, 12, "the parity fixture count is pinned");
+    assert_eq!(
+        unmatched_filter, 15,
+        "the unmatched-filter total is pinned: {unexpected:?}"
+    );
+    assert_eq!(
+        foundation_wall, 12,
+        "the Foundation Wall R9 misses are pinned: {unexpected:?}"
+    );
+    assert_eq!(garage_roof, 3, "the Garage Roof Flat misses are pinned");
+    assert!(
+        unexpected.is_empty(),
+        "unexpected envelope LUT warnings: {unexpected:?}"
+    );
+}
+
 fn collect_xml_fixtures(dir: &Path, fixtures: &mut Vec<PathBuf>) {
     let mut entries = std::fs::read_dir(dir)
         .expect("fixture directory should be readable")
@@ -98,5 +215,49 @@ fn collect_xml_fixtures(dir: &Path, fixtures: &mut Vec<PathBuf>) {
         } else if path.extension().is_some_and(|extension| extension == "xml") {
             fixtures.push(path);
         }
+    }
+}
+
+/// The one fixture whose flat garage roof misses the construction table
+/// raises exactly one envelope warning, naming the boundary, the construction
+/// name, the filter value, and the selected row.
+#[test]
+fn bldg0176227_raises_one_envelope_warning_for_its_flat_garage_roof() {
+    let root = project_root();
+    let defaults =
+        DefaultsStore::load(&root.join("python/hares/defaults")).expect("the defaults tree loads");
+    let xml =
+        std::fs::read_to_string(root.join("tests/fixtures/resstock/2025.1/bldg0176227/home.xml"))
+            .expect("the fixture reads");
+    let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+    let conversion = convert_building_boundaries(
+        &building,
+        building.zones.len().max(1),
+        &defaults,
+        2.0,
+        10.0,
+        10.0,
+        hares_input::LutFilterPolicy::RelaxAndWarn,
+    )
+    .expect("the fixture converts");
+    assert_eq!(
+        conversion.warnings.len(),
+        1,
+        "exactly one envelope warning: {:?}",
+        conversion.warnings
+    );
+    let warning = &conversion.warnings[0];
+    assert_eq!(warning.source.as_ref(), "envelope");
+    assert!(
+        warning.message.starts_with("envelope_lut.unmatched_filter"),
+        "{}",
+        warning.message
+    );
+    for needle in ["'Roof1'", "'Garage Roof'", "Flat", "selected CSV line 271"] {
+        assert!(
+            warning.message.contains(needle),
+            "the warning must name {needle}: {}",
+            warning.message
+        );
     }
 }

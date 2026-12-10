@@ -63,6 +63,7 @@ fn config(hpxml: &Path) -> DwellingConfig {
                 first_hour_interpolation: Default::default(),
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
             },
             None,
             1,

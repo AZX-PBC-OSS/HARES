@@ -403,6 +403,7 @@ fn nightly_strategy_keeps_ev_charged_through_a_sustained_cold_snap() {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
     };
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
@@ -489,6 +490,7 @@ fn override_keyed_by_unknown_equipment_name_errors_loudly() {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
     };
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
@@ -628,6 +630,7 @@ fn override_keyed_by_spec_handled_outside_registry_errors_loudly() {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
     };
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
@@ -704,6 +707,7 @@ fn non_object_overrides_payload_fails_the_build_loudly() {
         first_hour_interpolation: Default::default(),
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
     };
     let base = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path.clone()),
