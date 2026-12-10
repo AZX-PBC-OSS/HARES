@@ -102,10 +102,10 @@ pub(super) struct CoolingCore {
     /// Scales the crankcase heater's draw by the coil's off fraction and answers
     /// the cooler's compressor-ran read for its own step bookkeeping.
     pub(super) last_cooling_rtf: f64,
-    /// Gross compressor power of the most recent step [kW], before the
-    /// `space_fraction` scaling applied to telemetry. Used by the GSHP cooler
-    /// for the borehole heat-rejection balance, which pairs it with the gross
-    /// (unscaled) coil sensible/latent values.
+    /// Gross compressor power of the most recent step [W], after the bus-voltage
+    /// response but before the `space_fraction` scaling applied to telemetry.
+    /// Used by the GSHP cooler for the borehole heat-rejection balance, which
+    /// pairs it with the gross (unscaled) coil sensible/latent values.
     pub(super) last_compressor_w: f64,
     /// The moment's nominal component draw of the most recent step (W, the
     /// components' pre-scaling sum at the reference voltage, space fraction
@@ -1696,7 +1696,6 @@ impl CoolingCore {
             self.crankcase_heater_w = crankcase_w;
         }
 
-        self.last_compressor_w = compressor_w;
         let sf = self.hvac.config.space_fraction;
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the compressor motor's draw evaluates the unit
@@ -1735,6 +1734,7 @@ impl CoolingCore {
         let nominal_component_w = (compressor_w + fan_w + self.crankcase_heater_w) * sf;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
         let compressor_w = compressor_w * motor_multiplier;
+        self.last_compressor_w = compressor_w;
         let fan_w = fan_w * fan_multiplier;
         let crankcase_w = self.crankcase_heater_w * resistive_multiplier;
         let electric_w = (compressor_w + fan_w + crankcase_w) * sf;

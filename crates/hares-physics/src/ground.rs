@@ -236,9 +236,13 @@ pub enum SourceTemperature {
     ///   PhD Thesis, Lund University.
     /// - EnergyPlus Engineering Reference: `GroundHeatExchanger:Vertical`
     BoreholeGFunction {
-        /// Shared borehole model. Wrapped in [`Arc`] so that the heater and
-        /// cooler equipment can share the same thermal history (they operate
-        /// on the same borehole loop).
+        /// Borehole model instance. `GshpHeater` and `GshpCooler` each
+        /// construct their own, so the two thermal histories stay independent
+        /// even when both serve the same borehole loop, and neither is
+        /// checkpointed: a restored simulation resumes at the undisturbed
+        /// far-field temperature. The [`Arc`] carries the enum's `Clone`
+        /// derive (`BoreholeGFunctionModel` is not `Clone`), so a cloned
+        /// `SourceTemperature` shares one history instead of forking it.
         model: Arc<BoreholeGFunctionModel>,
     },
 }

@@ -13,6 +13,7 @@ use super::heating_config::{DuctConfig, HvacSetpointConfig};
 
 use super::speed_control::SpeedControlMode;
 use crate::config::EquipmentTypedConfig;
+use hares_physics::borehole::BoreholeConfig;
 use hares_types::{FuelType, ThermostatBandClass, validate_thermostat_band_c};
 
 /// Fields shared between `HeatPumpHeaterConfig` and `HeatPumpCoolerConfig`.
@@ -312,6 +313,115 @@ impl Default for HeatPumpCommonConfig {
             borehole_pipe_conductivity_w_per_m_k: None,
         }
     }
+}
+
+impl HeatPumpCommonConfig {
+    /// Resolve the declared borehole geometry into the ground model's own
+    /// input, taking [`BoreholeConfig`]'s documented defaults for every field
+    /// left at `None`.
+    ///
+    /// One mapping for the GSHP heater's init, the GSHP cooler's init, and
+    /// [`validate_borehole_fields`], so the geometry validation refuses is
+    /// bitwise the geometry the model would otherwise receive.
+    pub(crate) fn borehole_config(&self) -> BoreholeConfig {
+        let defaults = BoreholeConfig::default();
+        BoreholeConfig {
+            borehole_depth_m: self.borehole_depth_m.unwrap_or(defaults.borehole_depth_m),
+            borehole_radius_m: self.borehole_radius_m.unwrap_or(defaults.borehole_radius_m),
+            shank_spacing_m: self
+                .borehole_shank_spacing_m
+                .unwrap_or(defaults.shank_spacing_m),
+            number_of_boreholes: self
+                .number_of_boreholes
+                .unwrap_or(defaults.number_of_boreholes),
+            soil_conductivity_w_per_m_k: self
+                .borehole_soil_conductivity_w_per_m_k
+                .unwrap_or(defaults.soil_conductivity_w_per_m_k),
+            soil_diffusivity_m2_per_day: self
+                .borehole_soil_diffusivity_m2_per_day
+                .unwrap_or(defaults.soil_diffusivity_m2_per_day),
+            grout_conductivity_w_per_m_k: self
+                .borehole_grout_conductivity_w_per_m_k
+                .unwrap_or(defaults.grout_conductivity_w_per_m_k),
+            pipe_outer_radius_m: self
+                .borehole_pipe_outer_radius_m
+                .unwrap_or(defaults.pipe_outer_radius_m),
+            pipe_inner_radius_m: self
+                .borehole_pipe_inner_radius_m
+                .unwrap_or(defaults.pipe_inner_radius_m),
+            pipe_conductivity_w_per_m_k: self
+                .borehole_pipe_conductivity_w_per_m_k
+                .unwrap_or(defaults.pipe_conductivity_w_per_m_k),
+        }
+    }
+}
+
+/// Validate the borehole geometry shared by heating and cooling equipment.
+/// Invalid geometry otherwise reaches the g-function and multipole equations,
+/// where it can produce non-finite entering-water temperatures. The field
+/// names in the errors are the configuration's own, not the resolved model's.
+fn validate_borehole_fields(common: &HeatPumpCommonConfig, config_name: &str) -> crate::Result<()> {
+    use hares_types::HaresError;
+
+    let resolved = common.borehole_config();
+    for (field, value) in [
+        ("borehole_depth_m", resolved.borehole_depth_m),
+        ("borehole_radius_m", resolved.borehole_radius_m),
+        ("borehole_shank_spacing_m", resolved.shank_spacing_m),
+        (
+            "borehole_soil_conductivity_w_per_m_k",
+            resolved.soil_conductivity_w_per_m_k,
+        ),
+        (
+            "borehole_soil_diffusivity_m2_per_day",
+            resolved.soil_diffusivity_m2_per_day,
+        ),
+        (
+            "borehole_grout_conductivity_w_per_m_k",
+            resolved.grout_conductivity_w_per_m_k,
+        ),
+        ("borehole_pipe_outer_radius_m", resolved.pipe_outer_radius_m),
+        ("borehole_pipe_inner_radius_m", resolved.pipe_inner_radius_m),
+        (
+            "borehole_pipe_conductivity_w_per_m_k",
+            resolved.pipe_conductivity_w_per_m_k,
+        ),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "{config_name}: {field} must be finite and positive, got {value}"
+            )));
+        }
+    }
+    if resolved.number_of_boreholes == 0 {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: number_of_boreholes must be positive, got 0"
+        )));
+    }
+
+    let borehole_radius = resolved.borehole_radius_m;
+    let pipe_outer = resolved.pipe_outer_radius_m;
+    let pipe_inner = resolved.pipe_inner_radius_m;
+    let shank_spacing = resolved.shank_spacing_m;
+    if pipe_outer <= pipe_inner {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: borehole_pipe_outer_radius_m ({pipe_outer}) must exceed \
+             borehole_pipe_inner_radius_m ({pipe_inner})"
+        )));
+    }
+    if borehole_radius <= pipe_outer {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: borehole_radius_m ({borehole_radius}) must exceed \
+             borehole_pipe_outer_radius_m ({pipe_outer})"
+        )));
+    }
+    if shank_spacing / 2.0 + pipe_outer > borehole_radius {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: U-tube shanks and pipe outer radius must fit inside \
+             borehole_radius_m ({borehole_radius})"
+        )));
+    }
+    Ok(())
 }
 
 /// Typed configuration for heat-pump heaters (ASHP and MSHP heating side).
@@ -1482,6 +1592,7 @@ impl HeatPumpHeaterConfig {
     /// Validate that capacity and efficiency fields are finite and positive when present.
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
+        validate_borehole_fields(&self.common, "HeatPumpHeaterConfig")?;
         let check = |v: f64, field: &str| -> crate::Result<()> {
             if !v.is_finite() || v <= 0.0 {
                 Err(HaresError::Equipment(format!(
@@ -1807,6 +1918,7 @@ impl HeatPumpCoolerConfig {
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
 
+        validate_borehole_fields(&self.common, "HeatPumpCoolerConfig")?;
         let check_positive = |value: f64, field: &str| -> crate::Result<()> {
             if !value.is_finite() || value <= 0.0 {
                 Err(HaresError::Equipment(format!(
@@ -2658,6 +2770,132 @@ mod tests {
         let mut cooler = HeatPumpCoolerConfig::default();
         cooler.common.enter_water_temp_c = Some(20.0);
         assert!(cooler.validate().is_ok());
+    }
+
+    /// Borehole inputs arrive through external equipment parameters and must
+    /// fail at validation rather than poisoning the transient ground model.
+    #[test]
+    fn heat_pump_configs_reject_invalid_borehole_geometry() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut heater = HeatPumpHeaterConfig::default();
+            heater.common.borehole_radius_m = Some(bad);
+            assert!(
+                heater.validate().is_err(),
+                "heater accepted borehole_radius_m={bad}"
+            );
+
+            let mut cooler = HeatPumpCoolerConfig::default();
+            cooler.common.borehole_radius_m = Some(bad);
+            assert!(
+                cooler.validate().is_err(),
+                "cooler accepted borehole_radius_m={bad}"
+            );
+        }
+
+        let mut zero_count = HeatPumpHeaterConfig::default();
+        zero_count.common.number_of_boreholes = Some(0);
+        assert!(zero_count.validate().is_err());
+
+        let mut reversed_pipe = HeatPumpCoolerConfig::default();
+        reversed_pipe.common.borehole_pipe_outer_radius_m = Some(0.01);
+        reversed_pipe.common.borehole_pipe_inner_radius_m = Some(0.02);
+        assert!(reversed_pipe.validate().is_err());
+
+        let mut pipe_outside_borehole = HeatPumpHeaterConfig::default();
+        pipe_outside_borehole.common.borehole_radius_m = Some(0.01);
+        assert!(pipe_outside_borehole.validate().is_err());
+
+        let mut shanks_outside_borehole = HeatPumpCoolerConfig::default();
+        shanks_outside_borehole.common.borehole_radius_m = Some(0.03);
+        shanks_outside_borehole.common.borehole_shank_spacing_m = Some(0.04);
+        assert!(shanks_outside_borehole.validate().is_err());
+    }
+
+    /// Every scalar borehole parameter must be finite and positive on both
+    /// equipment configurations; omitted fields continue to use defaults.
+    #[test]
+    fn heat_pump_configs_validate_all_borehole_scalars() {
+        // One setter per scalar field, so every field is refused by both
+        // configuration entry points and the refusal names the field it saw.
+        type BoreholeField = (&'static str, fn(&mut HeatPumpCommonConfig, f64));
+        let fields: [BoreholeField; 9] = [
+            ("borehole_depth_m", |c, v| c.borehole_depth_m = Some(v)),
+            ("borehole_radius_m", |c, v| c.borehole_radius_m = Some(v)),
+            ("borehole_shank_spacing_m", |c, v| {
+                c.borehole_shank_spacing_m = Some(v)
+            }),
+            ("borehole_soil_conductivity_w_per_m_k", |c, v| {
+                c.borehole_soil_conductivity_w_per_m_k = Some(v)
+            }),
+            ("borehole_soil_diffusivity_m2_per_day", |c, v| {
+                c.borehole_soil_diffusivity_m2_per_day = Some(v)
+            }),
+            ("borehole_grout_conductivity_w_per_m_k", |c, v| {
+                c.borehole_grout_conductivity_w_per_m_k = Some(v)
+            }),
+            ("borehole_pipe_outer_radius_m", |c, v| {
+                c.borehole_pipe_outer_radius_m = Some(v)
+            }),
+            ("borehole_pipe_inner_radius_m", |c, v| {
+                c.borehole_pipe_inner_radius_m = Some(v)
+            }),
+            ("borehole_pipe_conductivity_w_per_m_k", |c, v| {
+                c.borehole_pipe_conductivity_w_per_m_k = Some(v)
+            }),
+        ];
+        for bad in [0.0, f64::NAN] {
+            for (field, set) in fields {
+                let mut heater = HeatPumpHeaterConfig::default();
+                set(&mut heater.common, bad);
+                let err = heater
+                    .validate()
+                    .expect_err("heater must reject an invalid borehole scalar");
+                assert!(
+                    err.to_string().contains(field),
+                    "heater rejected {field}={bad} without naming it: {err}"
+                );
+
+                let mut cooler = HeatPumpCoolerConfig::default();
+                set(&mut cooler.common, bad);
+                let err = cooler
+                    .validate()
+                    .expect_err("cooler must reject an invalid borehole scalar");
+                assert!(
+                    err.to_string().contains(field),
+                    "cooler rejected {field}={bad} without naming it: {err}"
+                );
+            }
+        }
+
+        let valid = HeatPumpCommonConfig {
+            borehole_depth_m: Some(60.0),
+            borehole_radius_m: Some(0.0762),
+            borehole_shank_spacing_m: Some(0.062),
+            number_of_boreholes: Some(4),
+            borehole_soil_conductivity_w_per_m_k: Some(2.0),
+            borehole_soil_diffusivity_m2_per_day: Some(0.05),
+            borehole_grout_conductivity_w_per_m_k: Some(0.73),
+            borehole_pipe_outer_radius_m: Some(0.01335),
+            borehole_pipe_inner_radius_m: Some(0.01085),
+            borehole_pipe_conductivity_w_per_m_k: Some(0.4),
+            ..Default::default()
+        };
+        assert!(
+            HeatPumpHeaterConfig {
+                common: valid.clone(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            HeatPumpCoolerConfig {
+                common: valid,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     /// Both heat-pump configs validate both load-fraction axes they carry: a
