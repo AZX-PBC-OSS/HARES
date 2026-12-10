@@ -921,10 +921,12 @@ pub struct EnvironmentManager {
     /// surface, the covered fraction reduces incident solar irradiance on that
     /// envelope surface (shading effect).
     pv_roof_coverage: std::collections::HashMap<u32, f64>,
-    /// The unavailable periods' per-schedule-row flags, from the parsed
-    /// building's periods over the run's calendar schedule rows: row `i`
-    /// is the state every step reading schedule row `i` sees beside
-    /// `bus_energized`.
+    /// The unavailable periods' per-held-schedule-row flags, from the
+    /// parsed building's periods over the run's calendar schedule rows:
+    /// row `i` is the state every step reading held row `i` sees beside
+    /// `bus_energized`. Empty when the building declares no periods, so
+    /// every step publishes [`UnavailablePeriodState::default`] with no
+    /// allocation.
     unavailable_flags: Vec<UnavailablePeriodState>,
     // Pre-allocated buffers reused each step to avoid per-step allocations.
     solar_irradiance_buf: Vec<SurfaceIrradiance>,
@@ -1139,16 +1141,14 @@ impl EnvironmentManager {
         // downsample or a materialised expansion carries per-step rows and
         // the factor is 1.
         let schedule_upsample_factor = (schedule.source_step_secs / step_secs).max(1);
-        // The flags are per-step state (the environment publishes them by
-        // the step's schedule row): the held rows' flags expand, each flag
-        // standing for the `factor` steps its row covers. The resample's
-        // hour-uniformity guard is what makes the expansion exact -- a
-        // row's sub-steps share its hour-of-day, so the expanded flags are
-        // the per-sub-step flags the materialised rows carried.
-        let unavailable_flags = unavailable_period_flags(building, &schedule)
-            .into_iter()
-            .flat_map(|flag| std::iter::repeat_n(flag, schedule_upsample_factor as usize))
-            .collect::<Vec<_>>();
+        // The flags are per-held-row state, at the schedule's own
+        // resolution: the per-step read divides the step's schedule row by
+        // the expansion once, so an upsampled series stores one flag per
+        // source row instead of `factor` copies. The resample's
+        // hour-uniformity guard is what makes the read exact -- a row's
+        // sub-steps share its hour-of-day, so the held flag is the
+        // per-sub-step flag the materialised rows carried.
+        let unavailable_flags = unavailable_period_flags(building, &schedule);
         let conditioned_zone = building
             .conditioned_zone_index()?
             .map(|idx| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
@@ -2028,19 +2028,19 @@ impl EnvironmentManager {
         mains_payload.clear();
         mains_payload.push(weather.mains_temp_c);
         state.schedule_row = Some(schedule_idx);
-        // The flags carry one entry per schedule step when unavailable
+        // The flags carry one entry per held schedule row when unavailable
         // periods are configured; an empty vec means every step is
         // available. Any other length mismatch is a construction desync.
         state.unavailable_periods = if self.unavailable_flags.is_empty() {
             UnavailablePeriodState::default()
         } else {
             assert!(
-                schedule_idx < self.unavailable_flags.len(),
-                "the unavailable-period flags cover {} steps against schedule step {}: the flags and the schedule diverged at construction",
+                held_row < self.unavailable_flags.len(),
+                "the unavailable-period flags cover {} schedule rows against held row {}: the flags and the schedule diverged at construction",
                 self.unavailable_flags.len(),
-                schedule_idx
+                held_row
             );
-            self.unavailable_flags[schedule_idx]
+            self.unavailable_flags[held_row]
         };
         #[cfg(test)]
         if let (Some(before), Some(after)) =
@@ -2151,6 +2151,10 @@ impl EnvironmentManager {
 /// The step's time is the run's calendar mapping (the Feb 29 skip
 /// inserted) and the record the step reads is addressed by that time's
 /// calendar date, the same functions the evaluator's per-step path uses.
+/// Consecutive steps that fall in one source interval share a record, so
+/// the lookup is memoized on the step's calendar date and source-interval
+/// slot: only a new interval calls the addressing, and an error is never
+/// cached.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn build_forcing_table(
@@ -2175,6 +2179,14 @@ fn build_forcing_table(
     let (mains_t_annual_avg_c, mains_dt_annual_range_c) = compute_mains_inputs(weather, step_secs);
 
     let step_secs_i64 = i64::from(step_secs);
+    // The consecutive record cache: consecutive steps of one run share a
+    // weather record whenever they fall in the same source interval (the
+    // sub-hourly run's steps within one hourly record). One slot keyed on
+    // the calendar date and the
+    // source-interval slot reuses the previous step's record on a hit, so
+    // only an interval change calls the addressing. Errors are never
+    // cached: a missing record propagates at its own step.
+    let mut cached_record: Option<((chrono::NaiveDate, u32), usize)> = None;
     let rows: Result<Vec<ForcingRow>, HaresError> = (0..horizon_steps)
         .map(|step_index| {
             let step_secs_u = i64::try_from(step_index).unwrap_or(i64::MAX);
@@ -2191,10 +2203,23 @@ fn build_forcing_table(
                 linear
             };
             // The record the step's start reads, addressed by calendar
-            // date, laid out to the resampled row.
-            let record = addressing
-                .record_at(now.naive_local())
-                .map_err(|err| HaresError::Io(format!("weather read failed: {err}")))?;
+            // date, laid out to the resampled row. The key is the same
+            // calendar date and source-interval slot the addressing uses,
+            // so a hit returns exactly the record the addressing would.
+            let record_key = (
+                now.date_naive(),
+                now.num_seconds_from_midnight() / weather_meta.source_step_secs.max(1),
+            );
+            let record = match cached_record {
+                Some((cached_key, record)) if cached_key == record_key => record,
+                _ => {
+                    let record = addressing
+                        .record_at(now.naive_local())
+                        .map_err(|err| HaresError::Io(format!("weather read failed: {err}")))?;
+                    cached_record = Some((record_key, record));
+                    record
+                }
+            };
             let weather_idx = match layout {
                 RecordLayout::Direct => record,
                 RecordLayout::Interpolate { steps_per_hour } => {
@@ -2322,9 +2347,9 @@ fn simple_range(values: &[f64]) -> f64 {
 
 /// The unavailable periods' per-schedule-row flags over the manager's
 /// schedule, from the parsed building's periods. Once per construction:
-/// the debug log names each period's first and last flagged step and the
-/// equipment classes and schedule columns it gates (the registry's
-/// end-use rows and the zeroed table rows).
+/// the debug log names each period's first and last flagged schedule row
+/// and the equipment classes and schedule columns it gates (the
+/// registry's end-use rows and the zeroed table rows).
 fn unavailable_period_flags(
     building: &Building,
     schedule: &hares_input::ScheduleTimeSeries,
@@ -2348,8 +2373,8 @@ fn unavailable_period_flags(
         let gated_columns: Vec<&str> = hares_input::rows_zeroed_by_kind(period.kind);
         tracing::debug!(
             period = period.kind.column_name(),
-            first_flagged_step = first,
-            last_flagged_step = last,
+            first_flagged_row = first,
+            last_flagged_row = last,
             gated_equipment = ?gated_classes,
             gated_columns = ?gated_columns,
             "unavailable period gates the schedule columns and the equipment \

@@ -1,11 +1,6 @@
 //! The surface-independent forcing is computed once per parsed-weather
 //! handle and time grid and shared across the dwellings built from that
 //! handle.
-//!
-//! These are the RED tests: at the parent the forcing tables and the
-//! grid key do not exist, so the table tests fail to compile, and the
-//! duplicate-computation test fails behaviourally (every dwelling computed
-//! the forcing on every of its steps).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -362,6 +357,143 @@ fn forcing_table_run_equals_uncached_run_consumer_shape() {
     };
     let (with_table, per_step) = table_and_per_step_frames(config);
     assert_frames_bitwise_equal(&per_step, &with_table, "consumer shape");
+}
+
+fn subhourly_config(
+    start: &str,
+    days: i64,
+    weather_year: hares_input::WeatherYear,
+) -> DwellingConfig {
+    DwellingConfig {
+        hpxml: hares_input::InputSource::Path(cz4a().join("building.xml")),
+        schedule: Some(hares_input::InputSource::Path(cz4a().join("schedule.csv"))),
+        weather: hares_input::WeatherInput::Path(
+            repo_root().join("tests/fixtures/weather/psm3_15min_2019.csv"),
+        ),
+        defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
+        settings: DwellingSettings {
+            sim_config: {
+                let mut sim = sim_config(start_at(start), days, 900, None);
+                sim.weather_year = weather_year;
+                sim
+            },
+            overrides: None,
+            bldg_id: 1,
+            patches: None,
+        },
+    }
+}
+
+/// A cz4a run over the 15-minute PSM3 weather fixture at its own 900 s
+/// step: the four records of one hour are distinct, so the consecutive
+/// record cache must key on the source interval, not the hour. A cache
+/// keyed on the hour would alias the four records and drift the table's
+/// rows from the per-step computation.
+#[test]
+fn forcing_table_run_equals_uncached_run_subhourly() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let config = subhourly_config(
+        "2019-06-01T00:00:00-07:00",
+        1,
+        hares_input::WeatherYear::Typical,
+    );
+    let (with_table, per_step) = table_and_per_step_frames(config);
+    assert_frames_bitwise_equal(&per_step, &with_table, "subhourly typical");
+}
+
+/// The same sub-hourly file read under the actual-year rule: the run
+/// crosses a midnight, so the cache must key on the calendar date as well
+/// as the source interval. The table equals the per-step computation
+/// bitwise.
+#[test]
+fn forcing_table_run_equals_uncached_run_subhourly_actual_year() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let config = subhourly_config(
+        "2019-06-01T00:00:00-07:00",
+        2,
+        hares_input::WeatherYear::Actual,
+    );
+    let (with_table, per_step) = table_and_per_step_frames(config);
+    assert_frames_bitwise_equal(&per_step, &with_table, "subhourly actual");
+}
+
+/// An actual-year run whose file lacks an interior day fails the
+/// forcing-table build, naming the missing step and keeping the underlying
+/// cause: the record lookup's error propagates immediately and is never
+/// cached, so a gap in the middle of the run cannot be masked by the
+/// previous step's record.
+#[test]
+fn actual_year_interior_missing_record_fails_the_forcing_build() {
+    use chrono::{NaiveDateTime, Timelike};
+
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let source = repo_root().join("tests/fixtures/weather/G0600770_restamped_2020.csv");
+    let text = std::fs::read_to_string(&source).expect("the fixture reads");
+    let gap_date = chrono::NaiveDate::from_ymd_opt(2020, 6, 15).expect("a real date");
+    // The CSV's rows are hour-ending, so a row stamped midnight belongs to
+    // the previous day's hour 24; the gap removes the records effective on
+    // the gap date, its first slot included.
+    let gapped: String = text
+        .lines()
+        .filter(|line| {
+            let Some(stamp) = line.split(',').next() else {
+                return true;
+            };
+            let Ok(dt) = NaiveDateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M:%S") else {
+                return true;
+            };
+            let effective = if dt.hour() == 0 {
+                dt.date() - chrono::Days::new(1)
+            } else {
+                dt.date()
+            };
+            effective != gap_date
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        gapped.lines().count() < text.lines().count(),
+        "the gap removes the day's records"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let weather = dir.path().join("gapped_2020.csv");
+    std::fs::write(&weather, gapped).expect("write the gapped weather");
+
+    let config = DwellingConfig {
+        hpxml: hares_input::InputSource::Path(cz4a().join("building.xml")),
+        schedule: Some(hares_input::InputSource::Path(cz4a().join("schedule.csv"))),
+        weather: hares_input::WeatherInput::Path(weather),
+        defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
+        settings: DwellingSettings {
+            sim_config: {
+                let mut sim = sim_config(start_at("2020-06-13T00:00:00-07:00"), 4, 900, None);
+                sim.weather_year = hares_input::WeatherYear::Actual;
+                sim
+            },
+            overrides: None,
+            bldg_id: 1,
+            patches: None,
+        },
+    };
+    let err = match Dwelling::from_config(config) {
+        Ok(_) => panic!("the interior gap must fail the build"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("2020-06-15 00:00:00"),
+        "the error names the first missing step: {message}"
+    );
+    assert!(
+        message.contains("weather read failed"),
+        "the error keeps the underlying cause: {message}"
+    );
 }
 
 /// `forcing_key_differs_by_first_hour`: two blueprints over one
