@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use hares_input::{
     Building, ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin, SimulationConfig,
@@ -2235,9 +2236,9 @@ pub(crate) fn build_synthetic_schedule(
 
     Ok(SyntheticScheduleResult {
         schedule: ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names,
-            columns,
+            columns: columns.into_iter().map(Arc::new).collect(),
             column_index,
             source_step_secs: step_secs,
             column_aggregations,

@@ -3,11 +3,14 @@
 //! occupancy, power and water columns.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Timelike};
 use hares_types::HaresError;
 
-use crate::schedule::{ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin};
+use crate::schedule::{
+    ColumnAggregation, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
+};
 use crate::schedule_resolve::{DefaultProfiles, DefaultScheduleProfile};
 
 /// Mapping from generated schedule column names to the OCHRE profile names used
@@ -142,7 +145,10 @@ pub fn generate_default_schedule(
         .collect();
     let column_aggregations: Vec<ColumnAggregation> =
         generated.iter().map(|(_, _, agg)| *agg).collect();
-    let columns: Vec<Vec<f64>> = generated.into_iter().map(|(_, values, _)| values).collect();
+    let columns: Vec<ScheduleColumn> = generated
+        .into_iter()
+        .map(|(_, values, _)| Arc::new(values))
+        .collect();
 
     let column_index: HashMap<String, usize> = column_names
         .iter()
@@ -151,7 +157,7 @@ pub fn generate_default_schedule(
         .collect();
 
     Ok(ScheduleTimeSeries {
-        timestamps,
+        timestamps: Arc::new(timestamps),
         column_names,
         columns,
         column_index,
@@ -251,7 +257,7 @@ mod tests {
         )
         .expect("the shipped profiles generate the schedule");
 
-        for ts in &schedule.timestamps {
+        for ts in schedule.timestamps.iter() {
             assert!(
                 !(ts.month() == 2 && ts.day() == 29),
                 "the generated calendar must not contain Feb 29, got {ts}"

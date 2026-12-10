@@ -854,8 +854,10 @@ pub struct EnvironmentManager {
     /// The schedule at the step resolution, owned per build: the
     /// assembly's unavailable-period zeroing and the schedule injection
     /// add columns to the build's own copy, cloned from the blueprint's
-    /// shared series. An upsampled series holds its source-resolution
-    /// rows; `schedule_upsample_factor` is the rows' expansion.
+    /// shared series. The clone shares every column and the timestamps by
+    /// pointer; only a column the zeroing writes is detached. An upsampled
+    /// series holds its source-resolution rows; `schedule_upsample_factor`
+    /// is the rows' expansion.
     schedule: ScheduleTimeSeries,
     /// The schedule rows' expansion: each held row stands for this many
     /// consecutive steps of the sim grid. 1 when the rows are per-step (a
@@ -1021,8 +1023,10 @@ impl EnvironmentManager {
     /// unique input), the resolved site location the manager's own
     /// metadata copy carries (the shared series are never mutated). The
     /// schedule is the build's own copy, cloned from the blueprint's
-    /// shared series: the assembly's unavailable-period zeroing and the
-    /// schedule injection write it. The forcing table resolves on the
+    /// shared series: the copy shares every column and the timestamps by
+    /// pointer, and the assembly's unavailable-period zeroing detaches only
+    /// a column it writes while the schedule injection appends. The forcing
+    /// table resolves on the
     /// weather handle the blueprint was built from, so every dwelling the
     /// blueprint builds on one grid reads one table, and the table's
     /// lifetime is the handle's.
@@ -3279,9 +3283,9 @@ mod tests {
         let mut index = HashMap::new();
         index.insert("known_schedule".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps: vec![ts(0), ts(1)],
+            timestamps: Arc::new(vec![ts(0), ts(1)]),
             column_names: vec!["known_schedule".to_string()],
-            columns: vec![vec![1.23, 4.56]],
+            columns: vec![Arc::new(vec![1.23, 4.56])],
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
@@ -3296,9 +3300,9 @@ mod tests {
         let mut index = HashMap::new();
         index.insert("test".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["test".to_string()],
-            columns: vec![vec![0.0; n]],
+            columns: vec![Arc::new(vec![0.0; n])],
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
@@ -3321,9 +3325,9 @@ mod tests {
         let mut index = HashMap::new();
         index.insert("row_idx".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["row_idx".to_string()],
-            columns: vec![values],
+            columns: vec![Arc::new(values)],
             column_index: index,
             source_step_secs: step_secs,
             column_aggregations: vec![],
@@ -4895,9 +4899,9 @@ mod tests {
         let mut col_idx = HashMap::new();
         col_idx.insert("hour_idx".to_string(), 0);
         let schedule = ScheduleTimeSeries {
-            timestamps,
+            timestamps: Arc::new(timestamps),
             column_names: vec!["hour_idx".to_string()],
-            columns: vec![row_values],
+            columns: vec![Arc::new(row_values)],
             column_index: col_idx,
             source_step_secs: 3600,
             column_aggregations: vec![],
@@ -6070,9 +6074,9 @@ mod tests {
             let mut index = HashMap::new();
             index.insert("hour_idx".to_string(), 0);
             ScheduleTimeSeries {
-                timestamps,
+                timestamps: Arc::new(timestamps),
                 column_names: vec!["hour_idx".to_string()],
-                columns: vec![values],
+                columns: vec![Arc::new(values)],
                 column_index: index,
                 source_step_secs: 3600,
                 column_aggregations: vec![],
@@ -6406,9 +6410,9 @@ mod tests {
             let mut index = HashMap::new();
             index.insert("row_idx".to_string(), 0);
             ScheduleTimeSeries {
-                timestamps,
+                timestamps: Arc::new(timestamps),
                 column_names: vec!["row_idx".to_string()],
-                columns: vec![values],
+                columns: vec![Arc::new(values)],
                 column_index: index,
                 source_step_secs: 900,
                 column_aggregations: vec![],

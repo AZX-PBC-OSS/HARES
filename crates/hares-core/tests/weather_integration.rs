@@ -5,6 +5,7 @@
 //! and per-surface irradiance.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
@@ -137,9 +138,9 @@ fn minimal_schedule() -> ScheduleTimeSeries {
     let mut index = HashMap::new();
     index.insert("occupancy".to_string(), 0);
     ScheduleTimeSeries {
-        timestamps,
+        timestamps: Arc::new(timestamps),
         column_names: vec!["occupancy".to_string()],
-        columns: vec![vec![1.0; n]],
+        columns: vec![Arc::new(vec![1.0; n])],
         column_index: index,
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
@@ -607,17 +608,19 @@ fn leap_year_dec31_reads_correct_weather_row() {
         let mut index = HashMap::new();
         index.insert("occupancy".to_string(), 0);
         ScheduleTimeSeries {
-            timestamps: (0..n)
-                .map(|h| {
-                    FixedOffset::east_opt(0)
-                        .unwrap()
-                        .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
-                        .unwrap()
-                        + Duration::hours(h as i64)
-                })
-                .collect(),
+            timestamps: Arc::new(
+                (0..n)
+                    .map(|h| {
+                        FixedOffset::east_opt(0)
+                            .unwrap()
+                            .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
+                            .unwrap()
+                            + Duration::hours(h as i64)
+                    })
+                    .collect(),
+            ),
             column_names: vec!["occupancy".to_string()],
-            columns: vec![vec![1.0; n]],
+            columns: vec![Arc::new(vec![1.0; n])],
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean],

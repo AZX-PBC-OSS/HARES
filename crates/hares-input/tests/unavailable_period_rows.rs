@@ -2,6 +2,8 @@
 //! unavailable period flags, and the equipment classes' declared
 //! unavailable-period rows agree with the reference table.
 
+use std::sync::Arc;
+
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::equipment::EquipmentSpec;
 use hares_input::{UnavailableKind, UnavailablePeriod, parse_schedule_csv};
@@ -213,7 +215,8 @@ fn schedule_flag_column_must_match_the_periods() {
         .iter()
         .enumerate()
     {
-        schedule.columns[idx][row] = if flag.no_space_heating { 1.0 } else { 0.0 };
+        schedule.column_mut(idx).expect("the column")[row] =
+            if flag.no_space_heating { 1.0 } else { 0.0 };
     }
     hares_input::check_schedule_flag_columns(&schedule, &[period])
         .expect("the matching column passes");
@@ -323,5 +326,86 @@ fn a_period_zeroes_only_its_own_rows() {
             .take(4344)
             .all(|v| *v == 0.0),
         "the period zeroes the space_heating column on its flagged steps"
+    );
+}
+
+/// The pre-period snapshot shares the schedule's columns by pointer and
+/// only a column a period zeroes detaches: an untouched column stays
+/// `Arc::ptr_eq` with the snapshot, the schedule and a sibling clone, while
+/// a zeroed column's snapshot keeps the original pre-zeroed bits and the
+/// live column is a distinct allocation. The timestamps are shared
+/// throughout.
+#[test]
+fn periods_detach_only_the_columns_they_zero() {
+    let period = UnavailablePeriod {
+        kind: UnavailableKind::NoSpaceHeating,
+        begin_month: 1,
+        begin_day: 1,
+        begin_hour: 0,
+        end_month: 7,
+        end_day: 1,
+        end_hour: 24,
+        natural_ventilation: hares_input::NaturalVentilation::RegularSchedule,
+    };
+    let mut schedule = synthetic_annual_schedule(&[("occupants", 1.0), ("space_heating", 1.0)]);
+    let occupants = schedule.column_index["occupants"];
+    let heating = schedule.column_index["space_heating"];
+    let mut original = vec![1.0; schedule.len()];
+    original[0] = -0.0;
+    original[1] = 2.5;
+    schedule
+        .column_mut(heating)
+        .expect("the heating column")
+        .copy_from_slice(&original);
+    let sibling = schedule.clone();
+    let pre_period = hares_input::apply_unavailable_periods(&mut schedule, &[period])
+        .expect("periods apply")
+        .expect("the period ran");
+
+    assert!(
+        Arc::ptr_eq(&schedule.timestamps, &sibling.timestamps),
+        "the sibling clone shares the timestamps"
+    );
+    // The untouched column keeps one allocation across the schedule, the
+    // snapshot and the sibling.
+    assert!(
+        Arc::ptr_eq(&schedule.columns[occupants], &pre_period[occupants]),
+        "an untouched column stays shared with the pre-period snapshot"
+    );
+    assert!(
+        Arc::ptr_eq(&schedule.columns[occupants], &sibling.columns[occupants]),
+        "an untouched column stays shared with a sibling clone"
+    );
+    // The zeroed column detached from both, and both keep the original
+    // pre-zeroed bits.
+    assert!(
+        !Arc::ptr_eq(&schedule.columns[heating], &pre_period[heating]),
+        "a zeroed column detaches from the pre-period snapshot"
+    );
+    assert!(
+        !Arc::ptr_eq(&schedule.columns[heating], &sibling.columns[heating]),
+        "a zeroed column detaches from a sibling clone"
+    );
+    let preserves_bits = |actual: &[f64]| {
+        actual.len() == original.len()
+            && actual
+                .iter()
+                .zip(&original)
+                .all(|(value, expected)| value.to_bits() == expected.to_bits())
+    };
+    assert!(
+        preserves_bits(&pre_period[heating]),
+        "the snapshot keeps every original bit, including the signed zero"
+    );
+    assert!(
+        preserves_bits(&sibling.columns[heating]),
+        "the sibling clone keeps every original bit, including the signed zero"
+    );
+    assert!(
+        schedule.columns[heating]
+            .iter()
+            .take(4344)
+            .all(|v| *v == 0.0),
+        "the live column carries the zeroed steps"
     );
 }

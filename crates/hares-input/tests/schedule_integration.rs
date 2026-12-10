@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, TimeZone, Timelike};
@@ -41,11 +42,11 @@ fn make_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
     for (idx, (name, col)) in columns.iter().enumerate() {
         column_names.push((*name).to_string());
         column_index.insert((*name).to_string(), idx);
-        data.push(col.to_vec());
+        data.push(Arc::new(col.to_vec()));
     }
 
     ScheduleTimeSeries {
-        timestamps,
+        timestamps: Arc::new(timestamps),
         column_names,
         columns: data,
         column_index,

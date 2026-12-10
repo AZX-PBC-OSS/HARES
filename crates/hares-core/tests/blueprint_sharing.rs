@@ -191,6 +191,45 @@ fn builds_share_parsed_inputs() {
     assert!(Arc::ptr_eq(&i1.defaults, &i2.defaults), "one defaults load");
 }
 
+/// Two dwellings built from one blueprint share the schedule table's
+/// timestamps and every untouched column by pointer: the per-dwelling
+/// build clones the series cheaply and only detaches a column a write
+/// touches. The fixture declares no unavailable periods, so the build's
+/// assembly leaves every original column shared.
+#[test]
+fn blueprint_dwellings_share_schedule_columns_and_timestamps() {
+    let blueprint = DwellingBlueprint::from_config(cz4a_config(start_at(), 3600))
+        .expect("the blueprint builds");
+    let d1 = blueprint.build().expect("the first build");
+    let d2 = blueprint.build().expect("the second build");
+    let shared = blueprint.resampled_schedule();
+    let s1 = d1.environment.schedule();
+    let s2 = d2.environment.schedule();
+
+    assert!(
+        Arc::ptr_eq(&s1.timestamps, &shared.timestamps),
+        "a build shares the blueprint's timestamps"
+    );
+    assert!(
+        Arc::ptr_eq(&s1.timestamps, &s2.timestamps),
+        "sibling dwellings share the timestamps"
+    );
+    assert!(
+        s1.columns.len() >= shared.columns.len(),
+        "the build keeps the blueprint's columns"
+    );
+    for (col, shared_col) in shared.columns.iter().enumerate() {
+        assert!(
+            Arc::ptr_eq(&s1.columns[col], shared_col),
+            "dwelling 1 shares column {col} with the blueprint"
+        );
+        assert!(
+            Arc::ptr_eq(&s1.columns[col], &s2.columns[col]),
+            "sibling dwellings share column {col}"
+        );
+    }
+}
+
 /// Blueprints from different HPXML documents, built over one shared
 /// weather handle and one shared schedule handle, hold the same weather
 /// `Arc` and the same resampled-series `Arc`, and each one's run is
@@ -417,7 +456,35 @@ fn site_offset_reads_content_sources() {
         hares_core::dwelling::site_offset(&content_config).expect("the content offset resolves");
     assert_eq!(
         from_paths, from_content,
-        "the pre-pass reads content from memory"
+        "the direct resolver reads content from memory"
+    );
+
+    let cache = hares_input::SiteMetaCache::new();
+    let cached_path = hares_core::dwelling::site_offset_cached_with_diagnostics(
+        &cache,
+        &path_config.hpxml,
+        &path_config.weather,
+        &path_config.settings.sim_config.site_location,
+    );
+    let cached_content = hares_core::dwelling::site_offset_cached_with_diagnostics(
+        &cache,
+        &content_config.hpxml,
+        &content_config.weather,
+        &content_config.settings.sim_config.site_location,
+    );
+    assert_eq!(
+        cached_path.offset.expect("the cached path offset resolves"),
+        from_paths
+    );
+    assert_eq!(
+        cached_content
+            .offset
+            .expect("the cached content offset resolves"),
+        from_content
+    );
+    assert_eq!(
+        cached_path.diagnostics, cached_content.diagnostics,
+        "path and content sources produce the same typed diagnostics"
     );
 }
 

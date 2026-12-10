@@ -12,6 +12,8 @@
 //! 9. normalize_column_name dedup / import from schedule in validation
 //! 10. Foundation warnings surface as structured parse warnings
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Duration};
 
 use hares_input::defaults::DefaultsStore;
@@ -99,12 +101,12 @@ fn empty_weather_ts() -> WeatherTimeSeries {
 
 fn empty_schedule_ts() -> ScheduleTimeSeries {
     ScheduleTimeSeries {
-        timestamps: vec![
+        timestamps: Arc::new(vec![
             DateTime::parse_from_rfc3339("2021-01-01T00:00:00-07:00").unwrap(),
             DateTime::parse_from_rfc3339("2021-01-01T01:00:00-07:00").unwrap(),
-        ],
+        ]),
         column_names: vec!["Load (kW)".to_string()],
-        columns: vec![vec![1.0, 2.0]],
+        columns: vec![Arc::new(vec![1.0, 2.0])],
         column_index: [("Load (kW)".to_string(), 0)].into_iter().collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
@@ -740,7 +742,7 @@ fn validate_cross_inputs_handles_the_latest_schedule_timestamp() {
     let mut schedule = empty_schedule_ts();
     let offset = *schedule.timestamps[0].offset();
     let last = DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&offset);
-    schedule.timestamps = vec![last - Duration::hours(1), last];
+    schedule.timestamps = Arc::new(vec![last - Duration::hours(1), last]);
     schedule.timestamp_origin = ScheduleTimestampOrigin::ExplicitOffsetAware;
 
     let report = validate_cross_inputs(
@@ -766,10 +768,10 @@ fn validate_cross_inputs_compares_naive_schedule_coverage_by_wall_clock() {
     let building = parse_building(&xml).expect("should parse");
     let weather = empty_weather_ts();
     let mut schedule = empty_schedule_ts();
-    schedule.timestamps = vec![
+    schedule.timestamps = Arc::new(vec![
         DateTime::parse_from_rfc3339("2021-01-01T00:00:00Z").unwrap(),
         DateTime::parse_from_rfc3339("2021-01-01T01:00:00Z").unwrap(),
-    ];
+    ]);
     schedule.timestamp_origin = ScheduleTimestampOrigin::ExplicitLocalNaive;
     let start = DateTime::parse_from_rfc3339("2021-01-01T00:00:00-07:00").unwrap();
     let end = DateTime::parse_from_rfc3339("2021-01-01T02:00:00-07:00").unwrap();
@@ -1035,9 +1037,9 @@ fn validation_uses_normalized_column_names_for_matching() {
     // This proves there is no duplicate normalize_column_name -- the
     // validation module imports it from the schedule module.
     let schedule = ScheduleTimeSeries {
-        timestamps: vec![],
+        timestamps: Arc::new(vec![]),
         column_names: vec!["Clothes  Washer   (kW)".to_string()],
-        columns: vec![vec![]],
+        columns: vec![Arc::new(vec![])],
         column_index: [("Clothes  Washer   (kW)".to_string(), 0)]
             .into_iter()
             .collect(),
@@ -1058,9 +1060,9 @@ fn validation_uses_normalized_column_names_for_matching() {
 fn validation_detects_missing_column_even_with_spacing() {
     // Verify that a truly missing column is reported even when normalization is active
     let schedule = ScheduleTimeSeries {
-        timestamps: vec![],
+        timestamps: Arc::new(vec![]),
         column_names: vec!["Clothes  Washer   (kW)".to_string()],
-        columns: vec![vec![]],
+        columns: vec![Arc::new(vec![])],
         column_index: [("Clothes  Washer   (kW)".to_string(), 0)]
             .into_iter()
             .collect(),

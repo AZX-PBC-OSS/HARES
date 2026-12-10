@@ -13,6 +13,7 @@ static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
 use pyo3::prelude::*;
 
 mod conversions;
+mod py_action_plan;
 mod py_actor;
 mod py_blueprint;
 mod py_calibration;
@@ -39,6 +40,21 @@ mod py_water_heater;
 mod py_weather;
 mod py_weather_resample;
 mod utils;
+
+/// The RL batch-step benchmark's in-process entry points. The extension's
+/// Rust types stay private to this crate, and a bench target is a separate
+/// crate, so the `rl_batch_step` bench reaches the same `pub fn`s the
+/// extension registers through this `doc(hidden)` facade rather than an
+/// installed extension module (whose build interpreter need not match the
+/// one the bench links).
+#[doc(hidden)]
+pub mod bench_api {
+    pub use crate::py_action_plan::PyActionPlan;
+    pub use crate::py_config::{PySimulationConfig, PyWarmupArg, WholeSeconds};
+    pub use crate::py_dwelling::PyDwelling;
+    pub use crate::py_gym::{PyObservationPlan, batch_step_py, batch_step_with_plan_py};
+    pub use crate::py_inputs::PyParsedWeather;
+}
 
 use py_actor::{
     PyActor, PyDRLevel, PyDispatchRequest, PyMode, PyOutputVariable, PyPriority, PySignal,
@@ -80,6 +96,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_calibration::PyCalibrationDwelling>()?;
     m.add_class::<py_calibration::PyCalibrationRun>()?;
     m.add_class::<py_gym::PyObservationPlan>()?;
+    m.add_class::<py_action_plan::PyActionPlan>()?;
     m.add_class::<py_callback::PyBatchInfo>()?;
     m.add_class::<PyTimestepsIter>()?;
     m.add_class::<PySimulationConfig>()?;
@@ -244,6 +261,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PyMode", m.getattr("Mode")?)?;
 
     m.add_function(wrap_pyfunction!(py_gym::batch_step_py, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gym::batch_step_with_plan_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::clip_action_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::field_bounds_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_gym::field_bounds_table_py, m)?)?;

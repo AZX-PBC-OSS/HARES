@@ -5,8 +5,9 @@
 //! blueprint build reads the shared handles, never the files again.
 
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
@@ -517,6 +518,7 @@ fn parse_weather_str(
 ///
 /// [`HaresError`] when the document cannot be read or its site extracted.
 pub fn read_site_input(source: &InputSource) -> Result<crate::hpxml::Site, HaresError> {
+    crate::parse_counts::bump_site_read();
     let xml = source.read_text()?;
     crate::hpxml::building::read_site_str(&xml)
         .map_err(|err| HaresError::Io(format!("HPXML site read failed: {err}")))
@@ -525,6 +527,7 @@ pub fn read_site_input(source: &InputSource) -> Result<crate::hpxml::Site, Hares
 /// The fleet's alignment pre-pass reads a home's weather metadata through
 /// this.
 pub fn read_weather_meta_input(input: &WeatherInput) -> Result<WeatherMeta, HaresError> {
+    crate::parse_counts::bump_weather_meta_read();
     match input {
         WeatherInput::Path(path) => crate::read_weather_meta(path)
             .map_err(|err| HaresError::Io(format!("weather header read failed: {err}"))),
@@ -570,6 +573,180 @@ fn weather_meta_from_lines(
         }),
     }
     .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))
+}
+
+/// The fleet alignment pre-pass's shared site-metadata cache: one successful
+/// physical read per unique site or weather header, however many homes request
+/// it concurrently.
+///
+/// The read runs outside the cache's map lock, so distinct keys read
+/// concurrently; a caller that arrives while its key's read is in flight
+/// waits for that one read rather than starting a second. A failed read
+/// caches nothing and wakes the waiters to retry, and a read that panics
+/// removes the in-flight slot and wakes the waiters before the panic
+/// resumes, so no waiter hangs.
+///
+/// The cache holds only the raw [`crate::hpxml::Site`] and [`WeatherMeta`]
+/// headers, never a parsed document, and never increments the full-document
+/// parse counters. It is scoped to one pre-pass and dropped before the homes run.
+#[derive(Debug, Default)]
+pub struct SiteMetaCache {
+    sites: SingleFlight<SourceIdentity, crate::hpxml::Site>,
+    weather: SingleFlight<WeatherCacheKey, WeatherMeta>,
+}
+
+impl SiteMetaCache {
+    /// An empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The home's HPXML site, read once per unique source.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the source cannot be read or its site extracted.
+    pub fn site(&self, source: &InputSource) -> Result<Arc<crate::hpxml::Site>, HaresError> {
+        self.sites
+            .get_or_try_init(source.identity(), || read_site_input(source))
+    }
+
+    /// The home's weather header, read once per unique input.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the input cannot be read or its header parsed.
+    pub fn weather_meta(&self, input: &WeatherInput) -> Result<Arc<WeatherMeta>, HaresError> {
+        self.weather
+            .get_or_try_init(input.identity(), || read_weather_meta_input(input))
+    }
+}
+
+/// A single-flight cache: one successful read per key, with concurrent callers
+/// of the same key waiting for the one in-flight read and concurrent callers of
+/// distinct keys reading independently. The read runs outside the map lock,
+/// so a slow key never blocks another.
+#[derive(Debug)]
+struct SingleFlight<K, V> {
+    entries: Mutex<HashMap<K, Entry<V>>>,
+}
+
+impl<K, V> Default for SingleFlight<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// A key's cache entry: an in-flight read other callers wait on, or the
+/// read's value.
+#[derive(Debug)]
+enum Entry<V> {
+    InFlight(Arc<InFlight>),
+    Ready(Arc<V>),
+}
+
+/// The in-flight read's completion signal: waiters block on `ready` until
+/// the leader sets `done`, then re-check the map.
+#[derive(Debug)]
+struct InFlight {
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self
+                .ready
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn finish(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        self.ready.notify_all();
+    }
+}
+
+impl<K, V> SingleFlight<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    /// The value for `key`, read by `read` exactly once while no caller can
+    /// race a second read of the same key. `read` runs outside the map lock.
+    ///
+    /// A read that returns `Err` caches nothing: its slot is removed and the
+    /// waiters wake to retry. A read that panics removes its slot and wakes
+    /// the waiters before the panic resumes, so no waiter hangs.
+    fn get_or_try_init<E, F>(&self, key: K, read: F) -> Result<Arc<V>, E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        loop {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            match entries.get(&key) {
+                Some(Entry::Ready(value)) => return Ok(Arc::clone(value)),
+                Some(Entry::InFlight(in_flight)) => {
+                    let in_flight = Arc::clone(in_flight);
+                    drop(entries);
+                    in_flight.wait();
+                }
+                None => {
+                    let in_flight = Arc::new(InFlight::new());
+                    entries.insert(key.clone(), Entry::InFlight(Arc::clone(&in_flight)));
+                    drop(entries);
+                    return self.lead(key, in_flight, read);
+                }
+            }
+        }
+    }
+
+    /// Performs the leader's read and publishes its outcome: the value is
+    /// stored for the waiters, a failure removes the slot so a retry
+    /// re-reads, and a panic removes the slot before the panic resumes.
+    fn lead<E, F>(&self, key: K, in_flight: Arc<InFlight>, read: F) -> Result<Arc<V>, E>
+    where
+        F: FnOnce() -> Result<V, E>,
+    {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(read));
+        match outcome {
+            Ok(Ok(value)) => {
+                let value = Arc::new(value);
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                entries.insert(key, Entry::Ready(Arc::clone(&value)));
+                drop(entries);
+                in_flight.finish();
+                Ok(value)
+            }
+            Ok(Err(err)) => {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                entries.remove(&key);
+                drop(entries);
+                in_flight.finish();
+                Err(err)
+            }
+            Err(payload) => {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                entries.remove(&key);
+                drop(entries);
+                in_flight.finish();
+                panic::resume_unwind(payload);
+            }
+        }
+    }
 }
 
 /// One schedule: a parsed CSV or a generated schedule, parsed (generated)
@@ -1508,6 +1685,201 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&first_inputs.hpxml, &second_inputs.hpxml),
             "different contents are different parses"
+        );
+    }
+
+    /// Eight concurrent callers of one key perform one read: the first is
+    /// the leader and the rest wait for its value, so every caller shares
+    /// the same allocation.
+    #[test]
+    fn single_flight_reads_once_for_concurrent_same_key() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let reads = Arc::clone(&reads);
+            let start = Arc::clone(&start);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                cache
+                    .get_or_try_init(7, || {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        Ok::<u32, ()>(7)
+                    })
+                    .expect("the read succeeds")
+            }));
+        }
+        let values: Vec<Arc<u32>> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join"))
+            .collect();
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "eight concurrent callers of one key perform one read"
+        );
+        for value in &values[1..] {
+            assert!(
+                Arc::ptr_eq(&values[0], value),
+                "every caller shares the one read's value"
+            );
+        }
+    }
+
+    /// Distinct keys read concurrently: each read announces itself and then
+    /// waits for the other, so the second read must start while the first
+    /// is still in flight. A cache that held the map lock across the read
+    /// would let only the first start, and the bounded receive fails rather
+    /// than hanging.
+    #[test]
+    fn single_flight_distinct_keys_read_concurrently() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
+        let (started_tx, started_rx) = mpsc::channel::<u32>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let mut handles = Vec::new();
+        for key in [1u32, 2] {
+            let cache = Arc::clone(&cache);
+            let started_tx = started_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            handles.push(thread::spawn(move || {
+                cache
+                    .get_or_try_init(key, || {
+                        started_tx.send(key).expect("announce the read");
+                        let release = release_rx.lock().expect("release lock");
+                        release
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("both distinct keys read at once");
+                        Ok::<u32, ()>(key)
+                    })
+                    .expect("the read succeeds")
+            }));
+        }
+
+        let first = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first read starts");
+        let second = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second read starts while the first is in flight");
+        assert_ne!(first, second, "two distinct keys read");
+        release_tx.send(()).expect("release");
+        release_tx.send(()).expect("release");
+        for handle in handles {
+            handle.join().expect("join");
+        }
+    }
+
+    /// A failed read caches nothing: its slot is removed and the next call
+    /// reads again, so a transient failure is never sticky.
+    #[test]
+    fn single_flight_does_not_cache_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache: SingleFlight<u32, u32> = SingleFlight::default();
+        let reads = AtomicUsize::new(0);
+        let first: Result<Arc<u32>, &str> = cache.get_or_try_init(1, || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Err("the read failed")
+        });
+        assert_eq!(first.expect_err("the first read fails"), "the read failed");
+        let second = cache
+            .get_or_try_init(1, || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, &str>(42)
+            })
+            .expect("the retry reads again");
+        assert_eq!(*second, 42);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "a failed read caches nothing: the retry reads again"
+        );
+    }
+
+    /// A leader panic frees the in-flight slot: whether the follower is
+    /// already waiting or arrives just after the cleanup, its retry reads
+    /// the value instead of hanging on the dead leader's slot.
+    #[test]
+    fn single_flight_leader_panic_releases_the_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (in_read_tx, in_read_rx) = mpsc::channel::<()>();
+        let (panic_tx, panic_rx) = mpsc::channel::<()>();
+        let (follower_started_tx, follower_started_rx) = mpsc::channel::<()>();
+        let (follower_result_tx, follower_result_rx) = mpsc::channel();
+
+        // Hold the leader's read open until the follower has started. The
+        // follower's result is bounded so a leaked slot fails cleanly rather
+        // than leaving the test blocked in join.
+        let leader_cache = Arc::clone(&cache);
+        let leader_reads = Arc::clone(&reads);
+        let leader = thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                leader_cache.get_or_try_init(1, || {
+                    leader_reads.fetch_add(1, Ordering::SeqCst);
+                    in_read_tx.send(()).expect("announce the read");
+                    panic_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the follower starts");
+                    panic!("injected leader panic");
+                    #[allow(unreachable_code)]
+                    Ok::<u32, ()>(0)
+                })
+            }))
+        });
+
+        in_read_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the leader is in its read");
+        let follower_cache = Arc::clone(&cache);
+        let follower_reads = Arc::clone(&reads);
+        let follower = thread::spawn(move || {
+            follower_started_tx.send(()).expect("announce the follower");
+            let result = follower_cache.get_or_try_init(1, || {
+                follower_reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, ()>(99)
+            });
+            follower_result_tx
+                .send(result)
+                .expect("report the follower result");
+        });
+
+        follower_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the follower starts");
+        panic_tx.send(()).expect("release the leader");
+
+        assert!(
+            leader.join().expect("the leader thread joins").is_err(),
+            "the leader's read panics through to its caller"
+        );
+        let follower_value = follower_result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the follower does not hang on the panicked leader's slot")
+            .expect("the follower retries and succeeds");
+        follower.join().expect("the follower thread joins");
+        assert_eq!(*follower_value, 99);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "the leader's panic cached nothing: the follower re-read"
         );
     }
 }

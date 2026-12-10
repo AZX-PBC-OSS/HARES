@@ -39,33 +39,89 @@ fn one_shot_requested() -> bool {
     std::env::var("HARES_FLEET_FOLD_ONCE").is_ok()
 }
 
+/// The one-shot annual schedule mode (`HARES_FLEET_SCHEDULE_MODE`): `shared`
+/// gives every home one schedule document (the parsed schedule and its
+/// columns are shared by pointer across the fleet), `heterogeneous` gives
+/// every home its own rotated schedule (nothing is shared). Unset keeps the
+/// default one-shot: a 24-hour shared-schedule fold, unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScheduleMode {
+    Shared,
+    Heterogeneous,
+}
+
+/// The requested one-shot schedule mode, or `None` when the variable is
+/// unset (the unchanged default). An unrecognised value refuses the run
+/// rather than measuring a silently different workload.
+fn schedule_mode() -> Option<ScheduleMode> {
+    match std::env::var("HARES_FLEET_SCHEDULE_MODE").ok().as_deref() {
+        None => None,
+        Some("shared") => Some(ScheduleMode::Shared),
+        Some("heterogeneous") => Some(ScheduleMode::Heterogeneous),
+        Some(other) => {
+            panic!("HARES_FLEET_SCHEDULE_MODE must be `shared` or `heterogeneous`, got {other:?}")
+        }
+    }
+}
+
 /// The one-shot measurement mode (`HARES_FLEET_FOLD_ONCE` =
 /// `<chunk_size>/<homes>`): one fleet run per fresh process, so the
 /// process's high-water mark is that one workload's own, never another
 /// benchmarking's inherited peak. Prints the folded home count, the run's
 /// wall seconds and the `VmHWM` read from `/proc/self/status` at run end.
+///
+/// `HARES_FLEET_SCHEDULE_MODE=shared|heterogeneous` switches the workload
+/// to one year at the fleet step: `shared` keeps every home on one schedule
+/// document, `heterogeneous` gives each home its own rotated schedule. Unset
+/// keeps the original 24-hour single-shared-schedule one-shot.
 fn run_fleet_fold_once() {
     let request = std::env::var("HARES_FLEET_FOLD_ONCE").expect("checked above");
     let (chunk_size, homes) = request.split_once('/').expect("<chunk>/<homes>");
     let chunk_size: usize = chunk_size.parse().expect("chunk size parses");
     let homes: usize = homes.parse().expect("home count parses");
+    let mode = schedule_mode();
+
+    // The annual workload the schedule mode selects; unset keeps the 24-hour
+    // one-shot.
+    let duration = match mode {
+        None => chrono::Duration::hours(24),
+        Some(_) => chrono::Duration::days(365),
+    };
 
     let temp = tempfile::tempdir().expect("benchmark directory");
     let dir = temp.path();
-    let schedule_path = common::numbered_path(dir, "hares-bench-fold-schedule", "csv");
     let weather_path = common::numbered_path(dir, "hares-bench-fold-weather", "epw");
-    common::write_schedule_csv(&schedule_path);
     common::write_weather_epw(&weather_path);
+    // The shared schedule the default and `shared` modes give every home;
+    // `heterogeneous` writes one rotated annual schedule per home instead.
+    let shared_schedule = common::numbered_path(dir, "hares-bench-fold-schedule", "csv");
+    match mode {
+        None => common::write_schedule_csv(&shared_schedule),
+        Some(ScheduleMode::Shared) => common::write_annual_schedule_csv(&shared_schedule, 0),
+        Some(ScheduleMode::Heterogeneous) => {}
+    }
 
     let configs = (0..homes)
         .map(|idx| {
+            let schedule_path = match mode {
+                Some(ScheduleMode::Heterogeneous) => {
+                    let path = common::numbered_path(
+                        dir,
+                        &format!("hares-bench-fold-schedule-{idx}"),
+                        "csv",
+                    );
+                    common::write_annual_schedule_csv(&path, idx);
+                    path
+                }
+                None | Some(ScheduleMode::Shared) => shared_schedule.clone(),
+            };
             let mut config = common::build_dwelling_config(
                 dir,
                 idx as i64 + 1,
-                schedule_path.clone(),
+                schedule_path,
                 weather_path.clone(),
                 common::repo_defaults_path(),
-                chrono::Duration::hours(24),
+                duration,
             );
             // The production fleet shape: the homes write no own files, so
             // the fleet report is the only report and the fold reads only
@@ -85,8 +141,13 @@ fn run_fleet_fold_once() {
         Some(kb) => format!("{kb} kB"),
         None => "unavailable".to_string(),
     };
+    let mode_label = match mode {
+        None => "",
+        Some(ScheduleMode::Shared) => " (annual, schedule shared)",
+        Some(ScheduleMode::Heterogeneous) => " (annual, schedule heterogeneous)",
+    };
     println!(
-        "fleet_fold_once: chunk {chunk_size}, {homes} homes: {folded} folded in {:.3} s, VmHWM {rss}",
+        "fleet_fold_once: chunk {chunk_size}, {homes} homes{mode_label}: {folded} folded in {:.3} s, VmHWM {rss}",
         wall.as_secs_f64()
     );
 }

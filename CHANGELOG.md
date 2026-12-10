@@ -13,6 +13,55 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: `ActionPlan` and `batch_step_with_plan` on `hares._hares`
+  (re-exported from `hares`). `ActionPlan` freezes an action layout
+  (`action_layout`, `signal_type_by_equipment`, `action_bounds`), validating
+  duplicate and case-variant duplicate fields, removed action keys, unknown
+  signal types, a `deadband_c` column with no setpoint, and malformed bounds
+  once at construction; `batch_step_with_plan` provides the precompiled
+  action-plan path, stepping every environment detached with two lock
+  acquisitions per environment (a read-only validation pass, then one
+  execution lock per environment on the Rayon pool) and deterministic target
+  order. Precompiling the plan eliminates per-step Python action-layout and
+  bounds marshaling and plan compilation, reducing calling-thread allocations
+  2-3x on eligible batches, while total wall-clock latency remains governed
+  by Rayon step execution on small single-column layouts. It raises
+  `ValueError` for duplicate dwelling handles or a dwelling whose
+  `health_policy` sets `max_clamped_actions`; callers must guarantee no
+  concurrent dwelling mutation for the call's duration. Legacy `batch_step`
+  is the compatibility path outside those preconditions, keeps its exact
+  signature, and now compiles its action layout via `ActionPlan` so targets
+  dispatch in sorted (deterministic) order. Because of that compilation,
+  legacy `batch_step` now rejects case-variant duplicate fields (for example
+  `heat_c` and `HEAT_C` on the same equipment) and validates malformed
+  layouts even when `actions=None`.
+
+- Changed: `VecDwellingGymEnv.step` dispatches every eligible step through
+  `batch_step_with_plan` (the plan compiled once in the constructor) instead
+  of legacy `batch_step`: unique dwelling handles, no dwelling configuring
+  `health_policy.max_clamped_actions`, and no other thread mutating a
+  dwelling for the step's duration are the preconditions, and a stepping
+  dwelling's results are unchanged on all three paths (the precompiled
+  action-plan path, legacy `batch_step`, the pure-Python fallback).
+
+- Changed: `VecDwellingGymEnv.step` on the pure-Python fallback (a caller
+  forcing the module's `rust_batch_step` to `None`) reports a failed step
+  or a failed observation read, of either engine failure family (a
+  `RuntimeError` or a `ValueError` class), as that environment's terminated row
+  (`info["error"]`, `info["error_msg"]`, `info["observation_error"]` and,
+  for a poisoned dwelling, `info["dwelling_fatal"]`, with the last
+  observation kept on a step failure and NaNs on an observation failure)
+  instead of raising out of `step()`: the row contract the two native
+  paths already published.
+
+- Changed: `clip_action` with an empty action and layout is a true no-op:
+  it no longer records external input or by itself makes the finished run
+  non-replayable. This keeps no-action single and vector gym steps aligned
+  with both native batch entrypoints.
+
+- Changed: an extreme negative HPXML site UTC offset is refused as an input
+  error instead of overflowing the offset-range check and panicking.
+
 - Removed: the `hares_core::environment::SurfaceIrradianceTable` type,
   `EnvironmentManager::shared_surface_irradiance()`, and the unused
   `hares_input::forcing::ForcingRow::solar_zenith_deg` field from the Rust

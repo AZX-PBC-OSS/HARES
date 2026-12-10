@@ -654,7 +654,7 @@ impl DwellingBlueprintBuilder {
 pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresError> {
     let offset_secs = offset_hours * 3600.0;
     let secs = offset_secs.round() as i32;
-    if !offset_secs.is_finite() || secs.abs() >= 86_400 {
+    if !offset_secs.is_finite() || secs.unsigned_abs() >= 86_400 {
         return Err(HaresError::Dwelling(format!(
             "site UTC offset {offset_hours} h is not a finite offset within \
              ±24 h; the site's offset is a physical input and no UTC \
@@ -672,8 +672,9 @@ pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresErro
 /// call, with no schedule, no defaults tree and no weather row read) and
 /// the config's site-location override through `resolve_site_location`,
 /// the offset hours converted with the blueprint's checked conversion.
-/// The fleet's alignment pre-pass reads every home's offset through this
-/// before the first home runs.
+/// The fleet's alignment pre-pass resolves every home's offset through
+/// [`site_offset_cached_with_diagnostics`], the cached, diagnostics-returning
+/// twin of this, before the first home runs.
 ///
 /// # Errors
 ///
@@ -706,6 +707,77 @@ pub fn site_offset_from_inputs(
         .map_err(|err| HaresError::Io(format!("HPXML site read failed: {err}")))?;
     let weather_meta = hares_input::read_weather_meta_input(weather)
         .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))?;
-    let location = resolve_site_location(&site, &weather_meta, override_location);
-    checked_offset(location.utc_offset_h)
+    let resolution = resolve_offset_from_headers(&site, &weather_meta, override_location);
+    hares_input::emit_site_diagnostics(&resolution.diagnostics);
+    resolution.offset
+}
+
+/// One home's site-offset resolution for the fleet's alignment pre-pass:
+/// the resolved offset (or the failure the home's own run repeats) and the
+/// site-location diagnostics the resolution produced, in emission order.
+///
+/// The pre-pass resolves every home on a worker thread, where no tracing
+/// event may be written, and emits each resolution's diagnostics serially
+/// in entry order. A failed site or header read carries no diagnostics; a
+/// resolved location carries at least its announce event, even when the
+/// offset check then fails.
+#[derive(Debug)]
+#[must_use]
+pub struct SiteOffsetResolution {
+    /// The home's UTC offset, or the cause its run repeats.
+    pub offset: Result<FixedOffset, HaresError>,
+    /// The site-location diagnostics the resolution produced, in order.
+    pub diagnostics: Vec<hares_input::SiteDiagnostic>,
+}
+
+/// The offset resolution from an already-read site and weather header: the
+/// one body `site_offset_from_inputs` and
+/// [`site_offset_cached_with_diagnostics`] share, so the fleet pre-pass and
+/// the direct path cannot diverge.
+fn resolve_offset_from_headers(
+    site: &hares_input::hpxml::Site,
+    weather_meta: &hares_input::WeatherMeta,
+    override_location: &hares_input::SiteLocationOverride,
+) -> SiteOffsetResolution {
+    let (location, diagnostics) =
+        hares_input::resolve_site_location_with_diagnostics(site, weather_meta, override_location);
+    SiteOffsetResolution {
+        offset: checked_offset(location.utc_offset_h),
+        diagnostics,
+    }
+}
+
+/// The site-offset resolution over a home's inputs through the pre-pass's
+/// shared cache: the site and the weather header are read once per unique
+/// source, and the resolution's diagnostics are returned typed rather than
+/// emitted, so a worker thread writes no tracing event.
+///
+/// The returned resolution's `offset` is `Err` when the site or the weather
+/// header cannot be read, or the resolved offset is not a finite offset
+/// within ±24 h.
+pub fn site_offset_cached_with_diagnostics(
+    cache: &hares_input::SiteMetaCache,
+    hpxml: &InputSource,
+    weather: &WeatherInput,
+    override_location: &hares_input::SiteLocationOverride,
+) -> SiteOffsetResolution {
+    let site = match cache.site(hpxml) {
+        Ok(site) => site,
+        Err(err) => {
+            return SiteOffsetResolution {
+                offset: Err(HaresError::Io(format!("HPXML site read failed: {err}"))),
+                diagnostics: Vec::new(),
+            };
+        }
+    };
+    let weather_meta = match cache.weather_meta(weather) {
+        Ok(weather_meta) => weather_meta,
+        Err(err) => {
+            return SiteOffsetResolution {
+                offset: Err(HaresError::Io(format!("weather header read failed: {err}"))),
+                diagnostics: Vec::new(),
+            };
+        }
+    };
+    resolve_offset_from_headers(&site, &weather_meta, override_location)
 }

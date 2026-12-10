@@ -538,6 +538,7 @@ cargo bench -p hares-envelope        # envelope solver microbenchmarks
 cargo bench --bench single_building  # single-dwelling simulation
 cargo bench --bench fleet            # parallel multi-dwelling fleet
 cargo bench --bench rl_step          # RL environment step
+cargo bench -p hares-python --bench rl_batch_step  # RL batch-step boundary
 ```
 
 The sizes and diagnostics the PR gate skips are opt-in, so an ordinary
@@ -552,7 +553,10 @@ The sizes and diagnostics the PR gate skips are opt-in, so an ordinary
   Criterion groups with one run of a single fleet fold in a fresh process,
   printing its wall seconds and the kernel's own peak resident set (`VmHWM`).
   One workload per process is what makes that reading the fold's own rather
-  than an inherited high-water mark.
+  than an inherited high-water mark. `HARES_FLEET_SCHEDULE_MODE=shared` or
+  `heterogeneous` switches that one-shot to an annual workload, with every
+  home on one schedule document or each home on its own; unset keeps the
+  24-hour shared one-shot.
 
 When comparing HARES against OCHRE, build HARES in release mode without
 extra feature flags to match production configuration. Debug builds use

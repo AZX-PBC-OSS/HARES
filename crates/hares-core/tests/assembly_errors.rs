@@ -148,3 +148,26 @@ fn an_offset_that_rounds_to_24_hours_is_a_construction_error() {
         "the error names the value, got: {err}"
     );
 }
+
+/// An extreme negative offset is an input error too: its rounded seconds
+/// saturate to `i32::MIN`, whose absolute value is not representable.
+#[test]
+fn an_extreme_negative_utc_offset_is_a_construction_error() {
+    let mut config = cz2a_config(project_root().join("python/hares/defaults"));
+    let hpxml = std::fs::read_to_string(
+        project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"),
+    )
+    .expect("the HPXML fixture reads")
+    .replace(
+        "<UTCOffset dataSource='software'>-7.0</UTCOffset>",
+        "<UTCOffset dataSource='software'>-1000000.0</UTCOffset>",
+    );
+    config.hpxml = InputSource::Text(hpxml.into());
+    let err = DwellingBlueprint::from_config(config)
+        .err()
+        .expect("an extreme negative UTC offset cannot become a fixed offset");
+    assert!(
+        err.to_string().contains("-1000000"),
+        "the error names the value, got: {err}"
+    );
+}

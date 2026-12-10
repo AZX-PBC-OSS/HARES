@@ -5,12 +5,13 @@
 //! separate binary because `#[global_allocator]` applies to the whole test
 //! executable). The workload is the resample the fleet runs per dwelling: a
 //! 15-minute, 16-column ResStock schedule CSV (35040 rows) taken to the
-//! fleet's 1-minute step, then the per-dwelling copy the environment build
-//! holds. The counters' byte channel pins the schedule table's net growth;
-//! the value pin asserts the zero-order hold every representation must
-//! preserve bitwise.
+//! fleet's 1-minute step, then the per-dwelling clones the environment builds
+//! share through `Arc` pointers. The counters' byte channel pins the schedule
+//! table's net growth; the value pin asserts the zero-order hold every
+//! representation must preserve bitwise.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::DateTime;
 use hares_input::{
@@ -92,39 +93,98 @@ fn resample_holds_the_source_resolution_not_an_expanded_copy() {
         std::mem::size_of::<DateTime<chrono::FixedOffset>>(),
     );
 
-    // The fleet's per-dwelling cost: the resample plus the copy each
-    // dwelling's environment build holds (the blueprint's series is cloned
-    // per dwelling because the unavailable-period zeroing and the schedule
-    // injection write the build's own copy).
-    let (clone_bytes, clone_calls, clones) = measured(|| {
-        let clones: Vec<ScheduleTimeSeries> =
-            (0..10).map(|_| resampled.clone()).collect::<Vec<_>>();
-        clones
-    });
-    let per_dwelling_bytes = (resample_bytes + clone_bytes) / 10;
-    println!(
-        "10 per-dwelling copies: {clone_bytes} bytes, {clone_calls} calls; \
-         per dwelling (resample + one copy): {per_dwelling_bytes} bytes; \
-         fleet scale (10 dwellings): {} bytes",
-        resample_bytes + clone_bytes,
+    // On the compact sharing branch, resampled must share timestamps and every
+    // column directly with source by pointer rather than deep-copying them.
+    assert!(
+        Arc::ptr_eq(&source.timestamps, &resampled.timestamps),
+        "the compact resample shares the source timestamps by pointer"
     );
-    drop(clones);
+    assert_eq!(source.columns.len(), resampled.columns.len());
+    for (col, (src, dst)) in source.columns.iter().zip(&resampled.columns).enumerate() {
+        assert!(
+            Arc::ptr_eq(src, dst),
+            "the compact resample shares source column {col} by pointer"
+        );
+    }
 
-    // The held source rows cost about a fifteenth of the expanded copy's
-    // columns plus its per-row timestamps; the pin allows the held table
-    // twice its expected size so the counter's own overhead cannot flake.
+    // The held source rows cost about the table itself; the pin allows twice
+    // that so the counter's own overhead cannot flake. A materialised 1-minute
+    // expansion would be four times the columns, well past the pin.
     let source_table_bytes = (source.timestamps.len() * source.columns.len() * 8
         + source.timestamps.len() * std::mem::size_of::<DateTime<chrono::FixedOffset>>())
         as i64;
+    let expanded_bytes = source.timestamps.len() as i64 * 4 * source.columns.len() as i64 * 8;
     assert!(
-        per_dwelling_bytes < 2 * source_table_bytes,
-        "the schedule table costs {per_dwelling_bytes} bytes per dwelling at the \
-         1-minute step; holding the source-resolution rows costs about \
-         {source_table_bytes} bytes -- the resample must not materialise an \
-         upsampled copy per dwelling"
+        resample_bytes < 2 * source_table_bytes,
+        "the resample must hold the source-resolution rows rather than materialise \
+         the expanded copy: measured {resample_bytes} bytes for a \
+         ~{source_table_bytes}-byte table (an expansion would be ~{expanded_bytes} bytes)"
+    );
+
+    // Ten clones of the resampled series share the rows and columns by
+    // pointer: the per-dwelling cost is the clone's own name, index and
+    // handle tables.
+    let (clone_bytes, clone_calls, clones) =
+        measured(|| (0..10).map(|_| resampled.clone()).collect::<Vec<_>>());
+    println!(
+        "10 clones of the resampled series: {clone_bytes} bytes, {clone_calls} calls; \
+         per clone {} bytes",
+        clone_bytes / 10,
+    );
+    for (i, clone) in clones.iter().enumerate() {
+        assert!(
+            Arc::ptr_eq(&resampled.timestamps, &clone.timestamps),
+            "resampled clone {i} shares the timestamps"
+        );
+        assert_eq!(resampled.columns.len(), clone.columns.len());
+        for (col, (a, b)) in resampled.columns.iter().zip(&clone.columns).enumerate() {
+            assert!(Arc::ptr_eq(a, b), "resampled clone {i} shares column {col}");
+        }
+    }
+    drop(clones);
+    assert!(
+        clone_bytes < 64 * 1024,
+        "10 resampled clones must share the rows and columns by pointer: measured \
+         {clone_bytes} net bytes"
     );
 
     assert_zero_order_hold(&source, &resampled, 60);
+}
+
+/// Ten clones of the parsed 15-minute ResStock schedule share the timestamps
+/// and every column by pointer: the net allocation is the clones' own name,
+/// index and handle tables, not a second copy of the schedule table.
+#[test]
+fn cloning_a_parsed_schedule_shares_every_row_and_column() {
+    let source = resstock_schedule();
+    let (clone_bytes, clone_calls, clones) =
+        measured(|| (0..10).map(|_| source.clone()).collect::<Vec<_>>());
+    println!(
+        "10 clones of the parsed schedule: {clone_bytes} bytes, {clone_calls} calls, \
+         {} rows x {} columns",
+        source.timestamps.len(),
+        source.columns.len(),
+    );
+    let table_bytes = (source.timestamps.len() * source.columns.len() * 8
+        + source.timestamps.len() * std::mem::size_of::<DateTime<chrono::FixedOffset>>())
+        as i64;
+    assert!(
+        clone_bytes < 64 * 1024,
+        "10 clones must share the rows and columns by pointer: measured \
+         {clone_bytes} net bytes; a deep copy of the {table_bytes}-byte table \
+         would be ~{} bytes",
+        table_bytes * 10
+    );
+    for (i, clone) in clones.iter().enumerate() {
+        assert!(
+            Arc::ptr_eq(&source.timestamps, &clone.timestamps),
+            "clone {i} shares the timestamps"
+        );
+        assert_eq!(source.columns.len(), clone.columns.len());
+        for (col, (a, b)) in source.columns.iter().zip(&clone.columns).enumerate() {
+            assert!(Arc::ptr_eq(a, b), "clone {i} shares column {col}");
+        }
+    }
 }
 
 #[test]
@@ -137,11 +197,13 @@ fn a_stamp_unaligned_to_its_own_step_still_expands() {
     let start = DateTime::parse_from_rfc3339("2021-01-01T00:30:00-07:00")
         .expect("a valid offset timestamp");
     let source = ScheduleTimeSeries {
-        timestamps: (0..48)
-            .map(|i| start + chrono::Duration::hours(i as i64))
-            .collect(),
+        timestamps: Arc::new(
+            (0..48)
+                .map(|i| start + chrono::Duration::hours(i as i64))
+                .collect(),
+        ),
         column_names: vec!["occupants".to_string()],
-        columns: vec![(0..48).map(|i| f64::from(i) / 48.0).collect()],
+        columns: vec![Arc::new((0..48).map(|i| f64::from(i) / 48.0).collect())],
         column_index: [("occupants".to_string(), 0_usize)].into_iter().collect(),
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],

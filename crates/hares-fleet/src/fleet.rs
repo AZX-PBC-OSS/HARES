@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
+use hares_core::dwelling::SiteOffsetResolution;
 use hares_core::{
     Dwelling, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings, DwellingTelemetry,
     RunResult, SimulationEngine, StepResult, WarmupOutcome,
@@ -38,6 +39,10 @@ const DEFAULT_RESSTOCK_VERSION: ResStockVersion = ResStockVersion::V2025_1;
 pub const FLEET_REPORT_NAME: &str = "fleet";
 
 type ProgressCallback = Arc<dyn Fn(usize, usize) + Send + Sync + 'static>;
+
+/// One pre-pass entry's outcome: its site-offset resolution, or the panic
+/// payload its worker caught. The lowest-index panic resumes.
+type PrePassOutcome = std::result::Result<SiteOffsetResolution, Box<dyn std::any::Any + Send>>;
 
 /// Result type for fleet construction operations.
 pub type Result<T> = std::result::Result<T, FleetError>;
@@ -785,24 +790,21 @@ impl Fleet {
         // home whose site cannot be resolved declares no offset here; its
         // run fails for the same cause, the way the selection's per-home
         // restriction treats a home whose inputs fail to parse.
-        let home_offsets: Vec<Option<FixedOffset>> = self
-            .entries
-            .iter()
-            .map(
-                |entry| match hares_core::dwelling::site_offset(&entry.config) {
-                    Ok(offset) => Some(offset),
-                    Err(err) => {
-                        tracing::debug!(
-                            bldg_id = entry.config.settings.bldg_id,
-                            error = %err,
-                            "the fleet's site-offset pre-pass could not resolve the home; \
-                             its run fails for the same cause"
-                        );
-                        None
-                    }
-                },
+        //
+        // The pre-pass runs on the pool's workers over one shared
+        // single-flight cache, so a fleet that shares a site or a weather
+        // header reads it once, not once per home. The cache is pre-pass
+        // scoped: it is dropped before the shared parses and the chunks.
+        let meta_cache = hares_input::SiteMetaCache::new();
+        let home_offsets = self.resolve_site_offsets(|entry| {
+            hares_core::dwelling::site_offset_cached_with_diagnostics(
+                &meta_cache,
+                &entry.config.hpxml,
+                &entry.config.weather,
+                &entry.config.settings.sim_config.site_location,
             )
-            .collect();
+        });
+        drop(meta_cache);
         let fold_rows = decide_fold_rows(&home_offsets, self.alignment)?;
         // The alignment and offset the labels carry, at debug: the
         // declared alignment's, or the single-offset fleet's shared site
@@ -965,6 +967,49 @@ impl Fleet {
             n_succeeded,
             peak_live_home_results: peak_live,
         })
+    }
+
+    /// The alignment pre-pass: resolves every home's site offset on the
+    /// pool's workers and emits the site-location diagnostics serially in
+    /// entry order.
+    ///
+    /// Each entry's resolution runs under `catch_unwind`, and the collected
+    /// resolutions keep the entry order, so the diagnostics are emitted in
+    /// `0..N` order for every thread count and the lowest-index panic is
+    /// resumed after the entries before it have emitted, exactly as a serial
+    /// pre-pass would have unwound. `resolve` is the production resolution;
+    /// the generic parameter lets the ordering and panic contract be tested
+    /// with a controlled resolver.
+    fn resolve_site_offsets<R>(&self, resolve: R) -> Vec<Option<FixedOffset>>
+    where
+        R: Fn(&FleetEntry) -> SiteOffsetResolution + Sync,
+    {
+        let resolutions: Vec<PrePassOutcome> = self
+            .entries
+            .par_iter()
+            .map(|entry| panic::catch_unwind(AssertUnwindSafe(|| resolve(entry))))
+            .collect();
+        let mut home_offsets = Vec::with_capacity(self.entries.len());
+        for (entry, resolution) in self.entries.iter().zip(resolutions) {
+            let resolution = match resolution {
+                Ok(resolution) => resolution,
+                Err(payload) => panic::resume_unwind(payload),
+            };
+            hares_input::emit_site_diagnostics(&resolution.diagnostics);
+            match resolution.offset {
+                Ok(offset) => home_offsets.push(Some(offset)),
+                Err(err) => {
+                    tracing::debug!(
+                        bldg_id = entry.config.settings.bldg_id,
+                        error = %err,
+                        "the fleet's site-offset pre-pass could not resolve the home; \
+                         its run fails for the same cause"
+                    );
+                    home_offsets.push(None);
+                }
+            }
+        }
+        home_offsets
     }
 }
 
@@ -2642,6 +2687,54 @@ mod tests {
     /// test) execute the tests on shared threads, so every test here holds
     /// the lock for its whole body and the samples read the counters alone.
     static PARSE_COUNT_EXCLUSIVITY: Mutex<()> = Mutex::new(());
+
+    /// A tracing writer capturing formatted events into a shared buffer, so
+    /// the pre-pass tests can read the serial diagnostics emission.
+    #[derive(Clone)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CapturedLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .flush()
+        }
+    }
+
+    /// Run `f` under a DEBUG-level capturing subscriber and return the log
+    /// text. The pre-pass emits its diagnostics serially on the calling
+    /// thread, so the thread-local subscriber captures them; a worker
+    /// thread's events would not be captured, which is the point: the
+    /// pre-pass's workers emit nothing.
+    fn captured_debug(f: impl FnOnce()) -> String {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(CapturedLog(Arc::clone(&buf)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let captured = buf.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        String::from_utf8(captured).expect("the log buffer is utf-8")
+    }
 
     /// A root no test creates and a non-root user cannot: every path under it
     /// is missing, and nothing can be written there.
@@ -8007,6 +8100,220 @@ mod tests {
             1,
             "the three homes share one HPXML file: one parse, not one per home"
         );
+    }
+
+    /// The pre-pass's site and weather-header reads are cached per unique
+    /// source: three homes that share one HPXML and one weather file read
+    /// each header once, not once per home, and the reads never count as
+    /// full parses.
+    #[test]
+    fn site_offset_pre_pass_reads_each_shared_header_once() {
+        let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = tempdir().expect("temp dir");
+        let fleet = Fleet::from_buildings(build_valid_configs(dir.path(), 3))
+            .expect("the configs carry no reserved report or shared destination");
+        let before = hares_input::parse_counts::parse_counts();
+        let result = fleet
+            .simulate(&test_report(), 0, chunk(3))
+            .expect("the fleet runs");
+        let after = hares_input::parse_counts::parse_counts();
+        for home in &result.homes {
+            assert_eq!(
+                home.status,
+                HomeStatus::Ok,
+                "no home errors: {:?}",
+                home.status
+            );
+        }
+        assert_eq!(
+            after.site_reads - before.site_reads,
+            1,
+            "three homes share one HPXML: the pre-pass reads its site once"
+        );
+        assert_eq!(
+            after.weather_meta_reads - before.weather_meta_reads,
+            1,
+            "three homes share one weather file: the pre-pass reads its header once"
+        );
+        assert_eq!(
+            after.hpxml - before.hpxml,
+            1,
+            "the pre-pass's site read is not a full HPXML parse"
+        );
+        assert_eq!(
+            after.weather - before.weather,
+            1,
+            "the pre-pass's header read is not a full weather parse"
+        );
+    }
+
+    /// Distinct weather headers read once each: the golden fleet's three
+    /// homes share one HPXML but name three weather files, so the pre-pass
+    /// reads three headers and one site.
+    #[test]
+    fn site_offset_pre_pass_reads_each_distinct_weather_header_once() {
+        let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fleet = golden_fleet();
+        let before = hares_input::parse_counts::parse_counts();
+        let result = fleet
+            .simulate(&minutes_15(), 0, chunk(2))
+            .expect("the golden fleet runs");
+        let after = hares_input::parse_counts::parse_counts();
+        assert_eq!(result.homes.len(), 3);
+        assert_eq!(
+            after.weather_meta_reads - before.weather_meta_reads,
+            3,
+            "three distinct weather files: the pre-pass reads three headers"
+        );
+        assert_eq!(
+            after.site_reads - before.site_reads,
+            1,
+            "the three homes share one HPXML: the pre-pass reads its site once"
+        );
+    }
+
+    /// The pre-pass emits each home's diagnostics serially in entry order,
+    /// including the resolved-location announce before an invalid offset's
+    /// failure, at every supported test pool width.
+    #[test]
+    fn site_offset_pre_pass_emits_diagnostics_in_entry_order() {
+        let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = tempdir().expect("temp dir");
+        let missing_hpxml = dir.path().join("missing-home.xml");
+        let mut missing = mixed_offset_config(4, "bldg0000004", "G4803030_2018.csv", 0);
+        missing.settings.bldg_id = 40;
+        let mut invalid_offset = mixed_offset_config(4, "bldg0000004", "G4803030_2018.csv", 0);
+        invalid_offset
+            .settings
+            .sim_config
+            .site_location
+            .utc_offset_h = Some(24.0);
+        let fleet = Fleet::from_buildings(vec![
+            mixed_offset_config(2, "bldg0000002", "G0900090_2018.csv", 0),
+            DwellingConfig {
+                hpxml: InputSource::Path(missing_hpxml),
+                ..missing
+            },
+            invalid_offset,
+            mixed_offset_config(176227, "bldg0176227", "G0600770_2018.csv", 0),
+        ])
+        .expect("the configs carry no reserved report or shared destination");
+        for n_threads in [1, 2, 8] {
+            let pool = cached_fleet_pool(n_threads).expect("the fleet pool builds");
+            let captured = pool.install(|| {
+                captured_debug(|| {
+                    let cache = hares_input::SiteMetaCache::new();
+                    let offsets = fleet.resolve_site_offsets(|entry| {
+                        hares_core::dwelling::site_offset_cached_with_diagnostics(
+                            &cache,
+                            &entry.config.hpxml,
+                            &entry.config.weather,
+                            &entry.config.settings.sim_config.site_location,
+                        )
+                    });
+                    assert_eq!(
+                        offsets,
+                        vec![
+                            Some(FixedOffset::east_opt(-5 * 3600).expect("UTC-5")),
+                            None,
+                            None,
+                            Some(FixedOffset::east_opt(-8 * 3600).expect("UTC-8")),
+                        ],
+                        "the pre-pass resolves the valid homes and leaves both failures unresolved"
+                    );
+                })
+            });
+            let first = captured.find("UTC-5h").expect("home 0's announce");
+            let missing = captured
+                .find("could not resolve the home")
+                .expect("home 1's failure");
+            let invalid = captured.find("UTC+24h").expect("home 2's announce");
+            let invalid_failure = captured[invalid..]
+                .find("could not resolve the home")
+                .map(|position| invalid + position)
+                .expect("home 2's failure follows its announce");
+            let third = captured[invalid_failure..]
+                .find("UTC-8h")
+                .map(|position| invalid_failure + position)
+                .expect("home 3's announce");
+            assert!(
+                first < missing,
+                "home 0's diagnostics precede home 1's failure at {n_threads} threads"
+            );
+            assert!(
+                missing < invalid && invalid < invalid_failure && invalid_failure < third,
+                "both failures and their diagnostics retain entry order at {n_threads} threads"
+            );
+        }
+    }
+
+    /// The pre-pass resumes the lowest-index panic after the entries before
+    /// it have emitted, and never reaches the entries after it: the
+    /// serially reachable prefix, exactly as a serial pre-pass would unwind.
+    #[test]
+    fn site_offset_pre_pass_resumes_the_lowest_index_panic_after_the_prefix() {
+        let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _panic_hook = PanicHookGuard::new();
+        let dir = tempdir().expect("temp dir");
+        let fleet = Fleet::from_buildings(build_valid_configs(dir.path(), 3))
+            .expect("the configs carry no reserved report or shared destination");
+        for n_threads in [1, 2, 8] {
+            let pool = cached_fleet_pool(n_threads).expect("the fleet pool builds");
+            let captured = pool.install(|| {
+                captured_debug(|| {
+                    let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+                        fleet.resolve_site_offsets(|entry| {
+                            let bldg_id = entry.config.settings.bldg_id;
+                            match bldg_id {
+                                2 => panic!("injected pre-pass panic (first)"),
+                                3 => panic!("injected pre-pass panic (second)"),
+                                _ => SiteOffsetResolution {
+                                    offset: Ok(FixedOffset::east_opt(0).expect("UTC")),
+                                    diagnostics: vec![hares_input::SiteDiagnostic::Resolved(
+                                        hares_input::SiteLocation {
+                                            latitude_deg: bldg_id as f64,
+                                            longitude_deg: 0.0,
+                                            elevation_m: 0.0,
+                                            utc_offset_h: 0.0,
+                                            latitude_source: hares_input::FieldSource::Hpxml,
+                                            longitude_source: hares_input::FieldSource::Hpxml,
+                                            elevation_source: hares_input::FieldSource::Hpxml,
+                                            utc_offset_source: hares_input::FieldSource::Hpxml,
+                                        },
+                                    )],
+                                },
+                            }
+                        })
+                    }));
+                    let payload = caught.expect_err("the pre-pass resumes the injected panic");
+                    let message = panic_hook::panic_payload_to_string(payload);
+                    assert!(
+                        message.contains("injected pre-pass panic (first)"),
+                        "the lowest-index panic's payload resumes at {n_threads} threads, got: {message}"
+                    );
+                    assert!(
+                        !message.contains("(second)"),
+                        "the higher-index panic does not resume at {n_threads} threads, got: {message}"
+                    );
+                })
+            });
+            assert!(
+                captured.contains("lat=1.0000"),
+                "entry 0 emitted before the panic at {n_threads} threads, got: {captured}"
+            );
+            assert!(
+                !captured.contains("lat=3.0000"),
+                "no entry after the panic emitted at {n_threads} threads, got: {captured}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------

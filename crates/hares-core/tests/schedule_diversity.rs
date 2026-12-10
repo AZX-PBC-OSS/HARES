@@ -12,6 +12,7 @@
 //! the schedule is the generated family's.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::{Duration, TimeZone};
 
@@ -80,7 +81,7 @@ fn config(bldg_id: i64, master_seed: u64, scenario_seed: Option<u64>) -> Dwellin
 
 /// The resampled schedule's columns as raw f64 rows: the witness compares
 /// these bitwise.
-fn schedule_rows(dwelling: &Dwelling) -> Vec<Vec<f64>> {
+fn schedule_rows(dwelling: &Dwelling) -> Vec<Arc<Vec<f64>>> {
     let schedule = dwelling.blueprint().resampled_schedule();
     schedule.columns.clone()
 }

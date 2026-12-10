@@ -7,6 +7,7 @@
 //! beside the tempered fixture draw.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::TimeZone;
 use hares_input::defaults::DefaultsStore;
@@ -783,9 +784,9 @@ fn leap_year_schedule_flags_mar_1_and_dec_31_on_their_own_days() {
     }
     let n = timestamps.len();
     let mut schedule = hares_input::ScheduleTimeSeries {
-        timestamps,
+        timestamps: Arc::new(timestamps),
         column_names: vec!["hot_water_fixtures".to_string()],
-        columns: vec![vec![0.5; n]],
+        columns: vec![Arc::new(vec![0.5; n])],
         column_index: std::iter::once(("hot_water_fixtures".to_string(), 0)).collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::ColumnAggregation::Mean],

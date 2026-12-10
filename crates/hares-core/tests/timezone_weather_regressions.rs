@@ -121,9 +121,9 @@ fn hourly_schedule(start: DateTime<FixedOffset>) -> ScheduleTimeSeries {
     let mut index = HashMap::new();
     index.insert("occupancy".to_string(), 0);
     ScheduleTimeSeries {
-        timestamps,
+        timestamps: std::sync::Arc::new(timestamps),
         column_names: vec!["occupancy".to_string()],
-        columns: vec![values],
+        columns: vec![std::sync::Arc::new(values)],
         column_index: index,
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
