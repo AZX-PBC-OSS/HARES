@@ -31,9 +31,9 @@ use super::ground::{DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY, kusuda_achenbach_temp};
 // Numerical constants
 // ---------------------------------------------------------------------------
 
-/// Maximum number of history entries retained for the g-function convolution.
-/// At 60 s timesteps, 8760 entries × 60 s ≈ 146 hours ≈ 6.1 days of history.
-const MAX_HISTORY_ENTRIES: usize = 8760;
+/// Maximum number of load blocks held on one coalescing level before its two
+/// oldest blocks are merged onto the next level.
+const MAX_BLOCKS_PER_LEVEL: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Default borehole parameters
@@ -131,50 +131,100 @@ impl Default for BoreholeConfig {
 // Thermal history storage
 // ---------------------------------------------------------------------------
 
-/// A single entry in the heat rate history buffer.
-#[derive(Clone, Debug)]
-struct HistoryEntry {
-    /// Heat exchange rate with the ground [W] at this entry.
-    /// Positive = heat injected INTO the ground (heat pump in cooling mode
-    ///   rejecting heat to the ground loop; ground warms).
-    /// Negative = heat extracted FROM the ground (heat pump in heating mode
-    ///   removing energy from the ground loop; ground cools).
-    /// This sign convention follows Eskilson (1987): positive Q is
-    /// injection into the borehole.
+/// A contiguous interval over which the heat exchange rate is constant.
+///
+/// Positive `heat_rate_w` = heat injected INTO the ground (cooling/rejection).
+/// Negative = heat extracted FROM the ground (heating/extraction). See
+/// [`BoreholeGFunctionModel::record_heat_rate`] for the full sign convention.
+#[derive(Clone, Copy, Debug)]
+struct LoadBlock {
+    /// Heat exchange rate with the ground [W] over the block's duration.
     heat_rate_w: f64,
-    /// Cumulative elapsed simulation time at the END of this entry's
-    /// timestep [s].
-    elapsed_time_s: f64,
+    /// Duration of the block [s].
+    duration_s: f64,
 }
 
-/// Rolling buffer of past heat extraction/rejection rates used for
-/// g-function convolution.
-#[derive(Clone, Debug)]
-struct HeatRateHistory {
-    entries: VecDeque<HistoryEntry>,
-    /// Total elapsed simulation time [s] across all stored entries.
-    total_elapsed_s: f64,
-}
-
-impl HeatRateHistory {
-    fn new() -> Self {
+impl LoadBlock {
+    /// Merge two adjacent blocks, `older` then `newer`, into one block with the
+    /// same total duration and the duration-weighted average heat rate.
+    ///
+    /// When the two rates are exactly equal the merged rate is copied verbatim,
+    /// so a constant load stays bit-exact through any number of cascades.
+    fn merge(older: Self, newer: Self) -> Self {
+        let duration_s = older.duration_s + newer.duration_s;
+        let heat_rate_w = if older.heat_rate_w == newer.heat_rate_w {
+            older.heat_rate_w
+        } else {
+            older.heat_rate_w
+                + (newer.heat_rate_w - older.heat_rate_w) * (newer.duration_s / duration_s)
+        };
         Self {
-            entries: VecDeque::with_capacity(MAX_HISTORY_ENTRIES),
-            total_elapsed_s: 0.0,
+            heat_rate_w,
+            duration_s,
+        }
+    }
+}
+
+/// Past heat extraction/rejection rates stored as a discrete power-of-two
+/// binary hierarchical aggregation of contiguous load blocks.
+///
+/// Level 0 holds one block per recorded timestep, newest at the back. Once a
+/// level reaches [`MAX_BLOCKS_PER_LEVEL`] blocks its two oldest are merged into
+/// a single block on the next level, and the cascade repeats upward. The total
+/// block count therefore grows as `O(log N)` rather than `O(N)`, and no history
+/// is ever evicted.
+///
+/// Within every level blocks are ordered oldest at the front and newest at the
+/// back, and every block on level `l` is newer than every block on level
+/// `l + 1`. Walking levels from 0 upward with each level in reverse therefore
+/// visits the whole history newest to oldest, which is exactly the order the
+/// g-function convolution needs.
+#[derive(Clone, Debug)]
+struct AggregatedLoadHistory {
+    levels: Vec<VecDeque<LoadBlock>>,
+}
+
+impl AggregatedLoadHistory {
+    fn new() -> Self {
+        Self { levels: Vec::new() }
+    }
+
+    /// Most recent recorded heat rate [W], or 0.0 when nothing is recorded.
+    fn latest_heat_rate_w(&self) -> f64 {
+        self.levels
+            .first()
+            .and_then(|level| level.back())
+            .map_or(0.0, |block| block.heat_rate_w)
+    }
+
+    /// Append a block of heat rate `heat_rate_w` sustained for `duration_s`
+    /// seconds, coalescing any level that has filled up.
+    fn push(&mut self, heat_rate_w: f64, duration_s: f64) {
+        self.push_at_level(
+            0,
+            LoadBlock {
+                heat_rate_w,
+                duration_s,
+            },
+        );
+        let mut level = 0;
+        while self.levels[level].len() >= MAX_BLOCKS_PER_LEVEL {
+            let older = self.levels[level]
+                .pop_front()
+                .expect("level length checked above");
+            let newer = self.levels[level]
+                .pop_front()
+                .expect("level length checked above");
+            self.push_at_level(level + 1, LoadBlock::merge(older, newer));
+            level += 1;
         }
     }
 
-    /// Append a new entry representing heat rate `heat_rate_w` sustained for
-    /// duration `dt_s` seconds.
-    fn push(&mut self, heat_rate_w: f64, dt_s: f64) {
-        self.total_elapsed_s += dt_s;
-        if self.entries.len() >= MAX_HISTORY_ENTRIES {
-            self.entries.pop_front();
+    fn push_at_level(&mut self, level: usize, block: LoadBlock) {
+        if self.levels.len() <= level {
+            self.levels.resize_with(level + 1, VecDeque::new);
         }
-        self.entries.push_back(HistoryEntry {
-            heat_rate_w,
-            elapsed_time_s: self.total_elapsed_s,
-        });
+        self.levels[level].push_back(block);
     }
 }
 
@@ -477,7 +527,7 @@ fn g_function(tau: f64, rb_over_h: f64) -> f64 {
 #[derive(Debug)]
 pub struct BoreholeGFunctionModel {
     config: BoreholeConfig,
-    history: RwLock<HeatRateHistory>,
+    history: RwLock<AggregatedLoadHistory>,
     /// Characteristic time scale t_s = H² / (9α) [s].
     ts_s: f64,
     /// Dimensionless borehole radius r_b / H.
@@ -502,7 +552,7 @@ impl BoreholeGFunctionModel {
 
         Self {
             config,
-            history: RwLock::new(HeatRateHistory::new()),
+            history: RwLock::new(AggregatedLoadHistory::new()),
             ts_s,
             rb_over_h,
             rb_per_unit_length,
@@ -546,7 +596,7 @@ impl BoreholeGFunctionModel {
         // Add the resistive temperature drop from the most recent heat rate:
         // T_f = T_b + q' · R_b'
         // where q' is the heat rate per unit length per borehole.
-        let latest_q = history.entries.back().map(|e| e.heat_rate_w).unwrap_or(0.0);
+        let latest_q = history.latest_heat_rate_w();
         let n_bh = self.config.number_of_boreholes.max(1) as f64;
         let h = self.config.borehole_depth_m.max(1.0);
         // Heat extraction per unit length per borehole [W/m]
@@ -576,12 +626,12 @@ impl BoreholeGFunctionModel {
     /// Negative Q means heat extracted FROM the ground (heating/extraction →
     /// ground cools → ΔT_b < 0).
     ///
-    /// q_0 = 0 and g(0) = 0.
-    fn compute_wall_perturbation(&self, history: &HeatRateHistory) -> f64 {
-        if history.entries.is_empty() {
-            return 0.0;
-        }
-
+    /// The convolution is evaluated block by block over the aggregated
+    /// history, newest to oldest, as `Σ q_i · (g(age_start_i) − g(age_end_i))`.
+    /// This telescopes to the step-change form above when no blocks are merged
+    /// and approximates it when they are. The walk costs one `g_function` call
+    /// per stored block, which is `O(log N)`.
+    fn compute_wall_perturbation(&self, history: &AggregatedLoadHistory) -> f64 {
         let k_s = self.config.soil_conductivity_w_per_m_k;
         let h = self.config.borehole_depth_m.max(1.0);
         let n = self.config.number_of_boreholes.max(1) as f64;
@@ -589,25 +639,20 @@ impl BoreholeGFunctionModel {
         // Positive Q (injection) → positive ΔT_b (warming).
         let coeff = 1.0 / (2.0 * PI * k_s * h * n);
 
-        let current_time = history.total_elapsed_s;
         let ts = self.ts_s.max(f64::MIN_POSITIVE);
         let rb_over_h = self.rb_over_h;
 
+        let mut age_end_s = 0.0;
+        let mut g_end = 0.0;
         let mut sum = 0.0;
-        let mut prev_q: f64 = 0.0; // q_0 = 0
-        let mut prev_time: f64 = 0.0; // t_0 = 0
-
-        for entry in history.entries.iter() {
-            let qi = entry.heat_rate_w;
-            let delta_q = qi - prev_q;
-            // t_n - t_{i-1}: time since the START of this interval
-            let elapsed_s = (current_time - prev_time).max(0.0);
-            let tau = elapsed_s / ts;
-            let g_val = g_function(tau, rb_over_h);
-
-            sum += delta_q * g_val;
-            prev_q = qi;
-            prev_time = entry.elapsed_time_s;
+        for level in &history.levels {
+            for block in level.iter().rev() {
+                let age_start_s = age_end_s + block.duration_s;
+                let g_start = g_function(age_start_s / ts, rb_over_h);
+                sum += block.heat_rate_w * (g_start - g_end);
+                age_end_s = age_start_s;
+                g_end = g_start;
+            }
         }
 
         sum * coeff
@@ -632,8 +677,12 @@ impl BoreholeGFunctionModel {
     /// * `heat_rate_w` -- Net thermal power exchanged with the ground (W),
     ///   positive for injection (cooling), negative for extraction (heating).
     /// * `dt_s` -- Duration of the timestep (s).
+    ///
+    /// Non-finite `heat_rate_w` or `dt_s`, and `dt_s <= 0.0`, are no-ops: the
+    /// recorded history and [`Self::compute_entering_water_temp`] are left
+    /// untouched.
     pub fn record_heat_rate(&self, heat_rate_w: f64, dt_s: f64) {
-        if dt_s <= 0.0 {
+        if !heat_rate_w.is_finite() || !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
         self.history
@@ -968,14 +1017,15 @@ mod tests {
     }
 
     /// Multiple small entries produce the same result as one large entry
-    /// with the same total heat, within tolerance (temporal superposition).
+    /// with the same total heat: a constant load telescopes exactly, so any
+    /// difference is pure floating-point summation slack.
     #[test]
     fn superposition_linearity() {
         let model1 = BoreholeGFunctionModel::new(BoreholeConfig::default());
         let model2 = BoreholeGFunctionModel::new(BoreholeConfig::default());
         let env = make_test_env(10.0, 0.0, 35.0, 182.0);
 
-        // Model 1: 10 kW for 1 hour × 10 = 10 hours at constant 10 kW
+        // Model 1: 10 kW for 1 hour x 10 = 10 hours at constant 10 kW
         for _ in 0..10 {
             model1.record_heat_rate(10_000.0, 3600.0);
         }
@@ -985,10 +1035,9 @@ mod tests {
         model2.record_heat_rate(10_000.0, 36_000.0);
         let t2 = model2.compute_entering_water_temp(&env);
 
-        // Should be close (within 1°C) — temporal superposition is nearly linear
         assert!(
-            (t1 - t2).abs() < 1.0,
-            "discrete vs lumped history should agree within 1°C: t1={t1}, t2={t2}"
+            (t1 - t2).abs() <= 1e-11,
+            "discrete vs lumped constant load must agree within 1e-11 K: t1={t1}, t2={t2}"
         );
     }
 
@@ -1066,6 +1115,360 @@ mod tests {
             "higher R_b' should lower EWT during extraction: \
              high_Rb={t_high_rb}, low_Rb={t_low_rb}"
         );
+    }
+
+    // --- Aggregated load history and Duhamel oracle ---
+
+    /// Exact step-change Duhamel superposition over the raw pulse sequence.
+    ///
+    /// For a piecewise-constant heat rate history this evaluates
+    /// `sum_i (q_i - q_{i-1}) * g((t_n - t_{i-1}) / t_s)` directly, one term per
+    /// recorded pulse, which is the textbook temporal-superposition form and is
+    /// independent of the block aggregation the model uses.
+    fn raw_duhamel_wall_perturbation(model: &BoreholeGFunctionModel, pulses: &[(f64, f64)]) -> f64 {
+        let k_s = model.config.soil_conductivity_w_per_m_k;
+        let h = model.config.borehole_depth_m.max(1.0);
+        let n = model.config.number_of_boreholes.max(1) as f64;
+        let ts = model.ts_s.max(f64::MIN_POSITIVE);
+        let rb_over_h = model.rb_over_h;
+
+        let total_s: f64 = pulses.iter().map(|&(_, dt_s)| dt_s).sum();
+        let mut sum = 0.0;
+        let mut prev_q = 0.0;
+        let mut elapsed_start_s = 0.0;
+        for &(q_w, dt_s) in pulses {
+            let age_s = (total_s - elapsed_start_s).max(0.0);
+            sum += (q_w - prev_q) * g_function(age_s / ts, rb_over_h);
+            prev_q = q_w;
+            elapsed_start_s += dt_s;
+        }
+        sum / (2.0 * PI * k_s * h * n)
+    }
+
+    /// Wall perturbation currently held by the model's aggregated history.
+    fn aggregated_wall_perturbation(model: &BoreholeGFunctionModel) -> f64 {
+        let history = model
+            .history
+            .read()
+            .expect("borehole history RwLock poisoned");
+        model.compute_wall_perturbation(&history)
+    }
+
+    /// Total number of load blocks currently stored across all levels.
+    fn stored_block_count(model: &BoreholeGFunctionModel) -> usize {
+        let history = model
+            .history
+            .read()
+            .expect("borehole history RwLock poisoned");
+        history.levels.iter().map(VecDeque::len).sum()
+    }
+
+    /// Total duration [s] and total energy [W*s] held by the aggregated history.
+    fn stored_duration_and_energy(model: &BoreholeGFunctionModel) -> (f64, f64) {
+        let history = model
+            .history
+            .read()
+            .expect("borehole history RwLock poisoned");
+        history
+            .levels
+            .iter()
+            .flatten()
+            .fold((0.0, 0.0), |(duration, energy), block| {
+                (
+                    duration + block.duration_s,
+                    energy + block.heat_rate_w * block.duration_s,
+                )
+            })
+    }
+
+    /// Fewer than `MAX_BLOCKS_PER_LEVEL` blocks are stored verbatim and the
+    /// aggregated convolution matches the raw Duhamel sum to machine precision.
+    #[test]
+    fn unaggregated_history_matches_raw_duhamel() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let pulses = [
+            (4_000.0, 60.0),
+            (-1_500.0, 300.0),
+            (2_750.0, 900.0),
+            (0.0, 3_600.0),
+            (-6_200.0, 60.0),
+            (1_100.0, 1_800.0),
+            (-900.0, 120.0),
+        ];
+        for &(q_w, dt_s) in &pulses {
+            model.record_heat_rate(q_w, dt_s);
+        }
+        assert_eq!(stored_block_count(&model), pulses.len());
+        assert_eq!(
+            model
+                .history
+                .read()
+                .expect("borehole history RwLock poisoned")
+                .latest_heat_rate_w(),
+            pulses.last().expect("pulses is non-empty").0
+        );
+
+        let raw = raw_duhamel_wall_perturbation(&model, &pulses);
+        let aggregated = aggregated_wall_perturbation(&model);
+        assert!(
+            (aggregated - raw).abs() <= 1e-12,
+            "aggregated {aggregated} vs raw {raw}"
+        );
+    }
+
+    /// A constant load recorded for far more than the old 8,760-entry capacity
+    /// reproduces the exact single-step response with no truncation and no
+    /// drift through any number of coalescing cascades.
+    #[test]
+    fn constant_load_matches_single_step_response_beyond_capacity() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let q_w = 5_000.0;
+        let dt_s = 60.0;
+        let steps = 20_000;
+        for _ in 0..steps {
+            model.record_heat_rate(q_w, dt_s);
+        }
+
+        let total_s = steps as f64 * dt_s;
+        let k_s = model.config.soil_conductivity_w_per_m_k;
+        let h = model.config.borehole_depth_m.max(1.0);
+        let n = model.config.number_of_boreholes.max(1) as f64;
+        let exact =
+            q_w * g_function(total_s / model.ts_s, model.rb_over_h) / (2.0 * PI * k_s * h * n);
+
+        let aggregated = aggregated_wall_perturbation(&model);
+        assert!(
+            (aggregated - exact).abs() <= 1e-11,
+            "constant-load response {aggregated} vs exact {exact}"
+        );
+        assert_eq!(
+            model
+                .history
+                .read()
+                .expect("borehole history RwLock poisoned")
+                .latest_heat_rate_w(),
+            q_w
+        );
+    }
+
+    /// Coalescing conserves total duration and total energy for both uniform
+    /// and mixed timestep histories.
+    #[test]
+    fn coalescing_conserves_duration_and_energy() {
+        let uniform: Vec<(f64, f64)> = (0..2_000)
+            .map(|i| (3_000.0 * ((i % 7) as f64 - 3.0), 900.0))
+            .collect();
+        let mixed: Vec<(f64, f64)> = (0..1_500)
+            .map(|i| {
+                let dt_s = match i % 4 {
+                    0 => 60.0,
+                    1 => 300.0,
+                    2 => 900.0,
+                    _ => 3_600.0,
+                };
+                (2_500.0 * libm::sin(i as f64 * 0.37), dt_s)
+            })
+            .collect();
+
+        for (name, pulses) in [("uniform", &uniform), ("mixed", &mixed)] {
+            let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+            for &(q_w, dt_s) in pulses {
+                model.record_heat_rate(q_w, dt_s);
+            }
+
+            let raw_duration: f64 = pulses.iter().map(|&(_, dt_s)| dt_s).sum();
+            let raw_energy: f64 = pulses.iter().map(|&(q_w, dt_s)| q_w * dt_s).sum();
+            let raw_abs_energy: f64 = pulses.iter().map(|&(q_w, dt_s)| (q_w * dt_s).abs()).sum();
+            let (agg_duration, agg_energy) = stored_duration_and_energy(&model);
+
+            assert!(
+                (agg_duration - raw_duration).abs() <= 1e-12 * raw_duration,
+                "{name}: duration {agg_duration} vs {raw_duration}"
+            );
+            assert!(
+                (agg_energy - raw_energy).abs() <= 1e-11 * raw_abs_energy.max(1.0),
+                "{name}: energy {agg_energy} vs {raw_energy}"
+            );
+        }
+    }
+
+    /// A one-year hourly oscillating load stress profile tracks the raw Duhamel
+    /// sum across every coalescing level.
+    #[test]
+    fn annual_hourly_oscillating_load_matches_raw_duhamel() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let pulses: Vec<(f64, f64)> = (0..8_760)
+            .map(|hour| {
+                let daily = libm::sin((hour % 24) as f64 * PI / 12.0);
+                let seasonal = libm::sin(hour as f64 * 2.0 * PI / 8_760.0);
+                (4_000.0 * daily + 2_000.0 * seasonal, 3_600.0)
+            })
+            .collect();
+        for &(q_w, dt_s) in &pulses {
+            model.record_heat_rate(q_w, dt_s);
+        }
+
+        let raw = raw_duhamel_wall_perturbation(&model, &pulses);
+        let aggregated = aggregated_wall_perturbation(&model);
+        assert!(
+            (aggregated - raw).abs() <= 0.02,
+            "annual profile aggregated {aggregated} vs raw {raw}"
+        );
+    }
+
+    /// Thirty days of extraction followed by sixty days of recovery tracks the
+    /// raw Duhamel sum across the recovery transient.
+    #[test]
+    fn extraction_then_recovery_matches_raw_duhamel() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let mut pulses = vec![(-5_000.0, 3_600.0); 24 * 30];
+        pulses.extend(std::iter::repeat_n((0.0, 3_600.0), 24 * 60));
+        for &(q_w, dt_s) in &pulses {
+            model.record_heat_rate(q_w, dt_s);
+        }
+
+        let raw = raw_duhamel_wall_perturbation(&model, &pulses);
+        let aggregated = aggregated_wall_perturbation(&model);
+        assert!(
+            (aggregated - raw).abs() <= 0.01,
+            "extraction/recovery aggregated {aggregated} vs raw {raw}"
+        );
+    }
+
+    /// A mixed-timestep, signed, varying load over 500+ steps tracks the raw
+    /// Duhamel sum at the final step and at intermediate checkpoints that span
+    /// several coalescing levels.
+    #[test]
+    fn variable_timestep_profile_matches_raw_duhamel_across_levels() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let pulses: Vec<(f64, f64)> = (0..600)
+            .map(|i| {
+                let dt_s = match i % 4 {
+                    0 => 60.0,
+                    1 => 300.0,
+                    2 => 900.0,
+                    _ => 3_600.0,
+                };
+                let q_w =
+                    6_000.0 * libm::sin(i as f64 * 0.13) + 1_500.0 * libm::cos(i as f64 * 0.05);
+                (q_w, dt_s)
+            })
+            .collect();
+
+        let mut recorded = 0;
+        for &checkpoint in &[50usize, 150, 300, 600] {
+            for &(q_w, dt_s) in &pulses[recorded..checkpoint] {
+                model.record_heat_rate(q_w, dt_s);
+            }
+            recorded = checkpoint;
+
+            let raw = raw_duhamel_wall_perturbation(&model, &pulses[..checkpoint]);
+            let aggregated = aggregated_wall_perturbation(&model);
+            assert!(
+                (aggregated - raw).abs() <= 0.02,
+                "checkpoint {checkpoint}: aggregated {aggregated} vs raw {raw}"
+            );
+        }
+
+        let levels = model
+            .history
+            .read()
+            .expect("borehole history RwLock poisoned")
+            .levels
+            .len();
+        assert!(levels >= 3, "expected multi-level coalescing, got {levels}");
+    }
+
+    /// Minute-scale equipment cycling retains the raw response as short pulses
+    /// are coalesced, including across the old history capacity.
+    #[test]
+    fn minute_scale_cycling_load_matches_raw_duhamel() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let pulses: Vec<(f64, f64)> = (0..35_040)
+            .map(|i| {
+                let load = if i % 30 < 15 { -5_000.0 } else { 0.0 };
+                (load, 60.0)
+            })
+            .collect();
+
+        let mut recorded = 0;
+        for &checkpoint in &[50usize, 150, 300, 600, 8_760, 35_040] {
+            for &(q_w, dt_s) in &pulses[recorded..checkpoint] {
+                model.record_heat_rate(q_w, dt_s);
+            }
+            recorded = checkpoint;
+
+            let raw = raw_duhamel_wall_perturbation(&model, &pulses[..checkpoint]);
+            let aggregated = aggregated_wall_perturbation(&model);
+            assert!(
+                (aggregated - raw).abs() <= 0.02,
+                "checkpoint {checkpoint}: aggregated {aggregated} vs raw {raw}"
+            );
+        }
+    }
+
+    /// A full year of 60 s steps (525,600 pulses, far beyond the old
+    /// 8,760-entry capacity) is retained in full and the stored block count
+    /// stays logarithmic at the claimed ~103 blocks.
+    #[test]
+    fn history_retained_beyond_minute_scale_capacity() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        let steps = 365usize * 24 * 60;
+        for i in 0..steps {
+            model.record_heat_rate(1_000.0 + (i % 50) as f64, 60.0);
+        }
+
+        let (duration, _) = stored_duration_and_energy(&model);
+        assert_eq!(
+            duration,
+            steps as f64 * 60.0,
+            "all history must be retained"
+        );
+
+        let blocks = stored_block_count(&model);
+        let bound = 7 * (steps.ilog2() as usize + 1);
+        assert!(
+            blocks <= bound,
+            "stored {blocks} blocks exceeds logarithmic bound {bound}"
+        );
+    }
+
+    /// Non-finite or non-positive inputs leave the recorded history untouched.
+    #[test]
+    fn invalid_heat_rate_inputs_are_noops() {
+        let model = BoreholeGFunctionModel::new(BoreholeConfig::default());
+        model.record_heat_rate(2_000.0, 60.0);
+        let before_blocks = stored_block_count(&model);
+        let before_perturbation = aggregated_wall_perturbation(&model);
+        let before_latest = model
+            .history
+            .read()
+            .expect("borehole history RwLock poisoned")
+            .latest_heat_rate_w();
+
+        for &(q_w, dt_s) in &[
+            (f64::NAN, 60.0),
+            (f64::INFINITY, 60.0),
+            (f64::NEG_INFINITY, 60.0),
+            (2_000.0, f64::NAN),
+            (2_000.0, f64::INFINITY),
+            (2_000.0, 0.0),
+            (2_000.0, -60.0),
+            (f64::NAN, f64::NAN),
+        ] {
+            model.record_heat_rate(q_w, dt_s);
+        }
+
+        assert_eq!(stored_block_count(&model), before_blocks);
+        assert_eq!(
+            model
+                .history
+                .read()
+                .expect("borehole history RwLock poisoned")
+                .latest_heat_rate_w(),
+            before_latest
+        );
+        assert_eq!(aggregated_wall_perturbation(&model), before_perturbation);
     }
 
     // --- helpers ---
