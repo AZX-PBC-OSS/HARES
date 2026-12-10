@@ -432,6 +432,22 @@ impl DwellingSettings {
             patches,
         }
     }
+
+    /// The generated-schedule span these settings request: the sim
+    /// config's start, duration and step. One derivation, shared by the
+    /// config path's schedule generation and the calibration surface's
+    /// per-period regeneration.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the step does not fit a positive duration.
+    pub fn schedule_generation(&self) -> Result<hares_input::ScheduleGeneration> {
+        Ok(hares_input::ScheduleGeneration {
+            start: self.sim_config.start_time,
+            duration: self.sim_config.duration,
+            interval: conversions::chrono_to_std_duration(self.sim_config.time_res)?,
+        })
+    }
 }
 
 /// Wall-clock breakdown of one dwelling's `run_timestep` work, behind the

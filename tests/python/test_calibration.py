@@ -53,28 +53,36 @@ FIELDS = ["total_power_w", "outdoor_temp"]
 def cal_config(**kw: Any) -> SimulationConfig:
     """The calibration witnesses' config: the BEopt inputs at 900 s, the
     warm-up disabled unless a test sets it (the warm-up witnesses set the
-    criteria explicitly)."""
-    return SimulationConfig(
-        start_time=START,
-        duration=6 * 3600,
-        time_res=900,
-        warmup=None,
-        **kw,
-    )
+    criteria explicitly). ``kw`` overrides the defaults field for
+    field."""
+    base: dict[str, Any] = {
+        "start_time": START,
+        "duration": 6 * 3600,
+        "time_res": 900,
+        "warmup": None,
+    }
+    base.update(kw)
+    return SimulationConfig(**base)
 
 
 def make_source(
-    hpxml: str = HPXML, overrides: dict[str, Any] | None = None
+    hpxml: str = HPXML,
+    overrides: dict[str, Any] | None = None,
+    *,
+    schedule: str | None = SCHEDULE,
+    config: SimulationConfig | None = None,
 ) -> Dwelling:
     """The BEopt source dwelling; ``overrides`` rides its configuration's
-    own override map, the base a call's overrides merge over."""
+    own override map, the base a call's overrides merge over. ``schedule``
+    ``None`` requests a schedule generated from the default profiles;
+    ``config`` overrides the witnesses' default configuration."""
     dwelling = Dwelling.from_hpxml(
         hpxml,
-        SCHEDULE,
+        schedule,
         WEATHER,
         defaults=str(HARES_DEFAULTS),
         bldg_id=1,
-        config=cal_config(),
+        config=config if config is not None else cal_config(),
         overrides=overrides,
     )
     dwelling.initialize()
@@ -278,6 +286,18 @@ class TestSchema:
         for name in table.column_names:
             assert streamed.column(name).to_pylist() == table.column(name).to_pylist()
 
+    def test_provenance_carries_the_source_input_records(self):
+        """Every period's provenance names the source parse's input
+        records (the HPXML, schedule and weather digests): the reuse path
+        preserves the inputs' identity rather than dropping it."""
+        run = evaluate(make_source(), periods=[(START, 6 * 3600)], seed=42)
+        provenance = json.loads(schema_metadata(run)["hares:provenance"])[0]
+        inputs = provenance["inputs"]
+        assert inputs is not None, "the reused parse's records must ride the provenance"
+        assert inputs["hpxml"]["sha256"]
+        assert inputs["schedule"]["sha256"]
+        assert inputs["weather"]["sha256"]
+
     def test_timestamp_column_is_the_wall_clock_at_interval_start(self):
         """The timestamp column is the step's own time, the frame's
         convention: the local wall clock at the step's interval start,
@@ -415,7 +435,9 @@ class TestTypedFailures:
         callback error, the raised object chained as ``__cause__``, and
         the failure names the run steps the evaluation completed before
         it. The report flushes every 2 rows, so the first delivery fires
-        inside the second step, one completed step behind it."""
+        inside the second step, one completed step behind it. The
+        warm-up is disabled, so the freeze build is reused as period 0
+        and the callback is attached to that reused dwelling."""
         from hares import Destination, ReportSpec, Selection
 
         config = SimulationConfig(
@@ -658,3 +680,222 @@ class TestSurfaceShape:
         assert run.n_periods == 1
         assert run.rows == 24
         assert run.steps_simulated == run.rows
+
+
+class TestGeneratedSchedule:
+    """A no-CSV source's generated schedule is regenerated over each
+    period's own span from the shared parses: a period that starts outside
+    the source configuration's generated span still gets a schedule
+    covering its own span."""
+
+    @pytest.mark.parametrize("diversity", ["off", "on"])
+    def test_a_period_outside_the_source_span_gets_its_own_schedule(self, diversity):
+        """A short January source evaluated over a February period produces
+        the same IPC as a source configured for February: the period's
+        schedule is regenerated over the period's span, never read from
+        the source's out-of-range schedule. Both diversity settings compose
+        with that regeneration under the evaluation's seed."""
+        periods = [("2019-02-15T10:00:00-07:00", 6 * 3600)]
+        january = make_source(
+            schedule=None,
+            config=cal_config(
+                start_time="2019-01-15T10:00:00-07:00",
+                duration=6 * 3600,
+                schedule_diversity=diversity,
+            ),
+        )
+        february = make_source(
+            schedule=None,
+            config=cal_config(
+                start_time="2019-02-15T10:00:00-07:00",
+                duration=6 * 3600,
+                schedule_diversity=diversity,
+            ),
+        )
+        first = evaluate(january, periods=periods, seed=42)
+        second = evaluate(february, periods=periods, seed=42)
+        assert first.rows == 24
+        assert first.ipc_bytes() == second.ipc_bytes()
+
+    def test_periods_regenerate_their_own_spans_independently(self):
+        """A generated-schedule source evaluated over two periods produces
+        each period's rows independently: each period's rows equal a
+        source configured for that period's own start, so no period
+        inherits the source's span or the earlier period's schedule.
+        Diversity is off, so each period's span regeneration is the only
+        source of its schedule."""
+        source = make_source(schedule=None, config=cal_config(schedule_diversity="off"))
+        first_start = "2019-01-15T10:00:00-07:00"
+        second_start = "2019-02-15T10:00:00-07:00"
+        both = evaluate(
+            source,
+            periods=[(first_start, 6 * 3600), (second_start, 6 * 3600)],
+            seed=42,
+        )
+        solo_first = evaluate(
+            make_source(
+                schedule=None,
+                config=cal_config(start_time=first_start, schedule_diversity="off"),
+            ),
+            periods=[(first_start, 6 * 3600)],
+            seed=42,
+        )
+        solo_second = evaluate(
+            make_source(
+                schedule=None,
+                config=cal_config(start_time=second_start, schedule_diversity="off"),
+            ),
+            periods=[(second_start, 6 * 3600)],
+            seed=42,
+        )
+        frame = ipc_frame(both)
+        n_first = frame.filter(pl.col("period") == 0).height
+        assert n_first > 0
+        assert (
+            frame.filter(pl.col("period") == 0)
+            .drop("period")
+            .equals(ipc_frame(solo_first).drop("period"))
+        ), "the first period's rows must be its own span's schedule"
+        assert (
+            frame.filter(pl.col("period") == 1)
+            .drop("period")
+            .equals(ipc_frame(solo_second).drop("period"))
+        ), "a later period's rows must be its own span's schedule"
+
+
+class TestScheduleDiversity:
+    """The generated schedule's behavioral diversity layer rides the reuse
+    path: the knob is honoured, each setting is deterministic, and the two
+    settings draw different behavior."""
+
+    def test_diversity_on_and_off_draw_different_behavior_deterministically(self):
+        """The diversity knob moves the generated schedule's rows, and each
+        setting is deterministic across repeated evaluations of one
+        source."""
+        periods = [(START, 6 * 3600)]
+        on_source = make_source(schedule=None, config=cal_config(schedule_diversity="on"))
+        off_source = make_source(schedule=None, config=cal_config(schedule_diversity="off"))
+        on = evaluate(on_source, periods=periods, seed=42)
+        off = evaluate(off_source, periods=periods, seed=42)
+        assert not ipc_frame(on).equals(
+            ipc_frame(off)
+        ), "the diversity layer must move the generated schedule's rows"
+        assert on.ipc_bytes() == evaluate(on_source, periods=periods, seed=42).ipc_bytes()
+        assert off.ipc_bytes() == evaluate(off_source, periods=periods, seed=42).ipc_bytes()
+
+
+class TestBaselineParity:
+    """The evaluation reproduces the config path's own run: a period's
+    delivered report equals a plain dwelling run with the same period
+    configuration, for a generated and a CSV schedule, warm-up disabled
+    and enabled."""
+
+    @staticmethod
+    def direct_result(config: SimulationConfig, schedule: str | None) -> Any:
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            schedule,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            config=config,
+        )
+        dwelling.initialize()
+        return dwelling.simulate()
+
+    @pytest.mark.parametrize("schedule", [None, SCHEDULE], ids=["generated", "csv"])
+    @pytest.mark.parametrize("warmup", [None, WarmupConfig()], ids=["disabled", "enabled"])
+    def test_period_result_equals_a_direct_dwelling_run(self, schedule, warmup):
+        """A period's delivered result is a plain dwelling run with the
+        same period configuration, bit for bit: the report table and the
+        run health (the warm-up outcome among them) agree for a generated
+        and a CSV schedule, with the warm-up disabled and enabled."""
+        from hares import Destination, ReportSpec, Selection
+
+        config = SimulationConfig(
+            start_time=START,
+            duration=6 * 3600,
+            time_res=900,
+            master_seed=42,
+            warmup=warmup,
+            metrics=True,
+            reports=[ReportSpec("frame", Selection.verbosity(0), Destination.memory())],
+        )
+        source = make_source(schedule=schedule, config=config)
+        run = evaluate(source, periods=[(START, 6 * 3600)], seed=42)
+        period = run.results[0]
+        direct = self.direct_result(config, schedule)
+        assert period.reports[0].table().equals(
+            direct.reports[0].table()
+        ), "the calibration period must reproduce a plain dwelling run's report bit for bit"
+        assert period.health == direct.health, "the run health must agree"
+        assert period.metrics == direct.metrics, "the run metrics must agree"
+
+
+class TestReusedPeriodZero:
+    """With period 0's warm-up disabled the freeze build is reused as
+    period 0: callbacks attach to it before its steps, so the reused
+    dwelling delivers its batches like any other period."""
+
+    @staticmethod
+    def callback_source() -> Dwelling:
+        from hares import Destination, ReportSpec, Selection
+
+        config = SimulationConfig(
+            start_time=START,
+            duration=6 * 3600,
+            time_res=900,
+            warmup=None,
+            reports=[ReportSpec("frame", Selection.verbosity(0), Destination.callback())],
+            output_chunk_size=2,
+        )
+        return make_source(schedule=None, config=config)
+
+    def test_reused_period_zero_delivers_callbacks(self):
+        """The reused period 0 carries the attached callbacks: its batches
+        reach the callback, and the delivered rows are the run's rows."""
+        source = self.callback_source()
+        cal = CalibrationDwelling.from_dwelling(source)
+        delivered: list[int] = []
+
+        def collect(info: Any, batch: Any) -> None:
+            delivered.append(batch.num_rows)
+
+        cal.attach_callback("frame", collect)
+        run = cal.evaluate(None, FIELDS, [(START, 6 * 3600)], 42)
+        assert delivered, "the reused period 0 must deliver its batches"
+        assert sum(delivered) == run.rows
+
+
+class TestRepeatedCalls:
+    """Repeated evaluations of one source with differing seeds and
+    overrides: each argument set is deterministic, and a differing seed or
+    override moves the rows."""
+
+    def test_differing_seeds_are_deterministic_and_distinct(self):
+        cal = CalibrationDwelling.from_dwelling(make_source(schedule=None))
+        periods = [(START, 6 * 3600)]
+
+        def run(seed: int):
+            return cal.evaluate(None, FIELDS, periods, seed)
+
+        first = run(1)
+        second = run(2)
+        assert not ipc_frame(first).equals(
+            ipc_frame(second)
+        ), "a differing seed must move the observation rows"
+        assert first.ipc_bytes() == run(1).ipc_bytes()
+        assert second.ipc_bytes() == run(2).ipc_bytes()
+
+    def test_differing_overrides_are_deterministic_and_distinct(self):
+        cal = CalibrationDwelling.from_dwelling(make_source(BASE_PV))
+        periods = [(START, 6 * 3600)]
+
+        def run(capacity_w: float):
+            return cal.evaluate({"PV": {"capacity_w": capacity_w}}, FIELDS, periods, 42)
+
+        small = run(5000)
+        large = run(9000)
+        assert not ipc_frame(small).equals(ipc_frame(large))
+        assert small.ipc_bytes() == run(5000).ipc_bytes()
+        assert large.ipc_bytes() == run(9000).ipc_bytes()

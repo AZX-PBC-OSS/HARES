@@ -338,9 +338,9 @@ impl ParsedHpxml {
 }
 
 /// One weather file, parsed once and shared by reference; each target
-/// step's resampled series is computed once and cached on the handle, so
-/// blueprints at the same resolution share one copy, and so is the
-/// surface-independent forcing: one [`ForcingTable`] per time grid,
+/// step's resampled series is cached on the handle, so blueprints on a
+/// retained grid share one copy, and so is the surface-independent
+/// forcing: one [`ForcingTable`] per time grid,
 /// resolved once per grid key and cached on the handle. The handle is the
 /// weather content's identity, so the tables live and die with it: a
 /// dropped handle drops its tables, and a re-parse of a changed file is a
@@ -353,8 +353,8 @@ pub struct ParsedWeather {
     /// The resolved series per time grid, first-hour rule, start and
     /// weather-year rule: the key holds all four (they choose the
     /// records the run's steps read), so blueprints on one grid share
-    /// one copy.
-    resampled: Mutex<HashMap<ResampleKey, Arc<WeatherTimeSeries>>>,
+    /// one copy. The four most recently used grids stay resident.
+    resampled: Mutex<VecDeque<(ResampleKey, Arc<WeatherTimeSeries>)>>,
     forcing: ForcingCache,
     source: WeatherInput,
 }
@@ -367,6 +367,11 @@ type ResampleKey = (
     NaiveDateTime,
     crate::weather::WeatherYear,
 );
+
+/// The most recently used resampled series retained on one weather handle.
+/// Period starts are caller-controlled keys, so retention must not grow
+/// with the number of periods evaluated over the handle's lifetime.
+const RESAMPLED_STRONG_CAPACITY: usize = 4;
 
 impl ParsedWeather {
     /// Parse the weather file from a path or from memory.
@@ -390,7 +395,7 @@ impl ParsedWeather {
         };
         Ok(Self {
             series: Arc::new(series),
-            resampled: Mutex::new(HashMap::new()),
+            resampled: Mutex::new(VecDeque::new()),
             forcing: ForcingCache::default(),
             source: source.clone(),
         })
@@ -402,7 +407,7 @@ impl ParsedWeather {
     pub fn from_series(series: WeatherTimeSeries) -> Self {
         Self {
             series: Arc::new(series),
-            resampled: Mutex::new(HashMap::new()),
+            resampled: Mutex::new(VecDeque::new()),
             forcing: ForcingCache::default(),
             source: WeatherInput::Path(PathBuf::new()),
         }
@@ -420,11 +425,11 @@ impl ParsedWeather {
         &self.series.meta
     }
 
-    /// The series resolved to the run's step, computed once and cached on
-    /// the handle: blueprints on the same time grid, first-hour rule,
-    /// start and weather-year rule share one copy. The rule, the start
-    /// and the weather year join the key because they choose the records
-    /// the run's steps read.
+    /// The series resolved to the run's step, cached on the handle:
+    /// blueprints on the same time grid, first-hour rule, start and
+    /// weather-year rule share one copy while its grid is among the four
+    /// most recently used. The rule, the start and the weather year join
+    /// the key because they choose the records the run's steps read.
     ///
     /// # Errors
     ///
@@ -437,18 +442,27 @@ impl ParsedWeather {
         weather_year: crate::weather::WeatherYear,
     ) -> Result<Arc<WeatherTimeSeries>, HaresError> {
         let key = (step_secs, first_hour, start, weather_year);
-        if let Some(series) = self.resampled.lock().expect("resample cache").get(&key) {
-            return Ok(Arc::clone(series));
+        let mut cached = self.resampled.lock().expect("resample cache");
+        if let Some(index) = cached.iter().position(|(cached_key, _)| cached_key == &key) {
+            let (_, series) = cached.remove(index).expect("the located cache entry");
+            cached.push_back((key, Arc::clone(&series)));
+            return Ok(series);
         }
+        drop(cached);
+
         let series = Arc::new(
             self.series
                 .resample(step_secs, first_hour, start, weather_year)
                 .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
         );
-        self.resampled
-            .lock()
-            .expect("resample cache")
-            .insert(key, Arc::clone(&series));
+        let mut cached = self.resampled.lock().expect("resample cache");
+        // A concurrent caller may have published the same key while this
+        // resample ran. Keep one LRU entry per key in either case.
+        cached.retain(|(cached_key, _)| cached_key != &key);
+        cached.push_back((key, Arc::clone(&series)));
+        while cached.len() > RESAMPLED_STRONG_CAPACITY {
+            cached.pop_front();
+        }
         Ok(series)
     }
 
@@ -1670,15 +1684,49 @@ impl ParsedInputs {
         let draws = hares_types::diversity::ScheduleDiversityDraws::draw(dwelling_key);
         let diversified =
             crate::schedule_diversity::diversify_profiles(&self.defaults.profiles(), &draws);
+        self.with_generated_schedule(generation, &diversified)
+    }
+
+    /// The generated schedule regenerated over `generation`'s span from
+    /// the defaults' profiles, with zero disk I/O: the per-period
+    /// assembly that reuses one parse across periods whose spans differ.
+    /// A schedule parsed from a source (a CSV, or a code-built series) is
+    /// returned unchanged: only a generated schedule depends on the span.
+    /// `records`, the effective climate zone and the warnings ride the
+    /// struct update unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the regeneration fails (a profile the defaults
+    /// lack, named the same way the parse names it).
+    pub fn regenerate_generated_schedule(
+        &self,
+        generation: ScheduleGeneration,
+    ) -> Result<Self, HaresError> {
+        if !self.schedule.was_generated() {
+            return Ok(self.clone());
+        }
+        self.with_generated_schedule(generation, &self.defaults.profiles())
+    }
+
+    /// The inputs with the generated schedule rebuilt over `generation`'s
+    /// span from `profiles`: the one place the schedule's span is
+    /// re-derived, shared by the span regeneration and the diversity
+    /// layer. Every other field is carried unchanged.
+    fn with_generated_schedule(
+        &self,
+        generation: ScheduleGeneration,
+        profiles: &DefaultProfiles,
+    ) -> Result<Self, HaresError> {
         let schedule = ParsedSchedule::generate(
             generation.start,
             generation.duration,
             generation.interval,
-            &diversified,
+            profiles,
         )?;
         Ok(Self {
             schedule: Arc::new(schedule),
-            ..self
+            ..self.clone()
         })
     }
 }
@@ -2181,5 +2229,144 @@ mod tests {
             Arc::ptr_eq(&first.defaults, &third.defaults),
             "the defaults handle is shared"
         );
+    }
+
+    /// Reusing a weather grid promotes it, inactive grids beyond the
+    /// retention bound are released, and dropping the weather handle
+    /// releases every series the cache still owns.
+    #[test]
+    fn resampled_weather_cache_promotes_reuse_and_bounds_retention() {
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        ))
+        .expect("the weather parses");
+        let series_for = |day: u32| {
+            let start = NaiveDateTime::parse_from_str(
+                &format!("2023-01-{day:02} 00:00:00"),
+                "%Y-%m-%d %H:%M:%S",
+            )
+            .expect("the start parses");
+            weather
+                .resampled(
+                    3600,
+                    crate::weather::FirstHour::Hour24,
+                    start,
+                    crate::weather::WeatherYear::Typical,
+                )
+                .expect("the weather resamples")
+        };
+
+        let first = series_for(1);
+        let mut retained = vec![Arc::downgrade(&first)];
+        for day in 2..=4 {
+            retained.push(Arc::downgrade(&series_for(day)));
+        }
+        let reused = series_for(1);
+        assert!(
+            Arc::ptr_eq(&first, &reused),
+            "a repeated grid shares its cached series"
+        );
+        drop(first);
+        drop(reused);
+        retained.push(Arc::downgrade(&series_for(5)));
+        assert!(
+            retained[0].strong_count() > 0,
+            "the reused grid survives capacity eviction"
+        );
+        assert_eq!(
+            retained[1].strong_count(),
+            0,
+            "the least recently used inactive grid is released"
+        );
+        assert_eq!(
+            retained
+                .iter()
+                .filter(|series| series.strong_count() > 0)
+                .count(),
+            RESAMPLED_STRONG_CAPACITY,
+            "only the retention bound remains live"
+        );
+
+        drop(weather);
+        assert!(
+            retained.iter().all(|series| series.strong_count() == 0),
+            "dropping the weather handle releases every cached series"
+        );
+    }
+
+    /// A generated schedule regenerates over a new span in memory: the
+    /// schedule covers the new span, every other handle (and the records,
+    /// the effective climate zone and the warnings) is the same
+    /// allocation, and no input is re-parsed.
+    #[test]
+    fn regenerate_generated_schedule_rebuilds_only_the_span() {
+        let hpxml =
+            InputSource::from_path(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"));
+        let weather = WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        );
+        let defaults = DefaultsSource::directory(repo_root().join("python/hares/defaults"));
+        let start =
+            DateTime::parse_from_rfc3339("2019-01-15T10:00:00-07:00").expect("the start parses");
+        let generation = |hours: i64| ScheduleGeneration {
+            start,
+            duration: ChronoDuration::hours(hours),
+            interval: std::time::Duration::from_secs(900),
+        };
+        let first = ParsedInputs::parse(&hpxml, None, &weather, &defaults, Some(generation(6)))
+            .expect("the generated schedule parses");
+        assert!(first.schedule.was_generated());
+        let first_steps = first.schedule.schedule().len();
+
+        let before = crate::parse_counts::parse_counts_thread();
+        let second = first
+            .regenerate_generated_schedule(generation(3))
+            .expect("the regeneration succeeds");
+        let after = crate::parse_counts::parse_counts_thread();
+        assert_eq!(after, before, "the regeneration parses no input");
+        assert_eq!(
+            first_steps - second.schedule.schedule().len(),
+            12,
+            "the schedule covers the new span (3 h fewer at 900 s)"
+        );
+        assert!(!Arc::ptr_eq(&first.schedule, &second.schedule));
+        assert!(Arc::ptr_eq(&first.hpxml, &second.hpxml));
+        assert!(Arc::ptr_eq(&first.weather, &second.weather));
+        assert!(Arc::ptr_eq(&first.defaults, &second.defaults));
+        assert_eq!(second.effective_climate_zone, first.effective_climate_zone);
+        assert_eq!(second.climate_zone_warning, first.climate_zone_warning);
+        assert!(
+            second.records().is_some(),
+            "the parse's records ride the regeneration"
+        );
+    }
+
+    /// A CSV schedule is returned unchanged: only a generated schedule
+    /// depends on the span, so the regeneration is a no-op for a parsed
+    /// source.
+    #[test]
+    fn regenerate_generated_schedule_leaves_a_csv_schedule_unchanged() {
+        let hpxml =
+            InputSource::from_path(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"));
+        let schedule =
+            InputSource::from_path(repo_root().join("data/examples/BEopt_example_schedule.csv"));
+        let weather = WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        );
+        let defaults = DefaultsSource::directory(repo_root().join("python/hares/defaults"));
+        let inputs = ParsedInputs::parse(&hpxml, Some(&schedule), &weather, &defaults, None)
+            .expect("the CSV schedule parses");
+        assert!(!inputs.schedule.was_generated());
+
+        let regenerated = inputs
+            .regenerate_generated_schedule(ScheduleGeneration {
+                start: DateTime::parse_from_rfc3339("2019-01-15T10:00:00-07:00")
+                    .expect("the start parses"),
+                duration: ChronoDuration::hours(3),
+                interval: std::time::Duration::from_secs(900),
+            })
+            .expect("the regeneration is a no-op");
+        assert!(Arc::ptr_eq(&inputs.schedule, &regenerated.schedule));
+        assert!(Arc::ptr_eq(&inputs.hpxml, &regenerated.hpxml));
     }
 }

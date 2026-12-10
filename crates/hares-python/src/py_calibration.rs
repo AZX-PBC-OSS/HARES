@@ -1,10 +1,11 @@
 //! The calibration evaluation surface: one typed entry point that performs
 //! the complete override-build-plan-run-return transaction.
 //!
-//! [`PyCalibrationDwelling`] wraps a dwelling's configuration and nothing
-//! else. Each [`PyCalibrationDwelling::evaluate`] call builds a fresh
-//! immutable dwelling blueprint from that configuration with the call's
-//! overrides and seed, freezes ONE observation plan (the engine's own
+//! [`PyCalibrationDwelling`] wraps a dwelling's settings and parsed-input
+//! handles. Each [`PyCalibrationDwelling::evaluate`] call builds fresh
+//! immutable dwelling blueprints from them with the call's overrides and
+//! seed, reusing the no-warm-up plan-freeze build for period 0 when period 0
+//! also disables warm-up, and freezes ONE observation plan (the engine's own
 //! [`hares_core::ObservationPlan`] machinery: an unknown field fails the
 //! freeze, naming it, before any run step), runs the requested independent
 //! periods to completion, and returns the observations as Arrow IPC whose
@@ -31,7 +32,8 @@ use arrow::array::{Float64Array, RecordBatch, TimestampMillisecondArray, UInt32A
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::ipc::writer::StreamWriter;
 use chrono::{DateTime, FixedOffset};
-use hares_core::{Dwelling, DwellingConfig, DwellingSettings, RunResult};
+use hares_core::{Dwelling, DwellingBlueprintBuilder, DwellingSettings, RunResult};
+use hares_input::{ParsedInputs, Warmup};
 use hares_output::Catalogue;
 use hares_types::panic_hook::PanicHookGuard;
 use hares_types::{HaresError, Unit};
@@ -191,21 +193,20 @@ fn merge_overrides(
     Some(serde_json::Value::Object(merged))
 }
 
-/// One period's configuration: the wrapped configuration's inputs and
-/// settings, with the period's start and duration, the seed and the
-/// merged overrides applied. The configuration is validated here: a
-/// period whose bounds the config rejects (a zero duration, a duration
-/// that does not divide into whole steps) fails naming the period,
-/// before any build.
-fn period_config(
-    base: &DwellingConfig,
+/// One period's settings: the base settings' sim config with the period's
+/// start, duration and seed, the base overrides, building id and patches
+/// unchanged. The configuration is validated here: a period whose bounds
+/// the config rejects (a zero duration, a duration that does not divide
+/// into whole steps) fails naming the period, before any build.
+fn settings_for_period(
+    base: &DwellingSettings,
     overrides: &Option<serde_json::Value>,
     start: DateTime<FixedOffset>,
     duration_s: i64,
     seed: u64,
     index: usize,
-) -> Result<DwellingConfig, HaresError> {
-    let mut sim = base.settings.sim_config.clone();
+) -> Result<DwellingSettings, HaresError> {
+    let mut sim = base.sim_config.clone();
     sim.start_time = start;
     sim.duration = chrono::Duration::try_seconds(duration_s).ok_or_else(|| {
         HaresError::Dwelling(format!(
@@ -215,25 +216,42 @@ fn period_config(
     sim.master_seed = seed;
     sim.validate()
         .map_err(|err| HaresError::Dwelling(format!("period {index}'s configuration: {err}")))?;
-    Ok(DwellingConfig {
-        hpxml: base.hpxml.clone(),
-        schedule: base.schedule.clone(),
-        weather: base.weather.clone(),
-        defaults: base.defaults.clone(),
-        settings: DwellingSettings::new(
-            sim,
-            overrides.clone(),
-            base.settings.bldg_id,
-            base.settings.patches.clone(),
-        ),
-    })
+    Ok(DwellingSettings::new(
+        sim,
+        overrides.clone(),
+        base.bldg_id,
+        base.patches.clone(),
+    ))
+}
+
+/// The period's parsed inputs: the shared parses with the generated
+/// schedule regenerated over the period's span (zero disk I/O). A schedule
+/// parsed from a source (a CSV) passes through unchanged.
+fn period_inputs(
+    base: &ParsedInputs,
+    settings: &DwellingSettings,
+) -> Result<ParsedInputs, HaresError> {
+    base.regenerate_generated_schedule(settings.schedule_generation()?)
+}
+
+/// The period's dwelling: a fresh immutable blueprint over the period's
+/// inputs and settings, frozen and built. The builder applies the
+/// schedule-diversity layer, the overrides, the equipment resolution and
+/// the rng the same way the config path does.
+fn build_dwelling(
+    inputs: &ParsedInputs,
+    settings: DwellingSettings,
+) -> Result<Dwelling, HaresError> {
+    let period_inputs = period_inputs(inputs, &settings)?;
+    DwellingBlueprintBuilder::new(period_inputs, settings)?
+        .freeze()?
+        .build()
 }
 
 /// One period's completed run: the finished run's result and catalogue,
 /// the provenance metadata, the period's bounds as they ran (its local
 /// start at the site's UTC offset, its requested duration and its clock's
-/// simulated step count), and the observation rows (the period index, the
-/// step's wall-clock milliseconds, one row per step).
+/// simulated step count), and the observations in columnar form.
 struct PeriodRun {
     result: Arc<RunResult>,
     catalogue: Arc<Catalogue>,
@@ -244,7 +262,45 @@ struct PeriodRun {
     duration_s: i64,
     steps: usize,
     utc_offset_s: i32,
-    rows: Vec<(u32, i64, Vec<f64>)>,
+    observations: ObservationColumns,
+}
+
+/// One period's observations in columnar form: the period index, the
+/// step's wall-clock milliseconds, and one column per observation field,
+/// each appended once per step in step order. The columns replace a
+/// per-step `Vec<f64>` row, so a period allocates one buffer per column
+/// instead of one row buffer per step.
+struct ObservationColumns {
+    period: Vec<u32>,
+    stamps: Vec<i64>,
+    values: Vec<Vec<f64>>,
+}
+
+impl ObservationColumns {
+    /// Empty columns for `fields` observation fields, reserving `rows`
+    /// steps exactly.
+    fn with_capacity(fields: usize, rows: usize) -> Self {
+        Self {
+            period: Vec::with_capacity(rows),
+            stamps: Vec::with_capacity(rows),
+            values: (0..fields).map(|_| Vec::with_capacity(rows)).collect(),
+        }
+    }
+
+    /// Append one step's observation: the period index, the step's
+    /// wall-clock milliseconds, and the row's field values in plan order.
+    fn push(&mut self, period: u32, stamp_ms: i64, row: &[f64]) {
+        self.period.push(period);
+        self.stamps.push(stamp_ms);
+        for (column, value) in self.values.iter_mut().zip(row) {
+            column.push(*value);
+        }
+    }
+
+    /// The number of steps appended.
+    fn len(&self) -> usize {
+        self.period.len()
+    }
 }
 
 /// The detached transaction's output: the frozen plan's field names and
@@ -384,11 +440,16 @@ fn serialize_ipc(batch: &RecordBatch) -> Result<Vec<u8>, HaresError> {
 /// The calibration evaluation surface over one dwelling's configuration.
 #[pyclass(name = "CalibrationDwelling")]
 pub struct PyCalibrationDwelling {
-    /// The wrapped configuration: the inputs and settings every
-    /// evaluation builds fresh blueprints from. Never mutated by an
-    /// evaluate call: the call's overrides and seed apply to the fresh
-    /// builds alone.
-    config: DwellingConfig,
+    /// The parsed-input handles, shared from the source dwelling's
+    /// blueprint: every evaluation reuses the parses (zero disk I/O) and
+    /// regenerates only the generated schedule's span per period. Never
+    /// mutated by an evaluate call.
+    inputs: ParsedInputs,
+    /// The settings every evaluation's periods derive from: the sim
+    /// config, the base overrides, the building id and the patches. The
+    /// call's overrides merge over these; each period's start, duration
+    /// and seed apply to a clone.
+    settings: DwellingSettings,
     /// The batch callbacks attached for the runs: the report name and
     /// the callable, attached to every period's dwelling before its
     /// steps. A callable's exception fails the evaluation as the typed
@@ -411,7 +472,8 @@ impl PyCalibrationDwelling {
     #[classmethod]
     pub fn from_dwelling(_cls: &Bound<'_, PyType>, source: &PyDwelling) -> PyResult<Self> {
         Ok(Self {
-            config: source.config.clone(),
+            inputs: source.blueprint.inputs().clone(),
+            settings: source.config.settings.clone(),
             callbacks: Vec::new(),
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
         })
@@ -528,7 +590,7 @@ impl PyCalibrationDwelling {
             parsed.push((start, *duration_s));
         }
 
-        let merged = merge_overrides(&self.config.settings.overrides, call_overrides);
+        let merged = merge_overrides(&self.settings.overrides, call_overrides);
         let cause_slot = Arc::clone(&self.callback_cause);
         // A stale cause from an earlier evaluation must not chain onto
         // this one's failure.
@@ -537,7 +599,8 @@ impl PyCalibrationDwelling {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         let callbacks: &[(String, Arc<Py<PyAny>>)] = &self.callbacks;
-        let config = self.config.clone();
+        let inputs = self.inputs.clone();
+        let settings = self.settings.clone();
         let observation_fields = observation_fields.clone();
 
         // The detached transaction: the builds, the plan freeze, the
@@ -548,7 +611,8 @@ impl PyCalibrationDwelling {
         let evaluated: Result<Result<Evaluated, EvaluationFailure>, String> = py.detach(|| {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_transaction(
-                    &config,
+                    &inputs,
+                    &settings,
                     &merged,
                     &observation_fields,
                     &parsed,
@@ -589,12 +653,12 @@ impl PyCalibrationDwelling {
     fn __repr__(&self) -> String {
         format!(
             "CalibrationDwelling(overrides={}, reports={})",
-            if self.config.settings.overrides.is_some() {
+            if self.settings.overrides.is_some() {
                 "set"
             } else {
                 "none"
             },
-            self.config.settings.sim_config.reports.len(),
+            self.settings.sim_config.reports.len(),
         )
     }
 }
@@ -619,20 +683,20 @@ fn build_calibration_run(
         .collect();
 
     // The table: the period index, the wall-clock timestamp, one
-    // float64 column per field in the plan's (the caller's) order.
-    let total_rows: usize = runs.iter().map(|run| run.rows.len()).sum();
+    // float64 column per field in the plan's (the caller's) order. The
+    // columns concatenate the periods' columnar observations in period
+    // order, each period's rows reserved exactly once at its own length.
+    let total_rows: usize = runs.iter().map(|run| run.observations.len()).sum();
     let mut period_col: Vec<u32> = Vec::with_capacity(total_rows);
     let mut stamp_col: Vec<i64> = Vec::with_capacity(total_rows);
     let mut value_cols: Vec<Vec<f64>> = (0..fields.len())
         .map(|_| Vec::with_capacity(total_rows))
         .collect();
     for run in &runs {
-        for (period, stamp, row) in &run.rows {
-            period_col.push(*period);
-            stamp_col.push(*stamp);
-            for (column, value) in value_cols.iter_mut().zip(row) {
-                column.push(*value);
-            }
+        period_col.extend_from_slice(&run.observations.period);
+        stamp_col.extend_from_slice(&run.observations.stamps);
+        for (column, values) in value_cols.iter_mut().zip(&run.observations.values) {
+            column.extend_from_slice(values);
         }
     }
 
@@ -746,7 +810,8 @@ fn build_calibration_run(
 /// steps simulated when it happened.
 #[allow(clippy::too_many_arguments)]
 fn run_transaction(
-    config: &DwellingConfig,
+    inputs: &ParsedInputs,
+    settings: &DwellingSettings,
     merged_overrides: &Option<serde_json::Value>,
     observation_fields: &[String],
     periods: &[(DateTime<FixedOffset>, i64)],
@@ -754,13 +819,13 @@ fn run_transaction(
     callbacks: &[(String, Arc<Py<PyAny>>)],
     cause_slot: &CallbackCauseSlot,
 ) -> Result<Evaluated, EvaluationFailure> {
-    // The plan-freeze build: period 0's configuration with the warm-up
+    // The plan-freeze build: period 0's settings with the warm-up
     // disabled, so the freeze simulates nothing. The assembly's override
     // validation and the plan's field resolution both fail here, before
     // any build that simulates, with zero run steps on the count.
     let (first_start, first_duration) = periods[0];
-    let mut freeze_config = period_config(
-        config,
+    let first_settings = settings_for_period(
+        settings,
         merged_overrides,
         first_start,
         first_duration,
@@ -768,25 +833,50 @@ fn run_transaction(
         0,
     )
     .map_err(|err| EvaluationFailure::new("dwelling build", 0, err))?;
-    freeze_config.settings.sim_config.warmup = hares_input::Warmup::Disabled;
-    let freeze_dwelling = Dwelling::from_config(freeze_config)
+    let mut freeze_settings = first_settings.clone();
+    freeze_settings.sim_config.warmup = Warmup::Disabled;
+    let freeze_dwelling = build_dwelling(inputs, freeze_settings)
         .map_err(|err| EvaluationFailure::new("dwelling build", 0, err))?;
     let plan = freeze_dwelling
         .observation_plan(observation_fields)
         .map_err(|err| EvaluationFailure::new("observation plan", 0, err))?;
     let fields = plan.field_names();
     let units = plan.field_units();
-    drop(freeze_dwelling);
+
+    // Period 0's own warm-up disabled means the freeze build IS period 0's
+    // build (the same inputs and settings), so it is reused rather than
+    // rebuilt; otherwise the freeze dwelling is dropped here, after
+    // freezing the plan.
+    let mut freeze_dwelling = if first_settings.sim_config.warmup == Warmup::Disabled {
+        Some(freeze_dwelling)
+    } else {
+        // Not period 0: released now, so only one dwelling is resident
+        // per period below.
+        drop(freeze_dwelling);
+        None
+    };
 
     // The periods, sequentially on this thread, one dwelling resident at
-    // a time: built, run, read, dropped.
+    // a time: built, run, read, dropped. One scratch buffer carries every
+    // step's observation row; each period's columns reserve its own step
+    // count exactly.
+    let mut row_scratch = vec![0.0; plan.len()];
     let mut steps_simulated: u64 = 0;
     let mut runs: Vec<PeriodRun> = Vec::with_capacity(periods.len());
     for (index, &(start, duration_s)) in periods.iter().enumerate() {
-        let period_config = period_config(config, merged_overrides, start, duration_s, seed, index)
-            .map_err(|err| EvaluationFailure::new("periods", steps_simulated, err))?;
-        let mut dwelling = Dwelling::from_config(period_config)
-            .map_err(|err| EvaluationFailure::new("dwelling build", steps_simulated, err))?;
+        let mut dwelling = match freeze_dwelling.take() {
+            Some(dwelling) => dwelling,
+            None => {
+                let period_settings = if index == 0 {
+                    first_settings.clone()
+                } else {
+                    settings_for_period(settings, merged_overrides, start, duration_s, seed, index)
+                        .map_err(|err| EvaluationFailure::new("periods", steps_simulated, err))?
+                };
+                build_dwelling(inputs, period_settings)
+                    .map_err(|err| EvaluationFailure::new("dwelling build", steps_simulated, err))?
+            }
+        };
         // The run's own local start: the engine reads the period's start as
         // wall clock at the site's offset, so the metadata records the
         // instant the run began rather than the caller's spelling of it.
@@ -822,21 +912,20 @@ fn run_transaction(
             )
         })?;
         let mut scratch = hares_core::StepResult::default();
-        let mut rows: Vec<(u32, i64, Vec<f64>)> = Vec::with_capacity(total_steps);
+        let mut observations = ObservationColumns::with_capacity(plan.len(), total_steps);
         for _ in 0..total_steps {
             dwelling
                 .step_into(&mut scratch)
                 .map_err(|err| EvaluationFailure::new("run", steps_simulated, err))?;
             steps_simulated += 1;
-            let mut row = vec![0.0; plan.len()];
             dwelling
-                .observe_into(&plan, &mut row)
+                .observe_into(&plan, &mut row_scratch)
                 .map_err(|err| EvaluationFailure::new("run", steps_simulated, err))?;
-            rows.push((
+            observations.push(
                 index as u32,
                 scratch.timestamp.and_utc().timestamp_millis(),
-                row,
-            ));
+                &row_scratch,
+            );
         }
 
         let result = dwelling
@@ -853,7 +942,7 @@ fn run_transaction(
             duration_s,
             steps: total_steps,
             utc_offset_s,
-            rows,
+            observations,
         });
         // The dwelling is consumed: only the finished run's records stay.
         drop(dwelling);
@@ -1006,17 +1095,63 @@ mod tests {
                 );
             }
 
-            // The count's lower bound: the measured evaluation's ~348.6k
-            // allocations for 48 hourly steps land on the calling thread.
-            // A hidden parallel run pool would move the run off it and
-            // leave only the return path's bookkeeping, so the drift pin
-            // above would hold at a count near zero; the floor is a third
-            // of the measured count and orders above any cross-thread
+            // The count's lower bound: reusing the parsed inputs keeps the
+            // evaluation's allocations on the calling thread while the
+            // disk parses no longer run per period. A hidden parallel run
+            // pool would move the run off it and leave only the return
+            // path's bookkeeping, so the drift pin above would hold at a
+            // count near zero; the floor orders above any cross-thread
             // residue.
             assert!(
-                d2 > 100_000,
+                d2 > 500,
                 "the evaluation's allocations must land on the calling thread \
                  (a hidden run pool leaves only the return path on it), measured {d2}"
+            );
+        });
+    }
+
+    /// Distinct period starts are caller-controlled cache keys, so the
+    /// reusable surface bounds their weather retention. Once the cache is
+    /// warm, replacing an old period's series must not retain another
+    /// complete series; an unbounded cache does exactly that.
+    #[test]
+    fn distinct_period_starts_have_bounded_weather_retention() {
+        Python::attach(|py| {
+            let source = cz4a_source(py);
+            let cls = py.get_type::<PyDwelling>();
+            let cal = Py::new(
+                py,
+                PyCalibrationDwelling::from_dwelling(&cls, &source)
+                    .expect("the surface wraps the source"),
+            )
+            .expect("the surface wraps");
+            let fields = vec!["total_power_w".to_string(), "outdoor_temp".to_string()];
+            let evaluate = |py: Python<'_>, start: &str| {
+                cal.bind(py)
+                    .borrow()
+                    .evaluate(
+                        py,
+                        None,
+                        fields.clone(),
+                        vec![(start.to_string(), 86_400)],
+                        7,
+                    )
+                    .expect("the evaluation runs");
+            };
+
+            evaluate(py, "2023-01-01T00:00:00-07:00");
+            for day in 2..=5 {
+                evaluate(py, &format!("2023-01-{day:02}T00:00:00-07:00"));
+            }
+            let before = thread_alloc_bytes().expect("the counting allocator");
+            evaluate(py, "2023-01-06T00:00:00-07:00");
+            let retained = thread_alloc_bytes().expect("the counting allocator") - before;
+
+            // Bounded weak-key bookkeeping may remain; another complete
+            // weather series (about 1 MiB on this fixture) may not.
+            assert!(
+                retained < 64 * 1024,
+                "a warm bounded cache must not retain another full weather series: {retained}"
             );
         });
     }
