@@ -1380,29 +1380,31 @@ pub(super) fn resolve_scheduled_loads(
         }
 
         for fuel_load in misc_loads.children_named(&FUEL_LOAD) {
-            let load_type = child_text(fuel_load, &FUEL_LOAD_TYPE)
-                .unwrap_or_else(|| "other".to_string())
-                .to_ascii_lowercase();
-            let name: &'static str = match load_type.as_str() {
-                "grill" => "Gas Grill",
-                "fireplace" => "Gas Fireplace",
-                "lighting" => "Gas Lighting",
-                // The HPXML enumeration's own catch-all maps to the 'Other'
-                // fuel load, so it is recognized and silent.
-                "other" => "Other",
-                other => {
-                    tracing::warn!(
-                        fuel_load_type = other,
-                        "Unrecognized FuelLoadType; defaulting to 'Other'"
-                    );
-                    warnings.push(Warning::new(
-                        "hpxml",
-                        format!(
-                            "FuelLoadType '{other}' is not a recognized HPXML value; \
-                             defaulting to 'Other'"
-                        ),
-                    ));
-                    "Other"
+            let system_id = element_id(fuel_load).unwrap_or_else(|| "unknown".to_string());
+            let raw_type = child_text(fuel_load, &FUEL_LOAD_TYPE);
+            let normalized = raw_type.as_deref().map(str::to_ascii_lowercase);
+            let name: &'static str = match normalized.as_deref() {
+                Some("grill") => "Gas Grill",
+                Some("fireplace") => "Gas Fireplace",
+                Some("lighting") => "Gas Lighting",
+                None => {
+                    return Err(HpxmlError::MissingField {
+                        path: "MiscLoads/FuelLoad/FuelLoadType",
+                        system_kind: "Fuel Load",
+                        system_id,
+                        reason: "a FuelLoad must specify FuelLoadType (grill, fireplace, or lighting)",
+                    });
+                }
+                Some(_) => {
+                    return Err(HpxmlError::InvalidField {
+                        path: "MiscLoads/FuelLoad/FuelLoadType",
+                        system_kind: "Fuel Load",
+                        system_id,
+                        value_received: raw_type.unwrap_or_default(),
+                        reason: "unsupported FuelLoadType; only grill, fireplace, and lighting \
+                                 have schedule and equipment mappings"
+                            .into(),
+                    });
                 }
             };
 
@@ -4295,35 +4297,70 @@ mod tests {
         assert!(warnings.is_empty(), "got {warnings:?}");
     }
 
-    /// An unrecognized `FuelLoadType` is a genuine fallback to `Other` and
-    /// carries a structured warning; the enumeration's own `other` value is
-    /// recognized and silent.
+    /// Unsupported `FuelLoadType` values (including the HPXML catch-all `other`,
+    /// unrecognized names, and blank elements) fail closed with `InvalidField`
+    /// naming the path, system kind, and received value.
     #[test]
-    fn unrecognized_fuel_load_type_warns_and_falls_back_to_other() {
-        let (specs, warnings) = resolve_details_with_warnings(
-            "<BuildingDetails><MiscLoads><FuelLoad>\
-             <FuelLoadType>charcoal</FuelLoadType></FuelLoad></MiscLoads></BuildingDetails>",
-            vec![conditioned_zone()],
-        );
-        assert!(specs.iter().any(|s| s.name == "Other"));
-        assert_eq!(warnings.len(), 1, "got {warnings:?}");
-        assert_eq!(warnings[0].source.as_ref(), "hpxml");
-        assert!(
-            warnings[0].message.contains("charcoal"),
-            "the warning must name the value, got: {}",
-            warnings[0].message
-        );
+    fn unsupported_fuel_load_type_is_rejected() {
+        for value in ["other", "charcoal", ""] {
+            let details = format!(
+                "<BuildingDetails><MiscLoads><FuelLoad>\
+                 <SystemIdentifier id=\"fuel1\"/>\
+                 <FuelLoadType>{value}</FuelLoadType>\
+                 </FuelLoad></MiscLoads></BuildingDetails>"
+            );
+            let building = building_with_details(&details, vec![conditioned_zone()]);
+            let err = resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .expect_err("an unsupported FuelLoadType must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path: "MiscLoads/FuelLoad/FuelLoadType",
+                        system_kind: "Fuel Load",
+                        system_id: ref id,
+                        value_received: ref received,
+                        ..
+                    } if id == "fuel1" && received == value
+                ),
+                "expected InvalidField for FuelLoadType `{value}`, got {err:?}"
+            );
+        }
     }
 
+    /// A `FuelLoad` omitting `<FuelLoadType>` fails closed with `MissingField`.
     #[test]
-    fn fuel_load_type_other_is_recognized_and_silent() {
-        let (specs, warnings) = resolve_details_with_warnings(
+    fn missing_fuel_load_type_is_rejected() {
+        let building = building_with_details(
             "<BuildingDetails><MiscLoads><FuelLoad>\
-             <FuelLoadType>other</FuelLoadType></FuelLoad></MiscLoads></BuildingDetails>",
+             <SystemIdentifier id=\"fuel1\"/>\
+             </FuelLoad></MiscLoads></BuildingDetails>",
             vec![conditioned_zone()],
         );
-        assert!(specs.iter().any(|s| s.name == "Other"));
-        assert!(warnings.is_empty(), "got {warnings:?}");
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("a FuelLoad without FuelLoadType must fail closed");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::MissingField {
+                    path: "MiscLoads/FuelLoad/FuelLoadType",
+                    system_kind: "Fuel Load",
+                    system_id: ref id,
+                    ..
+                } if id == "fuel1"
+            ),
+            "expected MissingField for absent FuelLoadType, got {err:?}"
+        );
     }
 
     /// Interior and exterior lighting take the indoor floor area without a

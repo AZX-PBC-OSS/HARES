@@ -7769,21 +7769,16 @@ mod tests {
         );
     }
 
-    /// The vendored CSV's Data Source census, the red-team-corrected
-    /// counts (the original research entry reversed the C.3(2) and C.3(4)
-    /// counts and omitted the blanks; the corrected census is 12 rows
-    /// Table C.3(5), 12 Table C.3(1), 6 Table C.3(3), 4 Table C.3(2),
-    /// 3 Table C.3(4), 2 Equation 4.2-43a, 29 rows citing Figures 16, 23
-    /// or 24 of the 2010 Building America House Simulation Protocols, and
-    /// 19 with no citation). The file has 88 lines: one header plus the 87
-    /// data rows the census counts over, which reconciles the two
-    /// records' counts (the research file counts lines, row 57's record
-    /// counts rows). A silent re-sourcing of any row, a new citation form
-    /// or a new uncited row fails here. No row cites ATUS: the file
-    /// carries the 301 Addendum C and BAHSP fraction profiles, not the
-    /// Markov chain data.
+    /// Pins the vendored default-profiles CSV's 87-row `Data Source` breakdown
+    /// (88 lines: one header plus 87 data rows): 12 rows citing ANSI/RESNET 301
+    /// Addendum C Table C.3(5), 12 Table C.3(1), 6 Table C.3(3), 4 Table C.3(2),
+    /// 3 Table C.3(4), 2 Equation 4.2-43a, 29 rows citing Figures 16, 23, or 24
+    /// of the 2010 Building America House Simulation Protocols (BAHSP), and 19
+    /// uncited rows. No row cites ATUS: the file carries the 301 Addendum C and
+    /// BAHSP fraction profiles, not Markov chain data. Any re-sourcing, new
+    /// citation form, or added uncited row fails this census.
     #[test]
-    fn citation_census_pins_the_red_team_corrected_counts() {
+    fn citation_census_pins_vendored_data_source_counts() {
         let rows = vendored_default_schedules_rows();
         assert_eq!(
             rows.len(),

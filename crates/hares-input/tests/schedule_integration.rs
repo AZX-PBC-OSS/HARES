@@ -1618,3 +1618,42 @@ fn gas_fireplace_zone_gain_is_preserved() {
         stepped.gas_w
     );
 }
+
+/// An unsupported `FuelLoadType` (including the HPXML catch-all `other`) fails
+/// closed at HPXML equipment resolution before schedule injection is reached.
+#[test]
+fn unsupported_fuel_load_type_fails_closed_at_hpxml_resolution() {
+    let xml = load_document(
+        "<Enclosure><Foundations><Foundation><SystemIdentifier id=\"f1\"/>\
+         <FoundationType><SlabOnGrade/></FoundationType>\
+         <Slab><SystemIdentifier id=\"s1\"/><Area>1000</Area></Slab>\
+         </Foundation></Foundations></Enclosure>\
+         <MiscLoads><FuelLoad><SystemIdentifier id=\"other1\"/>\
+         <FuelLoadType>other</FuelLoadType>\
+         <Load><Units>therm/year</Units><Value>50</Value></Load>\
+         </FuelLoad></MiscLoads>",
+    );
+    let building = parse_building(&xml).expect("HPXML parses");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("FuelLoadType=other must fail closed at equipment resolution");
+    assert!(
+        matches!(
+            err,
+            hares_input::hpxml::HpxmlError::InvalidField {
+                path: "MiscLoads/FuelLoad/FuelLoadType",
+                system_kind: "Fuel Load",
+                system_id: ref id,
+                value_received: ref received,
+                ..
+            } if id == "other1" && received == "other"
+        ),
+        "expected InvalidField naming MiscLoads/FuelLoad/FuelLoadType and \"other\", got {err:?}"
+    );
+}
