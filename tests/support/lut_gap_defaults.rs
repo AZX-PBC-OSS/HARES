@@ -6,9 +6,11 @@
 //! The shipped table has no `Garage Roof` row whose `Construction Type` is
 //! `Flat` and no `Foundation Wall` `Finished Basement` row whose
 //! `Insulation Details` is `R9`. The relaxed lookup selected the nearest
-//! existing row for each (`Pitched` and `FB, R5`). The added rows reuse those
-//! rows' `Boundary Type`, so the material lookup and the assembled RC are
-//! identical to the fallback they replaced.
+//! existing row for each: the `asphalt or fiberglass shingles, Unfinished,
+//! Uninsulated, Pitched, Radiant Barrier` roof row and `FB, R5`. The added
+//! rows reuse those rows' `Boundary Type` and `Assembly R Value`, so the
+//! material lookup and the assembled RC are identical to the fallback they
+//! replaced.
 //!
 //! Included with `#[path]` by the fleet crate's tests and the regression
 //! harness; it depends only on `std` and `tempfile`.
@@ -18,9 +20,9 @@ use std::path::{Path, PathBuf};
 /// The two `Envelope Boundary Types.csv` rows that close the gaps, each
 /// copying the `Boundary Type` of the row the relaxed lookup chose.
 const CLOSED_GAP_BOUNDARY_ROWS: &str = concat!(
-    "Garage Roof,\"asphalt or fiberglass shingles, Unfinished, Uninsulated, Pitched\",",
+    "Garage Roof,\"asphalt or fiberglass shingles, Unfinished, Uninsulated, Pitched, Radiant Barrier\",",
     "asphalt or fiberglass shingles,Flat,\"Unfinished, Uninsulated\",",
-    "Copied from the Pitched row,0.2447144981\n",
+    "Copied from the Pitched Radiant Barrier row,0.2447154061\n",
     "Foundation Wall,\"FB, R5\",,Finished Basement,R9,\"Copied from FB, R5\",1.2905439903\n",
 );
 

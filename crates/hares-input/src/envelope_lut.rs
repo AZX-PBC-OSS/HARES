@@ -18,29 +18,31 @@ use thiserror::Error;
 
 use crate::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
 
-// ── Error type ──────────────────────────────────────────────────────────────
+// ── CSV sources ─────────────────────────────────────────────────────────────
 
-/// The CSV reader for one LUT file: the replacement's content when the
-/// path is the swapped one, else the base file.
+/// One LUT file's source bytes: the replacement's content when the path is
+/// the swapped one, else the base file's bytes.
+fn lut_source_bytes(path: &Path, swap: Option<(&Path, &str)>) -> Result<Vec<u8>, EnvelopeLutError> {
+    match swap {
+        Some((swapped, content)) if swapped == path => Ok(content.as_bytes().to_vec()),
+        _ => std::fs::read(path).map_err(|source| EnvelopeLutError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The CSV reader over one LUT file's [`lut_source_bytes`].
 fn csv_reader(
     path: &Path,
     swap: Option<(&Path, &str)>,
-) -> Result<csv::Reader<Box<dyn std::io::Read>>, EnvelopeLutError> {
-    match swap {
-        Some((swapped, content)) if swapped == path => Ok(csv::Reader::from_reader(Box::new(
-            std::io::Cursor::new(content.to_string()),
-        ))),
-        _ => csv::Reader::from_path(path)
-            .map_err(|e| EnvelopeLutError::CsvParse {
-                path: path.to_path_buf(),
-                reason: e.to_string(),
-            })
-            .map(|rdr| {
-                let inner: Box<dyn std::io::Read> = Box::new(rdr.into_inner());
-                csv::Reader::from_reader(inner)
-            }),
-    }
+) -> Result<csv::Reader<std::io::Cursor<Vec<u8>>>, EnvelopeLutError> {
+    Ok(csv::Reader::from_reader(std::io::Cursor::new(
+        lut_source_bytes(path, swap)?,
+    )))
 }
+
+// ── Error type ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Error)]
 pub enum EnvelopeLutError {
@@ -1171,7 +1173,21 @@ impl EnvelopeLookup {
         path: &Path,
         swap: Option<(&Path, &str)>,
     ) -> Result<HashMap<String, Vec<BoundaryTypeRow>>, EnvelopeLutError> {
-        let mut rdr = csv_reader(path, swap)?;
+        // Parse from the source bytes, not through `csv_reader`: a row's
+        // physical line is derived from those same bytes below, and one
+        // in-memory source keeps the two consistent.
+        let source = lut_source_bytes(path, swap)?;
+        // Physical line breaks: LF, CRLF (counted once at its LF), or a
+        // standalone CR, which the CSV reader also accepts as a terminator.
+        let line_break_offsets: Vec<u64> = source
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, byte)| {
+                (*byte == b'\n' || (*byte == b'\r' && source.get(offset + 1) != Some(&b'\n')))
+                    .then_some(offset as u64)
+            })
+            .collect();
+        let mut rdr = csv::Reader::from_reader(std::io::Cursor::new(&source[..]));
         let headers = rdr
             .headers()
             .map_err(|e| EnvelopeLutError::CsvParse {
@@ -1187,8 +1203,24 @@ impl EnvelopeLookup {
                 reason: e.to_string(),
             })?;
             // The record's physical 1-based line, so a preceding record
-            // containing quoted newlines cannot shift it.
-            let csv_line = record.position().map(csv::Position::line).unwrap_or(0);
+            // containing quoted newlines cannot shift it. The csv crate's
+            // recorded position cannot be used directly: on a CRLF row the
+            // \r ends the record and the terminator's remainder (and any
+            // empty lines after it) is consumed by the next record's read,
+            // so its line and byte lag behind. The shipped tables are CRLF.
+            // The record's true start is the reported byte offset advanced
+            // past the run of terminator bytes, and its line is the
+            // line breaks strictly before that start, plus one.
+            let csv_line = record
+                .position()
+                .map(|pos| {
+                    let mut start = pos.byte();
+                    while matches!(source.get(start as usize), Some(b'\n') | Some(b'\r')) {
+                        start += 1;
+                    }
+                    1 + line_break_offsets.partition_point(|&offset| offset < start) as u64
+                })
+                .unwrap_or(0);
             let mut row: BoundaryTypeRow =
                 record
                     .deserialize(Some(&headers))

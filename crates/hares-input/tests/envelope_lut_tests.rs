@@ -1078,6 +1078,87 @@ fn csv_line_is_physical_even_across_quoted_newlines() {
     }
 }
 
+/// The shipped construction tables are CRLF: `csv_line` stays the row's
+/// physical 1-based line there too (the csv crate's own position counter
+/// lags one terminator behind on CRLF rows, because a \r\n pair's \n is
+/// consumed by the next record's read).
+#[test]
+fn csv_line_is_physical_on_crlf_tables() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,\"Standard\r\nWith Newline\",,WoodStud,,2.2900\r\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r\n",
+        "Exterior Wall,Standard,2.2900,10.0\r\n\
+         Exterior Wall,Standard,3.7000,10.0\r\n",
+    );
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    // The quoted-newline row spans physical lines 2 and 3; the R-21 row is
+    // physical line 4.
+    let err = lut
+        .lookup("Exterior Wall", None, None, None, None)
+        .expect_err("two distinct boundary types with no R hint are ambiguous");
+    match err {
+        EnvelopeLookupError::AmbiguousRows { candidate_rows, .. } => {
+            let lines: Vec<u64> = candidate_rows.iter().map(|row| row.csv_line).collect();
+            assert_eq!(lines, vec![2, 4]);
+        }
+        other => panic!("expected AmbiguousRows, got {other:?}"),
+    }
+
+    // The appended-style second row is selected at its physical line.
+    let result = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, Some("R-21"), None)
+        .expect("the R-21 row matches");
+    assert_eq!(result.provenance.row.csv_line, 4);
+}
+
+/// A custom table may use CR record terminators, which the CSV reader accepts
+/// alongside LF and CRLF. Physical line provenance covers that encoding too.
+#[test]
+fn csv_line_is_physical_on_cr_only_tables() {
+    let dir = scratch_lut_dir("", "Exterior Wall,Standard,3.7000,10.0\n");
+    let source = format!(
+        "{}Exterior Wall,Standard,,WoodStud,R-13,2.2900\r\r\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r",
+        BOUNDARY_TYPES_HEADER.replace('\n', "\r")
+    );
+    std::fs::write(dir.path().join("Envelope Boundary Types.csv"), source)
+        .expect("write CR-only boundary types CSV");
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let result = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, Some("R-21"), None)
+        .expect("the R-21 row matches");
+
+    // Header line 1, the R-13 row line 2, an empty line 3, then R-21 on line 4.
+    assert_eq!(result.provenance.row.csv_line, 4);
+}
+
+/// Empty lines are skipped records, and on a CRLF table the reader consumes
+/// their terminators with the next record's read: `csv_line` still names the
+/// row's physical line.
+#[test]
+fn csv_line_skips_empty_lines_on_crlf_tables() {
+    let dir = scratch_lut_dir(
+        "Exterior Wall,Standard,,WoodStud,R-13,2.2900\r\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r\n",
+        "Exterior Wall,Standard,2.2900,10.0\r\n",
+    );
+    let path = dir.path().join("Envelope Boundary Types.csv");
+    let with_blanks = "Exterior Wall,Standard,,WoodStud,R-13,2.2900\r\n\r\n\r\n\
+         Exterior Wall,Standard,,WoodStud,R-21,3.7000\r\n";
+    std::fs::write(&path, format!("{BOUNDARY_TYPES_HEADER}{with_blanks}"))
+        .expect("rewrite boundary types CSV");
+    let lut = EnvelopeLookup::load(dir.path()).unwrap();
+
+    let result = lut
+        .lookup("Exterior Wall", Some("WoodStud"), None, Some("R-21"), None)
+        .expect("the R-21 row matches");
+    // Header line 1, the R-13 row line 2, two empty lines 3 and 4, the
+    // R-21 row line 5.
+    assert_eq!(result.provenance.row.csv_line, 5);
+}
+
 // ── CSV data integrity ──────────────────────────────────────────────────────
 
 /// Regression test: column 9 (0-indexed; column 10 1-indexed) header

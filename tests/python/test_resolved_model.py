@@ -2,6 +2,8 @@
 physics actually uses, readable from the built dwelling as a dict of SI
 floats and strings, before any step runs."""
 
+import csv
+import io
 import shutil
 from pathlib import Path
 
@@ -10,6 +12,14 @@ from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
 
 from hares import Dwelling, DwellingBlueprint, SimulationConfig
 from hares._hares import HaresConfigError
+
+
+def _csv_row_prefix(boundary_name: str, boundary_type: str) -> str:
+    """The two leading CSV fields of a row for that key, quoted as the csv
+    module quotes them (a boundary type containing a comma is quoted)."""
+    buffer = io.StringIO()
+    csv.writer(buffer).writerow([boundary_name, boundary_type])
+    return buffer.getvalue().rstrip("\r\n")
 
 
 def read_back() -> dict:
@@ -377,6 +387,180 @@ def test_resolved_model_lut_marks_the_high_r_minimal_fallback(tmp_path: Path) ->
         b for b in dwelling.resolved_model()["boundaries"] if b["id"] == "Wall1"
     )["lut"]
     assert lut["selection"] == "high_r_minimal_fallback"
+
+
+# The appended construction the end-to-end overlay journey runs on: the same
+# (Boundary Name, Boundary Type) key the cleaned fixture's foundation wall
+# resolves to, with an assembly R and a material stack distinct from the
+# shipped row it replaces. With the insulation renamed to R5 the key is the
+# only shipped row in the wall's filter scope, so the same-key dedup hands
+# the appended row the selection, and the foundation wall assembles the
+# overlay's layers verbatim.
+_OVERLAY_BOUNDARY_NAME = "Foundation Wall"
+_OVERLAY_BOUNDARY_TYPE = "FB, R5"
+_OVERLAY_ASSEMBLY_R = 2.0
+_OVERLAY_LAYERS = (0.25, 0.55)
+
+
+def _strict_clean_base_xml(tmp_path: Path) -> str:
+    """base.xml with the foundation wall's insulation renamed to the R5 the
+    shipped table carries: every supplied filter then matches a row, so the
+    fixture assembles under ``strict_envelope_lut=True``."""
+    hpxml = tmp_path / "strict_clean.xml"
+    hpxml.write_text(
+        Path(HPXML).read_text().replace(
+            "<NominalRValue>8.9</NominalRValue>", "<NominalRValue>4.9</NominalRValue>", 1
+        )
+    )
+    return str(hpxml)
+
+
+def _defaults_with_overlaid_construction(
+    tmp_path: Path,
+    boundary_name: str,
+    boundary_type: str,
+    boundary_row: str,
+    material_rows: str,
+) -> tuple[Path, int]:
+    """A real defaults directory with one construction overlaid.
+
+    The appended boundary row reuses the shipped ``(Boundary Name, Boundary
+    Type)`` key, so the same-key dedup hands it the selection. The materials
+    block for that key is rewritten rather than appended to, because material
+    rows sharing a key stack into one layer list. Returns the directory and
+    the appended row's 1-based CSV line.
+    """
+    defaults = tmp_path / "defaults"
+    shutil.copytree(HARES_DEFAULTS, defaults)
+    types_path = defaults / "envelope/Envelope Boundary Types.csv"
+    materials_path = defaults / "envelope/Envelope Materials.csv"
+
+    types_lines = types_path.read_text().splitlines()
+    materials_lines = materials_path.read_text().splitlines()
+    key_prefix = _csv_row_prefix(boundary_name, boundary_type)
+    kept = [line for line in materials_lines if not line.startswith(key_prefix)]
+    assert len(kept) < len(materials_lines), (
+        "the overlaid construction has a materials block to replace"
+    )
+
+    with types_path.open("a") as table:
+        table.write(boundary_row)
+    materials_path.write_text("\n".join(kept + material_rows.splitlines()) + "\n")
+    return defaults, len(types_lines) + 1
+
+
+def test_overlay_construction_drives_the_strict_end_to_end_journey(
+    tmp_path: Path,
+) -> None:
+    """A custom same-key overlay row drives the full assembled journey under
+    ``strict_envelope_lut=True``: ``DwellingBlueprint.from_hpxml`` ->
+    ``validate()`` -> ``build()`` -> ``resolved_model()`` -> ``step()`` all
+    report the overlay as the selected row at its exact appended CSV line,
+    the assembled wall's layers are the overlay's material stack, and the
+    built dwelling steps cleanly."""
+    material_rows = "\n".join(
+        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",,'
+        f"Finished Basement,R5,{name},0.05,0.2,100.0,,{r},6.0,overlay,"
+        for name, r in zip(
+            ("OVERLAY CONCRETE", "OVERLAY INSULATION"),
+            _OVERLAY_LAYERS,
+            strict=True,
+        )
+    )
+    defaults, overlay_csv_line = _defaults_with_overlaid_construction(
+        tmp_path,
+        _OVERLAY_BOUNDARY_NAME,
+        _OVERLAY_BOUNDARY_TYPE,
+        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",,'
+        f"Finished Basement,R5,overlay,{_OVERLAY_ASSEMBLY_R}\n",
+        material_rows + "\n",
+    )
+    blueprint = DwellingBlueprint.from_hpxml(
+        _strict_clean_base_xml(tmp_path),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(defaults),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=300,
+            time_res=60,
+            strict_envelope_lut=True,
+        ),
+    )
+
+    validated = blueprint.validate()
+    assert validated["warnings"] == [], (
+        "the cleaned fixture assembles warning-free in strict mode"
+    )
+    validated_wall = next(
+        b for b in validated["boundaries"] if b["id"] == "FoundationWall1"
+    )
+    assert validated_wall["lut"] == {
+        "row": {
+            "csv_line": overlay_csv_line,
+            "boundary_name": _OVERLAY_BOUNDARY_NAME,
+            "boundary_type": _OVERLAY_BOUNDARY_TYPE,
+            "assembly_r_value_m2_k_w": _OVERLAY_ASSEMBLY_R,
+        },
+        "selection": "overlay_last_row",
+        "filter_outcomes": [
+            {
+                "column": "construction_type",
+                "status": "matched",
+                "value": "Finished Basement",
+            },
+            {"column": "insulation_details", "status": "matched", "value": "R5"},
+        ],
+    }
+
+    dwelling = blueprint.build()
+    model = dwelling.resolved_model()
+    wall = next(
+        b for b in model["boundaries"] if b["id"] == "FoundationWall1"
+    )
+    assert wall["lut"] == validated_wall["lut"], (
+        "both surfaces report the same overlay provenance"
+    )
+    assert [layer["r_m2k_w"] for layer in wall["layers"]] == pytest.approx(
+        _OVERLAY_LAYERS
+    ), "the assembled wall's layers are the overlay's material stack"
+    assert wall["r_effective_m2k_w"] == pytest.approx(
+        sum(_OVERLAY_LAYERS) + wall["films_m2k_w"]
+    )
+
+    dwelling.initialize()
+    result = dwelling.step()
+    assert "timestamp" in result, "the overlaid dwelling steps cleanly"
+
+
+def test_construction_warning_parity_across_validate_read_back_and_drain():
+    """On base.xml under the default policy the single FoundationWall1 ``R9``
+    envelope LUT miss surfaces identically from ``validate()``,
+    ``resolved_model()``, and ``take_warnings()``, and ``take_warnings()``
+    drains it exactly once."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+    )
+    validated = blueprint.validate()
+    misses = [
+        w for w in validated["warnings"] if "envelope_lut.unmatched_filter" in w
+    ]
+    assert len(misses) == 1, f"exactly the fixture's R9 miss, got {misses!r}"
+    assert "'FoundationWall1'" in misses[0]
+    assert "'R9'" in misses[0]
+
+    dwelling = blueprint.build()
+    assert dwelling.resolved_model()["warnings"] == validated["warnings"]
+    assert dwelling.take_warnings() == validated["warnings"]
+    assert dwelling.take_warnings() == [], "the warnings drain exactly once"
 
 
 def test_strict_envelope_lut_rejects_the_base_fixture():

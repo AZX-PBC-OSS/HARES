@@ -10,6 +10,9 @@ use hares_core::dwelling::{building_to_boundary_inputs, convert_building_boundar
 use hares_input::DefaultsStore;
 use hares_input::hpxml::BoundaryType;
 
+#[path = "../../../tests/support/lut_gap_defaults.rs"]
+mod lut_gap_defaults;
+
 /// The one committed document that deliberately omits the NFRC-rated window
 /// U-factor and SHGC, declaring physical window properties instead. The
 /// production parse must keep rejecting it, so the envelope conversion never
@@ -253,11 +256,88 @@ fn bldg0176227_raises_one_envelope_warning_for_its_flat_garage_roof() {
         "{}",
         warning.message
     );
-    for needle in ["'Roof1'", "'Garage Roof'", "Flat", "selected CSV line 271"] {
+    for needle in ["'Roof1'", "'Garage Roof'", "Flat", "selected CSV line 272"] {
         assert!(
             warning.message.contains(needle),
             "the warning must name {needle}: {}",
             warning.message
         );
     }
+}
+
+/// The closed-gap defaults overlay the fleet and regression harnesses build on
+/// assembles exactly the RC the relaxed lookup selected from the real table.
+/// Its appended rows copy the fallback rows' `Boundary Type`, so the material
+/// stack they key into is unchanged; a row copied from the wrong table line
+/// silently drops a layer from those suites' physics while every mechanics
+/// assertion stays green.
+#[test]
+fn closed_gap_overlay_assembles_the_relaxed_fallbacks_own_layers() {
+    let root = project_root();
+    let repo_defaults = root.join("python/hares/defaults");
+    let xml =
+        std::fs::read_to_string(root.join("tests/fixtures/resstock/2025.1/bldg0176227/home.xml"))
+            .expect("the fixture reads");
+    let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+    let zones = building.zones.len().max(1);
+    let rc_bits = |inputs: &[hares_envelope::BoundaryInput]| -> Vec<Vec<(u64, u64)>> {
+        inputs
+            .iter()
+            .map(|input| {
+                input
+                    .precomputed_rc
+                    .iter()
+                    .map(|layer| {
+                        (
+                            layer.resistance_m2_k_w.to_bits(),
+                            layer.capacitance_kj_m2_k.to_bits(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let real = DefaultsStore::load(&repo_defaults).expect("the defaults tree loads");
+    let relaxed = convert_building_boundaries(
+        &building,
+        zones,
+        &real,
+        2.0,
+        10.0,
+        10.0,
+        hares_input::LutFilterPolicy::RelaxAndWarn,
+    )
+    .expect("the fixture converts on the real table");
+    assert_eq!(
+        relaxed.warnings.len(),
+        1,
+        "the flat garage roof still misses the real table: {:?}",
+        relaxed.warnings
+    );
+
+    let overlay_dir = lut_gap_defaults::closed_gap_defaults(&repo_defaults);
+    let overlay = DefaultsStore::load(&overlay_dir).expect("the overlay defaults tree loads");
+    let closed = convert_building_boundaries(
+        &building,
+        zones,
+        &overlay,
+        2.0,
+        10.0,
+        10.0,
+        hares_input::LutFilterPolicy::FailClosed,
+    )
+    .expect("the overlay closes the gap, so the strict policy assembles the fixture");
+    assert!(
+        closed.warnings.is_empty(),
+        "the overlay leaves nothing to relax: {:?}",
+        closed.warnings
+    );
+
+    assert_eq!(closed.inputs.len(), relaxed.inputs.len());
+    assert_eq!(
+        rc_bits(&closed.inputs),
+        rc_bits(&relaxed.inputs),
+        "every boundary assembles bit-identical RC under the overlay and the relaxed fallback"
+    );
 }

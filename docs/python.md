@@ -658,6 +658,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- The envelope construction table's recorded `csv_line` is now the row's
+  true 1-based physical line: the CSV reader's reported position lagged one
+  row terminator behind on the CRLF tables the shipped defaults use, so
+  every recorded line number (and the `selected CSV line N` text in the
+  unmatched-filter warnings) was one short. `fleet_mixed_offset` was
+  re-captured for its garage-roof warning text alone (one `reason` cell per
+  run; per-home energy, peak power and the aggregate's numeric columns are
+  bitwise unchanged); the other manifests are bitwise identical in the
+  default and DST comparisons.
+
 - The envelope construction table's fail-open lookups are typed and
   auditable: a boundary whose construction, finish or insulation filter
   matches no row, whose candidate set is ambiguous, whose declared R is at or

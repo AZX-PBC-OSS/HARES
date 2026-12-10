@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "cdca514415a43a19404a205092f96a97452fe432",
+  "git_head": "2cb2d458499e49779effc1b4f263d56fa3dd7b71",
   "git_dirty": true,
   "metrics": [
     {
@@ -1592,9 +1592,9 @@
         },
         {
           "name": "reason",
-          "digest": "72cdee92bfd077e84916b10ae74f216a4e7c730e478dee9429645161cec013b7",
+          "digest": "e387276b10cd326deb5c58a253b30f196528c6cd15d764381ee39a95d8da2149",
           "blocks": [
-            "72cdee92bfd077e84916b10ae74f216a4e7c730e478dee9429645161cec013b7"
+            "e387276b10cd326deb5c58a253b30f196528c6cd15d764381ee39a95d8da2149"
           ]
         },
         {
