@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use hares_types::panic_hook::{self, PanicHookGuard};
 use pyo3::Python;
-use pyo3::buffer::PyBuffer;
+use pyo3::buffer::{Element, PyUntypedBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -116,14 +116,75 @@ fn observe_environment_into(
     })
 }
 
+/// A validated `float64` Python buffer export.
+///
+/// Wraps [`PyUntypedBuffer`] directly instead of `PyBuffer<f64>` because
+/// `PyUntypedBuffer::into_typed::<f64>` rejects misaligned base pointers even
+/// when `item_count() == 0`, while CPython's empty `array.array("d")` exports
+/// a static 1-byte dummy pointer whose alignment is linker-dependent.
+/// Non-empty buffers are still required to be non-null and `f64`-aligned.
+pub(crate) struct F64Buffer(PyUntypedBuffer);
+
+impl F64Buffer {
+    pub(crate) fn get(
+        obj: &Bound<'_, PyAny>,
+        format_err: &'static str,
+        align_err: &'static str,
+    ) -> PyResult<Self> {
+        let buffer = PyUntypedBuffer::get(obj).map_err(|_| PyValueError::new_err(format_err))?;
+        if buffer.item_size() != std::mem::size_of::<f64>()
+            || !f64::is_compatible_format(buffer.format())
+        {
+            return Err(PyValueError::new_err(format_err));
+        }
+        if buffer.item_count() > 0
+            && (buffer.buf_ptr().is_null()
+                || buffer.buf_ptr().align_offset(std::mem::align_of::<f64>()) != 0)
+        {
+            return Err(PyValueError::new_err(align_err));
+        }
+        Ok(Self(buffer))
+    }
+
+    pub(crate) fn readonly(&self) -> bool {
+        self.0.readonly()
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.0.item_count()
+    }
+
+    pub(crate) fn dimensions(&self) -> usize {
+        self.0.dimensions()
+    }
+
+    pub(crate) fn shape(&self) -> &[usize] {
+        self.0.shape()
+    }
+
+    pub(crate) fn strides(&self) -> &[isize] {
+        self.0.strides()
+    }
+
+    pub(crate) fn is_c_contiguous(&self) -> bool {
+        self.0.is_c_contiguous()
+    }
+
+    pub(crate) fn buf_ptr(&self) -> *mut std::ffi::c_void {
+        self.0.buf_ptr()
+    }
+}
+
 /// A readable `f64` view of `obj`'s buffer. The batch's action buffer is
 /// the vector environment's own `(n_envs, n_actions)` array, read in
 /// place, one row per dwelling: the observation path's zero-copy channel
 /// in reverse. A read-only view is accepted (the batch only reads).
-fn readable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
-    let buffer = PyBuffer::<f64>::get(obj).map_err(|_| {
-        PyValueError::new_err("the action buffer must expose a float64 buffer protocol view")
-    })?;
+fn readable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<F64Buffer> {
+    let buffer = F64Buffer::get(
+        obj,
+        "the action buffer must expose a float64 buffer protocol view",
+        "the action buffer must be aligned for float64",
+    )?;
     if !buffer.is_c_contiguous() {
         return Err(PyValueError::new_err(
             "the action buffer must be C-contiguous",
@@ -135,12 +196,12 @@ fn readable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
 /// A writable `f64` view of `obj`'s buffer. The batch's observation
 /// buffer is the vector environment's own `(n_envs, n_fields)` array,
 /// filled in place through its buffer protocol.
-fn writable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
-    let buffer = PyBuffer::<f64>::get(obj).map_err(|_| {
-        PyValueError::new_err(
-            "the observation buffer must expose a writable float64 buffer protocol view",
-        )
-    })?;
+fn writable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<F64Buffer> {
+    let buffer = F64Buffer::get(
+        obj,
+        "the observation buffer must expose a writable float64 buffer protocol view",
+        "the observation buffer must be aligned for float64",
+    )?;
     if buffer.readonly() {
         return Err(PyValueError::new_err(
             "the observation buffer must be writable",
@@ -150,7 +211,7 @@ fn writable_f64_buffer(obj: &Bound<'_, PyAny>) -> PyResult<PyBuffer<f64>> {
 }
 
 /// The C-contiguity the flat row writes assume.
-fn assert_contiguous_f64(buffer: &PyBuffer<f64>) -> PyResult<()> {
+fn assert_contiguous_f64(buffer: &F64Buffer) -> PyResult<()> {
     if !buffer.is_c_contiguous() {
         return Err(PyValueError::new_err(
             "the observation buffer must be C-contiguous",
@@ -160,13 +221,13 @@ fn assert_contiguous_f64(buffer: &PyBuffer<f64>) -> PyResult<()> {
 }
 
 /// The observation buffer's base pointer, `Send` for the parallel row
-/// writes: the PyBuffer export is held alive across the parallel section,
+/// writes: the F64Buffer export is held alive across the parallel section,
 /// the buffer is writable and C-contiguous, and no other writer touches it
 /// while the batch runs.
 struct SendObsPtr(*mut f64);
 #[expect(
     unsafe_code,
-    reason = "the PyBuffer export is held alive across the parallel section, the buffer is writable and C-contiguous, and no other writer touches it while the batch runs"
+    reason = "the F64Buffer export is held alive across the parallel section, the buffer is writable and C-contiguous, and no other writer touches it while the batch runs"
 )]
 unsafe impl Send for SendObsPtr {}
 #[expect(
@@ -790,7 +851,7 @@ fn batch_step_impl(
     }
 
     // The buffer is the vector environment's own: filled in place, row by
-    // row, through its buffer protocol. The PyBuffer keeps the export alive
+    // row, through its buffer protocol. The F64Buffer keeps the export alive
     // while the parallel section writes through the pointer.
     let obs_buffer = writable_f64_buffer(obs_out)?;
     if obs_buffer.item_count() != dwellings.len() * n_fields {
@@ -821,27 +882,29 @@ fn batch_step_impl(
     let obs_ptr = SendObsPtr(obs_buffer.buf_ptr().cast::<f64>());
     #[expect(
         unsafe_code,
-        reason = "the buffer is writable and C-contiguous, holds dwellings.len() * n_fields floats, and the PyBuffer keeps the export alive while the parallel section writes it"
+        reason = "the buffer is writable, C-contiguous, non-null and f64-aligned when width > 0, holds dwellings.len() * n_fields floats, and the F64Buffer keeps the export alive while the parallel section writes it"
     )]
     let obs_row = |env_index: usize, ptr: SendObsPtr, width: usize| -> &mut [f64] {
         if width == 0 {
             return &mut [];
         }
         // SAFETY: the buffer is writable, C-contiguous, holds
-        // dwellings.len() * n_fields floats, and the PyBuffer keeps the
-        // export alive for the write's duration; no other writer touches
-        // the buffer while the GIL is held or released by this call.
+        // dwellings.len() * n_fields floats (non-empty because dwellings is
+        // non-empty and width > 0, so F64Buffer verified non-null and
+        // f64-aligned), and the F64Buffer keeps the export alive for the
+        // write's duration; no other writer touches the buffer while the GIL
+        // is held or released by this call.
         unsafe { slice::from_raw_parts_mut((ptr.0).add(env_index * width), width) }
     };
 
     // Bulk-copy the action matrix into one owned buffer while the GIL is
-    // held, then drop the PyBuffer before releasing the GIL: no PyBuffer
+    // held, then drop the F64Buffer before releasing the GIL: no buffer
     // pointer crosses the detached section.
     let mut action_rows: Option<Vec<f64>> = match action_buffer.as_ref() {
         Some(buffer) => {
             #[expect(
                 unsafe_code,
-                reason = "the typed get guarantees float64 and the contiguity check the row layout; the copy runs on the calling thread with the GIL held, so no writer can touch the floats while they are read"
+                reason = "F64Buffer guarantees float64 format, non-null pointer, and alignment on non-empty buffers and the contiguity check guarantees the row layout; the copy runs on the calling thread with the GIL held, so no writer can touch the floats while they are read"
             )]
             let view = if buffer.item_count() == 0 {
                 &[]

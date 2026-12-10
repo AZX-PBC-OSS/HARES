@@ -16,7 +16,6 @@ use hares_equipment::{
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
 use hares_types::{BatteryChemistry, EvConnectionState, HaresError, SurfaceIrradiance};
-use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
@@ -2131,11 +2130,11 @@ impl PyDwelling {
         plan: &crate::py_gym::PyObservationPlan,
         out: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let buffer = PyBuffer::<f64>::get(out).map_err(|_| {
-            PyValueError::new_err(
-                "the observation row must expose a writable float64 buffer protocol view",
-            )
-        })?;
+        let buffer = crate::py_gym::F64Buffer::get(
+            out,
+            "the observation row must expose a writable float64 buffer protocol view",
+            "the observation row must be aligned for float64",
+        )?;
         if buffer.readonly() {
             return Err(PyValueError::new_err(
                 "the observation row must be writable",
@@ -2157,11 +2156,12 @@ impl PyDwelling {
             }
         }
         // SAFETY: the buffer is writable, C-contiguous, holds the plan's
-        // field count, and the PyBuffer keeps the export alive for the
-        // synchronous write below.
+        // field count (non-empty in the else branch, so F64Buffer verified
+        // non-null and f64-aligned), and the F64Buffer keeps the export alive
+        // for the synchronous write below.
         #[expect(
             unsafe_code,
-            reason = "the buffer is writable and C-contiguous and holds the plan's field count; the PyBuffer keeps the export alive for the synchronous write"
+            reason = "the buffer is writable, C-contiguous, non-null and f64-aligned when non-empty, and holds the plan's field count; the F64Buffer keeps the export alive for the synchronous write"
         )]
         let out_slice = if plan.plan.is_empty() {
             &mut []

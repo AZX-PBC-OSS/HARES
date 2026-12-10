@@ -823,6 +823,137 @@ def test_empty_action_and_observation_buffers_are_supported():
     assert planned_dwelling.telemetry().timestep_index == 1
 
 
+def _misaligned_f64_view(n_items: int) -> memoryview[float]:
+    """Return a writable C-contiguous float64 memoryview whose base address is
+    1-byte misaligned regardless of platform allocator or Python build."""
+    raw = bytearray(1 + 8 * n_items)
+    return memoryview(raw)[1 : 1 + 8 * n_items].cast("d")
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_empty_misaligned_action_and_observation_buffers_are_accepted(use_plan: bool) -> None:
+    """Zero-element float64 views with misaligned base pointers must succeed on
+    both action and observation buffers, matching CPython empty array('d')
+    exports whose static dummy pointer alignment is linker-dependent."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    empty_actions = _misaligned_f64_view(0)
+    empty_obs = _misaligned_f64_view(0)
+
+    if use_plan:
+        rows = batch_step_with_plan(
+            [dwelling],
+            empty_actions,
+            [_plan(dwelling, [])],
+            ActionPlan([], {}, []),
+            empty_obs,
+            False,
+        )
+    else:
+        rows = batch_step(
+            [dwelling],
+            empty_actions,
+            [_plan(dwelling, [])],
+            [],
+            {},
+            [],
+            empty_obs,
+            False,
+        )
+
+    assert len(rows) == 1
+    assert dwelling.telemetry().timestep_index == 1
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_misaligned_non_empty_action_buffer_is_rejected(use_plan: bool) -> None:
+    """Non-empty float64 action views with misaligned base pointers must still
+    be rejected with ValueError before any dwelling steps."""
+    from hares._hares import batch_step, batch_step_with_plan
+
+    dwellings = [make_dwelling(duration_s=600) for _ in range(2)]
+    misaligned_actions = _misaligned_f64_view(2)
+    obs_buffer = array("d", [41.0]) * (2 * len(_OBS_FIELDS))
+    before = bytes(obs_buffer)
+    plans = [_plan(dwelling) for dwelling in dwellings]
+
+    with pytest.raises(ValueError, match="aligned"):
+        if use_plan:
+            batch_step_with_plan(
+                dwellings,
+                misaligned_actions,
+                plans,
+                _heating_plan(),
+                obs_buffer,
+                False,
+            )
+        else:
+            batch_step(
+                dwellings,
+                misaligned_actions,
+                plans,
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                obs_buffer,
+                False,
+            )
+
+    assert bytes(obs_buffer) == before
+    assert all(dwelling.telemetry().timestep_index == 0 for dwelling in dwellings)
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_misaligned_non_empty_observation_buffer_is_rejected(use_plan: bool) -> None:
+    """Non-empty float64 observation views with misaligned base pointers must
+    still be rejected with ValueError before any dwelling steps."""
+    from hares._hares import batch_step, batch_step_with_plan
+
+    dwelling = make_dwelling(duration_s=600)
+    misaligned_obs = _misaligned_f64_view(len(_OBS_FIELDS))
+    before = misaligned_obs.tobytes()
+
+    with pytest.raises(ValueError, match="aligned"):
+        if use_plan:
+            batch_step_with_plan(
+                [dwelling],
+                array("d", [21.0]),
+                [_plan(dwelling)],
+                _heating_plan(),
+                misaligned_obs,
+                False,
+            )
+        else:
+            batch_step(
+                [dwelling],
+                array("d", [21.0]),
+                [_plan(dwelling)],
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                misaligned_obs,
+                False,
+            )
+
+    assert misaligned_obs.tobytes() == before
+    assert dwelling.telemetry().timestep_index == 0
+
+
+def test_observe_into_accepts_empty_misaligned_row_and_rejects_non_empty_misaligned_row() -> None:
+    """Single-dwelling observe_into follows the same alignment contract:
+    0-element misaligned views succeed and non-empty misaligned views fail."""
+    dwelling = make_dwelling(duration_s=600)
+
+    dwelling.observe_into(_plan(dwelling, []), _misaligned_f64_view(0))
+
+    misaligned_row = _misaligned_f64_view(len(_OBS_FIELDS))
+    before = misaligned_row.tobytes()
+    with pytest.raises(ValueError, match="aligned"):
+        dwelling.observe_into(_plan(dwelling), misaligned_row)
+    assert misaligned_row.tobytes() == before
+
+
 def test_batch_step_with_plan_failed_step_keeps_the_last_observation_without_step_dict():
     from hares._hares import batch_step_with_plan
 
