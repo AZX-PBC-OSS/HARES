@@ -63,8 +63,8 @@ pub(super) fn resolve_pool_and_spa_loads(
     specs: &mut Vec<EquipmentSpec>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
-    let pool_equipment = resolve_pools(details, defaults, specs, warnings);
-    resolve_hot_tubs(details, defaults, specs, warnings);
+    let pool_equipment = resolve_pools(details, defaults, specs, warnings)?;
+    resolve_hot_tubs(details, defaults, specs, warnings)?;
     resolve_spas(details, defaults, specs, &pool_equipment)?;
     Ok(())
 }
@@ -78,10 +78,10 @@ fn resolve_pools(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
     warnings: &mut Vec<Warning>,
-) -> HashMap<String, PoolEquipmentLoads> {
+) -> Result<HashMap<String, PoolEquipmentLoads>, HpxmlError> {
     let mut lookup: HashMap<String, PoolEquipmentLoads> = HashMap::new();
     let Some(pools) = details.child(&POOLS) else {
-        return lookup;
+        return Ok(lookup);
     };
     for pool in pools.children_named(&POOL) {
         let pool_id = element_id(pool).unwrap_or_default();
@@ -92,13 +92,13 @@ fn resolve_pools(
             "Parsing pool equipment from HPXML <Pools>/<Pool>"
         );
         let mut loads = PoolEquipmentLoads::default();
-        resolve_pool_pumps(pool, &pool_type, defaults, specs, &mut loads);
-        resolve_pool_heater(pool, &pool_type, defaults, specs, &mut loads);
+        resolve_pool_pumps(pool, &pool_type, defaults, specs, &mut loads)?;
+        resolve_pool_heater(pool, &pool_type, defaults, specs, &mut loads)?;
         if !pool_id.is_empty() && (loads.pump_params.is_some() || loads.heater_params.is_some()) {
             lookup.insert(pool_id, loads);
         }
     }
-    lookup
+    Ok(lookup)
 }
 
 fn resolve_pool_pumps(
@@ -107,17 +107,21 @@ fn resolve_pool_pumps(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
     loads: &mut PoolEquipmentLoads,
-) {
-    let Some(pumps) = pool.child(&POOL_PUMPS) else {
-        return;
+) -> Result<(), HpxmlError> {
+    let Some(pumps) = pool.child(&POOL_PUMPS).or_else(|| pool.child(&PUMPS)) else {
+        return Ok(());
     };
-    for pump in pumps.children_named(&POOL_PUMP) {
+    for pump in pumps
+        .children_named(&POOL_PUMP)
+        .chain(pumps.children_named(&PUMP))
+    {
+        let extension_params = parse_schedule_extension_params(pump, "", "Pool Pump")?;
         let Some(kwh) = child_annual_energy_j(pump) else {
             continue;
         };
         let mut params = Map::new();
         params.insert("annual_electric_j".to_string(), json!(kwh));
-        for (k, v) in parse_schedule_extension_params(pump, "") {
+        for (k, v) in extension_params {
             params.insert(k, v);
         }
         loads.pump_params = Some(params.clone());
@@ -133,6 +137,7 @@ fn resolve_pool_pumps(
             "Pool pump load from HPXML <Pools>/<Pool> (annual_electric_kWh)"
         );
     }
+    Ok(())
 }
 
 fn resolve_pool_heater(
@@ -141,20 +146,21 @@ fn resolve_pool_heater(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
     loads: &mut PoolEquipmentLoads,
-) {
+) -> Result<(), HpxmlError> {
     let Some(heater) = pool.child(&HEATER) else {
-        return;
+        return Ok(());
     };
     // The declared `Load` unit names the carrier; route it to that parser
     // so a gas heater never probes the electric parser and warns
     // spuriously before its fuel parse succeeds.
+    let extension_params = parse_schedule_extension_params(heater, "", "Pool Heater")?;
     let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater) else {
-        return;
+        return Ok(());
     };
     let fuel = carrier.fuel_type();
     let mut params = Map::new();
     params.insert(carrier.raw_key().to_string(), json!(annual_j));
-    for (k, v) in parse_schedule_extension_params(heater, "") {
+    for (k, v) in extension_params {
         params.insert(k, v);
     }
     loads.heater_params = Some(params.clone());
@@ -171,6 +177,7 @@ fn resolve_pool_heater(
         fuel = ?fuel,
         "Pool heater load from HPXML <Pools>/<Pool>"
     );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -182,9 +189,9 @@ fn resolve_hot_tubs(
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
     warnings: &mut Vec<Warning>,
-) {
+) -> Result<(), HpxmlError> {
     let Some(tubs) = details.child(&HOT_TUBS) else {
-        return;
+        return Ok(());
     };
     for tub in tubs.children_named(&HOT_TUB) {
         let tub_type = validate_pool_type(child_text(tub, &TYPE), "HotTub", warnings);
@@ -192,9 +199,10 @@ fn resolve_hot_tubs(
             tub_type = %tub_type,
             "Parsing hot tub equipment from HPXML <HotTubs>/<HotTub>"
         );
-        resolve_hot_tub_pumps(tub, &tub_type, defaults, specs);
-        resolve_hot_tub_heater(tub, &tub_type, defaults, specs);
+        resolve_hot_tub_pumps(tub, &tub_type, defaults, specs)?;
+        resolve_hot_tub_heater(tub, &tub_type, defaults, specs)?;
     }
+    Ok(())
 }
 
 fn resolve_hot_tub_pumps(
@@ -202,17 +210,21 @@ fn resolve_hot_tub_pumps(
     tub_type: &str,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
-) {
-    let Some(pumps) = tub.child(&HOT_TUB_PUMPS) else {
-        return;
+) -> Result<(), HpxmlError> {
+    let Some(pumps) = tub.child(&HOT_TUB_PUMPS).or_else(|| tub.child(&PUMPS)) else {
+        return Ok(());
     };
-    for pump in pumps.children_named(&HOT_TUB_PUMP) {
+    for pump in pumps
+        .children_named(&HOT_TUB_PUMP)
+        .chain(pumps.children_named(&PUMP))
+    {
+        let extension_params = parse_schedule_extension_params(pump, "", "Spa Pump")?;
         let Some(kwh) = child_annual_energy_j(pump) else {
             continue;
         };
         let mut params = Map::new();
         params.insert("annual_electric_j".to_string(), json!(kwh));
-        for (k, v) in parse_schedule_extension_params(pump, "") {
+        for (k, v) in extension_params {
             params.insert(k, v);
         }
         specs.push(build_spec(
@@ -227,6 +239,7 @@ fn resolve_hot_tub_pumps(
             "Spa pump load from HPXML <HotTubs>/<HotTub> (annual_electric_kWh)"
         );
     }
+    Ok(())
 }
 
 fn resolve_hot_tub_heater(
@@ -234,17 +247,18 @@ fn resolve_hot_tub_heater(
     tub_type: &str,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
-) {
+) -> Result<(), HpxmlError> {
     let Some(heater) = tub.child(&HEATER) else {
-        return;
+        return Ok(());
     };
+    let extension_params = parse_schedule_extension_params(heater, "", "Spa Heater")?;
     let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater) else {
-        return;
+        return Ok(());
     };
     let fuel = carrier.fuel_type();
     let mut params = Map::new();
     params.insert(carrier.raw_key().to_string(), json!(annual_j));
-    for (k, v) in parse_schedule_extension_params(heater, "") {
+    for (k, v) in extension_params {
         params.insert(k, v);
     }
     specs.push(build_spec("Spa Heater".to_string(), fuel, params, defaults));
@@ -254,6 +268,7 @@ fn resolve_hot_tub_heater(
         fuel = ?fuel,
         "Spa heater load from HPXML <HotTubs>/<HotTub>"
     );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,5 +1300,126 @@ mod tests {
             log.is_empty(),
             "a valid fuel load stays silent, got:\n{log}"
         );
+    }
+
+    /// Wrap a `<BuildingDetails>` body in the standard summary a pool or hot
+    /// tub needs.
+    fn pool_document(body: &str) -> String {
+        format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+              <Building><BuildingDetails>
+                <BuildingSummary>
+                  <Site><SiteType>suburban</SiteType></Site>
+                  <BuildingConstruction>
+                    <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+                    <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+                    <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                  </BuildingConstruction>
+                </BuildingSummary>
+                <Enclosure><Walls /></Enclosure>
+                {body}
+              </BuildingDetails></Building>
+            </HPXML>"#
+        )
+    }
+
+    /// A malformed, non-finite or negative `UsageMultiplier` on any pool,
+    /// hot-tub or spa pump/heater fails the resolve with an `InvalidField`
+    /// naming the system, rather than silently falling back to 1.0.
+    #[test]
+    fn pool_and_spa_usage_multiplier_rejects_invalid_values() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "Pool Pump",
+                "<Pools><Pool><Type>unknown</Type><PoolPumps><PoolPump>\
+                 <Load><Units>kWh/year</Units><Value>2700</Value></Load>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </PoolPump></PoolPumps></Pool></Pools>",
+            ),
+            // Current HPXML uses the generic Pump element for both pools
+            // and hot tubs; the older class-specific spellings remain valid.
+            (
+                "Pool Pump",
+                "<Pools><Pool><Type>unknown</Type><Pumps><Pump>\
+                 <Load><Units>kWh/year</Units><Value>2700</Value></Load>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </Pump></Pumps></Pool></Pools>",
+            ),
+            (
+                "Spa Pump",
+                "<HotTubs><HotTub><Type>unknown</Type><Pumps><Pump>\
+                 <Load><Units>kWh/year</Units><Value>1000</Value></Load>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </Pump></Pumps></HotTub></HotTubs>",
+            ),
+            (
+                "Pool Heater",
+                "<Pools><Pool><Type>unknown</Type><Heater>\
+                 <Load><Units>therm/year</Units><Value>500</Value></Load>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </Heater></Pool></Pools>",
+            ),
+            (
+                "Spa Pump",
+                "<HotTubs><HotTub><Type>unknown</Type><HotTubPumps><HotTubPump>\
+                 <Load><Units>kWh/year</Units><Value>1000</Value></Load>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </HotTubPump></HotTubPumps></HotTub></HotTubs>",
+            ),
+            (
+                "Spa Heater",
+                "<HotTubs><HotTub><Type>unknown</Type><Heater>\
+                 <Load><Units>therm/year</Units><Value>500</Value></Load>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </Heater></HotTub></HotTubs>",
+            ),
+            // A missing annual load must not let a present malformed
+            // multiplier bypass validation through the equipment skip.
+            (
+                "Pool Pump",
+                "<Pools><Pool><Type>unknown</Type><PoolPumps><PoolPump>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </PoolPump></PoolPumps></Pool></Pools>",
+            ),
+            (
+                "Pool Heater",
+                "<Pools><Pool><Type>unknown</Type><Heater>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </Heater></Pool></Pools>",
+            ),
+            (
+                "Spa Pump",
+                "<HotTubs><HotTub><Type>unknown</Type><HotTubPumps><HotTubPump>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </HotTubPump></HotTubPumps></HotTub></HotTubs>",
+            ),
+            (
+                "Spa Heater",
+                "<HotTubs><HotTub><Type>unknown</Type><Heater>\
+                 <extension><UsageMultiplier>{v}</UsageMultiplier></extension>\
+                 </Heater></HotTub></HotTubs>",
+            ),
+        ];
+        for (system_kind, template) in cases {
+            for value in ["abc", "NaN", "-1"] {
+                let body = template.replace("{v}", value);
+                let building = parse_building(&pool_document(&body)).expect("parse building");
+                let mut specs = Vec::new();
+                let err = resolve_pool_and_spa_loads(
+                    &building.details_xml,
+                    &DefaultsStore::empty(),
+                    &mut specs,
+                    &mut Vec::new(),
+                )
+                .expect_err("an invalid multiplier must fail the resolve");
+                assert!(
+                    matches!(
+                        err,
+                        HpxmlError::InvalidField { system_kind: got, .. } if got == *system_kind
+                    ),
+                    "{system_kind}: expected InvalidField naming the system, got {err:?}"
+                );
+            }
+        }
     }
 }

@@ -296,10 +296,6 @@ mod tests {
             ),
             ("WaterFixture", "a water fixture; no fixture declares one"),
             (
-                "WaterFixturesUsageMultiplier",
-                "the water fixtures' usage multiplier; no fixture declares one",
-            ),
-            (
                 "WaterHeaterAutosizingFactor",
                 "the water heater's autosizing factor (extension); no fixture declares one",
             ),

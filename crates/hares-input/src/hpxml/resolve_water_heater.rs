@@ -16,6 +16,7 @@ use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
 use super::xml_helpers::{
     child_bool, child_f64, child_temperature_c, child_text, descendants_named, element_id,
+    parse_usage_multiplier,
 };
 use hares_physics::units as conv;
 
@@ -713,10 +714,20 @@ fn parse_avg_water_draw_and_bedrooms(
     };
 
     // Usage multiplier from the WaterHeating extension (OCHRE: WaterFixturesUsageMultiplier).
-    let usage_multiplier = details
-        .path(&[&WATER_HEATING, &EXTENSION])
-        .and_then(|ext| child_f64(ext, &WATER_FIXTURES_USAGE_MULTIPLIER))
-        .unwrap_or(1.0);
+    // A present value is validated fail-closed; a malformed, non-finite or
+    // negative multiplier is an InvalidField rather than a silent 1.0.
+    let usage_multiplier = match details.path(&[&SYSTEMS, &WATER_HEATING, &EXTENSION]) {
+        Some(ext) => match ext.child(&WATER_FIXTURES_USAGE_MULTIPLIER) {
+            Some(node) => parse_usage_multiplier(
+                node,
+                "extension/WaterFixturesUsageMultiplier",
+                "WaterHeating",
+                "WaterHeating",
+            )?,
+            None => 1.0,
+        },
+        None => 1.0,
+    };
 
     // Distribution system.
     let distribution = parse_distribution_system(details, n_bedrooms);
@@ -3564,6 +3575,49 @@ mod tests {
             .expect("xml");
             parse_avg_water_draw_and_bedrooms(&details, None).map(|(draw, _)| draw)
         });
+    }
+
+    /// At the standard Systems/WaterHeating path, a valid multiplier scales
+    /// the draw, while malformed, non-finite or negative input fails with an
+    /// `InvalidField` rather than silently falling back to 1.0.
+    #[test]
+    fn water_fixtures_usage_multiplier_rejects_invalid_values() {
+        let parse_draw = |value: &str| {
+            let details = parse_xml_document(&format!(
+                "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+                 <Systems><WaterHeating><extension>\
+                 <WaterFixturesUsageMultiplier>{value}</WaterFixturesUsageMultiplier>\
+                 </extension></WaterHeating></Systems></BuildingDetails>"
+            ))
+            .expect("xml");
+            parse_avg_water_draw_and_bedrooms(&details, None)
+                .map(|(draw, _)| draw.expect("the draw is computed"))
+        };
+        let baseline = parse_draw("1.0").expect("identity multiplier resolves");
+        let scaled = parse_draw("1.5").expect("valid multiplier resolves");
+        assert!(
+            (scaled - baseline * 1.5).abs() <= 1e-12 * baseline,
+            "the Systems/WaterHeating multiplier must scale the draw: \
+             baseline={baseline}, scaled={scaled}"
+        );
+
+        for value in ["abc", "NaN", "Inf", "-Inf", "-1.0"] {
+            let err = parse_draw(value).expect_err("an invalid multiplier must fail");
+            match err {
+                crate::hpxml::HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "extension/WaterFixturesUsageMultiplier");
+                    assert_eq!(system_kind, "WaterHeating");
+                    assert_eq!(value_received, value);
+                }
+                other => panic!("expected InvalidField, got {other:?}"),
+            }
+        }
     }
 
     /// A UA calculation failure fails the water heater's resolution naming

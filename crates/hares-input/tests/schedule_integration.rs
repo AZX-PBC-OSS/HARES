@@ -589,6 +589,10 @@ fn stepped_spec_power_w(
     let mut config = equipment_config_from_spec(spec);
     let mut zone_map = hares_types::ZoneMap::new();
     zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+    // Garage and Basement lighting resolve their zone by name role; the
+    // test's single zone serves every role.
+    zone_map.insert(hares_types::ZoneRole::Garage, ZoneId(1));
+    zone_map.insert(hares_types::ZoneRole::Basement, ZoneId(1));
     config.zone_map = Some(zone_map);
     let mut load = ScheduledLoad::new(config.clone(), end_use, equipment_type);
     let env = base_env(payload_for_row(schedule, row));
@@ -1052,4 +1056,278 @@ fn write_default_profile_csv_different_weekend(path: &std::path::Path) {
     );
     std::fs::write(path.join("Default Schedule Parameters.csv"), csv)
         .expect("write default profile csv");
+}
+
+const FLAT_12M: &str = "1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0";
+
+/// The usage multiplier every integration case applies, distinct from 1.0
+/// so a dropped or doubled application is visible.
+const CASE_MULTIPLIER: f64 = 2.5;
+
+/// One electric load family whose HPXML `UsageMultiplier` must reach
+/// `ScheduledLoad` unscaled and be applied exactly once. `body` is the
+/// `<BuildingDetails>` content after the standard summary, with `{m}` the
+/// usage multiplier and flat schedule fractions so either schedule tier
+/// evaluates to fraction 1.0.
+struct UsageMultiplierCase {
+    spec_name: &'static str,
+    end_use: EndUse,
+    equipment_type: &'static str,
+    csv_column: &'static str,
+    body: String,
+}
+
+fn lighting_body(enclosure: &str, location: &str, prefix: &str) -> String {
+    format!(
+        "{enclosure}<Lighting>\
+         <LightingGroup><Location>{location}</Location>\
+         <LightingType><LightEmittingDiode/></LightingType>\
+         <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>\
+         <Load><Units>kWh/year</Units><Value>1000</Value></Load></LightingGroup>\
+         <extension><{prefix}UsageMultiplier>{{m}}</{prefix}UsageMultiplier>\
+         <{prefix}WeekdayScheduleFractions>{FLAT_24H}</{prefix}WeekdayScheduleFractions>\
+         <{prefix}WeekendScheduleFractions>{FLAT_24H}</{prefix}WeekendScheduleFractions>\
+         <{prefix}MonthlyScheduleMultipliers>{FLAT_12M}</{prefix}MonthlyScheduleMultipliers>\
+         </extension></Lighting>"
+    )
+}
+
+/// The HPXML bodies for every electric load family a `UsageMultiplier`
+/// must scale once: an explicit-energy appliance, each lighting location,
+/// the ceiling fan, and the pool pump.
+fn usage_multiplier_cases() -> Vec<UsageMultiplierCase> {
+    let slab = "<Enclosure><Walls/><Foundations><Foundation>\
+                <FoundationType><SlabOnGrade/></FoundationType>\
+                </Foundation></Foundations></Enclosure>";
+    let garage = "<Enclosure><Walls/><Garages><Garage>\
+                  <FloorArea units=\"ft2\">400</FloorArea></Garage></Garages>\
+                  <Foundations><Foundation>\
+                  <FoundationType><SlabOnGrade/></FoundationType>\
+                  </Foundation></Foundations></Enclosure>";
+    let finished_basement = "<Enclosure><Walls/><Foundations><Foundation>\
+                             <FoundationType><Basement><Conditioned>true</Conditioned>\
+                             </Basement></FoundationType></Foundation></Foundations></Enclosure>";
+    vec![
+        UsageMultiplierCase {
+            spec_name: "Freezer",
+            end_use: EndUse::REFRIGERATION,
+            equipment_type: "Freezer",
+            csv_column: "freezer",
+            body: format!(
+                "{slab}<Appliances><Freezer><SystemIdentifier id=\"Freezer1\"/>\
+                 <RatedAnnualkWh>500</RatedAnnualkWh><extension>\
+                 <UsageMultiplier>{{m}}</UsageMultiplier>\
+                 <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+                 <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+                 <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+                 </extension></Freezer></Appliances>"
+            ),
+        },
+        UsageMultiplierCase {
+            spec_name: "Indoor Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Indoor Lighting",
+            csv_column: "lighting_interior",
+            body: lighting_body(slab, "interior", "Interior"),
+        },
+        UsageMultiplierCase {
+            spec_name: "Exterior Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Exterior Lighting",
+            csv_column: "lighting_exterior",
+            body: lighting_body(slab, "exterior", "Exterior"),
+        },
+        UsageMultiplierCase {
+            spec_name: "Garage Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Garage Lighting",
+            csv_column: "lighting_garage",
+            body: lighting_body(garage, "garage", "Garage"),
+        },
+        UsageMultiplierCase {
+            spec_name: "Basement Lighting",
+            end_use: EndUse::LIGHTING,
+            equipment_type: "Basement Lighting",
+            csv_column: "lighting_basement",
+            // A basement lighting group reads the interior multiplier and
+            // schedule fractions.
+            body: lighting_body(finished_basement, "basement", "Interior"),
+        },
+        UsageMultiplierCase {
+            spec_name: "Ceiling Fan",
+            end_use: EndUse::CEILING_FAN,
+            equipment_type: "Ceiling Fan",
+            csv_column: "ceiling_fan",
+            body: format!(
+                "{slab}<Lighting><CeilingFan><SystemIdentifier id=\"CeilingFan1\"/>\
+                 <Count>1</Count><Airflow><Efficiency>70.0</Efficiency></Airflow>\
+                 <extension><UsageMultiplier>{{m}}</UsageMultiplier>\
+                 <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+                 <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+                 <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+                 </extension></CeilingFan></Lighting>"
+            ),
+        },
+        UsageMultiplierCase {
+            spec_name: "Pool Pump",
+            end_use: EndUse::POOL_PUMP,
+            equipment_type: "Pool Pump",
+            csv_column: "pool_pump",
+            body: format!(
+                "{slab}<Pools><Pool><Type>unknown</Type><Pumps><Pump>\
+                 <SystemIdentifier id=\"PoolPump1\"/>\
+                 <Load><Units>kWh/year</Units><Value>2700</Value></Load>\
+                 <extension><UsageMultiplier>{{m}}</UsageMultiplier>\
+                 <WeekdayScheduleFractions>{FLAT_24H}</WeekdayScheduleFractions>\
+                 <WeekendScheduleFractions>{FLAT_24H}</WeekendScheduleFractions>\
+                 <MonthlyScheduleMultipliers>{FLAT_12M}</MonthlyScheduleMultipliers>\
+                 </extension></Pump></Pumps></Pool></Pools>"
+            ),
+        },
+    ]
+}
+
+/// Wrap a `<BuildingDetails>` body in the standard summary every load
+/// family needs.
+fn load_document(body: &str) -> String {
+    format!(
+        r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+             <Building><BuildingDetails>
+               <BuildingSummary>
+                 <Site><SiteType>suburban</SiteType></Site>
+                 <BuildingConstruction>
+                   <ConditionedFloorArea>1000</ConditionedFloorArea>
+                   <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
+                   <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                   <NumberofBedrooms>3</NumberofBedrooms>
+                 </BuildingConstruction>
+               </BuildingSummary>
+               {body}
+             </BuildingDetails></Building>
+           </HPXML>"#
+    )
+}
+
+/// Resolve a case's document at `multiplier` and inject the schedule on the
+/// requested tier, returning the resolved spec and the mutated schedule.
+fn resolve_case(
+    case: &UsageMultiplierCase,
+    multiplier: f64,
+    use_column: bool,
+) -> (EquipmentSpec, ScheduleTimeSeries) {
+    let body = case.body.replace("{m}", &multiplier.to_string());
+    let mut specs = resolve_specs(&load_document(&body));
+    let mut schedule = if use_column {
+        make_schedule(&[(case.csv_column, &[1.0, 1.0])])
+    } else {
+        make_schedule(&[("occupants", &[1.0])])
+    };
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject schedule");
+    let spec = specs
+        .into_iter()
+        .find(|s| s.name == case.spec_name)
+        .unwrap_or_else(|| panic!("{} spec", case.spec_name));
+    (spec, schedule)
+}
+
+/// The multiplier must reach the scheduled load unscaled and be applied
+/// exactly once: the `m` run's annual energy equals the `1.0` run's, and
+/// its stepped power is `m` times the baseline's, i.e.
+/// `P = annual_J * m / 31_536_000` with `annual_J` the unscaled energy.
+///
+/// Reading `annual_J` from the multiplier run alone would not catch a
+/// resolver that folded `m` into the annual energy, because both sides
+/// would then carry the extra factor; the `1.0` baseline pins the unscaled
+/// reference independently.
+fn assert_multiplier_scales_once(case: &UsageMultiplierCase, use_column: bool, source: &str) {
+    let (spec, schedule) = resolve_case(case, CASE_MULTIPLIER, use_column);
+    assert_eq!(
+        spec.parameters
+            .get("power_schedule_source")
+            .and_then(Value::as_str),
+        Some(source),
+        "{}: expected the {source} tier",
+        case.spec_name
+    );
+    assert_eq!(
+        spec.parameters
+            .get("usage_multiplier")
+            .and_then(Value::as_f64),
+        Some(CASE_MULTIPLIER),
+        "{}: the multiplier must reach the scheduled load",
+        case.spec_name
+    );
+    let annual_j = spec
+        .parameters
+        .get("annual_electric_j")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{}: annual_electric_j must be present", case.spec_name));
+
+    let (baseline_spec, baseline_schedule) = resolve_case(case, 1.0, use_column);
+    let baseline_j = baseline_spec
+        .parameters
+        .get("annual_electric_j")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("{}: baseline annual_electric_j", case.spec_name));
+    assert!(
+        (annual_j - baseline_j).abs() <= 1e-12 * baseline_j,
+        "{}: the resolved annual energy must not include the multiplier \
+         (m={CASE_MULTIPLIER} gave {annual_j}, m=1.0 gave {baseline_j})",
+        case.spec_name
+    );
+
+    let actual_w = stepped_spec_power_w(
+        &spec,
+        &schedule,
+        0,
+        case.end_use.clone(),
+        case.equipment_type,
+    );
+    let expected_w = baseline_j * CASE_MULTIPLIER / SECONDS_PER_YEAR;
+    assert!(
+        (actual_w - expected_w).abs() <= 1e-9 * expected_w,
+        "{}: expected {expected_w} W = annual_J({baseline_j}) * m({CASE_MULTIPLIER}) / year, \
+         got {actual_w} W",
+        case.spec_name
+    );
+
+    let baseline_w = stepped_spec_power_w(
+        &baseline_spec,
+        &baseline_schedule,
+        0,
+        case.end_use.clone(),
+        case.equipment_type,
+    );
+    let expected_baseline_w = baseline_j / SECONDS_PER_YEAR;
+    assert!(
+        (baseline_w - expected_baseline_w).abs() <= 1e-9 * expected_baseline_w,
+        "{}: the multiplier-1.0 baseline must draw annual_J / year ({expected_baseline_w} W), \
+         got {baseline_w} W",
+        case.spec_name
+    );
+}
+
+/// The HPXML profile tier: with no CSV column for the equipment, the
+/// spec's flat HPXML fractions drive a `daily_profile` source.
+#[test]
+fn electric_load_families_apply_usage_multiplier_once_on_the_profile_path() {
+    for case in usage_multiplier_cases() {
+        assert_multiplier_scales_once(&case, false, "daily_profile");
+    }
+}
+
+/// The CSV column tier: a flat column for the equipment drives a `column`
+/// source and must yield the same single application.
+#[test]
+fn electric_load_families_apply_usage_multiplier_once_on_the_column_path() {
+    for case in usage_multiplier_cases() {
+        assert_multiplier_scales_once(&case, true, "column");
+    }
 }

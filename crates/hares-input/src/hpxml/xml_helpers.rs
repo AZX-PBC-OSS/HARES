@@ -102,6 +102,31 @@ pub(crate) fn child_bool(
         .transpose()
 }
 
+/// Validate a present `*UsageMultiplier` element.
+///
+/// The trimmed text must parse as a finite number not below 0; a malformed,
+/// non-finite (`NaN`/`Inf`/`-Inf`) or negative value is an `InvalidField`
+/// naming `path`, so a corrupt multiplier never silently falls back to 1.0.
+/// Callers resolve absence to their own default (typically 1.0) before
+/// calling.
+pub(crate) fn parse_usage_multiplier(
+    node: &XmlNode,
+    path: &'static str,
+    system_kind: &'static str,
+    system_id: &str,
+) -> Result<f64, super::HpxmlError> {
+    let raw = node.text.trim();
+    parse_trimmed_f64(raw)
+        .filter(|value| *value >= 0.0)
+        .ok_or_else(|| super::HpxmlError::InvalidField {
+            path,
+            system_kind,
+            system_id: system_id.to_string(),
+            value_received: raw.to_string(),
+            reason: "must be a finite number not below 0".into(),
+        })
+}
+
 pub(crate) fn child_f64(
     node: &XmlNode,
     element: &'static super::elements::HpxmlElement,
@@ -406,17 +431,6 @@ pub(crate) fn child_annual_energy_with_carrier(
     }
 }
 
-pub(crate) fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut out = String::new();
-    out.extend(first.to_uppercase());
-    out.push_str(chars.as_str());
-    out
-}
-
 pub(crate) fn descendants_named<'a>(
     node: &'a XmlNode,
     element: &'static super::elements::HpxmlElement,
@@ -561,6 +575,18 @@ pub(crate) fn parse_setpoint_from_control(
     Ok(Some(setpoints))
 }
 
+/// The `InvalidField` path for the `*UsageMultiplier` element a schedule
+/// extension prefix selects. The prefix is the location's capitalized name
+/// (`""` for the unprefixed appliance form).
+fn usage_multiplier_path(prefix: &str) -> &'static str {
+    match prefix {
+        "Interior" => "extension/InteriorUsageMultiplier",
+        "Exterior" => "extension/ExteriorUsageMultiplier",
+        "Garage" => "extension/GarageUsageMultiplier",
+        _ => "extension/UsageMultiplier",
+    }
+}
+
 /// Parse schedule extension parameters from an `<extension>` child.
 ///
 /// Extracts `WeekdayScheduleFractions`, `WeekendScheduleFractions`,
@@ -568,10 +594,13 @@ pub(crate) fn parse_setpoint_from_control(
 /// `FracLatent`, and `FracRadiant` from `<extension>` children.
 /// The `prefix` parameter disambiguates keys when a node has multiple
 /// extension sections (e.g. `"LightingWeekdayScheduleFractions"`).
+/// `system_kind` labels the enclosing system in the `InvalidField` a
+/// malformed `UsageMultiplier` produces.
 pub(crate) fn parse_schedule_extension_params(
     node: &XmlNode,
     prefix: &str,
-) -> Vec<(String, Value)> {
+    system_kind: &'static str,
+) -> Result<Vec<(String, Value)>, super::HpxmlError> {
     // The prefixed extension element's node: the prefix (a location's
     // capitalized name, e.g. "Interior") is prepended to the declared
     // element's name, so the lookup is by the computed name of a declared
@@ -591,7 +620,7 @@ pub(crate) fn parse_schedule_extension_params(
 
     let mut out = Vec::new();
     let Some(ext) = node.child(&EXTENSION) else {
-        return out;
+        return Ok(out);
     };
 
     if let Some(frac_node) = ext_child(ext, prefix, &WEEKDAY_SCHEDULE_FRACTIONS) {
@@ -630,9 +659,14 @@ pub(crate) fn parse_schedule_extension_params(
             );
         }
     }
-    if let Some(mult) =
-        ext_child(ext, prefix, &USAGE_MULTIPLIER).and_then(|node| parse_trimmed_f64(&node.text))
-    {
+    if let Some(mult_node) = ext_child(ext, prefix, &USAGE_MULTIPLIER) {
+        let system_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
+        let mult = parse_usage_multiplier(
+            mult_node,
+            usage_multiplier_path(prefix),
+            system_kind,
+            &system_id,
+        )?;
         out.push(("usage_multiplier".to_string(), json!(mult)));
     }
 
@@ -691,7 +725,7 @@ pub(crate) fn parse_schedule_extension_params(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Asserts that the element at `path` is read as an `xs:boolean`: `1` and
@@ -1114,7 +1148,7 @@ mod tests {
         </node>"#;
         let root = crate::hpxml::building::parse_xml_document(xml).expect("parse test XML");
 
-        let result = parse_schedule_extension_params(&root, "");
+        let result = parse_schedule_extension_params(&root, "", "Test").expect("extension params");
         let month_count = result
             .iter()
             .filter(|(k, _)| k == "month_multipliers")
@@ -1123,6 +1157,51 @@ mod tests {
             month_count, 1,
             "month_multipliers should appear exactly once in output, found {month_count}"
         );
+    }
+
+    /// `parse_schedule_extension_params` reads a valid `UsageMultiplier`,
+    /// rejects a malformed, non-finite or negative one with an `InvalidField`
+    /// naming the prefixed element, and emits no key when it is absent.
+    #[test]
+    fn usage_multiplier_is_read_fail_closed() {
+        let with = |value: &str| {
+            let xml = format!(
+                "<node><extension><UsageMultiplier>{value}</UsageMultiplier></extension></node>"
+            );
+            let root = crate::hpxml::building::parse_xml_document(&xml).expect("parse test XML");
+            parse_schedule_extension_params(&root, "", "Test")
+        };
+
+        let params = with("2.5").expect("a valid multiplier reads");
+        assert_eq!(
+            params
+                .iter()
+                .find(|(k, _)| k == "usage_multiplier")
+                .and_then(|(_, v)| v.as_f64()),
+            Some(2.5)
+        );
+
+        for bad in ["abc", "NaN", "Inf", "-Inf", "-1.0"] {
+            match with(bad).expect_err("a bad multiplier must fail") {
+                super::super::HpxmlError::InvalidField {
+                    path,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "extension/UsageMultiplier");
+                    assert_eq!(value_received, bad);
+                }
+                other => panic!("{bad}: expected InvalidField naming the element, got {other:?}"),
+            }
+        }
+
+        let absent = r#"<node><extension>
+          <WeekdayScheduleFractions>0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1</WeekdayScheduleFractions>
+        </extension></node>"#;
+        let root = crate::hpxml::building::parse_xml_document(absent).expect("parse test XML");
+        let params = parse_schedule_extension_params(&root, "", "Test")
+            .expect("an absent multiplier is fine");
+        assert!(!params.iter().any(|(k, _)| k == "usage_multiplier"));
     }
 
     // ── parse_fuel ──────────────────────────────────────────────────────
