@@ -890,7 +890,7 @@ class ResStockMetadataError(ValueError):
     """
 
 
-def _weight_column(df: pl.DataFrame) -> str | None:
+def _weight_column(schema: pl.Schema) -> str | None:
     """Return the ResStock sample-weight column name, or None if absent.
 
     ResStock metadata parquets name the weight column ``in.sample_weight`` (or
@@ -900,21 +900,43 @@ def _weight_column(df: pl.DataFrame) -> str | None:
     aggregate columns, so that exact name is accepted too: an exact match
     cannot mistake the aggregates for the weight.
     """
-    sample = next((c for c in df.columns if "sample_weight" in c.lower()), None)
+    sample = next((c for c in schema.names() if "sample_weight" in c.lower()), None)
     if sample is not None:
         return sample
-    return "weight" if "weight" in df.columns else None
+    return "weight" if "weight" in schema else None
 
 
 def _missing_weight_column_error(
-    metadata_path: str | Path, df: pl.DataFrame
+    metadata_path: str | Path, schema: pl.Schema
 ) -> ResStockMetadataError:
     """The error for a metadata parquet with no weight column: it names the
     parquet and the columns searched."""
     return ResStockMetadataError(
         f"ResStock metadata parquet {metadata_path} has no sample-weight "
-        f"column (searched columns: {df.columns})"
+        f"column (searched columns: {schema.names()})"
     )
+
+
+def _scan_metadata(metadata_path: str | Path) -> tuple[pl.LazyFrame, str, str]:
+    """Open a metadata parquet lazily and resolve its weight and ID columns.
+
+    ``pl.scan_parquet`` reads only the Parquet footer, so ``collect_schema()``
+    resolves the column names and dtypes without decoding a data page. The
+    returned lazy frame carries later projections and predicates into the
+    Parquet reader, so a lookup reads only the columns and row groups it
+    needs instead of materialising a national metadata table (hundreds of
+    columns wide). The weight column is resolved first, so a parquet missing
+    it reports that rather than a missing ID column.
+    """
+    import polars as pl
+
+    lf = pl.scan_parquet(metadata_path, glob=False)
+    schema = lf.collect_schema()
+    weight_col = _weight_column(schema)
+    if weight_col is None:
+        raise _missing_weight_column_error(metadata_path, schema)
+    id_col = _bldg_id_col(schema)
+    return lf, id_col, weight_col
 
 
 def _lookup_sample_weight(metadata_path: str | Path, bldg_id: int) -> float:
@@ -929,12 +951,8 @@ def _lookup_sample_weight(metadata_path: str | Path, bldg_id: int) -> float:
     """
     import polars as pl
 
-    df = pl.read_parquet(metadata_path)
-    weight_col = _weight_column(df)
-    if weight_col is None:
-        raise _missing_weight_column_error(metadata_path, df)
-    id_col = _bldg_id_col(df)
-    matched = df.filter(pl.col(id_col) == bldg_id)
+    lf, id_col, weight_col = _scan_metadata(metadata_path)
+    matched = lf.filter(pl.col(id_col) == bldg_id).select([weight_col]).collect()
     if matched.height == 0:
         raise ResStockMetadataError(
             f"building {bldg_id} not found in ResStock metadata parquet {metadata_path}"
@@ -1191,15 +1209,13 @@ def fetch_resstock_fleet(
     if bldg_ids is not None and n_buildings is not None:
         raise ValueError("Specify at most one of bldg_ids or n_buildings.")
 
-    df = pl.read_parquet(metadata_path)
+    lf, id_col, weight_col = _scan_metadata(metadata_path)
 
-    weight_col = _weight_column(df)
-    if weight_col is None:
-        raise _missing_weight_column_error(metadata_path, df)
+    # Stage 1 validates the whole file's building IDs from the ID column alone,
+    # so the multi-hundred-column metadata is never materialised.
+    id_df = lf.select(id_col).collect()
 
-    id_col = _bldg_id_col(df)
-
-    duplicated = df.filter(pl.col(id_col).is_duplicated())
+    duplicated = id_df.filter(pl.col(id_col).is_duplicated())
     if duplicated.height > 0:
         dup_ids = sorted({int(i) for i in duplicated[id_col].to_list()})
         raise ResStockMetadataError(
@@ -1208,32 +1224,43 @@ def fetch_resstock_fleet(
         )
 
     if bldg_ids is not None:
-        ids_in_metadata = {int(i) for i in df[id_col].to_list()}
-        absent = [bid for bid in bldg_ids if bid not in ids_in_metadata]
+        present = {
+            int(i)
+            for i in id_df.filter(pl.col(id_col).is_in(bldg_ids))[id_col].to_list()
+        }
+        absent = [bid for bid in bldg_ids if bid not in present]
         if absent:
             raise ResStockMetadataError(
                 f"buildings {absent} not found in ResStock metadata parquet "
                 f"{metadata_path}"
             )
 
+    # Stage 2 pushes the filter and requested-id predicates into the Parquet
+    # reader and projects only the ID and weight columns, pruning row groups
+    # whose statistics cannot match and never reading the rest of the table.
+    query = lf
     if filter:
         for col, val in filter.items():
-            df = df.filter(pl.col(col) == val)
-
+            query = query.filter(pl.col(col) == val)
     if bldg_ids is not None:
-        df = df.filter(pl.col(id_col).is_in(bldg_ids))
-    elif n_buildings is not None:
+        query = query.filter(pl.col(id_col).is_in(bldg_ids))
+
+    cols = [id_col] if id_col == weight_col else [id_col, weight_col]
+    df = query.select(cols).collect()
+
+    if bldg_ids is None and n_buildings is not None:
         df = df.sample(n=min(n_buildings, len(df)), shuffle=True, seed=0)
 
-    selected_ids: list[int] = df[id_col].to_list()
-    weights: dict[int, float] = {}
-    for bid, w in zip(df[id_col].to_list(), df[weight_col].to_list(), strict=True):
-        weights[int(bid)] = float(w)
+    selected_ids = [int(i) for i in df[id_col].to_list()]
+    weights: dict[int, float] = {
+        bid: float(w)
+        for bid, w in zip(selected_ids, df[weight_col].to_list(), strict=True)
+    }
 
     base_cache = cache_dir if cache_dir is not None else _default_cache_dir()
 
     return _fetch_fleet(
-        [int(i) for i in selected_ids],
+        selected_ids,
         version,
         base_cache,
         upgrade_id,
@@ -1242,15 +1269,14 @@ def fetch_resstock_fleet(
     )
 
 
-def _bldg_id_col(df: pl.DataFrame) -> str:
-    """Return the building ID column name from a polars DataFrame."""
+def _bldg_id_col(schema: pl.Schema) -> str:
+    """Return the building ID column name from a polars schema."""
     import polars as pl
 
     for candidate in ("bldg_id", "building_id", "Building"):
-        if candidate in df.columns:
+        if candidate in schema:
             return candidate
-    for col in df.columns:
-        dtype = df[col].dtype
+    for col, dtype in schema.items():
         # Membership against the dtype classes trips pyright's
         # reportUnnecessaryContains (a DataType instance and the class
         # objects "have no overlap"), so the same exact-class set is spelled
@@ -1263,4 +1289,4 @@ def _bldg_id_col(df: pl.DataFrame) -> str:
             or dtype == pl.UInt64
         ):
             return col
-    raise ValueError(f"Cannot find building ID column in: {df.columns}")
+    raise ValueError(f"Cannot find building ID column in: {schema.names()}")
