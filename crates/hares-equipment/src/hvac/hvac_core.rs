@@ -14,6 +14,9 @@ use super::core_config::{
     load_biquadratic_coeffs, load_bounds_pair, load_split_biquadratic_curves, load_triple_curves,
     parse_speed_control_mode, validate_load_fraction,
 };
+use super::curve_config::{
+    CurveParentBounds, HvacCurveMode, load_curve_set, reject_curve_conflicts, resolve_curve_set,
+};
 use super::default_curves::{BiquadraticCurveSource, maybe_substitute_defaults};
 use super::helpers::{resolve_served_zone, validate_zone_id};
 use super::speed_control::{SpeedControlMode, StartupConfig, capacity_fractions_for};
@@ -27,6 +30,11 @@ use super::thermostat::{
 
 pub const IDEAL_CAPACITY_TIME_RES_THRESHOLD_S: i64 = 300;
 pub(super) const DEFAULT_BIQUADRATIC_COEFFS: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+/// The runtime EIR output floor: an odd (EIR) curve evaluation below this is
+/// raised to it, defense-in-depth against out-of-envelope extrapolation. The
+/// raw evaluation stays unclamped so pre-clamp diagnostics remain exact.
+pub(super) const EIR_OUTPUT_FLOOR: f64 = 1e-6;
 
 /// Default fan power: 0.365 W/CFM.
 /// Source: ANSI/RESNET/ICC 301-2019 §4.2.2(1) Table 4.2.2(1),
@@ -355,9 +363,41 @@ impl PartialEq for ClampState {
     }
 }
 
+/// A lock-free one-shot flag: `try_fire` returns `true` exactly once.
+///
+/// Wraps an atomic so `HvacConfig` can derive `Clone`/`PartialEq`/`Debug`
+/// while the hot path tests and sets it under `&self`.
+#[derive(Debug)]
+pub struct OneShotFlag(AtomicBool);
+
+impl OneShotFlag {
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Returns `true` the first time it is called, `false` thereafter.
+    pub fn try_fire(&self) -> bool {
+        !self.0.swap(true, Ordering::Relaxed)
+    }
+}
+
+impl Clone for OneShotFlag {
+    fn clone(&self) -> Self {
+        Self(AtomicBool::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl PartialEq for OneShotFlag {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.load(Ordering::Relaxed) == other.0.load(Ordering::Relaxed)
+    }
+}
+
 /// Equipment configuration set once at initialization and never modified at runtime.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HvacConfig {
+    /// Equipment instance name, populated from `EquipmentConfig::name` at init.
+    pub name: String,
     pub equipment_type: HvacEquipmentType,
     /// The zone the unit conditions; `None` until `HvacEquipment::init`
     /// resolves it.
@@ -406,6 +446,14 @@ pub struct HvacConfig {
     pub ff_bounds: (f64, f64),
     pub plf_min: f64,
     pub plf_max: f64,
+    /// Per-stage flow-fraction clamp bounds, resolved at init from the typed
+    /// curve set's `stage.bounds`. `None` keeps the scalar [`Self::ff_bounds`]
+    /// path, preserving collapsed multi-speed behavior bit-for-bit; when
+    /// `Some`, the runtime selects the stage's entry with an O(1) slice read.
+    pub stage_ff_bounds: Option<Vec<(f64, f64)>>,
+    /// Per-stage part-load clamp bounds, the PLF twin of
+    /// [`Self::stage_ff_bounds`].
+    pub stage_plf_bounds: Option<Vec<(f64, f64)>>,
     pub heating_capacities_w: Vec<f64>,
     pub cooling_capacities_w: Vec<f64>,
     pub eir_by_stage: Vec<f64>,
@@ -426,6 +474,10 @@ pub struct HvacConfig {
     /// curve-index clamping diagnostics. Supports lock-free increment under
     /// `&self` so the hot path stays allocation-free.
     pub biquadratic_clamp: ClampState,
+    /// One-shot guard for the runtime EIR output floor's warning. Excluded
+    /// from `EquipmentHealthCounts` and checkpoint state: it gates a log line,
+    /// not a health counter.
+    pub eir_output_clamped_warned: OneShotFlag,
     /// Zone thermal capacitance [kWh/K] for the equivalent battery model.
     /// Populated at init from `EquipmentConfig.zone_capacitance_j_per_k`;
     /// 0.0 means EBM is disabled (no telemetry output).
@@ -583,6 +635,7 @@ impl HvacEquipment {
         };
         Self {
             config: HvacConfig {
+                name: String::new(),
                 equipment_type,
                 zone_id,
                 shr: 1.0,
@@ -622,6 +675,8 @@ impl HvacEquipment {
                 ff_bounds: (0.0, f64::INFINITY),
                 plf_min: 0.7,
                 plf_max: 1.0,
+                stage_ff_bounds: None,
+                stage_plf_bounds: None,
                 heating_capacities_w: vec![],
                 cooling_capacities_w: vec![],
                 eir_by_stage: vec![],
@@ -632,6 +687,7 @@ impl HvacEquipment {
                     was_clamped: AtomicBool::new(false),
                     clamp_count: AtomicU64::new(0),
                 },
+                eir_output_clamped_warned: OneShotFlag::new(),
                 zone_capacitance_j_per_k: 0.0,
             },
             thermostat_fsm: ThermostatFsm::new(ThermalSetpoints {
@@ -718,6 +774,7 @@ impl HvacEquipment {
     }
 
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);
         self.update_zone_heat_fractions()?;
         self.thermostat_fsm.thermostat = ThermostatConfig {
@@ -847,24 +904,14 @@ impl HvacEquipment {
                 "equipment init: PLF degradation Cd (AHRI 210/240) and startup ramp Cd (Winkler 2011)"
             );
         }
-        self.config.biquadratic_coeffs = load_biquadratic_coeffs(config, "biquadratic_coeffs")?;
-        // The split per-stage capacity/EIR keys the HPXML resolver writes
-        // (`capacity_biquadratic_coeffs` / `eir_biquadratic_coeffs`) override
-        // any `biquadratic_coeffs` loaded above. Both keys must carry the
-        // same per-speed curve count; the shared loader fails closed on a
-        // count mismatch or a one-sided pair. Per-stage curves interleave as
-        // [cap_0, eir_0, cap_1, eir_1, ...].
-        if let Some(interleaved) = load_split_biquadratic_curves(config)? {
-            self.config.biquadratic_coeffs = interleaved;
-        }
-        // If the loaded coefficients are still identity and the equipment type
-        // has physically-correct defaults available, substitute them.
+        // Resolve the effective stage count before loading any curve family:
+        // the typed curve set's stage broadcast and count checks need it.
         //
-        // Speed count for default-curve substitution. The curve-length inference
-        // path (from_curves = biquadratic_coeffs.len() / 2) is intentionally NOT
-        // used here: identity has len == 1 (from_curves == 0), and non-identity
-        // curves cause maybe_substitute_defaults to return User before speed_count
-        // is ever consulted.
+        // The curve-length inference path (from_curves =
+        // biquadratic_coeffs.len() / 2) is intentionally NOT used here:
+        // identity has len == 1 (from_curves == 0), and non-identity curves
+        // cause maybe_substitute_defaults to return User before speed_count is
+        // ever consulted.
         //
         // Mini-split types default to four stages to match the HPXML
         // auto-generation convention, but an explicit one- or two-stage
@@ -899,29 +946,123 @@ impl HvacEquipment {
         };
         let curve_stage_count =
             configured_curve_stage_count(config, self.config.equipment_type, speed_count);
+
+        // The typed curve set is the sole curve source when present: it is
+        // mutually exclusive with every legacy coefficient key, and the
+        // conflict is refused before any legacy loader can trim a blank
+        // string away.
+        let typed_curves = load_curve_set(config)?;
+        if let Some(curves) = &typed_curves {
+            reject_curve_conflicts(config, curves)?;
+        }
+        // Validate the parent intervals before typed rated-point clamping can
+        // consume them. Bounds-only typed sets reach that clamp even when no
+        // temperature curve needs domain validation.
+        let biquadratic_x1_bounds = load_bounds_pair(
+            config,
+            "biquadratic_x1_min",
+            "biquadratic_x1_max",
+            DEFAULT_BIQUADRATIC_X1_BOUNDS,
+        )?;
+        let biquadratic_x2_bounds = load_bounds_pair(
+            config,
+            "biquadratic_x2_min",
+            "biquadratic_x2_max",
+            DEFAULT_BIQUADRATIC_X2_BOUNDS,
+        )?;
+        let parent_bounds = CurveParentBounds {
+            x1_min: extract_numeric(config, "biquadratic_x1_min"),
+            x1_max: extract_numeric(config, "biquadratic_x1_max"),
+            x2_min: extract_numeric(config, "biquadratic_x2_min"),
+            x2_max: extract_numeric(config, "biquadratic_x2_max"),
+            ff_min: extract_numeric(config, "ff_min"),
+            ff_max: extract_numeric(config, "ff_max"),
+            plf_min: extract_numeric(config, "plf_min"),
+            plf_max: extract_numeric(config, "plf_max"),
+            effective_x1: biquadratic_x1_bounds,
+            effective_x2: biquadratic_x2_bounds,
+            effective_ff: (
+                extract_numeric(config, "ff_min").unwrap_or(self.config.ff_bounds.0),
+                extract_numeric(config, "ff_max").unwrap_or(self.config.ff_bounds.1),
+            ),
+            effective_plf: (
+                extract_numeric(config, "plf_min").unwrap_or(self.config.plf_min),
+                extract_numeric(config, "plf_max").unwrap_or(self.config.plf_max),
+            ),
+        };
+        let mut resolved_curves = match (
+            &typed_curves,
+            HvacCurveMode::from_equipment_type(self.config.equipment_type),
+        ) {
+            (Some(curves), Some(mode)) => Some(resolve_curve_set(
+                curves,
+                mode,
+                curve_stage_count,
+                &parent_bounds,
+                &config.name,
+            )?),
+            (Some(_), None) => {
+                return Err(HaresError::Equipment(format!(
+                    "{}: a typed curve set is not supported for this equipment type",
+                    config.name
+                )));
+            }
+            (None, _) => None,
+        };
+        let curves_provide_temperature = resolved_curves
+            .as_ref()
+            .is_some_and(|resolved| resolved.biquadratic_coeffs.is_some());
+
+        self.config.biquadratic_coeffs = match resolved_curves
+            .as_ref()
+            .and_then(|resolved| resolved.biquadratic_coeffs.as_ref())
+        {
+            Some(coeffs) => coeffs.clone(),
+            None => {
+                // The split per-stage capacity/EIR keys the HPXML resolver
+                // writes (`capacity_biquadratic_coeffs` /
+                // `eir_biquadratic_coeffs`) override any `biquadratic_coeffs`
+                // loaded above. Both keys must carry the same per-speed curve
+                // count; the shared loader fails closed on a count mismatch or
+                // a one-sided pair. Per-stage curves interleave as
+                // [cap_0, eir_0, cap_1, eir_1, ...].
+                let base = load_biquadratic_coeffs(config, "biquadratic_coeffs")?;
+                match load_split_biquadratic_curves(config)? {
+                    Some(interleaved) => interleaved,
+                    None => base,
+                }
+            }
+        };
+        // If the loaded coefficients are still identity and the equipment type
+        // has physically-correct defaults available, substitute them. A typed
+        // curve set that declared its temperature curves is authoritative:
+        // even an identity declaration is the user's, not a placeholder to
+        // replace.
         self.config.biquadratic_curve_source = maybe_substitute_defaults(
             &mut self.config.biquadratic_coeffs,
             self.config.equipment_type,
             curve_stage_count,
         );
+        if curves_provide_temperature {
+            self.config.biquadratic_curve_source = BiquadraticCurveSource::User;
+        }
         // Per-stage biquadratic curve-count validation is deferred to
         // equipment-specific init (heater.rs, air_conditioner.rs, etc.)
         // because heating_capacities_w / cooling_capacities_w are set after
         // hvac_core::init() returns.
         // OCHRE HVAC.py: biquadratic CSV files specify `min_Twb`, `max_Twb`,
-        // `min_Tdb`, `max_Tdb` bounds. Load from config if provided.
-        self.config.biquadratic_x1_bounds = load_bounds_pair(
-            config,
-            "biquadratic_x1_min",
-            "biquadratic_x1_max",
-            DEFAULT_BIQUADRATIC_X1_BOUNDS,
-        );
-        self.config.biquadratic_x2_bounds = load_bounds_pair(
-            config,
-            "biquadratic_x2_min",
-            "biquadratic_x2_max",
-            DEFAULT_BIQUADRATIC_X2_BOUNDS,
-        );
+        // `min_Tdb`, `max_Tdb` bounds. Load from config if provided; a typed
+        // curve set's declared temperature bounds override the flat fields.
+        self.config.biquadratic_x1_bounds = biquadratic_x1_bounds;
+        self.config.biquadratic_x2_bounds = biquadratic_x2_bounds;
+        if let Some(resolved) = resolved_curves.as_ref() {
+            if let Some(bounds) = resolved.x1_bounds {
+                self.config.biquadratic_x1_bounds = bounds;
+            }
+            if let Some(bounds) = resolved.x2_bounds {
+                self.config.biquadratic_x2_bounds = bounds;
+            }
+        }
         self.config.min_time_per_speed_s =
             extract_numeric(config, "min_time_per_speed_s").unwrap_or(300.0);
         // 0.0 = disabled (no compressor-level on/off hold). Configure via
@@ -934,21 +1075,65 @@ impl HvacEquipment {
         // A single entry broadcasts across every speed stage; a multi-entry
         // list carries one quadratic per stage. Parse errors propagate with
         // `?` rather than silently keeping the identity default.
-        if let Some(curves) = load_triple_curves(config, "cap_ff_coeffs")? {
-            Self::validate_stage_triple_curve_count(&curves, curve_stage_count, "cap_ff_coeffs")?;
-            self.config.cap_ff_coeffs = curves;
+        match resolved_curves
+            .as_ref()
+            .and_then(|resolved| resolved.cap_ff_coeffs.as_ref())
+        {
+            Some(curves) => self.config.cap_ff_coeffs = curves.clone(),
+            None => {
+                if let Some(curves) = load_triple_curves(config, "cap_ff_coeffs")? {
+                    Self::validate_stage_triple_curve_count(
+                        &curves,
+                        curve_stage_count,
+                        "cap_ff_coeffs",
+                    )?;
+                    self.config.cap_ff_coeffs = curves;
+                }
+            }
         }
-        if let Some(curves) = load_triple_curves(config, "eir_ff_coeffs")? {
-            Self::validate_stage_triple_curve_count(&curves, curve_stage_count, "eir_ff_coeffs")?;
-            self.config.eir_ff_coeffs = curves;
+        match resolved_curves
+            .as_ref()
+            .and_then(|resolved| resolved.eir_ff_coeffs.as_ref())
+        {
+            Some(curves) => self.config.eir_ff_coeffs = curves.clone(),
+            None => {
+                if let Some(curves) = load_triple_curves(config, "eir_ff_coeffs")? {
+                    Self::validate_stage_triple_curve_count(
+                        &curves,
+                        curve_stage_count,
+                        "eir_ff_coeffs",
+                    )?;
+                    self.config.eir_ff_coeffs = curves;
+                }
+            }
         }
 
         // Flow-fraction clamping bounds: applied before ff quadratic evaluation.
+        // A typed curve set's declared global bounds override the flat fields;
+        // its per-stage bounds ride beside the scalar.
         if let Some(ff_min) = extract_numeric(config, "ff_min") {
             self.config.ff_bounds.0 = ff_min;
         }
         if let Some(ff_max) = extract_numeric(config, "ff_max") {
             self.config.ff_bounds.1 = ff_max;
+        }
+        if let Some(resolved) = resolved_curves.as_ref() {
+            if let Some(bounds) = resolved.ff_bounds {
+                self.config.ff_bounds = bounds;
+            }
+            self.config.stage_ff_bounds = resolved.stage_ff_bounds.clone();
+            self.config.stage_plf_bounds = resolved.stage_plf_bounds.clone();
+        }
+        if !self.config.ff_bounds.0.is_finite()
+            || self.config.ff_bounds.0 < 0.0
+            || self.config.ff_bounds.1.is_nan()
+            || self.config.ff_bounds.0 > self.config.ff_bounds.1
+        {
+            return Err(HaresError::Equipment(format!(
+                "flow-fraction bounds must satisfy 0 <= ff_min <= ff_max (ff_max may be +inf), \
+                 got ff_min={}, ff_max={}",
+                self.config.ff_bounds.0, self.config.ff_bounds.1,
+            )));
         }
 
         // PLF bounds: AHRI 210/240 default [0.7, 1.0]; CSV-derived configs may adjust them.
@@ -957,6 +1142,12 @@ impl HvacEquipment {
         }
         if let Some(plf_max) = extract_numeric(config, "plf_max") {
             self.config.plf_max = plf_max;
+        }
+        if let Some(resolved) = resolved_curves.as_ref()
+            && let Some(bounds) = resolved.plf_bounds
+        {
+            self.config.plf_min = bounds.0;
+            self.config.plf_max = bounds.1;
         }
         if !self.config.plf_min.is_finite()
             || !self.config.plf_max.is_finite()
@@ -969,7 +1160,13 @@ impl HvacEquipment {
             )));
         }
 
-        let eir_plr_coefficients = load_triple_curves(config, "eir_plr_coefficients")?;
+        let eir_plr_coefficients = match resolved_curves
+            .as_ref()
+            .and_then(|resolved| resolved.eir_plr_coefficients.as_ref())
+        {
+            Some(curves) => Some(curves.clone()),
+            None => load_triple_curves(config, "eir_plr_coefficients")?,
+        };
         if let Some(ref curves) = eir_plr_coefficients {
             Self::validate_stage_triple_curve_count(
                 curves,
@@ -978,6 +1175,12 @@ impl HvacEquipment {
             )?;
         }
         self.config.eir_plr_coefficients = eir_plr_coefficients;
+
+        // Curve-set warnings are construction-time warnings the equipment
+        // drains through `Equipment::drain_warnings`.
+        if let Some(resolved) = resolved_curves.take() {
+            self.warnings.extend(resolved.warnings);
+        }
 
         // space_fraction: OCHRE HVAC.py:104. Heating/cooling each reads their
         // specific fraction key, falling back to the generic key. The value is
@@ -1283,24 +1486,61 @@ impl HvacEquipment {
         // Capacity curves (even indices) in real curve sets (len > 1 means
         // cap+EIR pairs are present, not a test fixture or identity fallback)
         // use a non-negative output clamp so that cold-climate simulation
-        // never produces negative capacity ratios.
+        // never produces negative capacity ratios. Odd (EIR) curves carry a
+        // small positive floor as defense-in-depth against out-of-envelope
+        // extrapolation.
         // EnergyPlus CurveManager.cc:282–287 optional output limits for
         // biquadratic curves — HARES mirrors this at the curve-evaluation level.
-        let (output_min, output_max) =
-            if curve_index.is_multiple_of(2) && self.config.biquadratic_coeffs.len() > 1 {
-                (Some(0.0_f64), None)
-            } else {
-                (None, None)
-            };
+        let is_eir = !curve_index.is_multiple_of(2);
+        let has_curve_pairs = self.config.biquadratic_coeffs.len() > 1;
+        // Leave EIR curves unclamped inside BiquadraticCurve::evaluate so the
+        // one-shot floor diagnostic logs the true pre-clamp value rather than
+        // the floor itself.
+        let output_min = if has_curve_pairs && !is_eir {
+            Some(0.0_f64)
+        } else {
+            None
+        };
         let curve = BiquadraticCurve {
             coeffs,
             x1_bounds: self.config.biquadratic_x1_bounds,
             x2_bounds: self.config.biquadratic_x2_bounds,
             warn_on_clamp: false,
             output_min,
-            output_max,
+            output_max: None,
         };
-        curve.evaluate(t_indoor_c, t_outdoor_c)
+        let value = curve.evaluate(t_indoor_c, t_outdoor_c);
+        if is_eir && has_curve_pairs && (value < EIR_OUTPUT_FLOOR || value.is_nan()) {
+            self.note_eir_output_clamped(curve_index, value);
+            return EIR_OUTPUT_FLOOR;
+        }
+        value
+    }
+
+    /// Emit the runtime EIR floor's one-shot warning. At most one `warn!`
+    /// per equipment instance, regardless of how many evaluations clamp.
+    fn note_eir_output_clamped(&self, curve_index: usize, value: f64) {
+        if self.config.eir_output_clamped_warned.try_fire() {
+            tracing::warn!(
+                equipment = %self.config.name,
+                curve_index,
+                value,
+                floor = EIR_OUTPUT_FLOOR,
+                "EIR curve output fell below the runtime floor; clamped to the floor"
+            );
+        }
+    }
+
+    /// The flow-fraction clamp bounds for `flow_curve_index`'s stage: the
+    /// per-stage entry when the curve set declared one, else the scalar
+    /// bounds. A single declared entry broadcasts across stages.
+    fn stage_ff_bounds(&self, flow_curve_index: usize) -> (f64, f64) {
+        match &self.config.stage_ff_bounds {
+            Some(bounds) if !bounds.is_empty() => {
+                bounds[(flow_curve_index / 2).min(bounds.len() - 1)]
+            }
+            _ => self.config.ff_bounds,
+        }
     }
 
     /// Read and reset the per-timestep biquadratic curve-index clamping counter.
@@ -1325,11 +1565,12 @@ impl HvacEquipment {
     /// Evaluate a biquadratic curve and apply the flow-fraction correction.
     ///
     /// Returns `(raw, flow_adjusted)` where:
-    /// - `raw` is the direct curve output
-    /// - `flow_adjusted` is `raw * ff_ratio` where `ff_ratio` is evaluated from the
-    ///   flow-fraction quadratic coefficients (`cap_ff_coeffs` for even curve indices,
-    ///   `eir_ff_coeffs` for odd curve indices). When the ff coefficients are the
-    ///   default `[1.0, 0.0, 0.0]`, this degenerates to `raw`.
+    /// - `raw` is the direct temperature-curve output before flow correction,
+    ///   with the configured output limits applied
+    /// - `flow_adjusted` applies the flow-fraction quadratic (`cap_ff_coeffs` for
+    ///   even curve indices, `eir_ff_coeffs` for odd indices) to `raw`, then holds
+    ///   capacity at zero and EIR at `EIR_OUTPUT_FLOOR`. Identity FF coefficients
+    ///   leave `raw` unchanged apart from those output floors.
     ///
     /// PLF is intentionally NOT applied here. Callers must apply it themselves:
     /// - Capacity curves: PLF does not apply.
@@ -1365,13 +1606,14 @@ impl HvacEquipment {
         // The bounds clamp's firing is counted, never silent: a flow
         // fraction outside the configured bounds is held to them before
         // the part-load-fraction quadratic evaluates.
+        let ff_bounds = self.stage_ff_bounds(flow_curve_index);
         #[cfg(feature = "observe")]
-        if !(self.config.ff_bounds.0..=self.config.ff_bounds.1).contains(&flow_fraction) {
+        if !(ff_bounds.0..=ff_bounds.1).contains(&flow_fraction) {
             hares_types::clamp_census::record(
                 hares_types::clamp_census::ClampSite::FlowFractionBounds,
             );
         }
-        let ff_clamped = flow_fraction.clamp(self.config.ff_bounds.0, self.config.ff_bounds.1);
+        let ff_clamped = flow_fraction.clamp(ff_bounds.0, ff_bounds.1);
         // Use cap_ff for capacity curves (even index), eir_ff for EIR curves (odd index).
         // A single entry broadcasts across stages; a per-stage list selects the
         // stage's own quadratic by `flow_curve_index / 2`. The list is validated at
@@ -1390,6 +1632,16 @@ impl HvacEquipment {
         };
         let ff_ratio = Self::evaluate_ff_quadratic(&ff_coeffs[stage_index], ff_clamped);
         let adjusted = raw * ff_ratio;
+        // The flow-fraction correction can drive either output negative; hold
+        // capacity at zero and EIR at the runtime floor.
+        let adjusted = if curve_index.is_multiple_of(2) {
+            adjusted.max(0.0)
+        } else {
+            if adjusted < EIR_OUTPUT_FLOOR || adjusted.is_nan() {
+                self.note_eir_output_clamped(flow_curve_index, adjusted);
+            }
+            adjusted.max(EIR_OUTPUT_FLOOR)
+        };
         (raw, adjusted)
     }
 
@@ -1405,10 +1657,10 @@ impl HvacEquipment {
         }
     }
 
-    /// Evaluate a biquadratic curve without the capacity output clamp.
+    /// Evaluate a biquadratic curve without output clamping.
     ///
     /// Input bounds apply exactly as in `evaluate_biquadratic`; the output is
-    /// returned unclamped so a diagnostic can see a negative capacity ratio.
+    /// returned unclamped so diagnostics can see negative capacity or EIR ratios.
     fn evaluate_biquadratic_raw(
         &self,
         curve_index: usize,
@@ -5100,5 +5352,526 @@ mod tests {
             (plf - 0.95).abs() < 1e-12,
             "PLF at PLR=1.0 must clamp to custom plf_max=0.95; got {plf}"
         );
+    }
+
+    /// A typed curve set beside any legacy coefficient string fails closed,
+    /// even when the string is blank (the legacy loaders would trim it away).
+    #[test]
+    fn curves_conflict_with_every_blank_legacy_string() {
+        for key in [
+            "capacity_biquadratic_coeffs",
+            "eir_biquadratic_coeffs",
+            "eir_plr_coefficients",
+            "cap_ff_coeffs",
+            "eir_ff_coeffs",
+        ] {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+            let mut data = serde_json::json!({
+                "number_of_speeds": 1,
+                "curves": {"stages": [{"capacity_ft": [1.0,0.0,0.0,0.0,0.0,0.0], "eir_ft": [1.0,0.0,0.0,0.0,0.0,0.0]}]},
+            });
+            data.as_object_mut().unwrap().insert(
+                key.to_string(),
+                serde_json::Value::String(" \t ".to_string()),
+            );
+            let cfg = typed_hvac_config(data);
+            let err = hvac
+                .init(&cfg, &env(24.0, 60, 0))
+                .expect_err("a blank legacy string still conflicts with curves");
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    /// The raw single `biquadratic_coeffs` channel conflicts with `curves`.
+    #[test]
+    fn curves_conflict_with_raw_biquadratic_coeffs_fails_closed() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "curves": {"stages": [{"capacity_ft": [1.0,0.0,0.0,0.0,0.0,0.0], "eir_ft": [1.0,0.0,0.0,0.0,0.0,0.0]}]},
+            "biquadratic_coeffs": "[[1.0,0.0,0.0,0.0,0.0,0.0]]",
+        }));
+        let err = hvac
+            .init(&cfg, &env(24.0, 60, 0))
+            .expect_err("curves and the raw biquadratic channel conflict");
+        assert!(err.to_string().contains("biquadratic_coeffs"), "{err}");
+    }
+
+    /// A `plf_fplr` curve beside an explicit `plf_cd` fails closed.
+    #[test]
+    fn curves_plf_fplr_conflicts_with_explicit_plf_cd() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "plf_cd": 0.25,
+            "curves": {"stages": [{"plf_fplr": [1.0,0.0,0.0]}]},
+        }));
+        let err = hvac
+            .init(&cfg, &env(24.0, 60, 0))
+            .expect_err("plf_fplr and plf_cd conflict");
+        assert!(err.to_string().contains("plf_fplr"), "{err}");
+        assert!(err.to_string().contains("plf_cd"), "{err}");
+    }
+
+    /// A typed curve set supplies the temperature curves, bounds, and
+    /// per-stage FF/PLF bounds the runtime reads.
+    #[test]
+    fn typed_curves_supply_runtime_curves_and_bounds() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "curves": {
+                "stages": [{
+                    "capacity_ft": [2.0,0.0,0.0,0.0,0.0,0.0],
+                    "eir_ft": [0.5,0.0,0.0,0.0,0.0,0.0],
+                    "capacity_ff": [1.0,0.0,0.0],
+                    "eir_ff": [1.0,0.0,0.0],
+                    "plf_fplr": [1.0,0.0,0.0],
+                    "bounds": {"ff_min": 0.7, "ff_max": 1.3, "plf_min": 0.6, "plf_max": 1.0}
+                }],
+                "bounds": {"x1_min_c": 14.0, "x1_max_c": 23.0}
+            }
+        }));
+        hvac.init(&cfg, &env(24.0, 60, 0)).unwrap();
+        assert_eq!(hvac.config.biquadratic_coeffs[0][0], 2.0);
+        assert_eq!(hvac.config.biquadratic_coeffs[1][0], 0.5);
+        assert_eq!(
+            hvac.config.biquadratic_curve_source,
+            BiquadraticCurveSource::User
+        );
+        assert_eq!(hvac.config.biquadratic_x1_bounds, (14.0, 23.0));
+        assert_eq!(hvac.config.stage_ff_bounds, Some(vec![(0.7, 1.3)]));
+        assert_eq!(hvac.config.stage_plf_bounds, Some(vec![(0.6, 1.0)]));
+    }
+
+    /// An explicit flat bound that disagrees with `curves.bounds` on the same
+    /// axis yields a construction-time warning; the curve set wins.
+    #[test]
+    fn curves_bounds_override_flat_fields_with_warning() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "biquadratic_x1_min": 12.0,
+            "biquadratic_x1_max": 25.0,
+            "curves": {
+                "stages": [{"capacity_ft": [1.0,0.0,0.0,0.0,0.0,0.0], "eir_ft": [1.0,0.0,0.0,0.0,0.0,0.0]}],
+                "bounds": {"x1_min_c": 13.0, "x1_max_c": 24.0}
+            }
+        }));
+        hvac.init(&cfg, &env(24.0, 60, 0)).unwrap();
+        assert_eq!(hvac.config.biquadratic_x1_bounds, (13.0, 24.0));
+        let mut warnings = Vec::new();
+        hvac.take_warnings(&mut warnings);
+        assert!(
+            warnings.iter().any(|w| w.message.contains("x1_min_c")),
+            "expected a disagreement warning, got {warnings:?}"
+        );
+    }
+
+    /// The runtime selects a stage's own flow-fraction bounds from
+    /// `stage_ff_bounds`.
+    #[test]
+    fn stage_ff_bounds_select_by_stage() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.biquadratic_coeffs = vec![DEFAULT_BIQUADRATIC_COEFFS; 4];
+        hvac.config.cap_ff_coeffs = vec![[0.0, 1.0, 0.0]];
+        hvac.config.eir_ff_coeffs = vec![[0.0, 1.0, 0.0]];
+        hvac.config.stage_ff_bounds = Some(vec![(0.8, 1.0), (0.5, 0.7)]);
+
+        let (raw0, adj0) = hvac.evaluate_biquadratic_with_flow(0, 19.0, 35.0, 0.2);
+        assert!(
+            (adj0 - raw0 * 0.8).abs() < 1e-12,
+            "stage 0 clamps to 0.8: {adj0}"
+        );
+        let (raw2, adj2) = hvac.evaluate_biquadratic_with_flow(2, 19.0, 35.0, 0.2);
+        assert!(
+            (adj2 - raw2 * 0.5).abs() < 1e-12,
+            "stage 1 clamps to 0.5: {adj2}"
+        );
+    }
+
+    /// Typed per-stage bounds survive init and drive the second stage's
+    /// runtime clamps, rather than only passing resolver-level checks.
+    #[test]
+    fn typed_per_stage_bounds_reach_runtime_stage_one() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 2,
+            "curves": {"stages": [
+                {"bounds": {"ff_min": 0.8, "ff_max": 1.0, "plf_min": 0.9, "plf_max": 1.0}},
+                {"bounds": {"ff_min": 0.5, "ff_max": 0.7, "plf_min": 0.5, "plf_max": 0.6}}
+            ]}
+        }));
+        hvac.init(&cfg, &env(24.0, 60, 0)).unwrap();
+        hvac.config.biquadratic_coeffs = vec![DEFAULT_BIQUADRATIC_COEFFS; 4];
+        hvac.config.cap_ff_coeffs = vec![[0.0, 1.0, 0.0]];
+        hvac.config.eir_ff_coeffs = vec![[0.0, 1.0, 0.0]];
+
+        let (raw, adjusted) = hvac.evaluate_biquadratic_with_flow(2, 19.0, 35.0, 0.2);
+        assert_eq!(adjusted, raw * 0.5, "stage 1 uses its own FF minimum");
+        hvac.runtime.plf_cooling_degradation_coeff = 0.5;
+        assert_eq!(
+            hvac.part_load_factor_for_stage(0.5, 1),
+            0.6,
+            "stage 1 uses its own PLF maximum"
+        );
+    }
+
+    /// The runtime selects a stage's own part-load bounds from
+    /// `stage_plf_bounds`.
+    #[test]
+    fn stage_plf_bounds_select_by_stage() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.runtime.plf_cooling_degradation_coeff = 0.5;
+        hvac.config.plf_min = 0.7;
+        hvac.config.plf_max = 1.0;
+        hvac.config.stage_plf_bounds = Some(vec![(0.9, 1.0), (0.5, 0.6)]);
+
+        let plf0 = hvac.part_load_factor_for_stage(0.5, 0);
+        assert!((plf0 - 0.9).abs() < 1e-12, "stage 0 clamps to 0.9: {plf0}");
+        let plf1 = hvac.part_load_factor_for_stage(0.5, 1);
+        assert!((plf1 - 0.6).abs() < 1e-12, "stage 1 clamps to 0.6: {plf1}");
+    }
+
+    /// Odd (EIR) curve evaluations carry the runtime floor while the raw
+    /// evaluation stays unclamped, and the one-shot floor warning logs the
+    /// equipment name and the actual pre-clamp value rather than the floor.
+    #[test]
+    fn runtime_eir_floor_clamps_odd_curves_and_warns_once() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Default, Debug, Clone)]
+        struct RecordedWarn {
+            equipment: Option<String>,
+            curve_index: Option<u64>,
+            value: Option<f64>,
+            floor: Option<f64>,
+        }
+
+        impl Visit for RecordedWarn {
+            fn record_f64(&mut self, field: &Field, value: f64) {
+                match field.name() {
+                    "value" => self.value = Some(value),
+                    "floor" => self.floor = Some(value),
+                    _ => {}
+                }
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                if field.name() == "curve_index" {
+                    self.curve_index = Some(value);
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "equipment" {
+                    self.equipment = Some(value.to_string());
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "equipment" {
+                    self.equipment = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        struct WarnCapture(Arc<Mutex<Vec<RecordedWarn>>>);
+
+        impl Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut entry = RecordedWarn::default();
+                event.record(&mut entry);
+                self.0.lock().expect("lock").push(entry);
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCapture(Arc::clone(&events));
+
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.name = "Test AC".to_string();
+        hvac.config.biquadratic_coeffs =
+            vec![DEFAULT_BIQUADRATIC_COEFFS, [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+
+        let (first, second) = tracing::subscriber::with_default(subscriber, || {
+            let first = hvac.evaluate_biquadratic(1, 19.0, 35.0);
+            let second = hvac.evaluate_biquadratic(1, 19.0, 35.0);
+            (first, second)
+        });
+        assert_eq!(first, EIR_OUTPUT_FLOOR, "odd EIR output is floored");
+        assert_eq!(second, EIR_OUTPUT_FLOOR, "repeated evaluation is floored");
+        let raw = hvac.evaluate_biquadratic_raw(1, 19.0, 35.0);
+        assert!(raw < 0.0, "the raw evaluation stays unclamped: {raw}");
+        assert!(
+            !hvac.config.eir_output_clamped_warned.try_fire(),
+            "the floor warning already fired once"
+        );
+
+        let recorded = events.lock().expect("lock");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the floor warning must fire once across repeated clamps"
+        );
+        assert_eq!(recorded[0].equipment.as_deref(), Some("Test AC"));
+        assert_eq!(recorded[0].curve_index, Some(1));
+        assert_eq!(
+            recorded[0].value,
+            Some(-1.0),
+            "warning must report the actual raw pre-clamp EIR, not the floor"
+        );
+        assert_eq!(recorded[0].floor, Some(EIR_OUTPUT_FLOOR));
+    }
+
+    /// The flow-adjusted EIR output carries the same floor.
+    #[test]
+    fn flow_adjusted_eir_output_carries_the_floor() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.biquadratic_coeffs = vec![DEFAULT_BIQUADRATIC_COEFFS; 2];
+        hvac.config.eir_ff_coeffs = vec![[-1.0, 0.0, 0.0]];
+        let (_, adjusted) = hvac.evaluate_biquadratic_with_flow(1, 19.0, 35.0, 1.0);
+        assert_eq!(adjusted, EIR_OUTPUT_FLOOR, "flow-adjusted EIR is floored");
+    }
+
+    /// Inverted and `NaN` flat FF bounds fail closed at init instead of
+    /// panicking inside `f64::clamp`.
+    #[test]
+    fn inverted_and_nan_ff_bounds_fail_closed() {
+        for (label, ff_min, ff_max) in [
+            ("inverted", 1.2, 0.6),
+            ("nan min", f64::NAN, 1.0),
+            ("nan max", 0.5, f64::NAN),
+            ("negative min", -0.1, 1.0),
+        ] {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+            let mut cfg = EquipmentConfig::default();
+            cfg.test_extras_mut()
+                .insert("ff_min".to_string(), ff_min.into());
+            cfg.test_extras_mut()
+                .insert("ff_max".to_string(), ff_max.into());
+            let err = hvac
+                .init(&cfg, &env(24.0, 60, 0))
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(err.to_string().contains("ff_min"), "{label}: {err}");
+        }
+    }
+
+    /// Inverted and `NaN` flat temperature bounds fail closed at init.
+    #[test]
+    fn inverted_and_nan_temperature_bounds_fail_closed() {
+        for (label, min, max) in [
+            ("inverted", 30.0, 10.0),
+            ("nan min", f64::NAN, 30.0),
+            ("nan max", 10.0, f64::NAN),
+        ] {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+            let mut cfg = EquipmentConfig::default();
+            cfg.test_extras_mut()
+                .insert("biquadratic_x1_min".to_string(), min.into());
+            cfg.test_extras_mut()
+                .insert("biquadratic_x1_max".to_string(), max.into());
+            let err = hvac
+                .init(&cfg, &env(24.0, 60, 0))
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                err.to_string().contains("biquadratic_x1_min"),
+                "{label}: {err}"
+            );
+        }
+    }
+
+    /// Invalid parent temperature bounds fail before typed rated-point
+    /// clamping, including when the typed set declares no temperature curves.
+    #[test]
+    fn typed_curves_do_not_defer_invalid_parent_temperature_bounds() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "biquadratic_x1_min": 30.0,
+            "biquadratic_x1_max": 10.0,
+            "curves": {
+                "stages": [{}],
+                "bounds": {"ff_min": 0.6, "ff_max": 1.2}
+            }
+        }));
+        let err = hvac
+            .init(&cfg, &env(24.0, 60, 0))
+            .expect_err("inverted parent bounds return an equipment error");
+        assert!(err.to_string().contains("biquadratic_x1_min"), "{err}");
+    }
+
+    /// Typed bounds are runtime clamps even when their matching curve family
+    /// is absent, so invalid intervals must fail during init rather than panic
+    /// on the first evaluation.
+    #[test]
+    fn typed_bounds_without_matching_curves_fail_closed() {
+        let cases = [
+            (
+                "inverted temperature bounds",
+                serde_json::json!({
+                    "stages": [{}],
+                    "bounds": {"x1_min_c": 30.0, "x1_max_c": 10.0}
+                }),
+                "x1",
+            ),
+            (
+                "inverted stage flow bounds",
+                serde_json::json!({
+                    "stages": [{"bounds": {"ff_min": 1.2, "ff_max": 0.6}}]
+                }),
+                "ff",
+            ),
+            (
+                "negative stage flow bounds",
+                serde_json::json!({
+                    "stages": [{"bounds": {"ff_min": -0.1, "ff_max": 1.0}}]
+                }),
+                "ff",
+            ),
+        ];
+        for (label, curves, field) in cases {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+            let cfg = typed_hvac_config(serde_json::json!({
+                "number_of_speeds": 1,
+                "curves": curves,
+            }));
+            let err = hvac
+                .init(&cfg, &env(24.0, 60, 0))
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(err.to_string().contains(field), "{label}: {err}");
+        }
+    }
+
+    /// An explicit rated anchor is clamped to the built-in runtime bounds even
+    /// when neither the typed set nor the parent declares temperature bounds.
+    #[test]
+    fn rated_point_clamps_to_default_runtime_bounds() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "curves": {
+                "stages": [{
+                    "capacity_ft": [-4.0,0.0,0.0,0.05,0.0,0.0],
+                    "eir_ft": [1.0,0.0,0.0,0.0,0.0,0.0]
+                }],
+                "rated_point": {"x1_c": 19.4, "x2_c": 100.0}
+            }
+        }));
+        let err = hvac
+            .init(&cfg, &env(24.0, 60, 0))
+            .expect_err("runtime clamps the anchor to 60 C, where rated capacity is negative");
+        assert!(err.to_string().contains("rated capacity"), "{err}");
+    }
+
+    /// A one-sided flat temperature override still narrows runtime inputs.
+    /// Typed validation must use that effective interval rather than ignoring
+    /// it merely because the other endpoint was omitted.
+    #[test]
+    fn one_sided_parent_bound_restricts_typed_validation_domain() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "biquadratic_x2_min": 55.0,
+            "curves": {"stages": [{
+                "capacity_ft": [1.0,0.0,0.0,0.0,0.0,0.0],
+                "eir_ft": [2.75,0.0,0.0,-0.05,0.0,0.0]
+            }]}
+        }));
+        let err = hvac
+            .init(&cfg, &env(24.0, 60, 0))
+            .expect_err("EIR is negative over the effective [55, 60] C domain");
+        assert!(err.to_string().contains("eir_ft"), "{err}");
+    }
+
+    /// Rated-point evaluation clamps to the same one-sided parent interval
+    /// that runtime curve evaluation uses.
+    #[test]
+    fn one_sided_parent_bound_clamps_typed_rated_point() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "biquadratic_x2_max": 60.0,
+            "curves": {
+                "stages": [{
+                    "capacity_ft": [1.0,0.0,0.0,0.0,0.0,0.0],
+                    "eir_ft": [4.0,0.0,0.0,-0.05,0.0,0.0]
+                }],
+                "rated_point": {"x1_c": 19.4, "x2_c": 100.0}
+            }
+        }));
+        hvac.init(&cfg, &env(24.0, 60, 0))
+            .expect("the rated point clamps to 60 C, where both curves are positive");
+    }
+
+    /// An unknown key inside a typed curve set is refused at init.
+    #[test]
+    fn curves_unknown_key_fails_closed() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let cfg = typed_hvac_config(serde_json::json!({
+            "curves": {"stages": [{"bogus": 1.0}]},
+        }));
+        let err = hvac
+            .init(&cfg, &env(24.0, 60, 0))
+            .expect_err("an unknown curve key is refused");
+        assert!(err.to_string().contains("curves"), "{err}");
+    }
+
+    /// The typed curve set stores and evaluates the same coefficients as the
+    /// legacy split-key representation, bit for bit.
+    #[test]
+    fn typed_curves_match_legacy_coefficients_bitwise() {
+        let typed = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "curves": {
+                "stages": [{
+                    "capacity_ft": [1.0,0.001,0.0,0.001,0.0,0.0],
+                    "eir_ft": [1.0,0.001,0.0,0.001,0.0,0.0],
+                    "capacity_ff": [0.8,0.2,0.0],
+                    "eir_ff": [1.0,0.0,0.0],
+                    "plf_fplr": [0.9,0.1,0.0]
+                }]
+            }
+        }));
+        let legacy = typed_hvac_config(serde_json::json!({
+            "number_of_speeds": 1,
+            "capacity_biquadratic_coeffs": "[[1.0,0.001,0.0,0.001,0.0,0.0]]",
+            "eir_biquadratic_coeffs": "[[1.0,0.001,0.0,0.001,0.0,0.0]]",
+            "cap_ff_coeffs": "[[0.8,0.2,0.0]]",
+            "eir_ff_coeffs": "[[1.0,0.0,0.0]]",
+            "eir_plr_coefficients": "[[0.9,0.1,0.0]]"
+        }));
+        let mut a = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        let mut b = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        a.init(&typed, &env(24.0, 60, 0)).unwrap();
+        b.init(&legacy, &env(24.0, 60, 0)).unwrap();
+        assert_eq!(a.config.biquadratic_coeffs, b.config.biquadratic_coeffs);
+        assert_eq!(a.config.cap_ff_coeffs, b.config.cap_ff_coeffs);
+        assert_eq!(a.config.eir_ff_coeffs, b.config.eir_ff_coeffs);
+        assert_eq!(a.config.eir_plr_coefficients, b.config.eir_plr_coefficients);
+        assert_eq!(
+            a.config.biquadratic_curve_source,
+            b.config.biquadratic_curve_source
+        );
+        for (t_in, t_out) in [(19.44, 35.0), (13.88, 18.33), (23.88, 51.66), (17.0, 42.0)] {
+            assert_eq!(
+                a.evaluate_biquadratic(0, t_in, t_out),
+                b.evaluate_biquadratic(0, t_in, t_out)
+            );
+            assert_eq!(
+                a.evaluate_biquadratic(1, t_in, t_out),
+                b.evaluate_biquadratic(1, t_in, t_out)
+            );
+        }
     }
 }

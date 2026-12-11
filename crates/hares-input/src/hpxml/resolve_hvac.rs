@@ -16,7 +16,7 @@ use hares_equipment::hvac::heating_config::{
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig,
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
-use hares_equipment::{EquipmentConfig, SetpointReconciliation};
+use hares_equipment::{ConfigPayload, EquipmentConfig, SetpointReconciliation};
 use hares_types::{FuelType, HaresError, ScheduleSourceConfig, Warning};
 
 use super::HpxmlError;
@@ -346,6 +346,994 @@ pub fn rebuild_hvac_typed_config(
     }
 }
 
+/// The operating axis of a programmatic DX equipment spec.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DxAxis {
+    Cooling,
+    Heating,
+}
+
+/// Whether the runtime treats this spec as a mini-split.
+pub(crate) fn is_mini_split_spec(spec: &EquipmentSpec) -> bool {
+    matches!(spec.name.as_str(), "MSHP Cooler" | "MSHP Heater")
+        || (spec.name == "Air Conditioner"
+            && spec.parameters.get("system_type").and_then(Value::as_str) == Some("mini-split"))
+}
+
+/// Whether a measured capacity table already describes the runtime ladder.
+/// Every cooling table and every multi-entry heating table is authoritative.
+/// A one-capacity mini-split heater instead expands through the fallback.
+pub(crate) fn measured_capacity_table_is_authoritative(
+    params: &Map<String, Value>,
+    axis: DxAxis,
+) -> bool {
+    extract_stage_values(params, axis.stage_capacity_key())
+        .is_some_and(|stages| !axis.is_heating() || stages.len() > 1)
+}
+
+impl DxAxis {
+    /// The axis a programmatic DX equipment family resolves, or `None` for a
+    /// spec the composition-time resolver does not own.
+    pub(crate) fn for_equipment(name: &str) -> Option<Self> {
+        match name {
+            "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" => Some(Self::Cooling),
+            "ASHP Heater" | "MSHP Heater" => Some(Self::Heating),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_heating(self) -> bool {
+        matches!(self, Self::Heating)
+    }
+
+    pub(crate) fn autosize_key(self) -> &'static str {
+        if self.is_heating() {
+            "autosize_heating"
+        } else {
+            "autosize_cooling"
+        }
+    }
+
+    pub(crate) fn capacity_key(self) -> &'static str {
+        if self.is_heating() {
+            "heating_capacity_w"
+        } else {
+            "cooling_capacity_w"
+        }
+    }
+
+    pub(crate) fn stage_capacity_key(self) -> &'static str {
+        if self.is_heating() {
+            "heating_capacity_w_stage"
+        } else {
+            "cooling_capacity_w_stage"
+        }
+    }
+
+    pub(crate) fn stage_eir_key(self) -> &'static str {
+        if self.is_heating() {
+            "heating_eir_stage"
+        } else {
+            "cooling_eir_stage"
+        }
+    }
+
+    /// The per-stage capacity-ratio key prefix the resolver writes beside
+    /// the absolute stage capacities.
+    pub(crate) fn stage_ratio_key(self) -> &'static str {
+        if self.is_heating() {
+            "heating_capacity_ratio_stage"
+        } else {
+            "cooling_capacity_ratio_stage"
+        }
+    }
+}
+
+/// Resolve a programmatic or Python DX equipment spec's rating, stage table,
+/// curves, and speed metadata into the same typed config the HPXML resolver
+/// produces.
+///
+/// This is the composition-time seam: a `hares-core` blueprint builder calls
+/// it once per added spec, after the spec's bag has landed on its typed
+/// config, so a programmatic DX unit shares the shipped defaults store's
+/// rating lookup, interpolation, downsampling, `CSPF` handling, and curve
+/// selection instead of duplicating that logic.
+///
+/// Caller-declared inputs win: an explicit curve set suppresses only default
+/// curve emission, while a measured stage table bypasses rating-based stage
+/// fabrication. Otherwise the axis resolves from the spec's rating through
+/// `apply_multispeed_parameters`. The typed config is rebuilt when the
+/// resolve changed the parameters and the spec is not autosized.
+///
+/// # Errors
+///
+/// A malformed `rating` payload, an autosized spec that also declares an
+/// absolute stage-capacity table, an invalid fixed-speed `CSPF` cycling
+/// coefficient, or a stage-table resolution failure.
+pub fn resolve_dx_spec_with_defaults(
+    spec: &mut EquipmentSpec,
+    defaults: &DefaultsStore,
+    warnings: &mut Vec<Warning>,
+) -> std::result::Result<(), HpxmlError> {
+    let Some(axis) = DxAxis::for_equipment(&spec.name) else {
+        return Ok(());
+    };
+    let name = spec.name.clone();
+    let display = spec.instance_name.clone().unwrap_or_else(|| name.clone());
+    let is_ductless = matches!(name.as_str(), "Room AC" | "MSHP Cooler" | "MSHP Heater");
+
+    materialize_typed_dx_parameters(spec, axis);
+    let scalar_eir_key = dx_scalar_eir_key(axis, &name);
+    let explicit_scalar_eir = spec
+        .parameters
+        .get(scalar_eir_key)
+        .and_then(Value::as_f64)
+        .is_some();
+    normalize_dx_speed_control_mode(&mut spec.parameters, &display)?;
+    let mut changed = fold_declared_rating(
+        &mut spec.parameters,
+        &name,
+        is_ductless,
+        axis.is_heating(),
+        &display,
+    )?;
+
+    let autosized = spec
+        .parameters
+        .get(axis.autosize_key())
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let declared_stage_caps = extract_stage_values(&spec.parameters, axis.stage_capacity_key());
+    let declared_stage_eirs = extract_stage_values(&spec.parameters, axis.stage_eir_key());
+    let declared_stage_shrs = (axis == DxAxis::Cooling)
+        .then(|| extract_stage_values(&spec.parameters, "shr"))
+        .flatten();
+
+    // Room AC is scalar regardless of the rating kind. A multi-speed
+    // declaration or stage table would be silently discarded by the scalar
+    // `RoomAcConfig`, so it fails closed here exactly as the HPXML path does.
+    if name == "Room AC" {
+        let declared_count = spec
+            .parameters
+            .get("number_of_speeds")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let declared_mode = spec
+            .parameters
+            .get("speed_control_mode")
+            .and_then(Value::as_str);
+        if declared_count != 1
+            || declared_stage_caps.is_some()
+            || declared_stage_eirs.is_some()
+            || extract_stage_values(&spec.parameters, "shr").is_some()
+            || declared_mode.is_some_and(|mode| mode != "single_speed")
+        {
+            return Err(HpxmlError::MissingRatedPointData {
+                system: display.clone(),
+                reason: "Room AC is scalar in HARES; a multi-speed declaration or stage \
+                         table cannot be applied to it"
+                    .to_string(),
+            });
+        }
+    }
+
+    if autosized && declared_stage_caps.is_some() {
+        return Err(HpxmlError::Parse(
+            format!(
+                "equipment '{display}': autosize is true and an absolute \
+                 stage-capacity table is declared; an autosized capacity has no \
+                 scaling reference for absolute stages, so supply a rated \
+                 capacity or drop the stage table"
+            )
+            .into(),
+        ));
+    }
+
+    // A fixed-stage mode is itself a count declaration. Materialize that
+    // count so the raw builders do not mistake its serde default for a
+    // contradictory one-speed declaration.
+    if spec.parameters.get("number_of_speeds").is_none()
+        && let Some(mode) = spec
+            .parameters
+            .get("speed_control_mode")
+            .and_then(Value::as_str)
+    {
+        let count = match mode {
+            "single_speed" => Some(1),
+            "two_speed" | "two_speed_setpoint" | "two_speed_time" | "two_speed_alternating" => {
+                Some(2)
+            }
+            "variable_speed" | "multi_speed_interpolated" => Some(4),
+            _ => None,
+        };
+        if let Some(count) = count {
+            spec.parameters
+                .insert("number_of_speeds".to_string(), json!(count));
+            changed = true;
+        }
+    }
+
+    // Infer the stage count only when the caller declared neither a control
+    // mode nor a speed count: from an explicit table's length, else the
+    // mini-split four-speed default, else the rated cooling efficiency's
+    // SEER/EER threshold. A declared value always wins.
+    if spec.parameters.get("number_of_speeds").is_none()
+        && spec.parameters.get("speed_control_mode").is_none()
+    {
+        if let Some(caps) = &declared_stage_caps {
+            spec.parameters
+                .insert("number_of_speeds".to_string(), json!(caps.len()));
+            changed = true;
+        } else if matches!(name.as_str(), "MSHP Cooler" | "MSHP Heater") {
+            set_speed_fallback(&mut spec.parameters, 4);
+            changed = true;
+        } else if !explicit_scalar_eir
+            && (seer_from_params(&spec.parameters).is_some()
+                || eer_from_params(&spec.parameters).is_some()
+                || cspf_from_params(&spec.parameters).is_some())
+        {
+            apply_default_hvac_speed_fallback(
+                &mut spec.parameters,
+                &name,
+                "EquipmentSpec",
+                "DX equipment",
+                &display,
+            )?;
+            changed = true;
+        }
+    }
+
+    // A declared curve set or measured stage table is authoritative; only an
+    // otherwise-unresolved axis with a resolvable efficiency is fabricated
+    // from the rating. An `eir`-only spec keeps its caller-built typed config
+    // rather than being routed through the efficiency-derived builder. Parse
+    // every declared typed set here, including one on an unchanged typed
+    // config that needs no rebuild: composition stores only payloads the
+    // read-only stage-table extractor can deserialize without panicking.
+    let declared_curve_set = curves_from_params(&spec.parameters, &display)?;
+    let declared_curves = declared_curve_set.is_some()
+        || [
+            "capacity_biquadratic_coeffs",
+            "eir_biquadratic_coeffs",
+            "eir_plr_coefficients",
+            "cap_ff_coeffs",
+            "eir_ff_coeffs",
+        ]
+        .iter()
+        .any(|key| spec.parameters.get(*key).and_then(Value::as_str).is_some());
+    let has_efficiency = [
+        "efficiency_seer",
+        "efficiency_eer",
+        "efficiency_hspf",
+        "efficiency_cop",
+        "cooling_efficiency",
+        "heating_efficiency",
+    ]
+    .iter()
+    .any(|key| spec.parameters.get(*key).and_then(Value::as_f64).is_some());
+    if declared_stage_caps.is_none() && declared_stage_eirs.is_none() && has_efficiency {
+        apply_multispeed_parameters_with_curve_emission(
+            &mut spec.parameters,
+            defaults,
+            &name,
+            &display,
+            axis.is_heating(),
+            warnings,
+            !declared_curves,
+            !explicit_scalar_eir,
+        )?;
+        changed = true;
+    }
+    if let Some(shrs) = &declared_stage_shrs {
+        for (index, shr) in shrs.iter().enumerate() {
+            spec.parameters.insert(format!("shr_{index}"), json!(shr));
+        }
+    }
+
+    if axis == DxAxis::Cooling {
+        changed |= apply_fixed_speed_cspf_plf_cd(&mut spec.parameters, &display)?;
+    }
+
+    if !autosized {
+        changed |= derive_capacity_from_final_stage(&mut spec.parameters, axis);
+    }
+    // EIR is not autosized: deriving it now keeps the deferred rebuild
+    // identical to an up-front resolve, including when no rating remains.
+    changed |= derive_eir_from_final_stage(&mut spec.parameters, axis, &name);
+    validate_runtime_stage_ladders(spec, axis)?;
+
+    // A measured capacity ladder bypasses rating fabrication, but it must
+    // not strand a multi-speed CSPF unit on the fixed-speed analytical EIR
+    // conversion. Native/bridged resolution or a measured EIR must supply
+    // the efficiency instead.
+    if axis == DxAxis::Cooling
+        && n_speeds_from_params(&spec.parameters) > 1
+        && cspf_from_params(&spec.parameters).is_some()
+        && extract_stage_values(&spec.parameters, axis.stage_eir_key()).is_none()
+        && spec
+            .parameters
+            .get(scalar_eir_key)
+            .and_then(Value::as_f64)
+            .is_none()
+    {
+        return Err(HpxmlError::MissingRatedPointData {
+            system: display.clone(),
+            reason: "a multi-speed CSPF cooling rating needs resolved or measured stage EIRs; \
+                     the fixed-speed CSPF-to-EIR conversion does not apply"
+                .to_string(),
+        });
+    }
+
+    if autosized {
+        validate_autosized_dx_parameters(spec, axis)?;
+    } else if changed || spec.typed_config.is_none() {
+        let resolved = rebuild_dx_typed_config(spec)?;
+        validate_dx_typed_config(&resolved)?;
+        spec.typed_config = Some(resolved);
+    }
+    Ok(())
+}
+
+/// Materialize the typed config spellings used by programmatic specs into the
+/// resolver's raw channel. Rating mathematics remains in the shared resolver;
+/// this adapter only renames scalars and expands typed stage arrays.
+fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
+    let typed_fields = spec
+        .typed_config
+        .as_ref()
+        .and_then(|config| match &config.payload {
+            ConfigPayload::Typed {
+                data: Value::Object(fields),
+                ..
+            } => Some(fields.clone()),
+            _ => None,
+        });
+    let fields = typed_fields.as_ref();
+    let standalone_ac = matches!(spec.name.as_str(), "Air Conditioner" | "Room AC");
+    let typed_capacity = if standalone_ac {
+        "capacity_w"
+    } else {
+        axis.capacity_key()
+    };
+    let typed_eir = if standalone_ac {
+        "eir"
+    } else if axis.is_heating() {
+        "heating_eir"
+    } else {
+        "cooling_eir"
+    };
+    copy_typed_parameter(
+        &mut spec.parameters,
+        fields,
+        &spec.typed_overrides,
+        typed_capacity,
+        axis.capacity_key(),
+    );
+    // `eir` on standalone AC typed configs is a required non-optional struct
+    // field. When the raw parameter bag already states a rating or seasonal
+    // efficiency and `typed_overrides` did not override `eir`, do not mistake
+    // the struct's placeholder scalar for a caller-declared measured EIR.
+    let has_rating_or_efficiency = spec.parameters.get("rating").is_some_and(|v| !v.is_null())
+        || [
+            "efficiency_seer",
+            "efficiency_eer",
+            "efficiency_hspf",
+            "efficiency_cop",
+            "cooling_efficiency",
+            "heating_efficiency",
+        ]
+        .iter()
+        .any(|key| spec.parameters.get(*key).and_then(Value::as_f64).is_some());
+    if spec.typed_overrides.contains_key(typed_eir) || !has_rating_or_efficiency {
+        copy_typed_parameter(
+            &mut spec.parameters,
+            fields,
+            &spec.typed_overrides,
+            typed_eir,
+            typed_eir,
+        );
+    }
+    // `number_of_speeds` is a non-optional typed field with a serde default
+    // of one. An explicit override or a non-default typed value is a real
+    // declaration; an unoverridden default of one remains eligible for
+    // rating-based inference. Constructors that serialize the typed fields
+    // into `parameters` already supply their count directly.
+    if spec.typed_overrides.contains_key("number_of_speeds")
+        || fields
+            .and_then(|fields| fields.get("number_of_speeds"))
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count != 1)
+    {
+        copy_typed_parameter(
+            &mut spec.parameters,
+            fields,
+            &spec.typed_overrides,
+            "number_of_speeds",
+            "number_of_speeds",
+        );
+    }
+    for key in [
+        "curves",
+        "plf_cd",
+        "speed_control_mode",
+        "min_compressor_fraction",
+        "system_type",
+        "shr",
+        "biquadratic_x1_min",
+        "biquadratic_x1_max",
+        "biquadratic_x2_min",
+        "biquadratic_x2_max",
+        "ff_min",
+        "ff_max",
+        "plf_min",
+        "plf_max",
+        "capacity_biquadratic_coeffs",
+        "eir_biquadratic_coeffs",
+        "eir_plr_coefficients",
+        "cap_ff_coeffs",
+        "eir_ff_coeffs",
+    ] {
+        copy_typed_parameter(
+            &mut spec.parameters,
+            fields,
+            &spec.typed_overrides,
+            key,
+            key,
+        );
+    }
+
+    let (typed_caps, typed_eirs) = match (axis, standalone_ac) {
+        (DxAxis::Cooling, true) => ("stage_capacities_w", "stage_eirs"),
+        (DxAxis::Cooling, false) => ("stage_cooling_capacities_w", "stage_cooling_eirs"),
+        (DxAxis::Heating, _) => ("stage_heating_capacities_w", "stage_heating_eirs"),
+    };
+    copy_typed_stage_array(
+        &mut spec.parameters,
+        fields,
+        &spec.typed_overrides,
+        typed_caps,
+        axis.stage_capacity_key(),
+    );
+    copy_typed_stage_array(
+        &mut spec.parameters,
+        fields,
+        &spec.typed_overrides,
+        typed_eirs,
+        axis.stage_eir_key(),
+    );
+    if axis == DxAxis::Cooling {
+        copy_typed_stage_array(
+            &mut spec.parameters,
+            fields,
+            &spec.typed_overrides,
+            "stage_shrs",
+            "shr",
+        );
+    }
+}
+
+/// Normalize the raw and typed spellings of the public speed-control field.
+/// Unknown values are rejected before the resolver can mistake them for an
+/// absent mode and silently select a one-speed default.
+fn normalize_dx_speed_control_mode(
+    params: &mut Map<String, Value>,
+    display: &str,
+) -> std::result::Result<(), HpxmlError> {
+    let Some(value) = params.get("speed_control_mode").cloned() else {
+        return Ok(());
+    };
+    let normalized = if let Some(mode) = value.as_str() {
+        match mode {
+            "single" | "single_speed" | "single-speed" | "SingleSpeed" => "single_speed",
+            "two" | "two_speed" | "two-speed" => "two_speed",
+            "two_speed_setpoint" | "TwoSpeedSetpoint" => "two_speed_setpoint",
+            "two_speed_time" | "two-speed-time" | "time" | "TwoSpeedTime" => "two_speed_time",
+            "two_speed_alternating"
+            | "two-speed-alternating"
+            | "time2"
+            | "alternating"
+            | "TwoSpeedAlternating" => "two_speed_alternating",
+            "variable" | "variable_speed" | "variable-speed" | "ideal" | "VariableSpeedIdeal" => {
+                "variable_speed"
+            }
+            "four"
+            | "four_speed"
+            | "four-speed"
+            | "multi_speed"
+            | "multi-speed"
+            | "multi_speed_interpolated"
+            | "MultiSpeedInterpolated" => "multi_speed_interpolated",
+            _ => {
+                return Err(HpxmlError::Parse(
+                    format!("equipment '{display}': unrecognized speed_control_mode '{mode}'")
+                        .into(),
+                ));
+            }
+        }
+    } else if let Some(mode) = value.as_u64() {
+        match mode {
+            1 => "single_speed",
+            2 => "two_speed",
+            4 => "multi_speed_interpolated",
+            0 | 3 => "variable_speed",
+            _ => {
+                return Err(HpxmlError::Parse(
+                    format!(
+                        "equipment '{display}': unrecognized numeric speed_control_mode {mode}"
+                    )
+                    .into(),
+                ));
+            }
+        }
+    } else {
+        return Err(HpxmlError::Parse(
+            format!(
+                "equipment '{display}': speed_control_mode must be a string or supported integer"
+            )
+            .into(),
+        ));
+    };
+    if value.as_str() != Some(normalized) {
+        params.insert(
+            "speed_control_mode".to_string(),
+            Value::String(normalized.to_string()),
+        );
+    }
+    Ok(())
+}
+
+fn copy_typed_parameter(
+    params: &mut Map<String, Value>,
+    typed_fields: Option<&Map<String, Value>>,
+    typed_overrides: &Map<String, Value>,
+    typed_key: &str,
+    raw_key: &str,
+) {
+    if typed_overrides.contains_key(typed_key) {
+        if let Some(value) = typed_fields
+            .and_then(|fields| fields.get(typed_key))
+            .cloned()
+        {
+            params.insert(raw_key.to_string(), value);
+        } else {
+            params.remove(raw_key);
+        }
+        return;
+    }
+    if params.contains_key(raw_key) {
+        return;
+    }
+    let value = params.get(typed_key).cloned().or_else(|| {
+        typed_fields
+            .and_then(|fields| fields.get(typed_key))
+            .cloned()
+    });
+    if let Some(value) = value {
+        params.insert(raw_key.to_string(), value);
+    }
+}
+
+fn copy_typed_stage_array(
+    params: &mut Map<String, Value>,
+    typed_fields: Option<&Map<String, Value>>,
+    typed_overrides: &Map<String, Value>,
+    typed_key: &str,
+    raw_prefix: &str,
+) {
+    let overridden = typed_overrides.contains_key(typed_key);
+    if overridden {
+        // Replace the whole old ladder, including any trailing entries the
+        // landed array no longer carries.
+        for index in 0..32 {
+            params.remove(&format!("{raw_prefix}_{index}"));
+        }
+    } else if extract_stage_values(params, raw_prefix).is_some() {
+        return;
+    }
+    let value = if overridden {
+        typed_fields
+            .and_then(|fields| fields.get(typed_key))
+            .cloned()
+    } else {
+        params.get(typed_key).cloned().or_else(|| {
+            typed_fields
+                .and_then(|fields| fields.get(typed_key))
+                .cloned()
+        })
+    };
+    let Some(stages) = value.as_ref().and_then(Value::as_array) else {
+        return;
+    };
+    for (index, value) in stages.iter().enumerate() {
+        if value.as_f64().is_some() {
+            params.insert(format!("{raw_prefix}_{index}"), value.clone());
+        }
+    }
+}
+
+/// Write a numeric parameter, returning whether it changed.
+fn set_param_f64(params: &mut Map<String, Value>, key: &str, value: f64) -> bool {
+    if params.get(key).and_then(Value::as_f64) == Some(value) {
+        return false;
+    }
+    params.insert(key.to_string(), json!(value));
+    true
+}
+
+/// Write a string parameter, returning whether it changed.
+fn set_param_str(params: &mut Map<String, Value>, key: &str, value: &str) -> bool {
+    if params.get(key).and_then(Value::as_str) == Some(value) {
+        return false;
+    }
+    params.insert(key.to_string(), Value::String(value.to_string()));
+    true
+}
+
+/// Fold a declared `rating` payload into the efficiency keys the resolver and
+/// typed builders read, mirroring [`insert_efficiency_params`]'s channel
+/// spelling: the metric's specific key plus the axis's generic
+/// `*_efficiency` value and units channel that the multi-speed resolver's
+/// speed and startup-degradation fallbacks read. Returns whether any key
+/// changed.
+fn fold_declared_rating(
+    params: &mut Map<String, Value>,
+    equipment_name: &str,
+    is_ductless: bool,
+    is_heating: bool,
+    display: &str,
+) -> std::result::Result<bool, HpxmlError> {
+    let Some(value) = params.get("rating") else {
+        return Ok(false);
+    };
+    if value.is_null() {
+        return Ok(false);
+    }
+    let rating: crate::hvac_rating::HvacRating =
+        serde_json::from_value(value.clone()).map_err(|err| {
+            HpxmlError::Parse(
+                format!("equipment '{display}': its 'rating' payload is invalid: {err}").into(),
+            )
+        })?;
+    if !rating.value.is_finite() || rating.value <= 0.0 {
+        return Err(HpxmlError::Parse(
+            format!(
+                "equipment '{display}': its 'rating' value must be finite and positive, got {}",
+                rating.value
+            )
+            .into(),
+        ));
+    }
+    use HvacRatingKind::{Ceer, Cop, Cspf, Eer, Eer2, Hspf, Hspf2, KwPerTon, Seer, Seer2};
+    let supported = if is_heating {
+        matches!(rating.kind, Hspf | Hspf2 | Cop)
+    } else if equipment_name == "Room AC" {
+        matches!(rating.kind, Eer | Eer2 | Ceer | KwPerTon | Cop | Cspf)
+    } else {
+        matches!(
+            rating.kind,
+            Seer | Seer2 | Eer | Eer2 | KwPerTon | Cop | Cspf
+        )
+    };
+    if !supported {
+        return Err(HpxmlError::Parse(
+            format!(
+                "equipment '{display}': rating kind {} is not supported for {equipment_name}",
+                rating.kind.as_str()
+            )
+            .into(),
+        ));
+    }
+    let canonical = canonicalize_rating(rating.kind, rating.value, is_ductless);
+    let mut changed = false;
+    // The declared rating is the current efficiency declaration. Remove every
+    // older channel before writing it: the multi-speed lookup prefers SEER or
+    // HSPF over the generic channel, so a stale alternate would otherwise win
+    // over an EER/COP rating and silently resolve the wrong equipment.
+    let (generic_value_key, generic_units_key) = if is_heating {
+        ("heating_efficiency", "heating_efficiency_units")
+    } else {
+        ("cooling_efficiency", "cooling_efficiency_units")
+    };
+    for key in [
+        "efficiency_seer",
+        "efficiency_eer",
+        "efficiency_hspf",
+        "efficiency_cop",
+        "efficiency_afue",
+        generic_value_key,
+        generic_units_key,
+    ] {
+        changed |= params.remove(key).is_some();
+    }
+    let specific = match canonical.kind {
+        HvacRatingKind::Seer => Some("efficiency_seer"),
+        HvacRatingKind::Eer => Some("efficiency_eer"),
+        HvacRatingKind::Hspf => Some("efficiency_hspf"),
+        HvacRatingKind::Cop => Some("efficiency_cop"),
+        HvacRatingKind::Afue => Some("efficiency_afue"),
+        HvacRatingKind::Percent => None,
+        HvacRatingKind::Seer2
+        | HvacRatingKind::Eer2
+        | HvacRatingKind::Ceer
+        | HvacRatingKind::KwPerTon
+        | HvacRatingKind::Hspf2
+        | HvacRatingKind::Cspf => None,
+    };
+    if let Some(key) = specific {
+        changed |= set_param_f64(params, key, canonical.value);
+    }
+    changed |= set_param_f64(params, generic_value_key, canonical.value);
+    changed |= set_param_str(params, generic_units_key, canonical.kind.unit_label());
+    // A raw CSPF keeps its own generic channel so the multi-speed path can
+    // query native CSPF rows rather than the converted EER.
+    if rating.kind == HvacRatingKind::Cspf {
+        changed |= set_param_f64(params, generic_value_key, rating.value);
+        changed |= set_param_str(params, generic_units_key, "CSPF");
+    }
+    Ok(changed)
+}
+
+/// Apply the ISO 16358-1 fixed-speed `CSPF` cycling coefficient.
+///
+/// A fixed-speed `CSPF` unit governs cycling through `plf_cd = 0.25`; any
+/// other declared value invalidates the conversion and is refused. Returns
+/// whether the coefficient was set.
+fn apply_fixed_speed_cspf_plf_cd(
+    params: &mut Map<String, Value>,
+    display: &str,
+) -> std::result::Result<bool, HpxmlError> {
+    if cspf_from_params(params).is_none() || n_speeds_from_params(params) != 1 {
+        return Ok(false);
+    }
+    match params.get("plf_cd").and_then(Value::as_f64) {
+        Some(value) if value != ISO16358_FSD_CD => Err(HpxmlError::Parse(
+            format!(
+                "equipment '{display}': a fixed-speed CSPF rating requires the ISO \
+                 16358-1 cycling coefficient plf_cd = {ISO16358_FSD_CD}, got {value}"
+            )
+            .into(),
+        )),
+        Some(_) => Ok(false),
+        None => {
+            params.insert("plf_cd".to_string(), json!(ISO16358_FSD_CD));
+            Ok(true)
+        }
+    }
+}
+
+/// Rebuild only the fields DX resolution owns, retaining every unrelated
+/// typed field and the landed values of caller overrides.
+fn rebuild_dx_typed_config(
+    spec: &EquipmentSpec,
+) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    const RESOLVED_FIELDS: &[&str] = &[
+        "capacity_w",
+        "eir",
+        "heating_capacity_w",
+        "heating_eir",
+        "cooling_capacity_w",
+        "cooling_eir",
+        "stage_capacities_w",
+        "stage_eirs",
+        "stage_shrs",
+        "stage_heating_capacities_w",
+        "stage_heating_eirs",
+        "stage_cooling_capacities_w",
+        "stage_cooling_eirs",
+        "number_of_speeds",
+        "speed_control_mode",
+        "min_compressor_fraction",
+        "curves",
+        "plf_cd",
+        "shr",
+        "biquadratic_x1_min",
+        "biquadratic_x1_max",
+        "biquadratic_x2_min",
+        "biquadratic_x2_max",
+        "ff_min",
+        "ff_max",
+        "plf_min",
+        "plf_max",
+        "capacity_biquadratic_coeffs",
+        "eir_biquadratic_coeffs",
+        "eir_plr_coefficients",
+        "cap_ff_coeffs",
+        "eir_ff_coeffs",
+    ];
+    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+    let mut rebuilt =
+        rebuild_hvac_typed_config(&spec.name, &spec.parameters, &DuctDseParams::default())?;
+    rebuilt.name = display.to_string();
+    let Some(previous_config) = spec.typed_config.as_ref() else {
+        return Ok(rebuilt);
+    };
+    let ConfigPayload::Typed {
+        data: Value::Object(previous),
+        ..
+    } = &previous_config.payload
+    else {
+        return Ok(rebuilt);
+    };
+    let ConfigPayload::Typed {
+        type_name,
+        version,
+        data: Value::Object(resolved),
+    } = &rebuilt.payload
+    else {
+        return Ok(rebuilt);
+    };
+    let mut merged = previous.clone();
+    for key in RESOLVED_FIELDS {
+        if let Some(value) = resolved.get(*key) {
+            merged.insert((*key).to_string(), value.clone());
+        } else {
+            merged.remove(*key);
+        }
+    }
+    let data = Value::Object(merged);
+    hares_equipment::validate_typed_payload_detailed(type_name, &data).map_err(|err| {
+        HpxmlError::Parse(
+            format!("equipment '{display}': its resolved typed config is invalid: {err}").into(),
+        )
+    })?;
+    rebuilt.payload = ConfigPayload::Typed {
+        type_name: type_name.clone(),
+        version: *version,
+        data,
+    };
+    rebuilt.setpoints_reconciled = previous_config.setpoints_reconciled.clone();
+    rebuilt.zip = previous_config.zip;
+    Ok(rebuilt)
+}
+
+/// Run the owning typed config's semantic validation after resolution. Serde
+/// checks shape; these validators own stage-count and mode consistency.
+fn validate_dx_typed_config(config: &EquipmentConfig) -> std::result::Result<(), HpxmlError> {
+    match config.ochre_class.as_str() {
+        "Air Conditioner" => config.typed::<CentralAirConditionerConfig>()?.validate()?,
+        "Room AC" => config.typed::<RoomAcConfig>()?.validate()?,
+        "ASHP Heater" | "MSHP Heater" => config.typed::<HeatPumpHeaterConfig>()?.validate()?,
+        "ASHP Cooler" | "MSHP Cooler" => config.typed::<HeatPumpCoolerConfig>()?.validate()?,
+        other => {
+            return Err(HpxmlError::Parse(
+                format!("DX resolution produced unrecognized equipment class '{other}'").into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an autosized axis without publishing a placeholder capacity. The
+/// discarded build reuses the owning config's stage/mode validator, so
+/// contradictory declarations fail at composition rather than after autosize.
+fn validate_autosized_dx_parameters(
+    spec: &EquipmentSpec,
+    axis: DxAxis,
+) -> std::result::Result<(), HpxmlError> {
+    let mut params = spec.parameters.clone();
+    params
+        .entry(axis.capacity_key().to_string())
+        .or_insert_with(|| json!(1.0));
+    let config = rebuild_hvac_typed_config(&spec.name, &params, &DuctDseParams::default())?;
+    validate_dx_typed_config(&config)
+}
+
+/// Derive an omitted scalar capacity from the final declared stage capacity.
+/// Returns whether the scalar was set.
+fn derive_capacity_from_final_stage(params: &mut Map<String, Value>, axis: DxAxis) -> bool {
+    if params
+        .get(axis.capacity_key())
+        .and_then(Value::as_f64)
+        .is_some()
+    {
+        return false;
+    }
+    let Some(last) = extract_stage_values(params, axis.stage_capacity_key())
+        .and_then(|stages| stages.last().copied())
+    else {
+        return false;
+    };
+    params.insert(axis.capacity_key().to_string(), json!(last));
+    true
+}
+
+/// The scalar EIR key a DX builder reads on this axis.
+fn dx_scalar_eir_key(axis: DxAxis, equipment_name: &str) -> &'static str {
+    if matches!(equipment_name, "Air Conditioner" | "Room AC") {
+        "eir"
+    } else if axis.is_heating() {
+        "heating_eir"
+    } else {
+        "cooling_eir"
+    }
+}
+
+/// Check measured EIR/SHR tables against the capacity ladder the equipment
+/// will actually build. This includes ratio-derived ladders and the shared
+/// mini-split fallback, rather than only the declared `number_of_speeds`.
+fn validate_runtime_stage_ladders(
+    spec: &EquipmentSpec,
+    axis: DxAxis,
+) -> std::result::Result<(), HpxmlError> {
+    let params = &spec.parameters;
+    let absolute = extract_stage_values(params, axis.stage_capacity_key());
+    let ratios = extract_stage_values(params, axis.stage_ratio_key());
+    let is_mini_split = is_mini_split_spec(spec);
+    let fallback_len = || {
+        let declared = speed_control_mode_from_params(params, axis.is_heating())
+            .and_then(SpeedControlMode::declared_stage_count);
+        hares_equipment::hvac::heat_pump::mini_split_fallback_capacity_ratios(
+            axis.is_heating(),
+            declared,
+            params
+                .get("min_compressor_fraction")
+                .and_then(Value::as_f64),
+        )
+        .len()
+    };
+    // A one-capacity mini-split heater expands to its fallback ladder. Every
+    // other explicit absolute table is authoritative, followed by a resolved
+    // ratio table, then the fallback, then the ordinary scalar stage.
+    let capacity_stages = if is_mini_split
+        && axis.is_heating()
+        && absolute.is_some()
+        && !measured_capacity_table_is_authoritative(params, axis)
+    {
+        fallback_len()
+    } else if let Some(stages) = absolute {
+        stages.len()
+    } else if let Some(stages) = ratios {
+        stages.len()
+    } else if is_mini_split {
+        fallback_len()
+    } else {
+        1
+    };
+    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+    let check = |field: &str, values: Option<Vec<f64>>| -> std::result::Result<(), HpxmlError> {
+        if let Some(values) = values
+            && values.len() != capacity_stages
+        {
+            return Err(HpxmlError::Parse(
+                format!(
+                    "equipment '{display}': {field} has {} stage(s) but the runtime capacity \
+                     ladder has {capacity_stages}; supply matching stage tables or none",
+                    values.len()
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    };
+    check(
+        "stage_eirs",
+        extract_stage_values(params, axis.stage_eir_key()),
+    )?;
+    if axis == DxAxis::Cooling {
+        check("stage_shrs", extract_stage_values(params, "shr"))?;
+    }
+    Ok(())
+}
+
+/// Derive an omitted scalar EIR from the final declared stage EIR.
+fn derive_eir_from_final_stage(
+    params: &mut Map<String, Value>,
+    axis: DxAxis,
+    equipment_name: &str,
+) -> bool {
+    let key = dx_scalar_eir_key(axis, equipment_name);
+    if params.get(key).and_then(Value::as_f64).is_some() {
+        return false;
+    }
+    let Some(last) = extract_stage_values(params, axis.stage_eir_key())
+        .and_then(|stages| stages.last().copied())
+    else {
+        return false;
+    };
+    params.insert(key.to_string(), json!(last));
+    true
+}
+
 /// Compute a `DuctConfig` from the duct parameter bundle produced by
 /// `compute_duct_dse_params`.
 ///
@@ -662,6 +1650,24 @@ fn hspf_from_params(params: &Map<String, Value>) -> Option<f64> {
         })
 }
 
+/// Extract the cooling COP from the params map. Air-source heat pumps may
+/// state a COP rating rather than SEER/EER; the cooling EIR is its reciprocal.
+fn cooling_cop_from_params(params: &Map<String, Value>) -> Option<f64> {
+    params
+        .get("efficiency_cop")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            let units = params
+                .get("cooling_efficiency_units")
+                .and_then(Value::as_str)?;
+            if units.eq_ignore_ascii_case("COP") {
+                params.get("cooling_efficiency").and_then(Value::as_f64)
+            } else {
+                None
+            }
+        })
+}
+
 /// Extract the heating COP from the params map. Ground-source and water-loop
 /// heat pumps state a COP rating rather than HSPF; the heating EIR is its
 /// reciprocal, exactly as the rated unit documents it.
@@ -696,18 +1702,26 @@ fn n_speeds_from_params(params: &Map<String, Value>) -> u8 {
 /// heating by elapsed time, matching the equipment layer's own conventions.
 /// An absent or unrecognized token yields `None`, leaving the typed config to
 /// derive its mode from the declared stage count.
-fn speed_control_mode_from_params(
+pub(crate) fn speed_control_mode_from_params(
     params: &Map<String, Value>,
     is_heating: bool,
 ) -> Option<SpeedControlMode> {
     match params.get("speed_control_mode").and_then(Value::as_str)? {
-        "single_speed" => Some(SpeedControlMode::SingleSpeed),
+        "single_speed" | "SingleSpeed" => Some(SpeedControlMode::SingleSpeed),
         "two_speed" => Some(if is_heating {
             SpeedControlMode::TwoSpeedTime
         } else {
             SpeedControlMode::TwoSpeedSetpoint
         }),
-        "variable_speed" => Some(SpeedControlMode::VariableSpeedIdeal),
+        "two_speed_setpoint" | "TwoSpeedSetpoint" => Some(SpeedControlMode::TwoSpeedSetpoint),
+        "two_speed_time" | "TwoSpeedTime" => Some(SpeedControlMode::TwoSpeedTime),
+        "two_speed_alternating" | "TwoSpeedAlternating" => {
+            Some(SpeedControlMode::TwoSpeedAlternating)
+        }
+        "variable_speed" | "VariableSpeedIdeal" => Some(SpeedControlMode::VariableSpeedIdeal),
+        "multi_speed_interpolated" | "MultiSpeedInterpolated" => {
+            Some(SpeedControlMode::MultiSpeedInterpolated)
+        }
         _ => None,
     }
 }
@@ -744,7 +1758,7 @@ fn static_setpoint_from_source(source: &Option<ScheduleSourceConfig>) -> Option<
     }
 }
 
-fn extract_stage_values(params: &Map<String, Value>, prefix: &str) -> Option<Vec<f64>> {
+pub(crate) fn extract_stage_values(params: &Map<String, Value>, prefix: &str) -> Option<Vec<f64>> {
     let mut out = Vec::new();
     for i in 0..32 {
         let key = format!("{prefix}_{i}");
@@ -781,6 +1795,31 @@ fn stage_capacities_from_params(
 /// and the equipment layer keeps its default.
 fn curve_string_from_params(params: &Map<String, Value>, key: &str) -> Option<String> {
     params.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The typed curve set a builder publishes to a typed config.
+///
+/// The resolver writes `curves` as a JSON object. Parsing is strict: a
+/// malformed object is an error naming the equipment rather than a silently
+/// dropped curve set, so the post-autosize rebuild and the direct build agree
+/// bit for bit and a corrupt payload fails loudly.
+fn curves_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<hares_equipment::HvacCurveSetConfig>, HpxmlError> {
+    let Some(value) = params.get("curves") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|err| {
+            HpxmlError::Parse(
+                format!("equipment '{name}': its 'curves' payload is invalid: {err}").into(),
+            )
+        })
 }
 
 /// Extract fan power from params. Preference order within this function:
@@ -1270,27 +2309,32 @@ fn try_build_central_ac_config(
     params: &Map<String, Value>,
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
-    // SEER first, then EER as the stated metric (the speed-inference
-    // fallback below accepts EER-only systems for the same reason).
+    // A measured scalar EIR wins. Otherwise SEER then EER supply the
+    // analytical rating conversion; COP uses its reciprocal, and CSPF has
+    // already landed as EER.
+    let measured_eir = params.get("eir").and_then(Value::as_f64);
     let stated_efficiency = seer_from_params(params).or_else(|| eer_from_params(params));
-    let Some(efficiency) = stated_efficiency else {
-        return Err(HpxmlError::MissingField {
-            path: "CoolingSystem/AnnualCoolingEfficiency",
-            system_kind: "Central AC",
-            system_id: params
-                .get("equipment_id")
-                .and_then(Value::as_u64)
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            reason: "no SEER, EER, or CSPF (AnnualCoolingEfficiency) on the cooling system; \
-                     OS-HPXML v1.12.0 has no defaulting rule for a missing cooling \
-                     efficiency (defaults.rb converts SEER to SEER2 only), so the \
-                     system is rejected",
-        });
+    let eir = match (measured_eir, stated_efficiency) {
+        (Some(eir), _) => eir,
+        (None, Some(efficiency)) => BTU_PER_HR_PER_W / efficiency.max(1e-6),
+        (None, None) => {
+            if let Some(cop) = cooling_cop_from_params(params) {
+                1.0 / cop.max(1e-6)
+            } else {
+                return Err(HpxmlError::MissingField {
+                    path: "CoolingSystem/AnnualCoolingEfficiency",
+                    system_kind: "Central AC",
+                    system_id: params
+                        .get("equipment_id")
+                        .and_then(Value::as_u64)
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    reason: "no EIR, SEER, EER, COP, or CSPF rating on the cooling system; \
+                             provide a measured EIR or an AnnualCoolingEfficiency",
+                });
+            }
+        }
     };
-    // EIR = 1/(Btu/Wh efficiency) in W/W for either metric: SEER and EER
-    // share the Btu/Wh denominator form (EIR = 3.413/efficiency).
-    let eir = BTU_PER_HR_PER_W / efficiency.max(1e-6);
     let Some(capacity_w) = params.get("cooling_capacity_w").and_then(Value::as_f64) else {
         return Err(HpxmlError::MissingField {
             path: "CoolingSystem/CoolingCapacity",
@@ -1394,6 +2438,7 @@ fn try_build_central_ac_config(
         charge_defect_ratio: params.get("charge_defect_ratio").and_then(Value::as_f64),
         min_oat_compressor_cooling_c: None,
         economizer: None,
+        curves: curves_from_params(params, name)?,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Air Conditioner".to_string(), cfg)
@@ -1435,24 +2480,35 @@ fn cooling_capacity_w_from_params(
 ///
 /// `HpxmlError::MissingField` naming `CoolingSystem/CoolingCapacity` when
 /// the cooling capacity is absent or `CoolingSystem/AnnualCoolingEfficiency`
-/// (EER, CEER, or CSPF) when the efficiency is absent, or a `from_typed` failure
-/// naming the equipment and the config type.
+/// (EER, CEER, COP, kW/ton, or CSPF) when the efficiency is absent, or a
+/// `from_typed` failure naming the equipment and the config type.
 fn try_build_room_ac_config(
     name: &str,
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = cooling_capacity_w_from_params(params, name, "Room AC")?;
-    // Room ACs are rated with EER, CEER, or CSPF, not SEER. SEER cannot be
-    // substituted because the test conditions and cycling correction factors
-    // differ; treating SEER as EER would overestimate efficiency by ~10-15%.
-    let eer = eer_from_params(params).ok_or_else(|| HpxmlError::MissingField {
-        path: "CoolingSystem/AnnualCoolingEfficiency",
-        system_kind: "Room AC",
-        system_id: name.to_string(),
-        reason: "Room ACs are rated with EER, CEER, or CSPF, not SEER; provide \
-                 AnnualCoolingEfficiency with Units='EER', 'CEER', or 'CSPF'",
-    })?;
-    let eir = BTU_PER_HR_PER_W / eer.max(1e-6);
+    // Room ACs are rated with EER, CEER, COP, kW/ton, or CSPF, not SEER.
+    // SEER cannot be substituted because the test conditions and cycling
+    // correction factors differ.
+    let measured_eir = params.get("eir").and_then(Value::as_f64);
+    let eer = eer_from_params(params);
+    let eir = match (measured_eir, eer) {
+        (Some(eir), _) => eir,
+        (None, Some(eer)) => BTU_PER_HR_PER_W / eer.max(1e-6),
+        (None, None) => {
+            if let Some(cop) = cooling_cop_from_params(params) {
+                1.0 / cop.max(1e-6)
+            } else {
+                return Err(HpxmlError::MissingField {
+                    path: "CoolingSystem/AnnualCoolingEfficiency",
+                    system_kind: "Room AC",
+                    system_id: name.to_string(),
+                    reason: "Room ACs accept a measured EIR or an EER, CEER, COP, kW/ton, \
+                             or CSPF rating, not SEER; provide EIR or AnnualCoolingEfficiency",
+                });
+            }
+        }
+    };
 
     let curve_bounds = extract_curve_bounds(params);
     let airflow_m3_s_per_w =
@@ -1496,6 +2552,7 @@ fn try_build_room_ac_config(
         crankcase_heater_threshold_c: None,
         crankcase_capacity_curve_coeffs: None,
         min_oat_compressor_cooling_c: None,
+        curves: curves_from_params(params, name)?,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Room AC".to_string(), cfg)
@@ -1563,8 +2620,10 @@ fn try_build_heat_pump_heater_config(
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
     let n_speeds = n_speeds_from_params(params);
-    let heating_eir = hspf_from_params(params)
-        .map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6))
+    let heating_eir = params
+        .get("heating_eir")
+        .and_then(Value::as_f64)
+        .or_else(|| hspf_from_params(params).map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6)))
         .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
     let cooling_eir = seer_from_params(params).map(|seer| BTU_PER_HR_PER_W / seer.max(1e-6));
     let shr = params.get("shr").and_then(Value::as_f64);
@@ -1721,6 +2780,7 @@ fn try_build_heat_pump_heater_config(
             borehole_pipe_conductivity_w_per_m_k: params
                 .get("borehole_pipe_conductivity_w_per_m_k")
                 .and_then(Value::as_f64),
+            curves: curves_from_params(params, name)?,
         },
         hp_lockout_temp_c: params.get("hp_lockout_temp_c").and_then(Value::as_f64),
         er_lockout_temp_c: params.get("er_lockout_temp_c").and_then(Value::as_f64),
@@ -1784,22 +2844,38 @@ fn try_build_heat_pump_cooler_config(
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
     let n_speeds = n_speeds_from_params(params);
-    let heating_eir = hspf_from_params(params)
-        .map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6))
+    let heating_eir = params
+        .get("heating_eir")
+        .and_then(Value::as_f64)
+        .or_else(|| hspf_from_params(params).map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6)))
         .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
     let stage_cooling_eirs = extract_stage_values(params, "cooling_eir_stage");
-    let cooling_eir = seer_from_params(params)
+    let cooling_eir = params
+        .get("cooling_eir")
+        .and_then(Value::as_f64)
         .or_else(|| {
-            // Multi-speed EER systems retain their stage-EIR representation.
-            // Without stage EIRs, EER and converted COP or kW/ton ratings need
-            // the same direct conversion that SEER receives.
+            seer_from_params(params)
+                .or_else(|| {
+                    // Multi-speed EER systems retain their stage-EIR representation.
+                    // Without stage EIRs, EER and kW/ton-derived ratings need the
+                    // same direct conversion that SEER receives.
+                    if stage_cooling_eirs.is_none() {
+                        eer_from_params(params)
+                    } else {
+                        None
+                    }
+                })
+                .map(|efficiency| BTU_PER_HR_PER_W / efficiency.max(1e-6))
+        })
+        .or_else(|| {
+            // A COP-rated cooler uses the reciprocal directly rather than the
+            // SEER/EER conversion. Stage EIRs remain authoritative when present.
             if stage_cooling_eirs.is_none() {
-                eer_from_params(params)
+                cooling_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6))
             } else {
                 None
             }
-        })
-        .map(|efficiency| BTU_PER_HR_PER_W / efficiency.max(1e-6));
+        });
     let shr = params.get("shr").and_then(Value::as_f64);
     let fan_power_w = fan_power_from_params(params);
     let backup_capacity_w = params.get("backup_capacity_w").and_then(Value::as_f64);
@@ -1961,6 +3037,7 @@ fn try_build_heat_pump_cooler_config(
             borehole_pipe_conductivity_w_per_m_k: params
                 .get("borehole_pipe_conductivity_w_per_m_k")
                 .and_then(Value::as_f64),
+            curves: curves_from_params(params, name)?,
         },
         stage_shrs: extract_stage_values(params, "shr"),
         // Crankcase heater: power (W) from HPXML extension, stored in W:
@@ -4206,10 +5283,46 @@ fn apply_multispeed_parameters(
     is_heating: bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
+    apply_multispeed_parameters_with_curve_emission(
+        params,
+        defaults,
+        equipment_name,
+        system_id,
+        is_heating,
+        warnings,
+        true,
+        true,
+    )
+}
+
+/// Resolve one axis's rating-derived stage data, optionally leaving a
+/// caller-declared curve family, its parent bounds, or a measured scalar EIR
+/// untouched.
+#[allow(clippy::too_many_arguments)]
+fn apply_multispeed_parameters_with_curve_emission(
+    params: &mut Map<String, Value>,
+    defaults: &DefaultsStore,
+    equipment_name: &str,
+    system_id: &str,
+    is_heating: bool,
+    warnings: &mut Vec<Warning>,
+    emit_curves: bool,
+    emit_stage_eirs: bool,
+) -> Result<(), HpxmlError> {
     let n_speeds = params
         .get("number_of_speeds")
         .and_then(Value::as_u64)
         .unwrap_or(1) as usize;
+    if !matches!(n_speeds, 1 | 2 | 4) {
+        return Err(HpxmlError::Parse(
+            format!(
+                "equipment '{equipment_name}': number_of_speeds must be 1, 2, or 4 for \
+                 rating-based stage resolution, got {n_speeds}; supply an explicit measured \
+                 stage table for another ladder"
+            )
+            .into(),
+        ));
+    }
 
     let is_mshp = matches!(equipment_name, "MSHP Heater" | "MSHP Cooler");
     // The equipment's own shipped curve family, or the mini-split fallback
@@ -4221,6 +5334,7 @@ fn apply_multispeed_parameters(
     };
     let (curve_set, curve_fallback) =
         minisplit_curve_selection(defaults, equipment_name, n_speeds, own_curve_set);
+    let curve_fallback = if emit_curves { curve_fallback } else { None };
 
     if n_speeds <= 1 {
         // Single-speed resolution stays analytical (no CSV stage COP lookup),
@@ -4228,13 +5342,22 @@ fn apply_multispeed_parameters(
         // biquadratic/PLF/flow-fraction correction is not the identity. A
         // fallback family (a mini-split cooler borrowing the ASHP Single_1
         // curve) is reported once, naming the substitution.
-        if is_mshp {
-            if let Some(set) = curve_set {
-                emit_axis_curves(params, set, n_speeds);
-            }
-            if let Some(fallback) = curve_fallback {
-                warn_curve_fallback(equipment_name, is_heating, fallback, warnings);
-            }
+        // A 1-speed mini-split keeps its own (or borrowed) single-stage
+        // curve family. A 1-speed `Air Conditioner` or `Room AC` emits the
+        // narrow temperature-only set; every other fixed-speed unit keeps
+        // its equipment-type default curves.
+        let narrow_single_speed = matches!(equipment_name, "Air Conditioner" | "Room AC");
+        if emit_curves
+            && (is_mshp || narrow_single_speed)
+            && let Some(set) = curve_set
+        {
+            emit_axis_curves(params, set, n_speeds, equipment_name)?;
+        }
+        if emit_curves
+            && is_mshp
+            && let Some(fallback) = curve_fallback
+        {
+            warn_curve_fallback(equipment_name, is_heating, fallback, warnings);
         }
         return Ok(());
     }
@@ -4266,13 +5389,28 @@ fn apply_multispeed_parameters(
         )
     };
 
-    let rated_capacity_w = params.get(cap_key).and_then(Value::as_f64);
+    let autosize_key = if is_heating {
+        "autosize_heating"
+    } else {
+        "autosize_cooling"
+    };
+    let autosized = params
+        .get(autosize_key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // A scalar left beside autosize=true is a placeholder that autosizing
+    // will replace, not a rated reference. Emit only ratios for it so no
+    // stale absolute ladder can outrank the rebuilt scalar after sizing.
+    let rated_capacity_w = if autosized {
+        None
+    } else {
+        params.get(cap_key).and_then(Value::as_f64)
+    };
 
-    // Try primary efficiency key, then fall back to generic efficiency key
-    // with its companion units key to derive the correct eff_kind.
-    // HPXML Ground-source heat pumps commonly use COP for heating and
-    // EER for cooling rather than HSPF/SEER; the generic efficiency field
-    // carries the value while the companion _units field names the kind.
+    // Try the primary efficiency key, then the generic key with its companion
+    // units, then the axis's specific alternate channels. HPXML ground-source
+    // heat pumps commonly use COP for heating and EER for cooling rather than
+    // HSPF/SEER; programmatic raw specs use the specific spellings directly.
     let efficiency_key_and_kind: Option<(&str, HvacRatingKind, f64)> = params
         .get(primary_eff_key)
         .and_then(Value::as_f64)
@@ -4295,11 +5433,28 @@ fn apply_multispeed_parameters(
                 .and_then(HvacRatingKind::from_label)
                 .unwrap_or(primary_eff_kind);
             Some((generic_key, kind, value))
+        })
+        .or_else(|| {
+            [
+                ("efficiency_eer", HvacRatingKind::Eer),
+                ("efficiency_cop", HvacRatingKind::Cop),
+            ]
+            .into_iter()
+            .filter(|(_, kind)| !is_heating || *kind == HvacRatingKind::Cop)
+            .find_map(|(key, kind)| {
+                params
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .map(|value| (key, kind, value))
+            })
         });
 
     let Some((_eff_key_used, eff_kind_used, efficiency_value)) = efficiency_key_and_kind else {
-        if is_mshp && let Some(set) = curve_set {
-            emit_axis_curves(params, set, n_speeds);
+        if emit_curves
+            && is_mshp
+            && let Some(set) = curve_set
+        {
+            emit_axis_curves(params, set, n_speeds, equipment_name)?;
         }
         let eff_label = if is_heating { "heating" } else { "cooling" };
         let mut message = format!(
@@ -4363,8 +5518,11 @@ fn apply_multispeed_parameters(
         }) {
             Ok(resolved) => resolved,
             Err(error) => {
-                if is_mshp && let Some(set) = curve_set {
-                    emit_axis_curves(params, set, n_speeds);
+                if emit_curves
+                    && is_mshp
+                    && let Some(set) = curve_set
+                {
+                    emit_axis_curves(params, set, n_speeds, equipment_name)?;
                 }
                 warn_multispeed_resolve_miss(
                     equipment_name,
@@ -4445,8 +5603,10 @@ fn apply_multispeed_parameters(
     for i in 0..stage_count {
         let ratio = capacity_ratios[i];
         params.insert(format!("{stage_ratio_prefix}_{i}"), json!(ratio));
-        let cop = cops[i].max(1e-6);
-        params.insert(format!("{stage_eir_prefix}_{i}"), json!(1.0 / cop));
+        if emit_stage_eirs {
+            let cop = cops[i].max(1e-6);
+            params.insert(format!("{stage_eir_prefix}_{i}"), json!(1.0 / cop));
+        }
         if !is_heating && i < shrs.len() {
             params.insert(format!("shr_{i}"), json!(shrs[i]));
         }
@@ -4465,8 +5625,8 @@ fn apply_multispeed_parameters(
     // as the conversion factor for SEER/EER to COP. Checked as a unit test
     // over the shipped multispeed CSV (`top_speed_cop_not_far_below_seer_derivation`).
 
-    if let Some(curve_set) = curve_set {
-        emit_axis_curves(params, curve_set, n_speeds);
+    if emit_curves && let Some(curve_set) = curve_set {
+        emit_axis_curves(params, curve_set, n_speeds, equipment_name)?;
     }
     Ok(())
 }
@@ -4528,67 +5688,57 @@ fn warn_curve_fallback(
     warnings.push(Warning::new("hpxml", message));
 }
 
-/// Emit one axis's per-stage biquadratic capacity/EIR curves, the PLR
-/// quadratic, the flow-fraction quadratics, and the curve operating bounds.
+/// Emit one axis's typed curve set into `params["curves"]`, plus the
+/// collapsed flat flow-fraction and part-load bounds.
 ///
-/// The per-stage biquadratic coefficients go out as a flat list the equipment
-/// loader splits on 6-element chunks; index 0 is the lowest speed stage. The
-/// PLF bounds span the stages: the lowest stage floor and the highest stage
-/// ceiling describe the unit's cycling range.
+/// The typed set carries every stage's temperature, flow-fraction, and
+/// part-load curves in speed order (index 0 is the lowest speed stage).
+/// Temperature bounds move into `curves.bounds` only when the source
+/// genuinely declared them; an absent or sentinel temperature domain stays on
+/// the parent flat fields so the two channels never disagree. Flow-fraction
+/// and part-load bounds always stay on the parent flat fields, preserving the
+/// collapsed scalar behavior the shipped defaults rely on.
+///
+/// The narrow single-speed path (1-speed `Air Conditioner` and `Room AC`)
+/// emits only `capacity_ft`/`eir_ft`, matching the equipment's built-in
+/// fallback curves without pinning synthetic flow, part-load, or temperature
+/// bounds. A fixed-speed `CSPF` unit omits `plf_fplr` so the ISO 16358-1
+/// cycling coefficient can govern.
 fn emit_axis_curves(
     params: &mut Map<String, Value>,
     curve_set: &crate::defaults::HvacCurveSet,
     n_speeds: usize,
-) {
+    equipment_name: &str,
+) -> std::result::Result<(), HpxmlError> {
     let variants = select_variants_for_speed_count(curve_set, n_speeds);
-    emit_axis_curve_variants(params, &variants);
+    emit_axis_curve_variants(params, &variants, equipment_name)
 }
 
 fn emit_axis_curve_variants(
     params: &mut Map<String, Value>,
     variants: &[&crate::defaults::HvacCurveVariant],
-) {
-    if !variants.is_empty() {
-        let coeffs: Vec<String> = variants
-            .iter()
-            .flat_map(|v| v.eir_plr.iter())
-            .map(|x| x.to_string())
-            .collect();
-        params.insert(
-            "eir_plr_coefficients".to_string(),
-            Value::String(format!("[{}]", coeffs.join(", "))),
-        );
-    }
+    equipment_name: &str,
+) -> std::result::Result<(), HpxmlError> {
     let all_pairs = curve_pairs(variants);
     let Some(primary) = all_pairs.last() else {
-        return;
+        return Ok(());
     };
-    let cap_flat: Vec<f64> = all_pairs
-        .iter()
-        .flat_map(|p| p.cap_coeffs.iter().copied())
-        .collect();
-    let eir_flat: Vec<f64> = all_pairs
-        .iter()
-        .flat_map(|p| p.eir_coeffs.iter().copied())
-        .collect();
-    params.insert(
-        "capacity_biquadratic_coeffs".to_string(),
-        Value::String(format!("{cap_flat:?}")),
-    );
-    params.insert(
-        "eir_biquadratic_coeffs".to_string(),
-        Value::String(format!("{eir_flat:?}")),
-    );
-    params.insert("biquadratic_x1_min".to_string(), json!(primary.x1_bounds.0));
-    params.insert("biquadratic_x1_max".to_string(), json!(primary.x1_bounds.1));
-    params.insert("biquadratic_x2_min".to_string(), json!(primary.x2_bounds.0));
-    params.insert("biquadratic_x2_max".to_string(), json!(primary.x2_bounds.1));
-    if let Some((ff_min, ff_max)) = primary.ff_bounds {
+    let narrow_single_speed =
+        all_pairs.len() == 1 && matches!(equipment_name, "Air Conditioner" | "Room AC");
+    // A fixed-speed CSPF unit governs cycling through `plf_cd`; emitting
+    // `plf_fplr` beside it would be the fail-closed conflict the equipment
+    // layer refuses.
+    let fixed_speed_cspf = all_pairs.len() == 1 && cspf_from_params(params).is_some();
+
+    // Collapsed flow-fraction and part-load bounds stay on the parent flat
+    // fields: the typed set carries the per-stage curves, not the scalars.
+    // The narrow single-speed path pins none of them.
+    if !narrow_single_speed && let Some((ff_min, ff_max)) = primary.ff_bounds {
         params.insert("ff_min".to_string(), json!(ff_min));
         params.insert("ff_max".to_string(), json!(ff_max));
     }
     let plf_bounds: Vec<(f64, f64)> = all_pairs.iter().filter_map(|p| p.plf_bounds).collect();
-    if plf_bounds.len() == all_pairs.len() {
+    if !narrow_single_speed && plf_bounds.len() == all_pairs.len() {
         let plf_min = plf_bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
         let plf_max = plf_bounds
             .iter()
@@ -4597,25 +5747,51 @@ fn emit_axis_curve_variants(
         params.insert("plf_min".to_string(), json!(plf_min));
         params.insert("plf_max".to_string(), json!(plf_max));
     }
-    // The flow-fraction curves are per-stage: a 1-entry list would broadcast,
-    // but the shipped curve sets carry a distinct quadratic per stage, so
-    // serialize every stage's triple in speed order.
-    let cap_ff_flat: Vec<f64> = all_pairs
+
+    // Declared temperature bounds ride `curves.bounds`; an undeclared
+    // (absent or sentinel) domain keeps the flat fallback the runtime reads.
+    // The narrow single-speed path pins no bounds at all, leaving the
+    // equipment's own default domain in place exactly as the fallback curve
+    // pair did.
+    let temperature_declared = primary.temperature_bounds_declared && !narrow_single_speed;
+    if !temperature_declared && !narrow_single_speed {
+        params.insert("biquadratic_x1_min".to_string(), json!(primary.x1_bounds.0));
+        params.insert("biquadratic_x1_max".to_string(), json!(primary.x1_bounds.1));
+        params.insert("biquadratic_x2_min".to_string(), json!(primary.x2_bounds.0));
+        params.insert("biquadratic_x2_max".to_string(), json!(primary.x2_bounds.1));
+    }
+
+    let stages: Vec<hares_equipment::HvacStageCurvesConfig> = all_pairs
         .iter()
-        .flat_map(|p| p.cap_ff.iter().copied())
+        .map(|pair| hares_equipment::HvacStageCurvesConfig {
+            capacity_ft: Some(pair.cap_coeffs),
+            eir_ft: Some(pair.eir_coeffs),
+            capacity_ff: (!narrow_single_speed).then_some(pair.cap_ff),
+            eir_ff: (!narrow_single_speed).then_some(pair.eir_ff),
+            plf_fplr: (!narrow_single_speed && !fixed_speed_cspf).then_some(pair.plf_coeffs),
+            bounds: None,
+        })
         .collect();
-    let eir_ff_flat: Vec<f64> = all_pairs
-        .iter()
-        .flat_map(|p| p.eir_ff.iter().copied())
-        .collect();
-    params.insert(
-        "cap_ff_coeffs".to_string(),
-        Value::String(format!("{cap_ff_flat:?}")),
-    );
-    params.insert(
-        "eir_ff_coeffs".to_string(),
-        Value::String(format!("{eir_ff_flat:?}")),
-    );
+    let bounds = temperature_declared.then(|| hares_equipment::HvacCurveBoundsConfig {
+        x1_min_c: Some(primary.x1_bounds.0),
+        x1_max_c: Some(primary.x1_bounds.1),
+        x2_min_c: Some(primary.x2_bounds.0),
+        x2_max_c: Some(primary.x2_bounds.1),
+        ..Default::default()
+    });
+    let curves = hares_equipment::HvacCurveSetConfig {
+        stages,
+        bounds,
+        rated_point: None,
+    };
+    let value = serde_json::to_value(&curves).map_err(|err| {
+        HpxmlError::Parse(
+            format!("equipment '{equipment_name}': its resolved curve set could not be serialized: {err}")
+                .into(),
+        )
+    })?;
+    params.insert("curves".to_string(), value);
+    Ok(())
 }
 
 struct PrimaryCurvePair {
@@ -4623,10 +5799,12 @@ struct PrimaryCurvePair {
     eir_coeffs: [f64; 6],
     cap_ff: [f64; 3],
     eir_ff: [f64; 3],
+    plf_coeffs: [f64; 3],
     x1_bounds: (f64, f64),
     x2_bounds: (f64, f64),
     ff_bounds: Option<(f64, f64)>,
     plf_bounds: Option<(f64, f64)>,
+    temperature_bounds_declared: bool,
 }
 
 #[cfg(test)]
@@ -4656,10 +5834,12 @@ fn curve_pairs(variants: &[&crate::defaults::HvacCurveVariant]) -> Vec<PrimaryCu
             eir_coeffs: v.eir_t.coeffs,
             cap_ff: v.cap_ff,
             eir_ff: v.eir_ff,
+            plf_coeffs: v.eir_plr,
             x1_bounds: v.cap_t.x1_bounds,
             x2_bounds: v.cap_t.x2_bounds,
             ff_bounds: v.ff_bounds,
             plf_bounds: v.plf_bounds,
+            temperature_bounds_declared: v.temperature_bounds_declared,
         })
         .collect()
 }
@@ -6470,7 +7650,7 @@ mod tests {
     }
 
     /// A two-speed central AC's resolved per-stage curves reach the typed
-    /// config: all five legacy curve keys are populated rather than dropped.
+    /// config as a typed `curves` set with both stages fully populated.
     #[test]
     fn two_speed_central_ac_populates_all_curve_fields() {
         let systems = cooling_systems(
@@ -6488,18 +7668,19 @@ mod tests {
             .expect("the AC carries a typed config")
             .typed()
             .expect("CentralAirConditionerConfig");
-        for (label, value) in [
-            (
-                "capacity_biquadratic_coeffs",
-                &cfg.capacity_biquadratic_coeffs,
-            ),
-            ("eir_biquadratic_coeffs", &cfg.eir_biquadratic_coeffs),
-            ("eir_plr_coefficients", &cfg.eir_plr_coefficients),
-            ("cap_ff_coeffs", &cfg.cap_ff_coeffs),
-            ("eir_ff_coeffs", &cfg.eir_ff_coeffs),
-        ] {
-            assert!(value.is_some(), "the typed AC must carry {label}");
+        let curves = cfg.curves.expect("the typed AC carries a curve set");
+        assert_eq!(curves.stages.len(), 2, "one stage per speed");
+        for (index, stage) in curves.stages.iter().enumerate() {
+            assert!(stage.capacity_ft.is_some(), "stage {index} capacity_ft");
+            assert!(stage.eir_ft.is_some(), "stage {index} eir_ft");
+            assert!(stage.capacity_ff.is_some(), "stage {index} capacity_ff");
+            assert!(stage.eir_ff.is_some(), "stage {index} eir_ff");
+            assert!(stage.plf_fplr.is_some(), "stage {index} plf_fplr");
         }
+        // The declared Air Conditioner temperature bounds ride the typed set.
+        let bounds = curves.bounds.expect("declared temperature bounds");
+        assert_eq!(bounds.x1_min_c, Some(13.88));
+        assert_eq!(bounds.x2_max_c, Some(51.66));
     }
 
     /// A four-speed mini-split heat pump's resolved per-stage curves and
@@ -6523,39 +7704,32 @@ mod tests {
             ("MSHP Cooler", &cooler.common),
             ("MSHP Heater", &heater.common),
         ] {
-            assert!(
-                common.capacity_biquadratic_coeffs.is_some(),
-                "{label} must carry capacity_biquadratic_coeffs"
-            );
-            assert!(
-                common.eir_biquadratic_coeffs.is_some(),
-                "{label} must carry eir_biquadratic_coeffs"
-            );
-            assert!(
-                common.eir_plr_coefficients.is_some(),
-                "{label} must carry eir_plr_coefficients"
-            );
-            let cap_ff: Vec<f64> = serde_json::from_str(
-                common
-                    .cap_ff_coeffs
-                    .as_deref()
-                    .unwrap_or_else(|| panic!("{label} must carry cap_ff_coeffs")),
-            )
-            .expect("cap_ff_coeffs must be a flat number list");
+            let curves = common
+                .curves
+                .clone()
+                .unwrap_or_else(|| panic!("{label} must carry a typed curve set"));
+            assert_eq!(curves.stages.len(), 4, "{label} must carry four stages");
+            let cap_ff: Vec<f64> = curves
+                .stages
+                .iter()
+                .flat_map(|stage| stage.capacity_ff.expect("each stage carries capacity_ff"))
+                .collect();
             assert_eq!(
                 cap_ff, expected_ff,
-                "{label} must carry four flat capacity flow-fraction triples"
+                "{label} must carry four capacity flow-fraction triples"
             );
-            let eir_ff: Vec<f64> = serde_json::from_str(
-                common
-                    .eir_ff_coeffs
-                    .as_deref()
-                    .unwrap_or_else(|| panic!("{label} must carry eir_ff_coeffs")),
-            )
-            .expect("eir_ff_coeffs must be a flat number list");
+            let eir_ff: Vec<f64> = curves
+                .stages
+                .iter()
+                .flat_map(|stage| stage.eir_ff.expect("each stage carries eir_ff"))
+                .collect();
             assert_eq!(
                 eir_ff, expected_ff,
-                "{label} must carry four flat EIR flow-fraction triples"
+                "{label} must carry four EIR flow-fraction triples"
+            );
+            assert!(
+                curves.stages.iter().all(|stage| stage.plf_fplr.is_some()),
+                "{label} must carry a per-stage plf_fplr"
             );
         }
 
@@ -6955,6 +8129,7 @@ mod tests {
                 eir_plr: [1.0, 0.0, 0.0],
                 ff_bounds: Some((0.4, 1.0)),
                 plf_bounds: Some((0.5, 1.0)),
+                temperature_bounds_declared: true,
             }],
         };
         let selected = select_primary_curve_pair(&curve_set, 4).expect("variable speed pair");
@@ -6989,6 +8164,7 @@ mod tests {
             eir_plr: [1.0, 0.0, 0.0],
             ff_bounds: None,
             plf_bounds: None,
+            temperature_bounds_declared: true,
         }; // --- end make_variant
         let curve_set = crate::defaults::HvacCurveSet {
             variants: vec![
@@ -7036,6 +8212,7 @@ mod tests {
                 eir_plr: [1.0, 0.0, 0.0],
                 ff_bounds: None,
                 plf_bounds: None,
+                temperature_bounds_declared: true,
             }],
         };
         let selected = select_primary_curve_pair(&curve_set, 4).expect("should find pair");
@@ -9584,11 +10761,22 @@ mod tests {
         ))
     }
 
+    /// The resolved per-stage capacity-temperature coefficients, read from the
+    /// typed `curves` payload the resolver emits, flattened in speed order.
     fn curve_coefficients(params: &Map<String, Value>) -> Vec<f64> {
-        let raw = params["capacity_biquadratic_coeffs"]
-            .as_str()
-            .expect("the axis attached a capacity curve");
-        serde_json::from_str(raw).expect("the capacity curve list parses")
+        let stages = params["curves"]["stages"]
+            .as_array()
+            .expect("the axis attached a typed curve set");
+        stages
+            .iter()
+            .flat_map(|stage| {
+                stage["capacity_ft"]
+                    .as_array()
+                    .expect("each stage carries capacity_ft")
+                    .iter()
+                    .map(|v| v.as_f64().expect("finite capacity coefficient"))
+            })
+            .collect()
     }
 
     /// A cooling-only mini-split that omits `<CompressorType>` keeps the
@@ -11029,6 +12217,29 @@ mod tests {
         assert!(
             err.to_string().contains("Not An Equipment"),
             "the error names the equipment, got: {err}"
+        );
+    }
+
+    /// A malformed nested `curves` payload fails the rebuild with an error
+    /// naming the equipment rather than being silently dropped.
+    #[test]
+    fn rebuild_rejects_malformed_curves() {
+        let duct_params = DuctDseParams::default();
+        let params: Map<String, Value> = json!({
+            "cooling_capacity_w": 12_000.0,
+            "efficiency_seer": 16.0,
+            "number_of_speeds": 2,
+            "zone_id": 1,
+            "curves": { "stages": [], "unknown_key": 1 },
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let err = rebuild_hvac_typed_config("Air Conditioner", &params, &duct_params)
+            .expect_err("an unknown curves key must fail the rebuild");
+        assert!(
+            err.to_string().contains("curves"),
+            "the error names the curve payload, got: {err}"
         );
     }
 

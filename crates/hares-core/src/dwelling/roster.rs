@@ -1193,6 +1193,10 @@ impl Dwelling {
             self.warnings.push_warning(warning);
         }
         let old = std::mem::replace(&mut self.equipment[pos], new_equipment);
+        // A trait-object replacement carries no resolved spec from which to
+        // refresh inspection metadata. Never serve the evicted DX unit's
+        // stage table under the replacement's reused name.
+        self.hvac_stage_tables.remove(name);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         // Name-based filtering cannot distinguish replacement-in-kind from
@@ -1800,6 +1804,12 @@ impl Dwelling {
         // stage-ordering check under the new one. Clearing here would
         // not strengthen that guarantee, and the roster changes that
         // arrive mid-run keep the buffer's capacity warm.
+        // Stage tables belong to the live equipment roster, not merely to
+        // the population assembled initially. This single choke point covers
+        // removal, end-use removal, and clearing; replacements explicitly
+        // drop the old table above because their reused name stays live.
+        self.hvac_stage_tables
+            .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;
         // Every actor's equipment binding goes stale on any identity change

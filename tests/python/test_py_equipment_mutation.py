@@ -1500,3 +1500,91 @@ class TestPvOpticsLifecycle:
                 assert "iam_factor" in equipment.telemetry()
                 return
         pytest.fail("Panel not found in equipment list")
+
+
+class TestTypedHvacMutationIsolation:
+    """A typed DX wrapper's declared inputs are read-only and are not mutated
+    by ``DwellingBlueprint.add_equipment``.
+
+    The spec builder clones the wrapper's payload into a fresh
+    ``EquipmentSpec``; the wrapper's own properties must keep reporting the
+    caller's declaration, so a later reuse of the same object cannot see the
+    blueprint's resolution.
+    """
+
+    def test_add_equipment_leaves_the_wrapper_unchanged(self) -> None:
+        from hares import (
+            AirConditioner,
+            DwellingBlueprint,
+            EndUse,
+            HvacCurveSet,
+            HvacRating,
+            SimulationConfig,
+        )
+
+        curves: HvacCurveSet = {
+            "stages": [
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+                }
+            ]
+        }
+        rating: HvacRating = {"kind": "SEER", "value": 16.0}
+        ac = AirConditioner(
+            "Custom AC",
+            autosize=True,
+            curves=curves,
+            rating=rating,
+            stage_eirs=[0.2],
+            stage_shrs=[0.8],
+            speed_control_mode="single_speed",
+            plf_cd=0.25,
+        )
+        declared = (
+            ac.curves,
+            ac.rating,
+            ac.stage_eirs,
+            ac.stage_shrs,
+            ac.speed_control_mode,
+            ac.plf_cd,
+        )
+
+        bp = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                duration=300,
+                time_res=60,
+                start_time="2019-01-01T00:00:00",
+            ),
+        )
+        bp.remove_equipment_by_end_use([EndUse.HVAC_COOLING])
+        bp.add_equipment(ac)
+
+        after = (
+            ac.curves,
+            ac.rating,
+            ac.stage_eirs,
+            ac.stage_shrs,
+            ac.speed_control_mode,
+            ac.plf_cd,
+        )
+        assert after == declared
+        assert ac.curves == curves
+
+    def test_declared_properties_are_read_only(self) -> None:
+        from hares import AirConditioner
+
+        ac = AirConditioner("AC", autosize=True, stage_eirs=[0.2])
+        # A dynamic name keeps the read-only contract the point of the test
+        # rather than the literal assignment the type checker would flag.
+        attribute = "stage_eirs"
+        with pytest.raises(AttributeError):
+            setattr(ac, attribute, [0.9])
+        attribute = "curves"
+        with pytest.raises(AttributeError):
+            setattr(ac, attribute, {"stages": []})

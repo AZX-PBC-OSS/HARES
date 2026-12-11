@@ -173,6 +173,7 @@ impl HpCooler {
             eir_plr_coefficients: hp_cfg.common.eir_plr_coefficients.clone(),
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
+            curves: hp_cfg.common.curves.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             // The heat-pump cooler's economizer surface rides its own row;
             // the central-AC mapping carries none today.
@@ -320,6 +321,10 @@ impl Equipment for HpCooler {
 
     fn take_health_counts(&mut self) -> hares_types::EquipmentHealthCounts {
         self.inner.take_health_counts()
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
+        self.inner.drain_warnings(out);
     }
 }
 
@@ -489,6 +494,7 @@ impl GshpCooler {
             eir_plr_coefficients: hp_cfg.common.eir_plr_coefficients.clone(),
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
+            curves: hp_cfg.common.curves.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             plf_cd: hp_cfg.common.plf_cd,
             // GSHP: compressor is indoors on a ground loop; OAT lockout does not apply.
@@ -774,6 +780,10 @@ impl Equipment for GshpCooler {
     fn take_health_counts(&mut self) -> hares_types::EquipmentHealthCounts {
         self.inner.take_health_counts()
     }
+
+    fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
+        self.inner.drain_warnings(out);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -933,6 +943,7 @@ impl WshpCooler {
             eir_plr_coefficients: hp_cfg.common.eir_plr_coefficients.clone(),
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
+            curves: hp_cfg.common.curves.clone(),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             plf_cd: hp_cfg.common.plf_cd,
             // WSHP: compressor is indoors on a water loop; OAT lockout does not apply.
@@ -1178,6 +1189,10 @@ impl Equipment for WshpCooler {
 
     fn take_health_counts(&mut self) -> hares_types::EquipmentHealthCounts {
         self.inner.take_health_counts()
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
+        self.inner.drain_warnings(out);
     }
 }
 
@@ -3204,5 +3219,76 @@ mod tests {
         let mut wshp = WshpCooler::new(cfg.clone());
         wshp.init(&cfg, &env).expect("WSHP cooler init");
         assert_gshp_defaults("WSHP Cooler", &wshp.inner.core.hvac);
+    }
+
+    /// A heat-pump cooler config whose curve set disagrees with the flat
+    /// temperature bound, so init raises a warning the cooler must deliver.
+    fn warning_curve_config(class: &str) -> EquipmentConfig {
+        let curves = crate::HvacCurveSetConfig {
+            stages: vec![crate::HvacStageCurvesConfig {
+                capacity_ft: Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                eir_ft: Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            }],
+            bounds: Some(crate::HvacCurveBoundsConfig {
+                x1_min_c: Some(13.0),
+                x1_max_c: Some(24.0),
+                ..Default::default()
+            }),
+            rated_point: None,
+        };
+        let common = crate::HeatPumpCommonConfig {
+            zone_id: Some(1),
+            cooling_capacity_w: Some(8_000.0),
+            cooling_eir: Some(0.33),
+            enter_water_temp_c: Some(20.0),
+            biquadratic_x1_min: Some(12.0),
+            biquadratic_x1_max: Some(25.0),
+            curves: Some(curves),
+            ..Default::default()
+        };
+        EquipmentConfig::from_typed(
+            class.to_string(),
+            class.to_string(),
+            crate::HeatPumpCoolerConfig {
+                common,
+                ..Default::default()
+            },
+        )
+        .expect("cooler config builds")
+    }
+
+    /// Every heat-pump cooler delivers its inner unit's init warnings through
+    /// `Equipment::drain_warnings`, and drains them exactly once.
+    #[test]
+    fn heat_pump_coolers_drain_warnings_once() {
+        let env = cooling_env(21.0, 10.0);
+        let mut coolers: Vec<(&str, Box<dyn Equipment>)> = vec![
+            (
+                "ASHP Cooler",
+                Box::new(HpCooler::ashp_cooler(warning_curve_config("ASHP Cooler"))),
+            ),
+            (
+                "GSHP Cooler",
+                Box::new(GshpCooler::new(warning_curve_config("GSHP Cooler"))),
+            ),
+            (
+                "WSHP Cooler",
+                Box::new(WshpCooler::new(warning_curve_config("WSHP Cooler"))),
+            ),
+        ];
+        for (class, cooler) in coolers.iter_mut() {
+            let cfg = warning_curve_config(class);
+            cooler.init(&cfg, &env).expect("cooler init");
+            let mut first = Vec::new();
+            cooler.drain_warnings(&mut first);
+            assert!(
+                !first.is_empty(),
+                "{class} must deliver its init warnings, got none"
+            );
+            let mut second = Vec::new();
+            cooler.drain_warnings(&mut second);
+            assert!(second.is_empty(), "{class} must drain its warnings once");
+        }
     }
 }

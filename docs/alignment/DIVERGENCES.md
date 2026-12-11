@@ -1938,3 +1938,60 @@ the references' differing scopes.
   (`explicit_plf_cd_overrides_the_derived_coefficient`),
   `crates/hares-input/tests/hvac_csv_tests.rs`
   (`native_cspf_rows_load_and_resolve_without_crossing_kinds`).
+
+## D-039: The `Room AC.csv` `Single_1` flow-fraction EIR correction is excluded from the 1-speed path
+
+- **Quantity:** whether a one-speed `Room AC` carries the shipped
+  `Room AC.csv` `Single_1` `eir_ff` flow-fraction correction, whose value at
+  flow fraction 1.0 is `1.1549`.
+- **Reference behavior:** none. OCHRE's room air conditioner model does not
+  read a flow-fraction EIR multiplier for a single-speed unit, so no parity
+  contract constrains this correction.
+- **HARES behavior (since this change):** the composition-time resolver's
+  narrow single-speed path loads the `Single_1` `capacity_ft` and `eir_ft`
+  polynomials only for a one-speed `Air Conditioner` and `Room AC`. It does
+  not load `capacity_ff`, `eir_ff`, `plf_fplr`, or bounds for those units, so
+  the legacy one-speed model is preserved. Loading the row's `eir_ff` would
+  raise the unit's EIR by about 15.5% at rated flow, a change no reference
+  model makes.
+- **Justification:** class (b). The CSV's `eir_ff` column is a test-derived
+  correction for a different modelling convention; the legacy HARES
+  single-speed path never applied it, and applying it now would silently
+  move every one-speed room air conditioner. The typed curve schema still
+  accepts a caller-declared `eir_ff` when one is genuinely wanted.
+- **Measured impact:** a one-speed `Room AC` resolves the same temperature
+  curve pair as before, with no flow-fraction EIR multiplier, so its
+  evaluated EIR is unchanged. The shipped CSV is unmodified.
+- **Pinning tests:** `crates/hares-input/tests/dx_resolve.rs`
+  (`room_ac_single_speed_emits_temperature_only_curves`),
+  `crates/hares-input/tests/hpxml_parity.rs` (the 40-variant resolver audit,
+  which asserts exactly one expected `eir_ff` normalization warning when the
+  full `Room AC.csv` row is loaded directly), and the `MSHP_COOLING_DEFAULT_STAGE_RATIOS`
+  fallback tests.
+
+## D-040: A one-speed `ASHP Cooler` keeps its built-in curve pair, not the `Single_1` CSV row
+
+- **Quantity:** the temperature curves a one-speed air-to-air heat-pump
+  cooler evaluates through: the built-in `default_cooling_curve_pair(false)`
+  pair, or the shipped `ASHP Cooler.csv` `Single_1` row.
+- **Reference behavior:** none. The reference model resolves its one-speed
+  heat-pump cooler curves from its own table; there is no OCHRE row to match
+  bit-for-bit.
+- **HARES behavior (since this change):** the narrow single-speed typed-curve
+  loading applies to a one-speed `Air Conditioner` and `Room AC` only. A
+  one-speed `ASHP Cooler` stays on `default_cooling_curve_pair(false)`, so its
+  evaluated capacity and EIR are exactly the values every `frame_golden`
+  manifest was baselined against. A one-speed mini-split cooler (`MSHP
+  Cooler`) does borrow the `ASHP Cooler` `Single_1` family, because the
+  mini-split path already selected that family before this change.
+- **Justification:** class (b). The built-in pair is the continuity anchor
+  for the golden corpus; routing a one-speed `ASHP Cooler` through the CSV row
+  would re-baseline all 12 manifests for no physical improvement. The
+  mini-split borrower is a distinct equipment class whose pre-existing
+  fallback selection is preserved.
+- **Measured impact:** none on the parity corpus: all 12 `frame_golden`
+  manifests remain bit-identical under the default features and under
+  `-F dst`, and `DefaultsDigest` is unchanged.
+- **Pinning tests:** `frame_golden compare-all` (default and `-F dst`),
+  `crates/hares-input/tests/dx_resolve.rs` (the one-speed `ASHP Cooler`
+  resolution case), and `crates/hares-input/tests/hpxml_parity.rs`.

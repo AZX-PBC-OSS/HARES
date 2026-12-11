@@ -1616,6 +1616,198 @@ mod tests {
         );
     }
 
+    /// A custom-curve DX spec resolved up front and its autosized twin must
+    /// agree bit for bit on every capacity-independent field: the curves and
+    /// their bounds, the stage ratios, EIRs, SHRs, the control mode and the
+    /// cycling coefficient. Only the absolute capacities may differ, because
+    /// autosizing is what fills them.
+    #[test]
+    fn autosize_rebuild_preserves_custom_curves_and_stage_data_bitwise() {
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+
+        // The shared, capacity-independent declarations: a two-speed custom
+        // curve set with declared temperature bounds and a SEER rating.
+        let custom_curves = json!({
+            "stages": [{
+                "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }],
+            "bounds": {
+                "x1_min_c": 10.0, "x1_max_c": 30.0,
+                "x2_min_c": 20.0, "x2_max_c": 50.0
+            }
+        });
+        let shared = |params: &mut Map<String, Value>| {
+            params.insert("efficiency_seer".to_string(), json!(16.0));
+            params.insert("number_of_speeds".to_string(), json!(2));
+            params.insert("speed_control_mode".to_string(), json!("two_speed"));
+            params.insert("plf_cd".to_string(), json!(0.2));
+            params.insert("curves".to_string(), custom_curves.clone());
+            params.insert("biquadratic_x1_min".to_string(), json!(11.0));
+            params.insert("biquadratic_x1_max".to_string(), json!(29.0));
+        };
+        let spec = |params: Map<String, Value>| EquipmentSpec {
+            name: "Air Conditioner".to_string(),
+            instance_name: Some("Air Conditioner".to_string()),
+            fuel_type: hares_types::FuelType::Electric,
+            parameters: params,
+            zip_params: None,
+            typed_overrides: serde_json::Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        };
+
+        // The declared twin: an up-front resolve with a stated capacity.
+        let mut declared_params = Map::new();
+        declared_params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        shared(&mut declared_params);
+        let mut declared_spec = spec(declared_params);
+        hares_input::resolve_dx_spec_with_defaults(&mut declared_spec, &defaults, &mut Vec::new())
+            .expect("the declared twin resolves");
+        let declared_cfg: hares_equipment::CentralAirConditionerConfig = declared_spec
+            .typed_config
+            .as_ref()
+            .expect("the declared twin carries a typed config")
+            .typed()
+            .expect("the typed config deserializes");
+
+        // The autosized twin: the same declarations with the capacity
+        // deferred.
+        let mut auto_params = Map::new();
+        auto_params.insert("autosize_cooling".to_string(), json!(true));
+        shared(&mut auto_params);
+        let mut auto_spec = spec(auto_params);
+        hares_input::resolve_dx_spec_with_defaults(&mut auto_spec, &defaults, &mut Vec::new())
+            .expect("the autosized twin resolves its rating-independent fields");
+        assert!(
+            auto_spec.typed_config.is_none(),
+            "an autosized spec leaves its typed config for the post-autosize rebuild"
+        );
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        let mut specs = vec![auto_spec];
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the autosized twin sizes");
+        let auto_spec = &specs[0];
+        assert!(
+            auto_spec.parameters.get("autosize_cooling").is_none(),
+            "autosizing consumes the deferral flag"
+        );
+        let auto_cfg: hares_equipment::CentralAirConditionerConfig = auto_spec
+            .typed_config
+            .as_ref()
+            .expect("the autosize rebuild produces a typed config")
+            .typed()
+            .expect("the typed config deserializes");
+
+        // The stage ratios live in the parameter bag, not the typed config:
+        // compare them bit for bit, then the typed fields with the absolute
+        // capacities removed.
+        for stage in 0..2 {
+            let key = format!("cooling_capacity_ratio_stage_{stage}");
+            let declared = declared_spec
+                .parameters
+                .get(&key)
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("the declared twin carries {key}"));
+            let autosized = auto_spec
+                .parameters
+                .get(&key)
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("the autosized twin carries {key}"));
+            assert_eq!(
+                declared.to_bits(),
+                autosized.to_bits(),
+                "stage {stage} capacity ratio must be bit-identical"
+            );
+        }
+        assert_eq!(declared_cfg.plf_cd, Some(0.2));
+        assert_eq!(auto_cfg.plf_cd, Some(0.2));
+        let comparable = |cfg: &hares_equipment::CentralAirConditionerConfig| {
+            let mut value = serde_json::to_value(cfg).expect("the config serializes");
+            let object = value
+                .as_object_mut()
+                .expect("the config serializes to an object");
+            object.remove("capacity_w");
+            object.remove("stage_capacities_w");
+            value
+        };
+        assert_eq!(
+            serde_json::to_string(&comparable(&declared_cfg)).expect("serializes"),
+            serde_json::to_string(&comparable(&auto_cfg)).expect("serializes"),
+            "every capacity-independent typed field (curves, bounds, stage EIRs, \
+             SHRs, speed control mode, plf_cd) must be bit-identical across the \
+             autosize rebuild"
+        );
+    }
+
+    /// A malformed `curves` payload in an autosize spec must fail the
+    /// post-autosize rebuild loudly, naming the field, rather than silently
+    /// leaving the raw spec (with placeholder capacities) in place.
+    #[test]
+    fn autosize_rebuild_fails_loudly_on_malformed_curves() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+
+        let mut params = Map::new();
+        params.insert("autosize_cooling".to_string(), json!(true));
+        params.insert("efficiency_seer".to_string(), json!(16.0));
+        params.insert("curves".to_string(), json!({"stages": "not an array"}));
+        let spec = EquipmentSpec {
+            name: "Air Conditioner".to_string(),
+            instance_name: None,
+            fuel_type: hares_types::FuelType::Electric,
+            parameters: params,
+            zip_params: None,
+            typed_overrides: serde_json::Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        };
+        let mut specs = vec![spec];
+
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        let err =
+            autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+                .expect_err("a malformed curves payload must fail the autosize rebuild");
+        assert!(
+            err.to_string().contains("curves"),
+            "the failure names the malformed field: {err}"
+        );
+    }
+
     #[test]
     fn autosize_applies_limits_clamp() {
         let env = one_zone_env(20.0, 10.0);

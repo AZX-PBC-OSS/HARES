@@ -143,6 +143,12 @@ pub struct HeatPumpCommonConfig {
     /// 3-element curves. One entry broadcasts across every stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eir_ff_coeffs: Option<String>,
+    /// Typed performance-curve set: temperature, flow-fraction and part-load
+    /// curves plus their declared bounds and rated anchor. Mutually exclusive
+    /// with the legacy coefficient strings above; the init refuses a config
+    /// that declares both. Forwarded to the cooler mappers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curves: Option<super::curve_config::HvacCurveSetConfig>,
     /// Minimum compressor speed as a fraction of rated capacity for mini-split heat
     /// pumps, as declared by the input (HPXML `MinimumCapacity` / HeatingCapacity).
     /// `None` (the serde default) means undeclared: the mini-split heater takes
@@ -290,6 +296,7 @@ impl Default for HeatPumpCommonConfig {
             eir_plr_coefficients: None,
             cap_ff_coeffs: None,
             eir_ff_coeffs: None,
+            curves: None,
             min_compressor_fraction: None,
             eir_part_load_benefit: None,
             er_stages: 1,
@@ -510,7 +517,7 @@ impl EquipmentTypedConfig for HeatPumpHeaterConfig {
 /// pinned by the deserialisation round trip in the module's tests.
 impl hares_types::DescribeFields for HeatPumpHeaterConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::named_field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::named_field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -1092,14 +1099,27 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "curves",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the typed performance-curve set: per-stage temperature, \
+                         flow-fraction and part-load curves with their bounds and \
+                         rated anchor",
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        schemas
     }
 }
 
 /// The heat pump cooler's fields, the common's plus the cooler-only ones.
 impl hares_types::DescribeFields for HeatPumpCoolerConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::named_field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::named_field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -1569,7 +1589,20 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "curves",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the typed performance-curve set: per-stage temperature, \
+                         flow-fraction and part-load curves with their bounds and \
+                         rated anchor",
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        schemas
     }
 }
 
@@ -3140,5 +3173,22 @@ mod tests {
             err.to_string().contains("stage_cooling_eirs"),
             "the error must name the offending table: {err}"
         );
+    }
+
+    /// The DX heat-pump schemas publish `curves` as the object the override
+    /// merge accepts, not the advisory `Number` an `Option`'s null probes as.
+    #[test]
+    fn dx_heat_pump_configs_publish_curves_as_an_object() {
+        use hares_types::{DescribeFields, ValueType};
+        for (class, fields) in [
+            ("HeatPumpHeaterConfig", HeatPumpHeaterConfig::fields()),
+            ("HeatPumpCoolerConfig", HeatPumpCoolerConfig::fields()),
+        ] {
+            let curves = fields
+                .iter()
+                .find(|field| field.name == "curves")
+                .unwrap_or_else(|| panic!("{class}: the schema must publish the curves field"));
+            assert_eq!(curves.value_type, ValueType::Object, "{class}");
+        }
     }
 }

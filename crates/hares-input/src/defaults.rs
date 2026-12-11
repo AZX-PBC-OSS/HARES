@@ -75,6 +75,14 @@ pub struct HvacCurveVariant {
     pub eir_plr: [f64; 3],
     pub ff_bounds: Option<(f64, f64)>,
     pub plf_bounds: Option<(f64, f64)>,
+    /// Whether the source genuinely declared both temperature-bound axes.
+    ///
+    /// A missing temperature-bound row (CSV) or the OCHRE +/-100 Fahrenheit
+    /// sentinel is not a declaration: the loader substitutes a fallback
+    /// Celsius range and marks this `false` so a typed-curve emitter can
+    /// leave the temperature bounds absent and let the equipment's physical
+    /// operating envelope govern instead of pinning the synthetic fallback.
+    pub temperature_bounds_declared: bool,
 }
 
 /// Collection of HVAC biquadratic curve variants for one equipment type.
@@ -1654,14 +1662,14 @@ fn load_hvac_curve_file(
         .variant
         .into_iter()
         .map(|v| {
-            let (twb_min, twb_max, _) = sanitise_sentinel_bounds(
+            let (twb_min, twb_max, twb_sentinel) = sanitise_sentinel_bounds(
                 v.twb_bounds[0],
                 v.twb_bounds[1],
                 FALLBACK_TWB_BOUNDS,
                 "Twb",
                 path,
             );
-            let (tdb_min, tdb_max, _) = sanitise_sentinel_bounds(
+            let (tdb_min, tdb_max, tdb_sentinel) = sanitise_sentinel_bounds(
                 v.tdb_bounds[0],
                 v.tdb_bounds[1],
                 FALLBACK_TDB_BOUNDS,
@@ -1691,6 +1699,7 @@ fn load_hvac_curve_file(
                 eir_plr: v.eir_plr,
                 ff_bounds: None,
                 plf_bounds: None,
+                temperature_bounds_declared: !twb_sentinel && !tdb_sentinel,
             }
         })
         .collect();
@@ -1824,6 +1833,11 @@ fn load_hvac_csv_file(
     let ff_max_row = data.get("max_ff").cloned();
     let plf_min_row = data.get("min_plf").cloned();
     let plf_max_row = data.get("max_plf").cloned();
+    // A temperature-bound axis is only genuinely declared when both of its
+    // rows are present: an absent row falls back to the synthetic Celsius
+    // range, which is not a declaration.
+    let twb_rows_present = data.contains_key("min_Twb") && data.contains_key("max_Twb");
+    let tdb_rows_present = data.contains_key("min_Tdb") && data.contains_key("max_Tdb");
 
     let variants: Vec<HvacCurveVariant> = (0..n_variants)
         .map(|i| {
@@ -1850,9 +1864,9 @@ fn load_hvac_csv_file(
 
             // Sanitise OCHRE ±100 °F sentinel values at the I/O boundary so
             // no Fahrenheit value reaches the internal (Celsius) model.
-            let (twb_min, twb_max, _) =
+            let (twb_min, twb_max, twb_sentinel) =
                 sanitise_sentinel_bounds(twb_min, twb_max, FALLBACK_TWB_BOUNDS, "Twb", path);
-            let (tdb_min, tdb_max, _) =
+            let (tdb_min, tdb_max, tdb_sentinel) =
                 sanitise_sentinel_bounds(tdb_min, tdb_max, FALLBACK_TDB_BOUNDS, "Tdb", path);
 
             HvacCurveVariant {
@@ -1896,6 +1910,10 @@ fn load_hvac_csv_file(
                     (Some(mins), Some(maxs)) => Some((mins[i], maxs[i])),
                     _ => None,
                 },
+                temperature_bounds_declared: twb_rows_present
+                    && tdb_rows_present
+                    && !twb_sentinel
+                    && !tdb_sentinel,
             }
         })
         .collect();
@@ -3773,6 +3791,10 @@ max_plf,1.0\n",
         assert_eq!(v.cap_t.x2_bounds, FALLBACK_TDB_BOUNDS);
         assert_eq!(v.plf_bounds, Some((0.48, 1.0)));
         assert_eq!(v.ff_bounds, None);
+        assert!(
+            !v.temperature_bounds_declared,
+            "absent temperature-bound rows are not a declaration"
+        );
     }
 
     /// Write a minimal single-variant HVAC CSV with the given temperature
@@ -3834,6 +3856,10 @@ max_Tdb,{tdb_max}\n",
         );
         assert_eq!(v.eir_t.x1_bounds, FALLBACK_TWB_BOUNDS);
         assert_eq!(v.eir_t.x2_bounds, FALLBACK_TDB_BOUNDS);
+        assert!(
+            !v.temperature_bounds_declared,
+            "a Fahrenheit sentinel is not a genuine declaration"
+        );
     }
 
     #[test]
@@ -3858,6 +3884,10 @@ max_Tdb,{tdb_max}\n",
         );
         assert_eq!(v.eir_t.x1_bounds, (13.88, 23.88));
         assert_eq!(v.eir_t.x2_bounds, (18.33, 51.66));
+        assert!(
+            v.temperature_bounds_declared,
+            "genuine Celsius temperature bounds are a declaration"
+        );
     }
 
     #[test]
@@ -3882,6 +3912,10 @@ max_Tdb,{tdb_max}\n",
         );
         assert_eq!(v.eir_t.x1_bounds, (-20.0, 30.0));
         assert_eq!(v.eir_t.x2_bounds, (-20.0, 50.0));
+        assert!(
+            v.temperature_bounds_declared,
+            "genuine negative Celsius bounds are a declaration"
+        );
     }
 
     // ── Silent zero-fallback regression tests (T-0395) ──────────────────

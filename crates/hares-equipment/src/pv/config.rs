@@ -779,9 +779,7 @@ impl hares_types::DescribeFields for PvConfig {
         // `Number`; the schema must publish the object the override merge
         // accepts.
         for name in ["shading", "iam", "inverter_model", "bifacial"] {
-            if let Some(schema) = schemas.iter_mut().find(|schema| schema.name == name) {
-                schema.value_type = hares_types::ValueType::Object;
-            }
+            crate::describe_fields::patch_object_field(&mut schemas, name);
         }
         schemas
     }

@@ -190,6 +190,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
         charge_defect_ratio: None,
         min_oat_compressor_cooling_c: None,
         economizer: None,
+        curves: None,
     }
 }
 
@@ -222,6 +223,7 @@ fn sample_room_ac_config() -> RoomAcConfig {
         crankcase_heater_threshold_c: None,
         crankcase_capacity_curve_coeffs: None,
         min_oat_compressor_cooling_c: None,
+        curves: None,
     }
 }
 

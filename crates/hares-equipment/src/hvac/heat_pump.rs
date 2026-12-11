@@ -5,9 +5,11 @@ mod cooler;
 pub mod defrost;
 mod heater;
 mod heater_config;
+mod mini_split;
 
 pub use cooler::{GshpCooler, HpCooler, WshpCooler};
 pub use heater::{ASHPHeater, GshpHeater, MinisplitHeater, WshpHeater};
+pub use mini_split::mini_split_fallback_capacity_ratios;
 
 use crate::EquipmentRegistry;
 

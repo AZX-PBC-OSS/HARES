@@ -1246,6 +1246,12 @@ pub struct Dwelling {
     /// through [`Dwelling::resolved_model`] and returned by
     /// `DwellingBlueprint::validate`.
     resolved: crate::resolved::ResolvedModel,
+    /// The post-autosize stage tables of the DX equipment, keyed by display
+    /// name: the read-only inspection surface [`Dwelling::hvac_stage_table`]
+    /// serves. Derived at assembly from the post-autosize specs, so it
+    /// holds the autosized ladder while leaving `ResolvedModel` and the
+    /// checkpoint schema untouched.
+    hvac_stage_tables: HashMap<String, hares_input::HvacStageTable>,
     equipment: Vec<Box<dyn Equipment>>,
     equipment_id_by_name: HashMap<String, EquipmentId>,
     /// Next never-reused equipment id for `add_equipment` /
@@ -2242,6 +2248,15 @@ fn assemble_from_blueprint_with_seed(
     let inputs = bp.input_records.clone();
 
     let mut equipment_specs = bp.equipment_specs.clone();
+    // The DX equipment's autosize deferral, captured index-aligned before
+    // the autosizing below removes the flags: the built dwelling's stage
+    // tables still report that the capacity was deferred. The specs are
+    // mutated in place from here to construction, never reordered or
+    // resized, so the index alignment holds.
+    let hvac_autosize: Vec<bool> = equipment_specs
+        .iter()
+        .map(hares_input::declares_autosize)
+        .collect();
 
     let clock = SimClock::new(
         local_start,
@@ -2785,10 +2800,20 @@ fn assemble_from_blueprint_with_seed(
         &bp.inputs.hpxml.record().display(),
     )?;
 
+    debug_assert_eq!(
+        equipment_specs.len(),
+        hvac_autosize.len(),
+        "the autosize flags are index-aligned with the specs"
+    );
     let registry = EquipmentRegistry::new();
     let mut equipment: Vec<Box<dyn Equipment>> = Vec::new();
     let mut equipment_by_rng_stream: HashMap<u64, (String, &str)> = HashMap::new();
-    for (spec, rng_identity) in equipment_specs.iter().zip(&rng_identities) {
+    let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
+    for ((spec, rng_identity), &autosize) in equipment_specs
+        .iter()
+        .zip(&rng_identities)
+        .zip(&hvac_autosize)
+    {
         if HANDLED_OUTSIDE_REGISTRY.contains(&spec.name.as_str()) {
             continue;
         }
@@ -2799,6 +2824,14 @@ fn assemble_from_blueprint_with_seed(
         // constructor and `init` both read, so every constructor-time
         // decision sees the same config the step's flows follow.
         let mut merged_cfg = merged_equipment_config(spec, &override_root)?;
+        if let Some(table) = hares_input::HvacStageTable::from_spec_and_effective_config(
+            spec,
+            &merged_cfg,
+            autosize,
+        )? {
+            let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+            hvac_stage_tables.insert(display.to_string(), table);
+        }
         // The dwelling identity the schedule-source key derivations key
         // on: the config-stable building id, attached before the
         // constructor and init both read the config, so every conversion
@@ -3076,6 +3109,7 @@ fn assemble_from_blueprint_with_seed(
         bldg_id: config.bldg_id,
         blueprint: Arc::clone(bp),
         resolved,
+        hvac_stage_tables,
         failed: false,
         restored_from_checkpoint: false,
         // The site's standard-time offset, resolved with the site location
@@ -3796,6 +3830,24 @@ impl Dwelling {
     #[must_use]
     pub fn equipment(&self) -> &[Box<dyn Equipment>] {
         &self.equipment
+    }
+
+    /// The post-autosize stage table of the DX equipment named `name`, or
+    /// `None` when no such equipment exists, it is not a DX unit the
+    /// composition-time resolver owns, or it was replaced via
+    /// [`Self::replace_equipment`] or added at runtime without a
+    /// composition-resolved spec.
+    ///
+    /// `name` matches the equipment's display name (its instance name when
+    /// set, its canonical name otherwise). The table is derived from the
+    /// post-autosize specs with dwelling-level overrides applied at assembly,
+    /// so an autosized or overridden unit reports its effective curves and
+    /// capacity ladder while still flagging that capacity was deferred when
+    /// autosized. The result is independent of [`Self::resolved_model`],
+    /// which is left untouched.
+    #[must_use]
+    pub fn hvac_stage_table(&self, name: &str) -> Option<hares_input::HvacStageTable> {
+        self.hvac_stage_tables.get(name).cloned()
     }
 
     /// The dwelling's aggregate real-power voltage response, without

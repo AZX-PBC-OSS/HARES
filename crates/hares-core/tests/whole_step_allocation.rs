@@ -60,6 +60,16 @@
 //!   (7 allocations, named in the test below; with zero curve-index
 //!   clamps because the resolved per-stage curves keep the clamp from
 //!   firing);
+//! - the active-PV-optics windows (the cz6b parity dwelling with
+//!   Martin-Ruiz IAM, a Sandia part-load inverter, an export cap, and
+//!   either `OppositeSurface` or `GroundViewFactor` bifacial rear
+//!   irradiance, a 96-step warm-in then 96 asserted steps) pin zero
+//!   steady-state allocations;
+//! - the custom-curve June cooling window (the cz5a minisplit with a
+//!   dwelling-level `curves` override carrying four stages and per-stage
+//!   flow-fraction bounds, a 480-step warm-in then 96 asserted steps)
+//!   pins zero steady-state allocations while verifying the overridden
+//!   curves surface on `hvac_stage_table` and alter runtime cooling draw;
 //! - the recording-enabled January window (the cz6b parity dwelling with
 //!   live `Memory` reports covering both identity and gather projections
 //!   inside a single pre-sized chunk) pins zero steady-state allocations
@@ -92,18 +102,18 @@ use std::path::PathBuf;
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
-/// A window's dwelling: the parity fixture's directory at 900 s steps,
-/// with the window's start time (the fixture's own when `None`), the
+/// A window's fixture config: the parity fixture's directory at 900 s
+/// steps, with the window's start time (the fixture's own when `None`), the
 /// settings' battery override (the fixture's own when `None`), optional
 /// reports, and an optional output chunk size override.
-fn window_dwelling_with_reports(
+fn window_config(
     fixture: &str,
     start_time: Option<&str>,
     overrides: Option<serde_json::Value>,
     steps: usize,
     reports: Vec<ReportSpec>,
     output_chunk_size: Option<usize>,
-) -> Dwelling {
+) -> DwellingConfig {
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     root.push("../../tests/fixtures/parity");
     root.push(fixture);
@@ -141,7 +151,7 @@ fn window_dwelling_with_reports(
             .map(|value| serde_json::to_value(value).expect("the fixture overrides must serialize"))
     });
 
-    let config = DwellingConfig {
+    DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
         weather: WeatherInput::Path(root.join("weather.epw")),
@@ -149,9 +159,30 @@ fn window_dwelling_with_reports(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
         settings: DwellingSettings::new(sim_config, overrides, bldg_id, None),
-    };
+    }
+}
 
-    Dwelling::from_config(config).expect("fixture dwelling must load")
+/// A window's dwelling: the parity fixture's directory at 900 s steps,
+/// with the window's start time (the fixture's own when `None`), the
+/// settings' battery override (the fixture's own when `None`), optional
+/// reports, and an optional output chunk size override.
+fn window_dwelling_with_reports(
+    fixture: &str,
+    start_time: Option<&str>,
+    overrides: Option<serde_json::Value>,
+    steps: usize,
+    reports: Vec<ReportSpec>,
+    output_chunk_size: Option<usize>,
+) -> Dwelling {
+    Dwelling::from_config(window_config(
+        fixture,
+        start_time,
+        overrides,
+        steps,
+        reports,
+        output_chunk_size,
+    ))
+    .expect("fixture dwelling must load")
 }
 
 /// A window's dwelling with no reports configured (in-memory state only).
@@ -407,6 +438,150 @@ fn the_active_ground_view_factor_optics_step_allocates_nothing_in_steady_state()
         "bifaciality_factor": 0.75,
         "ground_clearance_m": 1.0
     }));
+}
+
+/// The cz5a minisplit fixture's June window with the cooler's curve set
+/// overridden by a custom multi-stage set carrying per-stage flow-fraction
+/// bounds, so the step loop exercises the custom per-stage curves.
+fn custom_curve_cooling_dwelling() -> Dwelling {
+    let overrides = serde_json::json!({
+        "MSHP Cooler": {
+            "curves": {
+                "stages": [
+                    {
+                        "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "bounds": {"ff_min": 0.50, "ff_max": 1.50}
+                    },
+                    {
+                        "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "bounds": {"ff_min": 0.55, "ff_max": 1.45}
+                    },
+                    {
+                        "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "bounds": {"ff_min": 0.60, "ff_max": 1.40}
+                    },
+                    {
+                        "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        "bounds": {"ff_min": 0.65, "ff_max": 1.35}
+                    }
+                ]
+            }
+        }
+    });
+    let config = window_config(
+        "cz5a_minisplit_gas_wh",
+        Some("2023-06-01T00:00:00-07:00"),
+        Some(overrides),
+        576,
+        Vec::new(),
+        None,
+    );
+    Dwelling::from_config(config).expect("the custom-curve dwelling builds")
+}
+
+/// The custom-curve cooling window: after a 480-step warm-in that covers the
+/// cooler's first cooling step, 96 steps between two allocation-counter
+/// reads allocate exactly zero. Cooling runs inside the asserted window, and
+/// the four temperature-curve stages cover every runtime stage without a
+/// curve index clamp.
+#[test]
+fn the_custom_multi_stage_curve_steps_allocate_nothing() {
+    let mut dwelling = custom_curve_cooling_dwelling();
+    let table = dwelling
+        .hvac_stage_table("MSHP Cooler")
+        .expect("the overridden minisplit cooler exposes a stage table");
+    let reported_curves = table
+        .curves
+        .expect("dwelling hvac_stage_table reflects the overridden curves");
+    assert_eq!(reported_curves.stages.len(), 4);
+    assert_eq!(
+        reported_curves.stages[0].capacity_ft,
+        Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        reported_curves.stages[0]
+            .bounds
+            .as_ref()
+            .and_then(|b| b.ff_min),
+        Some(0.50),
+        "stage 0 flow bound must reflect the dwelling-level override"
+    );
+    assert_eq!(
+        reported_curves.stages[3]
+            .bounds
+            .as_ref()
+            .and_then(|b| b.ff_max),
+        Some(1.35),
+        "stage 3 flow bound must reflect the dwelling-level override"
+    );
+
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 480, "warm-in");
+
+    let ran = dwelling.equipment().iter().any(|eq| {
+        eq.descriptor().name == "MSHP Cooler"
+            && eq
+                .telemetry()
+                .contains_key(hares_types::telemetry_keys::SHR)
+    });
+    assert!(
+        ran,
+        "the custom-curve cooler must have cooled during the warm-in; otherwise \
+         the asserted window never exercises its per-stage curves"
+    );
+
+    let clamps_before = dwelling.health().curve_index_clamps;
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let mut cooling_steps = 0;
+    let mut custom_net_electric_w = 0.0;
+    for step in 0..96 {
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("asserted step {step} must succeed: {err:?}"));
+        cooling_steps += usize::from(step_result.hvac_cooling_w > 0.0);
+        custom_net_electric_w += step_result.net_electric_power_w;
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert!(
+        cooling_steps > 0,
+        "the asserted window must execute the custom cooler's stage curves"
+    );
+    assert_eq!(
+        dwelling.health().curve_index_clamps - clamps_before,
+        0,
+        "the four temperature-curve stages must cover every runtime stage"
+    );
+    assert_eq!(
+        after - before,
+        0,
+        "the custom multi-stage curve steps allocated {} times over the 96 \
+         steps after the warm-in; the per-stage curves and their bounds must \
+         stay allocation-free in the step loop",
+        after - before,
+    );
+
+    // Confirm the override materially reached runtime rather than silently
+    // running shipped curves: step the same window without the override and
+    // verify the summed electrical draw diverges.
+    let mut baseline = june_gas_water_heater_dwelling();
+    let mut baseline_result = StepResult::default();
+    step_n(&mut baseline, &mut baseline_result, 480, "baseline warm-in");
+    let mut baseline_net_electric_w = 0.0;
+    for step in 0..96 {
+        baseline
+            .step_into(&mut baseline_result)
+            .unwrap_or_else(|err| panic!("baseline step {step} must succeed: {err:?}"));
+        baseline_net_electric_w += baseline_result.net_electric_power_w;
+    }
+    assert!(
+        (custom_net_electric_w - baseline_net_electric_w).abs() > 1_000.0,
+        "custom curves must change runtime electrical draw relative to shipped curves \
+         (custom={custom_net_electric_w}, baseline={baseline_net_electric_w})"
+    );
 }
 
 /// Recording-enabled steady-state allocation witness: configures real `Memory`

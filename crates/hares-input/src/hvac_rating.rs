@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use hares_physics::hvac_ratings::{
     iso16358_fsd_cspf_to_eer_35, park_2020_ductless_vsd_cspf_to_seer_ip,
 };
+use serde::{Deserialize, Serialize};
 
 /// Tolerance within which a requested rating counts as an exact anchor hit.
 ///
@@ -62,7 +63,12 @@ pub const CEER_TO_EER_FACTOR: f64 = 1.01;
 ///
 /// The variants are explicit so a new seasonal metric extends the enum with
 /// compiler-enforced exhaustiveness rather than a stringly-typed fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// The serde spelling is `SCREAMING_SNAKE_CASE`, so the wire form is the
+/// canonical uppercase metric name (`"SEER2"`, `"KW_PER_TON"`, `"CSPF"`)
+/// rather than the display label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum HvacRatingKind {
     Seer,
     Seer2,
@@ -197,7 +203,8 @@ impl HvacRatingKind {
 }
 
 /// A metric paired with its value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HvacRating {
     pub kind: HvacRatingKind,
     pub value: f64,
@@ -546,6 +553,55 @@ mod tests {
             assert_eq!(HvacRatingKind::from_label(kind.as_str()), Some(kind));
             assert_eq!(HvacRatingKind::from_label(kind.unit_label()), Some(kind));
         }
+    }
+
+    /// Every metric serializes to its canonical uppercase wire name and
+    /// deserializes back to the same variant, and a rating round-trips as
+    /// `{ "kind", "value" }`.
+    #[test]
+    fn rating_kind_and_rating_round_trip_through_serde() {
+        for kind in HvacRatingKind::ALL {
+            let encoded = serde_json::to_value(kind).expect("kind serializes");
+            let decoded: HvacRatingKind =
+                serde_json::from_value(encoded).expect("kind deserializes");
+            assert_eq!(decoded, kind);
+        }
+        assert_eq!(
+            serde_json::to_value(HvacRatingKind::KwPerTon).expect("kind serializes"),
+            serde_json::json!("KW_PER_TON")
+        );
+        assert_eq!(
+            serde_json::to_value(HvacRatingKind::Cspf).expect("kind serializes"),
+            serde_json::json!("CSPF")
+        );
+        assert_eq!(
+            serde_json::to_value(HvacRatingKind::Seer2).expect("kind serializes"),
+            serde_json::json!("SEER2")
+        );
+        let rating = HvacRating::new(HvacRatingKind::KwPerTon, 0.5);
+        let encoded = serde_json::to_value(rating).expect("rating serializes");
+        assert_eq!(
+            encoded,
+            serde_json::json!({"kind": "KW_PER_TON", "value": 0.5})
+        );
+        let decoded: HvacRating = serde_json::from_value(encoded).expect("rating deserializes");
+        assert_eq!(decoded, rating);
+    }
+
+    /// Unknown fields in a serialized `HvacRating` are rejected rather than
+    /// silently dropped.
+    #[test]
+    fn rating_rejects_unknown_fields() {
+        let err = serde_json::from_value::<HvacRating>(serde_json::json!({
+            "kind": "SEER",
+            "value": 16.0,
+            "bogus": true,
+        }))
+        .expect_err("unknown rating field must be rejected");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

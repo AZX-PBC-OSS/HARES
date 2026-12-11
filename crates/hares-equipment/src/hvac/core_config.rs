@@ -140,7 +140,12 @@ pub struct DuctConfig {
     pub duct_zone_type: Option<String>,
 }
 
-fn typed_value<'a>(config: &'a EquipmentConfig, key: &str) -> Option<&'a serde_json::Value> {
+/// Read a typed JSON field value, or `None` for a raw payload or an absent
+/// key. Shared by the curve-set loader and the numeric/text extractors.
+pub(super) fn typed_value<'a>(
+    config: &'a EquipmentConfig,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
     match &config.payload {
         ConfigPayload::Typed { data, .. } => data
             .get(key)
@@ -234,7 +239,9 @@ pub(super) fn configured_curve_stage_count(
         HvacEquipmentType::MiniSplitHeat | HvacEquipmentType::MiniSplitCool
     ) || typed_value(config, "is_mini_split")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || typed_value(config, "system_type").and_then(serde_json::Value::as_str)
+            == Some("mini-split");
     if is_mini_split {
         // A mini-split defaults to four stages, but an explicit one- or
         // two-stage declaration keeps its declared count so the curve count
@@ -250,6 +257,16 @@ pub(super) fn configured_curve_stage_count(
         } else {
             explicit_len.or(declared).unwrap_or(4)
         }
+    } else if explicit_len.is_none()
+        && !equipment_type.is_heating()
+        && matches!(&config.payload, ConfigPayload::Typed { .. })
+        && matches!(config.ochre_class.as_str(), "Air Conditioner" | "Room AC")
+    {
+        // CoolingCore's typed air-conditioner path uses one scalar capacity
+        // when no stage table is present, irrespective of a contradictory
+        // legacy number_of_speeds declaration. Raw custom HVAC retains its
+        // declared fallback count.
+        1
     } else {
         explicit_len.unwrap_or(fallback)
     }
@@ -292,15 +309,28 @@ pub(super) fn build_setpoint_source(
     extract_schedule_source(config, &source_key)
 }
 
+/// Read a bounds pair from `min_key`/`max_key`, falling back to `default`
+/// per endpoint.
+///
+/// The resolved interval is validated fail-closed: `f64::clamp(lo, hi)`
+/// panics on an inverted or `NaN` bound, so a non-finite endpoint or a
+/// `lo > hi` pair is an equipment error naming both keys rather than a
+/// runtime panic.
 pub(super) fn load_bounds_pair(
     config: &EquipmentConfig,
     min_key: &str,
     max_key: &str,
     default: (f64, f64),
-) -> (f64, f64) {
+) -> crate::Result<(f64, f64)> {
     let lo = extract_numeric(config, min_key).unwrap_or(default.0);
     let hi = extract_numeric(config, max_key).unwrap_or(default.1);
-    (lo, hi)
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return Err(HaresError::Equipment(format!(
+            "{min_key} ({lo}) and {max_key} ({hi}) must be finite with \
+             {min_key} <= {max_key}"
+        )));
+    }
+    Ok((lo, hi))
 }
 
 /// Fail-closed validation of an optional load fraction.
@@ -924,5 +954,36 @@ mod tests {
         let raw = raw_config("biquadratic_coeffs", "raw text");
         assert_eq!(curve_text(&raw, "biquadratic_coeffs"), Some("raw text"));
         assert_eq!(curve_text(&typed, "absent"), None);
+    }
+
+    /// A bounds pair with an inverted or non-finite endpoint is refused rather
+    /// than reaching `f64::clamp`, which panics on such input.
+    #[test]
+    fn load_bounds_pair_rejects_inverted_and_non_finite_bounds() {
+        let cases = [
+            ("inverted", 30.0, 10.0),
+            ("nan lo", f64::NAN, 10.0),
+            ("nan hi", 10.0, f64::NAN),
+            ("infinite hi", 10.0, f64::INFINITY),
+        ];
+        for (label, lo, hi) in cases {
+            let mut cfg = EquipmentConfig::default();
+            cfg.test_extras_mut().insert("lo".to_string(), lo.into());
+            cfg.test_extras_mut().insert("hi".to_string(), hi.into());
+            let err = load_bounds_pair(&cfg, "lo", "hi", (0.0, 1.0))
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                err.to_string().contains("lo") && err.to_string().contains("hi"),
+                "{label}: the error names both keys; got {err}"
+            );
+        }
+    }
+
+    /// Absent endpoints fall back to the default pair.
+    #[test]
+    fn load_bounds_pair_defaults_absent_endpoints() {
+        let cfg = typed_config(serde_json::json!({}));
+        let bounds = load_bounds_pair(&cfg, "lo", "hi", (-5.0, 5.0)).expect("defaults are valid");
+        assert_eq!(bounds, (-5.0, 5.0));
     }
 }

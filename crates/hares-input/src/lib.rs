@@ -5,6 +5,7 @@
 pub mod config;
 pub mod defaults;
 pub mod draw_profile;
+pub mod dx_stage_table;
 pub mod envelope_lut;
 pub mod envelope_scales;
 pub mod epw;
@@ -48,6 +49,7 @@ pub use draw_profile::{
     combined_daily_hot_water_l, distribution_daily_hot_water_l, fixture_daily_hot_water_l,
     normalize_draw_profile,
 };
+pub use dx_stage_table::{HvacStageTable, declares_autosize};
 pub use envelope_lut::{
     EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupResult, EnvelopeLutError,
     EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy, LutRowRef,
@@ -73,6 +75,7 @@ pub use forcing::{
 pub use hares_physics::constants::CELSIUS_TO_KELVIN as KELVIN_OFFSET_C;
 pub use hares_physics::constants::STEFAN_BOLTZMANN;
 pub use hpxml::building::check_foundation_zone_invariant;
+pub use hpxml::resolve_hvac::resolve_dx_spec_with_defaults;
 pub use hpxml::{
     Building, EquipmentSpec, HpxmlDataPatches, ValidationReport, parse_hpxml,
     parse_iecc_climate_zone, resolve_equipment,

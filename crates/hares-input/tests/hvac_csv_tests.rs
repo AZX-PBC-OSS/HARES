@@ -59,6 +59,50 @@ fn csv_cap_t_coefficients_match_known_values() {
     );
 }
 
+/// The shipped `Single_1` capacity and EIR rows for `Air Conditioner` and
+/// `Room AC` are bit-identical to the equipment layer's zero-I/O fallback
+/// curve pairs, so the narrow single-speed typed emission preserves the
+/// fallback's output exactly.
+#[test]
+fn single_speed_csv_rows_match_the_equipment_fallback_curves() {
+    // The fallback constants in `hares-equipment/src/hvac/ac_config.rs`.
+    const AC_CAPACITY: [f64; 6] = [1.5509, -0.07505, 0.0031, 0.0024, -0.00005, -0.00043];
+    const AC_EIR: [f64; 6] = [-0.30428, 0.11805, -0.00342, -0.00626, 0.0007, -0.00047];
+    const ROOM_AC_CAPACITY: [f64; 6] =
+        [0.6405, 0.01568, 0.0004531, 0.001615, -0.0001825, 0.00006614];
+    const ROOM_AC_EIR: [f64; 6] = [2.287, -0.1732, 0.004745, 0.01662, 0.000484, -0.001306];
+
+    let store = DefaultsStore::load(&defaults_dir()).expect("load defaults");
+    for (equipment, capacity, eir) in [
+        ("Air Conditioner", AC_CAPACITY, AC_EIR),
+        ("Room AC", ROOM_AC_CAPACITY, ROOM_AC_EIR),
+    ] {
+        let curves = store
+            .hvac_cooling_curves(equipment)
+            .unwrap_or_else(|| panic!("{equipment} cooling curves"));
+        let single = curves
+            .variants
+            .iter()
+            .find(|variant| variant.name == "Single_1")
+            .unwrap_or_else(|| panic!("{equipment} Single_1 variant"));
+        for (index, (csv, fallback)) in single.cap_t.coeffs.iter().zip(capacity.iter()).enumerate()
+        {
+            assert_eq!(
+                csv.to_bits(),
+                fallback.to_bits(),
+                "{equipment} Single_1 capacity coefficient {index} must be bit-identical"
+            );
+        }
+        for (index, (csv, fallback)) in single.eir_t.coeffs.iter().zip(eir.iter()).enumerate() {
+            assert_eq!(
+                csv.to_bits(),
+                fallback.to_bits(),
+                "{equipment} Single_1 EIR coefficient {index} must be bit-identical"
+            );
+        }
+    }
+}
+
 #[test]
 fn csv_temperature_bounds_parsed() {
     let store = DefaultsStore::load(&defaults_dir()).expect("load defaults");

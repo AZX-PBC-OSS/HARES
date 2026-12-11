@@ -51,7 +51,7 @@ use super::coil_physics::{
     effective_shr_with_latent_degradation,
 };
 use super::default_curves::BiquadraticCurveSource;
-use super::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS;
+use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
 use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
@@ -920,19 +920,16 @@ impl CoolingCore {
             self.hvac.config.cooling_capacities_w = if let Some(stages) = &cfg.stage_capacities_w {
                 stages.clone()
             } else if cfg.system_type.as_deref() == Some("mini-split") {
-                // Mirror `HeatPumpHeaterCore::init`: a mini-split whose rating
-                // kind has no stage-table match builds its cooling fallback
-                // ladder from the shipped `MSHP Cooler` ratios according to
-                // its declared speed-control mode.
-                let ratios = MSHP_COOLING_DEFAULT_STAGE_RATIOS;
-                match cfg.cooling_speed_control_mode().declared_stage_count() {
-                    Some(1) => vec![cfg.capacity_w],
-                    Some(2) => vec![
-                        cfg.capacity_w * ratios[0],
-                        cfg.capacity_w * ratios[ratios.len() - 1],
-                    ],
-                    _ => ratios.map(|ratio| cfg.capacity_w * ratio).to_vec(),
-                }
+                // A mini-split whose rating kind has no stage-table match
+                // builds its cooling fallback ladder from the shipped
+                // `MSHP Cooler` ratios according to its declared speed-control
+                // mode, the same shared ladder the inspection surface reads.
+                let ratios = mini_split_fallback_capacity_ratios(
+                    false,
+                    cfg.cooling_speed_control_mode().declared_stage_count(),
+                    None,
+                );
+                ratios.iter().map(|ratio| cfg.capacity_w * ratio).collect()
             } else {
                 vec![cfg.capacity_w]
             };
@@ -2750,6 +2747,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         },
     )
     .unwrap()
@@ -2862,6 +2860,7 @@ mod tests {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap()
@@ -3297,6 +3296,7 @@ mod tests {
             crankcase_capacity_curve_coeffs: None,
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
+            curves: None,
         }
     }
 
@@ -5769,6 +5769,7 @@ mod tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -6350,6 +6351,7 @@ mod tests {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -6918,6 +6920,7 @@ mod tests {
                 eir_ff_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap()
@@ -7035,6 +7038,7 @@ mod tests {
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -7326,6 +7330,7 @@ mod tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: Some(min_oat_cooling_c),
             economizer: None,
+            curves: None,
         };
         let cfg =
             EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), inner_cfg)
@@ -8336,6 +8341,7 @@ mod dr_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -8955,6 +8961,7 @@ mod crankcase_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9061,6 +9068,7 @@ mod crankcase_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9542,6 +9550,7 @@ mod ideal_capacity_tests {
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9612,6 +9621,7 @@ mod ideal_capacity_tests {
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9683,6 +9693,7 @@ mod ideal_capacity_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9719,6 +9730,7 @@ mod ideal_capacity_tests {
                 plf_max: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9911,6 +9923,7 @@ mod defaults_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -9935,6 +9948,59 @@ mod defaults_tests {
                 data,
             },
         )
+    }
+
+    /// Typed stage declarations use the capacity ladder the cooler actually
+    /// initializes, not a contradictory declared speed count.
+    #[test]
+    fn typed_stage_bounds_match_the_initialized_cooling_ladder() {
+        let stage_bounds = || serde_json::json!({"bounds": {"ff_min": 0.6, "ff_max": 1.2}});
+        let mismatched = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 0.25,
+            "number_of_speeds": 2,
+            "curves": {"stages": [stage_bounds(), stage_bounds()]}
+        }));
+        let mut eq = AirConditioner::new(mismatched.clone());
+        let err = eq
+            .init(&mismatched, &make_env(28.0))
+            .expect_err("two curve stages cannot describe the single initialized capacity stage");
+        assert!(err.to_string().contains("curves.stages"), "{err}");
+
+        let broadcast = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 0.25,
+            "number_of_speeds": 2,
+            "curves": {"stages": [stage_bounds()]}
+        }));
+        let mut eq = AirConditioner::new(broadcast.clone());
+        eq.init(&broadcast, &make_env(28.0))
+            .expect("one curve stage still broadcasts to the initialized ladder");
+    }
+
+    /// A central-AC mini-split builds four fallback capacities even when its
+    /// legacy `number_of_speeds` field stays at one; typed stages follow that
+    /// effective ladder.
+    #[test]
+    fn typed_stage_bounds_follow_central_ac_mini_split_expansion() {
+        let stage = || serde_json::json!({"bounds": {"ff_min": 0.6, "ff_max": 1.2}});
+        let cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 0.25,
+            "system_type": "mini-split",
+            "curves": {"stages": [stage(), stage(), stage(), stage()]}
+        }));
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &make_env(28.0))
+            .expect("four typed stages match the four fallback capacities");
+        assert_eq!(eq.core.hvac.config.cooling_capacities_w.len(), 4);
+        assert_eq!(
+            eq.core.hvac.config.stage_ff_bounds.as_ref().map(Vec::len),
+            Some(4)
+        );
     }
 
     /// An explicit typed `User` curve pair survives init: the AC path must not
@@ -10132,6 +10198,7 @@ mod defaults_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -10217,6 +10284,7 @@ mod defaults_tests {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -10397,6 +10465,7 @@ mod speed_selection_parity_tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         let mut cfg =
             EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)
@@ -10535,6 +10604,7 @@ mod speed_selection_parity_tests {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -10584,6 +10654,7 @@ mod speed_selection_parity_tests {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -10636,6 +10707,7 @@ mod speed_selection_parity_tests {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -10687,6 +10759,7 @@ mod speed_selection_parity_tests {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         )
         .unwrap();
@@ -10766,6 +10839,7 @@ mod speed_selection_parity_tests {
             charge_defect_ratio: None,
             min_oat_compressor_cooling_c: None,
             economizer: None,
+            curves: None,
         };
         let mut cfg =
             EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)

@@ -742,6 +742,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 charge_defect_ratio: None,
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
+                curves: None,
             },
         ),
         "Room AC" => typed_alias_config(
@@ -770,6 +771,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
+                curves: None,
             },
         ),
         "Dehumidifier" => typed_alias_config(

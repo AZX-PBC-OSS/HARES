@@ -17,10 +17,12 @@ use crate::py_dwelling::{
 use crate::py_enums::PyEndUse;
 use crate::py_hvac::{
     PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
-    PyElectricFurnace, PyGasBoiler, PyGasFurnace, PyIdealHVAC, ac_spec_from_py,
-    ashp_cooler_spec_from_py, ashp_heater_spec_from_py, baseboard_spec_from_py,
-    electric_boiler_spec_from_py, electric_furnace_spec_from_py, gas_boiler_spec_from_py,
-    gas_furnace_spec_from_py, ideal_hvac_spec_from_py,
+    PyElectricFurnace, PyGasBoiler, PyGasFurnace, PyIdealHVAC, PyMSHPCooler, PyMSHPHeater,
+    PyRoomAC, ac_spec_from_py, ashp_cooler_spec_from_py, ashp_heater_spec_from_py,
+    baseboard_spec_from_py, electric_boiler_spec_from_py, electric_furnace_spec_from_py,
+    gas_boiler_spec_from_py, gas_furnace_spec_from_py, hvac_stage_table_to_py,
+    ideal_hvac_spec_from_py, mshp_cooler_spec_from_py, mshp_heater_spec_from_py,
+    room_ac_spec_from_py,
 };
 use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedDefaults, PyParsedHpxml, PyParsedSchedule, PyParsedWeather,
@@ -98,6 +100,22 @@ impl PyDwellingBlueprint {
             .as_ref()
             .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
         Ok(bp.equipment_names().into_iter().map(String::from).collect())
+    }
+
+    /// The composition-resolved stage table of the named DX equipment, or
+    /// `None` when no matching DX equipment exists. `stage_capacities_w` is
+    /// `None` while the capacity is deferred to autosizing; the capacity
+    /// ratios, EIRs, SHRs, curves, speed-control mode, PLF coefficient, and
+    /// rating are populated immediately.
+    pub fn hvac_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let bp = self
+            .builder
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
+        match bp.hvac_stage_table(name) {
+            Some(table) => hvac_stage_table_to_py(py, &table),
+            None => Ok(py.None()),
+        }
     }
 
     /// Remove equipment by its instance name.
@@ -299,6 +317,15 @@ impl PyDwellingBlueprintRef {
             defaults: Arc::clone(&self.inner.inputs().defaults),
         }
     }
+
+    /// The frozen blueprint's composition-resolved stage table of the named DX
+    /// equipment, or `None` when no matching DX equipment exists.
+    pub fn hvac_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        match self.inner.hvac_stage_table(name) {
+            Some(table) => hvac_stage_table_to_py(py, &table),
+            None => Ok(py.None()),
+        }
+    }
 }
 
 /// The parsed-input handles' read surface.
@@ -362,11 +389,20 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
     if let Ok(ac) = obj.extract::<PyRef<'_, PyAirConditioner>>() {
         return ac_spec_from_py(&ac);
     }
+    if let Ok(ac) = obj.extract::<PyRef<'_, PyRoomAC>>() {
+        return room_ac_spec_from_py(&ac);
+    }
     if let Ok(hp) = obj.extract::<PyRef<'_, PyASHPHeater>>() {
         return ashp_heater_spec_from_py(&hp);
     }
     if let Ok(hp) = obj.extract::<PyRef<'_, PyASHPCooler>>() {
         return ashp_cooler_spec_from_py(&hp);
+    }
+    if let Ok(hp) = obj.extract::<PyRef<'_, PyMSHPHeater>>() {
+        return mshp_heater_spec_from_py(&hp);
+    }
+    if let Ok(hp) = obj.extract::<PyRef<'_, PyMSHPCooler>>() {
+        return mshp_cooler_spec_from_py(&hp);
     }
     if let Ok(hvac) = obj.extract::<PyRef<'_, PyIdealHVAC>>() {
         return ideal_hvac_spec_from_py(&hvac);

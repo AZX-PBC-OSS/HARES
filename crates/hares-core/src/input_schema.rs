@@ -292,6 +292,84 @@ mod tests {
         }
     }
 
+    /// A valid non-empty nested `curves` override is accepted by the merge
+    /// on every DX config, while an empty curves object and an unknown
+    /// nested key are rejected. The merge is the composition path a TOML or
+    /// JSON override takes, so this pins the nested-object schema the four
+    /// DX configs publish.
+    #[test]
+    fn nested_curves_overrides_are_accepted_and_invalid_ones_rejected() {
+        use serde_json::json;
+        let valid_curves = json!({
+            "stages": [{
+                "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }]
+        });
+        for class in ["Air Conditioner", "Room AC", "ASHP Heater", "ASHP Cooler"] {
+            let spec =
+                sample_spec(class).unwrap_or_else(|| panic!("class '{class}' builds a sample"));
+
+            let accepted = json!({ class: {"curves": valid_curves.clone()} });
+            let merged = crate::dwelling::conversions::merged_equipment_config(&spec, &accepted)
+                .unwrap_or_else(|err| {
+                    panic!("class '{class}': a valid nested curves override is accepted: {err}")
+                });
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &merged.payload else {
+                panic!("class '{class}': the merged config stays typed");
+            };
+            assert_eq!(
+                data.get("curves"),
+                Some(&valid_curves),
+                "class '{class}': the accepted override reaches the merged typed config"
+            );
+
+            let empty = json!({ class: {"curves": {}} });
+            let err = crate::dwelling::conversions::merged_equipment_config(&spec, &empty)
+                .expect_err("an empty curves object is rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains("curves") || message.contains("stages"),
+                "class '{class}': the empty-curves rejection names the field: {message}"
+            );
+
+            let unknown = json!({ class: {"curves": {
+                "stages": [{
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                }],
+                "not_a_curve_key": 1
+            }}});
+            let err = crate::dwelling::conversions::merged_equipment_config(&spec, &unknown)
+                .expect_err("an unknown nested key is rejected");
+            assert!(
+                err.to_string().contains("not_a_curve_key"),
+                "class '{class}': the unknown-key rejection names the key: {err}"
+            );
+        }
+
+        // A TOML override reaches the merge as the same JSON value: the
+        // TOML spelling of the accepted override is accepted too.
+        let toml_override: toml::Value = toml::from_str(
+            "[\"Air Conditioner\".curves]\nstages = [{ capacity_ft = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], eir_ft = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }]\n",
+        )
+        .expect("the TOML override parses");
+        let as_json = serde_json::to_value(toml_override).expect("TOML converts to JSON");
+        let spec = sample_spec("Air Conditioner").expect("the class builds a sample");
+        let merged = crate::dwelling::conversions::merged_equipment_config(&spec, &as_json)
+            .expect("the TOML nested curves override is accepted");
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &merged.payload else {
+            panic!("the TOML-merged config stays typed");
+        };
+        assert_eq!(
+            data.get("curves"),
+            as_json
+                .get("Air Conditioner")
+                .and_then(|config| config.get("curves")),
+            "the TOML override reaches the merged typed config"
+        );
+    }
+
     /// The schema's override classes are the equipment registry's names
     /// plus the reserved `envelope` key.
     #[test]
