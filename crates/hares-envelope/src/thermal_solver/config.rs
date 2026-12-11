@@ -972,12 +972,13 @@ pub struct WindowSolarTotals {
 
 /// Per-timestep envelope component gains (W) for output/diagnostics.
 ///
-/// Values are signed: positive = heat flowing INTO the indoor zone — with two
-/// documented exceptions: `opaque_solar_lwr_w`, `opaque_solar_w`, and
-/// `exterior_lwr_w` are *gross exterior-skin* fluxes (outside-face balance
-/// drivers, OCHRE "Ext. Solar/LWR Gain"), and `interior_lwr_w` is a gross
-/// exchange activity metric. None of those are net zone loads; see their
-/// field docs.
+/// Values are signed: positive = heat flowing INTO the indoor zone, except
+/// for the documented aggregate and gross-flux diagnostics.
+/// `opaque_solar_lwr_w`, `opaque_solar_w`, and `exterior_lwr_w` are gross
+/// exterior-skin fluxes (outside-face balance drivers, OCHRE "Ext. Solar/LWR
+/// Gain"); `interior_lwr_w` is gross exchange activity; `jacket_loss_w` and
+/// `duct_loss_w` include modeled unconditioned zones. None of those are
+/// indoor-only net zone loads; see their field docs.
 /// Populated after each `resolve()` call; read via [`crate::ThermalSolver::component_gains`].
 /// `Clone` is a manual impl: `clone` builds the exhaustive literal and
 /// `clone_from` copies in place (the Vecs' capacities reused), the form
@@ -1054,6 +1055,9 @@ pub struct EnvelopeComponentGains {
     /// zone's accumulator; this field captures all zones (water heater skin loss,
     /// boiler shell loss, etc.).
     pub jacket_loss_w: f64,
+    /// Equipment jacket/shell losses deposited into the indoor zone only (W).
+    /// This is the jacket-loss term in the Indoor net-sensible balance.
+    pub indoor_jacket_loss_w: f64,
     /// Per-zone jacket loss breakdown (W) -- zone ID → sensible watts.
     /// Gated by `observe` feature; complements the aggregate `jacket_loss_w`
     /// for verifying equipment in unconditioned zones produces expected output.
@@ -1226,6 +1230,7 @@ impl Clone for EnvelopeComponentGains {
             hvac_cooling_w: self.hvac_cooling_w,
             internal_gain_w: self.internal_gain_w,
             jacket_loss_w: self.jacket_loss_w,
+            indoor_jacket_loss_w: self.indoor_jacket_loss_w,
             #[cfg(feature = "observe")]
             jacket_loss_by_zone: self.jacket_loss_by_zone.clone(),
             duct_loss_w: self.duct_loss_w,
@@ -1299,6 +1304,7 @@ impl Clone for EnvelopeComponentGains {
         self.hvac_cooling_w = source.hvac_cooling_w;
         self.internal_gain_w = source.internal_gain_w;
         self.jacket_loss_w = source.jacket_loss_w;
+        self.indoor_jacket_loss_w = source.indoor_jacket_loss_w;
         #[cfg(feature = "observe")]
         self.jacket_loss_by_zone
             .clone_from(&source.jacket_loss_by_zone);

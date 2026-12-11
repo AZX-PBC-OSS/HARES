@@ -2417,7 +2417,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::IntervalMean,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Duct loss heat gain in the indoor zone"),
+            description: Cow::Borrowed(
+                "Signed sensible heat deposited into modeled unconditioned duct zones",
+            ),
         },
         6,
         false,

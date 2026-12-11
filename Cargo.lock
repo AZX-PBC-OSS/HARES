@@ -930,6 +930,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "criterion",
+ "csv",
  "hares-control",
  "hares-envelope",
  "hares-equipment",

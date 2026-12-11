@@ -5,6 +5,12 @@
 //! location with no modeled zone. A unit that names none fails `init`
 //! instead of landing on the first zone, and a water heater in a location
 //! with no modeled zone can join a dwelling that has already stepped.
+//!
+//! The same boundary decides where a ducted unit's losses land: an HPXML
+//! duct zone resolved outside conditioned space receives the signed duct
+//! loss, while ductless and conditioned-space systems deposit none. The
+//! runtime cases drive real ResStock dwellings through `Dwelling::from_config`
+//! and read the built system's own gains and metrics.
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -987,6 +993,386 @@ fn water_heater_default_follows_the_weather_station_climate_zone() {
                 .message
                 .contains(&format!("IECC zone {zone} derived from weather station"))),
             "{weather}: the derived zone must be a warning, got {warnings:?}"
+        );
+    }
+}
+
+/// The per-step observations of one real HPXML ducted-dwelling run, plus its
+/// run-level duct-loss metric and any requested envelope-report columns.
+struct DuctZoneObservations {
+    /// The signed sensible total the thermal solver deposited into modeled
+    /// unconditioned duct zones (the `DuctLoss` category) each step.
+    duct_loss_w: Vec<f64>,
+    /// The served conditioned zone's delivered heating (`HvacHeating`) and
+    /// cooling (`HvacCooling`, negative) each step.
+    served_heating_w: Vec<f64>,
+    served_cooling_w: Vec<f64>,
+    /// The ducted HVAC equipment's reported post-DSE thermal output each step.
+    equipment_output_w: Vec<f64>,
+    /// The run's `envelope_loads_kwh.duct_loss_kwh` (metrics were requested).
+    envelope_duct_loss_kwh: f64,
+    /// The Indoor net-sensible balance before any jacket-loss term. The
+    /// garage-water-heater reporting case compares the emitted column against
+    /// this direct-injection total.
+    indoor_net_sensible_without_jacket_w: Vec<f64>,
+    /// The solver's all-zone jacket-loss total each step.
+    jacket_loss_w: Vec<f64>,
+    /// The `"Duct Loss Heat Gain - Indoor (W)"` column, when the report
+    /// verbosity emitted it.
+    duct_loss_column_w: Option<Vec<f64>>,
+    /// The `"Net Sensible Heat Gain - Indoor (W)"` column, when emitted.
+    net_sensible_column_w: Option<Vec<f64>>,
+}
+
+/// Build one real ResStock dwelling, step it for `hours` at 1 h resolution,
+/// and observe the signed duct-zone deposition, the served zone's delivery,
+/// the ducted equipment's post-DSE output, the duct-loss metric, and the
+/// requested envelope-report columns.
+fn observe_duct_zone_run(
+    bldg: &str,
+    weather: &str,
+    utc_offset_hours: i32,
+    month: u32,
+    day: u32,
+    hours: i64,
+    report_verbosity: Option<u8>,
+) -> DuctZoneObservations {
+    let fixture_dir = project_root()
+        .join("tests/fixtures/resstock/2025.1")
+        .join(bldg);
+    let output_dir = report_verbosity.map(|_| tempfile::tempdir().expect("temp dir"));
+    let csv_path = output_dir
+        .as_ref()
+        .map(|dir| dir.path().join("duct_zone_run.csv"));
+
+    // The shared ResStock base config carries the defaults tree, the seed
+    // and the output chunking; each case overrides its fixture, weather,
+    // window and report.
+    let mut config = bldg0000007_config();
+    config.hpxml = InputSource::Path(fixture_dir.join("home.xml"));
+    config.schedule = Some(InputSource::Path(fixture_dir.join("in.schedules.csv")));
+    config.weather = WeatherInput::Path(
+        project_root()
+            .join("tests/fixtures/resstock/2025.1/weather")
+            .join(weather),
+    );
+    config.settings.sim_config.start_time = FixedOffset::west_opt(utc_offset_hours * 3600)
+        .expect("a valid UTC offset")
+        .with_ymd_and_hms(2018, month, day, 0, 0, 0)
+        .unwrap();
+    config.settings.sim_config.duration = Duration::hours(hours);
+    config.settings.sim_config.time_res = Duration::minutes(60);
+    config.settings.sim_config.metrics = true;
+    config.settings.sim_config.reports = report_verbosity
+        .zip(csv_path.as_ref())
+        .map(|(verbosity, path)| {
+            vec![hares_input::ReportSpec {
+                name: "frame".to_string(),
+                selection: hares_input::Selection::Verbosity(verbosity),
+                frequency: hares_input::Frequency::default(),
+                destination: hares_input::Destination::Csv {
+                    path: path.clone(),
+                    overwrite: false,
+                },
+            }]
+        })
+        .unwrap_or_default();
+
+    let mut dwelling = Dwelling::from_config(config).expect("the fixture builds a dwelling");
+    let mut observations = DuctZoneObservations {
+        duct_loss_w: Vec::with_capacity(hours as usize),
+        served_heating_w: Vec::with_capacity(hours as usize),
+        served_cooling_w: Vec::with_capacity(hours as usize),
+        equipment_output_w: Vec::with_capacity(hours as usize),
+        envelope_duct_loss_kwh: 0.0,
+        indoor_net_sensible_without_jacket_w: Vec::with_capacity(hours as usize),
+        jacket_loss_w: Vec::with_capacity(hours as usize),
+        duct_loss_column_w: None,
+        net_sensible_column_w: None,
+    };
+    for _ in 0..hours {
+        dwelling.step().expect("the fixture steps");
+        let gains = dwelling.thermal_solver().component_gains();
+        observations.duct_loss_w.push(gains.duct_loss_w);
+        observations.indoor_net_sensible_without_jacket_w.push(
+            gains.window_solar_w
+                + gains.infiltration_w
+                + gains.ventilation_w
+                + gains.natural_ventilation_w
+                + gains.internal_gain_w
+                + gains.hvac_heating_w.max(0.0)
+                + gains.hvac_cooling_w,
+        );
+        observations.jacket_loss_w.push(gains.jacket_loss_w);
+        observations.served_heating_w.push(gains.hvac_heating_w);
+        observations.served_cooling_w.push(gains.hvac_cooling_w);
+        observations.equipment_output_w.push(
+            dwelling
+                .equipment()
+                .iter()
+                .filter(|eq| {
+                    let end_use = &eq.descriptor().end_use;
+                    *end_use == EndUse::HVAC_HEATING || *end_use == EndUse::HVAC_COOLING
+                })
+                .filter_map(|eq| eq.core_output().flows.thermal_output_w)
+                .sum(),
+        );
+    }
+    let result = dwelling.finish().expect("the fixture finishes");
+    observations.envelope_duct_loss_kwh = result
+        .metrics
+        .as_ref()
+        .and_then(|metrics| metrics.envelope_loads_kwh.as_ref())
+        .expect("the run requested metrics and produced envelope loads")
+        .duct_loss_kwh;
+    if let Some(path) = &csv_path {
+        observations.duct_loss_column_w = csv_column(path, "Duct Loss Heat Gain - Indoor (W)");
+        observations.net_sensible_column_w =
+            csv_column(path, "Net Sensible Heat Gain - Indoor (W)");
+    }
+    observations
+}
+
+/// One column's numeric values from a CSV report, by header name, or `None`
+/// when the report's schema does not carry the column.
+fn csv_column(path: &PathBuf, name: &str) -> Option<Vec<f64>> {
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_path(path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    let index = reader
+        .headers()
+        .expect("the report carries a header")
+        .iter()
+        .position(|column| column == name)?;
+    Some(
+        reader
+            .records()
+            .map(|record| {
+                record
+                    .expect("the report row parses")
+                    .get(index)
+                    .and_then(|field| field.parse::<f64>().ok())
+                    .unwrap_or_else(|| panic!("column '{name}' carries a numeric value"))
+            })
+            .collect(),
+    )
+}
+
+/// HPXML-built ducted HVAC deposits signed duct losses into the modeled
+/// unconditioned duct zone: the duct zone gains heat while the furnace or
+/// heat pump heats and loses heat while it cools. Exercised on the real
+/// ResStock furnace + central AC and air-source heat pump paths.
+#[test]
+fn unconditioned_duct_zone_receives_signed_duct_loss() {
+    // A gas furnace + central AC with ducts in a vented attic (Michigan).
+    let winter = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, None);
+    let summer = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 7, 15, 24, None);
+    assert!(
+        winter.duct_loss_w.iter().any(|w| *w > 1.0),
+        "the attic duct zone must gain heat during the heating season, got {:?}",
+        winter.duct_loss_w
+    );
+    assert!(
+        summer.duct_loss_w.iter().any(|w| *w < -1.0),
+        "the attic duct zone must lose heat during the cooling season, got {:?}",
+        summer.duct_loss_w
+    );
+
+    // An air-source heat pump with ducts in a vented crawlspace (Oregon).
+    let ashp_winter =
+        observe_duct_zone_run("bldg0442669", "G4100510_2018.csv", -8, 1, 15, 24, None);
+    let ashp_summer =
+        observe_duct_zone_run("bldg0442669", "G4100510_2018.csv", -8, 7, 15, 24, None);
+    assert!(
+        ashp_winter.duct_loss_w.iter().any(|w| *w > 1.0),
+        "the crawlspace duct zone must gain heat during the heating season, got {:?}",
+        ashp_winter.duct_loss_w
+    );
+    assert!(
+        ashp_summer.duct_loss_w.iter().any(|w| *w < -1.0),
+        "the crawlspace duct zone must lose heat during the cooling season, got {:?}",
+        ashp_summer.duct_loss_w
+    );
+}
+
+/// The zone heat split of an HPXML-built ducted unit is the DSE split: the
+/// served conditioned zone receives exactly the unit's post-DSE delivery, and
+/// the unconditioned duct zone receives the balance, so the two shares sum to
+/// the gross the unit distributed. If the served zone received the full gross,
+/// its delivery would exceed the unit's own reported post-DSE output.
+#[test]
+fn served_zone_receives_only_the_dse_share() {
+    // The furnace's heating split into the conditioned zone and the attic.
+    let winter = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, None);
+    let mut heating_steps = 0;
+    for ((duct, served), output) in winter
+        .duct_loss_w
+        .iter()
+        .zip(&winter.served_heating_w)
+        .zip(&winter.equipment_output_w)
+    {
+        if *duct <= 1.0 || *output <= 1.0 {
+            continue;
+        }
+        assert!(
+            (served - output).abs() <= 1e-6 * output.abs(),
+            "the served zone's heating {served} W must equal the unit's post-DSE \
+             output {output} W, not the full gross"
+        );
+        heating_steps += 1;
+    }
+    assert!(
+        heating_steps > 0,
+        "the heating run must carry a duct-loss step"
+    );
+
+    // The heat pump's cooling split into the conditioned zone and the
+    // crawlspace: the served zone's cooling is the post-DSE delivery, the
+    // duct zone the remainder.
+    let summer = observe_duct_zone_run("bldg0442669", "G4100510_2018.csv", -8, 7, 15, 24, None);
+    let mut cooling_steps = 0;
+    for ((duct, served), output) in summer
+        .duct_loss_w
+        .iter()
+        .zip(&summer.served_cooling_w)
+        .zip(&summer.equipment_output_w)
+    {
+        if *duct >= -1.0 || *output >= -1.0 {
+            continue;
+        }
+        assert!(
+            (served - output).abs() <= 1e-6 * output.abs(),
+            "the served zone's cooling {served} W must equal the unit's post-DSE \
+             output {output} W, not the full gross"
+        );
+        cooling_steps += 1;
+    }
+    assert!(
+        cooling_steps > 0,
+        "the cooling run must carry a duct-loss step"
+    );
+}
+
+/// `envelope_loads_kwh.duct_loss_kwh` is the signed time-integral of the
+/// "Duct Loss Heat Gain - Indoor (W)" producer: it matches the emitted column
+/// at verbosity 6 and still accumulates the same producer surface at
+/// verbosity 2, where the column is not emitted at all.
+#[test]
+fn duct_loss_metric_matches_the_signed_column_integral() {
+    let verbose = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, Some(6));
+    let column = verbose
+        .duct_loss_column_w
+        .as_ref()
+        .expect("verbosity 6 emits the duct-loss column");
+    // 1 h steps: kWh = Σ W · 1 h / 1000.
+    let column_integral_kwh: f64 = column.iter().sum::<f64>() / 1000.0;
+    assert!(
+        column_integral_kwh > 0.0,
+        "the heating run's duct-loss column must integrate positive, got {column_integral_kwh} kWh"
+    );
+    assert!(
+        (verbose.envelope_duct_loss_kwh - column_integral_kwh).abs()
+            <= 1e-9 * column_integral_kwh.abs(),
+        "duct_loss_kwh {} must equal the emitted column's integral {column_integral_kwh} kWh",
+        verbose.envelope_duct_loss_kwh
+    );
+
+    let cooling = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 7, 15, 24, Some(6));
+    let cooling_column = cooling
+        .duct_loss_column_w
+        .as_ref()
+        .expect("verbosity 6 emits the cooling duct-loss column");
+    let cooling_integral_kwh: f64 = cooling_column.iter().sum::<f64>() / 1000.0;
+    assert!(
+        cooling_integral_kwh < 0.0,
+        "the cooling run's duct-loss column must integrate negative, got {cooling_integral_kwh} kWh"
+    );
+    assert!(
+        (cooling.envelope_duct_loss_kwh - cooling_integral_kwh).abs()
+            <= 1e-9 * cooling_integral_kwh.abs(),
+        "cooling duct_loss_kwh {} must preserve the emitted column's signed integral {cooling_integral_kwh} kWh",
+        cooling.envelope_duct_loss_kwh
+    );
+
+    let terse = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, Some(2));
+    assert!(
+        terse.duct_loss_column_w.is_none(),
+        "verbosity 2 must not emit the duct-loss column"
+    );
+    let solver_integral_kwh: f64 = terse.duct_loss_w.iter().sum::<f64>() / 1000.0;
+    assert!(
+        terse.envelope_duct_loss_kwh > 0.0,
+        "the heating run's duct-loss metric must stay positive without the column"
+    );
+    assert!(
+        (terse.envelope_duct_loss_kwh - solver_integral_kwh).abs()
+            <= 1e-9 * solver_integral_kwh.abs(),
+        "at verbosity 2 the metric {} must still equal the solver's signed duct-loss \
+         integral {solver_integral_kwh} kWh",
+        terse.envelope_duct_loss_kwh
+    );
+}
+
+/// A garage water heater's jacket loss heats the garage, not the indoor zone.
+/// The emitted Indoor net-sensible column therefore equals the indoor direct
+/// injections without the solver's all-zone jacket-loss total.
+#[test]
+fn indoor_net_sensible_excludes_garage_water_heater_jacket_loss() {
+    // This fixture's only jacket-loss producer is its garage water heater.
+    let run = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, Some(5));
+    let actual = run
+        .net_sensible_column_w
+        .as_ref()
+        .expect("verbosity 5 emits the Indoor net-sensible column");
+    let mut jacket_steps = 0;
+    for ((actual, expected), jacket) in actual
+        .iter()
+        .zip(&run.indoor_net_sensible_without_jacket_w)
+        .zip(&run.jacket_loss_w)
+    {
+        if *jacket <= 1.0 {
+            continue;
+        }
+        jacket_steps += 1;
+        assert!(
+            (actual - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+            "Indoor net sensible {actual} W must exclude {jacket} W of garage jacket loss; \
+             indoor direct injections are {expected} W"
+        );
+    }
+    assert!(
+        jacket_steps > 0,
+        "the garage water heater must produce jacket loss during the run"
+    );
+}
+
+/// Ductless and conditioned-space duct systems deposit no duct loss: a Room
+/// AC (no duct configuration), a mini-split (ducts ignored), and an ASHP
+/// whose only ducts sit inside conditioned space all leave the unconditioned
+/// duct zones empty.
+#[test]
+fn ductless_and_conditioned_duct_systems_deposit_no_duct_loss() {
+    for (label, bldg, weather, offset, month) in [
+        ("Room AC", "bldg0000002", "G0900090_2018.csv", -5, 7),
+        ("MSHP", "bldg0000006", "G1200860_2018.csv", -5, 7),
+        (
+            "conditioned-space ducts",
+            "bldg0000004",
+            "G4803030_2018.csv",
+            -6,
+            7,
+        ),
+    ] {
+        let run = observe_duct_zone_run(bldg, weather, offset, month, 15, 24, None);
+        assert!(
+            run.duct_loss_w.iter().all(|w| *w == 0.0),
+            "{label}: no unconditioned duct zone may receive DuctLoss, got {:?}",
+            run.duct_loss_w
+        );
+        assert_eq!(
+            run.envelope_duct_loss_kwh, 0.0,
+            "{label}: the duct-loss metric must stay zero"
         );
     }
 }

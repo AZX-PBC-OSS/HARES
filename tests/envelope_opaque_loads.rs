@@ -235,14 +235,15 @@ mod tests {
         let net_sensible_w = column_mean(data, "Net Sensible Heat Gain - Indoor (W)");
         // Direct injections on zone air, each with its own CSV column. HVAC
         // cooling is emitted as a positive magnitude but enters the net
-        // balance as a negative gain. Equipment jacket loss has no CSV
-        // column; the tolerance absorbs it.
+        // balance as a negative gain. Unconditioned duct losses are excluded:
+        // they are deposited into the modeled duct zone, not the indoor zone,
+        // and are reported separately by "Duct Loss Heat Gain - Indoor (W)".
+        // Equipment jacket loss has no CSV column; the tolerance absorbs it.
         let direct_injection_w = column_mean(data, "Window Transmitted Solar Gain (W)")
             + column_mean(data, "Infiltration Heat Gain - Indoor (W)")
             + column_mean(data, "Forced Ventilation Heat Gain - Indoor (W)")
             + column_mean(data, "Natural Ventilation Heat Gain - Indoor (W)")
             + column_mean(data, "Internal Heat Gain - Indoor (W)")
-            + column_mean(data, "Duct Loss Heat Gain - Indoor (W)")
             + column_mean(data, "HVAC Heating Delivered (W)")
             - column_mean(data, "HVAC Cooling Delivered (W)");
 
@@ -341,8 +342,9 @@ mod tests {
     }
 
     /// The user-facing contract of `EnvelopeComponentLoadsKwh`: every field
-    /// except `interior_lwr_kwh` (the documented gross-exchange exception) is
-    /// a net, signed zone load, and together they close the zone air heat
+    /// except `interior_lwr_kwh` (gross exchange) and `duct_loss_kwh`
+    /// (deposited into unconditioned duct zones) is a net, signed indoor-zone
+    /// load, and together they close the zone air heat
     /// balance. For a zone held near its setpoint over a full day, the signed
     /// sum of net gains must nearly cancel (what remains is the small air
     /// storage change plus the semi-implicit coupling residual pinned by
@@ -363,7 +365,7 @@ mod tests {
         // Cooling is stored as a positive delivered magnitude; it enters the
         // zone balance as a negative gain (same convention as the
         // net-sensible column check above).
-        let components: [(&str, f64); 10] = [
+        let components: [(&str, f64); 9] = [
             ("window_solar_kwh", env.window_solar_kwh),
             ("window_conduction_kwh", env.window_conduction_kwh),
             ("opaque_conduction_kwh", env.opaque_conduction_kwh),
@@ -372,7 +374,6 @@ mod tests {
             ("hvac_heating_kwh", env.hvac_heating_kwh),
             ("hvac_cooling_kwh", -env.hvac_cooling_kwh),
             ("internal_gains_kwh", env.internal_gains_kwh),
-            ("duct_loss_kwh", env.duct_loss_kwh),
             ("internal_mass_kwh", env.internal_mass_kwh),
         ];
         for (name, value) in components {

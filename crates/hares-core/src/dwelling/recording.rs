@@ -66,15 +66,18 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
         // is reported per boundary below instead of here. The gross
         // exterior solar + LWR absorption (`opaque_solar_lwr_w`) is a
         // boundary condition on the exterior RC nodes, not a zone input,
-        // and is excluded entirely.
+        // and is excluded entirely. Unconditioned duct losses are deposited
+        // into the modeled duct zone (the `DuctLoss` category), never into
+        // `u[indoor_idx]`, so they are reported by
+        // "Duct Loss Heat Gain - Indoor (W)" alone and excluded here. The
+        // jacket term is likewise indoor-only, not the all-zone diagnostic.
         ("Net Sensible Heat Gain - Indoor (W)", |g| {
             g.window_solar_w
                 + g.infiltration_w
                 + g.ventilation_w
                 + g.natural_ventilation_w
                 + g.internal_gain_w
-                + g.jacket_loss_w
-                + g.duct_loss_w
+                + g.indoor_jacket_loss_w
                 + g.hvac_heating_w.max(0.0)
                 + g.hvac_cooling_w
         }),
@@ -995,6 +998,57 @@ mod tests {
         assert!(
             identity[1].iter().any(|&(valid, _)| !valid),
             "the mixed-null steps must record a null through both paths"
+        );
+    }
+
+    #[test]
+    fn net_sensible_uses_only_the_indoor_jacket_loss() {
+        let gains = EnvelopeComponentGains {
+            jacket_loss_w: 450.0,
+            indoor_jacket_loss_w: 300.0,
+            ..EnvelopeComponentGains::default()
+        };
+        let net_sensible = envelope_column_terms()
+            .into_iter()
+            .find(|(name, _)| *name == "Net Sensible Heat Gain - Indoor (W)")
+            .map(|(_, term)| term(&gains))
+            .expect("the Indoor net-sensible column is declared");
+        assert_eq!(
+            net_sensible, 300.0,
+            "the all-zone jacket diagnostic must not pollute the Indoor balance"
+        );
+    }
+
+    /// The Indoor net-sensible column excludes unconditioned duct losses:
+    /// `duct_loss_w` is deposited into the modeled duct zone (the `DuctLoss`
+    /// category), never into the indoor zone's direct injections, while the
+    /// dedicated "Duct Loss Heat Gain - Indoor (W)" column still reports it.
+    /// Both extractors are exercised through the same frozen term list the
+    /// record path uses, so a change to either relationship fails here.
+    #[test]
+    fn net_sensible_excludes_duct_loss_but_the_duct_loss_column_keeps_it() {
+        let gains = EnvelopeComponentGains {
+            duct_loss_w: 6_000.0,
+            ..EnvelopeComponentGains::default()
+        };
+
+        let value = |name: &str| {
+            envelope_column_terms()
+                .into_iter()
+                .find(|(term_name, _)| *term_name == name)
+                .map(|(_, term)| term(&gains))
+                .unwrap_or_else(|| panic!("column '{name}' is declared"))
+        };
+
+        assert_eq!(
+            value("Duct Loss Heat Gain - Indoor (W)"),
+            6_000.0,
+            "the duct-loss column reports the signed duct-zone total"
+        );
+        assert_eq!(
+            value("Net Sensible Heat Gain - Indoor (W)"),
+            0.0,
+            "the Indoor net-sensible column must exclude the unconditioned duct loss"
         );
     }
 }

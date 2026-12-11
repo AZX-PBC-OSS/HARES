@@ -151,12 +151,12 @@ pub struct GasEnergyMetrics {
 /// These represent the net thermal loads imposed on the conditioned zone by
 /// each envelope component: positive = heat gain to zone, negative = heat
 /// loss. Together with the direct-injection fields (infiltration,
-/// ventilation, HVAC, internal gains, duct loss) they approximate the zone
-/// air heat balance to within the semi-implicit/TARP coupling split, which
-/// is reported separately as the "Zone Air Heat Balance Residual (W)"
-/// column rather than in any of these fields. The exception is
-/// [`Self::interior_lwr_kwh`], a gross exchange metric that is documented inline
-/// and must not be summed into a net balance.
+/// ventilation, HVAC, and internal gains) they approximate the zone air heat
+/// balance to within the semi-implicit/TARP coupling split, which is reported
+/// separately as the "Zone Air Heat Balance Residual (W)" column rather than
+/// in any of these fields. [`Self::interior_lwr_kwh`] is a gross exchange
+/// metric, and [`Self::duct_loss_kwh`] reports deposition into modeled
+/// unconditioned duct zones; neither belongs in the conditioned-zone balance.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct EnvelopeComponentLoadsKwh {
     /// Window transmitted + absorbed-inward solar gain.
@@ -188,7 +188,8 @@ pub struct EnvelopeComponentLoadsKwh {
     pub hvac_cooling_kwh: f64,
     /// Internal gains (occupants, equipment, lighting).
     pub internal_gains_kwh: f64,
-    /// Duct distribution losses to zone.
+    /// Signed sensible heat deposited into modeled unconditioned duct zones.
+    /// This is not a direct injection into the conditioned zone.
     pub duct_loss_kwh: f64,
     /// Net convection from internal-mass surfaces to zone air — OCHRE's
     /// "Internal Mass" component-load category. A zone air balance term
