@@ -519,7 +519,7 @@ def _try_download(url: str, dest: Path) -> None:
         pass
 
     with (
-        urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_S) as resp,  # noqa: S310
+        urllib.request.urlopen(url, timeout=_DOWNLOAD_TIMEOUT_S) as resp,
         dest.open("wb") as fh,
     ):
         while chunk := resp.read(65536):
@@ -552,7 +552,7 @@ def _extract_zip_members(zf: zipfile.ZipFile, dest: Path) -> None:
 def _parse_weather_station(hpxml_path: Path) -> tuple[str, str] | None:
     """Return (state_abbr, fips) from HPXML WeatherStation/Name, or None."""
     try:
-        tree = ET.parse(hpxml_path)  # noqa: S314
+        tree = ET.parse(hpxml_path)
         root = tree.getroot()
     except ET.ParseError:
         return None
@@ -707,7 +707,7 @@ _IECC_STATE_ZONES: dict[str, frozenset[int]] = {
 def _parse_climate_zone(hpxml_path: Path) -> str | None:
     """Extract IECC climate zone from HPXML ClimateandRiskZones/ClimateZoneIECC/ClimateZone."""
     try:
-        tree = ET.parse(hpxml_path)  # noqa: S314
+        tree = ET.parse(hpxml_path)
         root = tree.getroot()
     except ET.ParseError:
         return None

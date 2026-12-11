@@ -32,7 +32,7 @@ SCHEDULE = str(EXAMPLES / "BEopt_example_schedule.csv")
 WEATHER = str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw")
 
 # May 5 2019, midnight local (Denver LST = UTC-7)
-START_LOCAL = dt.datetime(2019, 5, 5, 0, 0)  # noqa: DTZ001 (naive local for OCHRE)
+START_LOCAL = dt.datetime(2019, 5, 5, 0, 0)  # naive local for OCHRE
 START_HARES = "2019-05-05T00:00:00"
 DURATION_H = 48
 TIME_RES_MIN = 1

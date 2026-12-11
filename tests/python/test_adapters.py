@@ -1047,13 +1047,21 @@ class TestAdapterTomlSerialization:
         assert tomllib.loads(out_path.read_text()) == params
 
     @pytest.mark.parametrize("adapter", ["sam_battery", "pybamm_battery"])
-    def test_nested_table_order_is_insertion_independent(
+    def test_scalar_and_nested_table_order_is_insertion_independent(
         self, adapter: str, tmp_path: Path
     ) -> None:
         import tomllib
 
-        forward = {"outer": {"inner": {"z": 1, "a": 2}}}
-        backward = {"outer": {"inner": {"a": 2, "z": 1}}}
+        forward = {
+            "z_scalar": "last",
+            "outer": {"inner": {"z": 1, "a": 2}},
+            "a_scalar": True,
+        }
+        backward = {
+            "a_scalar": True,
+            "outer": {"inner": {"a": 2, "z": 1}},
+            "z_scalar": "last",
+        }
         forward_path = tmp_path / "forward.toml"
         backward_path = tmp_path / "backward.toml"
 
@@ -1062,6 +1070,8 @@ class TestAdapterTomlSerialization:
 
         assert forward_path.read_bytes() == backward_path.read_bytes()
         text = forward_path.read_text()
+        assert text.index("a_scalar = true") < text.index("z_scalar")
+        assert text.index("z_scalar") < text.index("[outer.inner]")
         assert text.index("a = 2") < text.index("z = 1")
         assert tomllib.loads(text) == forward
 

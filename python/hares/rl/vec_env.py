@@ -46,7 +46,7 @@ try:
     from gymnasium.vector import VectorEnv as _VectorEnvBaseRuntime
 except ImportError:  # pragma: no cover - optional dependency
     spaces = None
-    _VectorEnvBaseRuntime = object  # type: ignore[assignment, misc]
+    _VectorEnvBaseRuntime = object
 
 if TYPE_CHECKING:
     # The checker sees the real base class, parameterized by the env's
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
     _VectorEnvBase = _GymVectorEnv[np.ndarray, np.ndarray, np.ndarray]
 else:
-    _VectorEnvBase = _VectorEnvBaseRuntime  # type: ignore[assignment, misc]
+    _VectorEnvBase = _VectorEnvBaseRuntime
 
 # The Gymnasium presence: the base class is the real VectorEnv only when
 # Gymnasium is installed (the fallback keeps the importable surface).
