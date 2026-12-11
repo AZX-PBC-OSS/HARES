@@ -286,6 +286,16 @@ pub struct ThermalSolver {
     /// `convection_injection` vec for computing per-step correction.
     /// Cached at init to avoid repeated HashMap lookups.
     per_boundary_static_r_film: Vec<f64>,
+    /// Per-boundary precomputed `|cos(tilt)|`, parallel to
+    /// `config.boundary_diagnostics` (0.0 for `SteadyState` boundaries,
+    /// which never evaluate TARP). Surface tilts are static for the
+    /// solver's lifetime, so the per-step TARP diagnostic reads the
+    /// precomputed trig instead of recomputing `libm::cos` every step.
+    abs_cos_tilt: Vec<f64>,
+    /// `|cos(tilt)|` per interior convection injection, parallel to
+    /// `config.interior_convection_injections`, precomputed for the same
+    /// reason as `abs_cos_tilt`.
+    per_injection_abs_cos_tilt: Vec<f64>,
     /// Prior-step zone-air temperatures [°C] used to emit telemetry about the
     /// LWR zone temperature lag (the last committed value from a completed step).
     prev_zone_temps_c: HashMap<ZoneId, f64>,
@@ -1526,6 +1536,22 @@ impl ThermalSolver {
             .iter()
             .map(|inj| inj.static_r_film_int_m2_k_w)
             .collect();
+        let abs_cos_tilt = config
+            .boundary_diagnostics
+            .iter()
+            .map(|diag| match diag {
+                BoundaryDiagnosticInfo::RCNode { tilt_deg, .. } => {
+                    libm::cos(tilt_deg.to_radians()).abs()
+                }
+                // SteadyState boundaries never evaluate TARP.
+                BoundaryDiagnosticInfo::SteadyState { .. } => 0.0,
+            })
+            .collect();
+        let per_injection_abs_cos_tilt = config
+            .interior_convection_injections
+            .iter()
+            .map(|inj| libm::cos(inj.tilt_deg.to_radians()).abs())
+            .collect();
         let coupling_buf = Vec::with_capacity(env.zones.len());
         let last_coupling = Vec::new();
         let latent_buf = HashMap::new();
@@ -1819,6 +1845,8 @@ impl ThermalSolver {
             lwr_net_flux_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_net_flux_prev_buf: Vec::with_capacity(max_interior_surfaces),
             per_boundary_static_r_film,
+            abs_cos_tilt,
+            per_injection_abs_cos_tilt,
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
             prepared_solar_zones,
@@ -8600,6 +8628,146 @@ mod tests {
         );
     }
 
+    const TARP_TEST_C_ZONE: f64 = 50_000.0;
+    const TARP_TEST_C_SURFACE: f64 = 500_000.0;
+    const TARP_TEST_AREA_M2: f64 = 10.0;
+    const TARP_TEST_STATIC_R_FILM: f64 = 1.0 / 3.076;
+
+    fn per_step_tarp_solver(
+        env: &EnvironmentState,
+        tilt_deg: f64,
+        boundary_diagnostics: Vec<crate::thermal_solver::BoundaryDiagnosticInfo>,
+    ) -> (StateSpaceModel, ThermalSolver) {
+        let r_zw = 0.5;
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                -1.0 / (r_zw * TARP_TEST_C_ZONE),
+                1.0 / (r_zw * TARP_TEST_C_ZONE),
+                1.0 / (r_zw * TARP_TEST_C_SURFACE),
+                -1.0 / (r_zw * TARP_TEST_C_SURFACE),
+            ],
+        );
+        let b_c = DMatrix::zeros(2, 2);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            ..Default::default()
+        };
+        let mut config = ThermalSolverConfig::new(ZoneId(1));
+        config.boundary_diagnostics = boundary_diagnostics;
+        config.film_coefficient_model = FilmCoefficientModel::PerStepTarp;
+        config.interior_convection_injections = vec![InteriorConvectionInjection {
+            surface_state_index: 1,
+            zone_state_index: 0,
+            area_m2: TARP_TEST_AREA_M2,
+            tilt_deg,
+            static_r_film_int_m2_k_w: TARP_TEST_STATIC_R_FILM,
+            c_surface_j_k: TARP_TEST_C_SURFACE,
+            c_zone_j_k: TARP_TEST_C_ZONE,
+        }];
+        let solver = ThermalSolver::new(
+            model.clone(),
+            wiring,
+            config,
+            60.0,
+            env,
+            env.zones[0].temperature_c,
+        )
+        .unwrap();
+        (model, solver)
+    }
+
+    /// Both non-vertical TARP consumers use the same coefficient as a direct
+    /// evaluation: the injection determines the next state, and the diagnostic
+    /// determines the reported wall gain from that state. A steady-state entry
+    /// precedes the RC diagnostic so their parallel tilt storage must preserve
+    /// the config's indexing rather than compacting only RC entries.
+    #[test]
+    fn non_vertical_tarp_paths_match_direct_correlation_bitwise() {
+        let env = env_for_temp(20.0, 20.0);
+        let tilt_deg = 0.0;
+        let (model, mut solver) = per_step_tarp_solver(
+            &env,
+            tilt_deg,
+            vec![
+                crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState {
+                    ua_w_k: 0.0,
+                    driving_temp: DrivingTemp::Outdoor,
+                    category: BoundaryCategory::Floor,
+                },
+                crate::thermal_solver::BoundaryDiagnosticInfo::RCNode {
+                    inner_state_index: 1,
+                    area_m2: TARP_TEST_AREA_M2,
+                    tilt_deg,
+                    radiation_frac: 1.0,
+                    category: BoundaryCategory::Wall,
+                },
+            ],
+        );
+        let x_initial = DVector::from_vec(vec![20.0, 40.0]);
+        solver.x.copy_from(&x_initial);
+
+        let delta_t_k = 20.0;
+        let h_tarp = hares_physics::film_coefficients::tarp_h_natural(tilt_deg, delta_t_k, true);
+        let delta_h = h_tarp - 1.0 / TARP_TEST_STATIC_R_FILM;
+        assert!(delta_h > 0.0, "the fixture must apply the correction");
+        let d_surface = 60.0 * delta_h * TARP_TEST_AREA_M2 / TARP_TEST_C_SURFACE;
+        let d_zone = 60.0 * delta_h * TARP_TEST_AREA_M2 / TARP_TEST_C_ZONE;
+        let couplings = [
+            (
+                1,
+                d_surface,
+                60.0 * delta_h * TARP_TEST_AREA_M2 * 20.0 / TARP_TEST_C_SURFACE,
+            ),
+            (
+                0,
+                d_zone,
+                60.0 * delta_h * TARP_TEST_AREA_M2 * 40.0 / TARP_TEST_C_ZONE,
+            ),
+        ];
+        let mut expected = DVector::zeros(2);
+        model.step_with_identity_coupling_into(
+            &x_initial,
+            &DVector::zeros(2),
+            &mut expected,
+            &couplings,
+        );
+
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut update = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .resolve(&ports, &env, Duration::from_secs(60), &mut update)
+            .unwrap();
+        assert_state_bits_equal(&solver.x, &expected, "non-vertical TARP injection");
+
+        let t_surface = expected[1];
+        let t_zone = expected[0];
+        let delta_t_k = (t_surface - t_zone).abs().max(0.1);
+        let h_nat = hares_physics::film_coefficients::tarp_h_natural(
+            tilt_deg,
+            delta_t_k,
+            t_surface > t_zone,
+        );
+        let expected_wall_w = h_nat * TARP_TEST_AREA_M2 * (t_surface - t_zone);
+        assert_eq!(
+            solver.component_gains().wall_heat_gain_w.to_bits(),
+            expected_wall_w.to_bits(),
+            "the diagnostic must use the direct non-vertical TARP coefficient"
+        );
+    }
+
     /// The withheld-TARP-correction counter counts the T-0034 limitation's
     /// reach when the per-step correction is armed. The armed solver
     /// (PerStepTarp, one interior-convection injection, vertical wall,
@@ -8619,72 +8787,7 @@ mod tests {
     /// against ASHRAE 1985 Table 1).
     #[test]
     fn tarp_negative_delta_skip_counter_counts_the_withheld_correction() {
-        let indoor = 20.0;
-        let outdoor = 20.0;
-        let env = env_for_temp(indoor, outdoor);
-
-        let r_zw = 0.5;
-        let c_z = 50_000.0;
-        let c_w = 500_000.0;
-        let a_c = DMatrix::from_row_slice(
-            2,
-            2,
-            &[
-                -1.0 / (r_zw * c_z),
-                1.0 / (r_zw * c_z),
-                1.0 / (r_zw * c_w),
-                -1.0 / (r_zw * c_w),
-            ],
-        );
-        let b_c = DMatrix::zeros(2, 2);
-        let mapping = OutputMapping {
-            output_count: 1,
-            node_to_output: vec![(0, 0, 1.0)],
-            input_to_output: vec![],
-        };
-        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
-        let wiring = StateSpaceWiring {
-            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
-            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
-            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
-            outdoor_temp_input_indices: vec![0],
-            ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
-            indoor_temp_input_indices: vec![],
-            solar_input_indices: HashMap::new(),
-            c_zone_j_k: HashMap::new(),
-            node_capacitances: HashMap::new(),
-            node_index: HashMap::new(),
-        };
-        let area_m2 = 10.0;
-        let config = ThermalSolverConfig {
-            indoor_zone_id: ZoneId(1),
-            window_properties: HashMap::new(),
-            window_zone_ids: HashMap::new(),
-            window_ids_sorted: Vec::new(),
-            exterior_surfaces: vec![],
-            interior_lwr_zones: vec![],
-            infiltration: vec![],
-            ventilation_flow_m3_s: 0.0,
-            ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
-            supply_duct_leakage_m3_s: 0.0,
-            return_duct_leakage_m3_s: 0.0,
-            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
-            interior_solar_zones: Vec::new(),
-            boundary_diagnostics: vec![],
-            film_coefficient_model: FilmCoefficientModel::PerStepTarp,
-            interior_convection_injections: vec![InteriorConvectionInjection {
-                surface_state_index: 1,
-                zone_state_index: 0,
-                area_m2,
-                tilt_deg: 90.0,
-                static_r_film_int_m2_k_w: 1.0 / 3.076,
-                c_surface_j_k: c_w,
-                c_zone_j_k: c_z,
-            }],
-            ideal_capacity_degraded_threshold: 3,
-        };
+        let env = env_for_temp(20.0, 20.0);
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             ..Default::default()
@@ -8692,15 +8795,7 @@ mod tests {
 
         // ΔT = 1 K: the TARP coefficient sits below the frozen static, the
         // correction is withheld, the counter reads the skip.
-        let mut solver = ThermalSolver::new(
-            model.clone(),
-            wiring.clone(),
-            config.clone(),
-            60.0,
-            &env,
-            indoor,
-        )
-        .unwrap();
+        let (_, mut solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
         solver.x[0] = 20.0;
         solver.x[1] = 21.0;
         let mut update = DomainUpdate::empty(hares_types::THERMAL);
@@ -8716,7 +8811,7 @@ mod tests {
 
         // ΔT = 20 K: the TARP coefficient exceeds the frozen static, the
         // correction applies, the counter reads zero.
-        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, indoor).unwrap();
+        let (_, mut solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
         solver.x[0] = 20.0;
         solver.x[1] = 40.0;
         let mut update = DomainUpdate::empty(hares_types::THERMAL);
