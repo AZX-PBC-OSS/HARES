@@ -576,7 +576,7 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
     }
     insert_opt(&mut params, "cooling_capacity_w", ac.capacity_w);
     if !use_rating {
-        if ac.eir.is_some() || ac.dx.stage_eirs.is_none() {
+        if ac.eir.is_some() || (ac.seer.is_none() && ac.dx.stage_eirs.is_none()) {
             params.insert("eir".into(), json!(eir));
         }
         insert_opt(&mut params, "efficiency_seer", ac.seer);
@@ -595,9 +595,13 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
     insert_dx_params(&mut params, &ac.dx, "stage_capacities_w", "stage_eirs")?;
 
     // Build a typed config only for a plain explicit-efficiency spec. A
-    // rating or any DX extension routes through composition-time defaults
-    // resolution, which rebuilds and validates the typed config.
-    let typed_config = if ac.autosize || use_rating || !ac.dx.is_empty() {
+    // seasonal rating or any DX extension routes through composition-time
+    // defaults resolution, which rebuilds and validates the typed config.
+    let typed_config = if ac.autosize
+        || use_rating
+        || !ac.dx.is_empty()
+        || (ac.eir.is_none() && ac.seer.is_some())
+    {
         None
     } else {
         let cfg = CentralAirConditionerConfig {
@@ -801,7 +805,9 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
     }
     insert_opt(&mut params, "cooling_capacity_w", ac.capacity_w);
     if !use_rating {
-        params.insert("eir".into(), json!(eir));
+        if ac.eir.is_some() || (ac.eer.is_none() && ac.dx.stage_eirs.is_none()) {
+            params.insert("eir".into(), json!(eir));
+        }
         insert_opt(&mut params, "efficiency_eer", ac.eer);
     }
     insert_opt(&mut params, "zone_id", ac.zone_id);
@@ -815,40 +821,42 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
     }
     insert_dx_params(&mut params, &ac.dx, "stage_capacities_w", "stage_eirs")?;
 
-    let typed_config = if ac.autosize || use_rating || !ac.dx.is_empty() {
-        None
-    } else {
-        let cfg = RoomAcConfig {
-            equipment_id: None,
-            zone_id: ac.zone_id,
-            capacity_w: ac.capacity_w.unwrap(),
-            eir,
-            setpoint: setpoint_config(ac.heating_setpoint_c, ac.cooling_setpoint_c),
-            hysteresis_c: None,
-            airflow_m3_s_per_w: None,
-            fraction_load_served: None,
-            biquadratic_x1_min: None,
-            biquadratic_x1_max: None,
-            biquadratic_x2_min: None,
-            biquadratic_x2_max: None,
-            ff_min: None,
-            ff_max: None,
-            plf_min: None,
-            plf_max: None,
-            shr: ac.shr,
-            startup_cd: None,
-            plf_cd: None,
-            crankcase_heater_w: None,
-            crankcase_heater_threshold_c: None,
-            crankcase_capacity_curve_coeffs: None,
-            min_oat_compressor_cooling_c: None,
-            curves: None,
+    let typed_config =
+        if ac.autosize || use_rating || !ac.dx.is_empty() || (ac.eir.is_none() && ac.eer.is_some())
+        {
+            None
+        } else {
+            let cfg = RoomAcConfig {
+                equipment_id: None,
+                zone_id: ac.zone_id,
+                capacity_w: ac.capacity_w.unwrap(),
+                eir,
+                setpoint: setpoint_config(ac.heating_setpoint_c, ac.cooling_setpoint_c),
+                hysteresis_c: None,
+                airflow_m3_s_per_w: None,
+                fraction_load_served: None,
+                biquadratic_x1_min: None,
+                biquadratic_x1_max: None,
+                biquadratic_x2_min: None,
+                biquadratic_x2_max: None,
+                ff_min: None,
+                ff_max: None,
+                plf_min: None,
+                plf_max: None,
+                shr: ac.shr,
+                startup_cd: None,
+                plf_cd: None,
+                crankcase_heater_w: None,
+                crankcase_heater_threshold_c: None,
+                crankcase_capacity_curve_coeffs: None,
+                min_oat_compressor_cooling_c: None,
+                curves: None,
+            };
+            Some(
+                EquipmentConfig::from_typed(ac.name.clone(), "Room AC".to_string(), cfg)
+                    .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?,
+            )
         };
-        Some(
-            EquipmentConfig::from_typed(ac.name.clone(), "Room AC".to_string(), cfg)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?,
-        )
-    };
 
     make_spec(
         "Room AC",
@@ -1065,7 +1073,7 @@ fn heat_pump_heater_spec(
     }
     insert_opt(&mut params, "heating_capacity_w", capacity_w);
     if !use_rating {
-        if dx.stage_eirs.is_none() {
+        if hspf.is_none() && dx.stage_eirs.is_none() {
             params.insert("heating_eir".into(), json!(heating_eir));
         }
         if hspf.is_some() {
@@ -1091,7 +1099,7 @@ fn heat_pump_heater_spec(
         "stage_heating_eirs",
     )?;
 
-    let typed_config = if autosize || use_rating || !dx.is_empty() {
+    let typed_config = if autosize || use_rating || !dx.is_empty() || hspf.is_some() {
         None
     } else {
         let common = HeatPumpCommonConfig {
@@ -1322,7 +1330,7 @@ fn heat_pump_cooler_spec(
     }
     insert_opt(&mut params, "cooling_capacity_w", capacity_w);
     if !use_rating {
-        if dx.stage_eirs.is_none() {
+        if seer.is_none() && dx.stage_eirs.is_none() {
             params.insert("cooling_eir".into(), json!(cooling_eir));
         }
         if seer.is_some() {
@@ -1345,7 +1353,7 @@ fn heat_pump_cooler_spec(
         "stage_cooling_eirs",
     )?;
 
-    let typed_config = if autosize || use_rating || !dx.is_empty() {
+    let typed_config = if autosize || use_rating || !dx.is_empty() || seer.is_some() {
         None
     } else {
         let common = HeatPumpCommonConfig {

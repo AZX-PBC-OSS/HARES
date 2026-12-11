@@ -741,6 +741,10 @@ fn landed_resolver_field_overrides_win_over_serialized_parameters() {
 
     let cfg: CentralAirConditionerConfig = typed(&spec);
     assert_eq!(cfg.eir, 0.30);
+    assert!(
+        cfg.stage_eirs.is_none(),
+        "a landed scalar EIR override must not be shadowed by rating-fabricated stage EIRs"
+    );
     assert_eq!(cfg.number_of_speeds, 4);
     assert_eq!(
         cfg.speed_control_mode,
@@ -1090,7 +1094,6 @@ fn typed_default_speed_count_does_not_suppress_rating_inference() {
     .expect("AC config builds");
     let mut params = Map::new();
     params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
-    params.insert("eir".to_string(), json!(0.22));
     params.insert("rating".to_string(), json!({"kind": "SEER", "value": 22.0}));
     let mut spec = dx_spec("Air Conditioner", params);
     spec.typed_config = Some(eq_cfg);
@@ -1257,5 +1260,90 @@ fn stage_eirs_without_a_matching_capacity_ladder_are_rejected() {
         let err = resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
             .expect_err("two EIRs cannot describe a different runtime capacity ladder");
         assert!(err.to_string().contains("stage"), "{name}: {err}");
+    }
+}
+
+/// A caller-declared measured scalar EIR wins over a co-declared seasonal
+/// rating across every DX class: no rating-derived `stage_eirs` table is
+/// fabricated to shadow it, and scalar ACs/ASHPs are not promoted to
+/// multi-speed solely from the seasonal rating.
+#[test]
+fn measured_scalar_eir_wins_over_seasonal_rating_across_dx_classes() {
+    use hares_equipment::hvac::heat_pump_config::{HeatPumpCoolerConfig, HeatPumpHeaterConfig};
+
+    let defaults = repo_defaults();
+
+    // Central AC with explicit scalar EIR + SEER 16: stays single-speed and
+    // preserves scalar EIR 0.30 without fabricated stage_eirs.
+    let mut ac_params = Map::new();
+    ac_params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    ac_params.insert("eir".to_string(), json!(0.30));
+    ac_params.insert("efficiency_seer".to_string(), json!(16.0));
+    let mut ac = dx_spec("Air Conditioner", ac_params);
+    resolve_dx_spec_with_defaults(&mut ac, &defaults, &mut Vec::new())
+        .expect("central AC with measured EIR + SEER resolves");
+    let ac_cfg: CentralAirConditionerConfig = typed(&ac);
+    assert_eq!(ac_cfg.eir, 0.30);
+    assert!(ac_cfg.stage_eirs.is_none());
+    assert!(ac_cfg.stage_capacities_w.is_none());
+    assert_eq!(ac_cfg.number_of_speeds, 1);
+    assert_eq!(ac_cfg.speed_control_mode, None);
+
+    // Room AC with explicit scalar EIR + EER 11: measured EIR wins.
+    let mut room_params = Map::new();
+    room_params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
+    room_params.insert("eir".to_string(), json!(0.30));
+    room_params.insert("efficiency_eer".to_string(), json!(11.0));
+    let mut room = dx_spec("Room AC", room_params);
+    resolve_dx_spec_with_defaults(&mut room, &defaults, &mut Vec::new())
+        .expect("room AC with measured EIR + EER resolves");
+    let room_cfg: RoomAcConfig = typed(&room);
+    assert_eq!(room_cfg.eir, 0.30);
+
+    // ASHP Cooler and MSHP Cooler with explicit cooling_eir + SEER 18.
+    for (name, expected_stages) in [("ASHP Cooler", None), ("MSHP Cooler", Some(4))] {
+        let mut params = Map::new();
+        params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        params.insert("cooling_eir".to_string(), json!(0.30));
+        params.insert("efficiency_seer".to_string(), json!(18.0));
+        let mut spec = dx_spec(name, params);
+        resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .unwrap_or_else(|err| panic!("{name} resolves: {err}"));
+        let cfg: HeatPumpCoolerConfig = typed(&spec);
+        assert_eq!(cfg.common.cooling_eir, Some(0.30), "{name} scalar EIR wins");
+        assert!(
+            cfg.common.stage_cooling_eirs.is_none(),
+            "{name} must not fabricate stage_cooling_eirs over measured cooling_eir"
+        );
+        assert_eq!(
+            cfg.common.stage_cooling_capacities_w.as_ref().map(Vec::len),
+            expected_stages,
+            "{name} stage count"
+        );
+    }
+
+    // ASHP Heater and MSHP Heater with explicit heating_eir + HSPF 10.
+    for (name, expected_stages) in [("ASHP Heater", None), ("MSHP Heater", Some(4))] {
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".to_string(), json!(24_000.0));
+        params.insert("heating_eir".to_string(), json!(0.35));
+        params.insert("efficiency_hspf".to_string(), json!(10.0));
+        if name == "ASHP Heater" {
+            params.insert("backup_capacity_w".to_string(), json!(5_000.0));
+        }
+        let mut spec = dx_spec(name, params);
+        resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .unwrap_or_else(|err| panic!("{name} resolves: {err}"));
+        let cfg: HeatPumpHeaterConfig = typed(&spec);
+        assert_eq!(cfg.common.heating_eir, Some(0.35), "{name} scalar EIR wins");
+        assert!(
+            cfg.common.stage_heating_eirs.is_none(),
+            "{name} must not fabricate stage_heating_eirs over measured heating_eir"
+        );
+        assert_eq!(
+            cfg.common.stage_heating_capacities_w.as_ref().map(Vec::len),
+            expected_stages,
+            "{name} stage count"
+        );
     }
 }

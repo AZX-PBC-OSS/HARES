@@ -60,6 +60,16 @@
 //!   (7 allocations, named in the test below; with zero curve-index
 //!   clamps because the resolved per-stage curves keep the clamp from
 //!   firing);
+//! - the active-PV-optics windows (the cz6b parity dwelling with
+//!   Martin-Ruiz IAM, a Sandia part-load inverter, an export cap, and
+//!   either `OppositeSurface` or `GroundViewFactor` bifacial rear
+//!   irradiance, a 96-step warm-in then 96 asserted steps) pin zero
+//!   steady-state allocations;
+//! - the custom-curve June cooling window (the cz5a minisplit with a
+//!   dwelling-level `curves` override carrying four stages and per-stage
+//!   flow-fraction bounds, a 480-step warm-in then 96 asserted steps)
+//!   pins zero steady-state allocations while verifying the overridden
+//!   curves surface on `hvac_stage_table` and alter runtime cooling draw;
 //! - the recording-enabled January window (the cz6b parity dwelling with
 //!   live `Memory` reports covering both identity and gather projections
 //!   inside a single pre-sized chunk) pins zero steady-state allocations
@@ -481,6 +491,34 @@ fn custom_curve_cooling_dwelling() -> Dwelling {
 #[test]
 fn the_custom_multi_stage_curve_steps_allocate_nothing() {
     let mut dwelling = custom_curve_cooling_dwelling();
+    let table = dwelling
+        .hvac_stage_table("MSHP Cooler")
+        .expect("the overridden minisplit cooler exposes a stage table");
+    let reported_curves = table
+        .curves
+        .expect("dwelling hvac_stage_table reflects the overridden curves");
+    assert_eq!(reported_curves.stages.len(), 4);
+    assert_eq!(
+        reported_curves.stages[0].capacity_ft,
+        Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        reported_curves.stages[0]
+            .bounds
+            .as_ref()
+            .and_then(|b| b.ff_min),
+        Some(0.50),
+        "stage 0 flow bound must reflect the dwelling-level override"
+    );
+    assert_eq!(
+        reported_curves.stages[3]
+            .bounds
+            .as_ref()
+            .and_then(|b| b.ff_max),
+        Some(1.35),
+        "stage 3 flow bound must reflect the dwelling-level override"
+    );
+
     let mut step_result = StepResult::default();
     step_n(&mut dwelling, &mut step_result, 480, "warm-in");
 
@@ -499,11 +537,13 @@ fn the_custom_multi_stage_curve_steps_allocate_nothing() {
     let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     let mut cooling_steps = 0;
+    let mut custom_net_electric_w = 0.0;
     for step in 0..96 {
         dwelling
             .step_into(&mut step_result)
             .unwrap_or_else(|err| panic!("asserted step {step} must succeed: {err:?}"));
         cooling_steps += usize::from(step_result.hvac_cooling_w > 0.0);
+        custom_net_electric_w += step_result.net_electric_power_w;
     }
     let after = thread_allocations().expect("the counting allocator is installed");
     assert!(
@@ -523,7 +563,27 @@ fn the_custom_multi_stage_curve_steps_allocate_nothing() {
          stay allocation-free in the step loop",
         after - before,
     );
+
+    // Confirm the override materially reached runtime rather than silently
+    // running shipped curves: step the same window without the override and
+    // verify the summed electrical draw diverges.
+    let mut baseline = june_gas_water_heater_dwelling();
+    let mut baseline_result = StepResult::default();
+    step_n(&mut baseline, &mut baseline_result, 480, "baseline warm-in");
+    let mut baseline_net_electric_w = 0.0;
+    for step in 0..96 {
+        baseline
+            .step_into(&mut baseline_result)
+            .unwrap_or_else(|err| panic!("baseline step {step} must succeed: {err:?}"));
+        baseline_net_electric_w += baseline_result.net_electric_power_w;
+    }
+    assert!(
+        (custom_net_electric_w - baseline_net_electric_w).abs() > 1_000.0,
+        "custom curves must change runtime electrical draw relative to shipped curves \
+         (custom={custom_net_electric_w}, baseline={baseline_net_electric_w})"
+    );
 }
+
 /// Recording-enabled steady-state allocation witness: configures real `Memory`
 /// reports covering both `ReportProjection::Identity` (`verbosity = 2`) and
 /// `ReportProjection::Gather` (`verbosity = 1`) inside a chunk larger than the

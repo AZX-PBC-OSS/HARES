@@ -2800,10 +2800,20 @@ fn assemble_from_blueprint_with_seed(
         &bp.inputs.hpxml.record().display(),
     )?;
 
+    debug_assert_eq!(
+        equipment_specs.len(),
+        hvac_autosize.len(),
+        "the autosize flags are index-aligned with the specs"
+    );
     let registry = EquipmentRegistry::new();
     let mut equipment: Vec<Box<dyn Equipment>> = Vec::new();
     let mut equipment_by_rng_stream: HashMap<u64, (String, &str)> = HashMap::new();
-    for (spec, rng_identity) in equipment_specs.iter().zip(&rng_identities) {
+    let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
+    for ((spec, rng_identity), &autosize) in equipment_specs
+        .iter()
+        .zip(&rng_identities)
+        .zip(&hvac_autosize)
+    {
         if HANDLED_OUTSIDE_REGISTRY.contains(&spec.name.as_str()) {
             continue;
         }
@@ -2814,6 +2824,14 @@ fn assemble_from_blueprint_with_seed(
         // constructor and `init` both read, so every constructor-time
         // decision sees the same config the step's flows follow.
         let mut merged_cfg = merged_equipment_config(spec, &override_root)?;
+        if let Some(table) = hares_input::HvacStageTable::from_spec_and_effective_config(
+            spec,
+            &merged_cfg,
+            autosize,
+        )? {
+            let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+            hvac_stage_tables.insert(display.to_string(), table);
+        }
         // The dwelling identity the schedule-source key derivations key
         // on: the config-stable building id, attached before the
         // constructor and init both read the config, so every conversion
@@ -3085,21 +3103,6 @@ fn assemble_from_blueprint_with_seed(
         .humidity_ratios
         .iter()
         .map(|(&z, &w)| (z, w))
-        .collect();
-
-    debug_assert_eq!(
-        equipment_specs.len(),
-        hvac_autosize.len(),
-        "the autosize flags are index-aligned with the specs"
-    );
-    let hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = equipment_specs
-        .iter()
-        .zip(&hvac_autosize)
-        .filter_map(|(spec, &autosize)| {
-            let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
-            hares_input::HvacStageTable::from_spec_with_autosize(spec, autosize)
-                .map(|table| (display.to_string(), table))
-        })
         .collect();
 
     let mut dwelling = Dwelling {
@@ -3830,14 +3833,17 @@ impl Dwelling {
     }
 
     /// The post-autosize stage table of the DX equipment named `name`, or
-    /// `None` when no such equipment exists or it is not a DX unit the
-    /// composition-time resolver owns.
+    /// `None` when no such equipment exists, it is not a DX unit the
+    /// composition-time resolver owns, or it was replaced via
+    /// [`Self::replace_equipment`] or added at runtime without a
+    /// composition-resolved spec.
     ///
     /// `name` matches the equipment's display name (its instance name when
     /// set, its canonical name otherwise). The table is derived from the
-    /// post-autosize specs at assembly, so an autosized unit reports its
-    /// filled capacity ladder while still flagging that the capacity was
-    /// deferred. The result is independent of [`Self::resolved_model`],
+    /// post-autosize specs with dwelling-level overrides applied at assembly,
+    /// so an autosized or overridden unit reports its effective curves and
+    /// capacity ladder while still flagging that capacity was deferred when
+    /// autosized. The result is independent of [`Self::resolved_model`],
     /// which is left untouched.
     #[must_use]
     pub fn hvac_stage_table(&self, name: &str) -> Option<hares_input::HvacStageTable> {

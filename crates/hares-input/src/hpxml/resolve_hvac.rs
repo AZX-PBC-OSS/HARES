@@ -463,6 +463,12 @@ pub fn resolve_dx_spec_with_defaults(
     let is_ductless = matches!(name.as_str(), "Room AC" | "MSHP Cooler" | "MSHP Heater");
 
     materialize_typed_dx_parameters(spec, axis);
+    let scalar_eir_key = dx_scalar_eir_key(axis, &name);
+    let explicit_scalar_eir = spec
+        .parameters
+        .get(scalar_eir_key)
+        .and_then(Value::as_f64)
+        .is_some();
     normalize_dx_speed_control_mode(&mut spec.parameters, &display)?;
     let mut changed = fold_declared_rating(
         &mut spec.parameters,
@@ -561,9 +567,10 @@ pub fn resolve_dx_spec_with_defaults(
         } else if matches!(name.as_str(), "MSHP Cooler" | "MSHP Heater") {
             set_speed_fallback(&mut spec.parameters, 4);
             changed = true;
-        } else if seer_from_params(&spec.parameters).is_some()
-            || eer_from_params(&spec.parameters).is_some()
-            || cspf_from_params(&spec.parameters).is_some()
+        } else if !explicit_scalar_eir
+            && (seer_from_params(&spec.parameters).is_some()
+                || eer_from_params(&spec.parameters).is_some()
+                || cspf_from_params(&spec.parameters).is_some())
         {
             apply_default_hvac_speed_fallback(
                 &mut spec.parameters,
@@ -613,6 +620,7 @@ pub fn resolve_dx_spec_with_defaults(
             axis.is_heating(),
             warnings,
             !declared_curves,
+            !explicit_scalar_eir,
         )?;
         changed = true;
     }
@@ -638,7 +646,6 @@ pub fn resolve_dx_spec_with_defaults(
     // not strand a multi-speed CSPF unit on the fixed-speed analytical EIR
     // conversion. Native/bridged resolution or a measured EIR must supply
     // the efficiency instead.
-    let scalar_eir_key = dx_scalar_eir_key(axis, &name);
     if axis == DxAxis::Cooling
         && n_speeds_from_params(&spec.parameters) > 1
         && cspf_from_params(&spec.parameters).is_some()
@@ -702,13 +709,30 @@ fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
         typed_capacity,
         axis.capacity_key(),
     );
-    copy_typed_parameter(
-        &mut spec.parameters,
-        fields,
-        &spec.typed_overrides,
-        typed_eir,
-        typed_eir,
-    );
+    // `eir` on standalone AC typed configs is a required non-optional struct
+    // field. When the raw parameter bag already states a rating or seasonal
+    // efficiency and `typed_overrides` did not override `eir`, do not mistake
+    // the struct's placeholder scalar for a caller-declared measured EIR.
+    let has_rating_or_efficiency = spec.parameters.get("rating").is_some_and(|v| !v.is_null())
+        || [
+            "efficiency_seer",
+            "efficiency_eer",
+            "efficiency_hspf",
+            "efficiency_cop",
+            "cooling_efficiency",
+            "heating_efficiency",
+        ]
+        .iter()
+        .any(|key| spec.parameters.get(*key).and_then(Value::as_f64).is_some());
+    if spec.typed_overrides.contains_key(typed_eir) || !has_rating_or_efficiency {
+        copy_typed_parameter(
+            &mut spec.parameters,
+            fields,
+            &spec.typed_overrides,
+            typed_eir,
+            typed_eir,
+        );
+    }
     // `number_of_speeds` is a non-optional typed field with a serde default
     // of one. An explicit override or a non-default typed value is a real
     // declaration; an unoverridden default of one remains eligible for
@@ -1683,17 +1707,21 @@ pub(crate) fn speed_control_mode_from_params(
     is_heating: bool,
 ) -> Option<SpeedControlMode> {
     match params.get("speed_control_mode").and_then(Value::as_str)? {
-        "single_speed" => Some(SpeedControlMode::SingleSpeed),
+        "single_speed" | "SingleSpeed" => Some(SpeedControlMode::SingleSpeed),
         "two_speed" => Some(if is_heating {
             SpeedControlMode::TwoSpeedTime
         } else {
             SpeedControlMode::TwoSpeedSetpoint
         }),
-        "two_speed_setpoint" => Some(SpeedControlMode::TwoSpeedSetpoint),
-        "two_speed_time" => Some(SpeedControlMode::TwoSpeedTime),
-        "two_speed_alternating" => Some(SpeedControlMode::TwoSpeedAlternating),
-        "variable_speed" => Some(SpeedControlMode::VariableSpeedIdeal),
-        "multi_speed_interpolated" => Some(SpeedControlMode::MultiSpeedInterpolated),
+        "two_speed_setpoint" | "TwoSpeedSetpoint" => Some(SpeedControlMode::TwoSpeedSetpoint),
+        "two_speed_time" | "TwoSpeedTime" => Some(SpeedControlMode::TwoSpeedTime),
+        "two_speed_alternating" | "TwoSpeedAlternating" => {
+            Some(SpeedControlMode::TwoSpeedAlternating)
+        }
+        "variable_speed" | "VariableSpeedIdeal" => Some(SpeedControlMode::VariableSpeedIdeal),
+        "multi_speed_interpolated" | "MultiSpeedInterpolated" => {
+            Some(SpeedControlMode::MultiSpeedInterpolated)
+        }
         _ => None,
     }
 }
@@ -5263,11 +5291,14 @@ fn apply_multispeed_parameters(
         is_heating,
         warnings,
         true,
+        true,
     )
 }
 
 /// Resolve one axis's rating-derived stage data, optionally leaving a
-/// caller-declared curve family and its parent bounds untouched.
+/// caller-declared curve family, its parent bounds, or a measured scalar EIR
+/// untouched.
+#[allow(clippy::too_many_arguments)]
 fn apply_multispeed_parameters_with_curve_emission(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
@@ -5276,6 +5307,7 @@ fn apply_multispeed_parameters_with_curve_emission(
     is_heating: bool,
     warnings: &mut Vec<Warning>,
     emit_curves: bool,
+    emit_stage_eirs: bool,
 ) -> Result<(), HpxmlError> {
     let n_speeds = params
         .get("number_of_speeds")
@@ -5571,8 +5603,10 @@ fn apply_multispeed_parameters_with_curve_emission(
     for i in 0..stage_count {
         let ratio = capacity_ratios[i];
         params.insert(format!("{stage_ratio_prefix}_{i}"), json!(ratio));
-        let cop = cops[i].max(1e-6);
-        params.insert(format!("{stage_eir_prefix}_{i}"), json!(1.0 / cop));
+        if emit_stage_eirs {
+            let cop = cops[i].max(1e-6);
+            params.insert(format!("{stage_eir_prefix}_{i}"), json!(1.0 / cop));
+        }
         if !is_heating && i < shrs.len() {
             params.insert(format!("shr_{i}"), json!(shrs[i]));
         }

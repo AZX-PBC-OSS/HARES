@@ -194,6 +194,12 @@ class TestConstructorSurface:
         with pytest.raises(ValueError, match="unknown field"):
             AirConditioner("X", autosize=True, curves=curves)
 
+    def test_rating_rejects_unknown_key(self) -> None:
+        # Unknown keys in ``rating`` are rejected just like ``curves``.
+        rating: Any = {"kind": "SEER", "value": 16.0, "bogus": 1}
+        with pytest.raises(ValueError, match="unknown field"):
+            AirConditioner("X", autosize=True, rating=rating)
+
     def test_curves_rejects_wrong_array_length(self) -> None:
         with pytest.raises(ValueError, match="invalid curve set"):
             AirConditioner(
@@ -605,3 +611,93 @@ class TestEndToEnd:
         table = restored.hvac_stage_table("Custom AC")
         assert table is not None
         assert table.get("curves") == TWO_STAGE_CURVES
+
+    def test_positional_ac_measured_eir_wins_over_seer(self) -> None:
+        # Preserved positional constructor passing both measured EIR (0.30)
+        # and SEER (16.0): the measured scalar EIR must win at composition and
+        # runtime rather than being overwritten by SEER-derived stage EIRs.
+        bp_both = _replace_hvac(
+            _blueprint(start_time="2019-07-15T12:00:00", duration_s=7200),
+            cooling=AirConditioner("AC", False, 24000.0, 0.30, 16.0),
+        )
+        table = bp_both.hvac_stage_table("AC")
+        assert table is not None
+        assert table["stage_capacities_w"] == [24000.0]
+        assert table["stage_eirs"] == []
+        assert "speed_control_mode" not in table
+
+        resolved = next(
+            entry for entry in bp_both.validate()["equipment"] if entry["name"] == "AC"
+        )
+        parameters = {
+            parameter["name"]: parameter["value"] for parameter in resolved["parameters"]
+        }
+        assert parameters["rated_eir"] == pytest.approx(0.30)
+
+        bp_eir_only = _replace_hvac(
+            _blueprint(start_time="2019-07-15T12:00:00", duration_s=7200),
+            cooling=AirConditioner("AC", False, 24000.0, 0.30),
+        )
+        dw_both = bp_both.build()
+        dw_eir_only = bp_eir_only.build()
+        dw_both.initialize()
+        dw_eir_only.initialize()
+        both_power = 0.0
+        eir_only_power = 0.0
+        for _ in range(120):
+            both_power += dw_both.step()["net_electric_power_w"]
+            eir_only_power += dw_eir_only.step()["net_electric_power_w"]
+        assert both_power == pytest.approx(eir_only_power, rel=1e-9)
+
+    def test_dwelling_hvac_stage_table_reflects_curves_override(self) -> None:
+        custom: HvacCurveSet = {
+            "stages": [
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "bounds": {"ff_min": 0.50, "ff_max": 1.50},
+                },
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "bounds": {"ff_min": 0.55, "ff_max": 1.45},
+                },
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "bounds": {"ff_min": 0.60, "ff_max": 1.40},
+                },
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "bounds": {"ff_min": 0.65, "ff_max": 1.35},
+                },
+            ]
+        }
+        bp = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                duration=3600,
+                time_res=60,
+                start_time="2019-07-15T12:00:00",
+            ),
+            overrides={"MSHP Cooler": {"curves": custom}},
+        )
+        _replace_hvac(
+            bp,
+            cooling=MSHPCooler(
+                "MSHP Cooler", autosize=False, capacity_w=9000.0, seer=18.0
+            ),
+        )
+        pre_table = bp.hvac_stage_table("MSHP Cooler")
+        assert pre_table is not None
+        assert pre_table.get("curves") != custom
+
+        dw = bp.build()
+        post_table = dw.hvac_stage_table("MSHP Cooler")
+        assert post_table is not None
+        assert post_table.get("curves") == custom

@@ -76,7 +76,7 @@ fn hvac_stage_table_for(specs: &[EquipmentSpec], name: &str) -> Option<HvacStage
     let spec = specs
         .iter()
         .find(|spec| spec.instance_name.as_deref().unwrap_or(&spec.name) == name)?;
-    HvacStageTable::from_spec(spec)
+    HvacStageTable::from_spec(spec).ok().flatten()
 }
 
 impl DwellingBlueprint {

@@ -396,6 +396,8 @@ impl PartialEq for OneShotFlag {
 /// Equipment configuration set once at initialization and never modified at runtime.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HvacConfig {
+    /// Equipment instance name, populated from `EquipmentConfig::name` at init.
+    pub name: String,
     pub equipment_type: HvacEquipmentType,
     /// The zone the unit conditions; `None` until `HvacEquipment::init`
     /// resolves it.
@@ -633,6 +635,7 @@ impl HvacEquipment {
         };
         Self {
             config: HvacConfig {
+                name: String::new(),
                 equipment_type,
                 zone_id,
                 shr: 1.0,
@@ -771,6 +774,7 @@ impl HvacEquipment {
     }
 
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);
         self.update_zone_heat_fractions()?;
         self.thermostat_fsm.thermostat = ThermostatConfig {
@@ -1489,14 +1493,13 @@ impl HvacEquipment {
         // biquadratic curves — HARES mirrors this at the curve-evaluation level.
         let is_eir = !curve_index.is_multiple_of(2);
         let has_curve_pairs = self.config.biquadratic_coeffs.len() > 1;
-        let (output_min, output_max) = if has_curve_pairs {
-            if is_eir {
-                (Some(EIR_OUTPUT_FLOOR), None)
-            } else {
-                (Some(0.0_f64), None)
-            }
+        // Leave EIR curves unclamped inside BiquadraticCurve::evaluate so the
+        // one-shot floor diagnostic logs the true pre-clamp value rather than
+        // the floor itself.
+        let output_min = if has_curve_pairs && !is_eir {
+            Some(0.0_f64)
         } else {
-            (None, None)
+            None
         };
         let curve = BiquadraticCurve {
             coeffs,
@@ -1504,11 +1507,12 @@ impl HvacEquipment {
             x2_bounds: self.config.biquadratic_x2_bounds,
             warn_on_clamp: false,
             output_min,
-            output_max,
+            output_max: None,
         };
         let value = curve.evaluate(t_indoor_c, t_outdoor_c);
-        if is_eir && has_curve_pairs && value <= EIR_OUTPUT_FLOOR {
+        if is_eir && has_curve_pairs && (value < EIR_OUTPUT_FLOOR || value.is_nan()) {
             self.note_eir_output_clamped(curve_index, value);
+            return EIR_OUTPUT_FLOOR;
         }
         value
     }
@@ -1518,6 +1522,7 @@ impl HvacEquipment {
     fn note_eir_output_clamped(&self, curve_index: usize, value: f64) {
         if self.config.eir_output_clamped_warned.try_fire() {
             tracing::warn!(
+                equipment = %self.config.name,
                 curve_index,
                 value,
                 floor = EIR_OUTPUT_FLOOR,
@@ -1632,7 +1637,7 @@ impl HvacEquipment {
         let adjusted = if curve_index.is_multiple_of(2) {
             adjusted.max(0.0)
         } else {
-            if adjusted < EIR_OUTPUT_FLOOR {
+            if adjusted < EIR_OUTPUT_FLOOR || adjusted.is_nan() {
                 self.note_eir_output_clamped(flow_curve_index, adjusted);
             }
             adjusted.max(EIR_OUTPUT_FLOOR)
@@ -5529,21 +5534,104 @@ mod tests {
     }
 
     /// Odd (EIR) curve evaluations carry the runtime floor while the raw
-    /// evaluation stays unclamped, and the floor warning fires at most once.
+    /// evaluation stays unclamped, and the one-shot floor warning logs the
+    /// equipment name and the actual pre-clamp value rather than the floor.
     #[test]
     fn runtime_eir_floor_clamps_odd_curves_and_warns_once() {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Default, Debug, Clone)]
+        struct RecordedWarn {
+            equipment: Option<String>,
+            curve_index: Option<u64>,
+            value: Option<f64>,
+            floor: Option<f64>,
+        }
+
+        impl Visit for RecordedWarn {
+            fn record_f64(&mut self, field: &Field, value: f64) {
+                match field.name() {
+                    "value" => self.value = Some(value),
+                    "floor" => self.floor = Some(value),
+                    _ => {}
+                }
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                if field.name() == "curve_index" {
+                    self.curve_index = Some(value);
+                }
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "equipment" {
+                    self.equipment = Some(value.to_string());
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "equipment" {
+                    self.equipment = Some(format!("{value:?}"));
+                }
+            }
+        }
+
+        struct WarnCapture(Arc<Mutex<Vec<RecordedWarn>>>);
+
+        impl Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut entry = RecordedWarn::default();
+                event.record(&mut entry);
+                self.0.lock().expect("lock").push(entry);
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCapture(Arc::clone(&events));
+
         let mut hvac = HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1));
+        hvac.config.name = "Test AC".to_string();
         hvac.config.biquadratic_coeffs =
             vec![DEFAULT_BIQUADRATIC_COEFFS, [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
 
-        let floored = hvac.evaluate_biquadratic(1, 19.0, 35.0);
-        assert_eq!(floored, EIR_OUTPUT_FLOOR, "odd EIR output is floored");
+        let (first, second) = tracing::subscriber::with_default(subscriber, || {
+            let first = hvac.evaluate_biquadratic(1, 19.0, 35.0);
+            let second = hvac.evaluate_biquadratic(1, 19.0, 35.0);
+            (first, second)
+        });
+        assert_eq!(first, EIR_OUTPUT_FLOOR, "odd EIR output is floored");
+        assert_eq!(second, EIR_OUTPUT_FLOOR, "repeated evaluation is floored");
         let raw = hvac.evaluate_biquadratic_raw(1, 19.0, 35.0);
         assert!(raw < 0.0, "the raw evaluation stays unclamped: {raw}");
         assert!(
             !hvac.config.eir_output_clamped_warned.try_fire(),
             "the floor warning already fired once"
         );
+
+        let recorded = events.lock().expect("lock");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the floor warning must fire once across repeated clamps"
+        );
+        assert_eq!(recorded[0].equipment.as_deref(), Some("Test AC"));
+        assert_eq!(recorded[0].curve_index, Some(1));
+        assert_eq!(
+            recorded[0].value,
+            Some(-1.0),
+            "warning must report the actual raw pre-clamp EIR, not the floor"
+        );
+        assert_eq!(recorded[0].floor, Some(EIR_OUTPUT_FLOOR));
     }
 
     /// The flow-adjusted EIR output carries the same floor.

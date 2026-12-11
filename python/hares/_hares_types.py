@@ -308,11 +308,13 @@ class HvacCurveSet(TypedDict):
 class HvacStageTable(TypedDict):
     """The composition-resolved stage table of one DX equipment unit.
 
-    Read from ``DwellingBlueprint.hvac_stage_table`` (before the build) and
-    ``Dwelling.hvac_stage_table`` (after autosizing). ``stage_capacities_w``
-    is ``None`` on the pre-build surface while the capacity is deferred to
-    autosizing; ``stage_capacity_ratios`` is populated even then. The
-    optional keys are omitted when the unit does not carry them.
+    Read from ``DwellingBlueprint.hvac_stage_table`` and
+    ``DwellingBlueprintRef.hvac_stage_table`` (before the build), and from
+    ``Dwelling.hvac_stage_table`` (after autosizing and dwelling-level
+    overrides). ``stage_capacities_w`` is ``None`` on the pre-build surface
+    while the capacity is deferred to autosizing; ``stage_capacity_ratios`` is
+    populated even then. The optional keys are omitted when the unit does not
+    carry them.
     """
 
     stage_capacities_w: list[float] | None

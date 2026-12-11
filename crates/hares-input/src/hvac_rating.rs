@@ -204,6 +204,7 @@ impl HvacRatingKind {
 
 /// A metric paired with its value.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HvacRating {
     pub kind: HvacRatingKind,
     pub value: f64,
@@ -585,6 +586,22 @@ mod tests {
         );
         let decoded: HvacRating = serde_json::from_value(encoded).expect("rating deserializes");
         assert_eq!(decoded, rating);
+    }
+
+    /// Unknown fields in a serialized `HvacRating` are rejected rather than
+    /// silently dropped.
+    #[test]
+    fn rating_rejects_unknown_fields() {
+        let err = serde_json::from_value::<HvacRating>(serde_json::json!({
+            "kind": "SEER",
+            "value": 16.0,
+            "bogus": true,
+        }))
+        .expect_err("unknown rating field must be rejected");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -16,9 +16,10 @@
 //! derives the runtime equipment's shared fallback ladder rather than
 //! reporting an absent one.
 
-use hares_equipment::HvacCurveSetConfig;
 use hares_equipment::hvac::SpeedControlMode;
 use hares_equipment::hvac::heat_pump::mini_split_fallback_capacity_ratios;
+use hares_equipment::{ConfigPayload, EquipmentConfig, HvacCurveSetConfig};
+use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -75,19 +76,25 @@ pub struct HvacStageTable {
 
 impl HvacStageTable {
     /// Extract the stage table from a resolved DX spec, deriving `autosize`
-    /// from the spec's own flag. Returns `None` for a spec the
+    /// from the spec's own flag. Returns `Ok(None)` for a spec the
     /// composition-time resolver does not own.
-    #[must_use]
-    pub fn from_spec(spec: &crate::EquipmentSpec) -> Option<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaresError::Equipment`] if the spec carries a malformed
+    /// `curves` or `rating` payload.
+    pub fn from_spec(spec: &crate::EquipmentSpec) -> Result<Option<Self>, HaresError> {
         let autosize = declares_autosize(spec);
-        let mut table = Self::from_spec_with_autosize(spec, autosize)?;
+        let Some(mut table) = Self::from_spec_with_autosize(spec, autosize)? else {
+            return Ok(None);
+        };
         if autosize {
             // A scalar capacity may remain beside the deferral flag (the
             // Python constructor permits that shape), but autosizing will
             // overwrite it. It is not a resolved pre-build absolute ladder.
             table.stage_capacities_w = None;
         }
-        Some(table)
+        Ok(Some(table))
     }
 
     /// Extract the stage table from a resolved DX spec with `autosize`
@@ -96,9 +103,19 @@ impl HvacStageTable {
     /// The built dwelling retains the flag its blueprint spec declared
     /// before autosizing removed it, so its post-autosize table still
     /// reports that the capacity was deferred.
-    #[must_use]
-    pub fn from_spec_with_autosize(spec: &crate::EquipmentSpec, autosize: bool) -> Option<Self> {
-        let axis = DxAxis::for_equipment(&spec.name)?;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaresError::Equipment`] if the spec carries a malformed
+    /// `curves` or `rating` payload.
+    pub fn from_spec_with_autosize(
+        spec: &crate::EquipmentSpec,
+        autosize: bool,
+    ) -> Result<Option<Self>, HaresError> {
+        let Some(axis) = DxAxis::for_equipment(&spec.name) else {
+            return Ok(None);
+        };
+        let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
         let params = &spec.parameters;
         let stage_capacity_ratios = extract_stage_values(params, axis.stage_ratio_key())
             .or_else(|| fallback_stage_capacity_ratios(spec, axis));
@@ -112,11 +129,19 @@ impl HvacStageTable {
         let rated_capacity_w = params.get(axis.capacity_key()).and_then(Value::as_f64);
         let absolute = extract_stage_values(params, axis.stage_capacity_key());
         // A one-capacity mini-split heater is not a complete measured ladder:
-        // the runtime expands it, so the ratios just derived must reconstruct
-        // the absolute stages here too instead of the scalar winning again.
+        // the runtime expands `stage_heating_capacities_w[0]` into the fallback
+        // ladder, so use that same stage-zero base here rather than the scalar.
         let expand_single_capacity = absolute.is_some()
             && !measured_capacity_table_is_authoritative(params, axis)
             && stage_capacity_ratios.is_some();
+        let expansion_base_w = if expand_single_capacity {
+            absolute
+                .as_ref()
+                .and_then(|stages| stages.first().copied())
+                .or(rated_capacity_w)
+        } else {
+            rated_capacity_w
+        };
         let mut stage_capacities_w = if expand_single_capacity {
             None
         } else {
@@ -125,8 +150,8 @@ impl HvacStageTable {
         .or_else(|| {
             stage_capacity_ratios
                 .as_ref()
-                .zip(rated_capacity_w)
-                .map(|(ratios, rated)| ratios.iter().map(|ratio| ratio * rated).collect())
+                .zip(expansion_base_w)
+                .map(|(ratios, base)| ratios.iter().map(|ratio| ratio * base).collect())
         });
         if stage_capacities_w.is_none() && !is_mini_split_spec(spec) {
             // Every non-mini-split runtime falls back to its scalar capacity
@@ -134,11 +159,11 @@ impl HvacStageTable {
             // caller left a contradictory legacy speed count beside it.
             stage_capacities_w = rated_capacity_w.map(|capacity| vec![capacity]);
         }
-        let curves = curves_from_params(params);
+        let curves = curves_from_params(params, display)?;
         let speed_control_mode = speed_control_mode_from_params(params, axis.is_heating());
         let plf_cd = params.get("plf_cd").and_then(Value::as_f64);
-        let rating = rating_from_params(params);
-        Some(Self {
+        let rating = rating_from_params(params, display)?;
+        Ok(Some(Self {
             stage_capacities_w,
             stage_capacity_ratios,
             stage_eirs,
@@ -148,7 +173,154 @@ impl HvacStageTable {
             plf_cd,
             rating,
             autosize,
-        })
+        }))
+    }
+
+    /// Extract the stage table from a resolved DX spec overlaid with its
+    /// effective post-override [`EquipmentConfig`].
+    ///
+    /// Dwelling assembly applies dwelling-level overrides into a merged
+    /// `EquipmentConfig` without mutating the blueprint's `EquipmentSpec`.
+    /// Overlaying the typed fields that changed in `effective_config` keeps
+    /// the built dwelling's stage table aligned with the curves, stage
+    /// ladders, cycling coefficient, and speed-control mode the unit runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaresError::Equipment`] if either the spec or the effective
+    /// config carries a malformed `curves` or `rating` payload.
+    pub fn from_spec_and_effective_config(
+        spec: &crate::EquipmentSpec,
+        effective_config: &EquipmentConfig,
+        autosize: bool,
+    ) -> Result<Option<Self>, HaresError> {
+        let Some(axis) = DxAxis::for_equipment(&spec.name) else {
+            return Ok(None);
+        };
+        let ConfigPayload::Typed {
+            data: Value::Object(merged),
+            ..
+        } = &effective_config.payload
+        else {
+            return Self::from_spec_with_autosize(spec, autosize);
+        };
+        let base = spec
+            .typed_config
+            .as_ref()
+            .and_then(|cfg| match &cfg.payload {
+                ConfigPayload::Typed {
+                    data: Value::Object(map),
+                    ..
+                } => Some(map),
+                _ => None,
+            });
+        if base == Some(merged) {
+            return Self::from_spec_with_autosize(spec, autosize);
+        }
+
+        let mut effective_spec = spec.clone();
+        overlay_effective_dx_fields(&mut effective_spec, axis, base, merged);
+        Self::from_spec_with_autosize(&effective_spec, autosize)
+    }
+}
+
+/// Apply typed DX fields that changed in `merged` (relative to `base`) onto
+/// `spec.parameters` so [`HvacStageTable::from_spec_with_autosize`] reads the
+/// exact effective configuration the runtime equipment receives.
+fn overlay_effective_dx_fields(
+    spec: &mut crate::EquipmentSpec,
+    axis: DxAxis,
+    base: Option<&Map<String, Value>>,
+    merged: &Map<String, Value>,
+) {
+    let field_changed = |key: &str| -> bool {
+        match base {
+            Some(base_map) => merged.get(key) != base_map.get(key),
+            None => merged.contains_key(key),
+        }
+    };
+
+    for key in [
+        "curves",
+        "plf_cd",
+        "speed_control_mode",
+        "min_compressor_fraction",
+        "system_type",
+    ] {
+        if field_changed(key) {
+            match merged.get(key) {
+                Some(value) if !value.is_null() => {
+                    spec.parameters.insert(key.to_string(), value.clone());
+                }
+                _ => {
+                    spec.parameters.remove(key);
+                }
+            }
+        }
+    }
+
+    let standalone_ac = matches!(spec.name.as_str(), "Air Conditioner" | "Room AC");
+    let typed_capacity_key = if standalone_ac {
+        "capacity_w"
+    } else {
+        axis.capacity_key()
+    };
+    if field_changed(typed_capacity_key) {
+        match merged.get(typed_capacity_key) {
+            Some(value) if !value.is_null() => {
+                spec.parameters
+                    .insert(axis.capacity_key().to_string(), value.clone());
+            }
+            _ => {
+                spec.parameters.remove(axis.capacity_key());
+            }
+        }
+    }
+
+    let (typed_caps_key, typed_eirs_key) = match (axis, standalone_ac) {
+        (DxAxis::Cooling, true) => ("stage_capacities_w", "stage_eirs"),
+        (DxAxis::Cooling, false) => ("stage_cooling_capacities_w", "stage_cooling_eirs"),
+        (DxAxis::Heating, _) => ("stage_heating_capacities_w", "stage_heating_eirs"),
+    };
+    if field_changed(typed_caps_key) {
+        remove_indexed_keys(&mut spec.parameters, axis.stage_capacity_key());
+        remove_indexed_keys(&mut spec.parameters, axis.stage_ratio_key());
+        insert_indexed_array(
+            &mut spec.parameters,
+            axis.stage_capacity_key(),
+            merged.get(typed_caps_key),
+        );
+    }
+    if field_changed(typed_eirs_key) {
+        remove_indexed_keys(&mut spec.parameters, axis.stage_eir_key());
+        insert_indexed_array(
+            &mut spec.parameters,
+            axis.stage_eir_key(),
+            merged.get(typed_eirs_key),
+        );
+    }
+    if !axis.is_heating() && field_changed("stage_shrs") {
+        remove_indexed_keys(&mut spec.parameters, "shr");
+        insert_indexed_array(&mut spec.parameters, "shr", merged.get("stage_shrs"));
+    }
+}
+
+fn remove_indexed_keys(params: &mut Map<String, Value>, prefix: &str) {
+    let prefix_with_sep = format!("{prefix}_");
+    params.retain(|key, _| {
+        !key.strip_prefix(&prefix_with_sep)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    });
+}
+
+fn insert_indexed_array(params: &mut Map<String, Value>, prefix: &str, value: Option<&Value>) {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return;
+    };
+    for (index, item) in items.iter().enumerate() {
+        if item.as_f64().is_some() {
+            params.insert(format!("{prefix}_{index}"), item.clone());
+        }
     }
 }
 
@@ -203,34 +375,46 @@ fn fallback_stage_capacity_ratios(spec: &crate::EquipmentSpec, axis: DxAxis) -> 
 /// The resolved typed curve set the resolver wrote, when the unit carries
 /// one.
 ///
-/// The payload is deserialized strictly: a malformed object fails loudly
-/// rather than silently dropping the curve set. The composition resolver
-/// validates the payload before storing the spec, so this parse cannot fail
-/// for a spec that reached a blueprint through either the HPXML or the
-/// programmatic path.
-fn curves_from_params(params: &Map<String, Value>) -> Option<HvacCurveSetConfig> {
-    let value = params.get("curves")?;
+/// The payload is deserialized strictly: a malformed object fails closed with
+/// a structured error rather than panicking or silently dropping the curves.
+fn curves_from_params(
+    params: &Map<String, Value>,
+    display: &str,
+) -> Result<Option<HvacCurveSetConfig>, HaresError> {
+    let Some(value) = params.get("curves") else {
+        return Ok(None);
+    };
     if value.is_null() {
-        return None;
+        return Ok(None);
     }
-    Some(
-        serde_json::from_value(value.clone()).expect(
-            "the composition resolver validates the curves payload before storing the spec",
-        ),
-    )
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|err| {
+            HaresError::Equipment(format!(
+                "equipment '{display}': invalid 'curves' payload: {err}"
+            ))
+        })
 }
 
-/// The caller-declared rating, when the spec carried one. The resolver
-/// validates the payload before folding it into the efficiency keys.
-fn rating_from_params(params: &Map<String, Value>) -> Option<HvacRating> {
-    let value = params.get("rating")?;
+/// The caller-declared rating, when the spec carried one. Fails closed with a
+/// structured error on a malformed payload.
+fn rating_from_params(
+    params: &Map<String, Value>,
+    display: &str,
+) -> Result<Option<HvacRating>, HaresError> {
+    let Some(value) = params.get("rating") else {
+        return Ok(None);
+    };
     if value.is_null() {
-        return None;
+        return Ok(None);
     }
-    Some(
-        serde_json::from_value(value.clone())
-            .expect("the composition resolver validates the rating payload before folding it"),
-    )
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|err| {
+            HaresError::Equipment(format!(
+                "equipment '{display}': invalid 'rating' payload: {err}"
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -261,7 +445,11 @@ mod tests {
     fn non_dx_equipment_has_no_stage_table() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(10_000.0));
-        assert!(HvacStageTable::from_spec(&spec("Gas Furnace", params)).is_none());
+        assert!(
+            HvacStageTable::from_spec(&spec("Gas Furnace", params))
+                .expect("non-DX extraction succeeds")
+                .is_none()
+        );
     }
 
     /// A fully populated multi-speed spec reports its rating, mode, cycling
@@ -288,6 +476,7 @@ mod tests {
         params.insert("curves".to_string(), curves.clone());
 
         let table = HvacStageTable::from_spec(&spec("Air Conditioner", params))
+            .expect("extraction succeeds")
             .expect("a DX spec has a stage table");
         assert_eq!(table.stage_capacities_w, Some(vec![12_000.0, 24_000.0]));
         assert_eq!(table.stage_capacity_ratios, None, "no ratio channel here");
@@ -322,6 +511,7 @@ mod tests {
         params.insert("cooling_eir_stage_1".to_string(), json!(0.3));
 
         let table = HvacStageTable::from_spec(&spec("Air Conditioner", params))
+            .expect("extraction succeeds")
             .expect("a DX spec has a stage table");
         assert_eq!(table.stage_capacity_ratios, Some(vec![0.5, 1.2]));
         let capacities = table
@@ -350,12 +540,15 @@ mod tests {
         params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
         params.insert("eir".to_string(), json!(0.3));
         let spec = spec("Room AC", params);
-        let table = HvacStageTable::from_spec(&spec).expect("a DX spec has a stage table");
+        let table = HvacStageTable::from_spec(&spec)
+            .expect("extraction succeeds")
+            .expect("a DX spec has a stage table");
         assert!(table.stage_capacity_ratios.is_none());
         assert!(table.stage_eirs.is_empty());
         assert_eq!(table.stage_capacities_w, Some(vec![12_000.0]));
 
         let post_autosize = HvacStageTable::from_spec_with_autosize(&spec, true)
+            .expect("extraction succeeds")
             .expect("a post-autosize DX spec has a stage table");
         assert!(post_autosize.autosize);
         assert_eq!(post_autosize.stage_capacities_w, Some(vec![12_000.0]));
@@ -369,9 +562,15 @@ mod tests {
         params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
         params.insert("eir".to_string(), json!(0.3));
         let spec = spec("Air Conditioner", params);
-        assert!(!HvacStageTable::from_spec(&spec).expect("table").autosize);
+        assert!(
+            !HvacStageTable::from_spec(&spec)
+                .expect("extraction succeeds")
+                .expect("table")
+                .autosize
+        );
         assert!(
             HvacStageTable::from_spec_with_autosize(&spec, true)
+                .expect("extraction succeeds")
                 .expect("table")
                 .autosize,
             "the caller-supplied flag wins"
@@ -401,6 +600,7 @@ mod tests {
         params.insert("number_of_speeds".to_string(), json!(4));
         params.insert("speed_control_mode".to_string(), json!("variable_speed"));
         let table = HvacStageTable::from_spec(&spec("MSHP Cooler", params))
+            .expect("extraction succeeds")
             .expect("a mini-split has a stage table");
         assert_eq!(
             table.stage_capacity_ratios,
@@ -426,6 +626,7 @@ mod tests {
         params.insert("number_of_speeds".to_string(), json!(4));
         params.insert("system_type".to_string(), json!("mini-split"));
         let table = HvacStageTable::from_spec(&spec("Air Conditioner", params))
+            .expect("extraction succeeds")
             .expect("a DX spec has a stage table");
         assert_eq!(
             table.stage_capacity_ratios,
@@ -446,6 +647,7 @@ mod tests {
         params.insert("number_of_speeds".to_string(), json!(4));
         params.insert("min_compressor_fraction".to_string(), json!(0.25));
         let table = HvacStageTable::from_spec(&spec("MSHP Heater", params))
+            .expect("extraction succeeds")
             .expect("a mini-split heater has a stage table");
         assert_eq!(
             table.stage_capacity_ratios,
@@ -454,29 +656,26 @@ mod tests {
     }
 
     /// A one-capacity mini-split heater expands to the runtime fallback
-    /// ladder, including the absolute capacities reconstructed from its rated
-    /// scalar, rather than reporting a single-stage table the unit does not run.
+    /// ladder using the stage-zero capacity as base (matching runtime
+    /// `HeatPumpHeater::init_from_typed`), even when the declared scalar
+    /// capacity differs from stage zero.
     #[test]
     fn mini_split_heater_one_capacity_reports_the_expanded_fallback_ladder() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(10_000.0));
-        params.insert("heating_capacity_w_stage_0".to_string(), json!(10_000.0));
+        params.insert("heating_capacity_w_stage_0".to_string(), json!(9_000.0));
         params.insert("heating_eir".to_string(), json!(0.35));
         params.insert("number_of_speeds".to_string(), json!(1));
         let table = HvacStageTable::from_spec(&spec("MSHP Heater", params))
+            .expect("extraction succeeds")
             .expect("a mini-split heater has a stage table");
+        let ratios = hares_equipment::hvac::heat_pump::constants::MSHP_DEFAULT_STAGE_RATIOS;
+        assert_eq!(table.stage_capacity_ratios, Some(ratios.to_vec()));
+        let expected: Vec<f64> = ratios.iter().map(|r| 9_000.0 * r).collect();
         assert_eq!(
-            table.stage_capacity_ratios,
-            Some(hares_equipment::hvac::heat_pump::constants::MSHP_DEFAULT_STAGE_RATIOS.to_vec())
-        );
-        assert_eq!(table.stage_capacities_w.as_ref().map(Vec::len), Some(4));
-        assert_eq!(
-            table
-                .stage_capacities_w
-                .expect("the fallback ladder is absolute")
-                .last()
-                .copied(),
-            Some(12_000.0)
+            table.stage_capacities_w,
+            Some(expected),
+            "inspection ladder must expand from stage-zero capacity (9000 W), not scalar (10000 W)"
         );
     }
 
@@ -489,6 +688,7 @@ mod tests {
         params.insert("cooling_capacity_w_stage_0".to_string(), json!(12_000.0));
         params.insert("cooling_capacity_w_stage_1".to_string(), json!(24_000.0));
         let table = HvacStageTable::from_spec(&spec("MSHP Cooler", params))
+            .expect("extraction succeeds")
             .expect("a mini-split has a stage table");
         assert_eq!(table.stage_capacity_ratios, None);
         assert_eq!(table.stage_capacities_w, Some(vec![12_000.0, 24_000.0]));
@@ -503,8 +703,91 @@ mod tests {
         params.insert("cooling_eir".to_string(), json!(0.3));
         params.insert("number_of_speeds".to_string(), json!(2));
         let table = HvacStageTable::from_spec(&spec("Air Conditioner", params))
+            .expect("extraction succeeds")
             .expect("a DX spec has a stage table");
         assert_eq!(table.stage_capacity_ratios, None);
         assert_eq!(table.stage_capacities_w, Some(vec![24_000.0]));
+    }
+
+    /// Malformed `curves` or `rating` payloads fail closed with a structured
+    /// error instead of panicking on direct public `from_spec` calls.
+    #[test]
+    fn malformed_curves_and_rating_payloads_return_errors_without_panicking() {
+        let mut bad_curves = Map::new();
+        bad_curves.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        bad_curves.insert("curves".to_string(), json!({"stages": "not an array"}));
+        let err = HvacStageTable::from_spec(&spec("Air Conditioner", bad_curves))
+            .expect_err("malformed curves must return Err rather than panicking");
+        assert!(
+            err.to_string().contains("curves"),
+            "error must name curves: {err}"
+        );
+
+        let mut bad_rating = Map::new();
+        bad_rating.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        bad_rating.insert(
+            "rating".to_string(),
+            json!({"kind": "NOT_A_METRIC", "value": 16.0}),
+        );
+        let err = HvacStageTable::from_spec(&spec("Air Conditioner", bad_rating))
+            .expect_err("malformed rating must return Err rather than panicking");
+        assert!(
+            err.to_string().contains("rating"),
+            "error must name rating: {err}"
+        );
+    }
+
+    /// `from_spec_and_effective_config` reflects overridden curves, stage
+    /// ladders, and speed-control mode from the merged runtime config.
+    #[test]
+    fn from_spec_and_effective_config_reflects_overridden_curves_and_mode() {
+        let mut params = Map::new();
+        params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        params.insert("eir".to_string(), json!(0.3));
+        let base_cfg = hares_equipment::hvac::cooling_config::CentralAirConditionerConfig {
+            capacity_w: 24_000.0,
+            eir: 0.3,
+            ..serde_json::from_value(json!({"capacity_w": 24_000.0, "eir": 0.3}))
+                .expect("base AC config")
+        };
+        let mut sp = spec("Air Conditioner", params);
+        sp.typed_config = Some(
+            EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), base_cfg)
+                .expect("base typed config"),
+        );
+
+        let custom_curves: HvacCurveSetConfig = serde_json::from_value(json!({
+            "stages": [{
+                "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "eir_ft": [0.9, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "bounds": {"ff_min": 0.6, "ff_max": 1.4}
+            }]
+        }))
+        .expect("custom curves");
+        let overridden_cfg: hares_equipment::hvac::cooling_config::CentralAirConditionerConfig =
+            serde_json::from_value(json!({
+                "capacity_w": 24_000.0,
+                "eir": 0.3,
+                "speed_control_mode": "SingleSpeed",
+                "plf_cd": 0.2,
+                "curves": custom_curves,
+            }))
+            .expect("overridden AC config");
+        let effective = EquipmentConfig::from_typed(
+            "AC".to_string(),
+            "Air Conditioner".to_string(),
+            overridden_cfg,
+        )
+        .expect("effective typed config");
+
+        let table = HvacStageTable::from_spec_and_effective_config(&sp, &effective, false)
+            .expect("extraction succeeds")
+            .expect("DX table");
+        assert_eq!(table.curves, Some(custom_curves));
+        assert_eq!(
+            table.speed_control_mode,
+            Some(SpeedControlMode::SingleSpeed)
+        );
+        assert_eq!(table.plf_cd, Some(0.2));
     }
 }

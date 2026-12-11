@@ -149,9 +149,9 @@ A mini-split routes to the `MSHP Cooler` / `MSHP Heater` class, so it takes the 
 Two read-only surfaces expose the composition-resolved stage table of a DX unit:
 
 - `DwellingBlueprint.hvac_stage_table(name)` and `DwellingBlueprintRef.hvac_stage_table(name)` read the composition-resolved spec before the build. While the capacity is deferred to autosizing, `stage_capacities_w` is `None` and `stage_capacity_ratios` is already populated.
-- `Dwelling.hvac_stage_table(name)` reads the post-autosize spec, so `stage_capacities_w` is populated even for an autosized unit.
+- `Dwelling.hvac_stage_table(name)` reads the post-autosize spec with dwelling-level overrides applied, so `stage_capacities_w` and overridden `curves` reflect the running unit even for an autosized or overridden system.
 
-Both return `None` for an absent or non-DX equipment name, and the returned `HvacStageTable` dict carries the capacity ladder, the ratios, the stage EIRs, the optional stage SHRs, the typed `curves`, the speed-control mode (as its Python literal token), the PLF coefficient, and the declared `rating`.
+Both return `None` for an absent, non-DX, replaced, or runtime-added equipment name, and the returned `HvacStageTable` dict carries the capacity ladder, the ratios, the stage EIRs, the optional stage SHRs, the typed `curves`, the speed-control mode (as its Python literal token), the PLF coefficient, and the declared `rating`.
 
 ## Heat Pump
 
