@@ -22,6 +22,7 @@ use hares_equipment::{
     ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig, EquipmentRegistry,
     GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
+use hares_equipment::{HvacCurveBoundsConfig, HvacCurveSetConfig, HvacStageCurvesConfig};
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::PartitionWallFinish;
 use hares_input::hpxml::building::{ZoneType, parse_building};
@@ -32,6 +33,7 @@ use hares_types::{
     EnvironmentState, FuelType, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator,
     WeatherState, ZoneId, ZoneState,
 };
+use serde_json::json;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -187,8 +189,32 @@ fn init_equipment(spec: &hares_input::EquipmentSpec, env: &EnvironmentState) -> 
     init_config(&spec.name, cfg, env)
 }
 
-fn curve_coefficients(raw: Option<&str>, context: &str) -> Vec<f64> {
-    serde_json::from_str(raw.expect(context)).expect("curve coefficient list parses")
+/// The resolved per-stage capacity-temperature coefficients from a typed
+/// curve set, flattened in speed order.
+fn typed_capacity_coefficients(
+    curves: Option<&hares_equipment::HvacCurveSetConfig>,
+    context: &str,
+) -> Vec<f64> {
+    curves
+        .unwrap_or_else(|| panic!("{context}"))
+        .stages
+        .iter()
+        .flat_map(|stage| stage.capacity_ft.expect("stage capacity_ft"))
+        .collect()
+}
+
+/// The resolved per-stage part-load coefficients from a typed curve set,
+/// flattened in speed order.
+fn typed_plf_coefficients(
+    curves: Option<&hares_equipment::HvacCurveSetConfig>,
+    context: &str,
+) -> Vec<f64> {
+    curves
+        .unwrap_or_else(|| panic!("{context}"))
+        .stages
+        .iter()
+        .flat_map(|stage| stage.plf_fplr.expect("stage plf_fplr"))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -836,13 +862,13 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
         .expect("HeatPumpHeaterConfig");
     assert_eq!(heater.common.number_of_speeds, 4);
     assert_eq!(heater.common.stage_heating_capacities_w, None);
-    let heater_curves = curve_coefficients(
-        heater.common.capacity_biquadratic_coeffs.as_deref(),
+    let heater_curves = typed_capacity_coefficients(
+        heater.common.curves.as_ref(),
         "the degraded four-speed heater keeps its MSHP curves",
     );
     assert_eq!(heater_curves[0], 1.002928121);
-    let heater_plr = curve_coefficients(
-        heater.common.eir_plr_coefficients.as_deref(),
+    let heater_plr = typed_plf_coefficients(
+        heater.common.curves.as_ref(),
         "the degraded four-speed heater keeps its per-stage PLR curves",
     );
     assert_eq!(heater_plr.len(), 12);
@@ -861,8 +887,8 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
         .expect("HeatPumpCoolerConfig");
     assert_eq!(cooler.common.number_of_speeds, 4);
     assert_eq!(cooler.common.stage_cooling_capacities_w, None);
-    let cooler_curves = curve_coefficients(
-        cooler.common.capacity_biquadratic_coeffs.as_deref(),
+    let cooler_curves = typed_capacity_coefficients(
+        cooler.common.curves.as_ref(),
         "the degraded four-speed cooler keeps its MSHP curves",
     );
     assert_eq!(cooler_curves.len(), 24);
@@ -877,8 +903,8 @@ fn mini_split_kind_miss_axes_initialize_without_stage_tables() {
             0.0
         ]
     );
-    let cooler_plr = curve_coefficients(
-        cooler.common.eir_plr_coefficients.as_deref(),
+    let cooler_plr = typed_plf_coefficients(
+        cooler.common.curves.as_ref(),
         "the degraded four-speed cooler keeps its per-stage PLR curves",
     );
     assert_eq!(cooler_plr.len(), 12);
@@ -990,8 +1016,8 @@ fn declared_two_stage_mini_split_kind_miss_initializes_both_axes() {
         .expect("HeatPumpHeaterConfig");
     assert_eq!(heater.common.number_of_speeds, 2);
     assert_eq!(heater.common.stage_heating_capacities_w, None);
-    let heater_curves = curve_coefficients(
-        heater.common.capacity_biquadratic_coeffs.as_deref(),
+    let heater_curves = typed_capacity_coefficients(
+        heater.common.curves.as_ref(),
         "the degraded heater keeps its ASHP double-stage curves",
     );
     assert_eq!(heater_curves[0], 0.84077409);
@@ -1008,8 +1034,8 @@ fn declared_two_stage_mini_split_kind_miss_initializes_both_axes() {
         .typed()
         .expect("HeatPumpCoolerConfig");
     assert_eq!(cooler.common.number_of_speeds, 2);
-    let cooler_curves = curve_coefficients(
-        cooler.common.capacity_biquadratic_coeffs.as_deref(),
+    let cooler_curves = typed_capacity_coefficients(
+        cooler.common.curves.as_ref(),
         "the degraded cooler keeps its ASHP double-stage curves",
     );
     assert_eq!(cooler_curves[0], 1.658788);
@@ -3810,6 +3836,203 @@ fn partition_wall_mass_malformed_inputs_are_rejected() {
         assert!(
             matches!(err, hares_input::hpxml::HpxmlError::Parse(_)),
             "{declaration}: expected a parse error, got {err}"
+        );
+    }
+}
+
+/// Every shipped CSV curve variant (38 rows across the seven families) and the
+/// two built-in GSHP pairs pass the equipment layer's analytical validator
+/// with zero errors and zero curve warnings, and the full `Room AC.csv`
+/// `Single_1` row triggers the expected `eir_ff` normalization warning.
+///
+/// Each variant is validated as a single-stage broadcast through the real
+/// defaults loader and the final `hares-equipment` init path, so a rejected or
+/// mis-normalized row fails here rather than in a run.
+#[test]
+fn shipped_curve_variants_validate_without_errors_or_warnings() {
+    let store = repo_defaults();
+    let env = make_env(24.0, 32.0);
+
+    let mut validated = 0usize;
+    for (equipment, is_heating) in [
+        ("Air Conditioner", false),
+        ("ASHP Cooler", false),
+        ("MSHP Cooler", false),
+        ("Room AC", false),
+        ("ASHP Heater", true),
+        ("Heat Pump Heater", true),
+        ("MSHP Heater", true),
+    ] {
+        let set = if is_heating {
+            store.hvac_heating_curves(equipment)
+        } else {
+            store.hvac_cooling_curves(equipment)
+        }
+        .unwrap_or_else(|| panic!("{equipment} curves must load"));
+
+        for variant in &set.variants {
+            let curves = HvacCurveSetConfig {
+                stages: vec![HvacStageCurvesConfig {
+                    capacity_ft: Some(variant.cap_t.coeffs),
+                    eir_ft: Some(variant.eir_t.coeffs),
+                    capacity_ff: Some(variant.cap_ff),
+                    eir_ff: Some(variant.eir_ff),
+                    plf_fplr: Some(variant.eir_plr),
+                    bounds: None,
+                }],
+                bounds: variant
+                    .temperature_bounds_declared
+                    .then(|| HvacCurveBoundsConfig {
+                        x1_min_c: Some(variant.cap_t.x1_bounds.0),
+                        x1_max_c: Some(variant.cap_t.x1_bounds.1),
+                        x2_min_c: Some(variant.cap_t.x2_bounds.0),
+                        x2_max_c: Some(variant.cap_t.x2_bounds.1),
+                        ..Default::default()
+                    }),
+                rated_point: None,
+            };
+
+            let mut payload = if is_heating {
+                json!({
+                    "heating_capacity_w": 24_000.0,
+                    "heating_eir": 0.30,
+                    "backup_capacity_w": 24_000.0,
+                    "backup_eir": 0.30,
+                    "number_of_speeds": 1,
+                    "zone_id": 1,
+                    "curves": curves,
+                })
+            } else {
+                json!({
+                    "capacity_w": 24_000.0,
+                    "eir": 0.30,
+                    "number_of_speeds": 1,
+                    "zone_id": 1,
+                    "curves": curves,
+                })
+            };
+            let obj = payload.as_object_mut().expect("config object");
+            if let Some((lo, hi)) = variant.ff_bounds {
+                obj.insert("ff_min".to_string(), json!(lo));
+                obj.insert("ff_max".to_string(), json!(hi));
+            }
+            if let Some((lo, hi)) = variant.plf_bounds {
+                obj.insert("plf_min".to_string(), json!(lo));
+                obj.insert("plf_max".to_string(), json!(hi));
+            }
+            if !variant.temperature_bounds_declared {
+                obj.insert(
+                    "biquadratic_x1_min".to_string(),
+                    json!(variant.cap_t.x1_bounds.0),
+                );
+                obj.insert(
+                    "biquadratic_x1_max".to_string(),
+                    json!(variant.cap_t.x1_bounds.1),
+                );
+                obj.insert(
+                    "biquadratic_x2_min".to_string(),
+                    json!(variant.cap_t.x2_bounds.0),
+                );
+                obj.insert(
+                    "biquadratic_x2_max".to_string(),
+                    json!(variant.cap_t.x2_bounds.1),
+                );
+            }
+
+            let (class, eq_cfg) = if is_heating {
+                let cfg: HeatPumpHeaterConfig =
+                    serde_json::from_value(payload).expect("heater config deserializes");
+                (
+                    "ASHP Heater",
+                    EquipmentConfig::from_typed(
+                        equipment.to_string(),
+                        "ASHP Heater".to_string(),
+                        cfg,
+                    )
+                    .expect("heater config builds"),
+                )
+            } else {
+                let cfg: CentralAirConditionerConfig =
+                    serde_json::from_value(payload).expect("cooler config deserializes");
+                (
+                    "Air Conditioner",
+                    EquipmentConfig::from_typed(
+                        equipment.to_string(),
+                        "Air Conditioner".to_string(),
+                        cfg,
+                    )
+                    .expect("cooler config builds"),
+                )
+            };
+            let mut equipment_instance = init_config(class, &eq_cfg, &env);
+            let mut warnings = Vec::new();
+            equipment_instance.drain_warnings(&mut warnings);
+
+            let label = format!("{equipment} {}", variant.name);
+            if equipment == "Room AC" && variant.name == "Single_1" {
+                assert_eq!(
+                    warnings.len(),
+                    1,
+                    "{label}: only the expected normalization warning may fire: {warnings:?}"
+                );
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.message.contains("eir_ff")),
+                    "{label}: the full row's eir_ff normalization warning must fire: {warnings:?}"
+                );
+            } else {
+                assert!(
+                    warnings.is_empty(),
+                    "{label}: a shipped variant must validate without warnings: {warnings:?}"
+                );
+            }
+            validated += 1;
+        }
+    }
+    assert_eq!(validated, 38, "38 shipped CSV variants were validated");
+
+    // The two built-in GSHP curve pairs carry no CSV family; they validate
+    // through the equipment layer's zero-I/O defaults.
+    for (class, payload) in [
+        (
+            "GSHP Cooler",
+            json!({
+                "cooling_capacity_w": 24_000.0,
+                "cooling_eir": 0.30,
+                "number_of_speeds": 1,
+                "zone_id": 1,
+            }),
+        ),
+        (
+            "GSHP Heater",
+            json!({
+                "heating_capacity_w": 24_000.0,
+                "heating_eir": 0.30,
+                "backup_capacity_w": 24_000.0,
+                "backup_eir": 0.30,
+                "number_of_speeds": 1,
+                "zone_id": 1,
+            }),
+        ),
+    ] {
+        let eq_cfg = if class == "GSHP Cooler" {
+            let cfg: HeatPumpCoolerConfig =
+                serde_json::from_value(payload).expect("GSHP cooler config deserializes");
+            EquipmentConfig::from_typed(class.to_string(), class.to_string(), cfg)
+                .expect("GSHP cooler config builds")
+        } else {
+            let cfg: HeatPumpHeaterConfig =
+                serde_json::from_value(payload).expect("GSHP heater config deserializes");
+            EquipmentConfig::from_typed(class.to_string(), class.to_string(), cfg)
+                .expect("GSHP heater config builds")
+        };
+        let mut equipment_instance = init_config(class, &eq_cfg, &env);
+        let mut warnings = Vec::new();
+        equipment_instance.drain_warnings(&mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "{class}: the built-in curve pair must validate without warnings: {warnings:?}"
         );
     }
 }

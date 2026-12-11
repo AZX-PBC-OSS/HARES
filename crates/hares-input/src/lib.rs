@@ -73,6 +73,7 @@ pub use forcing::{
 pub use hares_physics::constants::CELSIUS_TO_KELVIN as KELVIN_OFFSET_C;
 pub use hares_physics::constants::STEFAN_BOLTZMANN;
 pub use hpxml::building::check_foundation_zone_invariant;
+pub use hpxml::resolve_hvac::resolve_dx_spec_with_defaults;
 pub use hpxml::{
     Building, EquipmentSpec, HpxmlDataPatches, ValidationReport, parse_hpxml,
     parse_iecc_climate_zone, resolve_equipment,
