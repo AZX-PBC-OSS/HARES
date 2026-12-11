@@ -140,6 +140,20 @@ pub struct DuctConfig {
     pub duct_zone_type: Option<String>,
 }
 
+impl DuctConfig {
+    /// Reject a zero `duct_zone_id` (zones are 1-indexed).
+    pub fn validate(&self, config_name: &str) -> crate::Result<()> {
+        if self.duct_zone_id == Some(0) {
+            return Err(HaresError::Equipment(format!(
+                "invalid duct_zone_id value '0' for equipment '{config_name}': zone ids must be \
+                 a finite integer in 1..={} (zones are 1-indexed)",
+                u16::MAX
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Read a typed JSON field value, or `None` for a raw payload or an absent
 /// key. Shared by the curve-set loader and the numeric/text extractors.
 pub(super) fn typed_value<'a>(

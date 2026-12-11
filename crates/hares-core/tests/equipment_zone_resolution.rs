@@ -14,8 +14,9 @@ use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 use hares_equipment::{
     CentralAirConditionerConfig, ConfigPayload, DHW_DEMAND_LOOP, ElectricBaseboardConfig,
-    ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig, EquipmentRegistry,
-    EquipmentTypedConfig,
+    ElectricFurnaceConfig, ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig,
+    EquipmentRegistry, EquipmentTypedConfig, GasFurnaceConfig, HeatPumpCoolerConfig,
+    HeatPumpHeaterConfig,
 };
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::parse_building;
@@ -458,8 +459,11 @@ fn equipment_constructors_warn_on_malformed_zone_ids_before_init_rejects() {
     );
 }
 
-/// A malformed `duct_zone_id` or `basement_zone_id` fails equipment `init`
-/// naming the key, the received value, and the equipment.
+/// Malformed raw `duct_zone_id`/`basement_zone_id` keys and malformed nested
+/// typed `duct.duct_zone_id`/`ducts.duct_zone_id` fields fail equipment `init`
+/// naming the key, received value, and equipment, while schema-valid nested
+/// typed duct zones (integer and integral float) route duct thermal losses to
+/// the configured duct zone.
 #[test]
 fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
     let env = Dwelling::from_config(bldg0000007_config())
@@ -491,13 +495,111 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
             .expect("the AC constructs");
         let err = eq
             .init(&cfg, &env)
-            .expect_err("a malformed zone id key must fail init");
+            .expect_err("a malformed raw zone id key must fail init");
         let message = err.to_string();
         assert!(
             message.contains(key) && message.contains(name) && message.contains("'0'"),
             "{key}: the error must name the key, value, and equipment, got: {message}"
         );
+    }
 
+    let typed_cases: Vec<(&str, &str, &str, serde_json::Value)> = vec![
+        (
+            "Air Conditioner",
+            CentralAirConditionerConfig::equipment_type_name(),
+            "duct",
+            serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 10000.0,
+                "eir": 0.25,
+                "setpoint": {},
+                "duct": { "dse_cool": 0.85 }
+            }),
+        ),
+        (
+            "ASHP Heater",
+            HeatPumpHeaterConfig::equipment_type_name(),
+            "duct",
+            serde_json::json!({
+                "zone_id": 1,
+                "heating_capacity_w": 10000.0,
+                "heating_eir": 0.35,
+                "backup_capacity_w": 5000.0,
+                "setpoint": {},
+                "duct": { "dse_heat": 0.85 }
+            }),
+        ),
+        (
+            "ASHP Cooler",
+            HeatPumpCoolerConfig::equipment_type_name(),
+            "duct",
+            serde_json::json!({
+                "zone_id": 1,
+                "cooling_capacity_w": 10000.0,
+                "cooling_eir": 0.28,
+                "setpoint": {},
+                "duct": { "dse_cool": 0.85 }
+            }),
+        ),
+        (
+            "Gas Furnace",
+            GasFurnaceConfig::equipment_type_name(),
+            "ducts",
+            serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 12000.0,
+                "afue": 0.85,
+                "setpoint": {},
+                "ducts": { "dse_heat": 0.85 }
+            }),
+        ),
+        (
+            "Electric Furnace",
+            ElectricFurnaceConfig::equipment_type_name(),
+            "ducts",
+            serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 12000.0,
+                "eir": 1.0,
+                "setpoint": {},
+                "ducts": { "dse_heat": 0.85 }
+            }),
+        ),
+    ];
+
+    for (class, type_name, container, base) in &typed_cases {
+        // Schema-valid nested duct_zone_id (integer and integral float) must
+        // route duct losses to zone 2, evidenced by a zone-2 thermal port.
+        for valid_zone in [serde_json::json!(2), serde_json::json!(2.0)] {
+            let mut data = base.clone();
+            data[container]["duct_zone_id"] = valid_zone.clone();
+            let cfg = EquipmentConfig::with_payload(
+                format!("Valid {class}"),
+                (*class).to_string(),
+                ConfigPayload::Typed {
+                    type_name: (*type_name).to_string(),
+                    version: 1,
+                    data,
+                },
+            );
+            let mut eq = registry
+                .create(class, cfg.clone())
+                .unwrap_or_else(|err| panic!("{class} constructs: {err}"));
+            eq.init(&cfg, &env).unwrap_or_else(|err| {
+                panic!("{class} with nested duct_zone_id={valid_zone} inits: {err}")
+            });
+            let has_zone_2_thermal_port = eq.ports().iter().any(|port| {
+                port.port_type == PortType::Thermal && port.zone == Some(hares_types::ZoneId(2))
+            });
+            assert!(
+                has_zone_2_thermal_port,
+                "{class} with nested {container}.duct_zone_id={valid_zone} must route duct \
+                 losses to zone 2; ports: {:?}",
+                eq.ports()
+            );
+        }
+
+        // Malformed or zero nested duct_zone_id must fail closed.
         for value in [
             serde_json::json!(0),
             serde_json::json!(-1),
@@ -508,29 +610,31 @@ fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
             serde_json::json!([1]),
             serde_json::json!({ "zone": 1 }),
         ] {
-            let name = format!("Typed {name}");
+            let name = format!("Typed {class}");
+            let mut data = base.clone();
+            data[container]["duct_zone_id"] = value.clone();
             let cfg = EquipmentConfig::with_payload(
                 name.clone(),
-                "Air Conditioner".to_string(),
+                (*class).to_string(),
                 ConfigPayload::Typed {
-                    type_name: CentralAirConditionerConfig::equipment_type_name().to_string(),
+                    type_name: (*type_name).to_string(),
                     version: 1,
-                    data: serde_json::json!({ "zone_id": 1, key: value.clone() }),
+                    data,
                 },
             );
             let mut eq = registry
-                .create("Air Conditioner", cfg.clone())
-                .expect("the typed AC constructs");
+                .create(class, cfg.clone())
+                .expect("typed equipment constructs");
             let err = eq
                 .init(&cfg, &env)
-                .expect_err("a malformed typed zone id key must fail init");
+                .expect_err("a malformed nested duct_zone_id must fail init");
             let message = err.to_string();
             assert!(
-                message.contains(key)
+                message.contains("duct_zone_id")
                     && message.contains(&name)
                     && message.contains(&format!("'{value}'")),
-                "typed {key}={value}: the error must name the key, value, and equipment, \
-                 got: {message}"
+                "{class} {container}.duct_zone_id={value}: the error must name the key, value, \
+                 and equipment, got: {message}"
             );
         }
     }

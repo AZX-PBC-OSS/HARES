@@ -757,8 +757,10 @@ impl HeatPumpHeaterCore {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.hvac.init(config, env)?;
-        self.hvac.config.duct_zone_id =
-            super::super::helpers::parse_zone_id_key(config, "duct_zone_id")?;
+        if config.raw_data().is_some() {
+            self.hvac.config.duct_zone_id =
+                super::super::helpers::parse_zone_id_key(config, "duct_zone_id")?;
+        }
         self.init_from_typed(config, env)?;
 
         self.operating_mode = OperatingMode::Off;
@@ -1002,6 +1004,7 @@ impl HeatPumpHeaterCore {
                 )?
             };
         }
+        self.hvac.config.duct_zone_id = cfg.common.duct.duct_zone_id.map(hares_types::ZoneId);
 
         // Shared init resolves Cd before this equipment selects its final
         // speed mode. Re-resolve the mini-split's declared mode now so the

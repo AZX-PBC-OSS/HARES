@@ -1734,6 +1734,7 @@ impl HeatPumpHeaterConfig {
             )));
         }
         validate_plf_cd("HeatPumpHeaterConfig", self.common.plf_cd)?;
+        self.common.duct.validate("HeatPumpHeaterConfig")?;
         if !self.common.is_mini_split {
             let n_speeds = self.effective_number_of_speeds() as usize;
             if n_speeds >= 2 {
@@ -1959,6 +1960,7 @@ impl HeatPumpCoolerConfig {
         use hares_types::HaresError;
 
         validate_borehole_fields(&self.common, "HeatPumpCoolerConfig")?;
+        self.common.duct.validate("HeatPumpCoolerConfig")?;
         let check_positive = |value: f64, field: &str| -> crate::Result<()> {
             if !value.is_finite() || value <= 0.0 {
                 Err(HaresError::Equipment(format!(

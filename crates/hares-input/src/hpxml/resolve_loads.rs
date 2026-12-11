@@ -18,8 +18,8 @@ use super::wet_appliance::{
 };
 use super::xml_helpers::{
     AnnualEnergyCarrier, child_annual_energy_j, child_annual_energy_with_carrier,
-    child_annual_fuel_energy_j, child_bool, child_f64, child_text, element_id, parse_fuel,
-    parse_schedule_extension_params, parse_usage_multiplier,
+    child_annual_fuel_energy_j, child_bool, child_f64, child_f64_in_system, child_text, element_id,
+    parse_fuel, parse_schedule_extension_params, parse_usage_multiplier,
 };
 use hares_physics::units as conv;
 
@@ -578,9 +578,10 @@ pub(super) fn resolve_scheduled_loads(
                     | ApplianceTag::Microwave
                     | ApplianceTag::Dehumidifier => None,
                 };
+                let node_id = element_id(node);
                 let rated_kwh = node
                     .child(&EXTENSION)
-                    .map(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
+                    .map(|ext| child_f64_in_system(ext, &ADJUSTED_ANNUALK_WH, node_id.as_deref()))
                     .transpose()?
                     .flatten()
                     .or(child_f64(node, &RATED_ANNUALK_WH)?)
@@ -608,7 +609,9 @@ pub(super) fn resolve_scheduled_loads(
                     Some((AnnualEnergyCarrier::Electric, load_j)) => Some(load_j / 3.6e6),
                     _ => node
                         .child(&EXTENSION)
-                        .map(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
+                        .map(|ext| {
+                            child_f64_in_system(ext, &ADJUSTED_ANNUALK_WH, node_id.as_deref())
+                        })
                         .transpose()?
                         .flatten(),
                 };

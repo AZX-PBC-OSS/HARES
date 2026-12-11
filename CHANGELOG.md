@@ -37,13 +37,16 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `dr_deactivation_multiplier` and `wind_speed_deactivation_threshold_m_s`
   parameters.
 
-- Changed: equipment `zone_id`, `duct_zone_id` and `basement_zone_id` parsing
-  fails closed. A present but malformed zone id (zero, negative, fractional,
-  out of range, non-finite, or a wrong type such as a string, boolean or
-  array) now raises an equipment error naming the key, received value and
-  equipment instead of reading as absent and falling back to the conditioned
-  zone; an absent key or an explicit `null` keeps the existing fallback, and
-  a valid `1..=65535` zone id resolves unchanged.
+- Changed: equipment zone-id parsing fails closed across typed `zone_id` and
+  nested `duct.duct_zone_id`/`ducts.duct_zone_id` fields as well as raw
+  `zone_id`, `duct_zone_id` and `basement_zone_id` keys. A present but
+  malformed zone id (zero, negative, fractional, out of range, non-finite, or
+  a wrong type such as a string, boolean or array) now raises an equipment
+  error naming the key, received value and equipment instead of reading as
+  absent and falling back to the conditioned zone; an absent key or an
+  explicit `null` keeps the existing fallback, and a valid `1..=65535` zone
+  id resolves unchanged (including routing typed AC and heat-pump-heater duct
+  losses to the configured nested `duct.duct_zone_id`).
 
 - Changed: HPXML numeric parsing and the post-autosize typed-config rebuild
   fail closed. A present but empty, non-numeric or non-finite numeric HPXML

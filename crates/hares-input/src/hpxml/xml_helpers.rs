@@ -168,20 +168,55 @@ pub(crate) fn parse_usage_multiplier(
 
 /// The `Parse` error a present child numeric element with unusable text
 /// produces: it names the parent element, the child element, the enclosing
-/// system id, and the raw text received.
-pub(crate) fn malformed_child_numeric(parent: &XmlNode, child: &XmlNode) -> super::HpxmlError {
-    let system_id = element_id(parent).unwrap_or_else(|| "unknown".to_string());
+/// system id (falling back to `element_id(parent)` and then `"unknown"`), and
+/// the raw text received.
+pub(crate) fn malformed_child_numeric_in_system(
+    parent: &XmlNode,
+    child: &XmlNode,
+    system_id: Option<&str>,
+) -> super::HpxmlError {
+    let resolved = system_id
+        .map(str::to_string)
+        .or_else(|| element_id(parent))
+        .unwrap_or_else(|| "unknown".to_string());
     super::HpxmlError::Parse(
         format!(
             "{} element '{}' on system '{}' has malformed, empty, or non-finite numeric \
              text '{}'",
             parent.name,
             child.name,
-            system_id,
+            resolved,
             child.text.trim()
         )
         .into(),
     )
+}
+
+/// The `Parse` error a present child numeric element with unusable text
+/// produces when the immediate parent carries the `<SystemIdentifier>`.
+pub(crate) fn malformed_child_numeric(parent: &XmlNode, child: &XmlNode) -> super::HpxmlError {
+    malformed_child_numeric_in_system(parent, child, None)
+}
+
+/// The child `element`'s finite `f64`, `Ok(None)` only when it is absent,
+/// carrying an explicit enclosing `system_id` for nested wrapper nodes such
+/// as `<Load>`, `<extension>`, or `<Jacket>` that do not own a
+/// `<SystemIdentifier>`.
+///
+/// A present but empty, malformed, or non-finite value is an error naming
+/// the parent element, child element, system id, and raw text, so a corrupt
+/// numeric leaf never reads as absent.
+pub(crate) fn child_f64_in_system(
+    node: &XmlNode,
+    element: &'static super::elements::HpxmlElement,
+    system_id: Option<&str>,
+) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(child) = node.child(element) else {
+        return Ok(None);
+    };
+    parse_trimmed_f64(&child.text)
+        .map(Some)
+        .ok_or_else(|| malformed_child_numeric_in_system(node, child, system_id))
 }
 
 /// The child `element`'s finite `f64`, `Ok(None)` only when it is absent.
@@ -193,12 +228,7 @@ pub(crate) fn child_f64(
     node: &XmlNode,
     element: &'static super::elements::HpxmlElement,
 ) -> Result<Option<f64>, super::HpxmlError> {
-    let Some(child) = node.child(element) else {
-        return Ok(None);
-    };
-    parse_trimmed_f64(&child.text)
-        .map(Some)
-        .ok_or_else(|| malformed_child_numeric(node, child))
+    child_f64_in_system(node, element, None)
 }
 
 pub(crate) fn child_temperature_c(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError> {
@@ -393,7 +423,8 @@ fn read_annual_load(
     let Some(load) = node.child(&LOAD) else {
         return Ok(None);
     };
-    let Some(value) = child_f64(load, &VALUE)? else {
+    let system_id = element_id(node);
+    let Some(value) = child_f64_in_system(load, &VALUE, system_id.as_deref())? else {
         return Ok(None);
     };
     let units = child_text(load, &UNITS)
@@ -642,9 +673,10 @@ pub(crate) fn parse_setpoint_from_control(
                 format!("HVACControl has {} but no {}", setback.name, hours.name).into(),
             )
         })?;
+        let control_id = element_id(control);
         let start_hour = control
             .child(&EXTENSION)
-            .map(|ext| child_f64(ext, start_hour_element))
+            .map(|ext| child_f64_in_system(ext, start_hour_element, control_id.as_deref()))
             .transpose()?
             .flatten()
             .map_or(default_start_hour, |hour| hour as usize);
@@ -772,13 +804,14 @@ pub(crate) fn parse_schedule_extension_params(
         }
     }
 
-    if let Some(frac) = child_f64(ext, &FRAC_SENSIBLE)? {
+    let enclosing_id = element_id(node);
+    if let Some(frac) = child_f64_in_system(ext, &FRAC_SENSIBLE, enclosing_id.as_deref())? {
         out.push(("sensible_gain_fraction".to_string(), json!(frac)));
     }
-    if let Some(frac) = child_f64(ext, &FRAC_LATENT)? {
+    if let Some(frac) = child_f64_in_system(ext, &FRAC_LATENT, enclosing_id.as_deref())? {
         out.push(("latent_gain_fraction".to_string(), json!(frac)));
     }
-    if let Some(frac) = child_f64(ext, &FRAC_RADIANT)? {
+    if let Some(frac) = child_f64_in_system(ext, &FRAC_RADIANT, enclosing_id.as_deref())? {
         out.push(("radiative_gain_fraction".to_string(), json!(frac)));
     }
 
@@ -801,7 +834,7 @@ pub(crate) fn parse_schedule_extension_params(
         (&SENSIBLE_GAIN_FRACTION, "sensible_gain_fraction"),
         (&LATENT_GAIN_FRACTION, "latent_gain_fraction"),
     ] {
-        if let Some(val) = child_f64(ext, element)? {
+        if let Some(val) = child_f64_in_system(ext, element, enclosing_id.as_deref())? {
             out.push((config_key.to_string(), json!(val)));
         }
     }

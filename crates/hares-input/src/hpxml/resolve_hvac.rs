@@ -27,7 +27,9 @@ use super::building::{
 use super::equipment::{EquipmentSpec, build_spec};
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
-use super::xml_helpers::{child_f64, child_text, descendants_named, element_id};
+use super::xml_helpers::{
+    child_f64, child_f64_in_system, child_text, descendants_named, element_id,
+};
 use hares_physics::constants::{
     BOILER_AUXILIARY_HOURS_PER_YEAR, BTU_PER_HR_PER_W, CFM_TO_M3_S, HOURS_PER_YEAR, KW_TO_W,
     W_PER_TON,
@@ -3416,15 +3418,22 @@ pub(super) fn resolve_hvac(
             );
         }
         if let Some(ext) = heating.child(&EXTENSION) {
-            if let Some(w_per_cfm) = child_f64(ext, &FAN_POWER_WATTS_PER_CFM)? {
+            let heating_id = element_id(heating);
+            if let Some(w_per_cfm) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS_PER_CFM, heating_id.as_deref())?
+            {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
-            } else if let Some(w) = child_f64(ext, &FAN_POWER_WATTS)? {
+            } else if let Some(w) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS, heating_id.as_deref())?
+            {
                 params.insert("fan_power_w".to_string(), json!(w));
             }
-            if let Some(v) = child_f64(ext, &AIRFLOW_DEFECT_RATIO)? {
+            if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, heating_id.as_deref())?
+            {
                 params.insert("airflow_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &HEATING_AIRFLOW_CFM)? {
+            if let Some(v) = child_f64_in_system(ext, &HEATING_AIRFLOW_CFM, heating_id.as_deref())?
+            {
                 params.insert("heating_airflow_cfm".to_string(), json!(v));
             }
         }
@@ -3625,21 +3634,31 @@ pub(super) fn resolve_hvac(
         // Non-standard HPXML files may carry a direct CrankcaseHeaterWatts (W) child.
         let crankcase_w = child_f64(cooling, &CRANKCASE_HEATER_WATTS)?;
         if let Some(ext) = cooling.child(&EXTENSION) {
-            if let Some(w_per_cfm) = child_f64(ext, &FAN_POWER_WATTS_PER_CFM)? {
+            let cooling_id = element_id(cooling);
+            if let Some(w_per_cfm) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS_PER_CFM, cooling_id.as_deref())?
+            {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
-            } else if let Some(w) = child_f64(ext, &FAN_POWER_WATTS)? {
+            } else if let Some(w) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS, cooling_id.as_deref())?
+            {
                 params.insert("fan_power_w".to_string(), json!(w));
             }
-            if let Some(v) = child_f64(ext, &AIRFLOW_DEFECT_RATIO)? {
+            if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, cooling_id.as_deref())?
+            {
                 params.insert("airflow_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &CHARGE_DEFECT_RATIO)? {
+            if let Some(v) = child_f64_in_system(ext, &CHARGE_DEFECT_RATIO, cooling_id.as_deref())?
+            {
                 params.insert("charge_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &COOLING_AIRFLOW_CFM)? {
+            if let Some(v) = child_f64_in_system(ext, &COOLING_AIRFLOW_CFM, cooling_id.as_deref())?
+            {
                 params.insert("cooling_airflow_cfm".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &CRANKCASE_HEATER_POWER_WATTS)? {
+            if let Some(v) =
+                child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, cooling_id.as_deref())?
+            {
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
@@ -3891,25 +3910,30 @@ pub(super) fn resolve_hvac(
             params.insert("fraction_cooling_load_served".to_string(), json!(frac));
         }
         if let Some(ext) = heat_pump.child(&EXTENSION) {
-            if let Some(w_per_cfm) = child_f64(ext, &FAN_POWER_WATTS_PER_CFM)? {
+            let hp_id = element_id(heat_pump);
+            if let Some(w_per_cfm) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS_PER_CFM, hp_id.as_deref())?
+            {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
-            } else if let Some(w) = child_f64(ext, &FAN_POWER_WATTS)? {
+            } else if let Some(w) = child_f64_in_system(ext, &FAN_POWER_WATTS, hp_id.as_deref())? {
                 params.insert("fan_power_w".to_string(), json!(w));
             }
-            if let Some(v) = child_f64(ext, &AIRFLOW_DEFECT_RATIO)? {
+            if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, hp_id.as_deref())? {
                 params.insert("airflow_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &CHARGE_DEFECT_RATIO)? {
+            if let Some(v) = child_f64_in_system(ext, &CHARGE_DEFECT_RATIO, hp_id.as_deref())? {
                 params.insert("charge_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &HEATING_AIRFLOW_CFM)? {
+            if let Some(v) = child_f64_in_system(ext, &HEATING_AIRFLOW_CFM, hp_id.as_deref())? {
                 params.insert("heating_airflow_cfm".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &COOLING_AIRFLOW_CFM)? {
+            if let Some(v) = child_f64_in_system(ext, &COOLING_AIRFLOW_CFM, hp_id.as_deref())? {
                 params.insert("cooling_airflow_cfm".to_string(), json!(v));
             }
             // Crankcase heater power (W): OpenStudio-HPXML extension convention.
-            if let Some(v) = child_f64(ext, &CRANKCASE_HEATER_POWER_WATTS)? {
+            if let Some(v) =
+                child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, hp_id.as_deref())?
+            {
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
@@ -4238,8 +4262,9 @@ fn insert_autosizing_params(
             params.insert(key.to_string(), json!(factor));
             return Ok(());
         }
+        let node_id = element_id(node);
         if let Some(ext) = node.child(&EXTENSION)
-            && let Some(factor) = child_f64(ext, tag)?
+            && let Some(factor) = child_f64_in_system(ext, tag, node_id.as_deref())?
         {
             params.insert(key.to_string(), json!(factor));
         }

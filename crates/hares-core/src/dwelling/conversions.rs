@@ -1404,6 +1404,12 @@ const SETPOINT_OBJECT_KEY: &str = "setpoint";
 /// the profile's fields as unknown keys, which the source's
 /// `deny_unknown_fields` rejects; replacing keeps a variant change a clean,
 /// valid override.
+///
+/// When an override replaces a side's source with a non-null source and does
+/// not explicitly supply `{side}_setpoint_c` in the same override, any
+/// resolver-seeded companion constant on that side is cleared so
+/// `HvacEquipment::init` does not treat the stale constant as a user-named
+/// deadband axis.
 fn replace_named_setpoint_sources(merged: &mut Map<String, Value>, override_setpoint: &Value) {
     let Some(overrides) = override_setpoint.as_object() else {
         return;
@@ -1414,9 +1420,13 @@ fn replace_named_setpoint_sources(merged: &mut Map<String, Value>, override_setp
     else {
         return;
     };
-    for (_, source_key) in SETPOINT_SOURCE_SHADOWS {
+    for (prefix, source_key) in SETPOINT_SOURCE_SHADOWS {
         if let Some(source) = overrides.get(source_key) {
             merged_sp.insert(source_key.to_string(), source.clone());
+            let constant_key = format!("{prefix}_setpoint_c");
+            if !source.is_null() && !overrides.contains_key(&constant_key) {
+                merged_sp.remove(&constant_key);
+            }
         }
     }
 }
@@ -2856,9 +2866,11 @@ pub(super) mod tests {
         );
     }
 
-    /// A setpoint-source override replaces the whole tagged value: a
-    /// `column_ref` over a `daily_profile` base is the column_ref alone, with
-    /// none of the profile's fields left behind as unknown keys.
+    /// A setpoint-source override replaces the whole tagged value and clears
+    /// stale resolver-seeded companion constants on overridden sides so
+    /// `HvacEquipment::init` does not misclassify them as user-named deadband
+    /// axes (including narrow-deadband bases), while preserving a constant
+    /// explicitly supplied in the same override.
     #[test]
     fn a_setpoint_source_override_replaces_the_variant_whole() {
         let mut spec = gas_furnace_spec();
@@ -2866,24 +2878,42 @@ pub(super) mod tests {
             && let ConfigPayload::Typed { data, .. } = &mut typed.payload
         {
             let obj = data.as_object_mut().expect("furnace payload object");
+            // Resolver-seeded narrow-deadband constants beside daily profiles:
+            // if left behind after replacing both sources with column_refs,
+            // HvacEquipment::init would reject them as both-named constants.
             obj.insert(
                 "setpoint".to_string(),
                 json!({
+                    "heating_setpoint_c": 20.0,
                     "heating_setpoint_source": {
                         "kind": "daily_profile",
                         "weekday": constant_profile(20.0),
                         "weekend": constant_profile(20.0),
+                        "max_value": 1.0
+                    },
+                    "cooling_setpoint_c": 20.5,
+                    "cooling_setpoint_source": {
+                        "kind": "daily_profile",
+                        "weekday": constant_profile(20.5),
+                        "weekend": constant_profile(20.5),
                         "max_value": 1.0
                     }
                 }),
             );
         }
         let overrides = json!({
-            "Gas Furnace": {"setpoint": {"heating_setpoint_source": {
-                "kind": "column_ref",
-                "col_idx": 5,
-                "boundary": "Clamp"
-            }}}
+            "Gas Furnace": {"setpoint": {
+                "heating_setpoint_source": {
+                    "kind": "column_ref",
+                    "col_idx": 5,
+                    "boundary": "Clamp"
+                },
+                "cooling_setpoint_source": {
+                    "kind": "column_ref",
+                    "col_idx": 6,
+                    "boundary": "Clamp"
+                }
+            }}
         });
 
         let merged = merged_equipment_config(&spec, &overrides).expect("the override merges");
@@ -2898,6 +2928,44 @@ pub(super) mod tests {
             }),
             "the override is the column_ref alone, with no profile fields left behind"
         );
+        assert_eq!(
+            cfg.setpoint.heating_setpoint_c, None,
+            "the stale resolver-seeded heating constant must be cleared"
+        );
+        assert_eq!(
+            cfg.setpoint.cooling_setpoint_c, None,
+            "the stale resolver-seeded cooling constant must be cleared"
+        );
+
+        let registry = hares_equipment::EquipmentRegistry::new();
+        let mut eq = registry
+            .create("Gas Furnace", merged.clone())
+            .expect("gas furnace constructs");
+        let env = env_with_humidity_zone(1, 0.008);
+        eq.init(&merged, &env)
+            .expect("merged source-only override must initialize without stale deadband conflict");
+
+        // An override that explicitly supplies the companion constant keeps it.
+        let explicit_constant_override = json!({
+            "Gas Furnace": {"setpoint": {
+                "heating_setpoint_c": 21.0,
+                "heating_setpoint_source": {
+                    "kind": "column_ref",
+                    "col_idx": 5,
+                    "boundary": "Clamp"
+                }
+            }}
+        });
+        let merged_explicit = merged_equipment_config(&spec, &explicit_constant_override)
+            .expect("override with explicit constant merges");
+        let cfg_explicit = merged_explicit
+            .require_typed::<GasFurnaceConfig>("Gas Furnace")
+            .expect("merged explicit config decodes");
+        assert_eq!(
+            cfg_explicit.setpoint.heating_setpoint_c,
+            Some(21.0),
+            "an explicit companion constant in the same override must be preserved"
+        );
     }
 
     #[test]
@@ -2907,10 +2975,18 @@ pub(super) mod tests {
             && let ConfigPayload::Typed { data, .. } = &mut typed.payload
         {
             data["setpoint"] = json!({
+                "heating_setpoint_c": 20.0,
                 "heating_setpoint_source": {
                     "kind": "daily_profile",
                     "weekday": constant_profile(20.0),
                     "weekend": constant_profile(20.0),
+                    "max_value": 1.0
+                },
+                "cooling_setpoint_c": 20.5,
+                "cooling_setpoint_source": {
+                    "kind": "daily_profile",
+                    "weekday": constant_profile(20.5),
+                    "weekend": constant_profile(20.5),
                     "max_value": 1.0
                 }
             });
@@ -2921,16 +2997,22 @@ pub(super) mod tests {
                     "kind": "column_ref",
                     "col_idx": 5,
                     "boundary": "Clamp"
+                },
+                "cooling_setpoint_source": {
+                    "kind": "column_ref",
+                    "col_idx": 6,
+                    "boundary": "Clamp"
                 }
             }
         }))
         .expect("the spec override is an object");
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the spec override merges");
-        let cfg = spec
+        let merged = spec
             .typed_config
             .as_ref()
-            .expect("the furnace keeps its typed config")
+            .expect("the furnace keeps its typed config");
+        let cfg = merged
             .require_typed::<GasFurnaceConfig>("Gas Furnace")
             .expect("the merged config decodes");
         assert_eq!(
@@ -2940,6 +3022,22 @@ pub(super) mod tests {
                 boundary: hares_types::schedule::BoundaryPolicy::Clamp,
             })
         );
+        assert_eq!(
+            cfg.setpoint.heating_setpoint_c, None,
+            "the stale resolver-seeded heating constant must be cleared on spec bag merge"
+        );
+        assert_eq!(
+            cfg.setpoint.cooling_setpoint_c, None,
+            "the stale resolver-seeded cooling constant must be cleared on spec bag merge"
+        );
+
+        let registry = hares_equipment::EquipmentRegistry::new();
+        let mut eq = registry
+            .create("Gas Furnace", merged.clone())
+            .expect("gas furnace constructs");
+        let env = env_with_humidity_zone(1, 0.008);
+        eq.init(merged, &env)
+            .expect("spec-merged source-only override must initialize cleanly");
     }
 
     // ── the spec's parameter bag as an override layer on typed specs ────

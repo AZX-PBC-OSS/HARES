@@ -15,8 +15,8 @@ use super::data_patches::HpxmlDataPatches;
 use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
 use super::xml_helpers::{
-    child_bool, child_f64, child_temperature_c, child_text, descendants_named, element_id,
-    parse_usage_multiplier,
+    child_bool, child_f64, child_f64_in_system, child_temperature_c, child_text, descendants_named,
+    element_id, parse_usage_multiplier,
 };
 use hares_physics::units as conv;
 
@@ -246,9 +246,10 @@ pub(super) fn resolve_water_heaters(
         let heating_capacity_w = heating_capacity.map(|reading| reading.watts);
 
         // HPXML JacketRValue is in hr·ft²·°F/Btu; convert to SI m²·K/W.
+        let wh_id = element_id(wh);
         let jacket_r_value_m2_k_w = wh
             .path(&[&WATER_HEATER_INSULATION, &JACKET])
-            .map(|j| child_f64(j, &JACKET_R_VALUE))
+            .map(|j| child_f64_in_system(j, &JACKET_R_VALUE, wh_id.as_deref()))
             .transpose()?
             .flatten()
             .map(conv::r_value_ip_to_si);
@@ -305,7 +306,7 @@ pub(super) fn resolve_water_heaters(
                 // unchanged.
                 let fan_power_w = wh
                     .path(&[&EXTENSION])
-                    .map(|ext| child_power_w(ext, &FAN_POWER_WATTS))
+                    .map(|ext| child_power_w(ext, &FAN_POWER_WATTS, wh_id.as_deref()))
                     .transpose()?
                     .flatten();
                 let cfg = GasWaterHeaterConfig {
@@ -591,7 +592,9 @@ pub(super) fn resolve_water_heaters(
                 // Parse factor from extension if present.
                 if let Some(factor) = wh
                     .path(&[&EXTENSION])
-                    .map(|ext| child_f64(ext, &WATER_HEATER_AUTOSIZING_FACTOR))
+                    .map(|ext| {
+                        child_f64_in_system(ext, &WATER_HEATER_AUTOSIZING_FACTOR, wh_id.as_deref())
+                    })
                     .transpose()?
                     .flatten()
                 {
@@ -1114,12 +1117,14 @@ fn canonical_water_heater_name(
 fn child_power_w(
     node: &XmlNode,
     element: &'static super::elements::HpxmlElement,
+    system_id: Option<&str>,
 ) -> Result<Option<f64>, super::HpxmlError> {
     let Some(el) = node.child(element) else {
         return Ok(None);
     };
-    let value = hares_types::parse_trimmed_f64(&el.text)
-        .ok_or_else(|| super::xml_helpers::malformed_child_numeric(node, el))?;
+    let value = hares_types::parse_trimmed_f64(&el.text).ok_or_else(|| {
+        super::xml_helpers::malformed_child_numeric_in_system(node, el, system_id)
+    })?;
     let units = el.attrs.get("units").map(String::as_str).unwrap_or("W");
     match units.to_ascii_lowercase().as_str() {
         "w" | "watts" => Ok(Some(value)),
@@ -3216,9 +3221,26 @@ mod tests {
             let message = err.to_string();
             assert!(
                 matches!(err, super::super::HpxmlError::Parse(_))
+                    && message.contains("extension")
                     && message.contains("FanPowerWatts")
+                    && message.contains("wh1")
                     && message.contains(&format!("'{text}'")),
-                "fan power {text:?}: got {message}"
+                "fan power {text:?}: must report enclosing system wh1, got {message}"
+            );
+
+            let jacket_xml = gas_wh_xml_with_extension(&format!(
+                "<WaterHeaterInsulation><Jacket><JacketRValue>{text}</JacketRValue></Jacket></WaterHeaterInsulation>"
+            ));
+            let err =
+                resolve(&jacket_xml).expect_err("a malformed jacket R-value must fail closed");
+            let message = err.to_string();
+            assert!(
+                matches!(err, super::super::HpxmlError::Parse(_))
+                    && message.contains("Jacket")
+                    && message.contains("JacketRValue")
+                    && message.contains("wh1")
+                    && message.contains(&format!("'{text}'")),
+                "jacket R-value {text:?}: must report enclosing system wh1, got {message}"
             );
         }
     }

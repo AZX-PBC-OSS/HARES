@@ -822,7 +822,7 @@ impl CoolingCore {
             self.hvac.config.speed_control_mode = SpeedControlMode::SingleSpeed;
             self.hvac.config.duct_dse = 1.0;
             self.hvac.config.duct_zone_id = None;
-        } else {
+        } else if config.raw_data().is_some() {
             self.hvac.config.duct_zone_id =
                 super::helpers::parse_zone_id_key(config, "duct_zone_id")?;
         }
@@ -990,6 +990,7 @@ impl CoolingCore {
                     },
                 )?
             };
+            self.hvac.config.duct_zone_id = cfg.duct.duct_zone_id.map(hares_types::ZoneId);
 
             // Fan-specific power is normalized to the TOP stage's airflow,
             // sized after the stage table above is final: OCHRE's fan power

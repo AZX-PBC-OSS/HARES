@@ -215,6 +215,7 @@ impl Equipment for ElectricFurnace {
         self.fan_power_w = typed
             .fan_power_w
             .unwrap_or_else(|| self.hvac.fan_power_w(airflow_m3_s));
+        typed.ducts.validate("Electric Furnace")?;
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
         if self.eir <= 0.0 || !self.eir.is_finite() {

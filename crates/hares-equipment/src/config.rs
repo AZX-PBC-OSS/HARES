@@ -105,6 +105,10 @@ pub fn constructor_equipment_id(config: &EquipmentConfig) -> u32 {
 /// Typed configs carry this as a struct field instead.
 pub const KEY_ZONE_ID: &str = "zone_id";
 
+/// Config key for the duct zone ID in raw payloads and inside typed
+/// `duct`/`ducts` sub-objects.
+pub const KEY_DUCT_ZONE_ID: &str = "duct_zone_id";
+
 /// Parse an optional zone id from a named config key, fail-closed.
 ///
 /// The single source of truth for zone-ID validation across both payload
@@ -166,17 +170,44 @@ fn validate_zone_number(raw: f64) -> Option<ZoneId> {
     Some(ZoneId(raw as u16))
 }
 
-/// Canonicalize a valid integral JSON float before serde reads the concrete
-/// config's `Option<u16>` field. JSON's `1` and `1.0` carry the same zone
-/// number, but serde_json otherwise rejects the floating-point spelling.
+/// Canonicalize a valid integral JSON float before serde reads a concrete
+/// config's `Option<u16>` zone field. JSON's `1` and `1.0` carry the same
+/// zone number, but serde_json otherwise rejects the floating-point spelling.
 /// Invalid values remain untouched for the strict parser or schema to reject.
-fn normalize_typed_zone_id(data: &mut serde_json::Value) {
-    let Some(raw) = data.get(KEY_ZONE_ID).and_then(serde_json::Value::as_f64) else {
+fn normalize_typed_zone_field(obj: &mut serde_json::Value, key: &str) {
+    let Some(raw) = obj.get(key).and_then(serde_json::Value::as_f64) else {
         return;
     };
     if let Some(zone) = validate_zone_number(raw) {
-        data[KEY_ZONE_ID] = serde_json::Value::from(zone.0);
+        obj[key] = serde_json::Value::from(zone.0);
     }
+}
+
+fn normalize_typed_zone_id(data: &mut serde_json::Value) {
+    normalize_typed_zone_field(data, KEY_ZONE_ID);
+    for container in ["duct", "ducts"] {
+        if let Some(duct_obj) = data.get_mut(container)
+            && duct_obj.is_object()
+        {
+            normalize_typed_zone_field(duct_obj, KEY_DUCT_ZONE_ID);
+        }
+    }
+}
+
+/// Validate a typed payload's schema-owned nested `duct.duct_zone_id` or
+/// `ducts.duct_zone_id` field before serde reads `Option<u16>`.
+fn validate_typed_nested_duct_zone_id_value(
+    data: &serde_json::Value,
+) -> Result<(), (&'static str, String)> {
+    for container in ["duct", "ducts"] {
+        if let Some(duct_obj) = data.get(container)
+            && duct_obj.is_object()
+            && let Err(received) = parse_typed_zone_id_key(duct_obj, KEY_DUCT_ZONE_ID)
+        {
+            return Err((container, received));
+        }
+    }
+    Ok(())
 }
 
 fn invalid_zone_id_message(key: &str, received: &str, equipment: Option<&str>) -> String {
@@ -516,6 +547,11 @@ impl EquipmentConfig {
         equipment_label: &str,
     ) -> crate::Result<T> {
         parse_zone_id_key(self, KEY_ZONE_ID)?;
+        if let ConfigPayload::Typed { data, .. } = &self.payload
+            && let Err((_, received)) = validate_typed_nested_duct_zone_id_value(data)
+        {
+            return Err(invalid_zone_id_error(self, KEY_DUCT_ZONE_ID, &received));
+        }
         self.typed::<T>().map_err(|err| match &self.payload {
             ConfigPayload::Raw { .. } => hares_types::HaresError::Equipment(format!(
                 "{equipment_label} requires typed config (was Raw). \
@@ -822,6 +858,12 @@ pub fn validate_typed_payload_detailed(
         return Err(TypedPayloadError {
             path: Some(KEY_ZONE_ID.to_string()),
             message: invalid_zone_id_message(KEY_ZONE_ID, &received, None),
+        });
+    }
+    if let Err((container, received)) = validate_typed_nested_duct_zone_id_value(data) {
+        return Err(TypedPayloadError {
+            path: Some(format!("{container}.{KEY_DUCT_ZONE_ID}")),
+            message: invalid_zone_id_message(KEY_DUCT_ZONE_ID, &received, None),
         });
     }
     let mut normalized = data.clone();

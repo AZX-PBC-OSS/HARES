@@ -1344,8 +1344,9 @@ mod tests {
             matches!(err, HpxmlError::Parse(_))
                 && message.contains("Load")
                 && message.contains("Value")
+                && message.contains("pump1")
                 && message.contains("not-a-number"),
-            "the error must name the annual-load value and raw text, got: {message}"
+            "the error must name the annual-load element, enclosing system pump1, and raw text, got: {message}"
         );
     }
 

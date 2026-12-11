@@ -110,6 +110,7 @@ impl GasFurnaceConfig {
             "fraction_load_served",
             self.fraction_load_served,
         )?;
+        self.ducts.validate("GasFurnaceConfig")?;
         Ok(())
     }
 }
