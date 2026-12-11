@@ -15,6 +15,9 @@ from ._hares_types import (
     ActorTimingSummary as ActorTimingSummary,
 )
 from ._hares_types import (
+    AmpacityStandardName as AmpacityStandardName,
+)
+from ._hares_types import (
     ArrowArrayExportable as ArrowArrayExportable,
 )
 from ._hares_types import (
@@ -2754,12 +2757,20 @@ def size_pv_system(
     max_dc_ac_ratio: float | None = None,
     main_panel_ampacity: int | None = None,
     main_breaker_ampacity: int | None = None,
+    service: ElectricalService | ElectricalServiceName | None = None,
 ) -> PvSizingResult: ...
 
 def required_main_panel_ampacity(
     *,
     target_ac_w: float,
     main_breaker_amps: int | None = None,
+) -> int: ...
+
+def required_service_ampacity(
+    service: ElectricalService | ElectricalServiceName,
+    *,
+    target_ac_w: float,
+    standard: AmpacityStandardName,
 ) -> int: ...
 
 # ---------------------------------------------------------------------------
@@ -4056,6 +4067,7 @@ class Dwelling:
         max_dc_ac_ratio: float | None = ...,
         main_panel_ampacity: int | None = ...,
         main_breaker_ampacity: int | None = ...,
+        service: ElectricalService | ElectricalServiceName | None = ...,
         roof_shape: RoofShape | None = ...,
     ) -> PvSizingResult: ...
     def set_electric_tariff(

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use hares_input::PvPanelDefaults;
+use hares_physics::AmpacityStandard;
 use hares_physics::pv_sizing::{
     self, PvCandidate, PvSizingError, PvSizingResult, RoofInfo, RoofPlane, RoofShape,
     UsableRoofArea,
@@ -265,8 +266,8 @@ impl PyPvSizingResult {
         self.inner.max_backfeed_amps
     }
 
-    /// Whether no main panel ampacity was provided, so the electrical-code
-    /// check was skipped entirely.
+    /// Whether the service and legacy arguments supplied no usable
+    /// interconnection rating, so the electrical-code check was skipped.
     #[getter]
     fn main_panel_ampacity_missing(&self) -> bool {
         self.inner.main_panel_ampacity_missing
@@ -592,14 +593,21 @@ pub fn enumerate_pv_candidates(
 ///     max_dc_ac_ratio: Optional maximum DC:AC oversizing ratio.
 ///         Typical residential values: 1.1–1.3 (NREL SAM default = 1.2).
 ///     main_panel_ampacity: Optional main electrical panel ampacity (amps).
-///         When provided, the NEC 120% busbar backfeed rule is applied to
-///         constrain the system to electrically-safe backfeed limits.
-///         For example, a 100 A panel limits backfeed to ~4.8 kW AC;
-///         a 200 A panel allows up to ~9.6 kW AC.
-///     main_breaker_ampacity: Optional main breaker ampacity (amps). When
-///         ``None`` (default), the main breaker is assumed to equal the
-///         main panel ampacity. Override this for non-typical
-///         configurations (e.g. 200 A panel with a 150 A main breaker).
+///         When provided, the NEC 2023 Art. 705.12(B)(2) busbar backfeed
+///         rule is applied to constrain the system to electrically-safe
+///         backfeed limits. For example, a 100 A panel limits backfeed to
+///         3840 W AC; a 200 A panel allows up to 7680 W AC.
+///     main_breaker_ampacity: Optional main breaker ampacity (amps). Under
+///         NEC rules, ``None`` (default) assumes it equals the main panel
+///         ampacity. Override this for non-typical configurations (e.g.
+///         200 A panel with a 150 A main breaker). Load-side summation
+///         requires both ratings explicitly.
+///     service: Optional electrical service, as a preset name
+///         (``ElectricalServiceName``) or an explicit ``ElectricalService``
+///         table. Its busbar rule and declared ampacities constrain the
+///         backfeed using the service's unity-PF voltage. Declaring a
+///         service ampacity together with ``main_panel_ampacity`` or
+///         ``main_breaker_ampacity`` fails closed.
 ///
 /// Returns:
 ///     ``PvSizingResult`` on success, or ``ValueError`` if roof capacity
@@ -608,7 +616,7 @@ pub fn enumerate_pv_candidates(
 #[pyo3(signature = (usable, *, target_w, min_w=0.0, max_w=14000.0,
     system_losses=None, panel_watts=None, panel_area_m2=None,
     inverter_ac_w=None, max_dc_ac_ratio=None, main_panel_ampacity=None,
-    main_breaker_ampacity=None))]
+    main_breaker_ampacity=None, service=None))]
 // PyO3 maps this keyword signature 1:1 to the Python API.
 #[allow(clippy::too_many_arguments)]
 pub fn size_pv_system(
@@ -623,7 +631,12 @@ pub fn size_pv_system(
     max_dc_ac_ratio: Option<f64>,
     main_panel_ampacity: Option<u32>,
     main_breaker_ampacity: Option<u32>,
+    service: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPvSizingResult> {
+    let service = match service {
+        Some(obj) => Some(crate::utils::electrical_service_from_py(obj)?),
+        None => None,
+    };
     let result = hares_physics::pv_sizing::size_pv_system(
         &usable.inner,
         target_w,
@@ -637,6 +650,7 @@ pub fn size_pv_system(
             max_dc_ac_ratio,
             main_panel_ampacity,
             main_breaker_ampacity,
+            service,
         },
     )
     .map_err(|e: PvSizingError| PyValueError::new_err(e.to_string()))?;
@@ -661,15 +675,48 @@ pub fn size_pv_system(
 ///
 /// Returns:
 ///     The minimum standard panel ampacity (100, 125, 150, 200, 225, or
-///     400 A) that satisfies the NEC 120% backfeed rule. If the required
-///     ampacity exceeds 400 A, returns 400 A (caller should evaluate
-///     whether the installation is feasible).
+///     400 A) that satisfies the NEC 2023 Art. 705.12(B)(2) rule. If the
+///     required ampacity exceeds 400 A, returns 400 A (caller should
+///     evaluate whether the installation is feasible).
 ///
-/// NEC 705.12(B)(2)(3)(b) (NFPA 70, NEC 2023).
+/// NEC 2023 Art. 705.12(B)(2).
 #[pyfunction]
 #[pyo3(signature = (*, target_ac_w, main_breaker_amps=None))]
 pub fn required_main_panel_ampacity(target_ac_w: f64, main_breaker_amps: Option<u32>) -> u32 {
     hares_physics::pv_sizing::required_main_panel_ampacity(target_ac_w, main_breaker_amps)
+}
+
+/// Compute the smallest standard service ampacity that can legally
+/// accommodate a given PV system AC output under the service's busbar rule.
+///
+/// This is the fallible inverse of the service-aware constraint in
+/// ``size_pv_system``: unlike ``required_main_panel_ampacity``, it fails
+/// with ``ValueError`` instead of saturating when the required rating
+/// exceeds the chosen standard's largest value.
+///
+/// Args:
+///     service: The electrical service, as a preset name
+///         (``ElectricalServiceName``) or an explicit ``ElectricalService``
+///         table.
+///     target_ac_w: Desired AC-side PV output in W.
+///     standard: The ampacity series to round up to: ``"nec_residential"``
+///         or ``"iec60898_1"``.
+///
+/// Returns:
+///     The smallest rating in ``standard`` that carries the target.
+#[pyfunction]
+#[pyo3(signature = (service, *, target_ac_w, standard))]
+pub fn required_service_ampacity(
+    service: &Bound<'_, PyAny>,
+    target_ac_w: f64,
+    standard: &str,
+) -> PyResult<u32> {
+    let service = crate::utils::electrical_service_from_py(service)?;
+    let standard: AmpacityStandard =
+        serde_json::from_value(serde_json::Value::String(standard.to_owned()))
+            .map_err(|err| PyValueError::new_err(format!("invalid ampacity standard: {err}")))?;
+    hares_physics::pv_sizing::required_service_ampacity(service, target_ac_w, standard)
+        .map_err(|e: PvSizingError| PyValueError::new_err(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +927,7 @@ mod tests {
                 max_dc_ac_ratio: None,
                 main_panel_ampacity: None,
                 main_breaker_ampacity: None,
+                service: None,
             },
             &HashMap::new(),
         )
@@ -908,6 +956,7 @@ mod tests {
                 max_dc_ac_ratio: None,
                 main_panel_ampacity: None,
                 main_breaker_ampacity: None,
+                service: None,
             },
             &HashMap::new(),
         )
@@ -1099,6 +1148,7 @@ mod tests {
                 max_dc_ac_ratio: None,
                 main_panel_ampacity: None,
                 main_breaker_ampacity: None,
+                service: None,
             },
             &HashMap::new(),
         )
@@ -1127,6 +1177,7 @@ mod tests {
                 max_dc_ac_ratio: Some(1.2),
                 main_panel_ampacity: None,
                 main_breaker_ampacity: None,
+                service: None,
             },
             &HashMap::new(),
         )
@@ -1338,7 +1389,7 @@ mod tests {
         )
         .expect("compute should succeed");
         let result = size_pv_system(
-            &usable, 6000.0, 2000.0, 14000.0, None, None, None, None, None, None, None,
+            &usable, 6000.0, 2000.0, 14000.0, None, None, None, None, None, None, None, None,
         )
         .expect("size_pv_system should succeed");
         assert!(result.capacity_w() > 0.0);
@@ -1372,7 +1423,7 @@ mod tests {
         // No ampacity provided: the electrical-code check is skipped and
         // the result says so.
         let without = size_pv_system(
-            &usable, 6000.0, 2000.0, 14000.0, None, None, None, None, None, None, None,
+            &usable, 6000.0, 2000.0, 14000.0, None, None, None, None, None, None, None, None,
         )
         .expect("size_pv_system should succeed");
         assert!(without.main_panel_ampacity_missing());
@@ -1389,6 +1440,7 @@ mod tests {
             None,
             None,
             Some(200),
+            None,
             None,
         )
         .expect("size_pv_system should succeed");
@@ -1419,7 +1471,7 @@ mod tests {
         )
         .expect("compute should succeed");
         let result = size_pv_system(
-            &usable, 10000.0, 10000.0, 14000.0, None, None, None, None, None, None, None,
+            &usable, 10000.0, 10000.0, 14000.0, None, None, None, None, None, None, None, None,
         );
         assert!(result.is_err());
     }

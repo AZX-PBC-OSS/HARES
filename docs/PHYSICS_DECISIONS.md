@@ -966,6 +966,43 @@ Clamping at the source keeps the non-negative-generation contract true for
 every consumer. The clamp suppresses reactive delivery too, including an
 explicit reactive command, while the DC-side observation the array
 already produced is retained.
+
+## The PV interconnection check applies the NEC 2023 continuous-output factor and a unity-PF three-phase current
+
+The NEC 2023 Art. 705.12(B)(2) busbar summation is
+`1.25 * I_inv + I_main <= 1.20 * I_bus`, so the continuous PV backfeed
+current a service permits is `(1.20 * I_bus - I_main) / 1.25`, and the
+inverse busbar requirement is `(1.25 * I_inv + I_main) / 1.20`, reducing
+to `6.25 * I_inv` when the main breaker matches the busbar. The earlier
+implementation omitted the 125% continuous-output multiplier and used
+`I_inv <= 1.20 * I_bus - I_main`, overstating the legal continuous AC
+output by 25%: a 100 A busbar with a 100 A main breaker permits 16 A, not
+20 A, and a 200 A busbar with a 200 A main breaker permits 32 A, not
+40 A. The correction changes only the electrical constraint; the roof,
+panelisation and inverter DC-clamp behavior are untouched.
+
+The service-aware path evaluates the same arithmetic under each
+`BusbarRule`. `Nec120PercentOppositeEnds` uses the corrected formula,
+`ServiceRated` caps the inverter at `min(I_bus, I_main)` from the ratings
+the service actually declares, and `IecLoadSideSummation` caps it at
+`I_bus - I_main` and fails closed when either rating is absent. The
+forward current is converted to AC power with the service's unity-power-
+factor voltage: line-to-line for split phase (240 V), line-to-neutral for
+single phase (230 V), and `sqrt(3) * V_LL` for a balanced three-phase wye
+(692.82 V at 400 V). A three-phase service is always evaluated as
+balanced at unity power factor; HARES never infers a non-unity power
+factor for the interconnection check. The reverse helper
+(`required_service_ampacity`) uses the same voltage, so 10 kW on a 400 V
+three-phase wye service is 14.43375673 A per phase.
+
+An explicit service table defaults its busbar rule to `ServiceRated`, not
+to the NEC 120% rule: explicit voltages never imply a jurisdiction or a
+120% busbar allowance. Declaring an explicit service ampacity alongside
+the legacy `main_panel_ampacity`/`main_breaker_ampacity` pair fails
+closed rather than choosing one, and a legacy breaker override without its
+panel rating fails closed because the busbar requirement cannot be
+formed.
+
 ## Unavailable periods apply to the end uses their table rows name
 
 OpenStudio-HPXML's unavailable periods

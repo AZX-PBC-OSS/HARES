@@ -3,7 +3,7 @@
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use hares_equipment::EquipmentConfig;
 use hares_input::EquipmentSpec;
-use hares_types::{DayFilter, FuelType, PriceSignal};
+use hares_types::{DayFilter, ElectricalService, FuelType, PriceSignal};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -211,6 +211,15 @@ pub(crate) fn python_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     Err(PyValueError::new_err(format!(
         "cannot convert Python object of type '{type_name}' to JSON"
     )))
+}
+
+/// Convert a Python electrical service value (a preset name string or an
+/// explicit table dict) into the validated domain type. An unknown preset,
+/// an unknown table key, or a wrong-typed field fails with `ValueError`.
+pub(crate) fn electrical_service_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ElectricalService> {
+    let value = python_to_json_value(obj)?;
+    serde_json::from_value(value)
+        .map_err(|err| PyValueError::new_err(format!("invalid electrical service: {err}")))
 }
 
 /// Insert an optional value into a JSON map under the given key.

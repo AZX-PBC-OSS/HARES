@@ -146,10 +146,12 @@ from ._hares import (
     parse_weather,
     replay,
     required_main_panel_ampacity,
+    required_service_ampacity,
     resample_weather,
     size_pv_system,
 )
 from ._hares_types import (
+    AmpacityStandardName,
     BusbarRuleName,
     Der1547CategoryName,
     Der1547Overrides,
@@ -181,6 +183,7 @@ __all__ = [
     "Actor",
     "AirConditioner",
     "Alignment",
+    "AmpacityStandardName",
     # Equipment
     "Battery",
     "BatteryChemistry",
@@ -353,6 +356,7 @@ __all__ = [
     # Replay
     "replay",
     "required_main_panel_ampacity",
+    "required_service_ampacity",
     # Per-step weather channels
     "resample_weather",
     "size_pv_system",

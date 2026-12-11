@@ -9,8 +9,7 @@
 use chrono::Duration;
 use hares_core::DwellingConfig;
 use hares_input::{
-    ElectricalService, GridServiceConfig, HealthPolicy, ReportSpec, SimulationConfig,
-    SiteLocationOverride,
+    GridServiceConfig, HealthPolicy, ReportSpec, SimulationConfig, SiteLocationOverride,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -204,13 +203,7 @@ impl PyGridServiceConfig {
             unexpected_keyword_error("GridServiceConfig", unexpected, &[])?;
         }
         let service = match service {
-            Some(obj) => {
-                let value = crate::utils::python_to_json_value(obj)?;
-                Some(
-                    serde_json::from_value::<ElectricalService>(value)
-                        .map_err(crate::py_dwelling::to_py_err_display)?,
-                )
-            }
+            Some(obj) => Some(crate::utils::electrical_service_from_py(obj)?),
             None => None,
         };
         let inner = GridServiceConfig {

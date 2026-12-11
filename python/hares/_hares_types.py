@@ -463,6 +463,8 @@ BusbarRuleName = Literal[
     "iec_load_side_summation",
 ]
 
+AmpacityStandardName = Literal["nec_residential", "iec60898_1"]
+
 
 class ElectricalService(TypedDict):
     """An explicit electrical service table.

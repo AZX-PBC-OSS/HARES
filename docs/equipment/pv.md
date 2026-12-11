@@ -480,6 +480,23 @@ reversed, negative, or non-finite target bounds fail (`InvalidSizingBounds`)
 before any clamping. Non-finite or non-positive `inverter_ac_w` and
 `max_dc_ac_ratio` values are likewise rejected before sizing.
 
+The interconnection check follows the service's busbar rule. Without a
+service it is the NEC 2023 Art. 705.12(B)(2) rule: the continuous backfeed
+current is `(1.20 * busbar - main_breaker) / 1.25`, so a 100 A busbar with
+a 100 A main breaker permits 16 A (3840 W AC) and a 200 A busbar with a
+200 A main breaker permits 32 A (7680 W AC). Passing a `service` preset
+name or explicit table (on `size_pv_system` and
+`Dwelling.estimate_pv_capacity`, where the dwelling defaults to its
+resolved grid service) selects `Nec120PercentOppositeEnds`, `ServiceRated`
+(`I_inv <= min(busbar, main)`) or `IecLoadSideSummation` (`I_inv <=
+busbar - main`, failing closed when either rating is absent), converting
+current to power with the service's unity-PF voltage (240 V split phase,
+230 V single phase, `sqrt(3) * 400 V` three-phase wye).
+`hares.required_service_ampacity` is the fallible inverse, returning the
+smallest standard rating or raising `ValueError` when the target exceeds
+the series. Declaring an explicit service ampacity together with
+`main_panel_ampacity` or `main_breaker_ampacity` fails closed.
+
 In Python all of these failures raise `ValueError`; the Rust variant names
 above (`InsufficientRoof`, `InvalidSizingBounds`) are internal detail and are
 not surfaced to callers.

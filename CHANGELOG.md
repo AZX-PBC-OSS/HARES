@@ -13,6 +13,51 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: service-aware PV interconnection sizing. `hares.size_pv_system`
+  and `Dwelling.estimate_pv_capacity` take an optional keyword-only
+  `service` (a preset name or explicit `ElectricalService` table); the
+  dwelling defaults it to its resolved grid service. The service's busbar
+  rule selects the backfeed limit (`Nec120PercentOppositeEnds`,
+  `ServiceRated` as `min(busbar, main)`, or `IecLoadSideSummation` as
+  `busbar - main`, failing closed when a required rating is absent), and
+  the service's unity-power-factor voltage converts the limit to AC power
+  (240 V split phase, 230 V single phase, `sqrt(3) * 400 V` balanced
+  three-phase wye). The new
+  `hares.required_service_ampacity(service, target_ac_w=..., standard=...)`
+  returns the smallest rating in the `nec_residential` or `iec60898_1`
+  series that carries a target AC output, raising `ValueError` when the
+  target exceeds the series. Declaring an explicit service ampacity
+  alongside `main_panel_ampacity` or `main_breaker_ampacity` fails closed.
+
+- Changed: the PV interconnection backfeed limit applies the NEC 2023
+  Art. 705.12(B)(2) 125% inverter continuous-output factor. The continuous
+  backfeed current is now `(1.20 * busbar - main_breaker) / 1.25`, so a
+  100 A busbar with a 100 A main breaker permits 16 A (3840 W AC) rather
+  than 20 A (4800 W AC), and the reverse helper
+  `required_main_panel_ampacity` and `required_service_ampacity` now
+  require `(1.25 * I + main) / 1.20`.
+
+- Added: the optional residential electrical service on the declared grid
+  service. `[simulation.grid].service` (Rust
+  `GridServiceConfig::service: Option<ElectricalService>`) accepts one of the
+  four presets (`north_america_split_phase`, `north_america_three_phase_208v`,
+  `iec_single_phase_230v`, `iec_three_phase_400v`) or an explicit table of
+  `phase`, `line_to_neutral_v`, `line_to_line_v`, `standard`,
+  `busbar_rule`, `main_breaker_a` and `busbar_rating_a`; an undeclared
+  service resolves to `north_america_split_phase` through
+  `GridServiceConfig::resolved_service`, and an undeclared service still
+  serialises without a `service` key. The `ElectricalService`,
+  `ServicePhase`, `ElectricalStandard`, `BusbarRule` and `AmpacityStandard`
+  domain types live in `hares-types` and are re-exported from `hares-physics`
+  and `hares-input`. Python exposes the `GridServiceConfig(service=...)`
+  keyword and read-only `service` property, plus the exported
+  `ElectricalService` `TypedDict` and its `ElectricalServiceName`,
+  `ServicePhaseName`, `ElectricalStandardName` and `BusbarRuleName` literals;
+  an unknown preset name, an unknown table key or an out-of-contract service
+  raises `ValueError`. `Dwelling` now hands each equipment item the resolved
+  service through `Equipment::set_electrical_service` immediately before its
+  `init`, without touching the shared grid state.
+
 - Changed: natural ventilation is solved as a single-zone per-facade
   AirflowNetwork instead of the legacy scalar wind-and-stack estimate.
   Every operable window becomes an aperture with a Swami & Chandra (1988)
@@ -44,27 +89,6 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   (`gross_wall_area` or `fallback`), and discharge coefficient, or `None`
   when the dwelling has no operable windows. The Python types are the
   `ResolvedNaturalVentilationDict` and `ResolvedOpeningDict` TypedDicts.
-
-- Added: the optional residential electrical service on the declared grid
-  service. `[simulation.grid].service` (Rust
-  `GridServiceConfig::service: Option<ElectricalService>`) accepts one of the
-  four presets (`north_america_split_phase`, `north_america_three_phase_208v`,
-  `iec_single_phase_230v`, `iec_three_phase_400v`) or an explicit table of
-  `phase`, `line_to_neutral_v`, `line_to_line_v`, `standard`,
-  `busbar_rule`, `main_breaker_a` and `busbar_rating_a`; an undeclared
-  service resolves to `north_america_split_phase` through
-  `GridServiceConfig::resolved_service`, and an undeclared service still
-  serialises without a `service` key. The `ElectricalService`,
-  `ServicePhase`, `ElectricalStandard`, `BusbarRule` and `AmpacityStandard`
-  domain types live in `hares-types` and are re-exported from `hares-physics`
-  and `hares-input`. Python exposes the `GridServiceConfig(service=...)`
-  keyword and read-only `service` property, plus the exported
-  `ElectricalService` `TypedDict` and its `ElectricalServiceName`,
-  `ServicePhaseName`, `ElectricalStandardName` and `BusbarRuleName` literals;
-  an unknown preset name, an unknown table key or an out-of-contract service
-  raises `ValueError`. `Dwelling` now hands each equipment item the resolved
-  service through `Equipment::set_electrical_service` immediately before its
-  `init`, without touching the shared grid state.
 
 - Changed: post-autosize HVAC and water-heater typed-config rebuilds validate
   the original `zone_id` before converting it to `u16`. An out-of-range value

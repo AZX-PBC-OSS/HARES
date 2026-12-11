@@ -2496,14 +2496,20 @@ impl PyDwelling {
     ///         the inverter DC-capacity clamp. Typical residential values
     ///         are 1.1–1.3 (NREL SAM default = 1.2).
     ///     main_panel_ampacity: Optional main electrical panel ampacity (amps).
-    ///         When provided, the NEC 120% busbar backfeed rule is applied to
-    ///         constrain the system to electrically-safe backfeed limits.
-    ///         For example, a 100 A panel limits backfeed to ~4.8 kW AC;
-    ///         a 200 A panel allows up to ~9.6 kW AC.
-    ///     main_breaker_ampacity: Optional main breaker ampacity (amps). When
-    ///         ``None`` (default), the main breaker is assumed to equal the
-    ///         main panel ampacity. Override this for non-typical
-    ///         configurations (e.g. 200 A panel with a 150 A main breaker).
+    ///         When provided, the NEC 2023 Art. 705.12(B)(2) busbar backfeed
+    ///         rule is applied to constrain the system to electrically-safe
+    ///         backfeed limits. For example, a 100 A panel limits backfeed to
+    ///         3840 W AC; a 200 A panel allows up to 7680 W AC.
+    ///     main_breaker_ampacity: Optional main breaker ampacity (amps). Under
+    ///         NEC rules, ``None`` (default) assumes it equals the main panel
+    ///         ampacity. Override this for non-typical configurations (e.g.
+    ///         200 A panel with a 150 A main breaker). Load-side summation
+    ///         requires both ratings explicitly.
+    ///     service: Optional electrical service override, as a preset name
+    ///         (``ElectricalServiceName``) or an explicit ``ElectricalService``
+    ///         table. When ``None`` (default), the dwelling's resolved grid
+    ///         service (``sim_config().grid.resolved_service()``) supplies the
+    ///         busbar rule and declared ampacities.
     ///     roof_shape: Optional roof shape classification override. When
     ///         ``Some``, the provided shape is used directly and inference
     ///         is skipped. When ``None`` (default), roof shape is inferred
@@ -2511,7 +2517,8 @@ impl PyDwelling {
     #[pyo3(signature = (*, target_w, min_w=0.0, max_w=14000.0,
         diffuse_fraction=None, panel_watts=None, panel_area_m2=None,
         system_losses=None, inverter_ac_w=None, max_dc_ac_ratio=None,
-        main_panel_ampacity=None, main_breaker_ampacity=None, roof_shape=None))]
+        main_panel_ampacity=None, main_breaker_ampacity=None,
+        service=None, roof_shape=None))]
     // PyO3 maps this keyword signature 1:1 to the Python API.
     #[allow(clippy::too_many_arguments)]
     pub fn estimate_pv_capacity(
@@ -2527,9 +2534,14 @@ impl PyDwelling {
         max_dc_ac_ratio: Option<f64>,
         main_panel_ampacity: Option<u32>,
         main_breaker_ampacity: Option<u32>,
+        service: Option<&Bound<'_, PyAny>>,
         roof_shape: Option<crate::py_pv_sizing::PyRoofShape>,
     ) -> PyResult<crate::py_pv_sizing::PyPvSizingResult> {
         let mut dwelling = self.acquire()?;
+        let service = match service {
+            Some(obj) => crate::utils::electrical_service_from_py(obj)?,
+            None => dwelling.sim_config().grid.resolved_service(),
+        };
         let (roof_shape, user_override) = match roof_shape {
             Some(py_shape) => {
                 tracing::debug!(
@@ -2570,6 +2582,7 @@ impl PyDwelling {
                 max_dc_ac_ratio,
                 main_panel_ampacity,
                 main_breaker_ampacity,
+                service: Some(service),
             },
             dwelling.pv_panel_defaults(),
         )
@@ -2577,11 +2590,12 @@ impl PyDwelling {
         if result.inner.main_panel_ampacity_missing {
             // The sizing's missing-ampacity condition is this dwelling's
             // own warning record (per run, every build): the sizing
-            // proceeded without the NEC backfeed check.
+            // proceeded without the backfeed check because the resolved
+            // service and caller supplied no usable interconnection rating.
             dwelling.warnings.push_warning(hares_types::Warning::new(
                 "pv_sizing",
-                "PV sizing proceeded without the electrical code check: no \
-                 main_panel_ampacity provided",
+                "PV sizing proceeded without the electrical code check: no usable \
+                 interconnection ampacity was declared",
             ));
         }
         Ok(result)

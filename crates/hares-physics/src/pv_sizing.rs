@@ -4,6 +4,8 @@
 //! pitch, azimuth) using production-factor-weighted usable area calculations.
 //! Ported from DER_Detection `solar/sizing.py`.
 
+use crate::{AmpacityStandard, BusbarRule, ElectricalService};
+
 /// Roof shape classification, determines usable-area fraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoofShape {
@@ -89,10 +91,10 @@ pub struct PvSizingResult {
     pub electrical_constraint_binding: bool,
     pub max_ac_w: Option<f64>,
     pub max_backfeed_amps: Option<f64>,
-    /// The missing-ampacity condition: no `main_panel_ampacity` was
-    /// provided, so the NEC 705.12(B)(2)(3)(b) backfeed check was skipped.
-    /// The dwelling-facing sizing path records a `Warning` for the
-    /// dwelling when this is set.
+    /// The missing-ampacity condition: the service and legacy fields supplied
+    /// no usable interconnection rating, so the backfeed check was skipped.
+    /// The dwelling-facing sizing path records a `Warning` for the dwelling
+    /// when this is set.
     pub main_panel_ampacity_missing: bool,
 }
 
@@ -201,23 +203,27 @@ const EAST_WEST_GCR: f64 = 0.85;
 ///   GCR studies of east-west sawtooth layouts.
 const EAST_WEST_TILT_DEG: f64 = 10.0;
 
-/// NEC 705.12(B)(2)(3)(b): sum of overcurrent device ampere ratings supplying
-/// power to a busbar or conductor shall not exceed 120% of the busbar rating.
-/// For a residential main panel, the backfeed limit is:
-///   max_backfeed_amps = main_panel_ampacity × 1.2 − main_breaker_amps
-/// where the main breaker is typically equal to the panel ampacity.
-/// NFPA 70 (NEC 2023) Article 705.12(B)(2)(3)(b) — Interconnected Electric
-/// Power Production Sources. The 120% factor dates to NEC 2014 §705.12(D)(2)
-/// with the load-side connection formula unchanged through NEC 2023.
+/// NEC 2023 Art. 705.12(B)(2): the sum of 125% of the inverter output
+/// current and the main breaker rating shall not exceed 120% of the busbar
+/// rating. For a residential main panel, the forward continuous backfeed
+/// limit is `(1.20 * busbar - main_breaker) / 1.25`.
+///
+/// NFPA 70 (NEC 2023) Article 705.12(B)(2), Interconnected Electric Power
+/// Production Sources. The 120% factor dates to NEC 2014 705.12(D)(2) with
+/// the load-side connection formula unchanged through NEC 2023.
 const NEC_BUSBAR_BACKFEED_RATIO: f64 = 1.2;
 
-/// Busbar sizing multiplier for the reverse NEC computation.
-/// When main breaker = panel ampacity: busbar ≥ target_backfeed / 0.2.
-/// Equivalent to: busbar ≥ target_backfeed × 5.0.
-/// Using multiplication avoids the f64 representation error in 1.2 − 1.0
-/// (catastrophic cancellation gives 0.19999999999999996 instead of 0.2,
-/// skewing ceil() upward by one standard panel size).
-const NEC_BUSBAR_REVERSE_MULTIPLIER: f64 = 5.0;
+/// The 125% continuous-output multiplier NEC 2023 Art. 705.12(B)(2) applies
+/// to the inverter output current before the busbar summation check.
+const NEC_INVERTER_CONTINUOUS_FACTOR: f64 = 1.25;
+
+/// Busbar sizing multiplier for the reverse NEC computation when the main
+/// breaker matches the busbar rating: `busbar >= 1.25 * I / (1.20 - 1.00)
+/// = 6.25 * I`. Kept as the exact quotient rather than `1.25 / (1.2 - 1.0)`
+/// because the subtraction's catastrophic cancellation gives
+/// 0.19999999999999996 instead of 0.2, skewing ceil() upward by one
+/// standard panel size.
+const NEC_BUSBAR_REVERSE_MULTIPLIER: f64 = 6.25;
 
 /// Nominal US residential split-phase voltage for NEC backfeed calculations.
 /// NEC 705.12 operates on current (amps), not power; the 240 V conversion
@@ -832,10 +838,130 @@ pub struct PvSystemTuning {
     pub inverter_ac_w: Option<f64>,
     /// Maximum DC:AC oversizing ratio.
     pub max_dc_ac_ratio: Option<f64>,
-    /// Main electrical panel ampacity (NEC 120% busbar backfeed rule).
+    /// Main electrical panel ampacity (the legacy NEC 2023 Art. 705.12(B)(2)
+    /// busbar rating, used when the service declares none).
     pub main_panel_ampacity: Option<u32>,
-    /// Main breaker ampacity; `None` defaults to `main_panel_ampacity`.
+    /// Main breaker ampacity. Under NEC rules, `None` defaults to
+    /// `main_panel_ampacity`; `IecLoadSideSummation` requires both ratings.
     pub main_breaker_ampacity: Option<u32>,
+    /// The dwelling's resolved electrical service, when known. Its busbar
+    /// rule and declared ampacities constrain the AC-side backfeed; when it
+    /// declares no ampacities, the legacy `main_panel_ampacity` /
+    /// `main_breaker_ampacity` fields supply the ratings under its rule.
+    pub service: Option<ElectricalService>,
+}
+
+/// The resolved AC-side interconnection constraint a sizing call evaluates.
+#[derive(Debug, Clone, Copy)]
+struct InterconnectionConstraint {
+    /// The maximum continuous backfeed current the service permits, in A.
+    max_backfeed_amps: f64,
+    /// The unity-PF voltage converting that current to AC power, in V.
+    voltage_v: f64,
+}
+
+/// The NEC 2023 Art. 705.12(B)(2) continuous backfeed limit in amperes:
+/// `(1.20 * busbar - main) / 1.25`, floored at zero. The main breaker
+/// defaults to the busbar rating when it is not declared.
+fn nec_max_backfeed_amps(busbar_rating_a: u32, main_breaker_a: u32) -> f64 {
+    ((NEC_BUSBAR_BACKFEED_RATIO * f64::from(busbar_rating_a)) - f64::from(main_breaker_a)).max(0.0)
+        / NEC_INVERTER_CONTINUOUS_FACTOR
+}
+
+/// The NEC 2023 Art. 705.12(B)(2) minimum busbar rating in amperes. A
+/// declared main breaker remains fixed and also bounds the busbar from below;
+/// without one, the main is assumed to match the busbar being sized.
+fn nec_required_busbar_amps(target_backfeed_amps: f64, main_breaker_a: Option<u32>) -> f64 {
+    match main_breaker_a {
+        Some(main) => ((NEC_INVERTER_CONTINUOUS_FACTOR * target_backfeed_amps + f64::from(main))
+            / NEC_BUSBAR_BACKFEED_RATIO)
+            .max(f64::from(main)),
+        None => target_backfeed_amps * NEC_BUSBAR_REVERSE_MULTIPLIER,
+    }
+}
+
+/// Resolve the AC-side interconnection constraint from the service (when
+/// present) and the legacy panel/breaker ratings, or `None` when no rating
+/// is available and the electrical-code check must be skipped.
+///
+/// # Errors
+///
+/// Fails closed on conflicting declarations: an explicit service ampacity
+/// alongside a legacy panel/breaker rating, a legacy breaker override
+/// without its panel rating, an invalid service, or an
+/// [`BusbarRule::IecLoadSideSummation`] service missing one of its two
+/// required ratings.
+fn resolve_interconnection(
+    service: Option<ElectricalService>,
+    main_panel_ampacity: Option<u32>,
+    main_breaker_ampacity: Option<u32>,
+) -> Result<Option<InterconnectionConstraint>, PvSizingError> {
+    let service_declares_ampacity =
+        service.is_some_and(|s| s.main_breaker_a.is_some() || s.busbar_rating_a.is_some());
+    let legacy_declares_ampacity = main_panel_ampacity.is_some() || main_breaker_ampacity.is_some();
+    if service_declares_ampacity && legacy_declares_ampacity {
+        return Err(PvSizingError::ConflictingServiceAmpacity);
+    }
+    if main_breaker_ampacity.is_some() && main_panel_ampacity.is_none() {
+        return Err(PvSizingError::LegacyBreakerWithoutPanelAmpacity);
+    }
+    if main_panel_ampacity == Some(0) {
+        return Err(PvSizingError::InvalidMainPanelAmpacity { ampacity: 0 });
+    }
+    if main_breaker_ampacity == Some(0) {
+        return Err(PvSizingError::InvalidMainBreakerAmpacity { ampacity: 0 });
+    }
+
+    let Some(service) = service else {
+        let Some(busbar) = main_panel_ampacity else {
+            return Ok(None);
+        };
+        return Ok(Some(InterconnectionConstraint {
+            max_backfeed_amps: nec_max_backfeed_amps(
+                busbar,
+                main_breaker_ampacity.unwrap_or(busbar),
+            ),
+            voltage_v: RESIDENTIAL_SPLIT_PHASE_VOLTAGE,
+        }));
+    };
+
+    service
+        .validate()
+        .map_err(|err| PvSizingError::InvalidElectricalService {
+            reason: err.to_string(),
+        })?;
+
+    // A service that declares ampacities supplies them; otherwise the
+    // legacy panel/breaker ratings do, evaluated under the service's rule.
+    let (busbar, main) = if service_declares_ampacity {
+        (service.busbar_rating_a, service.main_breaker_a)
+    } else {
+        (main_panel_ampacity, main_breaker_ampacity)
+    };
+    let max_backfeed_amps = match service.busbar_rule {
+        BusbarRule::Nec120PercentOppositeEnds => {
+            let Some(busbar) = busbar else {
+                return Ok(None);
+            };
+            nec_max_backfeed_amps(busbar, main.unwrap_or(busbar))
+        }
+        BusbarRule::ServiceRated => match (busbar, main) {
+            (Some(busbar), Some(main)) => f64::from(busbar.min(main)),
+            (Some(busbar), None) => f64::from(busbar),
+            (None, Some(main)) => f64::from(main),
+            (None, None) => return Ok(None),
+        },
+        BusbarRule::IecLoadSideSummation => {
+            let (Some(busbar), Some(main)) = (busbar, main) else {
+                return Err(PvSizingError::IecLoadSideSummationRequiresRatings);
+            };
+            f64::from(busbar.saturating_sub(main))
+        }
+    };
+    Ok(Some(InterconnectionConstraint {
+        max_backfeed_amps,
+        voltage_v: service.power_voltage_factor_v(),
+    }))
 }
 
 /// Size a PV system to a target capacity, clamped by roof constraints.
@@ -852,18 +978,24 @@ pub struct PvSystemTuning {
 /// IDD V26-1-0 ElectricLoadCenter:Inverter:PVWatts, field N1 (DC to AC Size
 /// Ratio), default = 1.10).
 ///
-/// When `main_panel_ampacity` is provided, the NEC 705.12(B)(2)(3)(b) 120%
-/// busbar backfeed rule constrains the AC-side output:
+/// When `service` is provided, its busbar rule and declared ampacities
+/// constrain the AC-side output, using the service's unity-PF voltage to
+/// convert current to power. When the service declares no ampacities, the
+/// legacy `main_panel_ampacity` / `main_breaker_ampacity` fields supply the
+/// ratings under the service's rule.
+///
+/// Without a service, the legacy NEC 2023 Art. 705.12(B)(2) rule applies:
 ///
 /// ```text
-///   max_backfeed_amps = main_panel_ampacity × 1.2 − main_breaker_amps
-///   max_ac_w = max_backfeed_amps × 240 V
+///   max_backfeed_amps = (1.20 * main_panel_ampacity - main_breaker_amps) / 1.25
+///   max_ac_w = max_backfeed_amps * 240 V
 /// ```
 ///
-/// The main breaker defaults to the panel ampacity when `main_breaker_ampacity`
-/// is `None` (overcurrent protection sized to busbar rating in typical
-/// residential installations). Callers may override via `main_breaker_ampacity`
-/// for non-typical configurations (e.g. 200 A panel with 150 A main breaker).
+/// Under NEC rules, the main breaker defaults to the panel ampacity when
+/// `main_breaker_ampacity` is `None` (overcurrent protection sized to the
+/// busbar rating in typical residential installations). Callers may override
+/// it for non-typical configurations (e.g. 200 A panel with a 150 A main
+/// breaker). `IecLoadSideSummation` requires both ratings explicitly.
 pub fn size_pv_system(
     usable: &UsableRoofArea,
     target_w: f64,
@@ -879,6 +1011,7 @@ pub fn size_pv_system(
         max_dc_ac_ratio,
         main_panel_ampacity,
         main_breaker_ampacity,
+        service,
     } = tuning;
     let panel_watts = panel_watts.unwrap_or(DEFAULT_PANEL_WATTS);
     let panel_area_m2 = panel_area_m2.unwrap_or(DEFAULT_PANEL_AREA_M2);
@@ -958,82 +1091,80 @@ pub fn size_pv_system(
         clamped_w = clamped_w.min(max_dc_from_inverter);
     }
 
-    // NEC 705.12(B)(2)(3)(b) 120% busbar backfeed rule.
-    // max_backfeed_amps = main_panel_ampacity × 1.2 − main_breaker_amps.
-    // The main breaker defaults to the panel ampacity when not provided
-    // (overcurrent protection sized to the busbar rating in typical
-    // residential installations). The AC-side limit is converted to DC W
-    // via the DC:AC ratio and system loss factor to produce an equivalent
-    // DC-side capacity cap.
+    // The interconnection constraint: the service's busbar rule (or the
+    // legacy NEC panel/breaker pair) caps the AC-side continuous backfeed
+    // current. The AC-side limit is converted to DC W via the DC:AC ratio
+    // and system loss factor to produce an equivalent DC-side capacity cap.
     let (
         electrical_constraint_binding,
         result_max_ac_w,
         result_max_backfeed_amps,
         ampacity_missing,
-    ) = if let Some(ampacity) = main_panel_ampacity {
-        if ampacity == 0 {
-            return Err(PvSizingError::InvalidMainPanelAmpacity { ampacity });
+    ) = match resolve_interconnection(service, main_panel_ampacity, main_breaker_ampacity)? {
+        Some(interconnection) => {
+            let max_backfeed_amps = interconnection.max_backfeed_amps;
+            let max_ac_w = max_backfeed_amps * interconnection.voltage_v;
+
+            // DC:AC ratio for the AC to DC conversion. Uses the caller-provided
+            // max_dc_ac_ratio (inverter nameplate) if available, falling back
+            // to 1.0 (no oversizing), which is conservative: it assumes each
+            // DC W produces 1.0 AC W and thus the electrical limit is most
+            // restrictive.
+            let dc_ac_ratio = max_dc_ac_ratio.unwrap_or(1.0);
+            // Effective DC capacity after losses: DC W * (1 - losses) = AC W
+            // divided by DC:AC ratio accounts for inverter oversizing.
+            let est_ac_w = clamped_w * (1.0 - system_losses) / dc_ac_ratio;
+            let ac_limited_w = est_ac_w.min(max_ac_w);
+            // Convert limited AC W back to equivalent DC W for panelisation.
+            let dc_limited_w = ac_limited_w * dc_ac_ratio / (1.0 - system_losses);
+            let is_binding = dc_limited_w < clamped_w - 1.0;
+
+            #[cfg(feature = "observe")]
+            {
+                tracing::debug!(
+                    pv_main_panel_ampacity = main_panel_ampacity,
+                    pv_main_breaker_ampacity = main_breaker_ampacity,
+                    pv_service = ?service,
+                    pv_max_backfeed_amps = max_backfeed_amps,
+                    pv_max_ac_w = max_ac_w,
+                    pv_dc_ac_ratio_for_nec = dc_ac_ratio,
+                    pv_est_ac_w = est_ac_w,
+                    pv_ac_limited_w = ac_limited_w,
+                    pv_dc_limited_w = dc_limited_w,
+                    pv_electrical_constraint_binding = is_binding,
+                    "PV interconnection electrical constraint"
+                );
+            }
+
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    max_ac_w >= 0.0,
+                    "max_ac_w must be non-negative, got {max_ac_w}"
+                );
+                let effective_dc_limit = max_ac_w * dc_ac_ratio / (1.0 - system_losses);
+                assert!(
+                    dc_limited_w <= effective_dc_limit + 10.0,
+                    "dc_limited_w {dc_limited_w:.4} exceeds effective DC limit {effective_dc_limit:.4} from max_ac_w={max_ac_w}"
+                );
+            }
+
+            clamped_w = dc_limited_w;
+            (is_binding, Some(max_ac_w), Some(max_backfeed_amps), false)
         }
-        let breaker_amps = main_breaker_ampacity.unwrap_or(ampacity) as f64;
-        let max_backfeed_amps =
-            (ampacity as f64 * NEC_BUSBAR_BACKFEED_RATIO - breaker_amps).max(0.0);
-        let max_ac_w = max_backfeed_amps * RESIDENTIAL_SPLIT_PHASE_VOLTAGE;
-
-        // DC:AC ratio for the AC→DC conversion. Uses the caller-provided
-        // max_dc_ac_ratio (inverter nameplate) if available, falling back to
-        // 1.0 (no oversizing), which is conservative: it assumes each DC W
-        // produces 1.0 AC W and thus the electrical limit is most restrictive.
-        let dc_ac_ratio = max_dc_ac_ratio.unwrap_or(1.0);
-        // Effective DC capacity after losses: DC W × (1 − losses) = AC W
-        // divided by DC:AC ratio accounts for inverter oversizing.
-        let est_ac_w = clamped_w * (1.0 - system_losses) / dc_ac_ratio;
-        let ac_limited_w = est_ac_w.min(max_ac_w);
-        // Convert limited AC W back to equivalent DC W for panelisation.
-        let dc_limited_w = ac_limited_w * dc_ac_ratio / (1.0 - system_losses);
-        let is_binding = dc_limited_w < clamped_w - 1.0;
-
-        #[cfg(feature = "observe")]
-        {
-            tracing::debug!(
-                pv_main_panel_ampacity = ampacity,
-                pv_main_breaker_ampacity = main_breaker_ampacity,
-                pv_max_backfeed_amps = max_backfeed_amps,
-                pv_max_ac_w = max_ac_w,
-                pv_dc_ac_ratio_for_nec = dc_ac_ratio,
-                pv_est_ac_w = est_ac_w,
-                pv_ac_limited_w = ac_limited_w,
-                pv_dc_limited_w = dc_limited_w,
-                pv_electrical_constraint_binding = is_binding,
-                "NEC 120% busbar backfeed electrical constraint"
+        None => {
+            // No interconnection rating is available: skip the electrical
+            // code check. The condition is the caller's to record: the
+            // dwelling-facing sizing path lands a `Warning` on the run's own
+            // warning log, so every sizing call without ampacity data warns
+            // for its own dwelling instead of a process-global once gate
+            // deciding which caller sees it.
+            tracing::warn!(
+                "PV sizing proceeding without electrical code check: no usable \
+                 interconnection ampacity was declared"
             );
+            (false, None, None, true)
         }
-
-        #[cfg(debug_assertions)]
-        {
-            assert!(
-                max_ac_w >= 0.0,
-                "max_ac_w must be non-negative, got {max_ac_w}"
-            );
-            let effective_dc_limit = max_ac_w * dc_ac_ratio / (1.0 - system_losses);
-            assert!(
-                dc_limited_w <= effective_dc_limit + 10.0,
-                "dc_limited_w {dc_limited_w:.4} exceeds effective DC limit {effective_dc_limit:.4} from max_ac_w={max_ac_w}"
-            );
-        }
-
-        clamped_w = dc_limited_w;
-        (is_binding, Some(max_ac_w), Some(max_backfeed_amps), false)
-    } else {
-        // No main panel ampacity provided — skip the electrical-code check.
-        // The condition is the caller's to record: the dwelling-facing
-        // sizing path lands a `Warning` on the run's own warning log, so
-        // every sizing call without ampacity data warns for its own
-        // dwelling instead of a process-global once gate deciding which
-        // caller sees it.
-        tracing::warn!(
-            "PV sizing proceeding without electrical code check: no main_panel_ampacity provided"
-        );
-        (false, None, None, true)
     };
 
     if !clamped_w.is_finite() {
@@ -1111,47 +1242,94 @@ pub fn size_pv_system(
     })
 }
 
-/// Standard US residential main panel ampacity ratings, in ascending order.
-/// IEC 61439-1 / NEC 240.6 standard overcurrent device ratings for
-/// residential services.
-const STANDARD_PANEL_AMPACITIES: &[u32] = &[100, 125, 150, 200, 225, 400];
-
 /// Compute the minimum main panel ampacity required to support a given
-/// PV system AC output under the NEC 120% busbar backfeed rule.
+/// PV system AC output under the NEC 2023 Art. 705.12(B)(2) rule.
 ///
 /// This is the inverse of the electrical constraint applied in
 /// `size_pv_system`: given a desired AC-side PV output, what is the
 /// smallest standard main panel that can legally accommodate it?
 ///
-/// NEC 705.12(B)(2)(3)(b) (NFPA 70, NEC 2023) — Interconnected Electric
-/// Power Production Sources: sum of overcurrent device ratings supplying
-/// power to a busbar shall not exceed 120% of the busbar rating.
-/// The backfeed limit is: max_backfeed = busbar × 1.2 − main_breaker.
+/// NEC 2023 Art. 705.12(B)(2): the sum of 125% of the inverter output
+/// current and the main breaker rating shall not exceed 120% of the busbar
+/// rating, so `1.25 * I_inv <= 1.20 * busbar - main_breaker` and the
+/// inverse is `busbar >= (1.25 * I_inv + main_breaker) / 1.20`.
 ///
 /// When `main_breaker_amps` is `None`, the main breaker is assumed to
-/// match the panel ampacity (the standard residential configuration).
-/// In this case the formula simplifies to: busbar ≥ target_backfeed / 0.2.
-///
-/// When `main_breaker_amps` is explicitly provided (non-standard
-/// configuration, e.g. 200 A panel with 150 A main breaker), the full
-/// formula is used: busbar ≥ (target_backfeed + breaker) / 1.2.
+/// match the panel ampacity (the standard residential configuration),
+/// giving `busbar >= 6.25 * I_inv`.
 ///
 /// Rounds up to the nearest standard residential panel rating. If the
 /// required ampacity exceeds the largest standard size, the largest
 /// standard size is returned (callers should review feasibility).
 pub fn required_main_panel_ampacity(target_ac_w: f64, main_breaker_amps: Option<u32>) -> u32 {
     let target_backfeed_amps = target_ac_w / RESIDENTIAL_SPLIT_PHASE_VOLTAGE;
-    let min_busbar_amps = if let Some(breaker) = main_breaker_amps {
-        (target_backfeed_amps + breaker as f64) / NEC_BUSBAR_BACKFEED_RATIO
-    } else {
-        target_backfeed_amps * NEC_BUSBAR_REVERSE_MULTIPLIER
-    };
+    let min_busbar_amps = nec_required_busbar_amps(target_backfeed_amps, main_breaker_amps);
     let min_busbar_u32 = (min_busbar_amps.ceil() as u32).max(1);
-    STANDARD_PANEL_AMPACITIES
+    let ratings = AmpacityStandard::NecResidential.ratings();
+    ratings
         .iter()
         .copied()
         .find(|&r| r >= min_busbar_u32)
-        .unwrap_or(STANDARD_PANEL_AMPACITIES[STANDARD_PANEL_AMPACITIES.len() - 1])
+        .unwrap_or(ratings[ratings.len() - 1])
+}
+
+/// Compute the smallest standard service ampacity that can legally
+/// accommodate a given PV system AC output under the service's busbar rule.
+///
+/// This is the fallible inverse of the service-aware constraint applied in
+/// [`size_pv_system`]: unlike the legacy [`required_main_panel_ampacity`],
+/// it fails closed with [`PvSizingError::ExceedsMaxStandardAmpacity`]
+/// instead of saturating when the required rating exceeds the chosen
+/// standard's largest value.
+///
+/// # Errors
+///
+/// [`PvSizingError::InvalidElectricalService`] when the service does not
+/// validate, [`PvSizingError::InvalidTargetAcW`] when `target_ac_w` is not
+/// finite and positive, [`PvSizingError::IecLoadSideSummationRequiresRatings`]
+/// when a load-side summation service omits a required rating, and
+/// [`PvSizingError::ExceedsMaxStandardAmpacity`] when no rating in
+/// `standard` is large enough.
+pub fn required_service_ampacity(
+    service: ElectricalService,
+    target_ac_w: f64,
+    standard: AmpacityStandard,
+) -> Result<u32, PvSizingError> {
+    service
+        .validate()
+        .map_err(|err| PvSizingError::InvalidElectricalService {
+            reason: err.to_string(),
+        })?;
+    if !target_ac_w.is_finite() || target_ac_w <= 0.0 {
+        return Err(PvSizingError::InvalidTargetAcW { target_ac_w });
+    }
+    let current_a = target_ac_w / service.power_voltage_factor_v();
+    let required_a = match service.busbar_rule {
+        BusbarRule::Nec120PercentOppositeEnds => {
+            nec_required_busbar_amps(current_a, service.main_breaker_a)
+        }
+        BusbarRule::ServiceRated => current_a,
+        BusbarRule::IecLoadSideSummation => {
+            let (Some(_busbar), Some(main)) = (service.busbar_rating_a, service.main_breaker_a)
+            else {
+                return Err(PvSizingError::IecLoadSideSummationRequiresRatings);
+            };
+            current_a + f64::from(main)
+        }
+    }
+    .ceil()
+    .max(1.0);
+
+    let ratings = standard.ratings();
+    ratings
+        .iter()
+        .copied()
+        .find(|&rating| f64::from(rating) >= required_a)
+        .ok_or(PvSizingError::ExceedsMaxStandardAmpacity {
+            required_a,
+            standard,
+            max_a: ratings[ratings.len() - 1],
+        })
 }
 
 /// Enumerate all viable PV candidate placements, one per non-north-facing
@@ -1401,6 +1579,36 @@ pub enum PvSizingError {
     InvalidDcAcRatio { max_dc_ac_ratio: f64 },
     #[error("main panel ampacity must be positive, got {ampacity} A")]
     InvalidMainPanelAmpacity { ampacity: u32 },
+    #[error("main breaker ampacity must be positive, got {ampacity} A")]
+    InvalidMainBreakerAmpacity { ampacity: u32 },
+    #[error(
+        "the electrical service declares ampacities while main_panel_ampacity or \
+         main_breaker_ampacity is also set; declare the interconnection rating once"
+    )]
+    ConflictingServiceAmpacity,
+    #[error(
+        "main_breaker_ampacity requires main_panel_ampacity: the legacy breaker override \
+         cannot be applied without the panel (busbar) rating"
+    )]
+    LegacyBreakerWithoutPanelAmpacity,
+    #[error(
+        "the IecLoadSideSummation busbar rule requires both busbar_rating_a and \
+         main_breaker_a"
+    )]
+    IecLoadSideSummationRequiresRatings,
+    #[error("invalid electrical service: {reason}")]
+    InvalidElectricalService { reason: String },
+    #[error("target_ac_w must be finite and positive, got {target_ac_w} W")]
+    InvalidTargetAcW { target_ac_w: f64 },
+    #[error(
+        "required service ampacity {required_a:.1} A exceeds the largest {standard:?} \
+         rating of {max_a} A"
+    )]
+    ExceedsMaxStandardAmpacity {
+        required_a: f64,
+        standard: AmpacityStandard,
+        max_a: u32,
+    },
     #[error("panel_watts must be positive, got {watts}")]
     InvalidPanelWatts { watts: u32 },
     #[error(
@@ -1629,6 +1837,7 @@ pub fn infer_roof_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ElectricalStandard, ServicePhase};
 
     fn plane(area_m2: f64, tilt_deg: f64, azimuth_deg: Option<f64>) -> RoofPlane {
         RoofPlane {
@@ -1663,6 +1872,7 @@ mod tests {
             max_dc_ac_ratio: None,
             main_panel_ampacity: None,
             main_breaker_ampacity: None,
+            service: None,
         }
     }
 
@@ -2186,9 +2396,9 @@ mod tests {
             ),
         }
 
-        // NEC 120% backfeed: 100 A busbar / 100 A breaker → 20 A → 4800 W AC
-        // → 5581 W DC → ceil(5581 / 440) = 13 panels → 5720 W, below the
-        // 6000 W minimum.
+        // NEC 2023 Art. 705.12(B)(2): 100 A busbar / 100 A breaker
+        // → (1.20 * 100 - 100) / 1.25 = 16 A → 3840 W AC → 4465 W DC
+        // → ceil(4465 / 440) = 11 panels → 4840 W, below the 6000 W minimum.
         let nec_limited = size_pv_system(
             &usable,
             10000.0,
@@ -2202,7 +2412,7 @@ mod tests {
         );
         match nec_limited {
             Err(PvSizingError::InsufficientConstrainedCapacity { available_w, min_w }) => {
-                assert!((available_w - 5720.0).abs() < 1e-9);
+                assert!((available_w - 4840.0).abs() < 1e-9);
                 assert!((min_w - 6000.0).abs() < 1e-9);
             }
             other => {
@@ -2369,7 +2579,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // NEC 120% busbar backfeed electrical code constraint
+    // NEC 2023 Art. 705.12(B)(2) interconnection constraint
     // -----------------------------------------------------------------------
 
     #[test]
@@ -2405,12 +2615,32 @@ mod tests {
     }
 
     #[test]
+    fn nec_zero_main_breaker_returns_typed_error() {
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            10000.0,
+            2000.0,
+            14000.0,
+            PvSystemTuning {
+                main_panel_ampacity: Some(100),
+                main_breaker_ampacity: Some(0),
+                ..system_tuning()
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(PvSizingError::InvalidMainBreakerAmpacity { ampacity: 0 })
+        ));
+    }
+
+    #[test]
     fn nec_120_pct_100a_panel_clamps_to_backfeed_limit() {
-        // 100 A main panel: max_backfeed = 100 × 1.2 − 100 = 20 A
-        // max_ac_w = 20 × 240 / 1000 = 4.8 kW
+        // 100 A main panel: max_backfeed = (100 * 1.2 - 100) / 1.25 = 16 A
+        // max_ac_w = 16 * 240 = 3840 W
         // With default 14% losses, DC:AC = 1.0:
-        //   dc_limited = 4.8 × 1.0 / 0.86 ≈ 5.58 kW DC
-        // ceil(5.58 × 1000 / 440) = ceil(12.68) = 13 panels → 5.72 kW
+        //   dc_limited = 3840 / 0.86 = 4465 W DC
+        // ceil(4465 / 440) = 11 panels -> 4840 W
         let usable = UsableRoofArea {
             best_plane_idx: 0,
             usable_m2: 100.0,
@@ -2431,7 +2661,8 @@ mod tests {
             },
         )
         .unwrap();
-        // 100 A panel → ~4.8 kW AC → ~5.6 kW DC, should be well below 10 kW target
+        // 100 A panel -> 16 A backfeed -> 3840 W AC -> 4465 W DC, well
+        // below the 10 kW target.
         assert!(
             result.capacity_w < 7000.0,
             "100 A panel should limit capacity below ~7 kW DC, got {:.2}",
@@ -2439,16 +2670,16 @@ mod tests {
         );
         assert!(
             result.capacity_w <= 6000.0,
-            "100 A panel (20 A backfeed, ~4.8 kW AC, ~5.6 kW DC) should produce ≤ 6 kW, got {:.2}",
+            "100 A panel (16 A backfeed, 3840 W AC, ~4.5 kW DC) should produce ≤ 6 kW, got {:.2}",
             result.capacity_w
         );
     }
 
     #[test]
     fn nec_120_pct_200a_panel_allows_larger_system() {
-        // 200 A main panel: max_backfeed = 200 × 1.2 − 200 = 40 A
-        // max_ac_w = 40 × 240 / 1000 = 9.6 kW
-        // A 10 kW target should be clamped to ~9.6 kW AC → ~11.2 kW DC
+        // 200 A main panel: max_backfeed = (200 * 1.2 - 200) / 1.25 = 32 A
+        // max_ac_w = 32 * 240 = 7680 W
+        // A 10 kW target is clamped to 7680 W AC -> ~8930 W DC
         let usable = UsableRoofArea {
             best_plane_idx: 0,
             usable_m2: 100.0,
@@ -2513,9 +2744,9 @@ mod tests {
 
     #[test]
     fn nec_100a_small_panel_clamps_to_near_zero() {
-        // 60 A main panel: max_backfeed = 60 × 1.2 − 60 = 12 A
-        // max_ac_w = 12 × 240 / 1000 = 2.88 kW AC → ~3.35 kW DC
-        // A 10 kW target should be heavily clamped.
+        // 60 A main panel: max_backfeed = (60 * 1.2 - 60) / 1.25 = 9.6 A
+        // max_ac_w = 9.6 * 240 = 2304 W AC -> ~2.68 kW DC
+        // A 10 kW target is heavily clamped.
         let usable = UsableRoofArea {
             best_plane_idx: 0,
             usable_m2: 100.0,
@@ -2569,8 +2800,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(with_elec.max_ac_w, Some(4800.0));
-        assert_eq!(with_elec.max_backfeed_amps, Some(20.0));
+        assert_eq!(with_elec.max_ac_w, Some(3840.0));
+        assert_eq!(with_elec.max_backfeed_amps, Some(16.0));
         assert!(with_elec.electrical_constraint_binding);
 
         let without = size_pv_system(&usable, 10000.0, 2000.0, 14000.0, system_tuning()).unwrap();
@@ -2581,30 +2812,515 @@ mod tests {
 
     #[test]
     fn required_main_panel_ampacity_standard_cases() {
-        assert_eq!(required_main_panel_ampacity(4800.0, None), 100);
-        assert_eq!(required_main_panel_ampacity(9600.0, None), 200);
-        assert_eq!(required_main_panel_ampacity(5000.0, None), 125);
+        assert_eq!(required_main_panel_ampacity(4800.0, None), 125);
+        assert_eq!(required_main_panel_ampacity(9600.0, None), 400);
+        assert_eq!(required_main_panel_ampacity(5000.0, None), 150);
     }
 
     #[test]
     fn required_main_panel_ampacity_with_explicit_breaker() {
-        // 200 A panel, 150 A breaker: max_backfeed = 200×1.2−150 = 90 A → 21.6 kW
-        // For 10 kW AC target: breaker=150 → busbar ≥ (10000/240 + 150)/1.2
-        // = (41.67 + 150)/1.2 = 191.67/1.2 = 159.7 → next size = 200
+        // 200 A panel, 150 A breaker: for a 10 kW AC target,
+        // busbar >= (1.25 * 41.67 + 150) / 1.2 = 168.4 -> next size 200.
         assert_eq!(required_main_panel_ampacity(10000.0, Some(150)), 200);
     }
 
     #[test]
+    fn required_main_panel_ampacity_never_sizes_the_panel_below_the_breaker() {
+        assert_eq!(required_main_panel_ampacity(1000.0, Some(225)), 225);
+    }
+
+    #[test]
     fn required_main_panel_ampacity_rounds_up_to_nearest_standard() {
-        // 4.81 kW AC → 20.04 A backfeed → busbar ≥ 20.04 / 0.2 = 100.2 → 125
-        assert_eq!(required_main_panel_ampacity(4810.0, None), 125);
-        // 9.61 kW AC → 40.04 A → busbar ≥ 200.2 → 225
-        assert_eq!(required_main_panel_ampacity(9610.0, None), 225);
+        // 4.81 kW AC -> 20.04 A -> busbar >= 6.25 * 20.04 = 125.3 -> 150
+        assert_eq!(required_main_panel_ampacity(4810.0, None), 150);
+        // 9.61 kW AC -> 40.04 A -> busbar >= 250.3 -> 400
+        assert_eq!(required_main_panel_ampacity(9610.0, None), 400);
     }
 
     #[test]
     fn required_main_panel_ampacity_saturates_at_largest_standard() {
         assert_eq!(required_main_panel_ampacity(100000.0, None), 400);
+    }
+
+    // -----------------------------------------------------------------------
+    // Service-aware interconnection sizing (BusbarRule, three-phase, reverse)
+    // -----------------------------------------------------------------------
+
+    fn three_phase_400v(
+        busbar_rule: BusbarRule,
+        main_breaker_a: Option<u32>,
+        busbar_rating_a: Option<u32>,
+    ) -> ElectricalService {
+        ElectricalService {
+            phase: ServicePhase::ThreePhaseWye,
+            line_to_neutral_v: 230.0,
+            line_to_line_v: Some(400.0),
+            standard: ElectricalStandard::Iec,
+            busbar_rule,
+            main_breaker_a,
+            busbar_rating_a,
+        }
+    }
+
+    #[test]
+    fn service_rated_forward_limit_uses_the_service_voltage() {
+        // IEC 230 V single-phase, 63 A service-rated: 63 * 230 = 14,490 W.
+        let service = ElectricalService {
+            busbar_rating_a: Some(63),
+            main_breaker_a: Some(63),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(service),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(63.0));
+        assert_eq!(result.max_ac_w, Some(14490.0));
+        assert!(result.electrical_constraint_binding);
+    }
+
+    #[test]
+    fn service_rated_three_phase_limit_uses_the_line_to_line_voltage() {
+        // 400 V three-phase wye, 32 A service-rated:
+        // max_ac_w = 32 * sqrt(3) * 400 = 22,170.2503 W.
+        let service = three_phase_400v(BusbarRule::ServiceRated, Some(32), Some(32));
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(service),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(32.0));
+        let expected = 32.0 * 3.0_f64.sqrt() * 400.0;
+        assert!((result.max_ac_w.unwrap() - expected).abs() < 1e-6);
+        assert!((expected - 22170.2503).abs() < 1e-3);
+    }
+
+    #[test]
+    fn required_service_ampacity_uses_the_service_voltage_and_rule() {
+        // 10 kW on a 400 V three-phase wye service is 14.43375673 A.
+        let service = three_phase_400v(BusbarRule::ServiceRated, Some(32), Some(32));
+        assert!((10_000.0 / service.power_voltage_factor_v() - 14.43375673).abs() < 1e-6);
+        // The smallest IEC 60898-1 rating that carries it is 16 A.
+        assert_eq!(
+            required_service_ampacity(service, 10_000.0, AmpacityStandard::Iec60898_1).unwrap(),
+            16
+        );
+
+        // IEC 230 V single-phase, 5 kW reverse: 21.74 A -> 25 A.
+        assert_eq!(
+            required_service_ampacity(
+                ElectricalService::iec_single_phase_230v(),
+                5000.0,
+                AmpacityStandard::Iec60898_1
+            )
+            .unwrap(),
+            25
+        );
+
+        // NEC split-phase reverse: 4800 W -> 125 A; 9600 W -> 250 A raw,
+        // which exceeds the residential series and rounds to 400 A; 5000 W
+        // -> 130.2 A -> 150 A.
+        for (target_ac_w, expected) in [(4800.0, 125), (9600.0, 400), (5000.0, 150)] {
+            assert_eq!(
+                required_service_ampacity(
+                    ElectricalService::north_america_split_phase(),
+                    target_ac_w,
+                    AmpacityStandard::NecResidential
+                )
+                .unwrap(),
+                expected,
+                "{target_ac_w} W reverse"
+            );
+        }
+    }
+
+    #[test]
+    fn required_service_ampacity_nec_uses_the_declared_main_breaker() {
+        // 10 kW on a split-phase service with a 150 A main breaker:
+        // (1.25 * 41.67 + 150) / 1.2 = 168.4 -> 200 A.
+        let service = ElectricalService {
+            main_breaker_a: Some(150),
+            busbar_rating_a: Some(200),
+            ..ElectricalService::north_america_split_phase()
+        };
+        assert_eq!(
+            required_service_ampacity(service, 10_000.0, AmpacityStandard::NecResidential).unwrap(),
+            200
+        );
+    }
+
+    #[test]
+    fn required_service_ampacity_nec_never_sizes_the_busbar_below_the_main() {
+        let service = ElectricalService {
+            main_breaker_a: Some(225),
+            ..ElectricalService::north_america_split_phase()
+        };
+
+        // The continuous-output formula alone requires only 191.84 A and would
+        // select 200 A, but that busbar cannot carry the declared 225 A main.
+        assert_eq!(
+            required_service_ampacity(service, 1000.0, AmpacityStandard::NecResidential).unwrap(),
+            225
+        );
+    }
+
+    #[test]
+    fn required_service_ampacity_nec_round_trips_standard_busbar_limits() {
+        for &busbar in AmpacityStandard::NecResidential.ratings() {
+            for main in [25, 50, 100, 150, 200, 225, 400]
+                .into_iter()
+                .filter(|&main| main <= busbar)
+            {
+                let target_ac_w =
+                    nec_max_backfeed_amps(busbar, main) * RESIDENTIAL_SPLIT_PHASE_VOLTAGE;
+                if target_ac_w == 0.0 {
+                    continue;
+                }
+                let service = ElectricalService {
+                    main_breaker_a: Some(main),
+                    busbar_rating_a: Some(busbar),
+                    ..ElectricalService::north_america_split_phase()
+                };
+                assert_eq!(
+                    required_service_ampacity(
+                        service,
+                        target_ac_w,
+                        AmpacityStandard::NecResidential
+                    )
+                    .unwrap(),
+                    busbar,
+                    "{busbar} A busbar with {main} A main at {target_ac_w} W"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn required_service_ampacity_fails_closed_above_the_largest_rating() {
+        let err = required_service_ampacity(
+            ElectricalService::north_america_split_phase(),
+            100_000.0,
+            AmpacityStandard::NecResidential,
+        )
+        .expect_err("100 kW exceeds the 400 A residential series");
+        assert!(matches!(
+            err,
+            PvSizingError::ExceedsMaxStandardAmpacity { max_a: 400, .. }
+        ));
+
+        let err = required_service_ampacity(
+            ElectricalService::iec_single_phase_230v(),
+            100_000.0,
+            AmpacityStandard::Iec60898_1,
+        )
+        .expect_err("100 kW exceeds the 125 A IEC 60898-1 series");
+        assert!(matches!(
+            err,
+            PvSizingError::ExceedsMaxStandardAmpacity { max_a: 125, .. }
+        ));
+    }
+
+    #[test]
+    fn required_service_ampacity_rejects_invalid_inputs() {
+        for target_ac_w in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert!(matches!(
+                required_service_ampacity(
+                    ElectricalService::north_america_split_phase(),
+                    target_ac_w,
+                    AmpacityStandard::NecResidential
+                ),
+                Err(PvSizingError::InvalidTargetAcW { .. })
+            ));
+        }
+        let invalid = ElectricalService {
+            line_to_neutral_v: 10.0,
+            ..ElectricalService::north_america_split_phase()
+        };
+        assert!(matches!(
+            required_service_ampacity(invalid, 1000.0, AmpacityStandard::NecResidential),
+            Err(PvSizingError::InvalidElectricalService { .. })
+        ));
+    }
+
+    #[test]
+    fn iec_load_side_summation_forward_and_missing_rating() {
+        // 100 A busbar, 80 A main: I_inv <= 100 - 80 = 20 A -> 20 * 230 = 4600 W.
+        let service = ElectricalService {
+            busbar_rule: BusbarRule::IecLoadSideSummation,
+            busbar_rating_a: Some(100),
+            main_breaker_a: Some(80),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(service),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(20.0));
+        assert_eq!(result.max_ac_w, Some(4600.0));
+
+        // A missing rating under load-side summation fails closed.
+        let missing = ElectricalService {
+            busbar_rating_a: None,
+            ..service
+        };
+        let err = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(missing),
+                ..system_tuning()
+            },
+        )
+        .expect_err("a load-side summation service needs both ratings");
+        assert!(matches!(
+            err,
+            PvSizingError::IecLoadSideSummationRequiresRatings
+        ));
+    }
+
+    #[test]
+    fn required_service_ampacity_load_side_summation_adds_the_main_breaker() {
+        let service = ElectricalService {
+            busbar_rule: BusbarRule::IecLoadSideSummation,
+            busbar_rating_a: Some(100),
+            main_breaker_a: Some(80),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+
+        // 5 kW at 230 V requires 21.74 A of inverter headroom in addition
+        // to the 80 A main breaker: 101.74 A rounds up to 125 A.
+        assert_eq!(
+            required_service_ampacity(service, 5000.0, AmpacityStandard::Iec60898_1).unwrap(),
+            125
+        );
+    }
+
+    #[test]
+    fn required_service_ampacity_load_side_summation_requires_a_declared_busbar() {
+        let service = ElectricalService {
+            busbar_rule: BusbarRule::IecLoadSideSummation,
+            busbar_rating_a: None,
+            main_breaker_a: Some(80),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+
+        assert!(matches!(
+            required_service_ampacity(service, 5000.0, AmpacityStandard::Iec60898_1),
+            Err(PvSizingError::IecLoadSideSummationRequiresRatings)
+        ));
+    }
+
+    #[test]
+    fn service_ampacity_conflicts_fail_closed() {
+        let usable = usable_roof(100, 440.0);
+        let service_with_ampacity = ElectricalService {
+            busbar_rating_a: Some(200),
+            main_breaker_a: Some(200),
+            ..ElectricalService::north_america_split_phase()
+        };
+        for tuning in [
+            PvSystemTuning {
+                service: Some(service_with_ampacity),
+                main_panel_ampacity: Some(100),
+                ..system_tuning()
+            },
+            PvSystemTuning {
+                service: Some(service_with_ampacity),
+                main_panel_ampacity: Some(100),
+                main_breaker_ampacity: Some(100),
+                ..system_tuning()
+            },
+        ] {
+            assert!(matches!(
+                size_pv_system(&usable, 10000.0, 2000.0, 14000.0, tuning),
+                Err(PvSizingError::ConflictingServiceAmpacity)
+            ));
+        }
+
+        // A legacy breaker without its panel rating fails closed.
+        assert!(matches!(
+            size_pv_system(
+                &usable,
+                10000.0,
+                2000.0,
+                14000.0,
+                PvSystemTuning {
+                    main_breaker_ampacity: Some(100),
+                    ..system_tuning()
+                }
+            ),
+            Err(PvSizingError::LegacyBreakerWithoutPanelAmpacity)
+        ));
+
+        // A service that declares no ampacities still accepts the legacy pair.
+        let result = size_pv_system(
+            &usable,
+            10000.0,
+            2000.0,
+            14000.0,
+            PvSystemTuning {
+                service: Some(ElectricalService::north_america_split_phase()),
+                main_panel_ampacity: Some(100),
+                main_breaker_ampacity: Some(100),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(16.0));
+        assert_eq!(result.max_ac_w, Some(3840.0));
+    }
+
+    #[test]
+    fn service_rated_uses_whichever_rating_is_declared() {
+        // Only a busbar rating: the limit is that rating, never inferred from
+        // the absent main breaker.
+        let busbar_only = ElectricalService {
+            busbar_rating_a: Some(63),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(busbar_only),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(63.0));
+
+        // Only a main breaker rating: the same rule uses that rating.
+        let main_only = ElectricalService {
+            main_breaker_a: Some(40),
+            ..ElectricalService::iec_single_phase_230v()
+        };
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(main_only),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(40.0));
+    }
+
+    #[test]
+    fn nec_service_without_a_busbar_rating_skips_the_check() {
+        // The NEC rule needs the busbar rating; without one the check is
+        // skipped and the missing-ampacity condition is reported, matching
+        // the legacy no-panel-ampacity path.
+        let service = ElectricalService {
+            main_breaker_a: Some(100),
+            ..ElectricalService::north_america_split_phase()
+        };
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            10000.0,
+            2000.0,
+            14000.0,
+            PvSystemTuning {
+                service: Some(service),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert!(result.main_panel_ampacity_missing);
+        assert_eq!(result.max_ac_w, None);
+    }
+
+    #[test]
+    fn service_without_ampacity_skips_the_electrical_check() {
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            10000.0,
+            2000.0,
+            14000.0,
+            PvSystemTuning {
+                service: Some(ElectricalService::iec_single_phase_230v()),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert!(result.main_panel_ampacity_missing);
+        assert_eq!(result.max_ac_w, None);
+        assert_eq!(result.max_backfeed_amps, None);
+    }
+
+    #[test]
+    fn nec_forward_cases_match_the_continuous_output_rule() {
+        // (1.20 * busbar - main) / 1.25, then * 240 V.
+        for (busbar, main, expected_amps, expected_w) in [
+            (100, 100, 16.0, 3840.0),
+            (200, 200, 32.0, 7680.0),
+            (200, 150, 72.0, 17280.0),
+        ] {
+            let result = size_pv_system(
+                &usable_roof(100, 440.0),
+                30000.0,
+                2000.0,
+                40000.0,
+                PvSystemTuning {
+                    main_panel_ampacity: Some(busbar),
+                    main_breaker_ampacity: Some(main),
+                    ..system_tuning()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.max_backfeed_amps, Some(expected_amps));
+            assert_eq!(result.max_ac_w, Some(expected_w));
+        }
+    }
+
+    #[test]
+    fn nec_service_forward_uses_the_corrected_continuous_factor() {
+        // A split-phase service with 200 A busbar and 150 A main:
+        // (1.20 * 200 - 150) / 1.25 = 72 A -> 72 * 240 = 17,280 W.
+        let service = ElectricalService {
+            busbar_rating_a: Some(200),
+            main_breaker_a: Some(150),
+            ..ElectricalService::north_america_split_phase()
+        };
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            30000.0,
+            2000.0,
+            40000.0,
+            PvSystemTuning {
+                service: Some(service),
+                ..system_tuning()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.max_backfeed_amps, Some(72.0));
+        assert_eq!(result.max_ac_w, Some(17280.0));
     }
 
     // -----------------------------------------------------------------------
