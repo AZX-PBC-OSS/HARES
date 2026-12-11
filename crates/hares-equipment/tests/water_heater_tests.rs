@@ -608,15 +608,25 @@ fn tankless_wh_uses_schedule_draw_and_mains_inputs() {
     );
 }
 
+// Construction is infallible (placeholder metadata for a malformed payload);
+// the fail-closed rejection with full context happens at init.
 #[test]
-#[should_panic(expected = "Tankless Water Heater requires typed FuelType")]
-fn tankless_wh_requires_explicit_fuel_type() {
+fn tankless_wh_init_requires_typed_config() {
+    let env = make_env(21.0);
     let cfg = EquipmentConfig::with_payload(
         "TWH".to_string(),
         "Tankless Water Heater".to_string(),
         Default::default(),
     );
-    let _ = TanklessWH::new(cfg);
+    let mut wh = TanklessWH::new(cfg.clone());
+    let err = wh
+        .init(&cfg, &env)
+        .expect_err("a raw-payload tankless config must be rejected at init");
+    let shown = err.to_string();
+    assert!(
+        shown.contains("Tankless Water Heater requires typed config"),
+        "the error names the equipment and the typed-config requirement: {shown}"
+    );
 }
 
 // ── Test 7: energy_conservation_over_draw_cycle ───────────────────────────────
