@@ -726,9 +726,9 @@ fn parse_avg_water_draw_and_bedrooms(
     };
 
     // Usage multiplier from the WaterHeating extension (OCHRE: WaterFixturesUsageMultiplier).
-    // Read the standard Systems parent and the direct BuildingDetails form the
-    // resolver already accepts. A present value is validated fail-closed; a
-    // malformed, non-finite or negative multiplier is an InvalidField rather
+    // Reads the standard <Systems>/<WaterHeating> section with the legacy
+    // direct <WaterHeating> fallback. A present value is validated fail-closed;
+    // a malformed, non-finite or negative multiplier is an InvalidField rather
     // than a silent 1.0.
     let usage_multiplier = match water_heating_section(details).and_then(|wh| wh.child(&EXTENSION))
     {
@@ -745,7 +745,7 @@ fn parse_avg_water_draw_and_bedrooms(
     };
 
     // Distribution system.
-    let distribution = parse_distribution_system(details, n_bedrooms);
+    let distribution = parse_distribution_system(details, n_bedrooms)?;
 
     let draw_l_per_day = combined_daily_hot_water_l(
         n_bedrooms,
@@ -858,25 +858,67 @@ fn parse_water_heater_fuel(
     }
 }
 
+/// Parse an optional non-negative finite number from a child element.
+///
+/// Returns `Ok(None)` when the child element is absent so callers can apply
+/// their documented default; fails closed with [`super::HpxmlError::InvalidField`]
+/// when the element is present with malformed, non-finite, or negative text.
+fn optional_non_negative_child_f64(
+    parent: &XmlNode,
+    element: &'static super::elements::HpxmlElement,
+    path: &'static str,
+    system_kind: &'static str,
+    system_id: &str,
+) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(child) = parent.child(element) else {
+        return Ok(None);
+    };
+    let raw = child.text.trim();
+    parse_trimmed_f64(raw)
+        .filter(|value| *value >= 0.0)
+        .map(Some)
+        .ok_or_else(|| super::HpxmlError::InvalidField {
+            path,
+            system_kind,
+            system_id: system_id.to_string(),
+            value_received: raw.to_string(),
+            reason: "must be a finite number not below 0".into(),
+        })
+}
+
 /// Parse `<HotWaterDistribution>` from `<Systems>/<WaterHeating>` or the legacy
 /// direct `<WaterHeating>` fallback.
 ///
 /// Falls back to `DistributionSystem::Unknown` when the section is absent or the type
 /// is unrecognised.  Default piping length for Standard distribution is derived from
-/// conditioned floor area and number of floors following the OCHRE formula.
-fn parse_distribution_system(details: &XmlNode, n_bedrooms: f64) -> DistributionSystem {
+/// conditioned floor area and number of floors following the OCHRE formula. Present
+/// numeric leaves (`PipeRValue`, `PipingLength`, `BranchPipingLoopLength`) fail closed
+/// on malformed, non-finite, or negative text rather than silently falling back to defaults.
+fn parse_distribution_system(
+    details: &XmlNode,
+    n_bedrooms: f64,
+) -> Result<DistributionSystem, super::HpxmlError> {
     let Some(dist_node) =
         water_heating_section(details).and_then(|wh| wh.child(&HOT_WATER_DISTRIBUTION))
     else {
-        return DistributionSystem::Unknown;
+        return Ok(DistributionSystem::Unknown);
     };
 
+    let dist_id = element_id(dist_node).unwrap_or_else(|| "unknown".to_string());
+
     // HPXML PipeRValue is in hr·ft²·°F/Btu (IP R-value). Convert to SI [m²·K/W] at parse time.
-    let pipe_r_value = dist_node
-        .path(&[&PIPE_INSULATION])
-        .and_then(|n| child_f64(n, &PIPE_R_VALUE))
+    let pipe_r_value = match dist_node.path(&[&PIPE_INSULATION]) {
+        Some(insulation) => optional_non_negative_child_f64(
+            insulation,
+            &PIPE_R_VALUE,
+            "HotWaterDistribution/PipeInsulation/PipeRValue",
+            "HotWaterDistribution",
+            &dist_id,
+        )?
         .map(conv::r_value_ip_to_si)
-        .unwrap_or(0.0);
+        .unwrap_or(0.0),
+        None => 0.0,
+    };
 
     let system_type = dist_node.child(&SYSTEM_TYPE);
 
@@ -885,22 +927,36 @@ fn parse_distribution_system(details: &XmlNode, n_bedrooms: f64) -> Distribution
         // 2 * sqrt(floor_area_ft2 / floors) + 10 * floors + 5 * has_unfinished_basement
         // We use a bedroom-count proxy when floor area data is not available.
         let default_piping_length_m = derive_default_piping_length_m(details, n_bedrooms);
-        let piping_length_m = child_f64(standard, &PIPING_LENGTH).map(conv::length_ft_to_m); // HPXML PipingLength is in feet
-        DistributionSystem::Standard {
+        // HPXML PipingLength is in feet.
+        let piping_length_m = optional_non_negative_child_f64(
+            standard,
+            &PIPING_LENGTH,
+            "HotWaterDistribution/SystemType/Standard/PipingLength",
+            "HotWaterDistribution",
+            &dist_id,
+        )?
+        .map(conv::length_ft_to_m);
+        Ok(DistributionSystem::Standard {
             pipe_r_value,
             piping_length_m,
             default_piping_length_m,
-        }
+        })
     } else if let Some(recirc) = system_type.and_then(|n| n.child(&RECIRCULATION)) {
         // BranchPipingLoopLength is in feet in HPXML.
-        let branch_loop_length_m =
-            child_f64(recirc, &BRANCH_PIPING_LOOP_LENGTH).map(conv::length_ft_to_m);
-        DistributionSystem::Recirculation {
+        let branch_loop_length_m = optional_non_negative_child_f64(
+            recirc,
+            &BRANCH_PIPING_LOOP_LENGTH,
+            "HotWaterDistribution/SystemType/Recirculation/BranchPipingLoopLength",
+            "HotWaterDistribution",
+            &dist_id,
+        )?
+        .map(conv::length_ft_to_m);
+        Ok(DistributionSystem::Recirculation {
             pipe_r_value,
             branch_loop_length_m,
-        }
+        })
     } else {
-        DistributionSystem::Unknown
+        Ok(DistributionSystem::Unknown)
     }
 }
 
@@ -3918,6 +3974,124 @@ mod tests {
             (draw - expected).abs() <= 1e-12 * expected,
             "the direct WaterHeating fallback must resolve low flow and distribution: \
              {draw} vs {expected}"
+        );
+    }
+
+    /// Present-but-malformed, non-finite, or negative numeric leaves under
+    /// `<Systems>/<WaterHeating>/<HotWaterDistribution>` fail closed with an
+    /// `InvalidField` naming the element path and raw value, while genuinely
+    /// absent optional leaves keep their defaults.
+    #[test]
+    fn distribution_numerics_under_systems_water_heating_fail_closed_when_invalid() {
+        let assert_invalid = |details: &XmlNode,
+                              expected_path: &str,
+                              expected_id: &str,
+                              raw: &str| {
+            let err = parse_avg_water_draw_and_bedrooms(details, None)
+                .expect_err("malformed distribution numeric must fail closed");
+            match err {
+                crate::hpxml::HpxmlError::InvalidField {
+                    path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, expected_path);
+                    assert_eq!(system_kind, "HotWaterDistribution");
+                    assert_eq!(system_id, expected_id);
+                    assert_eq!(value_received, raw.trim());
+                }
+                other => panic!("expected InvalidField for {expected_path}={raw:?}, got {other:?}"),
+            }
+        };
+
+        for bad in ["abc", "", "NaN", "Inf", "-Inf", "-10.0"] {
+            let piping_details = water_heating_details(&format!(
+                "<Systems><WaterHeating><HotWaterDistribution>\
+                 <SystemIdentifier id=\"dist_std\"/>\
+                 <SystemType><Standard><PipingLength>{bad}</PipingLength></Standard></SystemType>\
+                 </HotWaterDistribution></WaterHeating></Systems>"
+            ));
+            assert_invalid(
+                &piping_details,
+                "HotWaterDistribution/SystemType/Standard/PipingLength",
+                "dist_std",
+                bad,
+            );
+
+            let r_value_details = water_heating_details(&format!(
+                "<Systems><WaterHeating><HotWaterDistribution>\
+                 <SystemIdentifier id=\"dist_ins\"/>\
+                 <SystemType><Standard><PipingLength>50.0</PipingLength></Standard></SystemType>\
+                 <PipeInsulation><PipeRValue>{bad}</PipeRValue></PipeInsulation>\
+                 </HotWaterDistribution></WaterHeating></Systems>"
+            ));
+            assert_invalid(
+                &r_value_details,
+                "HotWaterDistribution/PipeInsulation/PipeRValue",
+                "dist_ins",
+                bad,
+            );
+
+            let recirc_details = water_heating_details(&format!(
+                "<Systems><WaterHeating><HotWaterDistribution>\
+                 <SystemIdentifier id=\"dist_recirc\"/>\
+                 <SystemType><Recirculation>\
+                 <BranchPipingLoopLength>{bad}</BranchPipingLoopLength>\
+                 </Recirculation></SystemType>\
+                 </HotWaterDistribution></WaterHeating></Systems>"
+            ));
+            assert_invalid(
+                &recirc_details,
+                "HotWaterDistribution/SystemType/Recirculation/BranchPipingLoopLength",
+                "dist_recirc",
+                bad,
+            );
+        }
+
+        // Genuinely absent optional leaves still resolve to their defaults.
+        let std_defaults = water_heating_details(
+            "<Systems><WaterHeating><HotWaterDistribution>\
+             <SystemType><Standard/></SystemType>\
+             <PipeInsulation/>\
+             </HotWaterDistribution></WaterHeating></Systems>",
+        );
+        let expected_std = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Standard {
+                pipe_r_value: 0.0,
+                piping_length_m: None,
+                default_piping_length_m: default_piping_length_m(1800.0, 1.0),
+            },
+        );
+        let got_std = resolved_draw(&std_defaults);
+        assert!(
+            (got_std - expected_std).abs() <= 1e-12 * expected_std,
+            "absent PipingLength and PipeRValue must keep defaults: {got_std} vs {expected_std}"
+        );
+
+        let recirc_defaults = water_heating_details(
+            "<Systems><WaterHeating><HotWaterDistribution>\
+             <SystemType><Recirculation/></SystemType>\
+             </HotWaterDistribution></WaterHeating></Systems>",
+        );
+        let expected_recirc = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Recirculation {
+                pipe_r_value: 0.0,
+                branch_loop_length_m: None,
+            },
+        );
+        let got_recirc = resolved_draw(&recirc_defaults);
+        assert!(
+            (got_recirc - expected_recirc).abs() <= 1e-12 * expected_recirc,
+            "absent BranchPipingLoopLength and PipeInsulation must keep defaults: \
+             {got_recirc} vs {expected_recirc}"
         );
     }
 
