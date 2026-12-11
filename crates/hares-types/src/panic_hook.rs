@@ -1,5 +1,5 @@
 //! Custom panic hook that suppresses default backtrace output and stores
-//! [`PanicHookInfo`] metadata in a thread-local cell for enrichment of error messages.
+//! [`std::panic::PanicHookInfo`] metadata in a thread-local cell for enrichment of error messages.
 //!
 //! In fleet simulations with thousands of dwellings, the default Rust panic hook
 //! floods stderr with backtraces. This module replaces it with a silent hook that
@@ -291,7 +291,7 @@ pub fn take_panic_info() -> Option<PanicInfoCapture> {
     PANIC_INFO.with(|cell| cell.borrow_mut().take())
 }
 
-/// Converts a panic payload (from [`panic::catch_unwind`]) to a string,
+/// Converts a panic payload (from [`std::panic::catch_unwind`]) to a string,
 /// enriched with file and line context from the thread-local `PANIC_INFO`
 /// cell when available.
 ///

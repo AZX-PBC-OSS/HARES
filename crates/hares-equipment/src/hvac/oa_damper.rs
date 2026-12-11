@@ -133,7 +133,8 @@ impl OaDamperConfig {
     /// `[0, design_oa_flow_m3_s]` and the design flow. A minimum above the
     /// design clamps to the design: the damper's minimum position is then
     /// its full open, and the clamp is a counted event
-    /// ([`hares_types::clamp_census::ClampSite::EconomizerDamperLimit`]) at
+    /// (the observe-gated
+    /// `hares_types::clamp_census::ClampSite::EconomizerDamperLimit`) at
     /// the equipment init that applies it.
     pub fn resolved_flows(&self) -> (f64, f64) {
         let design = self.design_oa_flow_m3_s;

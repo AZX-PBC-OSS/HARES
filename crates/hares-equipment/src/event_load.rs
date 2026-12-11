@@ -87,13 +87,38 @@ fn extract_events_from_w_series(w_series: &[f64]) -> Vec<ExtractedEvent> {
 /// Deterministic replay of the events extracted from a schedule W series,
 /// read at the schedule row the environment publishes for the step, so a
 /// run replays the events of its own calendar dates.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// `PartialEq` is logical equality (the events, the series length, and the
+/// event under way): two replays of the same series compare equal however
+/// far their traversal cursors have advanced, so equality never depends on
+/// stepping history.
+#[derive(Clone, Debug, Default)]
 struct EventReplay {
     events: Vec<ExtractedEvent>,
     /// Rows of the W series, which is the environment's schedule.
     schedule_len: usize,
     /// The event under way this step, by index into `events`.
     current: Option<usize>,
+    /// Forward-advance cursor: the partition point `last_row` located (the
+    /// first event ending after it). `events` never changes after
+    /// construction, so a monotonic row slides the cursor instead of
+    /// re-searching the series.
+    cursor: usize,
+    /// The row the cursor is the partition point of, `None` before the
+    /// first `locate` (the exact-search fallback then seeds both fields).
+    last_row: Option<usize>,
+}
+
+impl PartialEq for EventReplay {
+    /// Logical equality: the events, the series length, and the event
+    /// under way. Traversal history (cursor, last row) is excluded so two
+    /// replays of the same series compare equal however differently they
+    /// have been stepped.
+    fn eq(&self, other: &Self) -> bool {
+        self.events == other.events
+            && self.schedule_len == other.schedule_len
+            && self.current == other.current
+    }
 }
 
 impl EventReplay {
@@ -105,6 +130,8 @@ impl EventReplay {
                 events: extract_events_from_w_series(w_series),
                 schedule_len: w_series.len(),
                 current: None,
+                cursor: 0,
+                last_row: None,
             })
             .unwrap_or_default()
     }
@@ -127,7 +154,26 @@ impl EventReplay {
                 self.schedule_len
             )));
         }
-        let idx = self.events.partition_point(|e| e.end_step <= row);
+        // Steady-state stepping advances the row monotonically, so the
+        // partition point only moves forward: slide the cursor from its
+        // last position (O(1) across a step) instead of binary-searching
+        // the whole series. A backward seek or wrapped schedule row, or
+        // fresh state before the first locate, falls back to the exact
+        // search and re-seeds the cursor.
+        let idx = match self.last_row {
+            Some(last) if row >= last => {
+                while self.cursor < self.events.len() && self.events[self.cursor].end_step <= row {
+                    self.cursor += 1;
+                }
+                self.cursor
+            }
+            _ => {
+                let idx = self.events.partition_point(|e| e.end_step <= row);
+                self.cursor = idx;
+                idx
+            }
+        };
+        self.last_row = Some(row);
         self.current = self
             .events
             .get(idx)
@@ -339,6 +385,10 @@ pub struct EventBasedLoad {
     /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
     zip_pf_cache: PowerFactorCache,
     telemetry_caches: EventLoadTelemetryCaches,
+    /// The unavailable-period kinds that zero this load's row, precomputed
+    /// from the name and refreshed in `init` and `rename` so a re-init or
+    /// rename never steps on a stale mask; see `UnavailablePeriodMask`.
+    unavailable_mask: crate::UnavailablePeriodMask,
 }
 
 /// Multi-phase wet appliance cycle with stochastic starts.
@@ -403,6 +453,7 @@ impl EventBasedLoad {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
         let equipment_name = config.name.clone();
+        let unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&equipment_name);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: equipment_name,
@@ -446,6 +497,7 @@ impl EventBasedLoad {
             zip_pf_cache: PowerFactorCache::new(0.0),
             warnings: Vec::new(),
             telemetry_caches: EventLoadTelemetryCaches::default(),
+            unavailable_mask,
         }
     }
 
@@ -747,6 +799,7 @@ impl Equipment for EventBasedLoad {
 
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
     }
 
     fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
@@ -834,6 +887,7 @@ impl Equipment for EventBasedLoad {
         if self.fuel_type != FuelType::Electric {
             self.ports.push(PortDeclaration::fuel());
         }
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
 
         self.start_draws = Some(StartDraws::at(
             require_stream(config.rng_stream, &config.name)?,
@@ -873,14 +927,7 @@ impl Equipment for EventBasedLoad {
         // the occupant-driven rows, a Power Outage for the rest) zeroes the
         // step's outputs the same way, beside the column zeroing the
         // resolution applies.
-        let period_zeroed =
-            crate::unavailable_period_rows_for_equipment(self.descriptor.name.as_str())
-                .iter()
-                .any(|row| {
-                    row.zeroed_by
-                        .iter()
-                        .any(|kind| kind.zeroed(env.unavailable_periods))
-                });
+        let period_zeroed = self.unavailable_mask.is_zeroed(env.unavailable_periods);
         if period_zeroed {
             tracing::debug!(
                 load = %self.descriptor.name,
@@ -2122,8 +2169,8 @@ mod tests {
     };
 
     use super::{
-        EventBasedLoad, ResolvedZip, RngStream, WetAppliance, ZipLoad,
-        map_ochre_pdf_to_cycle_schedule,
+        EventBasedLoad, EventReplay, ExtractedEvent, KEY_EVENT_POWER_W_SERIES, ResolvedZip,
+        RngStream, WetAppliance, ZipLoad, map_ochre_pdf_to_cycle_schedule,
     };
     use hares_types::rng::dwelling_seed;
 
@@ -3909,6 +3956,244 @@ mod tests {
         env.schedule_row = None;
         eq.step(&env, Duration::from_secs(60), &mut slots)
             .expect_err("replay without a schedule row is an error");
+    }
+
+    /// The unavailable-period gating follows the instance's name across a
+    /// rename: the mask precomputes the rows the name answers, so renaming
+    /// into a gated class's multi-instance spelling zeroes a step the
+    /// ungated name would have run.
+    #[test]
+    fn rename_updates_the_unavailable_period_gating() {
+        use super::super::config::ConfigValue;
+
+        // One event covering the whole series: every in-bounds row runs it.
+        let w_series = vec![2000.0_f64; 8];
+        let mut raw: std::collections::HashMap<String, ConfigValue> =
+            std::collections::HashMap::new();
+        raw.insert("zone_id".to_string(), 1.0.into());
+        raw.insert("event_window_schedule_col".to_string(), 0.0.into());
+        raw.insert("event_probability_schedule_col".to_string(), 1.0.into());
+        raw.insert("active_power_w".to_string(), 99000.0.into());
+        raw.insert("active_duration_s".to_string(), 60.0.into());
+        raw.insert("cooldown_duration_s".to_string(), 0.0.into());
+        raw.insert("sensible_gain_fraction".to_string(), 0.0.into());
+        raw.insert("latent_gain_fraction".to_string(), 0.0.into());
+        raw.insert(
+            "event_power_w_series".to_string(),
+            ConfigValue::FloatArray(w_series),
+        );
+        let config = raw_config(
+            "EventBasedLoad".to_string(),
+            "EventBasedLoad".to_string(),
+            raw,
+        );
+
+        let mut env = base_env();
+        env.unavailable_periods.vacancy = true;
+        let mut eq = EventBasedLoad::new(config.clone());
+        eq.init(&config, &env).unwrap();
+
+        // "EventBasedLoad" answers no unavailable-period row: the replayed
+        // event runs through the flagged Vacancy.
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        env.schedule_row = Some(0);
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        assert!(
+            (slots.electrical.load_power_w - 2000.0).abs() < 1e-6,
+            "the ungated name runs the replayed event, got {}",
+            slots.electrical.load_power_w
+        );
+
+        // Renamed into the "Class #2" spelling of a Vacancy-gated class:
+        // the same flagged step zeroes.
+        eq.rename("TV #2".to_string());
+        let mut slots = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        assert_eq!(
+            slots.electrical.load_power_w, 0.0,
+            "the multi-instance spelling resolves to its class's gated row"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // EventReplay's forward cursor: the exact-search fallback contract
+    // -----------------------------------------------------------------------
+
+    fn replay_of(events: &[(usize, usize)]) -> EventReplay {
+        EventReplay {
+            events: events
+                .iter()
+                .map(|&(start_step, end_step)| ExtractedEvent {
+                    start_step,
+                    end_step,
+                    power_w: 1000.0,
+                })
+                .collect(),
+            schedule_len: 96,
+            current: None,
+            cursor: 0,
+            last_row: None,
+        }
+    }
+
+    fn env_at_row(row: usize) -> EnvironmentState {
+        let mut env = base_env();
+        env.schedule_row = Some(row);
+        env
+    }
+
+    /// Steps `cursor_replay` and `exact_replay` (whose `last_row` is
+    /// cleared before every locate, forcing the exact-partition-point
+    /// fallback) at `rows`, asserting both land on the same event.
+    fn assert_locate_agrees_with_the_exact_search(
+        cursor_replay: &mut EventReplay,
+        exact_replay: &mut EventReplay,
+        rows: &[usize],
+    ) {
+        for &row in rows {
+            exact_replay.last_row = None;
+            let found = cursor_replay.locate(&env_at_row(row)).unwrap();
+            let exact = exact_replay.locate(&env_at_row(row)).unwrap();
+            assert_eq!(found, exact, "row {row}: active agreement");
+            assert_eq!(cursor_replay.current, exact_replay.current, "row {row}");
+            assert_eq!(
+                cursor_replay.power_w(),
+                exact_replay.power_w(),
+                "row {row}: event power agreement"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_locate_tracks_the_exact_partition_point_on_a_monotonic_run() {
+        // Gaps between events and a multi-event skip: a steady-state run
+        // slides the cursor forward, and it must land exactly where the
+        // full binary search does at every row.
+        let events = &[(1, 3), (6, 9), (20, 21), (30, 40), (41, 42)];
+        let mut cursor_replay = replay_of(events);
+        let mut exact_replay = replay_of(events);
+        let rows: Vec<usize> = (0..96).collect();
+        assert_locate_agrees_with_the_exact_search(&mut cursor_replay, &mut exact_replay, &rows);
+    }
+
+    #[test]
+    fn replay_locate_stays_exact_across_repeats_backward_seeks_and_wraps() {
+        let events = &[(1, 3), (6, 9), (20, 60), (61, 62)];
+        let mut cursor_replay = replay_of(events);
+        let mut exact_replay = replay_of(events);
+        // Repeated rows, backward seeks, and a wrap to the schedule start:
+        // every non-monotonic query takes the fallback and re-seeds the
+        // cursor, and the next forward advance stays exact.
+        let rows = [5, 5, 6, 61, 60, 0, 0, 95, 94, 1, 1, 2, 62];
+        assert_locate_agrees_with_the_exact_search(&mut cursor_replay, &mut exact_replay, &rows);
+    }
+
+    #[test]
+    fn replay_locate_errors_leave_the_replay_exact() {
+        let mut replay = replay_of(&[(2, 5)]);
+        assert!(replay.locate(&env_at_row(3)).unwrap(), "row 3 is in 2..5");
+
+        let missing_row = replay.locate(&base_env());
+        assert!(
+            missing_row
+                .unwrap_err()
+                .to_string()
+                .contains("needs the schedule row"),
+            "a locate without a schedule row is an error"
+        );
+        let past_end = replay.locate(&env_at_row(96));
+        assert!(
+            past_end.unwrap_err().to_string().contains("past the"),
+            "a row past the series is an error"
+        );
+
+        // Errors after a successful locate change no traversal state: a
+        // repeated row, a backward seek, and the next forward row stay exact.
+        assert!(replay.locate(&env_at_row(3)).unwrap(), "row 3 is in 2..5");
+        assert!(replay.locate(&env_at_row(2)).unwrap(), "row 2 starts 2..5");
+        assert!(!replay.locate(&env_at_row(5)).unwrap(), "row 5 is past 5");
+    }
+
+    #[test]
+    fn replays_differing_only_in_traversal_history_compare_equal() {
+        let events = &[(1, 3), (6, 9), (20, 60)];
+        let mut stepped = replay_of(events);
+        let mut fresh = replay_of(events);
+        // The stepped instance has run monotonically into the gap between
+        // the second and third events (the cursor has slid past both);
+        // the fresh instance has located only row 0. Both are idle, so
+        // their logical state is identical and only the traversal history
+        // differs.
+        for row in 0..=10 {
+            stepped.locate(&env_at_row(row)).unwrap();
+        }
+        fresh.locate(&env_at_row(0)).unwrap();
+
+        assert_eq!(stepped.current, None);
+        assert_eq!(fresh.current, None);
+        assert_ne!(stepped.cursor, fresh.cursor, "the histories differ");
+        assert_eq!(
+            stepped, fresh,
+            "logical equality ignores the traversal history"
+        );
+    }
+
+    #[test]
+    fn replay_after_checkpoint_restore_matches_the_uninterrupted_run() {
+        let series = [0.0, 1000.0, 1000.0, 0.0, 2000.0, 0.0, 3000.0, 3000.0, 0.0];
+        let mut config = event_config("replay_restore", "EventBasedLoad");
+        config.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::FloatArray(series.to_vec()),
+        );
+        let env = base_env();
+        let mut original = EventBasedLoad::new(config.clone());
+        original.init(&config, &env).unwrap();
+
+        // Advance the source replay before checkpointing. The restored
+        // instance rebuilds its replay from config with no traversal history.
+        for row in 0..=2 {
+            let mut slots = PortSlots::from_declarations(original.ports());
+            original
+                .step(&env_at_row(row), Duration::from_secs(60), &mut slots)
+                .unwrap();
+        }
+        let checkpoint = original.save_state().unwrap();
+        let mut restored = EventBasedLoad::new(config.clone());
+        restored.init(&config, &env).unwrap();
+        restored.load_state(&checkpoint).unwrap();
+
+        // Continue forward through gaps, then seek backward and wrap. Both
+        // instances must produce the series' power, not merely agree with
+        // each other on a shared mistake.
+        for (row, expected_w) in [
+            (3, 0.0),
+            (4, 2000.0),
+            (5, 0.0),
+            (2, 1000.0),
+            (6, 3000.0),
+            (7, 3000.0),
+            (8, 0.0),
+            (0, 0.0),
+        ] {
+            let env = env_at_row(row);
+            let mut original_slots = PortSlots::from_declarations(original.ports());
+            let mut restored_slots = PortSlots::from_declarations(restored.ports());
+            original
+                .step(&env, Duration::from_secs(60), &mut original_slots)
+                .unwrap();
+            restored
+                .step(&env, Duration::from_secs(60), &mut restored_slots)
+                .unwrap();
+            assert_eq!(
+                original_slots.electrical.load_power_w, expected_w,
+                "row {row}"
+            );
+            assert_eq!(
+                restored_slots.electrical.load_power_w, expected_w,
+                "restored row {row}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

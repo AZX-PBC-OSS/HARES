@@ -150,6 +150,10 @@ pub struct ScheduledLoad {
     last_nominal_draw_w: Option<f64>,
     power_source: ScheduleSource,
     telemetry_caches: ScheduledLoadTelemetryCaches,
+    /// The unavailable-period kinds that zero this load's row, precomputed
+    /// from the name and refreshed in `init` and `rename` so a re-init or
+    /// rename never steps on a stale mask; see `UnavailablePeriodMask`.
+    unavailable_mask: crate::UnavailablePeriodMask,
 }
 
 /// Slot caches for the scheduled load's per-step telemetry writes, so a
@@ -173,6 +177,8 @@ impl ScheduledLoad {
         } else {
             parse_zone_id(&config)
         };
+        // The name's mask, before `config.name` moves into the descriptor.
+        let unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&config.name);
 
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
@@ -210,6 +216,7 @@ impl ScheduledLoad {
             last_nominal_draw_w: None,
             power_source: ScheduleSource::Constant(0.0),
             telemetry_caches: ScheduledLoadTelemetryCaches::default(),
+            unavailable_mask,
         }
     }
 
@@ -304,6 +311,7 @@ impl ScheduledLoad {
         self.telemetry = default_telemetry();
         self.core_output = CoreOutput::default();
         self.update_ports();
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
         Ok(())
     }
 }
@@ -339,6 +347,7 @@ impl Equipment for ScheduledLoad {
 
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
     }
 
     fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
@@ -376,14 +385,7 @@ impl Equipment for ScheduledLoad {
         // fireplaces with electronic ignition) need electricity to operate.
         // Islanded (battery/generator-backed) homes keep an energized bus and
         // are not affected. See docs/outage-behavior.md.
-        let period_zeroed =
-            crate::unavailable_period_rows_for_equipment(self.descriptor.name.as_str())
-                .iter()
-                .any(|row| {
-                    row.zeroed_by
-                        .iter()
-                        .any(|kind| kind.zeroed(env.unavailable_periods))
-                });
+        let period_zeroed = self.unavailable_mask.is_zeroed(env.unavailable_periods);
         if period_zeroed {
             tracing::debug!(
                 load = %self.descriptor.name,
@@ -1817,6 +1819,57 @@ mod tests {
         eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
         assert_eq!(ports.electrical.net_active_w(), 0.0);
         assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+    }
+
+    /// The unavailable-period gating follows the instance's name across a
+    /// rename: the mask precomputes the rows the name answers, so a rename
+    /// from a gated class to an ungated name (and into a multi-instance
+    /// spelling) changes exactly which flagged periods zero the step.
+    #[test]
+    fn rename_updates_the_unavailable_period_gating() {
+        // The gating follows the instance name, so the fixture's name must
+        // be the gated class itself (existing tests name their loads "s",
+        // which answers no row and so never gates).
+        let config = config_with_schedule("Lighting", "Lighting", &[3.0]);
+        let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+        let mut env = base_env();
+        // "Lighting" answers a Vacancy-or-Outage row; flag only the Vacancy
+        // kind so the gated and ungated steps differ through it alone.
+        env.unavailable_periods.vacancy = true;
+        eq.init(&config, &env).unwrap();
+        // A fresh port buffer per step: the gated branch returns early
+        // without an electrical contribution, so a reused buffer would read
+        // the previous step's stale draw.
+        let step_draw = |eq: &mut ScheduledLoad| {
+            let mut ports = PortSlots {
+                thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            ports.electrical.net_active_w()
+        };
+
+        assert_eq!(
+            step_draw(&mut eq),
+            0.0,
+            "the Vacancy period zeroes the Lighting row"
+        );
+
+        // Renamed to a class that answers no row: the same flagged step runs.
+        eq.rename("Microwave".to_string());
+        let draw = step_draw(&mut eq);
+        assert!(
+            (draw - 3_000.0).abs() < 10.0,
+            "a name answering no row keeps the load running, got {draw}"
+        );
+
+        // Renamed into the "Class #2" spelling of a gated class: gated again.
+        eq.rename("Clothes Washer #2".to_string());
+        assert_eq!(
+            step_draw(&mut eq),
+            0.0,
+            "the multi-instance spelling resolves to its class's gated row"
+        );
     }
 
     /// An islanded home (utility out, backup source holding the bus at

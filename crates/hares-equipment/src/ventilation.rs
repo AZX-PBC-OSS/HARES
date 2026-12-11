@@ -385,6 +385,11 @@ pub struct Ventilation {
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
     telemetry_caches: VentilationTelemetryCaches,
+    /// The unavailable-period kinds that zero the `house_fan` row this unit
+    /// answers to, precomputed from the name and refreshed in `init` and
+    /// `rename` so a re-init or rename never steps on a stale mask; see
+    /// `UnavailablePeriodMask`.
+    unavailable_mask: crate::UnavailablePeriodMask,
 }
 
 /// Slot caches for the ventilation unit's per-step telemetry writes, so a
@@ -475,6 +480,7 @@ impl Ventilation {
             dr_level: DRLevel::Normal,
             dr_duration_remaining_s: None,
             telemetry_caches: VentilationTelemetryCaches::default(),
+            unavailable_mask: crate::UnavailablePeriodMask::for_equipment(&config.name),
         }
     }
 
@@ -601,6 +607,7 @@ impl Ventilation {
         self.zone_id = Some(zone);
         self.descriptor.zone = Some(zone);
         self.ports = served_zone_ports(&[PortDeclaration::electrical()], Some(zone), false);
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
 
         Ok(())
     }
@@ -640,6 +647,7 @@ impl Equipment for Ventilation {
 
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
     }
 
     fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
@@ -682,14 +690,7 @@ impl Equipment for Ventilation {
         // energized bus and are not affected. See docs/outage-behavior.md.
         // An unavailable period zeroing the `house_fan` row (a Power
         // Outage) stops the unit the same way for the step.
-        let period_zeroed =
-            crate::unavailable_period_rows_for_equipment(self.descriptor.name.as_str())
-                .iter()
-                .any(|row| {
-                    row.zeroed_by
-                        .iter()
-                        .any(|kind| kind.zeroed(env.unavailable_periods))
-                });
+        let period_zeroed = self.unavailable_mask.is_zeroed(env.unavailable_periods);
         if period_zeroed {
             tracing::debug!(
                 unit = %self.descriptor.name,
@@ -3201,6 +3202,54 @@ mod tests {
         assert!(
             eff_l.abs() < 1e-12,
             "latent effectiveness should be 0.0 after turning off, got {eff_l}"
+        );
+    }
+
+    /// The unavailable-period gating follows the instance's name across a
+    /// rename: every ventilation class answers the `house_fan` row, so the
+    /// flag that gates the HRV must also gate a multi-instance rename of
+    /// it, and stop gating when the name moves to a class answering no row.
+    #[test]
+    fn rename_updates_the_unavailable_period_gating() {
+        let cfg = hrv_config();
+        let mut hrv = Ventilation::new(cfg.clone());
+        let mut e = env(0.0, 20.0);
+        e.unavailable_periods.power_outage = true;
+        hrv.init(&cfg, &e).expect("init");
+        hrv.apply_control_unchecked(&ControlSignal::ModeOverride {
+            mode: OperatingMode::On,
+        })
+        .unwrap();
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        assert_eq!(
+            hrv.effective_flow_rate_m3_s, 0.0,
+            "the Power Outage period zeroes the house_fan row"
+        );
+
+        // Renamed to a class that answers no row: the same flagged step runs.
+        hrv.rename("Microwave".to_string());
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        assert!(
+            hrv.effective_flow_rate_m3_s > 0.0,
+            "a name answering no row keeps the fan running, got {}",
+            hrv.effective_flow_rate_m3_s
+        );
+
+        // Renamed into the "Class #2" spelling of a ventilation class:
+        // gated again.
+        hrv.rename("HRV #2".to_string());
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        assert_eq!(
+            hrv.effective_flow_rate_m3_s, 0.0,
+            "the multi-instance spelling resolves to the gated house_fan row"
         );
     }
 

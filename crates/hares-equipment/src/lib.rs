@@ -154,7 +154,7 @@ pub use pv::{
 pub use raw_params::{IndexCount, ParamForm, ParamKind, RawParam, RawParams, raw_params_for_class};
 pub use registry::{
     CANONICAL_EQUIPMENT_NAMES, ClassDeclaredSurface, EquipmentFactory, EquipmentRegistry,
-    UnavailableRow, class_declared_surface, config_type_for_class,
+    UnavailablePeriodMask, UnavailableRow, class_declared_surface, config_type_for_class,
     unavailable_period_gated_classes, unavailable_period_rows,
     unavailable_period_rows_for_equipment,
 };
