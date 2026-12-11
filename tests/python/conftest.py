@@ -150,6 +150,25 @@ def _is_helics_module(name: str) -> bool:
     return name in ("helics", "hares.helics") or name.startswith(("helics.", "hares.helics."))
 
 
+@pytest.fixture(autouse=True)
+def _unresolved_start_method() -> Iterator[None]:
+    """Reset any lazily-resolved multiprocessing start method before each test.
+
+    ``VecDwellingGymEnv`` rejects the ``fork`` start method because fork + Rayon
+    can deadlock, and on Linux (Python 3.12) any sibling test or library that
+    touches ``multiprocessing`` resolves the default (``fork``) into process
+    state that the guard cannot distinguish from an explicit user policy.
+    Centralizing this reset here protects every test module that constructs a
+    ``VecDwellingGymEnv`` regardless of xdist worker scheduling, while tests
+    that explicitly monkeypatch ``multiprocessing.get_start_method`` remain
+    unaffected.
+    """
+    import multiprocessing
+
+    multiprocessing.set_start_method(None, force=True)
+    yield
+
+
 @pytest.fixture
 def restore_helics_modules() -> Iterator[None]:
     """Put back the real ``helics`` and ``hares.helics`` modules after the test.
