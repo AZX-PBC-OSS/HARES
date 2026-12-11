@@ -7,7 +7,6 @@ by built-in defaults so callers never need to handle ``ImportError``.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -18,6 +17,13 @@ import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from hares.adapters._artifact import (
+    cache_is_valid,
+    canonical_hash,
+    dumps_toml,
+    write_cache_hash,
+)
 
 try:
     import pybamm as _pybamm
@@ -96,8 +102,7 @@ def _canonical_hash_efficiency(
         "temperature_range_c_min": f"{temperature_range_c[0]:.6f}",
         "v_nominal": f"{v_nominal:.6f}",
     }
-    canonical = "".join(f"{k}={v};" for k, v in sorted(parts.items()))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    return canonical_hash(parts)
 
 
 def _canonical_hash_degradation(
@@ -110,58 +115,7 @@ def _canonical_hash_degradation(
         "chemistry": chemistry,
         "temperature_range_c": f"{temperature_range_c:.6f}",
     }
-    canonical = "".join(f"{k}={v};" for k, v in sorted(parts.items()))
-    return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def _cache_valid(path: Path, expected_hash: str) -> bool:
-    hash_path = path.with_suffix(".hash")
-    if not path.exists() or not hash_path.exists():
-        return False
-    stored = hash_path.read_text().strip()
-    return stored == expected_hash
-
-
-def _write_cache(path: Path, content_hash: str) -> None:
-    hash_path = path.with_suffix(".hash")
-    hash_path.write_text(content_hash + "\n")
-
-
-def _format_toml_value(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return f"{value}"
-    if isinstance(value, str):
-        return f'"{value}"'
-    if isinstance(value, list):
-        item_values = cast("list[object]", value)
-        items = ", ".join(_format_toml_value(v) for v in item_values)
-        return f"[{items}]"
-    return repr(value)
-
-
-def _dict_to_toml(data: dict[str, Any]) -> str:
-    lines: list[str] = []
-    scalars: dict[str, Any] = {}
-    tables: dict[str, dict[str, Any]] = {}
-    for key, value in data.items():
-        if isinstance(value, dict):
-            tables[key] = value
-        else:
-            scalars[key] = value
-
-    for k in sorted(scalars):
-        lines.append(f"{k} = {_format_toml_value(scalars[k])}")
-
-    for section in sorted(tables):
-        lines.append(f"\n[{section}]")
-        for k in sorted(tables[section]):
-            lines.append(f"{k} = {_format_toml_value(tables[section][k])}")
-
-    return "\n".join(lines) + "\n"
+    return canonical_hash(parts)
 
 
 @dataclass
@@ -177,7 +131,7 @@ class EfficiencyLut:
         path.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(self.table, path)
         if "content_hash" in self.metadata:
-            _write_cache(path, self.metadata["content_hash"])
+            write_cache_hash(path, self.metadata["content_hash"])
 
 
 @dataclass
@@ -191,9 +145,9 @@ class DegradationParams:
         """Write the parameters to a TOML file on disk."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_dict_to_toml(self.params))
+        path.write_text(dumps_toml(self.params))
         if "content_hash" in self.metadata:
-            _write_cache(path, self.metadata["content_hash"])
+            write_cache_hash(path, self.metadata["content_hash"])
 
 
 def _linspace(start: float, stop: float, n: int) -> list[float]:
@@ -388,7 +342,7 @@ def generate_efficiency_lut(
 
     if cache_dir is not None:
         cached_path = Path(cache_dir) / "efficiency_lut.parquet"
-        if _cache_valid(cached_path, content_hash):
+        if cache_is_valid(cached_path, content_hash):
             LOGGER.info("Efficiency LUT cache hit: %s", cached_path)
             table = pq.read_table(cached_path)
             return EfficiencyLut(
@@ -452,19 +406,19 @@ def generate_degradation_params(
     """Generate battery degradation parameters.
 
     Provides constant built-in defaults.  PyBaMM degradation extraction is not
-    implemented — degradation is handled by the Rust Smith et al. 2017 model
+    implemented; degradation is handled by the Rust Smith et al. 2017 model
     in ``crates/hares-equipment/src/battery/degradation.rs`` and the Python
     adapter returns the reference coefficients as a pass-through.
 
     Parameters
     ----------
     chemistry:
-        Battery chemistry (e.g. ``"NMC"``, ``"LFP"``).  Ignored — the defaults
+        Battery chemistry (e.g. ``"NMC"``, ``"LFP"``).  Ignored; the defaults
         are chemistry-independent.
     capacity_ah:
-        Cell capacity in Ah.  Ignored — the defaults are capacity-independent.
+        Cell capacity in Ah.  Ignored; the defaults are capacity-independent.
     temperature_range_c:
-        Reference temperature in Celsius.  Ignored — the defaults are
+        Reference temperature in Celsius.  Ignored; the defaults are
         temperature-independent.
     cache_dir:
         Optional directory for caching.
@@ -479,7 +433,7 @@ def generate_degradation_params(
 
     if cache_dir is not None:
         cached_path = Path(cache_dir) / "degradation_params.toml"
-        if _cache_valid(cached_path, content_hash):
+        if cache_is_valid(cached_path, content_hash):
             LOGGER.info("Degradation params cache hit: %s", cached_path)
             return DegradationParams(
                 params=dict(_DEFAULT_DEGRADATION),
@@ -764,7 +718,7 @@ def generate_charging_curve_lut(
                     done, total, 100.0 * done / total, t, cr, soh_val * 100,
                 )
                 continue
-            # No solved neighbors exist — use linear derating fallback.
+            # No solved neighbors exist; use the linear derating fallback.
             pfrac_unique = _linear_derating_fallback(
                 float(soc_arr[0]), float(cr), len(soc_arr),
             )

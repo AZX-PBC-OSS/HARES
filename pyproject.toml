@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=2.5.3",
     "polars>=1.44.2",
     "pyarrow>=25.0.1",
+    "tomli-w>=1.2.0",
     "typing-extensions>=4.16.0",
 ]
 license = {text = "BSD-3-Clause"}

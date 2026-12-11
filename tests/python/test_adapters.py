@@ -237,12 +237,12 @@ class TestSamPvGeneratePvLut:
 
 
 # ---------------------------------------------------------------------------
-# Solar position regression tests (T-0085 Critical fix)
+# Solar position regression tests
 # ---------------------------------------------------------------------------
 
 
 class TestSolarPosition:
-    """Tests for sam_pv._solar_position — ensures the Spencer model works."""
+    """Tests for sam_pv._solar_position; ensures the Spencer model works."""
 
     def test_returns_numeric_tuple_without_name_error(self) -> None:
         """Catch the NameError: _solar_position must not reference undefined variables."""
@@ -253,7 +253,7 @@ class TestSolarPosition:
         assert isinstance(zenith, float)
         assert isinstance(azimuth, float)
         assert zenith >= 0.0, f"zenith must be non-negative, got {zenith}"
-        assert 0.0 <= azimuth <= 360.0, f"azimuth must be 0–360, got {azimuth}"
+        assert 0.0 <= azimuth <= 360.0, f"azimuth must be 0-360, got {azimuth}"
 
     def test_midnight_sun_below_horizon(self) -> None:
         """At midnight UTC, lat=40°N, the sun should be below the horizon."""
@@ -798,7 +798,7 @@ class TestPybammBatteryDegradationParams:
 
 
 # ---------------------------------------------------------------------------
-# PyBaMM Charging Curve LUT fallback (T-0558)
+# PyBaMM Charging Curve LUT fallback
 # ---------------------------------------------------------------------------
 
 
@@ -985,6 +985,85 @@ class TestChargingLutFallback:
                             f"LUT cell has zero max power fraction at "
                             f"T={t:.0f}°C C={cr:.3f}C SOH={sh:.0%}"
                         )
+
+
+# ---------------------------------------------------------------------------
+# Adapter TOML serialization
+# ---------------------------------------------------------------------------
+
+
+def _save_artifact_params(adapter: str, params: dict[str, Any], path: Path) -> None:
+    """Save *params* through the named adapter's public TOML save path."""
+    from hares.adapters import pybamm_battery, sam_battery
+
+    if adapter == "sam_battery":
+        sam_battery.CellParams(params=params).save(path)
+    elif adapter == "pybamm_battery":
+        pybamm_battery.DegradationParams(params=params).save(path)
+    else:
+        raise ValueError(f"unknown adapter: {adapter}")
+
+
+class TestAdapterTomlSerialization:
+    """The adapters' TOML save path must round-trip values that require
+    escaping: quotes, backslashes, newlines, Unicode, and nested tables.  Both
+    adapters share one serializer, so each case runs against both save paths to
+    prove the wiring, not just the helper."""
+
+    @pytest.mark.parametrize("adapter", ["sam_battery", "pybamm_battery"])
+    def test_round_trips_strings_requiring_escapes(
+        self, adapter: str, tmp_path: Path
+    ) -> None:
+        import tomllib
+
+        params = {
+            "double_quote": 'he said "hi"',
+            "backslash": "C:\\temp\\file",
+            "newline": "line one\nline two",
+            "tab": "a\tb",
+            "unicode": "caf\u00e9 \u4e2d\u6587 \u03a9",
+        }
+        out_path = tmp_path / "artifact.toml"
+
+        _save_artifact_params(adapter, params, out_path)
+
+        assert tomllib.loads(out_path.read_text()) == params
+
+    @pytest.mark.parametrize("adapter", ["sam_battery", "pybamm_battery"])
+    def test_round_trips_nested_tables_and_lists(
+        self, adapter: str, tmp_path: Path
+    ) -> None:
+        import tomllib
+
+        params = {
+            "cell": {"chemistry": 'NMC "high"', "n_series": 14, "v_nominal": 3.6},
+            "soc_ocv": {"soc": [0.0, 0.5, 1.0], "v_oc": [3.0, 3.6, 4.2]},
+            "notes": {"path": "C:\\cells\\nmc", "label": "line1\nline2"},
+        }
+        out_path = tmp_path / "artifact.toml"
+
+        _save_artifact_params(adapter, params, out_path)
+
+        assert tomllib.loads(out_path.read_text()) == params
+
+    @pytest.mark.parametrize("adapter", ["sam_battery", "pybamm_battery"])
+    def test_nested_table_order_is_insertion_independent(
+        self, adapter: str, tmp_path: Path
+    ) -> None:
+        import tomllib
+
+        forward = {"outer": {"inner": {"z": 1, "a": 2}}}
+        backward = {"outer": {"inner": {"a": 2, "z": 1}}}
+        forward_path = tmp_path / "forward.toml"
+        backward_path = tmp_path / "backward.toml"
+
+        _save_artifact_params(adapter, forward, forward_path)
+        _save_artifact_params(adapter, backward, backward_path)
+
+        assert forward_path.read_bytes() == backward_path.read_bytes()
+        text = forward_path.read_text()
+        assert text.index("a = 2") < text.index("z = 1")
+        assert tomllib.loads(text) == forward
 
 
 # ---------------------------------------------------------------------------
