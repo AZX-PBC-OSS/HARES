@@ -214,8 +214,9 @@ pub(crate) fn python_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
 }
 
 /// Convert a Python electrical service value (a preset name string or an
-/// explicit table dict) into the validated domain type. An unknown preset,
-/// an unknown table key, or a wrong-typed field fails with `ValueError`.
+/// explicit table dict) into the domain type. An unknown preset, an unknown
+/// table key, or a wrong-typed field fails with `ValueError`; the owning
+/// configuration or sizing operation performs semantic validation.
 pub(crate) fn electrical_service_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ElectricalService> {
     let value = python_to_json_value(obj)?;
     serde_json::from_value(value)

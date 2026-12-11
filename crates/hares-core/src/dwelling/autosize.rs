@@ -248,6 +248,24 @@ fn is_heat_pump_equipment(spec: &EquipmentSpec) -> bool {
         || (name_lower.contains("heat pump") && !name_lower.contains("water"))
 }
 
+/// Carry one field from a caller-supplied typed config into the parameter
+/// bag used for its rebuild, unless the bag already declares that field.
+fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
+    let value = spec
+        .typed_config
+        .as_ref()
+        .and_then(|config| match &config.payload {
+            hares_equipment::ConfigPayload::Typed {
+                data: serde_json::Value::Object(fields),
+                ..
+            } => fields.get(field).cloned(),
+            _ => None,
+        });
+    if let Some(value) = value {
+        spec.parameters.entry(field.to_string()).or_insert(value);
+    }
+}
+
 /// Autosize HVAC equipment capacities for all specs that are missing
 /// explicit capacity values from HPXML.
 ///
@@ -611,21 +629,7 @@ pub fn autosize_equipment_capacities(
             // constructor or typed-spec builder. A caller-supplied typed config
             // is also a supported construction path, so retain its override when
             // the bag does not duplicate it.
-            let typed_secondary_pf =
-                spec.typed_config
-                    .as_ref()
-                    .and_then(|config| match &config.payload {
-                        hares_equipment::ConfigPayload::Typed {
-                            data: serde_json::Value::Object(fields),
-                            ..
-                        } => fields.get("secondary_pf").cloned(),
-                        _ => None,
-                    });
-            if let Some(secondary_pf) = typed_secondary_pf {
-                spec.parameters
-                    .entry("secondary_pf".to_string())
-                    .or_insert(secondary_pf);
-            }
+            preserve_typed_config_field(spec, "secondary_pf");
             spec.typed_config = Some(
                 rebuild_hvac_typed_config(&spec.name, &spec.parameters, &ctx.duct_params).map_err(
                     |e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")),
@@ -880,7 +884,10 @@ pub fn autosize_water_heater_capacities(
 
         // Rebuild typed config from the (now updated) parameters so
         // downstream consumers see the autosized capacity and volume. A
-        // rebuild that fails is an error naming the water heater: silently
+        // caller-supplied typed config carries its branch circuit on the
+        // payload; retain it when the parameter bag does not duplicate it.
+        preserve_typed_config_field(spec, "branch_circuit");
+        // A rebuild that fails is an error naming the water heater: silently
         // leaving the raw spec in place would run autosized parameters
         // through placeholder-capacity equipment.
         spec.typed_config = Some(
@@ -3377,6 +3384,45 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
         }
+    }
+
+    /// A typed, autosized spec keeps its branch circuit when the parameter bag
+    /// does not duplicate that instance configuration.
+    #[test]
+    fn wh_autosize_preserves_a_typed_branch_circuit() {
+        let branch_circuit = json!({
+            "breaker_a": 20,
+            "voltage_v": 230.0,
+            "phase_count": 1,
+            "continuous_derate": 1.0
+        });
+        let mut spec = wh_spec("Electric Resistance Water Heater", FuelType::Electric, &[]);
+        let config: hares_equipment::ElectricResistanceWaterHeaterConfig =
+            serde_json::from_value(json!({"branch_circuit": branch_circuit}))
+                .expect("the typed water-heater config deserializes");
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Electric Resistance Water Heater".to_string(),
+                "Electric Resistance Water Heater".to_string(),
+                config,
+            )
+            .expect("the typed water-heater config builds"),
+        );
+
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
+            .expect("the typed water heater autosizes");
+        let rebuilt: hares_equipment::ElectricResistanceWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.branch_circuit,
+            serde_json::from_value(branch_circuit).expect("the expected branch circuit"),
+            "the rebuild must not drop the typed instance's branch circuit"
+        );
     }
 
     #[test]

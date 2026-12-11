@@ -625,6 +625,9 @@ class TestStandaloneSizePvSystem:
             usable, target_w=8000.0, inverter_ac_w=5000.0, max_dc_ac_ratio=1.2
         )
         assert with_inv.capacity_w <= no_inv.capacity_w
+        assert with_inv.capacity_w <= 5000.0 * 1.2, (
+            "whole-panel rounding must not exceed the inverter's 6,000 W DC input limit"
+        )
 
     def test_inverter_limit_below_minimum_raises(self):
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
@@ -655,23 +658,22 @@ class TestStandaloneSizePvSystem:
                 main_panel_ampacity=100,
             )
 
-    def test_panel_rounding_can_meet_minimum_after_an_electrical_limit(self):
+    def test_electrical_limit_rejects_an_unattainable_whole_panel_minimum(self):
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
         usable = hares.compute_usable_area(
             [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
         )
 
-        result = hares.size_pv_system(
-            usable,
-            target_w=8000.0,
-            min_w=4800.0,
-            main_panel_ampacity=100,
-        )
-
-        # The continuous limit is about 4465 W DC, but sizing rounds up to
-        # whole panels. Eleven 440 W panels satisfy the 4800 W minimum.
-        assert result.num_panels == 11
-        assert result.capacity_w == pytest.approx(4840.0)
+        # The continuous limit is about 4465 W DC. Ten 440 W panels fit below
+        # it; an eleventh would exceed the electrical limit, so the 4800 W
+        # minimum is unattainable rather than licensing an oversized array.
+        with pytest.raises(ValueError, match=r"capacity 4400\.0 W .* below minimum 4800\.0 W"):
+            hares.size_pv_system(
+                usable,
+                target_w=8000.0,
+                min_w=4800.0,
+                main_panel_ampacity=100,
+            )
 
     def test_zero_inverter_capacity_does_not_return_zero_panel_success(self):
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
@@ -704,6 +706,11 @@ class TestStandaloneSizePvSystem:
         # 3840 W AC gives ~4465 W DC at 14% losses, 1.0 DC:AC ratio.
         assert limited.capacity_w <= 6000.0, (
             f"100 A panel must limit to <= 6000 W DC, got {limited.capacity_w:.2f}"
+        )
+        estimated_ac_w = limited.capacity_w * (1.0 - limited.system_losses_fraction)
+        assert limited.max_ac_w is not None
+        assert estimated_ac_w <= limited.max_ac_w, (
+            f"whole-panel rounding must not exceed the 3,840 W AC limit: {estimated_ac_w} W"
         )
 
     def test_nec_200a_panel_allows_larger_system(self):

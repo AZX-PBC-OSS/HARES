@@ -1243,11 +1243,25 @@ impl ParsedDefaults {
             return Ok(self.clone());
         }
         let store = self.store();
-        let mut merged: BTreeMap<String, ZipLoad> = store
-            .zip_rows()
+        // A ZIP replacement is a partial effective overlay at equipment
+        // resolution: an omitted class still has its canonical row. Seed
+        // from that complete domain table, then overlay every effective row
+        // from the store (including any custom row an earlier replacement
+        // added) before merging the requested fields.
+        let mut merged: BTreeMap<String, ZipLoad> = hares_physics::zip::ZIP_CLASS_NAMES
             .iter()
-            .map(|(key, row)| (key.clone(), *row))
+            .map(|&name| {
+                let row = hares_physics::zip::zip_defaults_for_class(name)
+                    .expect("ZIP_CLASS_NAMES contains only classes with canonical rows");
+                (normalize_equipment_key(name), row)
+            })
             .collect();
+        merged.extend(
+            store
+                .zip_rows()
+                .iter()
+                .map(|(key, row)| (key.clone(), *row)),
+        );
         for (class_name, override_zip) in overrides {
             let key = normalize_equipment_key(class_name);
             let Some(base) = merged.get(&key).copied() else {
@@ -2951,6 +2965,40 @@ mod tests {
             .expect("the merged row resolves");
         assert_eq!(row.zp, 0.5, "the earlier replacement is the merge base");
         assert_eq!(row.pf, 0.8, "the override's present field replaces it");
+    }
+
+    /// A partial replacement changes only the rows it names. A later class
+    /// override merges another class onto its canonical row rather than
+    /// mistaking its absence from the partial replacement for an unknown class.
+    #[test]
+    fn with_zip_overrides_merges_a_class_absent_from_an_earlier_replacement() {
+        let source = repo_defaults();
+        let custom = "[indoor_lighting]\nzp = 0.5\nip = 0.5\npp = 0.0\n\
+                      zq = 0.46\niq = 0.51\npq = 0.03\npf = 1.0\n";
+        let prior = source
+            .with_file("zip_parameters.toml", InputSource::Text(custom.into()))
+            .expect("the partial replacement loads");
+        let replaced = prior
+            .with_zip_for_class("Refrigerator", override_zip(0.9))
+            .expect("a valid class omitted from the partial replacement remains overridable");
+
+        let row = replaced
+            .store()
+            .zip_params("Refrigerator")
+            .copied()
+            .expect("the newly overridden class resolves");
+        let canonical = hares_physics::zip::zip_defaults_for_class("Refrigerator")
+            .expect("the canonical refrigerator row exists");
+        assert_eq!(row.pf, 0.9);
+        assert_eq!(
+            (row.zp, row.ip, row.pp),
+            (canonical.zp, canonical.ip, canonical.pp)
+        );
+        assert_eq!(
+            replaced.store().zip_params("Indoor Lighting"),
+            prior.store().zip_params("Indoor Lighting"),
+            "the earlier replacement's own row survives"
+        );
     }
 
     /// The generated replacement is valid as a whole, including an

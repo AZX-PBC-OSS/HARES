@@ -1086,9 +1086,12 @@ pub fn size_pv_system(
     // (NREL SAM V2023.12 default DC:AC ratio = 1.2; EnergyPlus PVWatts IDD
     // V26-1-0 ElectricLoadCenter:Inverter:PVWatts, field N1 (DC to AC Size
     // Ratio), default = 1.10).
+    let mut max_panels_for_constraints = None;
     if let (Some(inv_ac), Some(ratio)) = (inverter_ac_w, max_dc_ac_ratio) {
         let max_dc_from_inverter = inv_ac * ratio;
         clamped_w = clamped_w.min(max_dc_from_inverter);
+        max_panels_for_constraints =
+            Some((max_dc_from_inverter / panel_watts as f64).floor() as u32);
     }
 
     // The interconnection constraint: the service's busbar rule (or the
@@ -1117,6 +1120,15 @@ pub fn size_pv_system(
             let ac_limited_w = est_ac_w.min(max_ac_w);
             // Convert limited AC W back to equivalent DC W for panelisation.
             let dc_limited_w = ac_limited_w * dc_ac_ratio / (1.0 - system_losses);
+            // The panel cap comes from the constraint itself, not the
+            // target-derived `dc_limited_w`: when the constraint does not
+            // bind, the target still rounds up to the next whole panel.
+            let effective_dc_limit = max_ac_w * dc_ac_ratio / (1.0 - system_losses);
+            let electrical_panel_cap = (effective_dc_limit / panel_watts as f64).floor() as u32;
+            max_panels_for_constraints = Some(
+                max_panels_for_constraints
+                    .map_or(electrical_panel_cap, |cap| cap.min(electrical_panel_cap)),
+            );
             let is_binding = dc_limited_w < clamped_w - 1.0;
 
             #[cfg(feature = "observe")]
@@ -1142,7 +1154,6 @@ pub fn size_pv_system(
                     max_ac_w >= 0.0,
                     "max_ac_w must be non-negative, got {max_ac_w}"
                 );
-                let effective_dc_limit = max_ac_w * dc_ac_ratio / (1.0 - system_losses);
                 assert!(
                     dc_limited_w <= effective_dc_limit + 10.0,
                     "dc_limited_w {dc_limited_w:.4} exceeds effective DC limit {effective_dc_limit:.4} from max_ac_w={max_ac_w}"
@@ -1173,20 +1184,22 @@ pub fn size_pv_system(
         });
     }
 
-    // `max_w` is a hard ceiling: cap whole-panel rounding at the panels that
-    // fit under it so `capacity_w <= max_w` holds even when `max_w` is not an
-    // exact multiple of `panel_watts`.
+    // Every hard capacity ceiling floors the panel count: rounding upward
+    // would undo the inverter, interconnection, or caller's maximum.
+    // `max_w` therefore caps the panels even when it is not an exact
+    // multiple of `panel_watts`.
     let max_panels_for_max_w = (max_w / panel_watts as f64).floor() as u32;
     let num_panels = ((clamped_w / panel_watts as f64).ceil() as u32)
         .min(max_panels_for_max_w)
+        .min(max_panels_for_constraints.unwrap_or(u32::MAX))
         .min(usable.max_panels);
     let capacity_w = (num_panels as f64) * (panel_watts as f64);
     let collector_area_m2 = (num_panels as f64) * panel_area_m2;
 
     // A whole-panel result below `min_w` reports the unattainable minimum
-    // rather than an invalid capacity: rounding up to a whole panel can
-    // satisfy `min_w` even when the continuous constrained value cannot, so
-    // the minimum is judged against the panelized result. This check precedes
+    // rather than an invalid capacity. The target rounds up to a whole panel,
+    // subject to every hard cap, and the minimum is judged against that
+    // panelized result. This check precedes
     // the zero-capacity guard so a constrained zero-panel outcome with
     // `min_w > 0` reports the unattainable minimum rather than a misleading
     // "invalid capacity".
@@ -2374,7 +2387,7 @@ mod tests {
     fn size_pv_constrained_limits_return_insufficient_constrained_capacity() {
         let usable = usable_roof(50, 440.0);
         // Inverter DC input cap: 1000 W AC × 1.0 DC:AC = 1000 W DC →
-        // ceil(1000 / 440) = 3 panels → 1320 W, below the 5000 W minimum.
+        // floor(1000 / 440) = 2 panels → 880 W, below the 5000 W minimum.
         let inverter_limited = size_pv_system(
             &usable,
             10000.0,
@@ -2388,7 +2401,7 @@ mod tests {
         );
         match inverter_limited {
             Err(PvSizingError::InsufficientConstrainedCapacity { available_w, min_w }) => {
-                assert!((available_w - 1320.0).abs() < 1e-9);
+                assert!((available_w - 880.0).abs() < 1e-9);
                 assert!((min_w - 5000.0).abs() < 1e-9);
             }
             other => panic!(
@@ -2398,7 +2411,7 @@ mod tests {
 
         // NEC 2023 Art. 705.12(B)(2): 100 A busbar / 100 A breaker
         // → (1.20 * 100 - 100) / 1.25 = 16 A → 3840 W AC → 4465 W DC
-        // → ceil(4465 / 440) = 11 panels → 4840 W, below the 6000 W minimum.
+        // → floor(4465 / 440) = 10 panels → 4400 W, below the 6000 W minimum.
         let nec_limited = size_pv_system(
             &usable,
             10000.0,
@@ -2412,7 +2425,7 @@ mod tests {
         );
         match nec_limited {
             Err(PvSizingError::InsufficientConstrainedCapacity { available_w, min_w }) => {
-                assert!((available_w - 4840.0).abs() < 1e-9);
+                assert!((available_w - 4400.0).abs() < 1e-9);
                 assert!((min_w - 6000.0).abs() < 1e-9);
             }
             other => {
@@ -2808,6 +2821,78 @@ mod tests {
         assert_eq!(without.max_ac_w, None);
         assert_eq!(without.max_backfeed_amps, None);
         assert!(!without.electrical_constraint_binding);
+    }
+
+    #[test]
+    fn inverter_limit_remains_a_hard_cap_after_whole_panel_rounding() {
+        // The non-binding 200 A electrical limit must not replace or relax
+        // the tighter inverter cap when both constraints are present.
+        for main_panel_ampacity in [None, Some(200)] {
+            let result = size_pv_system(
+                &usable_roof(100, 440.0),
+                8000.0,
+                0.0,
+                14000.0,
+                PvSystemTuning {
+                    inverter_ac_w: Some(5000.0),
+                    max_dc_ac_ratio: Some(1.2),
+                    main_panel_ampacity,
+                    ..system_tuning()
+                },
+            )
+            .expect("a whole-panel system fits below the inverter limit");
+
+            assert_eq!(
+                result.num_panels, 13,
+                "the fourteenth 440 W panel would exceed the 6,000 W DC input limit"
+            );
+            assert!(result.capacity_w <= 5000.0 * 1.2);
+        }
+    }
+
+    #[test]
+    fn nonbinding_electrical_limit_preserves_target_panel_rounding() {
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            5000.0,
+            5000.0,
+            14000.0,
+            PvSystemTuning {
+                main_panel_ampacity: Some(400),
+                ..system_tuning()
+            },
+        )
+        .expect("a 5,280 W array fits below the 400 A service's 15,360 W AC limit");
+
+        assert!(!result.electrical_constraint_binding);
+        assert_eq!(result.num_panels, 12);
+        assert_eq!(result.capacity_w, 5280.0);
+    }
+
+    #[test]
+    fn electrical_limit_remains_a_hard_cap_after_whole_panel_rounding() {
+        let result = size_pv_system(
+            &usable_roof(100, 440.0),
+            8000.0,
+            0.0,
+            14000.0,
+            PvSystemTuning {
+                main_panel_ampacity: Some(100),
+                ..system_tuning()
+            },
+        )
+        .expect("a whole-panel system fits below the electrical limit");
+
+        assert_eq!(result.max_ac_w, Some(3840.0));
+        assert_eq!(
+            result.num_panels, 10,
+            "the eleventh 440 W panel would exceed the 3,840 W AC limit"
+        );
+        let estimated_ac_w = result.capacity_w * (1.0 - result.system_losses_fraction);
+        assert!(
+            estimated_ac_w <= result.max_ac_w.expect("the limit is published"),
+            "panel rounding must not undo the electrical constraint: {estimated_ac_w} W AC"
+        );
     }
 
     #[test]

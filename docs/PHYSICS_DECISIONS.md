@@ -978,8 +978,9 @@ implementation omitted the 125% continuous-output multiplier and used
 `I_inv <= 1.20 * I_bus - I_main`, overstating the legal continuous AC
 output by 25%: a 100 A busbar with a 100 A main breaker permits 16 A, not
 20 A, and a 200 A busbar with a 200 A main breaker permits 32 A, not
-40 A. The correction changes only the electrical constraint; the roof,
-panelisation and inverter DC-clamp behavior are untouched.
+40 A. The correction changes the electrical constraint; the roof and
+inverter DC-limit formulas are unchanged. Whole-panel rounding preserves
+every hard capacity ceiling without rounding down a non-binding target.
 
 The service-aware path evaluates the same arithmetic under each
 `BusbarRule`. `Nec120PercentOppositeEnds` uses the corrected formula,
