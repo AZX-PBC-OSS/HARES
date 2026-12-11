@@ -679,11 +679,25 @@ pub fn size_pv_system(
 ///     required ampacity exceeds 400 A, returns 400 A (caller should
 ///     evaluate whether the installation is feasible).
 ///
+/// Raises:
+///     ValueError: If ``target_ac_w`` is not finite and positive.
+///
 /// NEC 2023 Art. 705.12(B)(2).
 #[pyfunction]
 #[pyo3(signature = (*, target_ac_w, main_breaker_amps=None))]
-pub fn required_main_panel_ampacity(target_ac_w: f64, main_breaker_amps: Option<u32>) -> u32 {
-    hares_physics::pv_sizing::required_main_panel_ampacity(target_ac_w, main_breaker_amps)
+pub fn required_main_panel_ampacity(
+    target_ac_w: f64,
+    main_breaker_amps: Option<u32>,
+) -> PyResult<u32> {
+    if !target_ac_w.is_finite() || target_ac_w <= 0.0 {
+        return Err(PyValueError::new_err(
+            PvSizingError::InvalidTargetAcW { target_ac_w }.to_string(),
+        ));
+    }
+    Ok(hares_physics::pv_sizing::required_main_panel_ampacity(
+        target_ac_w,
+        main_breaker_amps,
+    ))
 }
 
 /// Compute the smallest standard service ampacity that can legally

@@ -527,7 +527,13 @@ impl ResistanceWH {
 
     /// Resolve `bc` against `service` into the phase-appropriate branch
     /// circuit, failing closed on a phase count the service cannot supply
-    /// or a voltage more than 5% from the service's phase voltage.
+    /// or a voltage more than 5% from the service's valid branch voltage.
+    ///
+    /// On a three-phase wye service, an omitted `voltage_v` for a single-phase
+    /// branch defaults to `service.line_to_neutral_v`; an explicit `voltage_v`
+    /// is accepted if it is within 5% of either `service.line_to_neutral_v` or
+    /// `service.line_to_line_v` (for example, a 120 V line-to-neutral or 208 V
+    /// line-to-line single-phase circuit on a 208Y/120 V service).
     fn resolve_branch(
         &self,
         service: &ElectricalService,
@@ -547,28 +553,53 @@ impl ResistanceWH {
                 phase_label(service.phase)
             )));
         }
-        let phase_voltage_v = match service.phase {
-            ServicePhase::ThreePhaseWye => {
-                if phase_count == 3 {
-                    service
-                        .line_to_line_v
-                        .unwrap_or_else(|| 3.0_f64.sqrt() * service.line_to_neutral_v)
-                } else {
-                    service.line_to_neutral_v
+        let voltage_v = match (service.phase, phase_count) {
+            (ServicePhase::ThreePhaseWye, 1) => {
+                let v_ln = service.line_to_neutral_v;
+                match bc.voltage_v {
+                    None => v_ln,
+                    Some(v) => {
+                        let within_ln = (v_ln * 0.95..=v_ln * 1.05).contains(&v);
+                        let within_ll = service
+                            .line_to_line_v
+                            .is_some_and(|v_ll| (v_ll * 0.95..=v_ll * 1.05).contains(&v));
+                        if !within_ln && !within_ll {
+                            return Err(HaresError::Equipment(match service.line_to_line_v {
+                                Some(v_ll) => format!(
+                                    "resistance_wh: branch_circuit.voltage_v ({v} V) is more than \
+                                     5% from the resolved three-phase wye single-phase service \
+                                     voltages ({v_ln} V line-to-neutral or {v_ll} V line-to-line)"
+                                ),
+                                None => format!(
+                                    "resistance_wh: branch_circuit.voltage_v ({v} V) is more than \
+                                     5% from the resolved service phase voltage ({v_ln} V)"
+                                ),
+                            }));
+                        }
+                        v
+                    }
                 }
             }
-            ServicePhase::SplitPhase => service
-                .line_to_line_v
-                .unwrap_or(2.0 * service.line_to_neutral_v),
-            ServicePhase::SinglePhase => service.line_to_neutral_v,
+            _ => {
+                let phase_voltage_v = match service.phase {
+                    ServicePhase::ThreePhaseWye => service
+                        .line_to_line_v
+                        .unwrap_or_else(|| 3.0_f64.sqrt() * service.line_to_neutral_v),
+                    ServicePhase::SplitPhase => service
+                        .line_to_line_v
+                        .unwrap_or(2.0 * service.line_to_neutral_v),
+                    ServicePhase::SinglePhase => service.line_to_neutral_v,
+                };
+                let voltage_v = bc.voltage_v.unwrap_or(phase_voltage_v);
+                if !(phase_voltage_v * 0.95..=phase_voltage_v * 1.05).contains(&voltage_v) {
+                    return Err(HaresError::Equipment(format!(
+                        "resistance_wh: branch_circuit.voltage_v ({voltage_v} V) is more than 5% \
+                         from the resolved service phase voltage ({phase_voltage_v} V)"
+                    )));
+                }
+                voltage_v
+            }
         };
-        let voltage_v = bc.voltage_v.unwrap_or(phase_voltage_v);
-        if (voltage_v - phase_voltage_v).abs() > 0.05 * phase_voltage_v {
-            return Err(HaresError::Equipment(format!(
-                "resistance_wh: branch_circuit.voltage_v ({voltage_v} V) is more than 5% \
-                 from the resolved service phase voltage ({phase_voltage_v} V)"
-            )));
-        }
         let derate = bc.continuous_derate.unwrap_or(match service.standard {
             ElectricalStandard::Nec => 0.80,
             ElectricalStandard::Iec => 1.0,
@@ -3965,6 +3996,86 @@ mod branch_circuit_tests {
             warnings[0].message.contains("4600"),
             "the warning uses the line-to-neutral limit, got: {}",
             warnings[0].message
+        );
+    }
+
+    #[test]
+    fn a_single_phase_208v_line_to_line_branch_on_208y_wye_is_accepted_and_checked() {
+        let service = ElectricalService::north_america_three_phase_208v();
+
+        // Explicit 208 V L-L single-phase branch on 208Y/120 V NEC service:
+        // 208 V * 30 A * 0.80 = 4,992 W continuous limit.
+        let branch_208v = BranchCircuitConfig {
+            voltage_v: Some(208.0),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: None,
+        };
+        let within = config(2_496.0, "Simultaneous", None, Some(branch_208v));
+        let warnings = init_warnings(&within, service, None)
+            .expect("a 208 V L-L single-phase branch on 208Y/120 wye must be accepted");
+        assert!(
+            warnings.is_empty(),
+            "2 x 2,496 W = 4,992 W fits the 208 V / 30 A / 80% branch, got {warnings:?}"
+        );
+
+        let above = config(2_500.0, "Simultaneous", None, Some(branch_208v));
+        let warnings = init_warnings(&above, service, None).expect("init succeeds");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "2 x 2,500 W = 5,000 W exceeds the 4,992 W 208 V branch limit"
+        );
+        assert!(
+            warnings[0].message.contains("4992"),
+            "the warning reports the 208 V L-L limit (4992 W), got: {}",
+            warnings[0].message
+        );
+
+        // Exact 5% tolerance boundaries around 208 V L-L and 120 V L-N are accepted.
+        for voltage_v in [120.0 * 0.95, 120.0 * 1.05, 208.0 * 0.95, 208.0 * 1.05] {
+            let branch = BranchCircuitConfig {
+                voltage_v: Some(voltage_v),
+                breaker_a: 30,
+                phase_count: Some(1),
+                continuous_derate: None,
+            };
+            let cfg = config(2_000.0, "MasterSlave", None, Some(branch));
+            init_warnings(&cfg, service, None)
+                .unwrap_or_else(|err| panic!("{voltage_v} V must be accepted on 208Y/120: {err}"));
+        }
+
+        // Omitting voltage_v still defaults to 120 V L-N (120 * 30 * 0.80 = 2,880 W).
+        let branch_default_ln = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: None,
+        };
+        let cfg_ln = config(1_500.0, "Simultaneous", None, Some(branch_default_ln));
+        let warnings = init_warnings(&cfg_ln, service, None).expect("init succeeds");
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].message.contains("2880"),
+            "omitted voltage_v must keep the 120 V L-N default (2880 W), got: {}",
+            warnings[0].message
+        );
+
+        // 240 V is outside 5% of both 120 V L-N and 208 V L-L and fails closed
+        // naming both valid single-phase voltages.
+        let branch_invalid = BranchCircuitConfig {
+            voltage_v: Some(240.0),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: None,
+        };
+        let cfg_invalid = config(2_000.0, "MasterSlave", None, Some(branch_invalid));
+        let err = init_warnings(&cfg_invalid, service, None)
+            .expect_err("240 V must fail closed on a 208Y/120 V wye service");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("voltage_v") && msg.contains("120") && msg.contains("208"),
+            "error must name voltage_v and both valid single-phase service voltages (120 V, 208 V), got: {msg}"
         );
     }
 }

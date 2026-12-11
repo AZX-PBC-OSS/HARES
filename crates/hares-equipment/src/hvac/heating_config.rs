@@ -699,7 +699,7 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
                 },
             ),
         ]);
-        // `secondary_pf` is an `Option` whose null default probes as a
+        // `secondary_pf` is an `Option` whose null default resolves as a
         // number; the override merge accepts an object for it.
         crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
         schemas
@@ -917,7 +917,7 @@ impl hares_types::DescribeFields for ElectricBoilerConfig {
                 },
             ),
         ]);
-        // `secondary_pf` is an `Option` whose null default probes as a
+        // `secondary_pf` is an `Option` whose null default resolves as a
         // number; the override merge accepts an object for it.
         crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
         schemas

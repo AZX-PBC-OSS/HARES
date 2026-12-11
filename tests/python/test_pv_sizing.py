@@ -807,6 +807,15 @@ class TestRequiredMainPanelAmpacity:
     def test_saturates_at_400(self):
         assert hares.required_main_panel_ampacity(target_ac_w=100000.0) == 400
 
+    @pytest.mark.parametrize(
+        "target_ac_w",
+        [float("nan"), float("inf"), float("-inf"), -5000.0, 0.0],
+        ids=["nan", "pos_inf", "neg_inf", "negative", "zero"],
+    )
+    def test_rejects_non_finite_or_non_positive_target(self, target_ac_w: float):
+        with pytest.raises(ValueError, match="target_ac_w"):
+            hares.required_main_panel_ampacity(target_ac_w=target_ac_w)
+
 
 class TestRequiredServiceAmpacity:
     """required_service_ampacity - fallible service-aware reverse sizing."""

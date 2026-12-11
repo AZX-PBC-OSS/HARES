@@ -13,6 +13,35 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: class-level ZIP overrides on `ParsedDefaults`. Python exposes
+  `ParsedDefaults(base, files=None, zip_class_overrides=None)`,
+  `ParsedDefaults.with_zip_overrides(overrides)` and
+  `ParsedDefaults.with_zip_for_class(class_name, **coefficients)`, along with
+  the exported `ZipOverride` `TypedDict` (`zp`, `ip`, `pp`, `zq`, `iq`, `pq`,
+  `pf`, `v0`, all optional). Overridden class rows compose onto packaged
+  defaults, validate the ZIP closure invariants, propagate to every HPXML- and
+  Python-constructed equipment instance of that class, and participate in the
+  defaults provenance digest.
+
+- Added: dedicated branch-circuit configuration on `ElectricResistanceWH`.
+  `ElectricResistanceWH` takes an optional `branch_circuit` keyword and
+  exposes a read-only `branch_circuit` property, paired with the exported
+  `BranchCircuit` `TypedDict` (`breaker_a`, optional `voltage_v`,
+  `phase_count` and `continuous_derate`). Branch circuits are validated
+  against the dwelling's resolved `ElectricalService` (accepting either
+  line-to-neutral or line-to-line single-phase voltages on three-phase wye
+  services when `voltage_v` is declared) and govern simultaneous-element
+  adequacy checks.
+
+- Added: per-equipment secondary motor power-factor overrides on the eight
+  applicable HVAC classes (`AirConditioner`, `RoomAC`, `ASHPHeater`,
+  `ASHPCooler`, `MSHPCooler`, `MSHPHeater`, `ElectricBoiler` and
+  `ElectricFurnace`). Each constructor accepts a keyword-only `secondary_pf`
+  argument and exposes a read-only `secondary_pf` property, paired with the
+  exported `SecondaryMotorPf` `TypedDict` (`fan`, `pump`). Invalid keys,
+  out-of-range power factors, or components absent from the equipment class
+  raise `ValueError`.
+
 - Added: service-aware PV interconnection sizing. `hares.size_pv_system`
   and `Dwelling.estimate_pv_capacity` take an optional keyword-only
   `service` (a preset name or explicit `ElectricalService` table); the
@@ -35,7 +64,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   100 A busbar with a 100 A main breaker permits 16 A (3840 W AC) rather
   than 20 A (4800 W AC), and the reverse helper
   `required_main_panel_ampacity` and `required_service_ampacity` now
-  require `(1.25 * I + main) / 1.20`.
+  require `(1.25 * I + main) / 1.20`. `hares.required_main_panel_ampacity`
+  also validates `target_ac_w` fail-closed and raises `ValueError` for
+  non-finite or non-positive values.
 
 - Added: the optional residential electrical service on the declared grid
   service. `[simulation.grid].service` (Rust

@@ -1,9 +1,8 @@
-//! RED probes for the dwelling-assembly and stepping silent-substitution
-//! sites: each test asserts the strict contract (a typed error naming the
-//! input). Run against the pre-fix sources, every probe's call succeeded
-//! silently instead (the sites' silent substitutions: the water heaters'
-//! `unwrap_or_default()` loop ids, the tankless' `value_at().ok()` init
-//! read, and the parser's dangling subsurface wall reference).
+//! Regression tests for strict validation of dwelling assembly and
+//! equipment initialization inputs: required fluid loop identifiers on
+//! storage water heaters, init-time schedule source reads on tankless
+//! water heaters, attached wall references on HPXML windows, and
+//! required bedroom counts during equipment resolution.
 
 use std::path::PathBuf;
 
@@ -112,7 +111,7 @@ fn gas_config(loop_id: Option<u16>) -> EquipmentConfig {
             first_hour_rating_m3: None,
             jacket_r_value_m2_k_w: None,
             // The burner efficiency is required at init (no default may
-            // stand in for it); the probe's subject is the loop id.
+            // stand in for it); this test targets the loop id.
             conversion_efficiency: Some(0.78),
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
@@ -248,11 +247,10 @@ fn indirect_config(boiler_loop_id: Option<u16>) -> EquipmentConfig {
     .expect("the config builds")
 }
 
-/// water_heater/gas.rs: a config with no loop id fails init naming the
-/// equipment. The pre-fix code accepted it silently
-/// (`unwrap_or_default()`: the unassigned sentinel 0 stood in for the loop).
+/// A gas water heater config with no loop id fails init naming the equipment
+/// rather than substituting the unassigned loop sentinel.
 #[test]
-fn red_probe_gas_wh_init_without_loop_id() {
+fn gas_wh_init_without_loop_id_fails_naming_equipment() {
     let env = env(0);
     let cfg = gas_config(None);
     let mut wh = GasWH::new(cfg.clone());
@@ -266,9 +264,10 @@ fn red_probe_gas_wh_init_without_loop_id() {
     );
 }
 
-/// water_heater/resistance.rs: the same rule for the resistance WH.
+/// An electric resistance water heater config with no loop id fails init
+/// naming the equipment.
 #[test]
-fn red_probe_resistance_wh_init_without_loop_id() {
+fn resistance_wh_init_without_loop_id_fails_naming_equipment() {
     let env = env(0);
     let cfg = resistance_config(None);
     let mut wh = ResistanceWH::new(cfg.clone());
@@ -281,9 +280,10 @@ fn red_probe_resistance_wh_init_without_loop_id() {
     );
 }
 
-/// water_heater/heat_pump_wh.rs: the same rule for the heat pump WH.
+/// A heat pump water heater config with no loop id fails init naming the
+/// equipment.
 #[test]
-fn red_probe_hpwh_init_without_loop_id() {
+fn hpwh_init_without_loop_id_fails_naming_equipment() {
     let env = env(0);
     let cfg = hpwh_config(None);
     let mut wh = hares_equipment::water_heater::heat_pump_wh::HeatPumpWH::new(cfg.clone());
@@ -293,9 +293,10 @@ fn red_probe_hpwh_init_without_loop_id() {
     assert!(err.to_string().contains("Heat Pump Water Heater"), "{err}");
 }
 
-/// water_heater/indirect_tank.rs: the same rule for the indirect tank.
+/// An indirect tank config with no boiler loop id fails init naming the
+/// equipment.
 #[test]
-fn red_probe_indirect_tank_init_without_loop_id() {
+fn indirect_tank_init_without_loop_id_fails_naming_equipment() {
     let env = env(0);
     let cfg = indirect_config(None);
     let mut wh = IndirectTank::new(cfg.clone());
@@ -319,12 +320,11 @@ fn the_bound_loop_id_inits_and_declares_its_port() {
     );
 }
 
-/// water_heater/tankless.rs: a mains-temperature source whose read fails at
-/// init fails construction naming the heater. The pre-fix code swallowed
-/// the read's error (`value_at().ok()`) and silently substituted the
-/// weather's mains temperature.
+/// A tankless water heater whose mains-temperature source read fails at init
+/// fails construction naming the heater rather than substituting the weather
+/// mains temperature.
 #[test]
-fn red_probe_tankless_init_source_failure() {
+fn tankless_init_source_failure_fails_naming_equipment() {
     // No schedule payload in the environment, so a column source cannot read.
     let env = env(0);
     let typed = TanklessWaterHeaterConfig {
@@ -372,12 +372,11 @@ fn tankless_config(loop_id: Option<u16>) -> TanklessWaterHeaterConfig {
     }
 }
 
-/// hpxml/building.rs: a window whose AttachedToWall matches no parsed
-/// boundary fails the parse naming both ids (its interior zone cannot be
-/// derived, and no zone is substituted). The pre-fix code parsed it with
-/// the window's interior zone left None and fell back to zone 0 at assembly.
+/// A window whose AttachedToWall matches no parsed boundary fails the parse
+/// naming both ids, because its interior zone cannot be derived and no zone
+/// may be silently substituted.
 #[test]
-fn red_probe_window_dangling_attached_wall() {
+fn window_dangling_attached_wall_fails_parse_naming_ids() {
     let base =
         std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
             .expect("the base fixture reads");
@@ -394,15 +393,12 @@ fn red_probe_window_dangling_attached_wall() {
     );
 }
 
-/// An HPXML whose construction names no NumberofBedrooms fails at the
-/// resolve naming the field: the appliance energy formulas and the water
-/// heater's tank volume and first-hour rating are sized by it, and OCHRE
-/// reads the field with a direct index and fails on absence (hpxml.py:263).
-/// Before the strictness the extract silently substituted 2.0 and the
-/// appliance side 3.0, so the autosizer's own missing-count error was
-/// unreachable.
+/// An HPXML whose construction omits NumberofBedrooms fails extraction and
+/// equipment resolution naming the field: appliance energy formulas and water
+/// heater sizing require an explicit bedroom count (matching OCHRE's strict
+/// read at hpxml.py:263) with no silent default substitution.
 #[test]
-fn red_probe_bedroom_count_without_numberofbedrooms() {
+fn bedroom_count_without_numberofbedrooms_fails_resolve() {
     use hares_input::defaults::DefaultsStore;
 
     let base =
@@ -441,15 +437,12 @@ fn red_probe_bedroom_count_without_numberofbedrooms() {
 }
 
 /// A blueprint-only build (a storage water heater, no Appliances section)
-/// with no NumberofBedrooms fails the equipment resolve naming the field:
-/// the water-heater resolve sizes the hot-water draw and the tank by the
-/// bedroom count, and OCHRE reads the field with a direct index and fails
-/// on absence (hpxml.py:263; no OS-HPXML default exists either,
-/// defaults.rb:3303). Before the strictness the water-heater side
-/// substituted 2.0 whenever no appliance ran the same read first, so the
-/// resolve "succeeded" with the substituted sizing.
+/// with no NumberofBedrooms fails equipment resolution naming the field:
+/// water-heater draw and tank sizing require an explicit bedroom count
+/// (matching OCHRE hpxml.py:263 and OS-HPXML defaults.rb:3303) even when no
+/// appliance section runs first.
 #[test]
-fn red_probe_blueprint_only_bedroom_count_without_numberofbedrooms() {
+fn blueprint_only_bedroom_count_without_numberofbedrooms_fails_resolve() {
     use hares_input::defaults::DefaultsStore;
 
     let base =
@@ -470,7 +463,7 @@ fn red_probe_blueprint_only_bedroom_count_without_numberofbedrooms() {
     let blueprint_only = format!("{}{}", &no_bedrooms[..start], &no_bedrooms[end..]);
     assert!(
         !blueprint_only.contains("<Appliances>"),
-        "the probe's fixture variant must carry no Appliances"
+        "the blueprint-only fixture variant must carry no Appliances"
     );
     let building = parse_hpxml_str(&blueprint_only).expect("the parse itself succeeds");
 

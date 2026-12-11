@@ -541,8 +541,8 @@ pub fn compute_usable_area(
 
     // FlatEastWest: return before the north-facing candidate filter.
     // East-west dual-tilt systems fill the entire flat roof regardless of
-    // individual plane azimuths — the per-plane azimuth resolution and
-    // north-facing check are inapplicable. See T-1928 Known Limitations.
+    // individual plane azimuths, so per-plane azimuth resolution and the
+    // north-facing check do not apply.
     if roof_shape == RoofShape::FlatEastWest {
         let effective_area = roof.total_roof_area_m2;
         let usable_m2 = effective_area * FLAT_USABLE_FRACTION;

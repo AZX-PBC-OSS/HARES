@@ -415,8 +415,9 @@ impl Der1547Settings {
     /// positive; a clearing time or delay must be non-negative; a droop
     /// slope must be positive; the enter-service window's low bound must
     /// not exceed its high bound); when a named profile is given an
-    /// override it does not accept (a pinned nominal frequency, or the
-    /// frequency-Watt parameters of a profile that does not use them);
+    /// override it does not accept (a pinned nominal frequency, the
+    /// frequency-Watt parameters of a profile that does not use them, or
+    /// stage-2 frequency overrides on a single-stage profile);
     /// when a profile's mandatory fields are incomplete (one error naming
     /// every absent field); when IEC 61727 is attached to an energy-storage
     /// inverter; or when the resolved frequency thresholds and
@@ -658,9 +659,18 @@ impl Der1547Settings {
         let o = self.overrides.as_ref();
         reject_named_nominal(o, GridCode::AsNzs4777_2RegionA, owner)?;
         reject_fw_overrides(o, GridCode::AsNzs4777_2RegionA, owner)?;
+        reject_stage2_freq_overrides(o, GridCode::AsNzs4777_2RegionA, owner)?;
         let frequency_response = match technology {
             Der1547Technology::NonSynchronous => FrequencyResponseKind::AsNzsGeneration,
             Der1547Technology::EnergyStorage => FrequencyResponseKind::AsNzsStorage,
+        };
+        let uf1 = TripPoint {
+            threshold: pick(o.and_then(|x| x.uf1_hz), ASNZS4777_2_UF1_TRIP_F_HZ),
+            clearing_s: pick(o.and_then(|x| x.uf1_s), ASNZS4777_2_UF1_TRIP_T_S),
+        };
+        let of1 = TripPoint {
+            threshold: pick(o.and_then(|x| x.of1_hz), ASNZS4777_2_OF1_TRIP_F_HZ),
+            clearing_s: pick(o.and_then(|x| x.of1_s), ASNZS4777_2_OF1_TRIP_T_S),
         };
         let tables = Der1547Tables {
             nominal_freq_hz: GRID_CODE_50HZ_NOMINAL_FREQ_HZ,
@@ -680,22 +690,10 @@ impl Der1547Settings {
                 threshold: pick(o.and_then(|x| x.ov2_v), ASNZS4777_2_OV2_TRIP_V_PU),
                 clearing_s: pick(o.and_then(|x| x.ov2_s), ASNZS4777_2_OV2_TRIP_T_S),
             },
-            uf1: TripPoint {
-                threshold: pick(o.and_then(|x| x.uf1_hz), ASNZS4777_2_UF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.uf1_s), ASNZS4777_2_UF1_TRIP_T_S),
-            },
-            uf2: TripPoint {
-                threshold: pick(o.and_then(|x| x.uf2_hz), ASNZS4777_2_UF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.uf2_s), ASNZS4777_2_UF1_TRIP_T_S),
-            },
-            of1: TripPoint {
-                threshold: pick(o.and_then(|x| x.of1_hz), ASNZS4777_2_OF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.of1_s), ASNZS4777_2_OF1_TRIP_T_S),
-            },
-            of2: TripPoint {
-                threshold: pick(o.and_then(|x| x.of2_hz), ASNZS4777_2_OF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.of2_s), ASNZS4777_2_OF1_TRIP_T_S),
-            },
+            uf1,
+            uf2: uf1,
+            of1,
+            of2: of1,
             fw_db_of: IEEE1547_FW_DEADBAND_OF_HZ,
             fw_db_uf: IEEE1547_FW_DEADBAND_UF_HZ,
             fw_k_of: IEEE1547_FW_SLOPE_OF,
@@ -730,6 +728,15 @@ impl Der1547Settings {
         let o = self.overrides.as_ref();
         reject_named_nominal(o, GridCode::Iec61727, owner)?;
         reject_fw_overrides(o, GridCode::Iec61727, owner)?;
+        reject_stage2_freq_overrides(o, GridCode::Iec61727, owner)?;
+        let uf1 = TripPoint {
+            threshold: pick(o.and_then(|x| x.uf1_hz), IEC61727_UF1_TRIP_F_HZ),
+            clearing_s: pick(o.and_then(|x| x.uf1_s), IEC61727_UF1_TRIP_T_S),
+        };
+        let of1 = TripPoint {
+            threshold: pick(o.and_then(|x| x.of1_hz), IEC61727_OF1_TRIP_F_HZ),
+            clearing_s: pick(o.and_then(|x| x.of1_s), IEC61727_OF1_TRIP_T_S),
+        };
         let tables = Der1547Tables {
             nominal_freq_hz: GRID_CODE_50HZ_NOMINAL_FREQ_HZ,
             uv1: TripPoint {
@@ -748,22 +755,10 @@ impl Der1547Settings {
                 threshold: pick(o.and_then(|x| x.ov2_v), IEC61727_OV2_TRIP_V_PU),
                 clearing_s: pick(o.and_then(|x| x.ov2_s), IEC61727_OV2_TRIP_T_S),
             },
-            uf1: TripPoint {
-                threshold: pick(o.and_then(|x| x.uf1_hz), IEC61727_UF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.uf1_s), IEC61727_UF1_TRIP_T_S),
-            },
-            uf2: TripPoint {
-                threshold: pick(o.and_then(|x| x.uf2_hz), IEC61727_UF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.uf2_s), IEC61727_UF1_TRIP_T_S),
-            },
-            of1: TripPoint {
-                threshold: pick(o.and_then(|x| x.of1_hz), IEC61727_OF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.of1_s), IEC61727_OF1_TRIP_T_S),
-            },
-            of2: TripPoint {
-                threshold: pick(o.and_then(|x| x.of2_hz), IEC61727_OF1_TRIP_F_HZ),
-                clearing_s: pick(o.and_then(|x| x.of2_s), IEC61727_OF1_TRIP_T_S),
-            },
+            uf1,
+            uf2: uf1,
+            of1,
+            of2: of1,
             fw_db_of: IEEE1547_FW_DEADBAND_OF_HZ,
             fw_db_uf: IEEE1547_FW_DEADBAND_UF_HZ,
             fw_k_of: IEEE1547_FW_SLOPE_OF,
@@ -973,6 +968,39 @@ fn reject_fw_overrides(
         Err(HaresError::Equipment(format!(
             "{owner}: der_1547 grid_code \"{}\" does not use the frequency-Watt \
              parameters; remove: {}",
+            profile.as_str(),
+            names.join(", ")
+        )))
+    }
+}
+
+/// Rejects stage-2 frequency overrides (`uf2_hz`, `uf2_s`, `of2_hz`, `of2_s`)
+/// on a profile whose frequency protection is single-stage (AS/NZS 4777.2,
+/// IEC 61727), so stage-1 overrides always govern both points and stage-2
+/// parameters are never silently ignored or able to split the single stage.
+fn reject_stage2_freq_overrides(
+    o: Option<&Der1547Overrides>,
+    profile: GridCode,
+    owner: &str,
+) -> crate::Result<()> {
+    let supplied = [
+        ("uf2_hz", o.and_then(|x| x.uf2_hz).is_some()),
+        ("uf2_s", o.and_then(|x| x.uf2_s).is_some()),
+        ("of2_hz", o.and_then(|x| x.of2_hz).is_some()),
+        ("of2_s", o.and_then(|x| x.of2_s).is_some()),
+    ];
+    let names: Vec<&str> = supplied
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| *name)
+        .collect();
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(HaresError::Equipment(format!(
+            "{owner}: der_1547 grid_code \"{}\" has single-stage frequency protection \
+             and does not accept stage-2 frequency overrides; use uf1_hz/uf1_s/of1_hz/of1_s \
+             or grid_code = \"custom\"; remove: {}",
             profile.as_str(),
             names.join(", ")
         )))
@@ -4257,5 +4285,151 @@ mod tests {
             .step(1.5, 50.0, 900.0, true, 3000.0, 3000.0, 0.0)
             .expect("valid step");
         assert_eq!(swell.trip_reason, trip_reason::OV1);
+    }
+
+    /// Overriding `uf1_s` or `of1_s` on single-stage AS/NZS 4777.2 and
+    /// IEC 61727 profiles governs the actual clearing delay and preserves the
+    /// stage-1 trip label (`UF1`/`OF1`) rather than tripping early on an
+    /// untouched stage-2 default.
+    #[test]
+    fn single_stage_frequency_clearing_time_overrides_govern_delay_and_labels() {
+        let cases = [
+            (GridCode::AsNzs4777_2RegionA, 46.5, 52.5, 46.5, 52.5),
+            (GridCode::Iec61727, 48.5, 51.5, 48.5, 51.5),
+        ];
+        for (
+            grid_code,
+            uf_disturbance_hz,
+            of_disturbance_hz,
+            uf_thresh_override,
+            of_thresh_override,
+        ) in cases
+        {
+            // Under-frequency clearing-time override: must ride 4 s and trip on
+            // the 5th 1 s step with UF1.
+            let uf_settings = grid_settings(
+                grid_code,
+                Some(Der1547Overrides {
+                    uf1_s: Some(5.0),
+                    ..Default::default()
+                }),
+            );
+            let mut uf_ctrl = Der1547Controller::new(
+                &uf_settings,
+                Der1547Technology::NonSynchronous,
+                5000.0,
+                OWNER,
+                50.0,
+            )
+            .expect("uf1_s override resolves");
+            assert_eq!(uf_ctrl.tables().uf1, uf_ctrl.tables().uf2);
+            for step in 1..=4 {
+                let out = one_step(&mut uf_ctrl, 1.0, uf_disturbance_hz, 1.0, 3000.0);
+                assert!(
+                    !out.tripped,
+                    "{grid_code:?} UF1 step {step}: must ride inside 5 s window"
+                );
+                assert_eq!(out.ride_through_s, step as f64);
+            }
+            let uf_trip = one_step(&mut uf_ctrl, 1.0, uf_disturbance_hz, 1.0, 3000.0);
+            assert!(uf_trip.tripped, "{grid_code:?}: must trip at 5 s");
+            assert_eq!(uf_trip.trip_reason, trip_reason::UF1);
+            assert_eq!(uf_trip.ride_through_s, 5.0);
+
+            // Over-frequency clearing-time override: must ride 4 s and trip on
+            // the 5th 1 s step with OF1.
+            let of_settings = grid_settings(
+                grid_code,
+                Some(Der1547Overrides {
+                    of1_s: Some(5.0),
+                    ..Default::default()
+                }),
+            );
+            let mut of_ctrl = Der1547Controller::new(
+                &of_settings,
+                Der1547Technology::NonSynchronous,
+                5000.0,
+                OWNER,
+                50.0,
+            )
+            .expect("of1_s override resolves");
+            assert_eq!(of_ctrl.tables().of1, of_ctrl.tables().of2);
+            for step in 1..=4 {
+                let out = one_step(&mut of_ctrl, 1.0, of_disturbance_hz, 1.0, 3000.0);
+                assert!(
+                    !out.tripped,
+                    "{grid_code:?} OF1 step {step}: must ride inside 5 s window"
+                );
+                assert_eq!(out.ride_through_s, step as f64);
+            }
+            let of_trip = one_step(&mut of_ctrl, 1.0, of_disturbance_hz, 1.0, 3000.0);
+            assert!(of_trip.tripped, "{grid_code:?}: must trip at 5 s");
+            assert_eq!(of_trip.trip_reason, trip_reason::OF1);
+            assert_eq!(of_trip.ride_through_s, 5.0);
+
+            // Widening single-stage frequency thresholds via stage-1 overrides
+            // keeps stage 2 coupled and reports stage-1 labels.
+            let thresh_settings = grid_settings(
+                grid_code,
+                Some(Der1547Overrides {
+                    uf1_hz: Some(uf_thresh_override),
+                    of1_hz: Some(of_thresh_override),
+                    ..Default::default()
+                }),
+            );
+            let mut thresh_ctrl = Der1547Controller::new(
+                &thresh_settings,
+                Der1547Technology::NonSynchronous,
+                5000.0,
+                OWNER,
+                50.0,
+            )
+            .expect("widened stage-1 frequency thresholds resolve");
+            assert_eq!(thresh_ctrl.tables().uf1, thresh_ctrl.tables().uf2);
+            assert_eq!(thresh_ctrl.tables().of1, thresh_ctrl.tables().of2);
+            let ride = one_step(&mut thresh_ctrl, 1.0, uf_thresh_override, 900.0, 3000.0);
+            assert!(
+                !ride.tripped,
+                "{grid_code:?}: exactly at overridden uf1_hz must not trip"
+            );
+            let trip = one_step(
+                &mut thresh_ctrl,
+                1.0,
+                uf_thresh_override - 0.1,
+                900.0,
+                3000.0,
+            );
+            assert!(trip.tripped);
+            assert_eq!(trip.trip_reason, trip_reason::UF1);
+        }
+    }
+
+    /// Single-stage AS/NZS 4777.2 and IEC 61727 profiles reject stage-2
+    /// frequency overrides (`uf2_hz`, `uf2_s`, `of2_hz`, `of2_s`) fail-closed,
+    /// naming every supplied field.
+    #[test]
+    fn single_stage_profiles_reject_stage_two_frequency_overrides() {
+        for grid_code in [GridCode::AsNzs4777_2RegionA, GridCode::Iec61727] {
+            let overrides = Der1547Overrides {
+                uf2_hz: Some(46.0),
+                uf2_s: Some(0.5),
+                of2_hz: Some(53.0),
+                of2_s: Some(0.5),
+                ..Default::default()
+            };
+            let err = resolve(
+                grid_code,
+                Der1547Technology::NonSynchronous,
+                Some(overrides),
+            )
+            .expect_err("stage-2 frequency overrides must fail closed on single-stage preset");
+            let message = err.to_string();
+            for field in ["uf2_hz", "uf2_s", "of2_hz", "of2_s"] {
+                assert!(
+                    message.contains(field),
+                    "{grid_code:?}: missing {field} in error: {message}"
+                );
+            }
+        }
     }
 }

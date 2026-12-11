@@ -263,7 +263,10 @@ impl GasWaterHeaterConfig {
 pub struct BranchCircuitConfig {
     /// Nominal branch voltage \[V\]. Defaults to the service's line-to-line
     /// voltage for split-phase and three-phase branches, and its
-    /// line-to-neutral voltage for single-phase branches.
+    /// line-to-neutral voltage for single-phase branches. On a three-phase wye
+    /// service, an explicit single-phase voltage may match either the service's
+    /// line-to-neutral or line-to-line voltage (e.g., 120 V or 208 V on
+    /// 208Y/120 V).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voltage_v: Option<f64>,
     /// Dedicated branch-circuit overcurrent device rating \[A\] (> 0).
@@ -1434,7 +1437,7 @@ impl hares_types::DescribeFields for ElectricResistanceWaterHeaterConfig {
             ),
         ]);
         // `branch_circuit` is an `Option<BranchCircuitConfig>` whose null
-        // default probes as `Number`; the schema must publish the object the
+        // default resolves as `Number`; the schema must publish the object the
         // override merge accepts.
         crate::describe_fields::patch_object_field(&mut schemas, "branch_circuit");
         schemas
