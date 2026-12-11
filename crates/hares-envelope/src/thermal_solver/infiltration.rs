@@ -7,7 +7,8 @@ use hares_physics::infiltration::{
     ach_infiltration, ashrae_wind_stack, duct_leakage_infiltration_m3_s, ela_infiltration,
 };
 use hares_physics::natural_ventilation::{
-    AirflowConditions, NaturalVentilationModel, apply_comfort_gating_and_cap,
+    AirflowConditions, NaturalVentilationModel, apply_comfort_gating_and_cap, comfort_gate_allows,
+    validate_step_inputs,
 };
 use hares_types::{BoundaryPolicy, EnvironmentState, HaresError, ScheduleSource, ZoneId};
 
@@ -228,23 +229,31 @@ pub(crate) fn apply_infiltration_and_ventilation(
                         wind_speed_m_s: env.weather.wind_speed_m_s,
                         wind_direction_deg: env.weather.wind_dir_deg,
                     };
-                    let summary = model
-                        .solve_step(&conditions, nv.open_fraction)
-                        .inspect_err(|_| {
-                            // The AFN solve can fail after an earlier zone has
-                            // already produced a coupling. An error must not leave
-                            // that partial solve in the caller's reused buffer.
-                            couplings.clear();
-                        })?;
-                    let q_nat_m3_s = apply_comfort_gating_and_cap(
-                        summary.inflow_m3_s,
-                        &conditions,
-                        nv.t_base_c,
-                        nv.max_outdoor_humidity_ratio,
-                        zone.volume_m3,
-                        nv.max_ach,
-                    );
-                    Some((summary, q_nat_m3_s))
+                    validate_step_inputs(&conditions, nv.open_fraction).inspect_err(|_| {
+                        // Validation or the AFN solve can fail after an earlier zone has
+                        // already produced a coupling. An error must not leave
+                        // that partial solve in the caller's reused buffer.
+                        couplings.clear();
+                    })?;
+                    if !comfort_gate_allows(&conditions, nv.t_base_c, nv.max_outdoor_humidity_ratio)
+                    {
+                        None
+                    } else {
+                        let summary = model
+                            .solve_step(&conditions, nv.open_fraction)
+                            .inspect_err(|_| {
+                                couplings.clear();
+                            })?;
+                        let q_nat_m3_s = apply_comfort_gating_and_cap(
+                            summary.inflow_m3_s,
+                            &conditions,
+                            nv.t_base_c,
+                            nv.max_outdoor_humidity_ratio,
+                            zone.volume_m3,
+                            nv.max_ach,
+                        );
+                        Some((summary, q_nat_m3_s))
+                    }
                 }
                 _ => None,
             }
@@ -947,8 +956,20 @@ mod tests {
         let nat_flow = couplings[0].nat_flow_m3_s;
         assert!(
             nat_flow.abs() < 1e-12,
-            "natural ventilation must be zero when zone ≤ outdoor, got {nat_flow}"
+            "natural ventilation must be zero when zone <= outdoor, got {nat_flow}"
         );
+        #[cfg(feature = "observe")]
+        {
+            assert_eq!(couplings[0].natural_ventilation_afn_m3_s, 0.0);
+            assert_eq!(
+                couplings[0].natural_ventilation_single_sided_floor_m3_s,
+                0.0
+            );
+            assert!(!couplings[0].natural_ventilation_floor_active);
+            assert_eq!(couplings[0].natural_ventilation_zone_pressure_pa, 0.0);
+            assert_eq!(couplings[0].natural_ventilation_mass_residual_kg_s, 0.0);
+            assert_eq!(couplings[0].natural_ventilation_iterations, 0.0);
+        }
     }
 
     /// Natural ventilation is scoped to the indoor zone only.
@@ -1423,6 +1444,65 @@ mod tests {
             couplings.is_empty(),
             "an error after another zone's coupling must not leave a partial result"
         );
+    }
+
+    #[test]
+    fn malformed_inputs_still_fail_closed_when_comfort_gate_is_closed() {
+        use crate::thermal_solver::config::NaturalVentilationConfig;
+
+        // Zone 2 is the indoor zone at 18 C against 5 C outdoors (below
+        // t_base_c = 22.778 C), so the comfort gate is closed. Invalid runtime
+        // inputs must still fail closed and clear earlier zone couplings.
+        let base_config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(2),
+            infiltration: vec![
+                (ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 }),
+                (ZoneId(2), InfiltrationMethod::Ach { ach: 0.0 }),
+            ],
+            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(1.0)),
+            ..ThermalSolverConfig::new(ZoneId(2))
+        };
+        let model = natural_ventilation_model(&base_config);
+
+        // Case 1: NaN wind direction with closed comfort gate.
+        let mut env_bad_wind = make_two_zone_env(5.0, 2.0, 18.0, 18.0, 200.0, 300.0);
+        env_bad_wind.weather.wind_dir_deg = f64::NAN;
+        let mut latent = HashMap::new();
+        let mut couplings = Vec::new();
+        let err = apply_infiltration_and_ventilation(
+            &base_config,
+            &env_bad_wind,
+            Some(&model),
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .expect_err("NaN wind direction must fail closed even when comfort gate is closed");
+        assert!(err.to_string().contains("wind_direction_deg"));
+        assert!(couplings.is_empty());
+
+        // Case 2: NaN open_fraction with closed comfort gate.
+        let bad_fraction_config = ThermalSolverConfig {
+            natural_ventilation: Some(NaturalVentilationConfig {
+                open_fraction: f64::NAN,
+                ..NaturalVentilationConfig::from_window_area(1.0)
+            }),
+            ..base_config
+        };
+        let env_closed = make_two_zone_env(5.0, 2.0, 18.0, 18.0, 200.0, 300.0);
+        latent.clear();
+        couplings.clear();
+        let err = apply_infiltration_and_ventilation(
+            &bad_fraction_config,
+            &env_closed,
+            Some(&model),
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .expect_err("NaN open_fraction must fail closed even when comfort gate is closed");
+        assert!(err.to_string().contains("open_fraction"));
+        assert!(couplings.is_empty());
     }
 
     #[test]

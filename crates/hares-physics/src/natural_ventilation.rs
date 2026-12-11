@@ -77,6 +77,11 @@ const WARREN_PARKINS_COEFFICIENT: f64 = 0.025;
 /// Seconds per hour, for the air-change cap.
 const SECONDS_PER_HOUR: f64 = 3600.0;
 
+/// Maximum number of apertures whose per-step wind pressure `p_w` is cached on
+/// the stack during a single solve. Models with more apertures fall back to
+/// inline evaluation with identical arithmetic and zero heap allocation.
+const STACK_WIND_PRESSURE_CAP: usize = 32;
+
 /// The Swami & Chandra (1988) low-rise surface-averaged wind pressure
 /// coefficient correlation evaluated at one incidence angle.
 ///
@@ -129,6 +134,28 @@ fn aperture_span_sqrt(a: f64, h: f64) -> f64 {
     h / ((h + a).sqrt() + a.sqrt())
 }
 
+/// Precomputed bin index and fractional position within a 30-degree wind
+/// direction interval, shared across all apertures in one timestep.
+#[derive(Clone, Copy, Debug)]
+struct WindDirectionSample {
+    index: usize,
+    frac: f64,
+}
+
+impl WindDirectionSample {
+    #[inline]
+    fn from_degrees(wind_direction_deg: f64) -> Self {
+        let direction = wind_direction_deg.rem_euclid(360.0);
+        let scaled = direction / 30.0;
+        // `direction` is in [0, 360), so `scaled` is in [0, 12); clamp the
+        // floor to 11 so a value that rounds up to exactly 12 cannot index
+        // past the end of the table.
+        let index = (scaled.floor() as usize).min(11);
+        let frac = scaled - index as f64;
+        Self { index, frac }
+    }
+}
+
 /// The surface-averaged wind pressure coefficient of one facade as a function
 /// of absolute wind direction.
 ///
@@ -172,14 +199,12 @@ impl WindPressureTable {
     /// around `0/360`.
     #[must_use]
     pub fn interpolate(&self, wind_direction_deg: f64) -> f64 {
-        let direction = wind_direction_deg.rem_euclid(360.0);
-        let scaled = direction / 30.0;
-        // `direction` is in [0, 360), so `scaled` is in [0, 12); clamp the
-        // floor to 11 so a value that rounds up to exactly 12 cannot index
-        // past the end of the table.
-        let index = (scaled.floor() as usize).min(11);
-        let frac = scaled - index as f64;
-        self.cp[index] * (1.0 - frac) + self.cp[index + 1] * frac
+        self.interpolate_sample(WindDirectionSample::from_degrees(wind_direction_deg))
+    }
+
+    #[inline]
+    fn interpolate_sample(&self, sample: WindDirectionSample) -> f64 {
+        self.cp[sample.index] * (1.0 - sample.frac) + self.cp[sample.index + 1] * sample.frac
     }
 }
 
@@ -287,6 +312,43 @@ pub struct NaturalVentilationSummary {
     pub floor_active: bool,
 }
 
+/// Precomputed single-sided floor applicability when every aperture shares a
+/// positive uniform open fraction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UniformFloorApplicability {
+    /// At least two apertures lie on non-opposite facades: cross-ventilation
+    /// always exists and the single-sided floor never applies.
+    Never,
+    /// Every aperture lies on the same facade azimuth: the single-sided floor
+    /// always applies.
+    Always,
+    /// Apertures lie exclusively on two opposite facades: the single-sided
+    /// floor applies only when the wind blows parallel to those facades
+    /// (90 degrees from `reference_azimuth_deg`).
+    Opposite { reference_azimuth_deg: f64 },
+}
+
+fn classify_uniform_floor_applicability(openings: &[ResolvedOpening]) -> UniformFloorApplicability {
+    let Some((first, rest)) = openings.split_first() else {
+        return UniformFloorApplicability::Always;
+    };
+    let mut has_opposite_facade = false;
+    for opening in rest {
+        match wind_incidence_angle_deg(first.azimuth_deg, opening.azimuth_deg) {
+            0.0 => {}
+            180.0 => has_opposite_facade = true,
+            _ => return UniformFloorApplicability::Never,
+        }
+    }
+    if has_opposite_facade {
+        UniformFloorApplicability::Opposite {
+            reference_azimuth_deg: first.azimuth_deg,
+        }
+    } else {
+        UniformFloorApplicability::Always
+    }
+}
+
 /// A validated natural ventilation model: the precomputed apertures and the
 /// 10 m terrain factor.
 ///
@@ -297,6 +359,39 @@ pub struct NaturalVentilationSummary {
 pub struct NaturalVentilationModel {
     openings: Vec<ResolvedOpening>,
     v_10m_terrain_factor: f64,
+    uniform_floor_applicability: UniformFloorApplicability,
+}
+
+/// Step-invariant buoyancy, density, and wind-direction quantities shared
+/// across the bracket scan, safeguarded Newton iterations, and final flow pass.
+#[derive(Clone, Copy)]
+struct StepConstants {
+    rho_out: f64,
+    rho_in: f64,
+    b: f64,
+    sqrt_rho_out: f64,
+    sqrt_rho_in: f64,
+    sqrt_b: f64,
+    is_isothermal: bool,
+    wind_sample: WindDirectionSample,
+}
+
+impl StepConstants {
+    #[inline]
+    fn new(rho_out: f64, rho_in: f64, wind_direction_deg: f64) -> Self {
+        let drho = rho_out - rho_in;
+        let b = GRAVITY_M_S2 * drho;
+        Self {
+            rho_out,
+            rho_in,
+            b,
+            sqrt_rho_out: rho_out.sqrt(),
+            sqrt_rho_in: rho_in.sqrt(),
+            sqrt_b: b.abs().sqrt(),
+            is_isothermal: drho.abs() < MIN_DENSITY_DIFFERENCE_KG_M3,
+            wind_sample: WindDirectionSample::from_degrees(wind_direction_deg),
+        }
+    }
 }
 
 /// The per-aperture flow the solver sees, including the analytical derivative
@@ -329,12 +424,13 @@ impl OpenFractions<'_> {
     }
 }
 
-/// The wind pressure at an aperture `Pa` for the given outdoor density.
+/// The wind pressure at an aperture `Pa` for a precomputed wind-direction
+/// sample and outdoor density.
 #[inline]
-fn wind_pressure(opening: &ResolvedOpening, conditions: &AirflowConditions, rho_out: f64) -> f64 {
-    let cp = opening.cp_table.interpolate(conditions.wind_direction_deg);
-    let v_local = conditions.wind_speed_m_s * opening.v_terrain_factor;
-    0.5 * rho_out * v_local * v_local * cp
+fn wind_pressure(opening: &ResolvedOpening, wind_speed_m_s: f64, step: &StepConstants) -> f64 {
+    let cp = opening.cp_table.interpolate_sample(step.wind_sample);
+    let v_local = wind_speed_m_s * opening.v_terrain_factor;
+    0.5 * step.rho_out * v_local * v_local * cp
 }
 
 /// Integrate the flow through one aperture at the given zone pressure.
@@ -346,9 +442,8 @@ fn wind_pressure(opening: &ResolvedOpening, conditions: &AirflowConditions, rho_
 #[inline]
 fn evaluate_opening(
     opening: &ResolvedOpening,
-    conditions: &AirflowConditions,
-    rho_out: f64,
-    rho_in: f64,
+    step: &StepConstants,
+    p_w: f64,
     open_fraction: f64,
     zone_pressure_pa: f64,
 ) -> OpeningEvaluation {
@@ -364,20 +459,19 @@ fn evaluate_opening(
         };
     }
     let height = opening.height_m;
-    let p_w = wind_pressure(opening, conditions, rho_out);
-    let b = GRAVITY_M_S2 * (rho_out - rho_in);
+    let b = step.b;
     let dp0 = (p_w - zone_pressure_pa) - b * opening.z_bot_m;
     let w_eff = a_eff / height;
     let c = std::f64::consts::SQRT_2 * w_eff * opening.discharge_coefficient;
-    let sqrt_rho_out = rho_out.sqrt();
-    let sqrt_rho_in = rho_in.sqrt();
+    let sqrt_rho_out = step.sqrt_rho_out;
+    let sqrt_rho_in = step.sqrt_rho_in;
 
-    if (rho_out - rho_in).abs() < MIN_DENSITY_DIFFERENCE_KG_M3 {
+    if step.is_isothermal {
         // Isothermal open-orifice limit: the pressure difference is uniform
         // over the aperture and the flow is one-way.
         let dp_mid = dp0 - 0.5 * b * height;
         if dp_mid >= 0.0 {
-            let net = opening.discharge_coefficient * a_eff * (2.0 * rho_out * dp_mid).sqrt();
+            let net = opening.discharge_coefficient * a_eff * (2.0 * step.rho_out * dp_mid).sqrt();
             let dnet_dpin = if dp_mid > 0.0 {
                 -net / (2.0 * dp_mid)
             } else {
@@ -392,7 +486,7 @@ fn evaluate_opening(
                 regime: OpeningFlowRegime::Inflow,
             }
         } else {
-            let net = opening.discharge_coefficient * a_eff * (2.0 * rho_in * -dp_mid).sqrt();
+            let net = opening.discharge_coefficient * a_eff * (2.0 * step.rho_in * -dp_mid).sqrt();
             let dnet_dpin = if dp_mid < 0.0 {
                 -net / (2.0 * -dp_mid)
             } else {
@@ -415,7 +509,7 @@ fn evaluate_opening(
             // neutral height sits far outside the aperture. Evaluate it from
             // the stable span identity instead.
             let a = if y <= 0.0 { -y } else { y - height };
-            let sqrt_b = b.abs().sqrt();
+            let sqrt_b = step.sqrt_b;
             let magnitude = TWO_THIRDS * c * sqrt_b * aperture_span_pow_3_2(a, height);
             let derivative = c * aperture_span_sqrt(a, height) / sqrt_b;
             let outflow = (y <= 0.0) == (b >= 0.0);
@@ -439,7 +533,7 @@ fn evaluate_opening(
                 }
             }
         } else {
-            let sqrt_b = b.abs().sqrt();
+            let sqrt_b = step.sqrt_b;
             let f0 = TWO_THIRDS * c * sqrt_b * abs_pow_3_2(y);
             let fh = TWO_THIRDS * c * sqrt_b * abs_pow_3_2(height - y);
             let df0 = c * dp0.abs().sqrt() / b.abs();
@@ -500,9 +594,11 @@ impl NaturalVentilationModel {
         }
         let v_10m_terrain_factor =
             terrain_wind_speed(1.0, terrain.alpha(), terrain.delta_m(), 10.0);
+        let uniform_floor_applicability = classify_uniform_floor_applicability(&resolved);
         Ok(Self {
             openings: resolved,
             v_10m_terrain_factor,
+            uniform_floor_applicability,
         })
     }
 
@@ -620,19 +716,24 @@ impl NaturalVentilationModel {
             });
         }
 
-        let (zone_pressure_pa, iterations, mass_residual_kg_s) =
-            self.solve_zone_pressure(conditions, rho_out, rho_in, fractions)?;
+        let step = StepConstants::new(rho_out, rho_in, conditions.wind_direction_deg);
+        let mut p_w_buf = [0.0_f64; STACK_WIND_PRESSURE_CAP];
+        let (zone_pressure_pa, iterations, mass_residual_kg_s) = self.solve_zone_pressure(
+            conditions.wind_speed_m_s,
+            &step,
+            p_w_buf.get_mut(..self.openings.len()),
+            fractions,
+        )?;
+        let cached_p_w = p_w_buf.get(..self.openings.len());
 
         let mut mdot_in = 0.0;
         for (index, opening) in self.openings.iter().enumerate() {
-            let evaluation = evaluate_opening(
-                opening,
-                conditions,
-                rho_out,
-                rho_in,
-                fractions.get(index),
-                zone_pressure_pa,
-            );
+            let p_w = match cached_p_w {
+                Some(cache) => cache[index],
+                None => wind_pressure(opening, conditions.wind_speed_m_s, &step),
+            };
+            let evaluation =
+                evaluate_opening(opening, &step, p_w, fractions.get(index), zone_pressure_pa);
             mdot_in += evaluation.inflow_kg_s;
             if let Some(out) = out.as_deref_mut() {
                 out[index] = OpeningFlow {
@@ -676,6 +777,37 @@ impl NaturalVentilationModel {
         conditions: &AirflowConditions,
         fractions: OpenFractions<'_>,
     ) -> bool {
+        match fractions {
+            OpenFractions::Uniform(fraction) => {
+                if fraction == 0.0 {
+                    return true;
+                }
+                match self.uniform_floor_applicability {
+                    UniformFloorApplicability::Never => false,
+                    UniformFloorApplicability::Always => true,
+                    UniformFloorApplicability::Opposite {
+                        reference_azimuth_deg,
+                    } => {
+                        wind_incidence_angle_deg(
+                            reference_azimuth_deg,
+                            conditions.wind_direction_deg,
+                        ) == 90.0
+                    }
+                }
+            }
+            OpenFractions::PerOpening(_) => {
+                self.single_sided_floor_applies_dynamic(conditions, fractions)
+            }
+        }
+    }
+
+    /// Dynamic facade scan for per-opening open fractions (where individual
+    /// apertures may be closed on a step).
+    fn single_sided_floor_applies_dynamic(
+        &self,
+        conditions: &AirflowConditions,
+        fractions: OpenFractions<'_>,
+    ) -> bool {
         let mut first_azimuth = None;
         let mut has_opposite_facade = false;
         for (index, opening) in self.openings.iter().enumerate() {
@@ -701,21 +833,33 @@ impl NaturalVentilationModel {
     /// Solve for the zone pressure that balances the aperture mass flows.
     fn solve_zone_pressure(
         &self,
-        conditions: &AirflowConditions,
-        rho_out: f64,
-        rho_in: f64,
+        wind_speed_m_s: f64,
+        step: &StepConstants,
+        mut cached_p_w: Option<&mut [f64]>,
         fractions: OpenFractions<'_>,
     ) -> Result<(f64, u32, f64), HaresError> {
-        let b = GRAVITY_M_S2 * (rho_out - rho_in);
+        let b = step.b;
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        for opening in &self.openings {
-            let p_w = wind_pressure(opening, conditions, rho_out);
-            let bottom = p_w - b * opening.z_bot_m;
-            let top = p_w - b * (opening.z_bot_m + opening.height_m);
-            lo = lo.min(bottom).min(top);
-            hi = hi.max(bottom).max(top);
+        if let Some(cache) = cached_p_w.as_deref_mut() {
+            for (opening, slot) in self.openings.iter().zip(cache.iter_mut()) {
+                let p_w = wind_pressure(opening, wind_speed_m_s, step);
+                *slot = p_w;
+                let bottom = p_w - b * opening.z_bot_m;
+                let top = p_w - b * (opening.z_bot_m + opening.height_m);
+                lo = lo.min(bottom).min(top);
+                hi = hi.max(bottom).max(top);
+            }
+        } else {
+            for opening in &self.openings {
+                let p_w = wind_pressure(opening, wind_speed_m_s, step);
+                let bottom = p_w - b * opening.z_bot_m;
+                let top = p_w - b * (opening.z_bot_m + opening.height_m);
+                lo = lo.min(bottom).min(top);
+                hi = hi.max(bottom).max(top);
+            }
         }
+        let cached_p_w = cached_p_w.as_deref();
         let pad = (hi - lo).abs().max(1.0);
         let mut p_lo = lo - pad;
         let mut p_hi = hi + pad;
@@ -726,7 +870,7 @@ impl NaturalVentilationModel {
         let mut last_step = older_step;
 
         for iteration in 0..MAX_MASS_BALANCE_ITERATIONS {
-            let (phi, dphi) = self.sum_flow(conditions, rho_out, rho_in, fractions, p);
+            let (phi, dphi) = self.sum_flow(wind_speed_m_s, step, cached_p_w, fractions, p);
             residual = phi;
             iterations = iteration + 1;
             if phi.abs() <= MASS_BALANCE_TOLERANCE_KG_S {
@@ -779,28 +923,50 @@ impl NaturalVentilationModel {
     /// The net mass flow and its derivative at the given zone pressure.
     fn sum_flow(
         &self,
-        conditions: &AirflowConditions,
-        rho_out: f64,
-        rho_in: f64,
+        wind_speed_m_s: f64,
+        step: &StepConstants,
+        cached_p_w: Option<&[f64]>,
         fractions: OpenFractions<'_>,
         zone_pressure_pa: f64,
     ) -> (f64, f64) {
         let mut net = 0.0;
         let mut derivative = 0.0;
-        for (index, opening) in self.openings.iter().enumerate() {
-            let evaluation = evaluate_opening(
-                opening,
-                conditions,
-                rho_out,
-                rho_in,
-                fractions.get(index),
-                zone_pressure_pa,
-            );
-            net += evaluation.net_kg_s;
-            derivative += evaluation.dnet_dpin;
+        if let Some(cache) = cached_p_w {
+            for (index, (opening, &p_w)) in self.openings.iter().zip(cache.iter()).enumerate() {
+                let evaluation =
+                    evaluate_opening(opening, step, p_w, fractions.get(index), zone_pressure_pa);
+                net += evaluation.net_kg_s;
+                derivative += evaluation.dnet_dpin;
+            }
+        } else {
+            for (index, opening) in self.openings.iter().enumerate() {
+                let p_w = wind_pressure(opening, wind_speed_m_s, step);
+                let evaluation =
+                    evaluate_opening(opening, step, p_w, fractions.get(index), zone_pressure_pa);
+                net += evaluation.net_kg_s;
+                derivative += evaluation.dnet_dpin;
+            }
         }
         (net, derivative)
     }
+}
+
+/// Whether the OCHRE comfort gate allows natural ventilation for the given
+/// conditions.
+///
+/// Returns `false` when the outdoor air is at or above
+/// `max_outdoor_humidity_ratio`, the zone is not warmer than the outdoors, or
+/// the zone is not above `t_base_c`.
+#[must_use]
+#[inline]
+pub fn comfort_gate_allows(
+    conditions: &AirflowConditions,
+    t_base_c: f64,
+    max_outdoor_humidity_ratio: f64,
+) -> bool {
+    !(conditions.w_out >= max_outdoor_humidity_ratio
+        || conditions.t_zone_c <= conditions.t_out_c
+        || conditions.t_zone_c <= t_base_c)
 }
 
 /// Apply the OCHRE comfort gate and the air-change cap to a physical flow.
@@ -820,10 +986,7 @@ pub fn apply_comfort_gating_and_cap(
     zone_volume_m3: f64,
     max_ach: f64,
 ) -> f64 {
-    if conditions.w_out >= max_outdoor_humidity_ratio
-        || conditions.t_zone_c <= conditions.t_out_c
-        || conditions.t_zone_c <= t_base_c
-    {
+    if !comfort_gate_allows(conditions, t_base_c, max_outdoor_humidity_ratio) {
         return 0.0;
     }
     let adj_raw = (conditions.t_zone_c - t_base_c) / (conditions.t_zone_c - conditions.t_out_c);
@@ -895,8 +1058,24 @@ fn validate_opening_spec(spec: &OpeningSpec, index: usize) -> Result<(), HaresEr
     Ok(())
 }
 
+/// Validate the runtime conditions and uniform open fraction without running
+/// the mass-balance solver.
+///
+/// Fails closed on non-finite or non-physical inputs so a caller that skips
+/// [`NaturalVentilationModel::solve_step`] when [`comfort_gate_allows`] is
+/// `false` enforces the same runtime input contract.
+#[inline]
+pub fn validate_step_inputs(
+    conditions: &AirflowConditions,
+    open_fraction: f64,
+) -> Result<(), HaresError> {
+    validate_open_fraction(open_fraction)?;
+    validate_conditions(conditions)
+}
+
 /// Validate the runtime conditions, failing closed on non-finite or
 /// non-physical values.
+#[inline]
 fn validate_conditions(conditions: &AirflowConditions) -> Result<(), HaresError> {
     let checks = [
         ("t_zone_c", conditions.t_zone_c),
@@ -937,6 +1116,7 @@ fn validate_conditions(conditions: &AirflowConditions) -> Result<(), HaresError>
 }
 
 /// Validate one runtime open fraction.
+#[inline]
 fn validate_open_fraction(fraction: f64) -> Result<(), HaresError> {
     if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
         return Err(HaresError::Physics(format!(
@@ -1625,6 +1805,11 @@ mod tests {
             0.0,
             1e-15,
         );
+
+        assert!(comfort_gate_allows(&conditions, 22.0, 0.02));
+        assert!(!comfort_gate_allows(&too_cold, 22.0, 0.02));
+        assert!(!comfort_gate_allows(&below_base, 22.0, 0.02));
+        assert!(!comfort_gate_allows(&too_humid, 22.0, 0.02));
     }
 
     #[test]
@@ -1923,7 +2108,95 @@ mod tests {
                 vent.solve_step(conditions, 1.0).is_err(),
                 "{name} must fail closed"
             );
+            assert!(
+                validate_step_inputs(conditions, 1.0).is_err(),
+                "validate_step_inputs: {name} must fail closed"
+            );
         }
+        assert!(
+            validate_step_inputs(&base_conditions(), f64::NAN).is_err(),
+            "validate_step_inputs: NaN open_fraction must fail closed"
+        );
+        assert!(
+            validate_step_inputs(&base_conditions(), 1.5).is_err(),
+            "validate_step_inputs: out-of-range open_fraction must fail closed"
+        );
+        assert!(validate_step_inputs(&base_conditions(), 0.5).is_ok());
+    }
+
+    #[test]
+    fn uniform_floor_applicability_matches_dynamic_scan_across_facade_topologies() {
+        let topologies: &[(&str, Vec<f64>)] = &[
+            ("single north", vec![0.0]),
+            ("duplicate same facade", vec![0.0, 360.0, 0.0]),
+            ("single oblique", vec![135.0, 135.0]),
+            ("opposite north-south", vec![0.0, 180.0]),
+            (
+                "opposite east-west repeated",
+                vec![90.0, 270.0, 90.0, 450.0],
+            ),
+            ("opposite oblique", vec![35.0, 215.0]),
+            ("orthogonal pair", vec![0.0, 90.0]),
+            ("opposite plus third", vec![0.0, 180.0, 90.0]),
+            ("three facades", vec![0.0, 120.0, 240.0]),
+            ("four facades", vec![0.0, 90.0, 180.0, 270.0]),
+        ];
+        let wind_directions = [
+            0.0, 35.0, 45.0, 90.0, 125.0, 180.0, 215.0, 270.0, 305.0, 315.0,
+        ];
+
+        for (label, azimuths) in topologies {
+            let specs = azimuths.iter().map(|&az| spec(az, 0.5, 1.2, 1.0)).collect();
+            let vent = model(specs);
+            for wind_direction_deg in wind_directions {
+                let conditions = AirflowConditions {
+                    wind_direction_deg,
+                    ..base_conditions()
+                };
+                for fraction in [0.0, 0.5, 1.0] {
+                    let uniform = OpenFractions::Uniform(fraction);
+                    let fast = vent.single_sided_floor_applies(&conditions, uniform);
+                    let dynamic = vent.single_sided_floor_applies_dynamic(&conditions, uniform);
+                    assert_eq!(
+                        fast, dynamic,
+                        "topology '{label}' at wind {wind_direction_deg} deg, frac {fraction}: \
+                         fast={fast} != dynamic={dynamic}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_exceeding_stack_wind_pressure_cache_matches_equivalent_grouped_model() {
+        // 40 openings (> STACK_WIND_PRESSURE_CAP = 32): 10 identical openings
+        // per cardinal facade, each with 1/10 of the area of the 4-opening model.
+        let grouped = model(vec![
+            spec(0.0, 1.0, 1.2, 1.0),
+            spec(90.0, 1.0, 1.2, 1.0),
+            spec(180.0, 1.0, 1.2, 1.0),
+            spec(270.0, 1.0, 1.2, 1.0),
+        ]);
+        let mut many_specs = Vec::with_capacity(40);
+        for _ in 0..10 {
+            for az in [0.0, 90.0, 180.0, 270.0] {
+                many_specs.push(spec(az, 0.1, 1.2, 1.0));
+            }
+        }
+        assert!(many_specs.len() > STACK_WIND_PRESSURE_CAP);
+        let many = model(many_specs);
+
+        let conditions = AirflowConditions {
+            wind_direction_deg: 315.0,
+            wind_speed_m_s: 4.5,
+            ..base_conditions()
+        };
+        let s_grouped = grouped.solve_step(&conditions, 0.75).unwrap();
+        let s_many = many.solve_step(&conditions, 0.75).unwrap();
+        approx_eq(s_many.zone_pressure_pa, s_grouped.zone_pressure_pa, 1e-11);
+        approx_eq(s_many.afn_inflow_m3_s, s_grouped.afn_inflow_m3_s, 1e-12);
+        approx_eq(s_many.inflow_m3_s, s_grouped.inflow_m3_s, 1e-12);
+        approx_eq(s_many.outflow_m3_s, s_grouped.outflow_m3_s, 1e-12);
     }
 
     #[test]
