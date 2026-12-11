@@ -8,8 +8,20 @@ against the parent commit.
 from __future__ import annotations
 
 import shutil
+import struct
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+if TYPE_CHECKING:
+    from hares import (
+        Der1547Overrides,
+        Der1547Settings,
+        ElectricalService,
+        SimulationConfig,
+    )
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -31,6 +43,82 @@ def replay_config() -> Any:
         metrics=True,
         reports=[ReportSpec("frame", Selection.verbosity(2), Destination.memory())],
     )
+
+
+def assert_frames_bitwise_equal(original: Any, replayed: Any) -> None:
+    """Compare frame values without conflating signed zero or rejecting equal NaNs."""
+    assert original.schema == replayed.schema, "the frame schemas equal"
+    original_rows = original.rows()
+    replayed_rows = replayed.rows()
+    assert len(original_rows) == len(replayed_rows), "the frame row counts equal"
+    for row_index, (original_row, replayed_row) in enumerate(
+        zip(original_rows, replayed_rows, strict=True)
+    ):
+        for column_index, (left, right) in enumerate(
+            zip(original_row, replayed_row, strict=True)
+        ):
+            if isinstance(left, float):
+                assert isinstance(right, float)
+                assert struct.pack("<d", left) == struct.pack("<d", right), (
+                    f"row {row_index}, column {column_index}: float bits differ"
+                )
+            else:
+                assert left == right, (
+                    f"row {row_index}, column {column_index}: values differ"
+                )
+
+
+def _metric_bitwise_value(value: Any) -> Any:
+    """A metric value with every float represented by its IEEE-754 bytes."""
+    if isinstance(value, float):
+        return (float, struct.pack("<d", value))
+    if value is None or isinstance(value, (bool, int, str)):
+        return (type(value), value)
+    if isinstance(value, dict):
+        return (
+            type(value),
+            {key: _metric_bitwise_value(item) for key, item in value.items()},
+        )
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(_metric_bitwise_value(item) for item in value))
+
+    # RunMetrics and its nested metric classes expose their values through
+    # public getters. Walking those getters covers added fields automatically
+    # without reaching into the extension's private state.
+    attributes = {}
+    for name in dir(value):
+        if name.startswith("_"):
+            continue
+        attribute = getattr(value, name)
+        if not callable(attribute):
+            attributes[name] = _metric_bitwise_value(attribute)
+    return (type(value), attributes)
+
+
+def assert_metrics_bitwise_equal(original: Any, replayed: Any) -> None:
+    assert _metric_bitwise_value(original) == _metric_bitwise_value(replayed), (
+        "metric values or float bits differ"
+    )
+
+
+def test_replay_comparisons_preserve_float_bit_patterns() -> None:
+    import polars as pl
+
+    nan = float("nan")
+    assert_frames_bitwise_equal(pl.DataFrame({"x": [nan]}), pl.DataFrame({"x": [nan]}))
+    with pytest.raises(AssertionError, match="float bits differ"):
+        assert_frames_bitwise_equal(
+            pl.DataFrame({"x": [0.0]}), pl.DataFrame({"x": [-0.0]})
+        )
+
+    original = SimpleNamespace(simulation_duration_hours=0.0, nested={"nan": nan})
+    replayed = SimpleNamespace(
+        simulation_duration_hours=0.0, nested={"nan": float("nan")}
+    )
+    assert_metrics_bitwise_equal(original, replayed)
+    replayed.simulation_duration_hours = -0.0
+    with pytest.raises(AssertionError, match="float bits differ"):
+        assert_metrics_bitwise_equal(original, replayed)
 
 
 def build_replayable(tmp_path: Path, defaults: Any = None) -> Any:
@@ -72,10 +160,10 @@ def test_replay_round_trip_in_python(tmp_path: Path) -> None:
     replayed_dwelling = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
     replayed = replayed_dwelling
 
-    assert replayed.reports[0].table().equals(
-        original.reports[0].table()
-    ), "the replayed reports' frames are equal"
-    assert replayed.metrics == original.metrics, "the metrics are equal"
+    assert_frames_bitwise_equal(
+        original.reports[0].table(), replayed.reports[0].table()
+    )
+    assert_metrics_bitwise_equal(original.metrics, replayed.metrics)
     assert (
         replayed.provenance.bldg_id == original.provenance.bldg_id
     ), "the replay runs for the exported building id"
@@ -158,10 +246,10 @@ def test_replay_round_trip_preserves_zip_class_overrides(tmp_path: Path) -> None
     assert stored.is_file(), "the export stores the generated replacement bytes"
 
     replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
-    assert replayed.reports[0].table().equals(
-        original.reports[0].table()
-    ), "the replayed frames equal the original's"
-    assert replayed.metrics == original.metrics, "the metrics equal"
+    assert_frames_bitwise_equal(
+        original.reports[0].table(), replayed.reports[0].table()
+    )
+    assert_metrics_bitwise_equal(original.metrics, replayed.metrics)
     original_warnings = [
         (w.step_index, w.source, w.message) for w in original.warnings
     ]
@@ -182,3 +270,290 @@ def test_replay_round_trip_preserves_zip_class_overrides(tmp_path: Path) -> None
     assert files == ["zip_parameters.toml"], (
         "the generated replacement is the run's one defaults replacement"
     )
+
+
+# ---------------------------------------------------------------------------
+# The assembled 50 Hz international dwelling
+# ---------------------------------------------------------------------------
+
+ASSEMBLED_FIXTURE = ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"
+ASSEMBLED_SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
+ASSEMBLED_WEATHER = str(
+    ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"
+)
+
+# The sixteen EN 50549-1 DSO interface-protection fields at a coherent set of
+# thresholds (0.6 pu sits between UV2 and UV1, so UV1 trips).
+EN_50549_1_OVERRIDES: Der1547Overrides = {
+    "uv1_v": 0.85,
+    "uv1_s": 1.5,
+    "uv2_v": 0.50,
+    "uv2_s": 0.2,
+    "ov1_v": 1.15,
+    "ov1_s": 1.5,
+    "ov2_v": 1.20,
+    "ov2_s": 0.2,
+    "uf1_hz": 48.5,
+    "uf1_s": 1.5,
+    "uf2_hz": 47.5,
+    "uf2_s": 0.2,
+    "of1_hz": 51.5,
+    "of1_s": 1.5,
+    "of2_hz": 52.0,
+    "of2_s": 0.2,
+}
+
+# An explicit IEC service whose load-side summation rule binds the PV backfeed
+# at (100 A - 80 A) * 230 V = 4,600 W. The dwelling resolves it from
+# ``[simulation.grid]``, so ``estimate_pv_capacity``'s default service is it.
+IEC_SERVICE_WITH_RATINGS: ElectricalService = {
+    "line_to_neutral_v": 230.0,
+    "standard": "iec",
+    "phase": "single_phase",
+    "busbar_rule": "iec_load_side_summation",
+    "main_breaker_a": 80,
+    "busbar_rating_a": 100,
+}
+
+# The grid-code settings the Python constructors receive (typed apart from
+# the wider ``ASSEMBLED_OVERRIDES`` mapping the HPXML override channel reads).
+PV_GRID_CODE: Der1547Settings = {
+    "grid_code": "en_50549_1",
+    "overrides": EN_50549_1_OVERRIDES,
+}
+BATTERY_GRID_CODE: Der1547Settings = {
+    "grid_code": "as_nzs_4777_2_2020_a2_region_a",
+}
+
+ASSEMBLED_OVERRIDES: dict[str, Any] = {
+    "PV": {
+        "der_1547": {
+            "grid_code": "en_50549_1",
+            "overrides": EN_50549_1_OVERRIDES,
+        }
+    },
+    "Battery": {
+        "der_1547": {"grid_code": "as_nzs_4777_2_2020_a2_region_a"},
+        "bms_mode": '"Manual"',
+    },
+    "Electric Resistance Water Heater": {
+        "element_priority_mode": "Simultaneous",
+        "heating_capacity_w": 4500.0,
+        "branch_circuit": {
+            "breaker_a": 16,
+            "voltage_v": 230.0,
+            "phase_count": 1,
+            "continuous_derate": 1.0,
+        },
+    },
+    "Air Conditioner": {"secondary_pf": {"fan": 0.5}},
+}
+
+
+def assembled_50hz_config() -> SimulationConfig:
+    """A six-hour midday run on the declared 50 Hz IEC service at 0.6 pu, with
+    metrics and a memory frame report so the replay has frames to compare."""
+    from hares import Destination, GridServiceConfig, ReportSpec, Selection, SimulationConfig
+
+    return SimulationConfig(
+        start_time="2023-06-01T12:00:00-07:00",
+        duration=21600,
+        time_res=900,
+        output_chunk_size=40,
+        metrics=True,
+        reports=[ReportSpec("frame", Selection.verbosity(2), Destination.memory())],
+        grid=GridServiceConfig(
+            frequency_hz=50.0,
+            voltage_pu=0.6,
+            service=IEC_SERVICE_WITH_RATINGS,
+        ),
+    )
+
+
+def test_assembled_50hz_international_workflow_replays(tmp_path: Path) -> None:
+    """The assembled 50 Hz international dwelling through the Python surface:
+    a replay-native ZIP override, the declared IEC service, an explicit IEC
+    resistance-water-heater branch circuit, the EN 50549-1 and AS/NZS 4777.2
+    grid codes on the PV and battery, and a fan ``secondary_pf`` on the
+    autosized air conditioner. The run's frames, metrics, warnings and defaults
+    provenance replay bit-identically with no replay blocker."""
+    import hares
+
+    source = ASSEMBLED_FIXTURE.read_text()
+    marker = "<CoolingCapacity>24000.0</CoolingCapacity>"
+    assert marker in source, "the fixture declares the AC capacity"
+    hpxml = tmp_path / "autosized-pv-battery.xml"
+    hpxml.write_text(source.replace(marker, ""))
+
+    defaults = hares.ParsedDefaults(str(HARES_DEFAULTS)).with_zip_for_class(
+        "Indoor Lighting", zp=0.5, ip=0.5, pp=0.0, pf=0.9
+    )
+    dwelling = hares.Dwelling.from_hpxml(
+        str(hpxml),
+        ASSEMBLED_SCHEDULE,
+        ASSEMBLED_WEATHER,
+        defaults=defaults,
+        bldg_id=1,
+        config=assembled_50hz_config(),
+        overrides=ASSEMBLED_OVERRIDES,
+    )
+    dwelling.initialize()
+
+    warnings = dwelling.take_warnings()
+    assert any("branch-circuit limit of 3680 W" in warning for warning in warnings), (
+        warnings
+    )
+    lighting_zip = dwelling.equipment_zip("Indoor Lighting")
+    assert lighting_zip is not None
+    assert {
+        key: lighting_zip[key] for key in ("zp", "ip", "pp", "pf")
+    } == {"zp": 0.5, "ip": 0.5, "pp": 0.0, "pf": 0.9}, (
+        "the class override reaches the assembled lighting instance"
+    )
+
+    # The default service is the dwelling's resolved IEC service: its
+    # load-side summation rule binds the backfeed at (100 - 80) A * 230 V.
+    sizing = dwelling.estimate_pv_capacity(target_w=20000.0)
+    assert sizing.electrical_constraint_binding, "the IEC service binds the sizing"
+    assert sizing.max_ac_w == pytest.approx(4600.0), (
+        "estimate_pv_capacity defaulted to the resolved IEC service"
+    )
+
+    result = dwelling.simulate()
+    telemetry = dwelling.telemetry().equipment()
+    for name, expected_trip in (("PV", 1.0), ("Battery", 1.0)):
+        index = next(
+            idx for idx, equipment in enumerate(telemetry["names"]) if name in equipment
+        )
+        assert telemetry["der1547_tripped"][index] == expected_trip, (
+            f"{name} trips under the 0.6 pu voltage excursion"
+        )
+
+    export = tmp_path / "export"
+    result.export_replay(str(export))
+    assert (export / "defaults" / "zip_parameters.toml").is_file(), (
+        "the generated ZIP replacement is stored in the export"
+    )
+    hpxml.unlink()
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert_frames_bitwise_equal(result.reports[0].table(), replayed.reports[0].table())
+    assert_metrics_bitwise_equal(result.metrics, replayed.metrics)
+    original_warnings = [(w.step_index, w.source, w.message) for w in result.warnings]
+    replay_warnings = [(w.step_index, w.source, w.message) for w in replayed.warnings]
+    assert replay_warnings == original_warnings, "the warnings round-trip"
+    assert replayed.warnings_dropped == result.warnings_dropped, (
+        "the dropped-warning count round-trips"
+    )
+
+    original_inputs = result.provenance.inputs
+    replay_inputs = replayed.provenance.inputs
+    assert original_inputs is not None and replay_inputs is not None
+    assert (
+        original_inputs["defaults_files_sha256"]
+        == replay_inputs["defaults_files_sha256"]
+    ), "the defaults digest round-trips"
+    assert original_inputs["defaults_replacements"] == replay_inputs["defaults_replacements"]
+    files = [entry["file"] for entry in original_inputs["defaults_replacements"]]
+    assert files == ["zip_parameters.toml"], (
+        "the ZIP override is the run's one defaults replacement"
+    )
+
+
+def test_assembled_50hz_workflow_through_python_equipment_classes(
+    tmp_path: Path,
+) -> None:
+    """The same assembled 50 Hz workflow built through the Python equipment
+    constructors (``PV``, ``Battery``, ``ElectricResistanceWH`` and an
+    autosized ``AirConditioner`` with ``secondary_pf``) on a
+    ``DwellingBlueprint``. Blueprint and post-build equipment edits make the
+    run non-replayable; the replay of the equivalent HPXML-assembled run is
+    the test above."""
+    from hares import (
+        PV,
+        AirConditioner,
+        Battery,
+        DwellingBlueprint,
+        ElectricResistanceWH,
+        EndUse,
+    )
+    from hares._hares import HaresConfigError
+
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml"),
+        ASSEMBLED_SCHEDULE,
+        ASSEMBLED_WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=assembled_50hz_config(),
+    )
+    blueprint.remove_equipment_by_end_use(
+        [EndUse.HVAC_COOLING, EndUse.WATER_HEATING]
+    )
+    blueprint.add_equipment(
+        ElectricResistanceWH(
+            "WH",
+            autosize=True,
+            zone_id=1,
+            avg_water_draw_l_per_day=200.0,
+            branch_circuit={
+                "breaker_a": 16,
+                "voltage_v": 230.0,
+                "phase_count": 1,
+                "continuous_derate": 1.0,
+            },
+        )
+    )
+    blueprint.add_equipment(
+        AirConditioner(
+            "AC",
+            autosize=True,
+            zone_id=1,
+            secondary_pf={"fan": 0.5},
+        )
+    )
+    dwelling = blueprint.build()
+    dwelling.initialize()
+    # PV and Battery join through their own constructors (the blueprint
+    # accepts only typed HVAC and water heater configs).
+    dwelling.add_pv(
+        PV(
+            "PV",
+            capacity_w=5000,
+            tilt=30.0,
+            azimuth=180.0,
+            der_1547=PV_GRID_CODE,
+        )
+    )
+    dwelling.add_battery(
+        Battery(
+            "Battery",
+            capacity_j=36_000_000,
+            max_charge_w=5000,
+            max_discharge_w=5000,
+            initial_soc=0.5,
+            der_1547=BATTERY_GRID_CODE,
+        )
+    )
+
+    # estimate_pv_capacity defaults to the dwelling's resolved IEC service.
+    sizing = dwelling.estimate_pv_capacity(target_w=20000.0)
+    assert sizing.electrical_constraint_binding, "the IEC service binds the sizing"
+    assert sizing.max_ac_w == pytest.approx(4600.0), (
+        "estimate_pv_capacity defaulted to the resolved IEC service"
+    )
+
+    dwelling.step()
+    telemetry = dwelling.telemetry().equipment()
+    for name in ("PV", "Battery"):
+        index = next(
+            idx for idx, equipment in enumerate(telemetry["names"]) if name in equipment
+        )
+        assert telemetry["der1547_tripped"][index] == 1.0, (
+            f"{name} trips under the 0.6 pu voltage excursion"
+        )
+
+    # The blueprint and equipment edits make the run non-replayable.
+    result = dwelling.finish()
+    with pytest.raises(HaresConfigError, match="not replayable"):
+        result.export_replay(str(tmp_path / "export"))

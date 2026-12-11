@@ -3920,6 +3920,30 @@ mod branch_circuit_tests {
     }
 
     #[test]
+    fn branch_circuit_voltage_accepts_exact_service_tolerance_boundaries() {
+        for (service, phase_voltage_v) in [
+            (ElectricalService::iec_single_phase_230v(), 230.0),
+            (ElectricalService::iec_three_phase_400v(), 400.0),
+        ] {
+            for voltage_v in [phase_voltage_v * 0.95, phase_voltage_v * 1.05] {
+                let branch_circuit = BranchCircuitConfig {
+                    voltage_v: Some(voltage_v),
+                    breaker_a: 20,
+                    phase_count: None,
+                    continuous_derate: None,
+                };
+                let cfg = config(4_500.0, "MasterSlave", None, Some(branch_circuit));
+                init_warnings(&cfg, service, None).unwrap_or_else(|err| {
+                    panic!(
+                        "{voltage_v} V is exactly on the 5% boundary around \
+                         {phase_voltage_v} V: {err}"
+                    )
+                });
+            }
+        }
+    }
+
+    #[test]
     fn a_single_phase_branch_on_three_phase_wye_defaults_to_line_to_neutral() {
         // 230 V L-N * 20 A * 1.0 = 4,600 W. A 5,000 W draw exceeds
         // that limit but would fit if 400 V L-L were used incorrectly.
