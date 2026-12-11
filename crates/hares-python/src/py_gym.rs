@@ -2636,7 +2636,7 @@ mod tests {
     /// observation read's own count is pinned exactly by hares-core's
     /// `observe_into_allocates_nothing_after_the_first_step`.
     #[test]
-    #[ignore]
+    #[ignore = "manual release-mode allocation measurement requiring the test counting allocator; run with --ignored --nocapture"]
     fn batch_step_allocation_counts() {
         let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
             .lock()

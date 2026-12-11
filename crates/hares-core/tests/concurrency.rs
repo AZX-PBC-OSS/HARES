@@ -314,7 +314,7 @@ fn concurrent_runs_report_independent_counts() {
 /// at 900 s and prints the frame digest. Ignored, so the parent's
 /// `--exact --ignored` spawn is the only thing that runs it.
 #[test]
-#[ignore]
+#[ignore = "child helper run only by whole_frame_identical_across_spawned_processes via --exact --ignored"]
 fn rt5_spawned_process_child() {
     let Ok(fixture) = std::env::var("HARES_RT5_CHILD") else {
         return;
