@@ -368,10 +368,10 @@ fn power_setpoint_rejects_out_of_domain_soc_window_on_unchecked_path() {
     }
 }
 
-/// An EV built through the ordinary construction path must always be
-/// provisioned with an EvDriverActor seed: that actor is the only built-in
-/// mechanism that simulates vehicle departures and depletes SOC. Withholding
-/// it leaves the EV parked at its initial SOC forever, so it never charges.
+/// An Auto EV built through the ordinary construction path is provisioned
+/// with an EvDriverActor seed: that actor is the only built-in mechanism
+/// that simulates vehicle departures and depletes SOC. Manual mode deliberately
+/// withholds it so an external controller owns those transitions.
 #[test]
 fn actor_seed_default_strategy_returns_ev_seed() {
     let config = ev_config(base_raw());

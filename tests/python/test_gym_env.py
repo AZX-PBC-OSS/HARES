@@ -477,6 +477,74 @@ def test_vec_gym_random_policy_100_steps():
         )
 
 
+def test_vec_gym_manual_ev_action_plan_controls_past_departure_time():
+    """A Manual EV in a real ``VecDwellingGymEnv`` is written only by the
+    env's precompiled ``ActionPlan`` PowerSetpoint: holding 0 W keeps the EV
+    parked past 09:00, an hour after the built-in driver's 08:00 departure,
+    and a partial charge raises SOC, with no ``EvDriver`` actor and no rejected
+    control signals."""
+    from hares import EV, EvDriverMode
+
+    dwelling = PyDwelling.from_hpxml(
+        hpxml=HPXML,
+        schedule=SCHEDULE,
+        weather=WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=12 * 3600,
+            time_res=900,
+            master_seed=0,
+        ),
+    )
+    dwelling.add_ev(
+        EV(
+            "EV1",
+            capacity_j=270000000,
+            max_charging_power_w=7200,
+            initial_soc=0.5,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
+    )
+    env = VecDwellingGymEnv(
+        dwellings=[dwelling],
+        observation_fields=["equipment_soc[EV1]", "total_power_w"],
+        action_space_config={"EV1": ["active_power_w"]},
+        reward_fn=lambda ctx: -ctx["total_power_w"],
+        episode_length=timedelta(hours=12),
+    )
+    env.reset(seed=0)
+
+    def ev() -> dict[str, Any]:
+        for equipment in dwelling.equipment():
+            if equipment.name == "EV1":
+                return equipment.telemetry()
+        raise AssertionError("EV1 not found")
+
+    # 900 s steps from midnight: step 36 is 09:00, an hour past the built-in
+    # driver's 08:00 departure. Holding 0 W keeps the EV home and parked.
+    for _ in range(40):
+        env.step(np.array([[0.0]], dtype=np.float64))
+    held = ev()
+    assert held["connection_state"] == 0.0
+    assert held["active_power_kw"] == 0.0
+    assert held["soc"] == 0.5
+
+    # A partial charge through the same action channel moves SOC.
+    for _ in range(8):
+        env.step(np.array([[3000.0]], dtype=np.float64))
+    charged = ev()
+    assert charged["connection_state"] == 0.0
+    assert charged["active_power_kw"] == 3000.0
+    assert charged["soc"] > held["soc"]
+
+    assert not [
+        name for name in dwelling.telemetry().actors() if name.startswith("EvDriver:")
+    ]
+    assert dwelling.health().rejected_control_signals == 0
+
+
 def test_apply_action_clips_at_bounds():
     """_apply_action clips action values to action_space.low/high
     before passing them to _build_control_signal."""
