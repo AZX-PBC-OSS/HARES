@@ -21,6 +21,9 @@ from ._hares_types import (
     ArrowStreamExportable as ArrowStreamExportable,
 )
 from ._hares_types import (
+    BusbarRuleName as BusbarRuleName,
+)
+from ._hares_types import (
     Der1547CategoryName as Der1547CategoryName,
 )
 from ._hares_types import (
@@ -31,6 +34,15 @@ from ._hares_types import (
 )
 from ._hares_types import (
     DroopPowerReferenceName as DroopPowerReferenceName,
+)
+from ._hares_types import (
+    ElectricalService as ElectricalService,
+)
+from ._hares_types import (
+    ElectricalServiceName as ElectricalServiceName,
+)
+from ._hares_types import (
+    ElectricalStandardName as ElectricalStandardName,
 )
 from ._hares_types import (
     FleetStepEntry,
@@ -79,6 +91,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     ResolvedOpeningDict as ResolvedOpeningDict,
+)
+from ._hares_types import (
+    ServicePhaseName as ServicePhaseName,
 )
 from ._hares_types import (
     SpeedControlModeName as SpeedControlModeName,
@@ -2955,24 +2970,33 @@ class ScenarioSample:
 
 class GridServiceConfig:
     """The declared grid service: the nominal service frequency and
-    baseline voltage of the utility the simulation is connected to. The
-    two IEC 60038 nominal services (50.0 and 60.0 Hz) are the accepted
-    frequencies; an off-nominal disturbance is a runtime event set with
+    baseline voltage of the utility the simulation is connected to, and the
+    optional residential electrical service topology. The two IEC 60038
+    nominal services (50.0 and 60.0 Hz) are the accepted frequencies; an
+    off-nominal disturbance is a runtime event set with
     ``Dwelling.set_frequency``. The baseline voltage is a finite value in
     ``[0.5, 1.5]`` pu; an outage is a runtime event set with
-    ``Dwelling.set_grid_voltage(0.0)``."""
+    ``Dwelling.set_grid_voltage(0.0)``.
+
+    ``service`` accepts a preset name (``ElectricalServiceName``) or an
+    explicit ``ElectricalService`` table; an absent service resolves to the
+    North American split-phase default. The getter returns the preset name
+    the service matches, else the explicit table, else ``None``."""
 
     def __init__(
         self,
         *,
         frequency_hz: float = ...,
         voltage_pu: float = ...,
+        service: ElectricalService | ElectricalServiceName | None = ...,
         **unexpected: object,
     ) -> None: ...
     @property
     def frequency_hz(self) -> float: ...
     @property
     def voltage_pu(self) -> float: ...
+    @property
+    def service(self) -> ElectricalService | ElectricalServiceName | None: ...
     def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 

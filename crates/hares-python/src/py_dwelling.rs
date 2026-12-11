@@ -700,6 +700,22 @@ fn protocol_bridge_config_from_py(
     EquipmentConfig::from_typed(bridge.name.clone(), "ProtocolBridge".to_string(), cfg)
 }
 
+/// Initialize a dynamically added equipment with the dwelling's resolved
+/// electrical service, in the same order the assembly uses: the service is
+/// handed over immediately before `init`, so an equipment that reads it
+/// during initialization (a water heater checking its branch circuit) sees
+/// it. The service is resolved from the dwelling's own simulation config
+/// and never reaches the shared grid state.
+fn init_equipment_with_service(
+    eq: &mut dyn hares_equipment::Equipment,
+    config: &EquipmentConfig,
+    env: &hares_types::EnvironmentState,
+    service: hares_types::ElectricalService,
+) -> PyResult<()> {
+    eq.set_electrical_service(service);
+    eq.init(config, env).map_err(to_py_err)
+}
+
 // Lock helpers are now methods on PyDwelling (acquire, acquire_string,
 // acquire_hares) that check the `poisoned` AtomicBool before locking.
 
@@ -1856,7 +1872,12 @@ impl PyDwelling {
             .map_err(to_py_err)?;
 
         let mut dwelling = self.acquire()?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        init_equipment_with_service(
+            eq.as_mut(),
+            &config,
+            dwelling.latest_env(),
+            dwelling.sim_config().grid.resolved_service(),
+        )?;
 
         // The day-roll stream rides the reserved EV-driver stream nonce,
         // the same partition the registry path and the dwelling's built-in
@@ -2940,7 +2961,12 @@ impl PyDwelling {
             .equipment_registry
             .create("Battery", config.clone())
             .map_err(to_py_err)?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        init_equipment_with_service(
+            eq.as_mut(),
+            &config,
+            dwelling.latest_env(),
+            dwelling.sim_config().grid.resolved_service(),
+        )?;
         if let Some(ref lut) = battery.charging_curve_lut {
             eq.set_charging_curve_lut(Some(lut.clone()))
                 .map_err(to_py_err)?;
@@ -3004,7 +3030,12 @@ impl PyDwelling {
                 });
             }
         }
-        eq.init(&config, &init_env).map_err(to_py_err)?;
+        init_equipment_with_service(
+            eq.as_mut(),
+            &config,
+            &init_env,
+            dwelling.sim_config().grid.resolved_service(),
+        )?;
         Ok(eq)
     }
 
@@ -3022,7 +3053,12 @@ impl PyDwelling {
             .equipment_registry
             .create("EV", config.clone())
             .map_err(to_py_err)?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        init_equipment_with_service(
+            eq.as_mut(),
+            &config,
+            dwelling.latest_env(),
+            dwelling.sim_config().grid.resolved_service(),
+        )?;
         if let Some(ref lut) = ev.charging_curve_lut {
             eq.set_charging_curve_lut(Some(lut.clone()))
                 .map_err(to_py_err)?;
@@ -3044,7 +3080,12 @@ impl PyDwelling {
             .equipment_registry
             .create("Protocol Bridge", config.clone())
             .map_err(to_py_err)?;
-        eq.init(&config, dwelling.latest_env()).map_err(to_py_err)?;
+        init_equipment_with_service(
+            eq.as_mut(),
+            &config,
+            dwelling.latest_env(),
+            dwelling.sim_config().grid.resolved_service(),
+        )?;
         Ok(eq)
     }
 

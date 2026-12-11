@@ -45,6 +45,27 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   when the dwelling has no operable windows. The Python types are the
   `ResolvedNaturalVentilationDict` and `ResolvedOpeningDict` TypedDicts.
 
+- Added: the optional residential electrical service on the declared grid
+  service. `[simulation.grid].service` (Rust
+  `GridServiceConfig::service: Option<ElectricalService>`) accepts one of the
+  four presets (`north_america_split_phase`, `north_america_three_phase_208v`,
+  `iec_single_phase_230v`, `iec_three_phase_400v`) or an explicit table of
+  `phase`, `line_to_neutral_v`, `line_to_line_v`, `standard`,
+  `busbar_rule`, `main_breaker_a` and `busbar_rating_a`; an undeclared
+  service resolves to `north_america_split_phase` through
+  `GridServiceConfig::resolved_service`, and an undeclared service still
+  serialises without a `service` key. The `ElectricalService`,
+  `ServicePhase`, `ElectricalStandard`, `BusbarRule` and `AmpacityStandard`
+  domain types live in `hares-types` and are re-exported from `hares-physics`
+  and `hares-input`. Python exposes the `GridServiceConfig(service=...)`
+  keyword and read-only `service` property, plus the exported
+  `ElectricalService` `TypedDict` and its `ElectricalServiceName`,
+  `ServicePhaseName`, `ElectricalStandardName` and `BusbarRuleName` literals;
+  an unknown preset name, an unknown table key or an out-of-contract service
+  raises `ValueError`. `Dwelling` now hands each equipment item the resolved
+  service through `Equipment::set_electrical_service` immediately before its
+  `init`, without touching the shared grid state.
+
 - Changed: post-autosize HVAC and water-heater typed-config rebuilds validate
   the original `zone_id` before converting it to `u16`. An out-of-range value
   no longer wraps to a different valid zone, and a wrong type no longer reads

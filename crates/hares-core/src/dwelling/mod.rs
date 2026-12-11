@@ -89,11 +89,11 @@ use hares_tariff::{BillingPeriodSummary, TariffEvaluator};
 use hares_types::ElectricPower;
 use hares_types::rng::RngStream;
 use hares_types::{
-    ALL_FUEL_TYPES, BmsMode, ChargingStrategy, ControlSignal, DomainSolver, ElectricalSummary,
-    EndUse, EnvironmentState, EquipmentId, ExecutionStage, GridState, HaresError, HealthEvent,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
-    ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap, ZoneRole, ZoneState,
-    telemetry_keys as tk, validate_core_contract,
+    ALL_FUEL_TYPES, BmsMode, ChargingStrategy, ControlSignal, DomainSolver, ElectricalService,
+    ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage, GridState,
+    HaresError, HealthEvent, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+    ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap, ZoneRole,
+    ZoneState, telemetry_keys as tk, validate_core_contract,
 };
 use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
 #[cfg(test)]
@@ -211,6 +211,24 @@ fn create_equipment_from_config(
             name, ochre_class,
         ))
     })
+}
+
+/// Initialize one assembled equipment item with the dwelling's resolved
+/// electrical service.
+///
+/// The service is handed over immediately before [`Equipment::init`] (the
+/// order is the contract: an equipment that reads it during initialization
+/// must see it), and it is resolved once from the simulation config's grid
+/// service and shared by every item. The service never reaches the shared
+/// grid state: it is a per-equipment input, not a runtime field.
+fn initialize_equipment(
+    eq: &mut dyn Equipment,
+    service: ElectricalService,
+    config: &EquipmentConfig,
+    env: &EnvironmentState,
+) -> Result<()> {
+    eq.set_electrical_service(service);
+    eq.init(config, env)
 }
 
 /// Entrance-1 unassigned-id rejection, diagnosing *why* the sentinel
@@ -2815,6 +2833,10 @@ fn assemble_from_blueprint_with_seed(
     let registry = EquipmentRegistry::new();
     let mut equipment: Vec<Box<dyn Equipment>> = Vec::new();
     let mut equipment_by_rng_stream: HashMap<u64, (String, &str)> = HashMap::new();
+    // The service every assembled equipment receives immediately before its
+    // `init`: resolved once from the simulation config's grid service, so
+    // each item reads the same resolved value.
+    let resolved_service = config.sim_config.grid.resolved_service();
     let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
     for ((spec, rng_identity), &autosize) in equipment_specs
         .iter()
@@ -2915,7 +2937,8 @@ fn assemble_from_blueprint_with_seed(
         {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
-        let init_result = eq.init(&merged_cfg, &initial_env);
+        let init_result =
+            initialize_equipment(eq.as_mut(), resolved_service, &merged_cfg, &initial_env);
         // Drain the equipment's init warnings whether init succeeded or not:
         // the warnings were raised before the failure and belong in the log.
         eq.drain_warnings(&mut init_warning_scratch);
@@ -12550,6 +12573,24 @@ occupancy = 1.0
             "600.toml radiant_fraction = {radiant_frac}, expected 0.6 (ASHRAE 140-2017 \
              Addendum a Section 5.2.1.7: the 200 W gains are 60% radiative, 40% \
              convective)"
+        );
+    }
+
+    /// The assembly hands each equipment the dwelling's resolved electrical
+    /// service immediately before `init`: a stub that records what it saw
+    /// during initialization observes the configured service, proving the
+    /// injection order.
+    #[test]
+    fn initialize_equipment_hands_the_resolved_service_over_before_init() {
+        let env = crate::actor::testing::test_env().build();
+        let service = ElectricalService::iec_three_phase_400v();
+        let mut equipment = TestEquipment::new("Service Observer", ControlCapabilities::empty());
+        initialize_equipment(&mut equipment, service, &EquipmentConfig::default(), &env)
+            .expect("the stub initializes");
+        assert_eq!(
+            equipment.service_at_init,
+            Some(service),
+            "the equipment observed the service during init, so it was set before init"
         );
     }
 

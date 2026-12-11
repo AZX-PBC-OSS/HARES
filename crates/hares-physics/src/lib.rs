@@ -26,6 +26,14 @@ pub mod test_utils;
 pub use constants::*;
 pub use hvac_ratings::*;
 
+/// The residential electrical service domain types, re-exported so the
+/// physics crate's service-aware sizing can name them without a direct
+/// dependency edge change (the DAG stays acyclic: `hares-types` is the
+/// leaf, `hares-physics` re-exports).
+pub use hares_types::electrical_service::{
+    AmpacityStandard, BusbarRule, ElectricalService, ElectricalStandard, ServicePhase,
+};
+
 /// Verify that a specific heat value is physically plausible for building
 /// materials (100–3000 J/(kg·K)).  Values outside this range indicate either
 /// unit confusion (kJ vs J) or data corruption.

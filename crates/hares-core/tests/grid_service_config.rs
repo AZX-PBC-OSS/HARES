@@ -19,6 +19,20 @@ use hares_types::GridState;
 /// given frequency and baseline voltage. The synthetic path is the
 /// `SyntheticTomlConfig` surface the `[simulation.grid]` table parses into.
 fn write_grid_toml(path: &Path, frequency_hz: f64, voltage_pu: f64) {
+    write_grid_toml_with_service(path, frequency_hz, voltage_pu, None);
+}
+
+/// As [`write_grid_toml`], with an optional declared electrical service
+/// (a preset name or an inline table).
+fn write_grid_toml_with_service(
+    path: &Path,
+    frequency_hz: f64,
+    voltage_pu: f64,
+    service: Option<&str>,
+) {
+    let service_line = service
+        .map(|service| format!("service = {service}\n"))
+        .unwrap_or_default();
     let content = format!(
         r#"building_id = 9403
 
@@ -32,7 +46,7 @@ master_seed = 0
 [simulation.grid]
 frequency_hz = {frequency_hz}
 voltage_pu = {voltage_pu}
-
+{service_line}
 [geometry]
 number_of_bedrooms = 3.0
 floor_area_m2 = 48.0
@@ -92,6 +106,33 @@ fn declared_grid_service_is_published_before_and_after_stepping() {
         dwelling.latest_env().grid,
         fifty_hz_service(),
         "the declared service survives the step"
+    );
+}
+
+/// A declared electrical service survives the build: the dwelling's
+/// simulation config resolves the configured preset, so every consumer
+/// (the equipment initialisation seam and service-aware sizing) reads the
+/// service the input declared.
+#[test]
+fn declared_electrical_service_resolves_from_the_built_dwelling() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join("grid-service.toml");
+    write_grid_toml_with_service(&toml_path, 50.0, 0.96, Some("\"iec_three_phase_400v\""));
+    let dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+    assert_eq!(
+        dwelling.sim_config().grid.resolved_service(),
+        hares_input::ElectricalService::iec_three_phase_400v()
+    );
+}
+
+/// An undeclared service resolves to the split-phase default on the built
+/// dwelling, matching the config-level resolution every consumer reads.
+#[test]
+fn undeclared_electrical_service_resolves_to_split_phase() {
+    let dwelling = build_dwelling("grid-default-service", 60.0, 1.0);
+    assert_eq!(
+        dwelling.sim_config().grid.resolved_service(),
+        hares_input::ElectricalService::north_america_split_phase()
     );
 }
 

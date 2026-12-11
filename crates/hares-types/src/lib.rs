@@ -18,6 +18,7 @@ pub mod clamp_census;
 pub mod control_signal;
 pub mod diversity;
 pub mod domain_solver;
+pub mod electrical_service;
 pub mod environment;
 pub mod equipment;
 pub mod error;
@@ -44,6 +45,7 @@ pub mod zone_map;
 
 pub use control_signal::*;
 pub use domain_solver::*;
+pub use electrical_service::*;
 pub use environment::*;
 pub use equipment::*;
 pub use error::*;

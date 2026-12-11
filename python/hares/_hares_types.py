@@ -440,3 +440,44 @@ class Der1547Settings(TypedDict):
     category: NotRequired[Der1547CategoryName]
     grid_code: NotRequired[GridCodeName]
     overrides: NotRequired[Der1547Overrides]
+
+
+# ---------------------------------------------------------------------------
+# Residential electrical service
+# ---------------------------------------------------------------------------
+
+ElectricalServiceName = Literal[
+    "north_america_split_phase",
+    "north_america_three_phase_208v",
+    "iec_single_phase_230v",
+    "iec_three_phase_400v",
+]
+
+ServicePhaseName = Literal["split_phase", "single_phase", "three_phase_wye"]
+
+ElectricalStandardName = Literal["nec", "iec"]
+
+BusbarRuleName = Literal[
+    "nec120_percent_opposite_ends",
+    "service_rated",
+    "iec_load_side_summation",
+]
+
+
+class ElectricalService(TypedDict):
+    """An explicit electrical service table.
+
+    ``line_to_neutral_v`` and ``standard`` are required; ``phase`` defaults
+    to ``"split_phase"`` and ``busbar_rule`` to ``"service_rated"``.
+    ``line_to_line_v`` is absent for a two-wire single-phase service and
+    present otherwise. Unknown keys are rejected. A named preset string
+    (``ElectricalServiceName``) may be passed in place of this table.
+    """
+
+    line_to_neutral_v: float
+    standard: ElectricalStandardName
+    phase: NotRequired[ServicePhaseName]
+    line_to_line_v: NotRequired[float]
+    busbar_rule: NotRequired[BusbarRuleName]
+    main_breaker_a: NotRequired[int]
+    busbar_rating_a: NotRequired[int]

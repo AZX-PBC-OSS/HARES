@@ -4505,6 +4505,7 @@ mod tests {
                 grid: GridServiceConfig {
                     frequency_hz: 50.0,
                     voltage_pu: 0.96,
+                    ..GridServiceConfig::default()
                 },
                 ..EnvironmentInitOptions::default()
             },

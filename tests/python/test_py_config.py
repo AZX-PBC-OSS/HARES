@@ -18,6 +18,8 @@ from hares import (
     Dwelling,
     DwellingBlueprint,
     DwellingConfig,
+    ElectricalService,
+    ElectricalServiceName,
     GridServiceConfig,
     HealthPolicy,
     ReportSpec,
@@ -462,6 +464,7 @@ class TestGridServiceConfig:
         grid = GridServiceConfig()
         assert grid.frequency_hz == 60.0
         assert grid.voltage_pu == 1.0
+        assert grid.service is None
         assert repr(grid) == "GridServiceConfig(frequency_hz=60, voltage_pu=1)"
 
     def test_accepts_standard_frequencies_and_voltage_band_edges(self):
@@ -484,6 +487,84 @@ class TestGridServiceConfig:
             with pytest.raises(ValueError, match="voltage_pu") as exc:
                 GridServiceConfig(voltage_pu=invalid)
             assert "[0.5, 1.5]" in str(exc.value), "the error states the required band"
+
+    def test_accepts_a_preset_service_name_and_returns_it(self):
+        grid = GridServiceConfig(service="iec_three_phase_400v")
+        assert grid.service == "iec_three_phase_400v"
+        assert repr(grid) == (
+            "GridServiceConfig(frequency_hz=60, voltage_pu=1, "
+            "service='iec_three_phase_400v')"
+        )
+        round_tripped = SimulationConfig.from_toml(
+            SimulationConfig(**required_kwargs(), grid=grid).to_toml()
+        )
+        assert round_tripped.grid.service == "iec_three_phase_400v"
+
+    def test_accepts_an_explicit_service_table_and_returns_it(self):
+        service: ElectricalService = {
+            "phase": "three_phase_wye",
+            "line_to_neutral_v": 240.0,
+            "line_to_line_v": 415.0,
+            "standard": "iec",
+            "busbar_rule": "iec_load_side_summation",
+            "main_breaker_a": 63,
+            "busbar_rating_a": 100,
+        }
+        grid = GridServiceConfig(service=service)
+        assert grid.service == service
+        cfg = SimulationConfig(**required_kwargs(), grid=grid)
+        round_tripped = SimulationConfig.from_toml(cfg.to_toml())
+        assert round_tripped.grid == grid
+        assert round_tripped.grid.service == service
+
+    def test_defaulted_phase_and_rule_are_reported_back(self):
+        """An explicit table may omit ``phase`` and ``busbar_rule``; the
+        getter returns the resolved values."""
+        service: ElectricalService = {
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+        }
+        grid = GridServiceConfig(service=service)
+        assert grid.service == {
+            "phase": "split_phase",
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "service_rated",
+        }
+
+    def test_rejects_an_unknown_preset_service_name(self):
+        with pytest.raises(ValueError, match="european_230v"):
+            GridServiceConfig(service=cast("ElectricalServiceName", "european_230v"))
+
+    def test_rejects_an_unknown_explicit_service_key(self):
+        with pytest.raises(ValueError, match="phase_count"):
+            GridServiceConfig(
+                service=cast(
+                    "ElectricalService",
+                    {"line_to_neutral_v": 230.0, "standard": "iec", "phase_count": 3},
+                )
+            )
+
+    def test_rejects_an_invalid_service(self):
+        """A split-phase service whose line-to-line voltage is outside 1%
+        of twice the line-to-neutral voltage fails at construction."""
+        service: ElectricalService = {
+            "phase": "split_phase",
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 230.0,
+            "standard": "nec",
+        }
+        with pytest.raises(ValueError, match="line_to_line_v"):
+            GridServiceConfig(service=service)
+
+    def test_service_round_trips_through_toml(self):
+        grid = GridServiceConfig(frequency_hz=50.0, service="iec_single_phase_230v")
+        cfg = SimulationConfig(**required_kwargs(), grid=grid)
+        round_tripped = SimulationConfig.from_toml(cfg.to_toml())
+        assert round_tripped.grid == grid
+        assert "service = \"iec_single_phase_230v\"" in cfg.to_toml()
 
     def test_attaches_to_the_config_and_round_trips_through_toml(self):
         grid = GridServiceConfig(frequency_hz=50.0, voltage_pu=0.96)

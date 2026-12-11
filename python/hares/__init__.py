@@ -150,10 +150,14 @@ from ._hares import (
     size_pv_system,
 )
 from ._hares_types import (
+    BusbarRuleName,
     Der1547CategoryName,
     Der1547Overrides,
     Der1547Settings,
     DroopPowerReferenceName,
+    ElectricalService,
+    ElectricalServiceName,
+    ElectricalStandardName,
     GridCodeName,
     HvacCurveBounds,
     HvacCurveRatingPoint,
@@ -163,6 +167,7 @@ from ._hares_types import (
     HvacStageCurveBounds,
     HvacStageCurves,
     HvacStageTable,
+    ServicePhaseName,
     SpeedControlModeName,
 )
 
@@ -186,6 +191,7 @@ __all__ = [
     "BmsScheduleWindow",
     # Build identity
     "BuildInfo",
+    "BusbarRuleName",
     "CalibrationDwelling",
     "CalibrationRun",
     "Catalogue",
@@ -215,6 +221,9 @@ __all__ = [
     "ElectricResistanceWH",
     # Tariffs
     "ElectricTariff",
+    "ElectricalService",
+    "ElectricalServiceName",
+    "ElectricalStandardName",
     # Enums
     "EndUse",
     "EnvelopeComponentLoadsKwh",
@@ -289,6 +298,7 @@ __all__ = [
     "RunResult",
     "ScenarioSpec",
     "Selection",
+    "ServicePhaseName",
     "Signal",
     "SimStatus",
     "SimulationConfig",

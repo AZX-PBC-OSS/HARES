@@ -401,6 +401,7 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
     config.settings.sim_config.grid = GridServiceConfig {
         frequency_hz: 50.0,
         voltage_pu: 0.96,
+        service: Some(hares_input::ElectricalService::iec_three_phase_400v()),
     };
     let original = run(config);
 
@@ -416,6 +417,7 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
         GridServiceConfig {
             frequency_hz: 50.0,
             voltage_pu: 0.96,
+            service: Some(hares_input::ElectricalService::iec_three_phase_400v()),
         },
         "the declared grid service round-trips through replay.toml"
     );

@@ -49,6 +49,7 @@ fn sim_config_on(frequency_hz: f64) -> hares_input::SimulationConfig {
     config.grid = GridServiceConfig {
         frequency_hz,
         voltage_pu: 1.0,
+        ..GridServiceConfig::default()
     };
     config
 }
@@ -60,6 +61,7 @@ fn sim_config_noon_on(frequency_hz: f64) -> hares_input::SimulationConfig {
     config.grid = GridServiceConfig {
         frequency_hz,
         voltage_pu: 1.0,
+        ..GridServiceConfig::default()
     };
     config
 }
