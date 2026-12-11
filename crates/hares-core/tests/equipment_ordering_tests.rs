@@ -23,9 +23,9 @@ use hares_core::Dwelling;
 use hares_core::dwelling::stage_rank;
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_types::{
-    ControlCapabilities, CoreCapabilities, CoreOutput, CoreState, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortDeclaration, PortSlots, Soc, Telemetry,
+    ControlCapabilities, CoreCapabilities, CoreOutput, CoreState, ElectricPower, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry,
 };
 
 fn assert_strictly_before(earlier: ExecutionStage, later: ExecutionStage) {
@@ -248,6 +248,17 @@ fn build_dwelling(tag: &str) -> Dwelling {
     Dwelling::from_toml_config(&path).expect("synthetic TOML must load")
 }
 
+#[cfg(feature = "observe")]
+fn build_coordinated_dwelling(tag: &str) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join(format!("{tag}.toml"));
+    write_minimal_toml(&path);
+    let mut content = fs::read_to_string(&path).expect("read synthetic TOML");
+    content.push_str("\n[simulation.grid]\nsite_export_limit_w = 0.0\n");
+    fs::write(&path, content).expect("write coordinated synthetic TOML");
+    Dwelling::from_toml_config(&path).expect("coordinated synthetic TOML must load")
+}
+
 fn next_equipment_id() -> EquipmentId {
     static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x5000);
     EquipmentId(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
@@ -262,6 +273,7 @@ struct StepOrderSpy {
     core_output: CoreOutput,
     telemetry: Telemetry,
     log: StepOrderLog,
+    electrical_power_w: f64,
 }
 
 impl StepOrderSpy {
@@ -298,7 +310,17 @@ impl StepOrderSpy {
             },
             telemetry: Telemetry::with_capacity(0),
             log,
+            electrical_power_w: 0.0,
         }
+    }
+
+    #[cfg(feature = "observe")]
+    fn with_electrical_power(mut self, power_w: f64) -> Self {
+        self.electrical_power_w = power_w;
+        if power_w != 0.0 {
+            self.descriptor.core_capabilities |= CoreCapabilities::ELECTRIC;
+        }
+        self
     }
 }
 
@@ -339,9 +361,17 @@ impl Equipment for StepOrderSpy {
         &mut self,
         _env: &EnvironmentState,
         _dt: Duration,
-        _ports: &mut PortSlots,
+        ports: &mut PortSlots,
     ) -> Result<(), HaresError> {
         self.log.lock().unwrap().push(self.descriptor.stage);
+        if self.electrical_power_w != 0.0 {
+            ports.accumulate(&PortContribution::Electrical {
+                active_power_w: self.electrical_power_w,
+                reactive_power_var: 0.0,
+            })?;
+            self.core_output.flows.electric_w =
+                Some(ElectricPower::Bidirectional(self.electrical_power_w));
+        }
         Ok(())
     }
 
@@ -362,6 +392,13 @@ impl Equipment for StepOrderSpy {
     }
 
     fn apply_signal(&mut self, _signal: &hares_types::ControlSignal) -> Result<(), HaresError> {
+        Ok(())
+    }
+
+    fn set_site_export_allowances(
+        &mut self,
+        _allowances: hares_equipment::EquipmentSiteExportAllowances,
+    ) -> hares_equipment::Result<()> {
         Ok(())
     }
 }
@@ -529,5 +566,73 @@ fn pv_generation_visible_to_thermal_in_same_step() {
         step_count_with_equipment >= 2,
         "expected observer snapshots with equipment telemetry, got {}",
         step_count_with_equipment,
+    );
+}
+
+/// The coordinated load-first pipeline retains the same per-equipment
+/// observer contract as the legacy pipeline, with thermal ordinary loads in
+/// the thermal capture and storage/sources in the nonthermal capture.
+#[cfg(feature = "observe")]
+#[test]
+fn coordinated_observer_captures_load_storage_and_source_steps() {
+    let log: StepOrderLog = Arc::new(Mutex::new(Vec::new()));
+    let mut dwelling = build_coordinated_dwelling("coordinated-observer");
+    for (name, stage, end_use) in [
+        ("PV", ExecutionStage::Independent, EndUse::PV),
+        ("Battery", ExecutionStage::Electrical, EndUse::BATTERY),
+        ("Furnace", ExecutionStage::Thermal, EndUse::HVAC_HEATING),
+    ] {
+        let power_w = match name {
+            "Battery" => 500.0,
+            "Furnace" => 2000.0,
+            _ => 0.0,
+        };
+        dwelling
+            .add_equipment(Box::new(
+                StepOrderSpy::new(name, stage, Arc::clone(&log), end_use)
+                    .with_electrical_power(power_w),
+            ))
+            .expect("add equipment");
+    }
+    dwelling.enable_observer(4);
+    dwelling.step().expect("coordinated step");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            ExecutionStage::Thermal,
+            ExecutionStage::Electrical,
+            ExecutionStage::Independent
+        ],
+        "ordinary load, storage, then source"
+    );
+    let snapshots = dwelling.drain_observations();
+    let snapshot = snapshots.last().expect("one observed step");
+    let thermal = snapshot
+        .phases
+        .post_thermal_equipment
+        .as_ref()
+        .expect("thermal equipment capture");
+    assert_eq!(thermal.equipment.len(), 1);
+    assert_eq!(thermal.equipment[0].name, "Furnace");
+    let nonthermal = snapshot
+        .phases
+        .post_nonthermal_equipment
+        .as_ref()
+        .expect("nonthermal equipment capture");
+    let names: Vec<&str> = nonthermal
+        .equipment
+        .iter()
+        .map(|observation| observation.name.as_str())
+        .collect();
+    assert_eq!(names, ["Battery", "PV"]);
+    let battery_pre_step = &nonthermal.equipment[0].pre_step_ports;
+    assert_eq!(
+        thermal.ports.electrical_load_w, battery_pre_step.electrical_load_w,
+        "the thermal capture predates storage and sources"
+    );
+    assert_eq!(
+        thermal.ports.electrical_gen_w, battery_pre_step.electrical_gen_w,
+        "the thermal capture predates storage and sources"
     );
 }

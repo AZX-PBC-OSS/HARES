@@ -2225,6 +2225,51 @@ fn ac_battery_site_export_allowance_limits_only_export() {
 }
 
 #[test]
+fn ac_battery_local_net_bounds_discharge_to_the_metred_load() {
+    // The coordinator's ZIP-adjusted local net (1.8 kW) caps the discharge,
+    // not the raw 2 kW port load: the setpoint clamps to 1.8 kW and the raw
+    // load's 200 W ZIP gap stays as import.
+    let config = EquipmentConfig::from_typed(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        base_battery_config(),
+    )
+    .expect("battery config");
+    let env = base_env();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("discharge setpoint");
+    bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        local_net_w: Some(1_800.0),
+        ..Default::default()
+    })
+    .expect("site allowance");
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 2_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("local load");
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert!(
+        (bat.telemetry().get("active_power_kw").expect("active") + 1_800.0).abs() < 1e-6,
+        "the discharge is bounded by the metered local net, got {:?}",
+        bat.telemetry().get("active_power_kw")
+    );
+}
+
+#[test]
 fn ac_battery_site_export_allowance_preserves_local_load_under_frequency() {
     use hares_equipment::{Der1547Category, Der1547Settings};
 
@@ -2300,6 +2345,7 @@ fn hybrid_site_export_allowances_are_ephemeral_and_clear_on_restore() {
         max_ac_export_w: 0.0,
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
+        local_net_w: None,
     })
     .expect("zero site allowances");
     assert_eq!(

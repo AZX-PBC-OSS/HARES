@@ -250,17 +250,28 @@ pub struct EquipmentPowerAttribution {
     pub dc_pv_to_battery_w: f64,
 }
 
-/// Ephemeral per-step export allowances allocated by the site coordinator.
-/// Positive infinity leaves a leg uncapped; zero blocks its export. These
-/// values are runtime scratch and must never enter an equipment checkpoint.
+/// The site coordinator's ephemeral per-step dispatch payload: the export
+/// allowances it allocates to each leg plus the ZIP-adjusted local net the
+/// storage and source devices balance. Positive infinity leaves a leg
+/// uncapped; zero blocks its export. These values are runtime scratch and
+/// must never enter an equipment checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EquipmentSiteExportAllowances {
-    /// AC-coupled battery or V2G export allowance, W.
+    /// AC-source allowance, W. Batteries, V2G and standalone PV apply this to
+    /// their AC export leg; a generator applies it to its remaining total output.
     pub max_ac_export_w: f64,
     /// Hybrid DC-PV export allowance, W.
     pub max_dc_pv_export_w: f64,
     /// Hybrid battery-discharge export allowance, W.
     pub max_batt_discharge_export_w: f64,
+    /// The ZIP-adjusted local net the device balances this step, W
+    /// (`load * z + generation` at the current bus voltage), or `None` to
+    /// read the live port net. The coordinated pipeline supplies it so a
+    /// storage device serves the premise load at its metered scale instead
+    /// of the unscaled port net, keeping the site export exact under a
+    /// non-unity ZIP scale. Before the source phase, the storage value also
+    /// includes prepared standalone PV so self-consumption sees its surplus.
+    pub local_net_w: Option<f64>,
 }
 
 impl Default for EquipmentSiteExportAllowances {
@@ -269,6 +280,7 @@ impl Default for EquipmentSiteExportAllowances {
             max_ac_export_w: f64::INFINITY,
             max_dc_pv_export_w: f64::INFINITY,
             max_batt_discharge_export_w: f64::INFINITY,
+            local_net_w: None,
         }
     }
 }
@@ -755,6 +767,14 @@ pub trait Equipment: Send + Sync {
     /// evaluates the harvest inline.
     fn prepare_site_pv(&mut self, _env: &EnvironmentState, _dt: Duration) -> Result<()> {
         Ok(())
+    }
+
+    /// The deliverable PV availability the coordinated prepare phase cached
+    /// for this step (W, AC-equivalent, positive = producing), or `None` when
+    /// no prepare ran. Read by the pipeline's Phase 1 sum and its Phase 4
+    /// proportional allocation.
+    fn prepared_pv_availability_w(&self) -> Option<f64> {
+        None
     }
 
     /// Apply the site coordinator's export allowances for the next step.

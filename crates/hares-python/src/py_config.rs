@@ -210,6 +210,7 @@ impl PyGridServiceConfig {
             frequency_hz,
             voltage_pu,
             service,
+            site_export_limit_w: None,
         };
         inner
             .validate()

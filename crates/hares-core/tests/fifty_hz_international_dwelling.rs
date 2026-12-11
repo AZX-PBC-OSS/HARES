@@ -146,6 +146,7 @@ destination = "memory"
         frequency_hz: 50.0,
         voltage_pu,
         service: Some(ElectricalService::iec_single_phase_230v()),
+        site_export_limit_w: None,
     };
     config
 }

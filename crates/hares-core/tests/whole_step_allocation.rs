@@ -638,3 +638,65 @@ fn the_whole_step_with_memory_reports_allocates_nothing_in_steady_state() {
         );
     }
 }
+
+/// A hybrid (DC-coupled PV behind the battery's own inverter) plus standalone
+/// PV on a declared site export limit at 900 s steps: the coordinated site
+/// pipeline's allocation fixture, including both PV scratch vectors.
+fn coordinated_hybrid_dwelling(steps: usize) -> Dwelling {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut sim_config = SimulationConfig::from_toml(
+        "start_time = \"2023-06-01T10:00:00-07:00\"\nduration = 3600\ntime_res = 900",
+    )
+    .expect("the sim config parses");
+    sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
+    sim_config.grid.site_export_limit_w = Some(0.0);
+    // A Manual battery idles and seeds no management actor, so the asserted
+    // window isolates the coordinated pipeline's own per-step path from the
+    // BMS decision transitions the SelfConsumption window owns.
+    let overrides = serde_json::json!({
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "dc_pv": {"capacity_w": 8000.0, "tilt_deg": 20.0, "azimuth_deg": 180.0},
+            "inverter_ac_limit_w": 5000.0
+        }
+    });
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(
+            root.join("../../tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"),
+        ),
+        schedule: Some(InputSource::Path(
+            root.join("../../data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("../../data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("../../python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+    })
+    .expect("the coordinated hybrid dwelling builds")
+}
+
+/// The coordinated site pipeline's steady state: after the warm-in fills its
+/// pre-allocated Phase-1 and Phase-4 scratch, a hybrid dwelling on a site
+/// export limit steps without allocating.
+#[test]
+fn the_coordinated_site_step_allocates_nothing_in_steady_state() {
+    let mut dwelling = coordinated_hybrid_dwelling(320);
+    let mut step_result = StepResult::default();
+
+    // The warm-in runs past the fixture's one-time first-cooling telemetry
+    // registration (an absolute-step event, not a per-step cost).
+    step_n(&mut dwelling, &mut step_result, 200, "coordinated warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "coordinated asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the coordinated site step allocated {} times over the 96 steps after \
+         the warm-in: the Phase-1 and Phase-4 scratch must be pre-allocated \
+         and the per-step paths allocation-free",
+        after - before,
+    );
+}

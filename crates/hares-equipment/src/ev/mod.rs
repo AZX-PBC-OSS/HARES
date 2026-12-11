@@ -17,7 +17,10 @@ use hares_types::{
 
 use crate::battery::ocv::{OcvTable, UNegTable};
 use crate::config::constructor_equipment_id;
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, load_versioned,
+    try_save_versioned,
+};
 
 pub mod catalog;
 mod charging_curve;
@@ -99,6 +102,16 @@ pub struct Ev {
     v2g_enabled: bool,
     v2g_soc_reserve: f64,
     v2g_max_discharge_w: f64,
+    /// The site coordinator's ephemeral AC export budget for this step (W,
+    /// positive; `+inf` when uncapped). Composed with the leg ratings by
+    /// `min` without mutating them. Ephemeral runtime scratch, never
+    /// checkpointed.
+    site_export_allowance_w: f64,
+    /// The site coordinator's ZIP-adjusted local net for this step (W), or
+    /// `None` to read the live port net. See
+    /// [`EquipmentSiteExportAllowances::local_net_w`]. Ephemeral runtime
+    /// scratch, never checkpointed.
+    local_net_w: Option<f64>,
     discharge_respects_deadline: bool,
     /// The export inverter's grid-code controller, `Some` when the config
     /// carries a `der_1547` block. Its state rides the checkpoint. The
@@ -399,6 +412,8 @@ impl Ev {
             v2g_enabled: false,
             v2g_soc_reserve: DEFAULT_V2G_SOC_RESERVE,
             v2g_max_discharge_w: DEFAULT_V2G_MAX_DISCHARGE_W,
+            site_export_allowance_w: f64::INFINITY,
+            local_net_w: None,
             discharge_respects_deadline: true,
             der1547: None,
             der1547_step_outcome: None,
@@ -601,6 +616,10 @@ impl Ev {
         // The discharge ceiling's rated value for publication before the
         // first step (recomputed live each step).
         self.discharge_ceiling_w = self.rated_discharge_ceiling_w();
+        // Re-initialization drops any coordinated-site scratch from a prior
+        // step; it is per-step runtime state, never config.
+        self.site_export_allowance_w = f64::INFINITY;
+        self.local_net_w = None;
         self.q_setpoint_var = None;
 
         self.connection_state = match c.initial_connection_state.as_deref() {
@@ -1225,6 +1244,7 @@ impl Ev {
         leg: DischargeLeg,
         dt: Duration,
         heater_desired_dc_w: f64,
+        local_load_w: f64,
     ) -> (f64, f64) {
         let effective_floor = self.effective_discharge_floor(leg);
         if self.soc <= effective_floor {
@@ -1235,7 +1255,8 @@ impl Ev {
         let max_discharge_w = match leg {
             DischargeLeg::V2G => self.v2g_max_discharge_w,
             DischargeLeg::V2L => self.v2l_max_discharge_w,
-        };
+        }
+        .min(self.total_discharge_allowance_w(local_load_w));
         let dt_s = dt.as_secs_f64().max(MIN_TIMESTEP_HOURS * 3600.0);
         let eta = self.charging_efficiency.max(0.01);
         // Budget the cap in the DC domain the pack actually draws from: the
@@ -1297,9 +1318,18 @@ impl Ev {
     /// allocation: the ceiling is the dispatch vote's bound, and the
     /// heater's priority share is the step's to spend). Zero at or below
     /// the floor.
-    fn leg_discharge_ceiling_w(&self, leg: DischargeLeg, dt_s: f64) -> f64 {
+    fn total_discharge_allowance_w(&self, local_load_w: f64) -> f64 {
+        // The site allowance governs only grid export. Already-committed
+        // household load may be served even under strict zero-export.
+        local_load_w.max(0.0) + self.site_export_allowance_w
+    }
+
+    fn leg_discharge_ceiling_w(&self, leg: DischargeLeg, dt_s: f64, local_load_w: f64) -> f64 {
         let (available_dc_w, eta) = self.discharge_headroom(leg, dt_s);
-        self.leg_rating_w(leg).min(available_dc_w * eta).max(0.0)
+        self.leg_rating_w(leg)
+            .min(available_dc_w * eta)
+            .min(self.total_discharge_allowance_w(local_load_w))
+            .max(0.0)
     }
 
     /// One discharge leg's AC export budget for the step, before the
@@ -1316,6 +1346,7 @@ impl Ev {
         leg: DischargeLeg,
         dt: Duration,
         heater_desired_dc_w: f64,
+        local_load_w: f64,
     ) -> f64 {
         let dt_s = dt.as_secs_f64().max(MIN_TIMESTEP_HOURS * 3600.0);
         let (available_dc_w, eta) = self.discharge_headroom(leg, dt_s);
@@ -1324,7 +1355,10 @@ impl Ev {
         } else {
             available_dc_w
         };
-        self.leg_rating_w(leg).min(headroom_dc_w * eta).max(0.0)
+        self.leg_rating_w(leg)
+            .min(headroom_dc_w * eta)
+            .min(self.total_discharge_allowance_w(local_load_w))
+            .max(0.0)
     }
 
     /// The pack's live AC discharge ceiling [W]: the tighter of the
@@ -1332,17 +1366,19 @@ impl Ev {
     /// either leg a vote might resolve to). Zero when neither leg is
     /// enabled - the pack has no discharge capability, and a dispatch
     /// vote sized on the charge rating would overstate it.
-    fn live_discharge_ceiling_w(&self, dt: Duration) -> f64 {
+    fn live_discharge_ceiling_w(&self, dt: Duration, local_load_w: f64) -> f64 {
         let dt_s = dt.as_secs_f64().max(MIN_TIMESTEP_HOURS * 3600.0);
         let mut ceiling = f64::INFINITY;
         let mut any_leg = false;
         if self.v2g_enabled {
             any_leg = true;
-            ceiling = ceiling.min(self.leg_discharge_ceiling_w(DischargeLeg::V2G, dt_s));
+            ceiling =
+                ceiling.min(self.leg_discharge_ceiling_w(DischargeLeg::V2G, dt_s, local_load_w));
         }
         if self.v2l_enabled {
             any_leg = true;
-            ceiling = ceiling.min(self.leg_discharge_ceiling_w(DischargeLeg::V2L, dt_s));
+            ceiling =
+                ceiling.min(self.leg_discharge_ceiling_w(DischargeLeg::V2L, dt_s, local_load_w));
         }
         if any_leg { ceiling.max(0.0) } else { 0.0 }
     }
@@ -1824,12 +1860,13 @@ impl Ev {
         &mut self,
         env: &EnvironmentState,
         dt: Duration,
+        local_load_w: f64,
     ) -> crate::Result<ChargeStepPower> {
         // The live discharge ceiling, recomputed for publication (the
         // driver actor's dispatch votes read it). Published every step,
         // whatever the commanded leg: a vote is cast before the leg
         // resolves.
-        self.discharge_ceiling_w = self.live_discharge_ceiling_w(dt);
+        self.discharge_ceiling_w = self.live_discharge_ceiling_w(dt, local_load_w);
         // The step-outcome capture is per step: the steps that do not
         // step the layer publish the run state instead.
         self.der1547_step_outcome = None;
@@ -1887,7 +1924,7 @@ impl Ev {
 
         if let Some(leg) = discharge_leg {
             let (mut export_ac_w, heater_dc_w) =
-                self.compute_discharge(leg, dt, heater_desired_dc_w);
+                self.compute_discharge(leg, dt, heater_desired_dc_w, local_load_w);
 
             // The configured grid-code layer (grid-connected export
             // surface): the abnormal-condition trip tables, the
@@ -1913,7 +1950,8 @@ impl Ev {
             // bind the droop below the export the model is delivering.
             // The stationary battery's availability input carries the
             // same deliverable-bound composition.
-            let export_budget_w = self.leg_discharge_budget_w(leg, dt, heater_desired_dc_w);
+            let export_budget_w =
+                self.leg_discharge_budget_w(leg, dt, heater_desired_dc_w, local_load_w);
             let droop_availability_w = export_budget_w * self.dr_power_fraction();
             // A storage profile's frequency response may drive the export
             // leg into absorption (the AS/NZS stage-two charge ramp): the
@@ -2298,6 +2336,28 @@ impl Equipment for Ev {
         out.append(&mut self.warnings);
     }
 
+    fn set_site_export_allowances(
+        &mut self,
+        allowances: EquipmentSiteExportAllowances,
+    ) -> crate::Result<()> {
+        let budget_w = allowances.max_ac_export_w;
+        if budget_w.is_nan() || budget_w < 0.0 {
+            return Err(HaresError::Control(format!(
+                "EV site export allowance must be non-negative or +inf, got {budget_w}"
+            )));
+        }
+        if let Some(local_net_w) = allowances.local_net_w
+            && !local_net_w.is_finite()
+        {
+            return Err(HaresError::Control(format!(
+                "EV site local net must be finite, got {local_net_w}"
+            )));
+        }
+        self.site_export_allowance_w = budget_w;
+        self.local_net_w = allowances.local_net_w;
+        Ok(())
+    }
+
     fn island_source_available(&self) -> bool {
         // An EV plugged in at home and actually delivering V2L/V2G export is
         // a source that can hold the home bus energized during a utility
@@ -2343,7 +2403,10 @@ impl Equipment for Ev {
         // The usable capacity moves with the pack temperature every step
         // (the reversible derate) and with SOH at day boundaries.
         self.refresh_usable_capacity();
-        let mut power = self.run_charging_physics(env, dt)?;
+        let local_net_w = self
+            .local_net_w
+            .unwrap_or_else(|| ports.electrical.net_active_w());
+        let mut power = self.run_charging_physics(env, dt, local_net_w)?;
 
         // Grid outage (de-energized home bus): the EVSE has no supply, so
         // charging and battery preconditioning stop — gated at the control
@@ -2365,21 +2428,20 @@ impl Equipment for Ev {
         // While the utility is out and the bus is energized (an island a
         // battery, a generator or this EV's own discharge holds), there is
         // no grid to import from: every watt of charge must come from
-        // on-site generation surplus already on the bus. The clamp reads
-        // the Stage-1 accumulated net exactly as the stationary Battery's
-        // clamp does (negative = surplus) and caps the charge leg at it, so
-        // the SOC credit below never exceeds the energy the island's
-        // sources delivered. An 11.5 kW EVSE on a 5 kW island charges at
-        // the surplus, not at the rating with the deficit booked as
-        // unserved. Away charging is off-site and unaffected; a dead bus is
-        // handled by the gate above; the discharge leg carries no charge
-        // leg, so it passes through untouched.
+        // on-site generation surplus. The clamp reads the same local net as
+        // dispatch (negative = surplus), including PV the coordinated
+        // pipeline has prepared but not yet committed to the ports. The
+        // legacy fallback is the live port net. An 11.5 kW EVSE on a 5 kW
+        // island charges at the surplus, not at the rating with the deficit
+        // booked as unserved. Away charging is off-site and unaffected; a
+        // dead bus is handled by the gate above; the discharge leg carries
+        // no charge leg, so it passes through untouched.
         if self.connection_state == EvConnectionState::HomePluggedIn
             && power.charge_leg_ac_w > 0.0
             && env.grid.grid_outage()
             && env.grid.bus_energized()
         {
-            let visible_surplus_w = (-ports.electrical.net_active_w()).max(0.0);
+            let visible_surplus_w = (-local_net_w).max(0.0);
             power.charge_leg_ac_w = power.charge_leg_ac_w.min(visible_surplus_w);
         }
 
@@ -2808,6 +2870,10 @@ impl Equipment for Ev {
                 performance: CorePerformance::default(),
             }
         };
+        // A restore lands on a fresh step boundary; any coordinated-site
+        // scratch is per-step runtime state and must not survive it.
+        self.site_export_allowance_w = f64::INFINITY;
+        self.local_net_w = None;
         Ok(())
     }
 

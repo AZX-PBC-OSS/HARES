@@ -718,6 +718,17 @@ impl Battery {
         (actual_ac_power_w, ohmic_loss_w, terminal_v, current_a)
     }
 
+    /// The local net this step's dispatch balances: the coordinator's
+    /// ZIP-adjusted net when the ephemeral payload supplies it, else the
+    /// live port net (the legacy path). The coordinator's value keeps the
+    /// storage's local service at the premise's metered load scale instead
+    /// of the unscaled port accumulation.
+    fn effective_local_net_w(&self, ports: &PortSlots) -> f64 {
+        self.site_export_allowances
+            .local_net_w
+            .unwrap_or_else(|| ports.electrical.net_active_w())
+    }
+
     /// Determine the target charge/discharge power based on control state and
     /// Stage 1 accumulated electrical power.
     ///
@@ -1457,7 +1468,7 @@ impl Battery {
     ) -> std::result::Result<(), HaresError> {
         let dt_s = dt.as_secs_f64();
         let dt_hours = dt_s / SECONDS_PER_HOUR;
-        let net_load_w = ports.electrical.net_active_w();
+        let net_load_w = self.effective_local_net_w(ports);
         let bus_dead = !env.grid.bus_energized();
         let period_idle = env.unavailable_periods.zeroes_battery();
         let grid_outage = env.grid.grid_outage();
@@ -1575,9 +1586,9 @@ impl Battery {
             max_discharge_w: discharge_ac_limit / self.discharge_efficiency,
         };
 
-        // Site/DER/operator allowances. The coordinated pipeline owns the
-        // site budget (a later integration); this step runs uncapped except by
-        // the outage and grid-export-rule gates.
+        // Site/DER/operator allowances. The coordinated pipeline supplies the
+        // ephemeral site budgets; direct steps default to uncapped. The outage
+        // and grid-export-rule gates apply in either case.
         let grid_export_allowed = !grid_outage && self.grid_connected;
         let grid_charge_allowed = !grid_outage && self.grid_connected;
         let export_cap = if grid_export_allowed {
@@ -2289,6 +2300,13 @@ impl Equipment for Battery {
         Ok(())
     }
 
+    fn prepared_pv_availability_w(&self) -> Option<f64> {
+        // The pipeline reserves AC-equivalent availability, so the prepared
+        // DC harvest converts at the shared inverter's efficiency.
+        self.prepared_harvest_w
+            .map(|dc_w| dc_w * self.inverter_efficiency)
+    }
+
     fn set_site_export_allowances(
         &mut self,
         allowances: EquipmentSiteExportAllowances,
@@ -2306,6 +2324,13 @@ impl Equipment for Battery {
                     "battery site export allowance {name} must be non-negative or +inf, got {value}"
                 )));
             }
+        }
+        if let Some(local_net_w) = allowances.local_net_w
+            && !local_net_w.is_finite()
+        {
+            return Err(HaresError::Control(format!(
+                "battery site local net must be finite, got {local_net_w}"
+            )));
         }
         self.site_export_allowances = allowances;
         Ok(())
@@ -2390,7 +2415,7 @@ impl Equipment for Battery {
         }
 
         // -- Read Stage 1 accumulated electrical power --
-        let net_load_w = ports.electrical.net_active_w();
+        let net_load_w = self.effective_local_net_w(ports);
 
         // Grid outage with a de-energized bus: the battery can neither charge
         // (nothing on the bus to charge from) nor dispatch (nothing to
@@ -2572,16 +2597,14 @@ impl Equipment for Battery {
         // -- Islanded charge clamp: no phantom grid import during an outage --
         // While the utility is out and the bus is energized (islanded), there
         // is no grid to import from: every watt of charge must come from
-        // on-site generation surplus already on the bus. PV and the generator
-        // run in the Independent stage before the battery, so the Stage-1
-        // accumulated `net_load_w < 0` is exactly the visible surplus. Cap
-        // any charging target at that surplus: an explicit PowerSetpoint
-        // charge command beyond it is curtailed; self-consumption is
-        // unaffected (it already charges only from surplus). Discharge is
-        // NEVER clamped here: thermal-stage loads step after the battery, so
-        // a discharge clamp would strand them. The dwelling-level island
-        // accounting (island_unserved_w / island_excess_w) captures any
-        // residual imbalance instead. See docs/outage-behavior.md.
+        // on-site generation surplus. The legacy path reads the live port
+        // net; the coordinated path's supplied net also includes prepared PV
+        // not yet committed to the ports. Cap any charging target at that
+        // surplus: an explicit PowerSetpoint charge command beyond it is
+        // curtailed; self-consumption already charges only from surplus.
+        // Discharge is not clamped here. The dwelling-level island accounting
+        // (island_unserved_w / island_excess_w) captures any residual
+        // imbalance instead. See docs/outage-behavior.md.
         if env.grid.grid_outage() && !bus_dead && target_power_w > 0.0 {
             target_power_w = target_power_w.min((-net_load_w).max(0.0));
         }

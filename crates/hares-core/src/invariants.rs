@@ -542,6 +542,53 @@ impl InvariantChecker {
         Ok(())
     }
 
+    /// Verifies that the coordinated site pipeline's equipment steps follow
+    /// the monotonic phase order `OrdinaryLoads <= Storage <= Sources`.
+    ///
+    /// The phase tags are recorded at the step sites and read here. The
+    /// pipeline is code-ordered today, but the runtime check keeps a future
+    /// refactor from silently moving a storage device ahead of the loads it
+    /// must see (which would reintroduce charge-while-import) or a source
+    /// ahead of the storage that reserves its export budget.
+    pub fn check_site_execution_order(&self, phases: &[u8]) -> Result<(), HaresError> {
+        for window in phases.windows(2) {
+            if window[0] > window[1] {
+                return Err(HaresError::InvariantViolation {
+                    check_name: "site_execution_order".to_string(),
+                    value: window[0] as f64,
+                    tolerance: window[1] as f64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies the site's net export stays within the declared
+    /// `site_export_limit_w`.
+    ///
+    /// `net_active_w` is the solver's net grid flow (positive = import), so
+    /// an export of magnitude `m` appears as `-m`. The tolerance scales with
+    /// the magnitudes involved so a limit of `0.0` still admits only
+    /// floating-point round-off, never a real export. Fails closed with
+    /// `HaresError::InvariantViolation { check_name: "site_export_limit" }`.
+    pub fn check_site_export_limit(
+        &self,
+        net_active_w: f64,
+        load_w: f64,
+        gen_w: f64,
+        limit_w: f64,
+    ) -> Result<(), HaresError> {
+        let tol_w = 32.0 * f64::EPSILON * 1.0_f64.max(load_w.abs() + gen_w.abs() + limit_w);
+        if -net_active_w - limit_w > tol_w {
+            return Err(HaresError::InvariantViolation {
+                check_name: "site_export_limit".to_string(),
+                value: -net_active_w,
+                tolerance: limit_w + tol_w,
+            });
+        }
+        Ok(())
+    }
+
     /// Screens key float values for NaN before any residual computation.
     ///
     /// NaN propagation is a silent correctness hazard: `NaN >= tolerance`
@@ -1889,5 +1936,74 @@ mod tests {
             result.is_ok(),
             "no Basement Lighting equipment should pass regardless of foundation"
         );
+    }
+
+    // -- site export limit ------------------------------------------------
+
+    #[test]
+    fn site_export_limit_passes_within_the_limit() {
+        // 3000 W load, 1000 W generation, net import 2000 W against a 500 W
+        // export limit: no export, so the check passes.
+        assert!(
+            checker()
+                .check_site_export_limit(2000.0, 3000.0, -1000.0, 500.0)
+                .is_ok()
+        );
+        // Exactly at the limit is allowed.
+        assert!(
+            checker()
+                .check_site_export_limit(-500.0, 0.0, 500.0, 500.0)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn site_export_limit_fails_when_export_exceeds_the_limit() {
+        let err = checker()
+            .check_site_export_limit(-501.0, 0.0, 501.0, 500.0)
+            .expect_err("an over-limit export must fail closed");
+        assert!(matches!(
+            &err,
+            HaresError::InvariantViolation { check_name, .. } if check_name == "site_export_limit"
+        ));
+    }
+
+    #[test]
+    fn site_export_limit_admits_only_round_off_at_zero() {
+        assert!(
+            checker()
+                .check_site_export_limit(-1e-15, 0.0, 1e-15, 0.0)
+                .is_ok(),
+            "floating-point round-off at strict zero-export is admitted"
+        );
+        assert!(
+            checker()
+                .check_site_export_limit(-1.0, 0.0, 1.0, 0.0)
+                .is_err(),
+            "a real watt of export at strict zero-export must fail"
+        );
+    }
+
+    // -- site execution order ---------------------------------------------
+
+    #[test]
+    fn site_execution_order_passes_monotonic_phases() {
+        assert!(
+            checker()
+                .check_site_execution_order(&[0, 0, 1, 2, 2])
+                .is_ok()
+        );
+        assert!(checker().check_site_execution_order(&[]).is_ok());
+    }
+
+    #[test]
+    fn site_execution_order_fails_on_a_regressed_phase() {
+        let err = checker()
+            .check_site_execution_order(&[0, 2, 1])
+            .expect_err("a source stepped before storage must fail");
+        assert!(matches!(
+            &err,
+            HaresError::InvariantViolation { check_name, .. } if check_name == "site_execution_order"
+        ));
     }
 }

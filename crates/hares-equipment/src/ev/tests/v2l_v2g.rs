@@ -820,3 +820,135 @@ fn load_state_recomputes_degraded_capacity_from_rated_and_soh() {
          restored 25 °C pack temperature)"
     );
 }
+
+/// A site export ceiling limits only the grid-exported portion of V2G.
+/// Discharge that serves already-committed household load remains available
+/// even under strict zero-export.
+#[test]
+fn zero_site_export_allowance_preserves_v2g_discharge_to_local_load() {
+    let mut raw = base_raw();
+    raw.insert(KEY_V2G_ENABLED.to_string(), true.into());
+    raw.insert(KEY_V2G_SOC_RESERVE.to_string(), 0.2.into());
+    raw.insert(KEY_V2G_MAX_DISCHARGE_W.to_string(), 5000.0.into());
+    raw.insert(KEY_INITIAL_SOC.to_string(), 0.8.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).expect("init");
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("V2G negative setpoint");
+    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        ..Default::default()
+    })
+    .expect("zero site allowance");
+
+    let mut ports = PortSlots::default();
+    ports.electrical.load_power_w = 2000.0;
+    ev.step(&env, Duration::minutes(15), &mut ports)
+        .expect("capped step");
+
+    assert_eq!(
+        ports.electrical.net_active_w(),
+        0.0,
+        "the EV should serve the whole 2 kW local load without exporting"
+    );
+}
+
+/// The coordinator's ZIP-adjusted local net bounds the V2G discharge to the
+/// metered load: with a zero site allowance the pack serves the supplied
+/// local net (1.8 kW), not the raw 2 kW port load, so the residual import
+/// is exactly the ZIP gap.
+#[test]
+fn local_net_bounds_v2g_discharge_to_the_metred_load() {
+    let mut raw = base_raw();
+    raw.insert(KEY_V2G_ENABLED.to_string(), true.into());
+    raw.insert(KEY_V2G_SOC_RESERVE.to_string(), 0.2.into());
+    raw.insert(KEY_V2G_MAX_DISCHARGE_W.to_string(), 5000.0.into());
+    raw.insert(KEY_INITIAL_SOC.to_string(), 0.8.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).expect("init");
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("V2G negative setpoint");
+    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        local_net_w: Some(1800.0),
+        ..Default::default()
+    })
+    .expect("zero site allowance");
+
+    let mut ports = PortSlots::default();
+    ports.electrical.load_power_w = 2000.0;
+    ev.step(&env, Duration::minutes(15), &mut ports)
+        .expect("capped step");
+
+    assert!(
+        (ports.electrical.net_active_w() - 200.0).abs() < 1e-6,
+        "the discharge is bounded by the 1.8 kW local net, leaving the raw \
+         2 kW load's 200 W ZIP gap as import: {}",
+        ports.electrical.net_active_w()
+    );
+}
+
+/// The coordinated site pipeline's export allowance caps a V2G discharge:
+/// with a zero allowance the pack must not export even under a full
+/// discharge setpoint, while the persistent leg rating stays untouched.
+#[test]
+fn site_export_allowance_caps_v2g_export() {
+    let mut raw = base_raw();
+    raw.insert(KEY_V2G_ENABLED.to_string(), true.into());
+    raw.insert(KEY_V2G_SOC_RESERVE.to_string(), 0.2.into());
+    raw.insert(KEY_V2G_MAX_DISCHARGE_W.to_string(), 5000.0.into());
+    raw.insert(KEY_INITIAL_SOC.to_string(), 0.8.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = sample_env();
+    ev.init(&config, &env).expect("init");
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("V2G negative setpoint");
+
+    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        ..Default::default()
+    })
+    .expect("zero site allowance");
+
+    let mut capped = PortSlots::default();
+    ev.step(&env, Duration::minutes(15), &mut capped)
+        .expect("capped step");
+    assert_eq!(
+        capped.electrical.net_active_w(),
+        0.0,
+        "a zero site allowance must block V2G export"
+    );
+
+    // Restoring the default allowance leaves the next step uncapped, so it
+    // exports again under the persistent leg rating.
+    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances::default())
+        .expect("uncapped allowance");
+    let mut resumed = PortSlots::default();
+    ev.step(&env, Duration::minutes(15), &mut resumed)
+        .expect("resumed step");
+    assert!(
+        resumed.electrical.net_active_w() < -1000.0,
+        "the uncapped leg must export under the persistent rating: {}",
+        resumed.electrical.net_active_w()
+    );
+}

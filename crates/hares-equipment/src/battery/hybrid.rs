@@ -720,6 +720,33 @@ mod tests {
     }
 
     #[test]
+    fn site_limit_absorbs_surplus_before_curtailing_solar() {
+        for (h_dc_w, expect_curtailment) in [(8_000.0, false), (13_000.0, false), (18_000.0, true)]
+        {
+            let mut allow = allowances();
+            allow.pv_export_w = 10_000.0;
+            allow.battery_export_w = 0.0;
+            let plan = plan_step(
+                h_dc_w,
+                0.0,
+                20_000.0,
+                eff(),
+                cap(5_000.0, 5_000.0),
+                BatteryIntent::SelfConsumption { solar_only: false },
+                allow,
+                false,
+            );
+            assert!((plan.cell_net_w - 5_000.0).abs() < 1e-9);
+            let remaining_dc_w = h_dc_w - 5_000.0 / eff().dc_dc;
+            let expected_export_w = (remaining_dc_w * eff().inverter).min(10_000.0);
+            assert!((plan.pv_export_dc_w * eff().inverter - expected_export_w).abs() < 1e-9);
+            assert_eq!(plan.site_curtail_dc_w > 0.0, expect_curtailment);
+            assert_eq!(plan.pack_export_dc_w, 0.0);
+            assert_conserved(&plan);
+        }
+    }
+
+    #[test]
     fn offline_step_extracts_no_dc_and_books_it_to_curtailment() {
         let plan = plan_step(
             8_000.0,

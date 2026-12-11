@@ -63,7 +63,8 @@ use hares_envelope::{
 };
 use hares_equipment::{
     ActorSeed, BatteryLutType, ConfigPayload, Equipment, EquipmentConfig, EquipmentRegistry,
-    OcvTable, RegularGridInterpolator, SetpointReconciliation, UNegTable,
+    EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator, SetpointReconciliation,
+    UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
@@ -1538,6 +1539,15 @@ pub struct Dwelling {
     ///   `&mut Dwelling`, so no nested step can observe the buffer
     ///   half-filled.
     stepped_stage_ranks: Vec<u8>,
+    /// The coordinated site pipeline's per-step scratch: the roster indices
+    /// and prepared AC availabilities of the standalone PV sources for the
+    /// step's proportional export allocation, and the site phase tag per
+    /// equipment step for the monotonic ordering check. Cleared and refilled
+    /// each coordinated step; never checkpointed and never read on the legacy
+    /// path.
+    site_pv_indices: Vec<usize>,
+    site_pv_availabilities_w: Vec<f64>,
+    site_execution_phases: Vec<u8>,
     /// Per-equipment HPXML setpoint reconciliation records, keyed by instance name.
     /// Populated during `from_config()` / `from_preparsed()` from the typed configs
     /// attached to each `EquipmentSpec`.
@@ -3322,6 +3332,9 @@ fn assemble_from_blueprint_with_seed(
         #[cfg(debug_assertions)]
         executed_actors_scratch: std::collections::HashSet::new(),
         stepped_stage_ranks: Vec::new(),
+        site_pv_indices: Vec::new(),
+        site_pv_availabilities_w: Vec::new(),
+        site_execution_phases: Vec::new(),
         setpoints_reconciled_by_equipment,
         roof_info,
         wall_azimuths,

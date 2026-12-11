@@ -150,6 +150,10 @@ macro_rules! delegate_equipment {
                 self.$inner.prepare_site_pv(env, dt)
             }
 
+            fn prepared_pv_availability_w(&self) -> Option<f64> {
+                self.$inner.prepared_pv_availability_w()
+            }
+
             fn set_site_export_allowances(
                 &mut self,
                 allowances: $crate::EquipmentSiteExportAllowances,

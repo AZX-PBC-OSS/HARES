@@ -48,7 +48,10 @@ use hares_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, load_versioned,
+    try_save_versioned,
+};
 
 use crate::config::constructor_equipment_id;
 use crate::der1547::{Der1547Controller, Der1547State, trip_reason};
@@ -201,6 +204,17 @@ impl InverterMinPfCache {
     }
 }
 
+/// The AC-side delivery plan from one harvest: the output after hardware
+/// conversion, operator curtailment, and the operator/device/site ceilings,
+/// before the IEEE 1547 layer and port commit. Produced by
+/// [`PV::plan_ac_from_harvest`].
+struct PvAcPlan {
+    ac_w: f64,
+    hw_clipping_w: f64,
+    curtailment_w: f64,
+    part_load_inverter_dark: bool,
+}
+
 pub struct PV {
     descriptor: EquipmentDescriptor,
     ports: Vec<PortDeclaration>,
@@ -272,6 +286,16 @@ pub struct PV {
     /// Warnings raised since the last drain (init-time LUT and loss checks).
     warnings: Vec<Warning>,
     telemetry_caches: PvTelemetryCaches,
+    /// The coordinated site pipeline's prepared AC availability for this step
+    /// (W, positive = producing): the deliverable output after hardware
+    /// conversion, operator curtailment, and the device limits, before the
+    /// IEEE 1547 layer and the site budget. `None` outside the coordinated
+    /// prepare phase. Ephemeral runtime scratch, never checkpointed.
+    prepared_site_pv_ac_w: Option<f64>,
+    /// The site coordinator's ephemeral AC export budget for this step (W,
+    /// positive; `+inf` when uncapped). Composed with the device limits by
+    /// `min` without mutating them. Never checkpointed.
+    site_export_budget_w: f64,
 }
 
 /// Slot caches for the PV per-step telemetry writes, so a steady-state step
@@ -385,11 +409,89 @@ impl PV {
             init_error,
             warnings: Vec::new(),
             telemetry_caches: PvTelemetryCaches::default(),
+            prepared_site_pv_ac_w: None,
+            site_export_budget_w: f64::INFINITY,
         }
     }
 
     fn total_dc_capacity(&self) -> f64 {
         self.harvest.total_dc_capacity()
+    }
+
+    /// The AC-side delivery plan from the current harvest output: the legacy
+    /// scalar sum (or the part-load model), hardware conversion, operator
+    /// curtailment, and the operator/device/site export ceilings. Pure over
+    /// the current harvest and config, so the coordinated prepare phase can
+    /// read the deliverable availability without committing ports or
+    /// stepping the IEEE 1547 layer.
+    fn plan_ac_from_harvest(&self, total_dc_power_w: f64) -> PvAcPlan {
+        // The legacy scalar path sums each array's `(dc_i * efficiency).max(0.0)`
+        // over the scratch slice in array order, bit-for-bit identical to the
+        // pre-extraction accumulation.
+        let scalar_ac_w: f64 = self
+            .harvest
+            .per_array_dc_w()
+            .iter()
+            .map(|dc| (dc * self.inverter_efficiency).max(0.0))
+            .sum();
+        // Hardware AC conversion. The part-load model converts the aggregate
+        // DC once and reports the energy clipped at its AC rating; the scalar
+        // path (an export cap without a model) clips per the inverter
+        // capacity. The legacy path pre-clips nothing here: its clipping is
+        // booked by `apply_inverter_limits` later, exactly as before, so the
+        // no-active-model arithmetic stays bit-for-bit.
+        let active_electrical = self.inverter_model.is_some() || self.export_limit_w.is_some();
+        let (mut ac_w, hw_clipping_w) = if let Some(model) = &self.inverter_model {
+            model.ac_from_dc(total_dc_power_w)
+        } else if active_electrical {
+            let inv_cap = self
+                .inverter_capacity_w
+                .unwrap_or_else(|| self.total_dc_capacity());
+            let hw_ac_w = scalar_ac_w.min(inv_cap);
+            (hw_ac_w, (scalar_ac_w - hw_ac_w).max(0.0))
+        } else {
+            (scalar_ac_w, 0.0)
+        };
+        // A part-load curve produces zero here only at or below its
+        // self-consumption onset. The night-tare clamp suppresses reactive
+        // delivery as well as active generation.
+        let part_load_inverter_dark = self.inverter_model.is_some() && ac_w == 0.0;
+        if self.curtailment_fraction > 0.0 {
+            ac_w *= 1.0 - self.curtailment_fraction;
+        }
+        let unclipped_ac_w = ac_w;
+        let limit_w = match (self.power_limit_w, self.export_limit_w) {
+            (Some(power), Some(export)) => Some(power.max(0.0).min(export)),
+            (Some(power), None) => Some(power.max(0.0)),
+            (None, Some(export)) => Some(export),
+            (None, None) => None,
+        };
+        if let Some(limit_w) = limit_w {
+            ac_w = ac_w.min(limit_w);
+        }
+        // The coordinated site budget composes ephemerally by `min` without
+        // mutating the persistent device limits; uncapped (`+inf`) leaves the
+        // legacy arithmetic untouched.
+        if self.site_export_budget_w < ac_w {
+            ac_w = self.site_export_budget_w.max(0.0);
+        }
+        PvAcPlan {
+            ac_w,
+            hw_clipping_w,
+            curtailment_w: (unclipped_ac_w - ac_w).max(0.0),
+            part_load_inverter_dark,
+        }
+    }
+
+    /// The deliverable AC availability the coordinated site pipeline reserves
+    /// this step (W, positive = producing): the plan's AC output, zero on a
+    /// de-energized bus (no MPPT load, no export).
+    fn site_availability_ac_w(&self, env: &EnvironmentState) -> f64 {
+        if !env.grid.bus_energized() {
+            return 0.0;
+        }
+        self.plan_ac_from_harvest(self.harvest.output().total_dc_power_w)
+            .ac_w
     }
 
     /// The DC power that produces a given AC delivery through the active
@@ -678,6 +780,10 @@ impl PV {
             self.telemetry.unregister(tk::REAR_IRRADIANCE_W_M2);
         }
         self.core_output = CoreOutput::default();
+        // Re-initialization drops any coordinated-site scratch from a prior
+        // step; the values are per-step runtime state, never config.
+        self.prepared_site_pv_ac_w = None;
+        self.site_export_budget_w = f64::INFINITY;
         Ok(())
     }
 }
@@ -705,6 +811,37 @@ impl Equipment for PV {
 
     fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
         self.harvest.roof_attachments().to_vec()
+    }
+
+    fn prepare_site_pv(&mut self, env: &EnvironmentState, _dt: Duration) -> crate::Result<()> {
+        // Idempotent within a step: the pipeline's Phase 1 may run before the
+        // equipment's own Phase 4 step, and re-stepping the harvest would
+        // advance soiling twice.
+        if self.prepared_site_pv_ac_w.is_some() {
+            return Ok(());
+        }
+        self.site_export_budget_w = f64::INFINITY;
+        self.harvest.step(env)?;
+        self.prepared_site_pv_ac_w = Some(self.site_availability_ac_w(env));
+        Ok(())
+    }
+
+    fn prepared_pv_availability_w(&self) -> Option<f64> {
+        self.prepared_site_pv_ac_w
+    }
+
+    fn set_site_export_allowances(
+        &mut self,
+        allowances: EquipmentSiteExportAllowances,
+    ) -> crate::Result<()> {
+        let budget_w = allowances.max_ac_export_w;
+        if budget_w.is_nan() || budget_w < 0.0 {
+            return Err(HaresError::Control(format!(
+                "PV site export allowance must be non-negative or +inf, got {budget_w}"
+            )));
+        }
+        self.site_export_budget_w = budget_w;
+        Ok(())
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
@@ -736,8 +873,13 @@ impl Equipment for PV {
     ) -> std::result::Result<(), HaresError> {
         // Harvest each array's DC through the shared engine: it advances
         // soiling once, validates the ratio and fills its pre-allocated
-        // per-array scratch.
-        self.harvest.step(env)?;
+        // per-array scratch. The coordinated prepare phase has already run
+        // this step's harvest; re-stepping would advance soiling twice, so a
+        // prepared step reads the cached scratch and a direct step (no prior
+        // prepare) evaluates inline.
+        if self.prepared_site_pv_ac_w.is_none() {
+            self.harvest.step(env)?;
+        }
         let output = *self.harvest.output();
         let mut total_dc_power_w = output.total_dc_power_w;
         let soiling_ratio = output.soiling_ratio;
@@ -745,58 +887,19 @@ impl Equipment for PV {
         #[cfg(feature = "observe")]
         let (any_lut_path, total_dc_before_losses) =
             (output.any_lut_path, output.total_dc_before_losses);
-        // The legacy scalar path sums each array's `(dc_i * efficiency).max(0.0)`
-        // over the scratch slice in array order, bit-for-bit identical to the
-        // pre-extraction accumulation.
-        let total_ac_power_w: f64 = self
-            .harvest
-            .per_array_dc_w()
-            .iter()
-            .map(|dc| (dc * self.inverter_efficiency).max(0.0))
-            .sum();
-
-        // Hardware AC conversion. The part-load model converts the aggregate
-        // DC once and reports the energy clipped at its AC rating; the scalar
-        // path (an export cap without a model) clips per the inverter
-        // capacity. The legacy path pre-clips nothing here: its clipping is
-        // booked by `apply_inverter_limits` below, exactly as before, so the
-        // no-active-model arithmetic stays bit-for-bit.
-        let active_electrical = self.inverter_model.is_some() || self.export_limit_w.is_some();
-        let (mut total_ac_power_w, mut hw_clipping_w) = if let Some(model) = &self.inverter_model {
-            model.ac_from_dc(total_dc_power_w)
-        } else if active_electrical {
-            let inv_cap = self
-                .inverter_capacity_w
-                .unwrap_or_else(|| self.total_dc_capacity());
-            let hw_ac_w = total_ac_power_w.min(inv_cap);
-            (hw_ac_w, (total_ac_power_w - hw_ac_w).max(0.0))
-        } else {
-            (total_ac_power_w, 0.0)
-        };
-        // A part-load curve produces zero here only at or below its
-        // self-consumption onset. The night-tare clamp suppresses reactive
-        // delivery as well as active generation, including an explicit Q
-        // command, without discarding the array's DC-side observation.
-        let part_load_inverter_dark = self.inverter_model.is_some() && total_ac_power_w == 0.0;
-
-        // Apply operator curtailment fraction, then the operator power limit
-        // and the device export ceiling. A device-terminal export cap is
-        // distinct from the site-level limit; both bound the AC delivery and
-        // the reduction is booked as curtailment.
-        if self.curtailment_fraction > 0.0 {
-            total_ac_power_w *= 1.0 - self.curtailment_fraction;
-        }
-        let unclipped_ac_w = total_ac_power_w;
-        let limit_w = match (self.power_limit_w, self.export_limit_w) {
-            (Some(power), Some(export)) => Some(power.max(0.0).min(export)),
-            (Some(power), None) => Some(power.max(0.0)),
-            (None, Some(export)) => Some(export),
-            (None, None) => None,
-        };
-        if let Some(limit_w) = limit_w {
-            total_ac_power_w = total_ac_power_w.min(limit_w);
-        }
-        let curtailment_w = (unclipped_ac_w - total_ac_power_w).max(0.0);
+        // The AC plan reads the current harvest and composes the operator,
+        // device and coordinated-site ceilings without mutating them. It is
+        // the single source of the prepared availability the pipeline
+        // reserved in the prepare phase.
+        let plan = self.plan_ac_from_harvest(total_dc_power_w);
+        let mut total_ac_power_w = plan.ac_w;
+        let mut hw_clipping_w = plan.hw_clipping_w;
+        let curtailment_w = plan.curtailment_w;
+        let part_load_inverter_dark = plan.part_load_inverter_dark;
+        // Consume the coordinated prepare scratch: the plan above read it,
+        // so the next step starts unprepared and the site budget is cleared.
+        self.prepared_site_pv_ac_w = None;
+        self.site_export_budget_w = f64::INFINITY;
 
         // IEEE 1547 anti-islanding: on a de-energized bus (utility outage
         // with no backup source) the grid-following inverter trips — no AC
@@ -1286,6 +1389,10 @@ impl Equipment for PV {
             },
             performance: CorePerformance::default(),
         };
+        // A restore lands on a fresh step boundary; any coordinated-site
+        // scratch is per-step runtime state and must not survive it.
+        self.prepared_site_pv_ac_w = None;
+        self.site_export_budget_w = f64::INFINITY;
         Ok(())
     }
 
