@@ -118,6 +118,9 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_hvac::PyAirConditioner>()?;
     m.add_class::<py_hvac::PyASHPCooler>()?;
     m.add_class::<py_hvac::PyASHPHeater>()?;
+    m.add_class::<py_hvac::PyMSHPCooler>()?;
+    m.add_class::<py_hvac::PyMSHPHeater>()?;
+    m.add_class::<py_hvac::PyRoomAC>()?;
     m.add_class::<PyBattery>()?;
     m.add_class::<py_blueprint::PyDwellingBlueprint>()?;
     m.add_class::<py_blueprint::PyDwellingBlueprintRef>()?;

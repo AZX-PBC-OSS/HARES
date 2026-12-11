@@ -1,7 +1,9 @@
 //! Python bindings for typed HVAC heating/cooling equipment configuration.
 
 use hares_equipment::EquipmentConfig;
-use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
+use hares_equipment::HvacCurveSetConfig;
+use hares_equipment::hvac::SpeedControlMode;
+use hares_equipment::hvac::cooling_config::{CentralAirConditionerConfig, RoomAcConfig};
 use hares_equipment::hvac::heat_pump_config::{
     HeatPumpCommonConfig, HeatPumpCoolerConfig, HeatPumpHeaterConfig,
 };
@@ -9,11 +11,11 @@ use hares_equipment::hvac::heating_config::{
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig,
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
-use hares_input::EquipmentSpec;
+use hares_input::{EquipmentSpec, HvacRating};
 use hares_types::FuelType;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use crate::utils::{insert_opt, make_spec};
 
@@ -28,6 +30,227 @@ fn setpoint_config(
         cooling_setpoint_c,
         ..HvacSetpointConfig::default()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shared DX performance inputs
+// ---------------------------------------------------------------------------
+
+/// The typed DX performance inputs the DX constructors share: a
+/// caller-declared curve set, a rating, a per-stage ladder, a speed-control
+/// mode, and the axis-specific cycling / minimum-speed coefficients.
+///
+/// The wrapper keeps them verbatim so its read-only properties report exactly
+/// what the caller declared, and building an `EquipmentSpec` from the wrapper
+/// never mutates it. Rating resolution, curve validation, and defaults
+/// composition stay in `hares-input`; this type only carries the payloads
+/// across the Python boundary.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DxExtensions {
+    pub curves: Option<HvacCurveSetConfig>,
+    pub rating: Option<HvacRating>,
+    pub stage_capacities_w: Option<Vec<f64>>,
+    pub stage_eirs: Option<Vec<f64>>,
+    pub stage_shrs: Option<Vec<f64>>,
+    pub speed_control_mode: Option<SpeedControlMode>,
+    pub plf_cd: Option<f64>,
+    pub min_compressor_fraction: Option<f64>,
+}
+
+impl DxExtensions {
+    /// Whether the caller declared any DX extension, so the constructor must
+    /// route the spec through composition-time defaults resolution.
+    fn is_empty(&self) -> bool {
+        self.curves.is_none()
+            && self.rating.is_none()
+            && self.stage_capacities_w.is_none()
+            && self.stage_eirs.is_none()
+            && self.stage_shrs.is_none()
+            && self.speed_control_mode.is_none()
+            && self.plf_cd.is_none()
+            && self.min_compressor_fraction.is_none()
+    }
+}
+
+/// Parse the `curves` keyword into the strict typed curve set. A Python dict
+/// deserializes directly into `HvacCurveSetConfig` (`deny_unknown_fields`), so
+/// unknown keys, wrong types, and invalid array lengths raise `ValueError`.
+fn parse_curves(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HvacCurveSetConfig>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let json = crate::utils::python_to_json_value(value)?;
+    serde_json::from_value(json)
+        .map(Some)
+        .map_err(|err| PyValueError::new_err(format!("curves: invalid curve set: {err}")))
+}
+
+/// Parse the `rating` keyword into the typed `HvacRating`.
+fn parse_rating(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HvacRating>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let json = crate::utils::python_to_json_value(value)?;
+    serde_json::from_value(json)
+        .map(Some)
+        .map_err(|err| PyValueError::new_err(format!("rating: invalid rating: {err}")))
+}
+
+/// The Python spelling of a declared speed-control mode.
+fn speed_control_mode_name(mode: SpeedControlMode) -> &'static str {
+    match mode {
+        SpeedControlMode::SingleSpeed => "single_speed",
+        SpeedControlMode::TwoSpeedSetpoint => "two_speed_setpoint",
+        SpeedControlMode::TwoSpeedTime => "two_speed_time",
+        SpeedControlMode::TwoSpeedAlternating => "two_speed_alternating",
+        SpeedControlMode::MultiSpeedInterpolated => "multi_speed_interpolated",
+        SpeedControlMode::VariableSpeedIdeal => "variable_speed",
+    }
+}
+
+/// Parse the `speed_control_mode` keyword into the typed mode, rejecting an
+/// unrecognized token rather than letting it read as an absent declaration.
+fn parse_speed_control_mode(value: Option<String>) -> PyResult<Option<SpeedControlMode>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let mode = match value.as_str() {
+        "single_speed" => SpeedControlMode::SingleSpeed,
+        "two_speed_setpoint" => SpeedControlMode::TwoSpeedSetpoint,
+        "two_speed_time" => SpeedControlMode::TwoSpeedTime,
+        "two_speed_alternating" => SpeedControlMode::TwoSpeedAlternating,
+        "multi_speed_interpolated" => SpeedControlMode::MultiSpeedInterpolated,
+        "variable_speed" => SpeedControlMode::VariableSpeedIdeal,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "speed_control_mode: unrecognized mode '{other}'; valid modes are \
+                 single_speed, two_speed_setpoint, two_speed_time, \
+                 two_speed_alternating, multi_speed_interpolated, variable_speed"
+            )));
+        }
+    };
+    Ok(Some(mode))
+}
+
+/// Collect the DX extension keywords into one payload.
+#[allow(clippy::too_many_arguments)]
+fn dx_extensions(
+    curves: Option<&Bound<'_, PyAny>>,
+    rating: Option<&Bound<'_, PyAny>>,
+    stage_capacities_w: Option<Vec<f64>>,
+    stage_eirs: Option<Vec<f64>>,
+    stage_shrs: Option<Vec<f64>>,
+    speed_control_mode: Option<String>,
+    plf_cd: Option<f64>,
+    min_compressor_fraction: Option<f64>,
+) -> PyResult<DxExtensions> {
+    Ok(DxExtensions {
+        curves: parse_curves(curves)?,
+        rating: parse_rating(rating)?,
+        stage_capacities_w,
+        stage_eirs,
+        stage_shrs,
+        speed_control_mode: parse_speed_control_mode(speed_control_mode)?,
+        plf_cd,
+        min_compressor_fraction,
+    })
+}
+
+/// Reject `rating` combined with an explicit scalar efficiency: the two state
+/// the same quantity, and silently preferring one would hide the caller's
+/// mistake.
+fn reject_rating_conflict(
+    context: &str,
+    rating: &Option<HvacRating>,
+    conflicts: &[(&str, bool)],
+) -> PyResult<()> {
+    if rating.is_none() {
+        return Ok(());
+    }
+    let named: Vec<&str> = conflicts
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| *name)
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    Err(PyValueError::new_err(format!(
+        "{context}: 'rating' conflicts with {}; supply either the rating or the \
+         explicit efficiency, not both",
+        named.join(", ")
+    )))
+}
+
+/// Write the DX extension payload into the spec parameter map under the keys
+/// the composition-time resolver reads. The stage-capacity and stage-EIR keys
+/// are the resolver's typed spellings; it maps them onto the axis's raw
+/// per-stage keys during composition.
+fn insert_dx_params(
+    params: &mut Map<String, Value>,
+    dx: &DxExtensions,
+    stage_capacity_key: &str,
+    stage_eir_key: &str,
+) -> PyResult<()> {
+    if let Some(curves) = &dx.curves {
+        params.insert("curves".into(), to_json_value(curves, "curves")?);
+    }
+    if let Some(rating) = &dx.rating {
+        params.insert("rating".into(), to_json_value(rating, "rating")?);
+    }
+    if let Some(caps) = &dx.stage_capacities_w {
+        params.insert(stage_capacity_key.into(), json!(caps));
+    }
+    if let Some(eirs) = &dx.stage_eirs {
+        params.insert(stage_eir_key.into(), json!(eirs));
+    }
+    if let Some(shrs) = &dx.stage_shrs {
+        params.insert("stage_shrs".into(), json!(shrs));
+    }
+    if let Some(mode) = dx.speed_control_mode {
+        params.insert(
+            "speed_control_mode".into(),
+            json!(speed_control_mode_name(mode)),
+        );
+    }
+    if let Some(plf_cd) = dx.plf_cd {
+        params.insert("plf_cd".into(), json!(plf_cd));
+    }
+    if let Some(fraction) = dx.min_compressor_fraction {
+        params.insert("min_compressor_fraction".into(), json!(fraction));
+    }
+    Ok(())
+}
+
+fn to_json_value<T: serde::Serialize>(value: &T, field: &str) -> PyResult<Value> {
+    serde_json::to_value(value)
+        .map_err(|err| PyValueError::new_err(format!("{field}: serialization failed: {err}")))
+}
+
+/// Wrap one resolved DX stage table as the Python `HvacStageTable` dict. The
+/// `speed_control_mode` field is presented as its Python literal token rather
+/// than the Rust enum variant name.
+pub(crate) fn hvac_stage_table_to_py(
+    py: Python<'_>,
+    table: &hares_core::HvacStageTable,
+) -> PyResult<Py<PyAny>> {
+    let mut value = serde_json::to_value(table)
+        .map_err(|err| PyValueError::new_err(format!("hvac stage table: {err}")))?;
+    if let Some(object) = value.as_object_mut()
+        && let Some(mode) = table.speed_control_mode
+    {
+        object.insert(
+            "speed_control_mode".into(),
+            Value::String(speed_control_mode_name(mode).into()),
+        );
+    }
+    crate::py_tariff::json_value_to_py(py, &value)
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +383,23 @@ pub fn gas_furnace_spec_from_py(gf: &PyGasFurnace) -> PyResult<EquipmentSpec> {
 }
 
 // ---------------------------------------------------------------------------
+/// Present a wrapper's declared curve set as the Python dict shape, or None.
+fn dx_curves_to_py(dx: &DxExtensions, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    match &dx.curves {
+        Some(curves) => crate::py_tariff::json_value_to_py(py, &to_json_value(curves, "curves")?),
+        None => Ok(py.None()),
+    }
+}
+
+/// Present a wrapper's declared rating as the Python dict shape, or None.
+fn dx_rating_to_py(dx: &DxExtensions, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    match &dx.rating {
+        Some(rating) => crate::py_tariff::json_value_to_py(py, &to_json_value(rating, "rating")?),
+        None => Ok(py.None()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // AirConditioner
 // ---------------------------------------------------------------------------
 
@@ -191,12 +431,14 @@ pub struct PyAirConditioner {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// The caller-declared DX extensions, kept verbatim.
+    pub(crate) dx: DxExtensions,
 }
 
 #[pymethods]
 impl PyAirConditioner {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, seer=None, zone_id=None, shr=None, number_of_speeds=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, seer=None, zone_id=None, shr=None, number_of_speeds=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -212,10 +454,17 @@ impl PyAirConditioner {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        curves: Option<&Bound<'_, PyAny>>,
+        rating: Option<&Bound<'_, PyAny>>,
+        stage_capacities_w: Option<Vec<f64>>,
+        stage_eirs: Option<Vec<f64>>,
+        stage_shrs: Option<Vec<f64>>,
+        speed_control_mode: Option<String>,
+        plf_cd: Option<f64>,
     ) -> PyResult<Self> {
-        if !autosize && capacity_w.is_none() {
+        if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
-                "AirConditioner: capacity_w is required when autosize=False",
+                "AirConditioner: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
             ));
         }
         if let Some(v) = capacity_w
@@ -232,6 +481,21 @@ impl PyAirConditioner {
                 "AirConditioner: seer must be positive",
             ));
         }
+        let dx = dx_extensions(
+            curves,
+            rating,
+            stage_capacities_w,
+            stage_eirs,
+            stage_shrs,
+            speed_control_mode,
+            plf_cd,
+            None,
+        )?;
+        reject_rating_conflict(
+            "AirConditioner",
+            &dx.rating,
+            &[("eir", eir.is_some()), ("seer", seer.is_some())],
+        )?;
         Ok(Self {
             name,
             autosize,
@@ -245,6 +509,7 @@ impl PyAirConditioner {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            dx,
         })
     }
 
@@ -253,6 +518,41 @@ impl PyAirConditioner {
             "AirConditioner(name={:?}, autosize={}, capacity_w={:?})",
             self.name, self.autosize, self.capacity_w
         )
+    }
+    /// The caller-declared typed curve set, or None.
+    #[getter]
+    fn curves(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_curves_to_py(&self.dx, py)
+    }
+    /// The caller-declared rating, or None.
+    #[getter]
+    fn rating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_rating_to_py(&self.dx, py)
+    }
+    /// The caller-declared absolute per-stage capacities, or None.
+    #[getter]
+    fn stage_capacities_w(&self) -> Option<Vec<f64>> {
+        self.dx.stage_capacities_w.clone()
+    }
+    /// The caller-declared per-stage EIRs, or None.
+    #[getter]
+    fn stage_eirs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_eirs.clone()
+    }
+    /// The caller-declared per-stage SHRs, or None.
+    #[getter]
+    fn stage_shrs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_shrs.clone()
+    }
+    /// The caller-declared speed-control mode, or None.
+    #[getter]
+    fn speed_control_mode(&self) -> Option<&'static str> {
+        self.dx.speed_control_mode.map(speed_control_mode_name)
+    }
+    /// The caller-declared PLF cycling coefficient, or None.
+    #[getter]
+    fn plf_cd(&self) -> Option<f64> {
+        self.dx.plf_cd
     }
 }
 
@@ -265,14 +565,22 @@ fn resolve_eir(eir: Option<f64>, seer: Option<f64>, default_seer: f64) -> f64 {
 
 pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
     let mut params = Map::new();
+    // A caller-declared rating carries the efficiency; the resolver folds it
+    // into the analytical EIR. A measured stage-EIR table supplies an omitted
+    // scalar during composition, so neither path takes the class default.
+    let use_rating = ac.dx.rating.is_some();
     let eir = resolve_eir(ac.eir, ac.seer, 14.0);
 
     if ac.autosize {
         params.insert("autosize_cooling".into(), json!(true));
     }
     insert_opt(&mut params, "cooling_capacity_w", ac.capacity_w);
-    params.insert("eir".into(), json!(eir));
-    insert_opt(&mut params, "efficiency_seer", ac.seer);
+    if !use_rating {
+        if ac.eir.is_some() || ac.dx.stage_eirs.is_none() {
+            params.insert("eir".into(), json!(eir));
+        }
+        insert_opt(&mut params, "efficiency_seer", ac.seer);
+    }
     insert_opt(&mut params, "zone_id", ac.zone_id);
     insert_opt(&mut params, "shr", ac.shr);
     insert_opt(&mut params, "number_of_speeds", ac.number_of_speeds);
@@ -284,8 +592,12 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
     {
         params.insert("autosize_cooling_factor".into(), json!(v));
     }
+    insert_dx_params(&mut params, &ac.dx, "stage_capacities_w", "stage_eirs")?;
 
-    let typed_config = if ac.autosize {
+    // Build a typed config only for a plain explicit-efficiency spec. A
+    // rating or any DX extension routes through composition-time defaults
+    // resolution, which rebuilds and validates the typed config.
+    let typed_config = if ac.autosize || use_rating || !ac.dx.is_empty() {
         None
     } else {
         let cfg = CentralAirConditionerConfig {
@@ -346,6 +658,208 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
 }
 
 // ---------------------------------------------------------------------------
+// RoomAC
+// ---------------------------------------------------------------------------
+
+/// Room (window/through-wall) air conditioner cooling equipment. Scalar only:
+/// it carries no per-stage ladder, no speed-control mode, and no fan-power
+/// parameter. Supports autosizing when `autosize=True`.
+#[pyclass(name = "RoomAC", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyRoomAC {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub autosize: bool,
+    #[pyo3(get)]
+    pub capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub eir: Option<f64>,
+    #[pyo3(get)]
+    pub eer: Option<f64>,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+    #[pyo3(get)]
+    pub shr: Option<f64>,
+    #[pyo3(get)]
+    pub heating_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub oversizing_factor: Option<f64>,
+    /// The caller-declared DX extensions, kept verbatim.
+    pub(crate) dx: DxExtensions,
+}
+
+#[pymethods]
+impl PyRoomAC {
+    #[new]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, eer=None, zone_id=None, shr=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, plf_cd=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        autosize: bool,
+        capacity_w: Option<f64>,
+        eir: Option<f64>,
+        eer: Option<f64>,
+        zone_id: Option<u16>,
+        shr: Option<f64>,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        oversizing_factor: Option<f64>,
+        curves: Option<&Bound<'_, PyAny>>,
+        rating: Option<&Bound<'_, PyAny>>,
+        plf_cd: Option<f64>,
+    ) -> PyResult<Self> {
+        if !autosize && capacity_w.is_none() {
+            return Err(PyValueError::new_err(
+                "RoomAC: capacity_w is required when autosize=False",
+            ));
+        }
+        if let Some(v) = capacity_w
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "RoomAC: capacity_w must be positive and finite",
+            ));
+        }
+        if let Some(v) = eer
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err("RoomAC: eer must be positive"));
+        }
+        let dx = dx_extensions(curves, rating, None, None, None, None, plf_cd, None)?;
+        reject_rating_conflict(
+            "RoomAC",
+            &dx.rating,
+            &[("eir", eir.is_some()), ("eer", eer.is_some())],
+        )?;
+        if let Some(curves) = &dx.curves
+            && curves.stages.len() > 1
+        {
+            return Err(PyValueError::new_err(
+                "RoomAC: 'curves' must declare a single stage; a room air conditioner \
+                 is scalar and carries no multi-speed ladder",
+            ));
+        }
+        Ok(Self {
+            name,
+            autosize,
+            capacity_w,
+            eir,
+            eer,
+            zone_id,
+            shr,
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            oversizing_factor,
+            dx,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RoomAC(name={:?}, autosize={}, capacity_w={:?})",
+            self.name, self.autosize, self.capacity_w
+        )
+    }
+    /// The caller-declared typed curve set, or None.
+    #[getter]
+    fn curves(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_curves_to_py(&self.dx, py)
+    }
+    /// The caller-declared rating, or None.
+    #[getter]
+    fn rating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_rating_to_py(&self.dx, py)
+    }
+    /// The caller-declared PLF cycling coefficient, or None.
+    #[getter]
+    fn plf_cd(&self) -> Option<f64> {
+        self.dx.plf_cd
+    }
+}
+
+/// The analytical EIR for a Room AC: a measured EIR wins, otherwise the
+/// EER-derived conversion (`EIR = BTU_PER_HR_PER_W / EER`).
+fn room_ac_eir(eir: Option<f64>, eer: Option<f64>) -> PyResult<f64> {
+    if let Some(eir) = eir {
+        return Ok(eir);
+    }
+    let eer = eer.unwrap_or(11.0);
+    Ok(BTU_PER_HR_PER_W / eer.max(1e-6))
+}
+
+pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
+    let mut params = Map::new();
+    let use_rating = ac.dx.rating.is_some();
+    let eir = room_ac_eir(ac.eir, ac.eer)?;
+
+    if ac.autosize {
+        params.insert("autosize_cooling".into(), json!(true));
+    }
+    insert_opt(&mut params, "cooling_capacity_w", ac.capacity_w);
+    if !use_rating {
+        params.insert("eir".into(), json!(eir));
+        insert_opt(&mut params, "efficiency_eer", ac.eer);
+    }
+    insert_opt(&mut params, "zone_id", ac.zone_id);
+    insert_opt(&mut params, "shr", ac.shr);
+    insert_opt(&mut params, "heating_setpoint_c", ac.heating_setpoint_c);
+    insert_opt(&mut params, "cooling_setpoint_c", ac.cooling_setpoint_c);
+    if ac.autosize
+        && let Some(v) = ac.oversizing_factor
+    {
+        params.insert("autosize_cooling_factor".into(), json!(v));
+    }
+    insert_dx_params(&mut params, &ac.dx, "stage_capacities_w", "stage_eirs")?;
+
+    let typed_config = if ac.autosize || use_rating || !ac.dx.is_empty() {
+        None
+    } else {
+        let cfg = RoomAcConfig {
+            equipment_id: None,
+            zone_id: ac.zone_id,
+            capacity_w: ac.capacity_w.unwrap(),
+            eir,
+            setpoint: setpoint_config(ac.heating_setpoint_c, ac.cooling_setpoint_c),
+            hysteresis_c: None,
+            airflow_m3_s_per_w: None,
+            fraction_load_served: None,
+            biquadratic_x1_min: None,
+            biquadratic_x1_max: None,
+            biquadratic_x2_min: None,
+            biquadratic_x2_max: None,
+            ff_min: None,
+            ff_max: None,
+            plf_min: None,
+            plf_max: None,
+            shr: ac.shr,
+            startup_cd: None,
+            plf_cd: None,
+            crankcase_heater_w: None,
+            crankcase_heater_threshold_c: None,
+            crankcase_capacity_curve_coeffs: None,
+            min_oat_compressor_cooling_c: None,
+            curves: None,
+        };
+        Some(
+            EquipmentConfig::from_typed(ac.name.clone(), "Room AC".to_string(), cfg)
+                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?,
+        )
+    };
+
+    make_spec(
+        "Room AC",
+        &ac.name,
+        FuelType::Electric,
+        params,
+        typed_config,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // ASHPHeater
 // ---------------------------------------------------------------------------
 
@@ -379,12 +893,14 @@ pub struct PyASHPHeater {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// The caller-declared DX extensions, kept verbatim.
+    pub(crate) dx: DxExtensions,
 }
 
 #[pymethods]
 impl PyASHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -400,10 +916,16 @@ impl PyASHPHeater {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        curves: Option<&Bound<'_, PyAny>>,
+        rating: Option<&Bound<'_, PyAny>>,
+        stage_capacities_w: Option<Vec<f64>>,
+        stage_eirs: Option<Vec<f64>>,
+        speed_control_mode: Option<String>,
+        min_compressor_fraction: Option<f64>,
     ) -> PyResult<Self> {
-        if !autosize && capacity_w.is_none() {
+        if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
-                "ASHPHeater: capacity_w is required when autosize=False",
+                "ASHPHeater: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
             ));
         }
         if let Some(v) = capacity_w
@@ -419,6 +941,17 @@ impl PyASHPHeater {
             return Err(PyValueError::new_err("ASHPHeater: hspf must be positive"));
         }
         let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
+        let dx = dx_extensions(
+            curves,
+            rating,
+            stage_capacities_w,
+            stage_eirs,
+            None,
+            speed_control_mode,
+            None,
+            min_compressor_fraction,
+        )?;
+        reject_rating_conflict("ASHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
         Ok(Self {
             name,
             autosize,
@@ -433,6 +966,7 @@ impl PyASHPHeater {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            dx,
         })
     }
 
@@ -441,6 +975,36 @@ impl PyASHPHeater {
             "ASHPHeater(name={:?}, autosize={}, capacity_w={:?})",
             self.name, self.autosize, self.capacity_w
         )
+    }
+    /// The caller-declared typed curve set, or None.
+    #[getter]
+    fn curves(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_curves_to_py(&self.dx, py)
+    }
+    /// The caller-declared rating, or None.
+    #[getter]
+    fn rating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_rating_to_py(&self.dx, py)
+    }
+    /// The caller-declared absolute per-stage capacities, or None.
+    #[getter]
+    fn stage_capacities_w(&self) -> Option<Vec<f64>> {
+        self.dx.stage_capacities_w.clone()
+    }
+    /// The caller-declared per-stage EIRs, or None.
+    #[getter]
+    fn stage_eirs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_eirs.clone()
+    }
+    /// The caller-declared speed-control mode, or None.
+    #[getter]
+    fn speed_control_mode(&self) -> Option<&'static str> {
+        self.dx.speed_control_mode.map(speed_control_mode_name)
+    }
+    /// The caller-declared minimum compressor fraction, or None.
+    #[getter]
+    fn min_compressor_fraction(&self) -> Option<f64> {
+        self.dx.min_compressor_fraction
     }
 }
 
@@ -462,48 +1026,85 @@ fn parse_fuel_type(s: Option<&str>) -> PyResult<Option<FuelType>> {
     }
 }
 
-pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
+/// Build a heat-pump heater spec from the shared fields. `is_mini_split`
+/// selects the `MSHP Heater` routing (and its mini-split defaults, so no ASHP
+/// backup capacity is required); the Rust struct stays the shared heat-pump
+/// config.
+#[allow(clippy::too_many_arguments)]
+fn heat_pump_heater_spec(
+    name: &str,
+    autosize: bool,
+    capacity_w: Option<f64>,
+    hspf: Option<f64>,
+    zone_id: Option<u16>,
+    is_mini_split: Option<bool>,
+    backup_capacity_w: Option<f64>,
+    backup_fuel: Option<&str>,
+    backup_fuel_parsed: Option<FuelType>,
+    fan_power_w: Option<f64>,
+    heating_setpoint_c: Option<f64>,
+    cooling_setpoint_c: Option<f64>,
+    oversizing_factor: Option<f64>,
+    dx: &DxExtensions,
+) -> PyResult<EquipmentSpec> {
+    let canonical = if is_mini_split == Some(true) {
+        "MSHP Heater"
+    } else {
+        "ASHP Heater"
+    };
+    // A caller-declared rating carries the efficiency; the resolver folds it
+    // into the analytical EIR. A measured stage-EIR table supplies an omitted
+    // scalar during composition, so neither path takes the class default.
+    let use_rating = dx.rating.is_some();
+    let hspf_value = hspf.unwrap_or(8.2);
+    let heating_eir = BTU_PER_HR_PER_W / hspf_value.max(1e-6);
     let mut params = Map::new();
-    let hspf = hp.hspf.unwrap_or(8.2);
-    let heating_eir = BTU_PER_HR_PER_W / hspf.max(1e-6);
 
-    if hp.autosize {
+    if autosize {
         params.insert("autosize_heating".into(), json!(true));
     }
-    insert_opt(&mut params, "heating_capacity_w", hp.capacity_w);
-    params.insert("heating_eir".into(), json!(heating_eir));
-    if hp.hspf.is_some() {
-        params.insert("efficiency_hspf".into(), json!(hspf));
+    insert_opt(&mut params, "heating_capacity_w", capacity_w);
+    if !use_rating {
+        if dx.stage_eirs.is_none() {
+            params.insert("heating_eir".into(), json!(heating_eir));
+        }
+        if hspf.is_some() {
+            params.insert("efficiency_hspf".into(), json!(hspf_value));
+        }
     }
-    insert_opt(&mut params, "is_mini_split", hp.is_mini_split);
-    insert_opt(&mut params, "zone_id", hp.zone_id);
-    insert_opt(&mut params, "backup_capacity_w", hp.backup_capacity_w);
-    if let Some(ref fuel) = hp.backup_fuel {
+    insert_opt(&mut params, "is_mini_split", is_mini_split);
+    insert_opt(&mut params, "zone_id", zone_id);
+    insert_opt(&mut params, "backup_capacity_w", backup_capacity_w);
+    if let Some(fuel) = backup_fuel {
         params.insert("backup_fuel".into(), json!(fuel));
     }
-    insert_opt(&mut params, "fan_power_w", hp.fan_power_w);
-    insert_opt(&mut params, "heating_setpoint_c", hp.heating_setpoint_c);
-    insert_opt(&mut params, "cooling_setpoint_c", hp.cooling_setpoint_c);
-    if hp.autosize
-        && let Some(v) = hp.oversizing_factor
-    {
+    insert_opt(&mut params, "fan_power_w", fan_power_w);
+    insert_opt(&mut params, "heating_setpoint_c", heating_setpoint_c);
+    insert_opt(&mut params, "cooling_setpoint_c", cooling_setpoint_c);
+    if autosize && let Some(v) = oversizing_factor {
         params.insert("autosize_heating_factor".into(), json!(v));
     }
+    insert_dx_params(
+        &mut params,
+        dx,
+        "stage_heating_capacities_w",
+        "stage_heating_eirs",
+    )?;
 
-    let typed_config = if hp.autosize {
+    let typed_config = if autosize || use_rating || !dx.is_empty() {
         None
     } else {
         let common = HeatPumpCommonConfig {
             plf_cd: None,
             speed_control_mode: None,
-            heating_capacity_w: hp.capacity_w,
+            heating_capacity_w: capacity_w,
             heating_eir: Some(heating_eir),
-            zone_id: hp.zone_id,
-            is_mini_split: hp.is_mini_split.unwrap_or(false),
-            backup_capacity_w: hp.backup_capacity_w,
-            backup_fuel: hp.backup_fuel_parsed,
-            fan_power_w: hp.fan_power_w,
-            setpoint: setpoint_config(hp.heating_setpoint_c, hp.cooling_setpoint_c),
+            zone_id,
+            is_mini_split: is_mini_split.unwrap_or(false),
+            backup_capacity_w,
+            backup_fuel: backup_fuel_parsed,
+            fan_power_w,
+            setpoint: setpoint_config(heating_setpoint_c, cooling_setpoint_c),
             ..HeatPumpCommonConfig::default()
         };
         let cfg = HeatPumpHeaterConfig {
@@ -511,17 +1112,30 @@ pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
             ..HeatPumpHeaterConfig::default()
         };
         Some(
-            EquipmentConfig::from_typed(hp.name.clone(), "ASHP Heater".to_string(), cfg)
+            EquipmentConfig::from_typed(name.to_string(), canonical.to_string(), cfg)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?,
         )
     };
 
-    make_spec(
-        "ASHP Heater",
+    make_spec(canonical, name, FuelType::Electric, params, typed_config)
+}
+
+pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
+    heat_pump_heater_spec(
         &hp.name,
-        FuelType::Electric,
-        params,
-        typed_config,
+        hp.autosize,
+        hp.capacity_w,
+        hp.hspf,
+        hp.zone_id,
+        hp.is_mini_split,
+        hp.backup_capacity_w,
+        hp.backup_fuel.as_deref(),
+        hp.backup_fuel_parsed,
+        hp.fan_power_w,
+        hp.heating_setpoint_c,
+        hp.cooling_setpoint_c,
+        hp.oversizing_factor,
+        &hp.dx,
     )
 }
 
@@ -555,12 +1169,14 @@ pub struct PyASHPCooler {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// The caller-declared DX extensions, kept verbatim.
+    pub(crate) dx: DxExtensions,
 }
 
 #[pymethods]
 impl PyASHPCooler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, is_mini_split=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, is_mini_split=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -575,10 +1191,17 @@ impl PyASHPCooler {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        curves: Option<&Bound<'_, PyAny>>,
+        rating: Option<&Bound<'_, PyAny>>,
+        stage_capacities_w: Option<Vec<f64>>,
+        stage_eirs: Option<Vec<f64>>,
+        stage_shrs: Option<Vec<f64>>,
+        speed_control_mode: Option<String>,
+        plf_cd: Option<f64>,
     ) -> PyResult<Self> {
-        if !autosize && capacity_w.is_none() {
+        if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
-                "ASHPCooler: capacity_w is required when autosize=False",
+                "ASHPCooler: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
             ));
         }
         if let Some(v) = capacity_w
@@ -593,6 +1216,17 @@ impl PyASHPCooler {
         {
             return Err(PyValueError::new_err("ASHPCooler: seer must be positive"));
         }
+        let dx = dx_extensions(
+            curves,
+            rating,
+            stage_capacities_w,
+            stage_eirs,
+            stage_shrs,
+            speed_control_mode,
+            plf_cd,
+            None,
+        )?;
+        reject_rating_conflict("ASHPCooler", &dx.rating, &[("seer", seer.is_some())])?;
         Ok(Self {
             name,
             autosize,
@@ -605,6 +1239,7 @@ impl PyASHPCooler {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            dx,
         })
     }
 
@@ -614,46 +1249,115 @@ impl PyASHPCooler {
             self.name, self.autosize, self.capacity_w
         )
     }
+    /// The caller-declared typed curve set, or None.
+    #[getter]
+    fn curves(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_curves_to_py(&self.dx, py)
+    }
+    /// The caller-declared rating, or None.
+    #[getter]
+    fn rating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_rating_to_py(&self.dx, py)
+    }
+    /// The caller-declared absolute per-stage capacities, or None.
+    #[getter]
+    fn stage_capacities_w(&self) -> Option<Vec<f64>> {
+        self.dx.stage_capacities_w.clone()
+    }
+    /// The caller-declared per-stage EIRs, or None.
+    #[getter]
+    fn stage_eirs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_eirs.clone()
+    }
+    /// The caller-declared per-stage SHRs, or None.
+    #[getter]
+    fn stage_shrs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_shrs.clone()
+    }
+    /// The caller-declared speed-control mode, or None.
+    #[getter]
+    fn speed_control_mode(&self) -> Option<&'static str> {
+        self.dx.speed_control_mode.map(speed_control_mode_name)
+    }
+    /// The caller-declared PLF cycling coefficient, or None.
+    #[getter]
+    fn plf_cd(&self) -> Option<f64> {
+        self.dx.plf_cd
+    }
 }
 
-pub fn ashp_cooler_spec_from_py(hp: &PyASHPCooler) -> PyResult<EquipmentSpec> {
+/// Build a heat-pump cooler spec from the shared fields. `is_mini_split`
+/// selects the `MSHP Cooler` routing (and its mini-split curve/default
+/// policy); the Rust struct stays the shared heat-pump config.
+#[allow(clippy::too_many_arguments)]
+fn heat_pump_cooler_spec(
+    name: &str,
+    autosize: bool,
+    capacity_w: Option<f64>,
+    seer: Option<f64>,
+    zone_id: Option<u16>,
+    is_mini_split: Option<bool>,
+    shr: Option<f64>,
+    fan_power_w: Option<f64>,
+    heating_setpoint_c: Option<f64>,
+    cooling_setpoint_c: Option<f64>,
+    oversizing_factor: Option<f64>,
+    dx: &DxExtensions,
+) -> PyResult<EquipmentSpec> {
+    let canonical = if is_mini_split == Some(true) {
+        "MSHP Cooler"
+    } else {
+        "ASHP Cooler"
+    };
+    // A caller-declared rating carries the efficiency; the resolver folds it
+    // into the analytical EIR. A measured stage-EIR table supplies an omitted
+    // scalar during composition, so neither path takes the class default.
+    let use_rating = dx.rating.is_some();
+    let seer_value = seer.unwrap_or(14.0);
+    let cooling_eir = BTU_PER_HR_PER_W / seer_value.max(1e-6);
     let mut params = Map::new();
-    let seer = hp.seer.unwrap_or(14.0);
-    let cooling_eir = BTU_PER_HR_PER_W / seer.max(1e-6);
 
-    if hp.autosize {
+    if autosize {
         params.insert("autosize_cooling".into(), json!(true));
     }
-    insert_opt(&mut params, "cooling_capacity_w", hp.capacity_w);
-    params.insert("cooling_eir".into(), json!(cooling_eir));
-    if hp.seer.is_some() {
-        params.insert("efficiency_seer".into(), json!(seer));
+    insert_opt(&mut params, "cooling_capacity_w", capacity_w);
+    if !use_rating {
+        if dx.stage_eirs.is_none() {
+            params.insert("cooling_eir".into(), json!(cooling_eir));
+        }
+        if seer.is_some() {
+            params.insert("efficiency_seer".into(), json!(seer_value));
+        }
     }
-    insert_opt(&mut params, "is_mini_split", hp.is_mini_split);
-    insert_opt(&mut params, "zone_id", hp.zone_id);
-    insert_opt(&mut params, "shr", hp.shr);
-    insert_opt(&mut params, "fan_power_w", hp.fan_power_w);
-    insert_opt(&mut params, "heating_setpoint_c", hp.heating_setpoint_c);
-    insert_opt(&mut params, "cooling_setpoint_c", hp.cooling_setpoint_c);
-    if hp.autosize
-        && let Some(v) = hp.oversizing_factor
-    {
+    insert_opt(&mut params, "is_mini_split", is_mini_split);
+    insert_opt(&mut params, "zone_id", zone_id);
+    insert_opt(&mut params, "shr", shr);
+    insert_opt(&mut params, "fan_power_w", fan_power_w);
+    insert_opt(&mut params, "heating_setpoint_c", heating_setpoint_c);
+    insert_opt(&mut params, "cooling_setpoint_c", cooling_setpoint_c);
+    if autosize && let Some(v) = oversizing_factor {
         params.insert("autosize_cooling_factor".into(), json!(v));
     }
+    insert_dx_params(
+        &mut params,
+        dx,
+        "stage_cooling_capacities_w",
+        "stage_cooling_eirs",
+    )?;
 
-    let typed_config = if hp.autosize {
+    let typed_config = if autosize || use_rating || !dx.is_empty() {
         None
     } else {
         let common = HeatPumpCommonConfig {
             plf_cd: None,
             speed_control_mode: None,
-            cooling_capacity_w: hp.capacity_w,
+            cooling_capacity_w: capacity_w,
             cooling_eir: Some(cooling_eir),
-            zone_id: hp.zone_id,
-            is_mini_split: hp.is_mini_split.unwrap_or(false),
-            shr: hp.shr,
-            fan_power_w: hp.fan_power_w,
-            setpoint: setpoint_config(hp.heating_setpoint_c, hp.cooling_setpoint_c),
+            zone_id,
+            is_mini_split: is_mini_split.unwrap_or(false),
+            shr,
+            fan_power_w,
+            setpoint: setpoint_config(heating_setpoint_c, cooling_setpoint_c),
             ..HeatPumpCommonConfig::default()
         };
         let cfg = HeatPumpCoolerConfig {
@@ -661,17 +1365,353 @@ pub fn ashp_cooler_spec_from_py(hp: &PyASHPCooler) -> PyResult<EquipmentSpec> {
             ..HeatPumpCoolerConfig::default()
         };
         Some(
-            EquipmentConfig::from_typed(hp.name.clone(), "ASHP Cooler".to_string(), cfg)
+            EquipmentConfig::from_typed(name.to_string(), canonical.to_string(), cfg)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?,
         )
     };
 
-    make_spec(
-        "ASHP Cooler",
+    make_spec(canonical, name, FuelType::Electric, params, typed_config)
+}
+
+pub fn ashp_cooler_spec_from_py(hp: &PyASHPCooler) -> PyResult<EquipmentSpec> {
+    heat_pump_cooler_spec(
         &hp.name,
-        FuelType::Electric,
-        params,
-        typed_config,
+        hp.autosize,
+        hp.capacity_w,
+        hp.seer,
+        hp.zone_id,
+        hp.is_mini_split,
+        hp.shr,
+        hp.fan_power_w,
+        hp.heating_setpoint_c,
+        hp.cooling_setpoint_c,
+        hp.oversizing_factor,
+        &hp.dx,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// MSHPCooler / MSHPHeater
+// ---------------------------------------------------------------------------
+
+/// First-class mini-split cooling equipment (`MSHP Cooler`). The mini-split
+/// flag is implicit: the class routes through composition-time resolution as
+/// an `MSHP Cooler`, so it takes the mini-split defaults and requires no ASHP
+/// backup capacity. Supports autosizing when `autosize=True`.
+#[pyclass(name = "MSHPCooler", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyMSHPCooler {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub autosize: bool,
+    #[pyo3(get)]
+    pub capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub seer: Option<f64>,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+    #[pyo3(get)]
+    pub shr: Option<f64>,
+    #[pyo3(get)]
+    pub fan_power_w: Option<f64>,
+    #[pyo3(get)]
+    pub heating_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub oversizing_factor: Option<f64>,
+    /// The caller-declared DX extensions, kept verbatim.
+    pub(crate) dx: DxExtensions,
+}
+
+#[pymethods]
+impl PyMSHPCooler {
+    #[new]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        autosize: bool,
+        capacity_w: Option<f64>,
+        seer: Option<f64>,
+        zone_id: Option<u16>,
+        shr: Option<f64>,
+        fan_power_w: Option<f64>,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        oversizing_factor: Option<f64>,
+        curves: Option<&Bound<'_, PyAny>>,
+        rating: Option<&Bound<'_, PyAny>>,
+        stage_capacities_w: Option<Vec<f64>>,
+        stage_eirs: Option<Vec<f64>>,
+        stage_shrs: Option<Vec<f64>>,
+        speed_control_mode: Option<String>,
+        plf_cd: Option<f64>,
+    ) -> PyResult<Self> {
+        if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
+            return Err(PyValueError::new_err(
+                "MSHPCooler: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
+            ));
+        }
+        if let Some(v) = capacity_w
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "MSHPCooler: capacity_w must be positive and finite",
+            ));
+        }
+        if let Some(v) = seer
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err("MSHPCooler: seer must be positive"));
+        }
+        let dx = dx_extensions(
+            curves,
+            rating,
+            stage_capacities_w,
+            stage_eirs,
+            stage_shrs,
+            speed_control_mode,
+            plf_cd,
+            None,
+        )?;
+        reject_rating_conflict("MSHPCooler", &dx.rating, &[("seer", seer.is_some())])?;
+        Ok(Self {
+            name,
+            autosize,
+            capacity_w,
+            seer,
+            zone_id,
+            shr,
+            fan_power_w,
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            oversizing_factor,
+            dx,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MSHPCooler(name={:?}, autosize={}, capacity_w={:?})",
+            self.name, self.autosize, self.capacity_w
+        )
+    }
+    /// The caller-declared typed curve set, or None.
+    #[getter]
+    fn curves(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_curves_to_py(&self.dx, py)
+    }
+    /// The caller-declared rating, or None.
+    #[getter]
+    fn rating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_rating_to_py(&self.dx, py)
+    }
+    /// The caller-declared absolute per-stage capacities, or None.
+    #[getter]
+    fn stage_capacities_w(&self) -> Option<Vec<f64>> {
+        self.dx.stage_capacities_w.clone()
+    }
+    /// The caller-declared per-stage EIRs, or None.
+    #[getter]
+    fn stage_eirs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_eirs.clone()
+    }
+    /// The caller-declared per-stage SHRs, or None.
+    #[getter]
+    fn stage_shrs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_shrs.clone()
+    }
+    /// The caller-declared speed-control mode, or None.
+    #[getter]
+    fn speed_control_mode(&self) -> Option<&'static str> {
+        self.dx.speed_control_mode.map(speed_control_mode_name)
+    }
+    /// The caller-declared PLF cycling coefficient, or None.
+    #[getter]
+    fn plf_cd(&self) -> Option<f64> {
+        self.dx.plf_cd
+    }
+}
+
+/// First-class mini-split heating equipment (`MSHP Heater`). The mini-split
+/// flag is implicit, so no ASHP backup capacity is required. Supports
+/// autosizing when `autosize=True`.
+#[pyclass(name = "MSHPHeater", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyMSHPHeater {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub autosize: bool,
+    #[pyo3(get)]
+    pub capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub hspf: Option<f64>,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+    #[pyo3(get)]
+    pub backup_capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub backup_fuel: Option<String>,
+    /// Pre-parsed fuel type, validated during construction.
+    pub(crate) backup_fuel_parsed: Option<FuelType>,
+    #[pyo3(get)]
+    pub fan_power_w: Option<f64>,
+    #[pyo3(get)]
+    pub heating_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub oversizing_factor: Option<f64>,
+    /// The caller-declared DX extensions, kept verbatim.
+    pub(crate) dx: DxExtensions,
+}
+
+#[pymethods]
+impl PyMSHPHeater {
+    #[new]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        autosize: bool,
+        capacity_w: Option<f64>,
+        hspf: Option<f64>,
+        zone_id: Option<u16>,
+        backup_capacity_w: Option<f64>,
+        backup_fuel: Option<String>,
+        fan_power_w: Option<f64>,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        oversizing_factor: Option<f64>,
+        curves: Option<&Bound<'_, PyAny>>,
+        rating: Option<&Bound<'_, PyAny>>,
+        stage_capacities_w: Option<Vec<f64>>,
+        stage_eirs: Option<Vec<f64>>,
+        speed_control_mode: Option<String>,
+        min_compressor_fraction: Option<f64>,
+    ) -> PyResult<Self> {
+        if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
+            return Err(PyValueError::new_err(
+                "MSHPHeater: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
+            ));
+        }
+        if let Some(v) = capacity_w
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "MSHPHeater: capacity_w must be positive and finite",
+            ));
+        }
+        if let Some(v) = hspf
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err("MSHPHeater: hspf must be positive"));
+        }
+        let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
+        let dx = dx_extensions(
+            curves,
+            rating,
+            stage_capacities_w,
+            stage_eirs,
+            None,
+            speed_control_mode,
+            None,
+            min_compressor_fraction,
+        )?;
+        reject_rating_conflict("MSHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
+        Ok(Self {
+            name,
+            autosize,
+            capacity_w,
+            hspf,
+            zone_id,
+            backup_capacity_w,
+            backup_fuel,
+            backup_fuel_parsed,
+            fan_power_w,
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            oversizing_factor,
+            dx,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MSHPHeater(name={:?}, autosize={}, capacity_w={:?})",
+            self.name, self.autosize, self.capacity_w
+        )
+    }
+    /// The caller-declared typed curve set, or None.
+    #[getter]
+    fn curves(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_curves_to_py(&self.dx, py)
+    }
+    /// The caller-declared rating, or None.
+    #[getter]
+    fn rating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        dx_rating_to_py(&self.dx, py)
+    }
+    /// The caller-declared absolute per-stage capacities, or None.
+    #[getter]
+    fn stage_capacities_w(&self) -> Option<Vec<f64>> {
+        self.dx.stage_capacities_w.clone()
+    }
+    /// The caller-declared per-stage EIRs, or None.
+    #[getter]
+    fn stage_eirs(&self) -> Option<Vec<f64>> {
+        self.dx.stage_eirs.clone()
+    }
+    /// The caller-declared speed-control mode, or None.
+    #[getter]
+    fn speed_control_mode(&self) -> Option<&'static str> {
+        self.dx.speed_control_mode.map(speed_control_mode_name)
+    }
+    /// The caller-declared minimum compressor fraction, or None.
+    #[getter]
+    fn min_compressor_fraction(&self) -> Option<f64> {
+        self.dx.min_compressor_fraction
+    }
+}
+
+pub fn mshp_cooler_spec_from_py(hp: &PyMSHPCooler) -> PyResult<EquipmentSpec> {
+    heat_pump_cooler_spec(
+        &hp.name,
+        hp.autosize,
+        hp.capacity_w,
+        hp.seer,
+        hp.zone_id,
+        Some(true),
+        hp.shr,
+        hp.fan_power_w,
+        hp.heating_setpoint_c,
+        hp.cooling_setpoint_c,
+        hp.oversizing_factor,
+        &hp.dx,
+    )
+}
+
+pub fn mshp_heater_spec_from_py(hp: &PyMSHPHeater) -> PyResult<EquipmentSpec> {
+    heat_pump_heater_spec(
+        &hp.name,
+        hp.autosize,
+        hp.capacity_w,
+        hp.hspf,
+        hp.zone_id,
+        Some(true),
+        hp.backup_capacity_w,
+        hp.backup_fuel.as_deref(),
+        hp.backup_fuel_parsed,
+        hp.fan_power_w,
+        hp.heating_setpoint_c,
+        hp.cooling_setpoint_c,
+        hp.oversizing_factor,
+        &hp.dx,
     )
 }
 
@@ -1285,4 +2325,89 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
         params,
         typed_config,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measured_stage_eirs_supply_omitted_scalar_eir() {
+        let dx = DxExtensions {
+            stage_capacities_w: Some(vec![6_000.0, 9_000.0]),
+            stage_eirs: Some(vec![0.30, 0.25]),
+            ..DxExtensions::default()
+        };
+        let ac = PyAirConditioner {
+            name: "Measured AC".to_string(),
+            autosize: false,
+            capacity_w: None,
+            eir: None,
+            seer: None,
+            zone_id: None,
+            shr: None,
+            number_of_speeds: None,
+            fan_power_w: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+            oversizing_factor: None,
+            dx: dx.clone(),
+        };
+        let mut specs = vec![(ac_spec_from_py(&ac).expect("AC spec"), "eir")];
+        for is_mini_split in [false, true] {
+            specs.push((
+                heat_pump_cooler_spec(
+                    "Measured Cooler",
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(is_mini_split),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &dx,
+                )
+                .expect("cooler spec"),
+                "cooling_eir",
+            ));
+            specs.push((
+                heat_pump_heater_spec(
+                    "Measured Heater",
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(is_mini_split),
+                    Some(5_000.0),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &dx,
+                )
+                .expect("heater spec"),
+                "heating_eir",
+            ));
+        }
+
+        for (mut spec, scalar_key) in specs {
+            hares_input::resolve_dx_spec_with_defaults(
+                &mut spec,
+                &hares_input::DefaultsStore::default(),
+                &mut Vec::new(),
+            )
+            .expect("measured stage table resolves without rating data");
+            assert_eq!(
+                spec.parameters.get(scalar_key),
+                Some(&json!(0.25)),
+                "{} must derive its omitted scalar EIR from the final measured stage",
+                spec.name
+            );
+        }
+    }
 }

@@ -1,0 +1,607 @@
+"""Behavioural tests for the Python DX and mini-split HVAC API.
+
+Covers the typed ``curves``/``rating``/stage-table constructors, the
+``is_mini_split`` class-routing repair, the dual pre-build/post-autosize
+stage-table inspection surface, and an end-to-end assembled run with custom
+curves, warnings, and checkpoint continuity. Every assertion reads observable
+behaviour through the real production entry point: constructing an
+``EquipmentSpec``, adding it to a ``DwellingBlueprint``, inspecting the
+composition-resolved and post-autosize stage tables, and stepping a built
+``Dwelling``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+
+import hares
+from hares import (
+    AirConditioner,
+    ASHPCooler,
+    ASHPHeater,
+    DwellingBlueprint,
+    EndUse,
+    HvacCurveSet,
+    HvacRating,
+    MSHPCooler,
+    MSHPHeater,
+    RoomAC,
+    SimulationConfig,
+)
+
+# A two-stage custom curve set with explicit per-stage flow bounds. The
+# temperature polynomials are flat so the resolved ladder is exactly the
+# caller's stage count, and the flow bounds exercise the per-stage bound
+# storage.
+TWO_STAGE_CURVES: HvacCurveSet = {
+    "stages": [
+        {
+            "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "eir_ft": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "bounds": {"ff_min": 0.7, "ff_max": 1.1},
+        },
+        {
+            "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "eir_ft": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "bounds": {"ff_min": 0.7, "ff_max": 1.1},
+        },
+    ],
+}
+
+SEER_RATING: HvacRating = {"kind": "SEER", "value": 16.0}
+HSPF_RATING: HvacRating = {"kind": "HSPF", "value": 9.5}
+EER_RATING: HvacRating = {"kind": "EER", "value": 11.0}
+CSPF_RATING: HvacRating = {"kind": "CSPF", "value": 5.0}
+BROADCAST_CURVES: HvacCurveSet = {
+    "stages": [
+        {
+            "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+    ]
+}
+
+
+def _blueprint(
+    duration_s: int = 3600,
+    time_res_s: int = 60,
+    start_time: str = "2019-01-01T00:00:00",
+) -> DwellingBlueprint:
+    return DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            duration=duration_s,
+            time_res=time_res_s,
+            start_time=start_time,
+        ),
+    )
+
+
+def _replace_hvac(
+    bp: DwellingBlueprint,
+    *,
+    heating: object | None = None,
+    cooling: object | None = None,
+) -> DwellingBlueprint:
+    """Remove the base HPXML's HVAC on the replaced sides, then add the given
+    equipment. The base fixture's heating and cooling classes differ from the
+    programmatic ones, so both are dropped before the custom units attach."""
+    uses = []
+    if heating is not None:
+        uses.append(EndUse.HVAC_HEATING)
+    if cooling is not None:
+        uses.append(EndUse.HVAC_COOLING)
+    if uses:
+        bp.remove_equipment_by_end_use(uses)
+    if heating is not None:
+        bp.add_equipment(heating)
+    if cooling is not None:
+        bp.add_equipment(cooling)
+    return bp
+
+
+# ---------------------------------------------------------------------------
+# Constructor surface and validation
+# ---------------------------------------------------------------------------
+
+
+class TestConstructorSurface:
+    def test_new_classes_are_exported(self) -> None:
+        for name in ("RoomAC", "MSHPCooler", "MSHPHeater"):
+            assert name in hares.__all__
+            assert getattr(hares, name) is not None
+
+    def test_existing_positional_signatures_are_preserved(self) -> None:
+        # The pre-extension positional order still binds without keyword names.
+        ac = AirConditioner("AC", False, 10000.0, 0.25, 14.0)
+        assert ac.name == "AC"
+        assert ac.capacity_w == 10000.0
+        assert ac.eir == 0.25
+        assert ac.seer == 14.0
+        cooler = ASHPCooler("C", False, 9000.0, 16.0, 1, True, 0.75, 100.0)
+        assert cooler.is_mini_split is True
+        heater = ASHPHeater("H", False, 9000.0, 9.0, 1, False, 5000.0, "electric")
+        assert heater.backup_capacity_w == 5000.0
+
+    def test_room_ac_has_no_fan_power_parameter(self) -> None:
+        # RoomAcConfig has no fan-power field, so the constructor must reject
+        # the keyword rather than silently ignore it. ``Any`` lets the call
+        # through Pyright's known-signature check: the rejection is the point.
+        constructor: Any = RoomAC
+        with pytest.raises(TypeError):
+            constructor("R", capacity_w=12000.0, fan_power_w=100.0)
+
+    def test_room_ac_rejects_multi_stage_curves(self) -> None:
+        with pytest.raises(ValueError, match="single stage"):
+            RoomAC("R", autosize=True, curves=TWO_STAGE_CURVES)
+
+    @pytest.mark.parametrize(
+        ("factory", "conflict_kwargs"),
+        [
+            (AirConditioner, {"seer": 16.0}),
+            (AirConditioner, {"eir": 0.25}),
+            (RoomAC, {"eer": 11.0}),
+            (RoomAC, {"eir": 0.25}),
+            (ASHPCooler, {"seer": 16.0}),
+            (ASHPHeater, {"hspf": 9.0}),
+            (MSHPCooler, {"seer": 16.0}),
+            (MSHPHeater, {"hspf": 9.0}),
+        ],
+        ids=[
+            "central-ac-seer",
+            "central-ac-eir",
+            "room-ac-eer",
+            "room-ac-eir",
+            "ashp-cooler",
+            "ashp-heater",
+            "mshp-cooler",
+            "mshp-heater",
+        ],
+    )
+    def test_rating_conflicts_with_explicit_efficiency(
+        self, factory, conflict_kwargs
+    ) -> None:
+        with pytest.raises(ValueError, match="conflicts"):
+            factory(
+                "X",
+                autosize=True,
+                rating=SEER_RATING,
+                **conflict_kwargs,
+            )
+
+    def test_empty_measured_capacity_ladder_fails_closed(self) -> None:
+        equipment = AirConditioner(
+            "Empty Ladder",
+            autosize=False,
+            stage_capacities_w=[],
+            stage_eirs=[0.25],
+        )
+
+        with pytest.raises(ValueError, match="capacity"):
+            _replace_hvac(_blueprint(), cooling=equipment)
+
+    def test_curves_rejects_unknown_key(self) -> None:
+        # The extra key is deliberately outside the schema; ``Any`` lets the
+        # call reach the strict deserializer that rejects it.
+        curves: Any = {"stages": [{"capacity_ft": [1.0, 0, 0, 0, 0, 0]}], "bogus": 1}
+        with pytest.raises(ValueError, match="unknown field"):
+            AirConditioner("X", autosize=True, curves=curves)
+
+    def test_curves_rejects_wrong_array_length(self) -> None:
+        with pytest.raises(ValueError, match="invalid curve set"):
+            AirConditioner(
+                "X",
+                autosize=True,
+                curves={"stages": [{"capacity_ft": [1.0, 0.0]}]},
+            )
+
+    def test_speed_control_mode_rejects_unknown_token(self) -> None:
+        # The invalid token is deliberately outside the Literal; ``Any`` lets
+        # the call reach the runtime validation that rejects it.
+        mode: Any = "ludicrous"
+        with pytest.raises(ValueError, match="unrecognized mode"):
+            AirConditioner("X", autosize=True, speed_control_mode=mode)
+
+    def test_declared_properties_round_trip(self) -> None:
+        rating = SEER_RATING
+        ac = AirConditioner(
+            "AC",
+            autosize=True,
+            curves=TWO_STAGE_CURVES,
+            rating=rating,
+            stage_eirs=[0.2, 0.18],
+            stage_shrs=[0.8, 0.75],
+            speed_control_mode="two_speed_setpoint",
+            plf_cd=0.25,
+        )
+        assert ac.curves == TWO_STAGE_CURVES
+        assert ac.rating == SEER_RATING
+        assert ac.stage_eirs == [0.2, 0.18]
+        assert ac.stage_shrs == [0.8, 0.75]
+        assert ac.speed_control_mode == "two_speed_setpoint"
+        assert ac.plf_cd == 0.25
+
+        heater = MSHPHeater(
+            "H",
+            autosize=True,
+            rating=HSPF_RATING,
+            stage_eirs=[0.3, 0.28],
+            min_compressor_fraction=0.4,
+        )
+        assert heater.rating == HSPF_RATING
+        assert heater.stage_eirs == [0.3, 0.28]
+        assert heater.min_compressor_fraction == 0.4
+        assert heater.curves is None
+
+    def test_room_ac_declared_properties(self) -> None:
+        rac = RoomAC("R", autosize=True, rating=EER_RATING, plf_cd=0.25)
+        assert rac.rating == EER_RATING
+        assert rac.plf_cd == 0.25
+        assert rac.curves is None
+
+
+# ---------------------------------------------------------------------------
+# is_mini_split routing repair
+# ---------------------------------------------------------------------------
+
+
+def _cooler_crankcase_kw(dw, name: str) -> float:
+    for eq in dw.equipment():
+        if eq.name == name:
+            return float(eq.telemetry()["crankcase_kw"])
+    raise AssertionError(f"equipment {name!r} not found")
+
+
+class TestMiniSplitRouting:
+    @pytest.mark.parametrize("autosize", [True, False], ids=["autosized", "fixed-capacity"])
+    def test_ashp_cooler_with_is_mini_split_routes_to_mshp(self, autosize: bool) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            cooling=ASHPCooler(
+                "MiniC",
+                is_mini_split=True,
+                autosize=autosize,
+                capacity_w=None if autosize else 9_000.0,
+                seer=18.0 if autosize else None,
+            ),
+        )
+        # The pre-build table proves the spec name routed to the MSHP class:
+        # the mini-split four-speed ladder, not the two-speed ASHP threshold
+        # inference a SEER 18 air-source cooler would take.
+        pre = bp.hvac_stage_table("MiniC")
+        assert pre is not None
+        assert len(pre.get("stage_capacity_ratios", [])) == 4
+        assert pre.get("speed_control_mode") == "variable_speed"
+        dw = bp.build()
+        dw.initialize()
+        dw.step()
+        descriptor = next(d for d in dw.equipment_descriptors() if d.name == "MiniC")
+        assert descriptor.equipment_type == "MSHP Cooler"
+        # The mini-split build branch sets the MSHP crankcase default (0.015
+        # kW); the ASHP branch would leave the 50 W central-AC default.
+        assert _cooler_crankcase_kw(dw, "MiniC") == pytest.approx(0.015)
+
+    @pytest.mark.parametrize("autosize", [True, False], ids=["autosized", "fixed-capacity"])
+    def test_ashp_heater_with_is_mini_split_routes_to_mshp_without_backup(
+        self, autosize: bool
+    ) -> None:
+        # A mini-split heater needs no backup capacity; routing it as a
+        # central ASHP would raise "backup_capacity_w required".
+        bp = _replace_hvac(
+            _blueprint(),
+            heating=ASHPHeater(
+                "MiniH",
+                is_mini_split=True,
+                autosize=autosize,
+                capacity_w=None if autosize else 9_000.0,
+                hspf=9.5 if autosize else None,
+            ),
+        )
+        dw = bp.build()
+        dw.initialize()
+        dw.step()
+        descriptor = next(d for d in dw.equipment_descriptors() if d.name == "MiniH")
+        assert descriptor.equipment_type == "MSHP Heater"
+        for eq in dw.equipment():
+            if eq.name == "MiniH":
+                assert eq.telemetry()["backup_capacity_w"] == 0.0
+
+    def test_mshp_constructors_route_to_mshp(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            heating=MSHPHeater("MH", autosize=True, hspf=9.5),
+            cooling=MSHPCooler("MC", autosize=True, seer=18.0),
+        )
+        dw = bp.build()
+        dw.initialize()
+        types = {d.name: d.equipment_type for d in dw.equipment_descriptors()}
+        assert types["MH"] == "MSHP Heater"
+        assert types["MC"] == "MSHP Cooler"
+
+    def test_plain_ashp_cooler_stays_ashp(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(), cooling=ASHPCooler("C", autosize=True, seer=18.0)
+        )
+        dw = bp.build()
+        dw.initialize()
+        descriptor = next(d for d in dw.equipment_descriptors() if d.name == "C")
+        assert descriptor.equipment_type == "ASHP Cooler"
+
+
+# ---------------------------------------------------------------------------
+# Dual stage-table inspection
+# ---------------------------------------------------------------------------
+
+
+class TestStageTableInspection:
+    def test_absent_equipment_returns_none(self) -> None:
+        bp = _replace_hvac(_blueprint(), cooling=MSHPCooler("MC", autosize=True, seer=18.0))
+        assert bp.hvac_stage_table("No Such Equipment") is None
+        dw = bp.build()
+        assert dw.hvac_stage_table("No Such Equipment") is None
+
+    def test_non_dx_equipment_returns_none(self) -> None:
+        bp = _blueprint()
+        # The base fixture's gas furnace is not a DX spec.
+        assert bp.hvac_stage_table("Gas Furnace") is None
+
+    def test_prebuild_autosize_reports_ratios_without_capacities(self) -> None:
+        bp = _replace_hvac(_blueprint(), cooling=MSHPCooler("MC", autosize=True, seer=18.0))
+        table = bp.hvac_stage_table("MC")
+        assert table is not None
+        assert table["autosize"] is True
+        assert table["stage_capacities_w"] is None
+        assert len(table.get("stage_capacity_ratios", [])) == len(table["stage_eirs"])
+        assert table.get("speed_control_mode") == "variable_speed"
+        assert table.get("stage_shrs")
+
+    def test_postbuild_autosize_reports_capacities(self) -> None:
+        bp = _replace_hvac(_blueprint(), cooling=MSHPCooler("MC", autosize=True, seer=18.0))
+        dw = bp.build()
+        table = dw.hvac_stage_table("MC")
+        assert table is not None
+        assert table["autosize"] is True
+        capacities = table["stage_capacities_w"]
+        assert capacities is not None
+        assert len(capacities) == len(table.get("stage_capacity_ratios", []))
+        assert all(c > 0.0 for c in capacities)
+
+    def test_fixed_capacity_prebuild_reports_capacities(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            cooling=MSHPCooler("MC", autosize=False, capacity_w=9000.0, seer=18.0),
+        )
+        table = bp.hvac_stage_table("MC")
+        assert table is not None
+        assert table["autosize"] is False
+        assert table["stage_capacities_w"] is not None
+
+    @pytest.mark.parametrize(
+        ("factory", "side", "extra_kwargs"),
+        [
+            (AirConditioner, "cooling", {}),
+            (ASHPCooler, "cooling", {}),
+            (ASHPHeater, "heating", {"backup_capacity_w": 5_000.0}),
+            (MSHPCooler, "cooling", {}),
+            (MSHPHeater, "heating", {}),
+        ],
+        ids=["central-ac", "ashp-cooler", "ashp-heater", "mshp-cooler", "mshp-heater"],
+    )
+    def test_measured_ladder_supplies_omitted_scalar_capacity(
+        self, factory, side: str, extra_kwargs
+    ) -> None:
+        equipment = factory(
+            "Measured",
+            autosize=False,
+            stage_capacities_w=[6_000.0, 9_000.0],
+            stage_eirs=[0.30, 0.25],
+            **extra_kwargs,
+        )
+        assert equipment.stage_capacities_w == [6_000.0, 9_000.0]
+        bp = _replace_hvac(
+            _blueprint(),
+            heating=equipment if side == "heating" else None,
+            cooling=equipment if side == "cooling" else None,
+        )
+
+        table = bp.hvac_stage_table("Measured")
+
+        assert table is not None
+        assert table["stage_capacities_w"] == [6_000.0, 9_000.0]
+        assert table["stage_eirs"] == [0.30, 0.25]
+        resolved = next(
+            entry for entry in bp.validate()["equipment"] if entry["name"] == "Measured"
+        )
+        parameters = {
+            parameter["name"]: parameter["value"] for parameter in resolved["parameters"]
+        }
+        assert parameters["rated_capacity_w"] == 6_000.0
+        assert parameters["rated_eir"] == 0.30
+
+    def test_frozen_blueprint_ref_exposes_stage_table(self) -> None:
+        bp = _replace_hvac(_blueprint(), cooling=MSHPCooler("MC", autosize=True, seer=18.0))
+        dw = bp.build()
+        # The frozen blueprint ref reads the pre-build, composition-resolved
+        # table: capacities are still deferred to autosizing, the ratios are
+        # already populated.
+        table = dw.blueprint().hvac_stage_table("MC")
+        assert table is not None
+        assert table["stage_capacities_w"] is None
+        assert table.get("stage_capacity_ratios")
+
+    def test_custom_curves_rating_and_mode_surface(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            cooling=AirConditioner(
+                "Custom AC",
+                autosize=True,
+                curves=TWO_STAGE_CURVES,
+                rating=SEER_RATING,
+                speed_control_mode="two_speed_setpoint",
+            ),
+        )
+        table = bp.hvac_stage_table("Custom AC")
+        assert table is not None
+        assert table.get("curves") == TWO_STAGE_CURVES
+        assert table.get("rating") == SEER_RATING
+        assert table.get("speed_control_mode") == "two_speed_setpoint"
+        assert table["stage_capacities_w"] is None
+        assert table.get("stage_capacity_ratios") == [0.72, 1.0]
+
+    def test_fixed_speed_cspf_table_carries_iso_cycling_coefficient(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            cooling=AirConditioner(
+                "Fixed CSPF",
+                autosize=True,
+                curves=BROADCAST_CURVES,
+                rating=CSPF_RATING,
+                speed_control_mode="single_speed",
+            ),
+        )
+
+        table = bp.hvac_stage_table("Fixed CSPF")
+
+        assert table is not None
+        assert table.get("plf_cd") == 0.25
+        curves = table.get("curves")
+        assert curves is not None
+        assert all("plf_fplr" not in stage for stage in curves["stages"])
+
+    def test_room_ac_scalar_table(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(), cooling=RoomAC("R", autosize=False, capacity_w=12000.0, eer=11.0)
+        )
+        table = bp.hvac_stage_table("R")
+        assert table is not None
+        assert table.get("speed_control_mode") == "single_speed"
+        assert len(table["stage_capacities_w"] or []) == 1
+
+
+# ---------------------------------------------------------------------------
+# End-to-end assembled run
+# ---------------------------------------------------------------------------
+
+
+class TestEndToEnd:
+    def _build_custom_ac_dwelling(self):
+        bp = _replace_hvac(
+            _blueprint(duration_s=3600),
+            cooling=AirConditioner(
+                "Custom AC",
+                autosize=True,
+                curves=TWO_STAGE_CURVES,
+                rating=SEER_RATING,
+                speed_control_mode="two_speed_setpoint",
+            ),
+        )
+        dw = bp.build()
+        dw.initialize()
+        return dw
+
+    def test_custom_curve_dx_steps_and_reports_warnings(self) -> None:
+        dw = self._build_custom_ac_dwelling()
+        result = dw.step()
+        assert "timestamp" in result
+        # The custom EIR curve is deliberately not normalized at the rated
+        # point, so the equipment emits its bounded normalization warning.
+        warnings = dw.take_warnings()
+        assert any("Custom AC" in w and "eir_ft" in w for w in warnings)
+
+    def test_room_ac_custom_curves_resolve_and_step(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            cooling=RoomAC(
+                "Custom Room AC",
+                autosize=True,
+                curves=BROADCAST_CURVES,
+                rating=EER_RATING,
+            ),
+        )
+        pre = bp.hvac_stage_table("Custom Room AC")
+        assert pre is not None
+        assert pre.get("curves") == BROADCAST_CURVES
+        assert pre.get("rating") == EER_RATING
+
+        dw = bp.build()
+        dw.initialize()
+        result = dw.step()
+
+        assert "timestamp" in result
+        post = dw.hvac_stage_table("Custom Room AC")
+        assert post is not None
+        assert len(post["stage_capacities_w"] or []) == 1
+
+    def test_mini_split_heater_custom_curves_resolve_and_step(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            heating=MSHPHeater(
+                "Custom Mini Heater",
+                autosize=True,
+                curves=BROADCAST_CURVES,
+                rating=HSPF_RATING,
+            ),
+        )
+        pre = bp.hvac_stage_table("Custom Mini Heater")
+        assert pre is not None
+        assert pre.get("curves") == BROADCAST_CURVES
+        assert pre.get("rating") == HSPF_RATING
+
+        dw = bp.build()
+        dw.initialize()
+        result = dw.step()
+
+        assert "timestamp" in result
+        post = dw.hvac_stage_table("Custom Mini Heater")
+        assert post is not None
+        assert len(post["stage_capacities_w"] or []) == 4
+
+    def test_mini_split_cspf_custom_curves_resolve_and_step(self) -> None:
+        bp = _replace_hvac(
+            _blueprint(),
+            cooling=MSHPCooler(
+                "CSPF Mini",
+                autosize=True,
+                curves=BROADCAST_CURVES,
+                rating=CSPF_RATING,
+            ),
+        )
+        pre = bp.hvac_stage_table("CSPF Mini")
+        assert pre is not None
+        assert pre.get("rating") == CSPF_RATING
+        assert pre.get("curves") == BROADCAST_CURVES
+        assert len(pre.get("stage_capacity_ratios", [])) == 4
+
+        dw = bp.build()
+        dw.initialize()
+        result = dw.step()
+
+        assert "timestamp" in result
+        assert any("Park" in warning for warning in dw.take_warnings())
+        post = dw.hvac_stage_table("CSPF Mini")
+        assert post is not None
+        assert len(post["stage_capacities_w"] or []) == 4
+
+    def test_custom_curve_dx_checkpoint_is_continuous(self) -> None:
+        dw = self._build_custom_ac_dwelling()
+        for _ in range(3):
+            dw.step()
+        state = bytes(dw.save_state())
+
+        restored = self._build_custom_ac_dwelling()
+        restored.load_state(state)
+        result = restored.step()
+        expected = dw.step()
+
+        assert result == expected
+        # The restored run keeps the custom ladder.
+        table = restored.hvac_stage_table("Custom AC")
+        assert table is not None
+        assert table.get("curves") == TWO_STAGE_CURVES

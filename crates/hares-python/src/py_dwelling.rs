@@ -1755,6 +1755,19 @@ impl PyDwelling {
             .collect())
     }
 
+    /// The post-autosize stage table of the named DX equipment, or `None`
+    /// when no matching DX equipment exists. Unlike the pre-build
+    /// `DwellingBlueprint.hvac_stage_table`, `stage_capacities_w` is
+    /// populated even when the unit was autosized, because autosizing ran
+    /// during the build.
+    pub fn hvac_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let dwelling = self.acquire()?;
+        match dwelling.hvac_stage_table(name) {
+            Some(table) => crate::py_hvac::hvac_stage_table_to_py(py, &table),
+            None => Ok(py.None()),
+        }
+    }
+
     /// Returns per-equipment HPXML setpoint reconciliation records as a
     /// Python `dict[str, list[dict]]`, keyed by equipment instance name.
     /// Each reconciliation record is a dict with keys ``day``,

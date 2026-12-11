@@ -27,6 +27,30 @@ from ._hares_types import (
     StepResult,
 )
 from ._hares_types import (
+    HvacCurveBounds as HvacCurveBounds,
+)
+from ._hares_types import (
+    HvacCurveRatingPoint as HvacCurveRatingPoint,
+)
+from ._hares_types import (
+    HvacCurveSet as HvacCurveSet,
+)
+from ._hares_types import (
+    HvacRating as HvacRating,
+)
+from ._hares_types import (
+    HvacRatingKindName as HvacRatingKindName,
+)
+from ._hares_types import (
+    HvacStageCurveBounds as HvacStageCurveBounds,
+)
+from ._hares_types import (
+    HvacStageCurves as HvacStageCurves,
+)
+from ._hares_types import (
+    HvacStageTable as HvacStageTable,
+)
+from ._hares_types import (
     LutFilterOutcomeDict as LutFilterOutcomeDict,
 )
 from ._hares_types import (
@@ -34,6 +58,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     ResolvedLutDict as ResolvedLutDict,
+)
+from ._hares_types import (
+    SpeedControlModeName as SpeedControlModeName,
 )
 from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
@@ -1708,6 +1735,14 @@ class AirConditioner:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        *,
+        curves: HvacCurveSet | None = ...,
+        rating: HvacRating | None = ...,
+        stage_capacities_w: list[float] | None = ...,
+        stage_eirs: list[float] | None = ...,
+        stage_shrs: list[float] | None = ...,
+        speed_control_mode: SpeedControlModeName | None = ...,
+        plf_cd: float | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1733,6 +1768,66 @@ class AirConditioner:
     def cooling_setpoint_c(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def curves(self) -> HvacCurveSet | None: ...
+    @property
+    def rating(self) -> HvacRating | None: ...
+    @property
+    def stage_capacities_w(self) -> list[float] | None: ...
+    @property
+    def stage_eirs(self) -> list[float] | None: ...
+    @property
+    def stage_shrs(self) -> list[float] | None: ...
+    @property
+    def speed_control_mode(self) -> SpeedControlModeName | None: ...
+    @property
+    def plf_cd(self) -> float | None: ...
+    def __repr__(self) -> str: ...
+
+class RoomAC:
+    def __init__(
+        self,
+        name: str,
+        autosize: bool = ...,
+        capacity_w: float | None = ...,
+        eir: float | None = ...,
+        eer: float | None = ...,
+        zone_id: int | None = ...,
+        shr: float | None = ...,
+        heating_setpoint_c: float | None = ...,
+        cooling_setpoint_c: float | None = ...,
+        oversizing_factor: float | None = ...,
+        *,
+        curves: HvacCurveSet | None = ...,
+        rating: HvacRating | None = ...,
+        plf_cd: float | None = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def autosize(self) -> bool: ...
+    @property
+    def capacity_w(self) -> float | None: ...
+    @property
+    def eir(self) -> float | None: ...
+    @property
+    def eer(self) -> float | None: ...
+    @property
+    def zone_id(self) -> int | None: ...
+    @property
+    def shr(self) -> float | None: ...
+    @property
+    def heating_setpoint_c(self) -> float | None: ...
+    @property
+    def cooling_setpoint_c(self) -> float | None: ...
+    @property
+    def oversizing_factor(self) -> float | None: ...
+    @property
+    def curves(self) -> HvacCurveSet | None: ...
+    @property
+    def rating(self) -> HvacRating | None: ...
+    @property
+    def plf_cd(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
 class ASHPHeater:
@@ -1750,6 +1845,13 @@ class ASHPHeater:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        *,
+        curves: HvacCurveSet | None = ...,
+        rating: HvacRating | None = ...,
+        stage_capacities_w: list[float] | None = ...,
+        stage_eirs: list[float] | None = ...,
+        speed_control_mode: SpeedControlModeName | None = ...,
+        min_compressor_fraction: float | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1775,6 +1877,18 @@ class ASHPHeater:
     def cooling_setpoint_c(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def curves(self) -> HvacCurveSet | None: ...
+    @property
+    def rating(self) -> HvacRating | None: ...
+    @property
+    def stage_capacities_w(self) -> list[float] | None: ...
+    @property
+    def stage_eirs(self) -> list[float] | None: ...
+    @property
+    def speed_control_mode(self) -> SpeedControlModeName | None: ...
+    @property
+    def min_compressor_fraction(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
 class ASHPCooler:
@@ -1791,6 +1905,14 @@ class ASHPCooler:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        *,
+        curves: HvacCurveSet | None = ...,
+        rating: HvacRating | None = ...,
+        stage_capacities_w: list[float] | None = ...,
+        stage_eirs: list[float] | None = ...,
+        stage_shrs: list[float] | None = ...,
+        speed_control_mode: SpeedControlModeName | None = ...,
+        plf_cd: float | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1814,6 +1936,136 @@ class ASHPCooler:
     def cooling_setpoint_c(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def curves(self) -> HvacCurveSet | None: ...
+    @property
+    def rating(self) -> HvacRating | None: ...
+    @property
+    def stage_capacities_w(self) -> list[float] | None: ...
+    @property
+    def stage_eirs(self) -> list[float] | None: ...
+    @property
+    def stage_shrs(self) -> list[float] | None: ...
+    @property
+    def speed_control_mode(self) -> SpeedControlModeName | None: ...
+    @property
+    def plf_cd(self) -> float | None: ...
+    def __repr__(self) -> str: ...
+
+class MSHPCooler:
+    def __init__(
+        self,
+        name: str,
+        autosize: bool = ...,
+        capacity_w: float | None = ...,
+        seer: float | None = ...,
+        zone_id: int | None = ...,
+        shr: float | None = ...,
+        fan_power_w: float | None = ...,
+        heating_setpoint_c: float | None = ...,
+        cooling_setpoint_c: float | None = ...,
+        oversizing_factor: float | None = ...,
+        *,
+        curves: HvacCurveSet | None = ...,
+        rating: HvacRating | None = ...,
+        stage_capacities_w: list[float] | None = ...,
+        stage_eirs: list[float] | None = ...,
+        stage_shrs: list[float] | None = ...,
+        speed_control_mode: SpeedControlModeName | None = ...,
+        plf_cd: float | None = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def autosize(self) -> bool: ...
+    @property
+    def capacity_w(self) -> float | None: ...
+    @property
+    def seer(self) -> float | None: ...
+    @property
+    def zone_id(self) -> int | None: ...
+    @property
+    def shr(self) -> float | None: ...
+    @property
+    def fan_power_w(self) -> float | None: ...
+    @property
+    def heating_setpoint_c(self) -> float | None: ...
+    @property
+    def cooling_setpoint_c(self) -> float | None: ...
+    @property
+    def oversizing_factor(self) -> float | None: ...
+    @property
+    def curves(self) -> HvacCurveSet | None: ...
+    @property
+    def rating(self) -> HvacRating | None: ...
+    @property
+    def stage_capacities_w(self) -> list[float] | None: ...
+    @property
+    def stage_eirs(self) -> list[float] | None: ...
+    @property
+    def stage_shrs(self) -> list[float] | None: ...
+    @property
+    def speed_control_mode(self) -> SpeedControlModeName | None: ...
+    @property
+    def plf_cd(self) -> float | None: ...
+    def __repr__(self) -> str: ...
+
+class MSHPHeater:
+    def __init__(
+        self,
+        name: str,
+        autosize: bool = ...,
+        capacity_w: float | None = ...,
+        hspf: float | None = ...,
+        zone_id: int | None = ...,
+        backup_capacity_w: float | None = ...,
+        backup_fuel: str | None = ...,
+        fan_power_w: float | None = ...,
+        heating_setpoint_c: float | None = ...,
+        cooling_setpoint_c: float | None = ...,
+        oversizing_factor: float | None = ...,
+        *,
+        curves: HvacCurveSet | None = ...,
+        rating: HvacRating | None = ...,
+        stage_capacities_w: list[float] | None = ...,
+        stage_eirs: list[float] | None = ...,
+        speed_control_mode: SpeedControlModeName | None = ...,
+        min_compressor_fraction: float | None = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def autosize(self) -> bool: ...
+    @property
+    def capacity_w(self) -> float | None: ...
+    @property
+    def hspf(self) -> float | None: ...
+    @property
+    def zone_id(self) -> int | None: ...
+    @property
+    def backup_capacity_w(self) -> float | None: ...
+    @property
+    def backup_fuel(self) -> str | None: ...
+    @property
+    def fan_power_w(self) -> float | None: ...
+    @property
+    def heating_setpoint_c(self) -> float | None: ...
+    @property
+    def cooling_setpoint_c(self) -> float | None: ...
+    @property
+    def oversizing_factor(self) -> float | None: ...
+    @property
+    def curves(self) -> HvacCurveSet | None: ...
+    @property
+    def rating(self) -> HvacRating | None: ...
+    @property
+    def stage_capacities_w(self) -> list[float] | None: ...
+    @property
+    def stage_eirs(self) -> list[float] | None: ...
+    @property
+    def speed_control_mode(self) -> SpeedControlModeName | None: ...
+    @property
+    def min_compressor_fraction(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
 class ElectricBaseboard:
@@ -3492,6 +3744,10 @@ class ParsedInputs:
 class DwellingBlueprintRef:
     """The frozen blueprint a dwelling was built from."""
     def parsed_inputs(self) -> ParsedInputs: ...
+    def hvac_stage_table(self, name: str) -> HvacStageTable | None:
+        """The frozen blueprint's composition-resolved stage table for the
+        named DX equipment, or ``None`` when no matching DX equipment exists.
+        Capacities are still deferred to autosizing; the ratios are populated."""
 
 # ---------------------------------------------------------------------------
 # DwellingBlueprint
@@ -3512,6 +3768,10 @@ class DwellingBlueprint:
         **unexpected: object,
     ) -> DwellingBlueprint: ...
     def equipment_names(self) -> list[str]: ...
+    def hvac_stage_table(self, name: str) -> HvacStageTable | None:
+        """The composition-resolved stage table for the named DX equipment,
+        or ``None`` when no matching DX equipment exists. ``stage_capacities_w``
+        is ``None`` while the capacity is deferred to autosizing."""
     def remove_equipment(self, name: str) -> None: ...
     def remove_equipment_by_end_use(self, end_uses: EndUse | list[EndUse]) -> int: ...
     def add_equipment(self, obj: Any) -> None: ...
@@ -3656,6 +3916,10 @@ class Dwelling:
     def equipment_descriptors(self) -> list[EquipmentDescriptor]: ...
     def equipment(self) -> list[Equipment]: ...
     def equipment_names(self) -> list[str]: ...
+    def hvac_stage_table(self, name: str) -> HvacStageTable | None:
+        """The post-autosize stage table for the named DX equipment, or
+        ``None`` when no matching DX equipment exists. ``stage_capacities_w``
+        is populated even when the unit was autosized."""
     def equipment_zip(self, name: str) -> dict[str, float | bool] | None: ...
     def thermostat_band_range(self, name: str) -> tuple[float, float] | None: ...
     def thermostat_axes(self, name: str) -> list[str] | None: ...

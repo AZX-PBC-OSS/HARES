@@ -198,3 +198,129 @@ class ArrowArrayExportable(Protocol):
         """The object's schema and data as capsules holding the Arrow C
         array interface."""
         ...
+
+
+# ---------------------------------------------------------------------------
+# HVAC performance curves and stage tables
+# ---------------------------------------------------------------------------
+
+HvacRatingKindName = Literal[
+    "SEER",
+    "SEER2",
+    "EER",
+    "EER2",
+    "CEER",
+    "KW_PER_TON",
+    "HSPF",
+    "HSPF2",
+    "AFUE",
+    "PERCENT",
+    "COP",
+    "CSPF",
+]
+
+SpeedControlModeName = Literal[
+    "single_speed",
+    "two_speed_setpoint",
+    "two_speed_time",
+    "two_speed_alternating",
+    "multi_speed_interpolated",
+    "variable_speed",
+]
+
+
+class HvacRating(TypedDict):
+    """A declared efficiency rating: its metric and value.
+
+    ``kind`` is the canonical uppercase metric name; ``value`` is in the
+    metric's own unit (SEER/EER dimensionless, ``KW_PER_TON`` in kW/ton).
+    """
+
+    kind: HvacRatingKindName
+    value: float
+
+
+class HvacCurveRatingPoint(TypedDict):
+    """The rated operating anchor a curve set is validated against.
+
+    ``x1_c`` is the indoor entering-air temperature (cooling wet-bulb or
+    heating dry-bulb) and ``x2_c`` the outdoor/source temperature, both in
+    Celsius.
+    """
+
+    x1_c: float
+    x2_c: float
+
+
+class HvacCurveBounds(TypedDict):
+    """Declared temperature and dimensionless bounds for a curve set.
+
+    Each axis is paired: supply both endpoints or neither.
+    """
+
+    x1_min_c: NotRequired[float]
+    x1_max_c: NotRequired[float]
+    x2_min_c: NotRequired[float]
+    x2_max_c: NotRequired[float]
+    ff_min: NotRequired[float]
+    ff_max: NotRequired[float]
+    plf_min: NotRequired[float]
+    plf_max: NotRequired[float]
+
+
+class HvacStageCurveBounds(TypedDict):
+    """Per-stage flow-fraction and part-load bounds, each axis paired."""
+
+    ff_min: NotRequired[float]
+    ff_max: NotRequired[float]
+    plf_min: NotRequired[float]
+    plf_max: NotRequired[float]
+
+
+class HvacStageCurves(TypedDict):
+    """One stage's performance curves.
+
+    ``capacity_ft``/``eir_ft`` are the six-coefficient temperature
+    polynomials and ``capacity_ff``/``eir_ff``/``plf_fplr`` the
+    three-coefficient flow/part-load quadratics.
+    """
+
+    capacity_ft: NotRequired[list[float]]
+    eir_ft: NotRequired[list[float]]
+    capacity_ff: NotRequired[list[float]]
+    eir_ff: NotRequired[list[float]]
+    plf_fplr: NotRequired[list[float]]
+    bounds: NotRequired[HvacStageCurveBounds]
+
+
+class HvacCurveSet(TypedDict):
+    """The typed performance-curve set a DX constructor accepts.
+
+    ``stages`` is required and non-empty; one entry broadcasts across every
+    effective stage. ``bounds`` and ``rated_point`` are optional.
+    """
+
+    stages: list[HvacStageCurves]
+    bounds: NotRequired[HvacCurveBounds]
+    rated_point: NotRequired[HvacCurveRatingPoint]
+
+
+class HvacStageTable(TypedDict):
+    """The composition-resolved stage table of one DX equipment unit.
+
+    Read from ``DwellingBlueprint.hvac_stage_table`` (before the build) and
+    ``Dwelling.hvac_stage_table`` (after autosizing). ``stage_capacities_w``
+    is ``None`` on the pre-build surface while the capacity is deferred to
+    autosizing; ``stage_capacity_ratios`` is populated even then. The
+    optional keys are omitted when the unit does not carry them.
+    """
+
+    stage_capacities_w: list[float] | None
+    stage_capacity_ratios: NotRequired[list[float]]
+    stage_eirs: list[float]
+    stage_shrs: NotRequired[list[float]]
+    curves: NotRequired[HvacCurveSet]
+    speed_control_mode: NotRequired[SpeedControlModeName]
+    plf_cd: NotRequired[float]
+    rating: NotRequired[HvacRating]
+    autosize: bool

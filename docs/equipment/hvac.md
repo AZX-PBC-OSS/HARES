@@ -99,6 +99,60 @@ A multi-speed `CSPF` unit resolves in precedence order:
 2. Otherwise, and only for a 4-speed ductless MSHP Cooler whose declared 4-speed SEER family resolves as declared, the Park et al. (2020) Table B1 alternative linear fit bridges the rating: `SEER = 1.039 * CSPF - 0.088` in Wh/Wh. The bridged SEER must lie inside the paper's Table 4 market-screening envelope ([4.10, 12.31] Wh/Wh), and the bridge emits one consolidated warning naming the citation, the market-screening caveat (the fit is a market-screening approximation, not a primary-source rating conversion), and the native-CSV override. Citation note: the `R^2 = 1.000` statistic belongs to this Table B1 linear equation; the paper's primary sigmoid fit and its statistics are a different equation and are never attached here.
 3. Every other multi-speed `CSPF` configuration without native rows (two-speed mini-splits, ducted equipment, ground- and water-source heat pumps) fails closed with a missing-rated-point error naming the equipment and why no conversion applies.
 
+## Typed Performance Curves and Python DX API
+
+**Source**: `crates/hares-equipment/src/hvac/curve_config.rs`, `crates/hares-input/src/hpxml/resolve_hvac.rs`, `crates/hares-python/src/py_hvac.rs`, `python/hares/_hares_types.py`
+
+### Typed Curve Schema
+
+The typed curve set (`HvacCurveSetConfig`, `#[serde(deny_unknown_fields)]`) replaces the legacy coefficient strings for programmatic and Python DX equipment:
+
+| Field | Shape | Meaning |
+|-------|-------|---------|
+| `stages` | `[HvacStageCurvesConfig]`, required, non-empty | One entry broadcasts across every effective stage; otherwise the length must equal the effective stage count |
+| `bounds` | `HvacCurveBoundsConfig` | Declared temperature and dimensionless bounds |
+| `rated_point` | `HvacCurveRatingPointConfig` | Rated anchor `{x1_c, x2_c}` used by the positivity and normalization checks |
+
+A stage carries `capacity_ft` and `eir_ft` (six-coefficient biquadratics), `capacity_ff`, `eir_ff`, and `plf_fplr` (three-coefficient quadratics), and per-stage `bounds`. `capacity_ft`/`eir_ft` are paired per stage and across stages, as are `capacity_ff`/`eir_ff`; for a multi-stage set `plf_fplr` is supplied on every stage or none. Temperature bounds pair each axis (`x1_min_c` with `x1_max_c`, `x2_min_c` with `x2_max_c`); flow and part-load bounds pair likewise. An unknown key, a wrong type, a bad array length, a vacuous all-`None` stage, or an empty bounds object is a hard error. A config that declares both `curves` and any legacy coefficient string (including a blank string), or both a `plf_fplr` curve and an explicit `plf_cd`, fails closed at init.
+
+### Analytical Validation Envelopes
+
+`HvacCurveSetConfig::validate` proves positivity analytically rather than by grid sampling. The biquadratic temperature curves are checked over at most nine candidate points (four corners, the four edge vertices, and the interior stationary point when the Hessian is well conditioned), and the quadratic flow and part-load curves over at most three (endpoints and the vertex). The validation domain for a temperature axis is the declared `curves.bounds` interval when present, otherwise a mode-scoped HARES operating envelope:
+
+| Mode | `x1` (indoor) | `x2` (outdoor/source) |
+|------|---------------|-----------------------|
+| Cooling, air | 13.88 to 23.88 C | 18.33 to 51.66 C |
+| Heating, air | 15.0 to 27.0 C | -20.0 to 20.0 C |
+| Cooling, water | 13.88 to 23.88 C | 5.0 to 35.0 C |
+| Heating, water | 15.0 to 27.0 C | 0.0 to 30.0 C |
+
+Flow-fraction curves default to `[0.5, 1.5]` when no bound is declared. Full-domain `capacity_ft > 0.0` is deliberately not required, so cold-climate negative capacity diagnostics survive. Rated-point positivity (`capacity_ft`, `eir_ft`, `capacity_ff`, `eir_ff` at the rated anchor and at flow fraction 1.0) is always enforced. A one-shot runtime `1e-6` floor on EIR outputs guards against out-of-envelope extrapolation.
+
+### Bounds Precedence
+
+Effective bounds resolve per axis in strict order:
+
+```text
+stage.bounds > curves.bounds > parent flat field > runtime default
+```
+
+When a parent flat bound and `curves.bounds` disagree on the same axis, `curves.bounds` wins and one bounded structured warning names both paths and values. A non-fatal normalization warning also fires when a curve's rated-point or `PLF(1.0)` value departs from 1.0 beyond the documented tolerance.
+
+### Python DX and Mini-Split Constructors
+
+`RoomAC`, `MSHPCooler`, and `MSHPHeater` are first-class constructors. All six DX constructors accept `curves`, `rating`, and their applicable stage ladder and speed-control keywords. Central and heat-pump cooling constructors also accept `stage_shrs`, every cooling constructor accepts `plf_cd`, and heat-pump heaters accept `min_compressor_fraction`. On fixed-capacity multi-stage equipment, `stage_capacities_w` can replace a redundant scalar `capacity_w`: the final stage supplies the rated scalar during composition. Likewise, the final `stage_eirs` entry supplies an omitted scalar EIR. The `curves` keyword is a plain dict deserialized into `HvacCurveSetConfig`; `rating` is a `{kind, value}` dict using the canonical uppercase metric names. `RoomAC` is scalar: it has no `fan_power_w` parameter or multi-stage parameters and rejects a multi-stage `curves` set. A declared `rating` conflicts with an explicit `eir`/`eer`/`seer`/`hspf` on the same constructor.
+
+A mini-split routes to the `MSHP Cooler` / `MSHP Heater` class, so it takes the mini-split defaults (a four-speed variable-speed ladder, the mini-split curve family, and a crankcase default with no required ASHP backup capacity). `ASHPCooler(..., is_mini_split=True)` and `ASHPHeater(..., is_mini_split=True)` take the same route.
+
+### Stage-Table Inspection
+
+Two read-only surfaces expose the composition-resolved stage table of a DX unit:
+
+- `DwellingBlueprint.hvac_stage_table(name)` and `DwellingBlueprintRef.hvac_stage_table(name)` read the composition-resolved spec before the build. While the capacity is deferred to autosizing, `stage_capacities_w` is `None` and `stage_capacity_ratios` is already populated.
+- `Dwelling.hvac_stage_table(name)` reads the post-autosize spec, so `stage_capacities_w` is populated even for an autosized unit.
+
+Both return `None` for an absent or non-DX equipment name, and the returned `HvacStageTable` dict carries the capacity ladder, the ratios, the stage EIRs, the optional stage SHRs, the typed `curves`, the speed-control mode (as its Python literal token), the PLF coefficient, and the declared `rating`.
+
 ## Heat Pump
 
 **Source**: `crates/hares-equipment/src/hvac/heat_pump/`
@@ -297,8 +351,8 @@ Both boilers model a hydronic circulation-pump electric draw from the shared `fa
 
 ### Variants
 
-- **Central AC**: 312 CFM/ton default (ResStock/OCHRE calibrated)
-- **Room AC**: 312 CFM/ton default
+- **Central AC**: 400 CFM/ton default (ResStock/OCHRE calibrated)
+- **Room AC**: 320 CFM/ton default
 
 ### Psychrometric Coil Model
 
