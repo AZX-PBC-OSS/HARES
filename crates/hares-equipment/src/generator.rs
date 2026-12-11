@@ -28,7 +28,7 @@ use hares_types::{
     CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection,
     LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    ThermalCategory, ZoneId, telemetry_keys as tk,
+    TelemetrySlotCache, ThermalCategory, ZoneId, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -886,6 +886,37 @@ pub struct Generator {
     /// When false, generator is locked off regardless of net load.
     /// Set via `SelfConsumption { enabled: false }`.
     self_consumption_enabled: bool,
+    telemetry_caches: GeneratorTelemetryCaches,
+}
+
+/// Slot caches for the generator's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place. Combustion
+/// generators and fuel cells share the struct; each instance owns its own
+/// caches.
+#[derive(Debug, Default)]
+struct GeneratorTelemetryCaches {
+    electric_output_kw: TelemetrySlotCache,
+    parasitic_kw: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    fuel_idle_w: TelemetrySlotCache,
+    fuel_load_w: TelemetrySlotCache,
+    eta_electric: TelemetrySlotCache,
+    ramp_limited: TelemetrySlotCache,
+    thermal_power_delivered_w: TelemetrySlotCache,
+    thermal_available_w: TelemetrySlotCache,
+    thermal_output_w: TelemetrySlotCache,
+    heat_rec_ratio: TelemetrySlotCache,
+    flue_loss_w: TelemetrySlotCache,
+    jacket_water_w: TelemetrySlotCache,
+    lube_oil_w: TelemetrySlotCache,
+    exhaust_water_w: TelemetrySlotCache,
+    loop_return_temp_c: TelemetrySlotCache,
+    supply_temp_jacket_c: TelemetrySlotCache,
+    supply_temp_exhaust_c: TelemetrySlotCache,
+    fuel_cell_dc_kw: TelemetrySlotCache,
+    fuel_cell_inverter_loss_w: TelemetrySlotCache,
+    fuel_cell_stack_heat_w: TelemetrySlotCache,
 }
 
 impl Generator {
@@ -1051,6 +1082,7 @@ impl Generator {
             mode: OperatingMode::Off,
             power_setpoint_w: None,
             self_consumption_enabled: true,
+            telemetry_caches: GeneratorTelemetryCaches::default(),
         }
     }
 
@@ -1188,6 +1220,9 @@ impl Generator {
         self.efficiency.validate()?;
         self.curve_from_file = c.efficiency_curve_points.is_some();
 
+        // Re-init replaces the CHP wiring, including removing a formerly
+        // configured loop when the new config has no CHP fluid connection.
+        self.chp_loop_id = None;
         if (self.eta_jacket_water > 0.0 || self.eta_lube_oil > 0.0 || self.eta_exhaust > 0.0)
             && let Some(lid) = c.loop_id
         {
@@ -1679,20 +1714,53 @@ impl Equipment for Generator {
         };
         self.mode = mode;
 
-        self.telemetry.set(tk::ELECTRIC_OUTPUT_KW, output_w);
-        self.telemetry.set(tk::PARASITIC_KW, parasitic_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_w);
-        self.telemetry.set(tk::FUEL_IDLE_W, idle_fuel_w);
-        self.telemetry.set(tk::FUEL_LOAD_W, load_fuel_w);
-        self.telemetry.set(tk::ETA_ELECTRIC, eta);
-        self.telemetry
-            .set(tk::RAMP_LIMITED, if ramp_limited { 1.0 } else { 0.0 });
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_output_kw,
+            tk::ELECTRIC_OUTPUT_KW,
+            output_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.parasitic_kw,
+            tk::PARASITIC_KW,
+            parasitic_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_idle_w,
+            tk::FUEL_IDLE_W,
+            idle_fuel_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_load_w,
+            tk::FUEL_LOAD_W,
+            load_fuel_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.eta_electric,
+            tk::ETA_ELECTRIC,
+            eta,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ramp_limited,
+            tk::RAMP_LIMITED,
+            if ramp_limited { 1.0 } else { 0.0 },
+        );
 
         if has_thermal {
-            self.telemetry
-                .set(tk::THERMAL_AVAILABLE_W, q_thermal_available_w);
-            self.telemetry
-                .set(tk::THERMAL_OUTPUT_W, q_thermal_effective_w);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.thermal_available_w,
+                tk::THERMAL_AVAILABLE_W,
+                q_thermal_available_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.thermal_output_w,
+                tk::THERMAL_OUTPUT_W,
+                q_thermal_effective_w,
+            );
             // thermal_power_delivered_w tracks what was actually written to fluid port
             // contributions. When a fluid port exists, it equals q_thermal_effective_w
             // (set at the PortContribution::Fluid construction site). When CHP is active
@@ -1703,19 +1771,51 @@ impl Equipment for Generator {
             } else {
                 0.0
             };
-            self.telemetry
-                .set(tk::THERMAL_POWER_DELIVERED_W, delivered_w);
-            self.telemetry.set(tk::HEAT_REC_RATIO, heat_rec_ratio);
-            self.telemetry
-                .set(tk::LOOP_RETURN_TEMP_C, self.return_temp_c);
-            self.telemetry.set(tk::FLUE_LOSS_W, q_flue_eff_w);
-            self.telemetry.set(tk::JACKET_WATER_W, q_jacket_eff_w);
-            self.telemetry.set(tk::LUBE_OIL_W, q_lube_eff_w);
-            self.telemetry.set(tk::EXHAUST_WATER_W, q_exhaust_eff_w);
-            self.telemetry
-                .set(tk::SUPPLY_TEMP_JACKET_C, self.supply_temp_jacket_c);
-            self.telemetry
-                .set(tk::SUPPLY_TEMP_EXHAUST_C, self.supply_temp_exhaust_c);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.thermal_power_delivered_w,
+                tk::THERMAL_POWER_DELIVERED_W,
+                delivered_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.heat_rec_ratio,
+                tk::HEAT_REC_RATIO,
+                heat_rec_ratio,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.loop_return_temp_c,
+                tk::LOOP_RETURN_TEMP_C,
+                self.return_temp_c,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.flue_loss_w,
+                tk::FLUE_LOSS_W,
+                q_flue_eff_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.jacket_water_w,
+                tk::JACKET_WATER_W,
+                q_jacket_eff_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.lube_oil_w,
+                tk::LUBE_OIL_W,
+                q_lube_eff_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.exhaust_water_w,
+                tk::EXHAUST_WATER_W,
+                q_exhaust_eff_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.supply_temp_jacket_c,
+                tk::SUPPLY_TEMP_JACKET_C,
+                self.supply_temp_jacket_c,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.supply_temp_exhaust_c,
+                tk::SUPPLY_TEMP_EXHAUST_C,
+                self.supply_temp_exhaust_c,
+            );
 
             // Observer capture: record per-stream heat recovery for diagnostics.
             #[cfg(feature = "observe")]
@@ -1734,11 +1834,21 @@ impl Equipment for Generator {
             }
         }
         if is_fuel_cell {
-            self.telemetry.set(tk::FUEL_CELL_DC_KW, dc_w);
-            self.telemetry
-                .set(tk::FUEL_CELL_INVERTER_LOSS_W, inverter_loss_w);
-            self.telemetry
-                .set(tk::FUEL_CELL_STACK_HEAT_W, stack_cooling_w);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_cell_dc_kw,
+                tk::FUEL_CELL_DC_KW,
+                dc_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_cell_inverter_loss_w,
+                tk::FUEL_CELL_INVERTER_LOSS_W,
+                inverter_loss_w,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_cell_stack_heat_w,
+                tk::FUEL_CELL_STACK_HEAT_W,
+                stack_cooling_w,
+            );
             // Observer capture: record fuel cell internal physics for diagnostics.
             #[cfg(feature = "observe")]
             {
@@ -4515,6 +4625,98 @@ mod tests {
         assert!(
             (generator2.telemetry().get(tk::ELECTRIC_OUTPUT_KW).unwrap() - saved).abs()
                 < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn reinitialization_refreshes_telemetry_after_chp_schema_changes() {
+        let plain = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let chp = gen_config(&[
+            (KEY_ETA_JACKET_WATER, 0.15.into()),
+            (KEY_ETA_LUBE_OIL, 0.05.into()),
+            (KEY_ETA_EXHAUST, 0.20.into()),
+            (KEY_DELTA_W_PER_S, 100000.0.into()),
+            (KEY_LOOP_ID, 7.0.into()),
+        ]);
+        let env = base_env();
+
+        fn init_and_step(
+            generator: &mut Generator,
+            config: &EquipmentConfig,
+            env: &EnvironmentState,
+        ) {
+            generator.init(config, env).unwrap();
+            generator
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 5000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .unwrap();
+            let mut ports = ports_for(generator);
+            generator
+                .step(env, Duration::from_secs(1), &mut ports)
+                .unwrap();
+        }
+
+        fn stepped(config: &EquipmentConfig, env: &EnvironmentState) -> Generator {
+            let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+            init_and_step(&mut generator, config, env);
+            generator
+        }
+
+        fn telemetry_bits(generator: &Generator) -> std::collections::BTreeMap<&str, u64> {
+            generator
+                .telemetry()
+                .iter()
+                .map(|(key, value)| (key, value.to_bits()))
+                .collect()
+        }
+
+        // Warm every base-channel cache before re-init adds the CHP keys.
+        let mut reused = stepped(&plain, &env);
+        init_and_step(&mut reused, &chp, &env);
+        let fresh_chp = stepped(&chp, &env);
+        assert!(
+            reused
+                .ports()
+                .iter()
+                .any(|port| port.port_type == PortType::Fluid),
+            "fixture: the CHP config must declare its fluid loop"
+        );
+        assert!(
+            fresh_chp.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap() > 0.0,
+            "fixture: the CHP step must publish recovered heat"
+        );
+        assert_eq!(
+            telemetry_bits(&reused),
+            telemetry_bits(&fresh_chp),
+            "adding the CHP schema must refresh every warm base-channel cache"
+        );
+
+        // Re-init back to the smaller schema and verify the base channels again.
+        init_and_step(&mut reused, &plain, &env);
+        let fresh_plain = stepped(&plain, &env);
+        assert!(
+            !fresh_plain.telemetry().contains_key(tk::THERMAL_OUTPUT_W),
+            "fixture: the plain config has no CHP channels"
+        );
+        assert!(
+            fresh_plain.telemetry().get(tk::ELECTRIC_OUTPUT_KW).unwrap() > 0.0,
+            "fixture: the plain step must publish generation"
+        );
+        assert!(
+            reused
+                .ports()
+                .iter()
+                .all(|port| port.port_type != PortType::Fluid),
+            "removing CHP must also remove its fluid loop from the reused generator"
+        );
+        assert_eq!(
+            telemetry_bits(&reused),
+            telemetry_bits(&fresh_plain),
+            "replacing the CHP schema with the base schema must not leave stale writes"
         );
     }
 

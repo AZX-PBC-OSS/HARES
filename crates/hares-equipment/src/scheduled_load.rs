@@ -8,7 +8,8 @@ use hares_types::{
     BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, telemetry_keys as tk,
+    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -146,6 +147,19 @@ pub struct ScheduledLoad {
     /// is the reference draw).
     last_nominal_draw_w: Option<f64>,
     power_source: ScheduleSource,
+    telemetry_caches: ScheduledLoadTelemetryCaches,
+}
+
+/// Slot caches for the scheduled load's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct ScheduledLoadTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    total_sensible_gain_w: TelemetrySlotCache,
+    latent_gain_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
 }
 
 impl ScheduledLoad {
@@ -193,6 +207,7 @@ impl ScheduledLoad {
             power_setpoint_override: None,
             last_nominal_draw_w: None,
             power_source: ScheduleSource::Constant(0.0),
+            telemetry_caches: ScheduledLoadTelemetryCaches::default(),
         }
     }
 
@@ -377,11 +392,31 @@ impl Equipment for ScheduledLoad {
             self.last_non_zero_power_w = 0.0;
             self.last_non_zero_gas_w = 0.0;
             self.last_nominal_draw_w = None;
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::TOTAL_SENSIBLE_GAIN_W, 0.0);
-            self.telemetry.set(tk::LATENT_GAIN_W, 0.0);
-            self.telemetry.set(tk::FUEL_INPUT_W, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.total_sensible_gain_w,
+                tk::TOTAL_SENSIBLE_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_gain_w,
+                tk::LATENT_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_input_w,
+                tk::FUEL_INPUT_W,
+                0.0,
+            );
             self.core_output = CoreOutput {
                 flows: CoreFlows {
                     electric_w: Some(ElectricPower::Consumption(0.0)),
@@ -418,11 +453,31 @@ impl Equipment for ScheduledLoad {
             self.last_non_zero_power_w = 0.0;
             self.last_non_zero_gas_w = 0.0;
             self.last_nominal_draw_w = None;
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::TOTAL_SENSIBLE_GAIN_W, 0.0);
-            self.telemetry.set(tk::LATENT_GAIN_W, 0.0);
-            self.telemetry.set(tk::FUEL_INPUT_W, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.total_sensible_gain_w,
+                tk::TOTAL_SENSIBLE_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_gain_w,
+                tk::LATENT_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_input_w,
+                tk::FUEL_INPUT_W,
+                0.0,
+            );
             self.core_output = CoreOutput {
                 flows: CoreFlows {
                     electric_w: Some(ElectricPower::Consumption(0.0)),
@@ -579,13 +634,31 @@ impl Equipment for ScheduledLoad {
         // step leaves the checkpointed state unchanged.
         self.last_nominal_draw_w = last_nominal_draw_w;
 
-        self.telemetry.set(tk::ELECTRIC_KW, electric_power_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry
-            .set(tk::TOTAL_SENSIBLE_GAIN_W, total_sensible_w);
-        self.telemetry.set(tk::LATENT_GAIN_W, latent_gain_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, gas_consumption_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.total_sensible_gain_w,
+            tk::TOTAL_SENSIBLE_GAIN_W,
+            total_sensible_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_gain_w,
+            tk::LATENT_GAIN_W,
+            latent_gain_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            gas_consumption_w,
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_power_w.max(0.0))),
@@ -1525,6 +1598,82 @@ mod tests {
             Some(base),
             "a restore replaces the base: the checkpoint's flat draw divides \
              by the commanded draw, never by the pre-restore override"
+        );
+    }
+
+    fn telemetry_bits(telemetry: &hares_types::Telemetry) -> std::collections::BTreeMap<&str, u64> {
+        telemetry
+            .iter()
+            .map(|(key, value)| (key, value.to_bits()))
+            .collect()
+    }
+
+    /// A checkpoint restore onto an instance whose slot caches were warmed
+    /// against the pre-restore run must leave the next step publishing exactly
+    /// what a cold-cache instance restored from the same blob publishes. The
+    /// restore keeps the key set, so the warm caches stay valid and the two
+    /// must agree bit for bit.
+    #[test]
+    fn restore_then_step_matches_a_cold_cache_restore() {
+        let config = config_with_extras(
+            "s",
+            "Lighting",
+            &[1.5],
+            &[(KEY_SENSIBLE_GAIN_FRACTION, 0.5.into())],
+        );
+        let env = base_env();
+        let ports_for = || PortSlots {
+            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        let build = || {
+            let mut load =
+                ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+            load.init(&config, &env).unwrap();
+            load
+        };
+
+        let mut source = build();
+        for _ in 0..3 {
+            let mut ports = ports_for();
+            source
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+        }
+        let state = source.save_state().unwrap();
+
+        // The target steps before the restore, warming its slot caches.
+        let mut target = build();
+        {
+            let mut ports = ports_for();
+            target
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+        }
+        target.load_state(&state).unwrap();
+
+        // The reference is restored into a cold-cache instance.
+        let mut reference = build();
+        reference.load_state(&state).unwrap();
+
+        for load in [&mut target, &mut reference] {
+            let mut ports = ports_for();
+            load.step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+        }
+
+        assert!(
+            reference
+                .telemetry()
+                .get(tk::ELECTRIC_KW)
+                .is_some_and(|p| p > 0.0),
+            "fixture: the restored step must publish a positive electric draw"
+        );
+        assert_eq!(
+            telemetry_bits(target.telemetry()),
+            telemetry_bits(reference.telemetry()),
+            "a warm-cache instance restored from a blob must step to exactly a \
+             cold-cache instance restored from the same blob"
         );
     }
 

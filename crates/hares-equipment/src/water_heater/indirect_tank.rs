@@ -19,7 +19,8 @@ use hares_types::{
     CoreState, DRLevel, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage,
     FluidNodeId, FluidType, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
     PortContribution, PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry,
-    TelemetryField, ThermalCategory, demand_response_command, telemetry_keys as tk,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, demand_response_command,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,6 +119,21 @@ pub struct IndirectTank {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    telemetry_caches: IndirectTankTelemetryCaches,
+}
+
+/// Slot caches for the indirect tank's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct IndirectTankTelemetryCaches {
+    tank_avg_temp_c: TelemetrySlotCache,
+    electric_kw: TelemetrySlotCache,
+    electric_power_w: TelemetrySlotCache,
+    draw_flow_rate_kg_s: TelemetrySlotCache,
+    unmet_load_w: TelemetrySlotCache,
+    outlet_temp_c: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
 }
 
 impl IndirectTank {
@@ -199,6 +215,7 @@ impl IndirectTank {
             ctrl_load_fraction: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            telemetry_caches: IndirectTankTelemetryCaches::default(),
         }
     }
 
@@ -602,15 +619,40 @@ impl Equipment for IndirectTank {
 
         let avg_temp_c =
             weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3());
-        self.telemetry.set(tk::TANK_AVG_TEMP_C, avg_temp_c);
-        self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-        self.telemetry.set(tk::ELECTRIC_POWER_W, hx_power_w);
-        self.telemetry.set(tk::DRAW_FLOW_RATE_KG_S, total_draw_kg_s);
-        self.telemetry.set(tk::UNMET_LOAD_W, draw.unmet_load_w);
-        self.telemetry.set(tk::OUTLET_TEMP_C, draw.outlet_temp_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.tank_avg_temp_c,
+            tk::TANK_AVG_TEMP_C,
+            avg_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_power_w,
+            tk::ELECTRIC_POWER_W,
+            hx_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            total_draw_kg_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.unmet_load_w,
+            tk::UNMET_LOAD_W,
+            draw.unmet_load_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.outlet_temp_c,
+            tk::OUTLET_TEMP_C,
+            draw.outlet_temp_c,
+        );
         let has_nonzero_flow = hx_power_w > 0.0;
         let mode = mode.resolve_idle(has_nonzero_flow, Some(hx_power_w.max(0.0)));
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
             if mode == OperatingMode::Heating {
                 1.0

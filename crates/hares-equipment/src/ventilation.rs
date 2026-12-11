@@ -22,7 +22,8 @@ use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, ScheduleSource, Telemetry, TelemetryField, ZoneId, demand_response_command,
+    PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache, ZoneId,
+    demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -381,6 +382,24 @@ pub struct Ventilation {
     mode: OperatingMode,
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
+    telemetry_caches: VentilationTelemetryCaches,
+}
+
+/// Slot caches for the ventilation unit's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct VentilationTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    fan_power_w: TelemetrySlotCache,
+    vent_supply_fan_power_w: TelemetrySlotCache,
+    vent_exhaust_fan_power_w: TelemetrySlotCache,
+    sensible_recovery_w: TelemetrySlotCache,
+    latent_recovery_w: TelemetrySlotCache,
+    vent_defrost_fraction: TelemetrySlotCache,
+    bypass_active: TelemetrySlotCache,
+    supply_temp_c: TelemetrySlotCache,
 }
 
 impl Ventilation {
@@ -452,6 +471,7 @@ impl Ventilation {
             mode: OperatingMode::Off,
             dr_level: DRLevel::Normal,
             dr_duration_remaining_s: None,
+            telemetry_caches: VentilationTelemetryCaches::default(),
         }
     }
 
@@ -707,17 +727,56 @@ impl Equipment for Ventilation {
             // with the effectiveness to zero.
             self.effective_flow_rate_m3_s = 0.0;
 
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_SUPPLY_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_EXHAUST_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::SENSIBLE_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::LATENT_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::VENT_DEFROST_FRACTION, 0.0);
-            self.telemetry
-                .set(tk::SUPPLY_TEMP_C, env.weather.outdoor_temp_c);
-            self.telemetry.set(tk::BYPASS_ACTIVE, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fan_power_w,
+                tk::FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_supply_fan_power_w,
+                tk::VENT_SUPPLY_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_exhaust_fan_power_w,
+                tk::VENT_EXHAUST_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.sensible_recovery_w,
+                tk::SENSIBLE_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_recovery_w,
+                tk::LATENT_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_defrost_fraction,
+                tk::VENT_DEFROST_FRACTION,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.supply_temp_c,
+                tk::SUPPLY_TEMP_C,
+                env.weather.outdoor_temp_c,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.bypass_active,
+                tk::BYPASS_ACTIVE,
+                0.0,
+            );
             self.mode = self.mode.resolve_idle(false, None);
             self.core_output = CoreOutput {
                 flows: CoreFlows {
@@ -781,17 +840,56 @@ impl Equipment for Ventilation {
             // for the propagation, whatever the rated-times-fraction product
             // rounded to.
             self.effective_flow_rate_m3_s = 0.0;
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_SUPPLY_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_EXHAUST_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::SENSIBLE_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::LATENT_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::VENT_DEFROST_FRACTION, 0.0);
-            self.telemetry
-                .set(tk::SUPPLY_TEMP_C, env.weather.outdoor_temp_c);
-            self.telemetry.set(tk::BYPASS_ACTIVE, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fan_power_w,
+                tk::FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_supply_fan_power_w,
+                tk::VENT_SUPPLY_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_exhaust_fan_power_w,
+                tk::VENT_EXHAUST_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.sensible_recovery_w,
+                tk::SENSIBLE_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_recovery_w,
+                tk::LATENT_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_defrost_fraction,
+                tk::VENT_DEFROST_FRACTION,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.supply_temp_c,
+                tk::SUPPLY_TEMP_C,
+                env.weather.outdoor_temp_c,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.bypass_active,
+                tk::BYPASS_ACTIVE,
+                0.0,
+            );
             self.effective_sensible_effectiveness = 0.0;
             self.effective_latent_effectiveness = 0.0;
             self.mode = self.mode.resolve_idle(false, None);
@@ -906,24 +1004,57 @@ impl Equipment for Ventilation {
         // double-counting. Equipment reports fan power and telemetry only.
 
         // Telemetry
-        self.telemetry.set(tk::ELECTRIC_KW, fan_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::FAN_POWER_W, effective_fan_power_w);
-        self.telemetry
-            .set(tk::VENT_SUPPLY_FAN_POWER_W, effective_supply_fan_power_w);
-        self.telemetry
-            .set(tk::VENT_EXHAUST_FAN_POWER_W, effective_exhaust_fan_power_w);
-        self.telemetry
-            .set(tk::SENSIBLE_RECOVERY_W, q_recovery_sensible_w);
-        self.telemetry
-            .set(tk::LATENT_RECOVERY_W, q_recovery_latent_w);
-        self.telemetry.set(tk::SUPPLY_TEMP_C, t_supply_c);
-        self.telemetry
-            .set(tk::BYPASS_ACTIVE, if bypass_active { 1.0 } else { 0.0 });
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            fan_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_power_w,
+            tk::FAN_POWER_W,
+            effective_fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.vent_supply_fan_power_w,
+            tk::VENT_SUPPLY_FAN_POWER_W,
+            effective_supply_fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.vent_exhaust_fan_power_w,
+            tk::VENT_EXHAUST_FAN_POWER_W,
+            effective_exhaust_fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.sensible_recovery_w,
+            tk::SENSIBLE_RECOVERY_W,
+            q_recovery_sensible_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_recovery_w,
+            tk::LATENT_RECOVERY_W,
+            q_recovery_latent_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_temp_c,
+            tk::SUPPLY_TEMP_C,
+            t_supply_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.bypass_active,
+            tk::BYPASS_ACTIVE,
+            if bypass_active { 1.0 } else { 0.0 },
+        );
 
-        self.telemetry
-            .set(tk::VENT_DEFROST_FRACTION, defrost_fraction);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.vent_defrost_fraction,
+            tk::VENT_DEFROST_FRACTION,
+            defrost_fraction,
+        );
 
         #[cfg(feature = "observe")]
         {

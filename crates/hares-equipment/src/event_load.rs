@@ -11,8 +11,8 @@ use hares_types::{
     BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, Warning, ZoneId,
-    telemetry_keys as tk,
+    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache,
+    Warning, ZoneId, telemetry_keys as tk,
 };
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -336,6 +336,7 @@ pub struct EventBasedLoad {
     /// Init-time warnings not yet drained through
     /// [`Equipment::drain_warnings`].
     warnings: Vec<Warning>,
+    telemetry_caches: EventLoadTelemetryCaches,
 }
 
 /// Multi-phase wet appliance cycle with stochastic starts.
@@ -376,6 +377,22 @@ pub struct WetAppliance {
     /// Init-time warnings not yet drained through
     /// [`Equipment::drain_warnings`].
     warnings: Vec<Warning>,
+    telemetry_caches: EventLoadTelemetryCaches,
+}
+
+/// Slot caches for the event load and wet appliance per-step telemetry
+/// writes, so a steady-state step resolves each dense slot without hashing
+/// its key. A schema change (re-init or restore) refreshes a cache in place.
+/// Both equipment types share the struct; each instance owns its own caches.
+#[derive(Debug, Default)]
+struct EventLoadTelemetryCaches {
+    active_power_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    sensible_gain_w: TelemetrySlotCache,
+    latent_gain_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    state: TelemetrySlotCache,
+    cycle_phase: TelemetrySlotCache,
 }
 
 impl EventBasedLoad {
@@ -423,6 +440,7 @@ impl EventBasedLoad {
             replay: EventReplay::default(),
             zip: ResolvedZip::governing(ZipLoad::constant_power()),
             warnings: Vec::new(),
+            telemetry_caches: EventLoadTelemetryCaches::default(),
         }
     }
 
@@ -587,14 +605,36 @@ impl EventBasedLoad {
 
         accumulate_zone_gain(ports, self.descriptor.zone, gain)?;
 
-        self.telemetry.set(tk::ACTIVE_POWER_KW, electric_power_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry
-            .set(tk::SENSIBLE_GAIN_W, gain_source_w * self.gains.sensible);
-        self.telemetry.set(tk::LATENT_GAIN_W, gain.latent_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_consumption_w);
-        self.telemetry.set(tk::STATE, phase_ordinal(self.phase));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.active_power_kw,
+            tk::ACTIVE_POWER_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.sensible_gain_w,
+            tk::SENSIBLE_GAIN_W,
+            gain_source_w * self.gains.sensible,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_gain_w,
+            tk::LATENT_GAIN_W,
+            gain.latent_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_consumption_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.state,
+            tk::STATE,
+            phase_ordinal(self.phase),
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_power_w.max(0.0))),
@@ -1073,6 +1113,7 @@ impl WetAppliance {
             replay: EventReplay::default(),
             zip: ResolvedZip::governing(ZipLoad::constant_power()),
             warnings: Vec::new(),
+            telemetry_caches: EventLoadTelemetryCaches::default(),
         }
     }
 
@@ -1238,14 +1279,33 @@ impl WetAppliance {
 
         accumulate_zone_gain(ports, self.descriptor.zone, gain)?;
 
-        self.telemetry.set(tk::ACTIVE_POWER_KW, electric_power_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry
-            .set(tk::SENSIBLE_GAIN_W, gain_source_w * self.gains.sensible);
-        self.telemetry.set(tk::LATENT_GAIN_W, gain.latent_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_consumption_w);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.active_power_kw,
+            tk::ACTIVE_POWER_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.sensible_gain_w,
+            tk::SENSIBLE_GAIN_W,
+            gain_source_w * self.gains.sensible,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_gain_w,
+            tk::LATENT_GAIN_W,
+            gain.latent_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_consumption_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cycle_phase,
             tk::CYCLE_PHASE,
             cycle_phase_ordinal(self.active, self.phase_index),
         );

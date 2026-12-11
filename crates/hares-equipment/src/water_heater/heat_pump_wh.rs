@@ -11,8 +11,8 @@ use hares_types::{
     CoreState, DRLevel, DutyCycleComponent, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelType, HaresError,
     HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
-    ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, ThermalCategory,
-    demand_response_command, telemetry_keys as tk,
+    ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -224,6 +224,28 @@ pub struct HeatPumpWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    telemetry_caches: HeatPumpWhTelemetryCaches,
+}
+
+/// Slot caches for the heat pump water heater's per-step telemetry writes,
+/// so a steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct HeatPumpWhTelemetryCaches {
+    tank_avg_temp_c: TelemetrySlotCache,
+    cop: TelemetrySlotCache,
+    cap_mult: TelemetrySlotCache,
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    compressor_kw: TelemetrySlotCache,
+    element_kw: TelemetrySlotCache,
+    compressor_power_w: TelemetrySlotCache,
+    backup_element_power_w: TelemetrySlotCache,
+    zone_heat_extraction_w: TelemetrySlotCache,
+    draw_flow_rate_kg_s: TelemetrySlotCache,
+    wall_sensible_gain_w: TelemetrySlotCache,
+    unmet_load_w: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
 }
 
 /// Parse an `element_hp_control_mode` override (case/whitespace-insensitive).
@@ -379,6 +401,7 @@ impl HeatPumpWH {
             ctrl_load_fraction: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            telemetry_caches: HeatPumpWhTelemetryCaches::default(),
         }
     }
 
@@ -1243,7 +1266,8 @@ impl Equipment for HeatPumpWH {
             })?;
         }
 
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.tank_avg_temp_c,
             tk::TANK_AVG_TEMP_C,
             weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3()),
         );
@@ -1257,25 +1281,66 @@ impl Equipment for HeatPumpWH {
                 tolerance: 0.0,
             });
         }
-        self.telemetry.set(tk::COP, cop);
-        self.telemetry.set(tk::CAP_MULT, cap_mult);
-        self.telemetry.set(tk::ELECTRIC_KW, electric_power_w);
         self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::COMPRESSOR_KW, compressor_power_w);
-        self.telemetry.set(tk::ELEMENT_KW, backup_power_w);
-        self.telemetry
-            .set(tk::COMPRESSOR_POWER_W, compressor_power_w);
-        self.telemetry
-            .set(tk::BACKUP_ELEMENT_POWER_W, backup_power_w);
-        self.telemetry
-            .set(tk::ZONE_HEAT_EXTRACTION_W, zone_heat_extraction_w);
-        self.telemetry.set(tk::DRAW_FLOW_RATE_KG_S, total_draw_kg_s);
-        self.telemetry
-            .set(tk::WALL_SENSIBLE_GAIN_W, sensible_to_wall_w);
-        self.telemetry.set(tk::UNMET_LOAD_W, draw.unmet_load_w);
+            .set_existing_cached(&mut self.telemetry_caches.cop, tk::COP, cop);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cap_mult,
+            tk::CAP_MULT,
+            cap_mult,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.compressor_kw,
+            tk::COMPRESSOR_KW,
+            compressor_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.element_kw,
+            tk::ELEMENT_KW,
+            backup_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.compressor_power_w,
+            tk::COMPRESSOR_POWER_W,
+            compressor_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.backup_element_power_w,
+            tk::BACKUP_ELEMENT_POWER_W,
+            backup_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.zone_heat_extraction_w,
+            tk::ZONE_HEAT_EXTRACTION_W,
+            zone_heat_extraction_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            total_draw_kg_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.wall_sensible_gain_w,
+            tk::WALL_SENSIBLE_GAIN_W,
+            sensible_to_wall_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.unmet_load_w,
+            tk::UNMET_LOAD_W,
+            draw.unmet_load_w,
+        );
         let mode = mode.resolve_idle(electric_power_w > 0.0, None);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
             match mode {
                 OperatingMode::HeatPumpWH => 1.0,

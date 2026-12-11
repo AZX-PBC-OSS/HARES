@@ -9,7 +9,7 @@ use hares_types::{
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FluidType, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField,
-    demand_response_command, telemetry_keys as tk,
+    TelemetrySlotCache, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +102,21 @@ pub struct TanklessWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    telemetry_caches: TanklessWhTelemetryCaches,
+}
+
+/// Slot caches for the tankless water heater's per-step telemetry writes, so
+/// a steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct TanklessWhTelemetryCaches {
+    outlet_temp_c: TelemetrySlotCache,
+    thermal_output_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    parasitic_electric_w: TelemetrySlotCache,
+    draw_flow_rate_kg_s: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
 }
 
 impl TanklessWH {
@@ -165,6 +180,7 @@ impl TanklessWH {
             ctrl_load_fraction: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            telemetry_caches: TanklessWhTelemetryCaches::default(),
         }
     }
 
@@ -543,17 +559,40 @@ impl Equipment for TanklessWH {
             ((parasitic_w).max(0.0), parasitic_var)
         };
 
-        self.telemetry.set(tk::OUTLET_TEMP_C, outlet_temp_c);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_input_w);
-        self.telemetry
-            .set(tk::PARASITIC_ELECTRIC_W, parasitic_electric_w_reported);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_var_for_core);
-        self.telemetry.set(tk::DRAW_FLOW_RATE_KG_S, total_draw_kg_s);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.outlet_temp_c,
+            tk::OUTLET_TEMP_C,
+            outlet_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.parasitic_electric_w,
+            tk::PARASITIC_ELECTRIC_W,
+            parasitic_electric_w_reported,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_var_for_core,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            total_draw_kg_s,
+        );
         let has_nonzero_flow = electric_w_for_core > 0.0 || fuel_input_w > 0.0;
         let mode = mode.resolve_idle(has_nonzero_flow, None);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
             if mode == OperatingMode::Heating {
                 1.0

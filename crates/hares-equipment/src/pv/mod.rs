@@ -45,8 +45,8 @@ use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FuelType, HaresError, InverterPriority, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, SurfaceIrradiance, Telemetry, TelemetryField, Warning,
-    telemetry_keys as tk,
+    PortDeclaration, PortSlots, SurfaceIrradiance, Telemetry, TelemetryField, TelemetrySlotCache,
+    Warning, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -401,6 +401,36 @@ pub struct PV {
     init_error: Option<HaresError>,
     /// Warnings raised since the last drain (init-time LUT and loss checks).
     warnings: Vec<Warning>,
+    telemetry_caches: PvTelemetryCaches,
+}
+
+/// Slot caches for the PV per-step telemetry writes, so a steady-state step
+/// resolves each dense slot without hashing its key. A schema change (a
+/// re-init registering or unregistering a conditional channel, or a restore)
+/// refreshes a cache in place through the generation check.
+#[derive(Debug, Default)]
+struct PvTelemetryCaches {
+    dc_power_kw: TelemetrySlotCache,
+    ac_power_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    cell_temp_c: TelemetrySlotCache,
+    irradiance_w_m2: TelemetrySlotCache,
+    inverter_efficiency: TelemetrySlotCache,
+    curtailment_kw: TelemetrySlotCache,
+    inverter_clipping_kw: TelemetrySlotCache,
+    soiling_ratio: TelemetrySlotCache,
+    shading_factor: TelemetrySlotCache,
+    iam_factor: TelemetrySlotCache,
+    rear_irradiance_w_m2: TelemetrySlotCache,
+    q_source: TelemetrySlotCache,
+    pv_lut_interp_method: TelemetrySlotCache,
+    pv_lut_nn_fallback_count: TelemetrySlotCache,
+    der1547_tripped: TelemetrySlotCache,
+    der1547_trip_reason: TelemetrySlotCache,
+    der1547_ride_through_s: TelemetrySlotCache,
+    der1547_enter_service_s: TelemetrySlotCache,
+    der1547_fw_adj_pu: TelemetrySlotCache,
+    der1547_unconfigured_excursions: TelemetrySlotCache,
 }
 
 impl PV {
@@ -494,6 +524,7 @@ impl PV {
             der1547_unconfigured_in_excursion: false,
             init_error,
             warnings: Vec::new(),
+            telemetry_caches: PvTelemetryCaches::default(),
         }
     }
 
@@ -1761,12 +1792,31 @@ impl Equipment for PV {
         };
 
         self.last_ac_power_w = final_p_w;
-        self.telemetry.set(tk::DC_POWER_KW, total_dc_power_w);
-        self.telemetry.set(tk::AC_POWER_KW, final_p_w);
-        self.telemetry.set(tk::REACTIVE_POWER_KVAR, final_q_var);
-        self.telemetry.set(tk::CELL_TEMP_C, mean_cell_temp_c);
-        self.telemetry
-            .set(tk::IRRADIANCE_W_M2, mean_irradiance_w_m2);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dc_power_kw,
+            tk::DC_POWER_KW,
+            total_dc_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ac_power_kw,
+            tk::AC_POWER_KW,
+            final_p_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            final_q_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cell_temp_c,
+            tk::CELL_TEMP_C,
+            mean_cell_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.irradiance_w_m2,
+            tk::IRRADIANCE_W_M2,
+            mean_irradiance_w_m2,
+        );
         // With a part-load model the efficiency is the realised AC over the
         // aggregate DC; without one the scalar efficiency is reported
         // unchanged (0-ULP legacy parity).
@@ -1779,18 +1829,36 @@ impl Equipment for PV {
         } else {
             self.inverter_efficiency
         };
-        self.telemetry
-            .set(tk::INVERTER_EFFICIENCY, efficiency_telemetry);
-        self.telemetry.set(tk::CURTAILMENT_KW, curtailment_w);
-        self.telemetry
-            .set(tk::INVERTER_CLIPPING_KW, inverter_clipping_w);
-        self.telemetry.set(tk::SOILING_RATIO, soiling_ratio);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inverter_efficiency,
+            tk::INVERTER_EFFICIENCY,
+            efficiency_telemetry,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.curtailment_kw,
+            tk::CURTAILMENT_KW,
+            curtailment_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inverter_clipping_kw,
+            tk::INVERTER_CLIPPING_KW,
+            inverter_clipping_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.soiling_ratio,
+            tk::SOILING_RATIO,
+            soiling_ratio,
+        );
         let mean_shading_factor = if total_capacity_w > 0.0 {
             total_shading_weighted / total_capacity_w
         } else {
             1.0
         };
-        self.telemetry.set(tk::SHADING_FACTOR, mean_shading_factor);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.shading_factor,
+            tk::SHADING_FACTOR,
+            mean_shading_factor,
+        );
         if self.iam_active {
             // Aggregate post-IAM front POA over the pre-IAM shaded front POA;
             // 1.0 when the denominator is zero (night, or a fully shaded
@@ -1800,7 +1868,11 @@ impl Equipment for PV {
             } else {
                 1.0
             };
-            self.telemetry.set(tk::IAM_FACTOR, iam_factor);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.iam_factor,
+                tk::IAM_FACTOR,
+                iam_factor,
+            );
         }
         if self.bifacial_active {
             let mean_rear_irradiance_w_m2 = if total_capacity_w > 0.0 {
@@ -1808,31 +1880,63 @@ impl Equipment for PV {
             } else {
                 0.0
             };
-            self.telemetry
-                .set(tk::REAR_IRRADIANCE_W_M2, mean_rear_irradiance_w_m2);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.rear_irradiance_w_m2,
+                tk::REAR_IRRADIANCE_W_M2,
+                mean_rear_irradiance_w_m2,
+            );
         }
-        self.telemetry.set(tk::Q_SOURCE, q_source);
-        self.telemetry
-            .set(tk::PV_LUT_INTERP_METHOD, f64::from(lut_nn_fallback));
-        self.telemetry
-            .set(tk::DER1547_TRIPPED, f64::from(der1547_tripped));
-        self.telemetry
-            .set(tk::DER1547_TRIP_REASON, f64::from(der1547_reason));
-        self.telemetry
-            .set(tk::DER1547_RIDE_THROUGH_S, der1547_ride_through_s);
-        self.telemetry
-            .set(tk::DER1547_ENTER_SERVICE_S, der1547_enter_service_s);
-        self.telemetry.set(tk::DER1547_FW_ADJ_PU, der1547_fw_adj_pu);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.q_source,
+            tk::Q_SOURCE,
+            q_source,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pv_lut_interp_method,
+            tk::PV_LUT_INTERP_METHOD,
+            f64::from(lut_nn_fallback),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_tripped,
+            tk::DER1547_TRIPPED,
+            f64::from(der1547_tripped),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_trip_reason,
+            tk::DER1547_TRIP_REASON,
+            f64::from(der1547_reason),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_ride_through_s,
+            tk::DER1547_RIDE_THROUGH_S,
+            der1547_ride_through_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_enter_service_s,
+            tk::DER1547_ENTER_SERVICE_S,
+            der1547_enter_service_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_fw_adj_pu,
+            tk::DER1547_FW_ADJ_PU,
+            der1547_fw_adj_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_unconfigured_excursions,
             tk::DER1547_UNCONFIGURED_EXCURSIONS,
             f64::from(self.der1547_unconfigured_excursions),
         );
         if lut_nn_fallback {
             let prev = self
-                .telemetry
-                .get(tk::PV_LUT_NN_FALLBACK_COUNT)
+                .telemetry_caches
+                .pv_lut_nn_fallback_count
+                .get(&self.telemetry, tk::PV_LUT_NN_FALLBACK_COUNT)
                 .unwrap_or(0.0);
-            self.telemetry.set(tk::PV_LUT_NN_FALLBACK_COUNT, prev + 1.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.pv_lut_nn_fallback_count,
+                tk::PV_LUT_NN_FALLBACK_COUNT,
+                prev + 1.0,
+            );
         }
         self.core_output = CoreOutput {
             flows: CoreFlows {
@@ -4474,18 +4578,23 @@ mod tests {
         let mut pv = PV::new(cfg.clone());
         pv.init(&cfg, &env).expect("init pv with sparse lut");
         let mut ports = PortSlots::default();
+        // Two steps: the second reads the first's count back through the
+        // cached read-modify-write, so the increment path is exercised.
         pv.step(&env, Duration::from_secs(60), &mut ports)
             .expect("step pv with sparse lut");
+        ports.zero();
+        pv.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("second step pv with sparse lut");
         assert!(
             pv.telemetry().get(tk::PV_LUT_INTERP_METHOD).unwrap_or(0.0) >= 0.5,
             "sparse LUT must set interp method to nearest-neighbor (1.0)"
         );
-        assert!(
+        assert_eq!(
             pv.telemetry()
                 .get(tk::PV_LUT_NN_FALLBACK_COUNT)
-                .unwrap_or(0.0)
-                > 0.0,
-            "sparse LUT must increment NN fallback count"
+                .unwrap_or(0.0),
+            2.0,
+            "each sparse-LUT step increments the running fallback count exactly once"
         );
     }
 

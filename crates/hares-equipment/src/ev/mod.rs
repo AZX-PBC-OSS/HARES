@@ -11,7 +11,8 @@ use hares_types::{
     ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance, CoreState, DRLevel,
     ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, EvConnectionState,
     EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode, PlugInPolicy,
-    PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, Warning, demand_response_command,
+    PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetrySlotCache, Warning,
+    demand_response_command,
 };
 
 use crate::battery::ocv::{OcvTable, UNegTable};
@@ -244,6 +245,41 @@ pub struct Ev {
     /// Guards against post-registration LUT mutation via the `Equipment` trait
     /// setters. Set to `true` by `Dwelling::add_equipment` → `mark_initialized()`.
     initialized: bool,
+    telemetry_caches: EvTelemetryCaches,
+}
+
+/// Slot caches for the EV's per-step telemetry writes, so a steady-state step
+/// resolves each dense slot without hashing its key. A schema change (re-init
+/// or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct EvTelemetryCaches {
+    soc: TelemetrySlotCache,
+    active_power_kw: TelemetrySlotCache,
+    away_charge_power_kw: TelemetrySlotCache,
+    battery_temp_c: TelemetrySlotCache,
+    capacity_fade_pct: TelemetrySlotCache,
+    capacity_kwh: TelemetrySlotCache,
+    capacity_kwh_rated: TelemetrySlotCache,
+    cc_cv_derate: TelemetrySlotCache,
+    charge_derate: TelemetrySlotCache,
+    charging_level: TelemetrySlotCache,
+    connection_state: TelemetrySlotCache,
+    der1547_tripped: TelemetrySlotCache,
+    der1547_trip_reason: TelemetrySlotCache,
+    der1547_ride_through_s: TelemetrySlotCache,
+    der1547_enter_service_s: TelemetrySlotCache,
+    der1547_fw_adj_pu: TelemetrySlotCache,
+    der1547_unconfigured_excursions: TelemetrySlotCache,
+    discharge_ceiling_w: TelemetrySlotCache,
+    dr_level: TelemetrySlotCache,
+    dr_power_fraction: TelemetrySlotCache,
+    drive_shortfall_kwh: TelemetrySlotCache,
+    fuel_economy_kwh_per_mi: TelemetrySlotCache,
+    heater_power_w: TelemetrySlotCache,
+    ohmic_loss_w: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    v2l_active: TelemetrySlotCache,
+    v2l_power_kw: TelemetrySlotCache,
 }
 
 /// The discharge leg a negative `PowerSetpoint` resolves to.
@@ -413,6 +449,7 @@ impl Ev {
             ocv_table: OcvTable::for_chemistry(chemistry),
             u_neg_table: UNegTable::for_chemistry(chemistry),
             last_daily_update_day: 0,
+            telemetry_caches: EvTelemetryCaches::default(),
         };
         tracing::info!(
             battery_temp_c = ev.battery_temp_c,
@@ -1412,8 +1449,13 @@ impl Ev {
     }
 
     fn write_telemetry(&mut self) {
-        self.telemetry.set(tk::SOC, self.soc);
-        self.telemetry.set(tk::ACTIVE_POWER_KW, self.active_power_w);
+        self.telemetry
+            .set_existing_cached(&mut self.telemetry_caches.soc, tk::SOC, self.soc);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.active_power_kw,
+            tk::ACTIVE_POWER_KW,
+            self.active_power_w,
+        );
         // The grid-code layer's channels. The step the layer stepped
         // publishes its outcome, the same source the PV's and the
         // battery's channels read: a fail-safe trip on a poisoned grid
@@ -1441,29 +1483,72 @@ impl Ev {
                             state.last_fw_adj_pu,
                         ),
                     };
-                self.telemetry.set(tk::DER1547_TRIPPED, f64::from(tripped));
-                self.telemetry
-                    .set(tk::DER1547_TRIP_REASON, f64::from(trip_reason));
-                self.telemetry
-                    .set(tk::DER1547_RIDE_THROUGH_S, ride_through_s);
-                self.telemetry
-                    .set(tk::DER1547_ENTER_SERVICE_S, enter_service_s);
-                self.telemetry.set(tk::DER1547_FW_ADJ_PU, fw_adj_pu);
-                self.telemetry.set(tk::DER1547_UNCONFIGURED_EXCURSIONS, 0.0);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_tripped,
+                    tk::DER1547_TRIPPED,
+                    f64::from(tripped),
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_trip_reason,
+                    tk::DER1547_TRIP_REASON,
+                    f64::from(trip_reason),
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_ride_through_s,
+                    tk::DER1547_RIDE_THROUGH_S,
+                    ride_through_s,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_enter_service_s,
+                    tk::DER1547_ENTER_SERVICE_S,
+                    enter_service_s,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_fw_adj_pu,
+                    tk::DER1547_FW_ADJ_PU,
+                    fw_adj_pu,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_unconfigured_excursions,
+                    tk::DER1547_UNCONFIGURED_EXCURSIONS,
+                    0.0,
+                );
             }
             None => {
-                self.telemetry.set(tk::DER1547_TRIPPED, 0.0);
-                self.telemetry.set(tk::DER1547_TRIP_REASON, 0.0);
-                self.telemetry.set(tk::DER1547_RIDE_THROUGH_S, 0.0);
-                self.telemetry.set(tk::DER1547_ENTER_SERVICE_S, 0.0);
-                self.telemetry.set(tk::DER1547_FW_ADJ_PU, 0.0);
-                self.telemetry.set(
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_tripped,
+                    tk::DER1547_TRIPPED,
+                    0.0,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_trip_reason,
+                    tk::DER1547_TRIP_REASON,
+                    0.0,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_ride_through_s,
+                    tk::DER1547_RIDE_THROUGH_S,
+                    0.0,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_enter_service_s,
+                    tk::DER1547_ENTER_SERVICE_S,
+                    0.0,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_fw_adj_pu,
+                    tk::DER1547_FW_ADJ_PU,
+                    0.0,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.der1547_unconfigured_excursions,
                     tk::DER1547_UNCONFIGURED_EXCURSIONS,
                     f64::from(self.der1547_unconfigured_excursions),
                 );
             }
         }
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.connection_state,
             tk::CONNECTION_STATE,
             match self.connection_state {
                 EvConnectionState::HomePluggedIn => 0.0,
@@ -1471,36 +1556,80 @@ impl Ev {
                 EvConnectionState::Disconnected => 2.0,
             },
         );
-        self.telemetry
-            .set(tk::CHARGING_LEVEL, telemetry_code(self.charging_level));
-        self.telemetry.set(tk::BATTERY_TEMP_C, self.battery_temp_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.charging_level,
+            tk::CHARGING_LEVEL,
+            telemetry_code(self.charging_level),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.battery_temp_c,
+            tk::BATTERY_TEMP_C,
+            self.battery_temp_c,
+        );
         // Value-carrying: the actual post-cap heater draw (the Battery's
         // computed-value pattern), not the nameplate gated on a bool — a
         // throttled or DR-scaled heater reports its true draw, including
         // the commanded-zero case (0 W).
-        self.telemetry.set(tk::HEATER_POWER_W, self.heater_draw_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heater_power_w,
+            tk::HEATER_POWER_W,
+            self.heater_draw_w,
+        );
         // I²R cell heating on the last step — the only pack heating the
         // electrical model produces.
-        self.telemetry.set(tk::OHMIC_LOSS_W, self.ohmic_loss_w);
-        self.telemetry
-            .set(tk::CHARGE_DERATE, self.charge_derate_factor());
-        self.telemetry
-            .set(tk::DISCHARGE_CEILING_W, self.discharge_ceiling_w);
-        self.telemetry.set(tk::CC_CV_DERATE, self.cc_cv_derating);
-        self.telemetry
-            .set(tk::V2L_ACTIVE, if self.v2l_active { 1.0 } else { 0.0 });
-        self.telemetry.set(tk::V2L_POWER_KW, self.v2l_power_w);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ohmic_loss_w,
+            tk::OHMIC_LOSS_W,
+            self.ohmic_loss_w,
+        );
+        let charge_derate = self.charge_derate_factor();
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.charge_derate,
+            tk::CHARGE_DERATE,
+            charge_derate,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.discharge_ceiling_w,
+            tk::DISCHARGE_CEILING_W,
+            self.discharge_ceiling_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cc_cv_derate,
+            tk::CC_CV_DERATE,
+            self.cc_cv_derating,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.v2l_active,
+            tk::V2L_ACTIVE,
+            if self.v2l_active { 1.0 } else { 0.0 },
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.v2l_power_kw,
+            tk::V2L_POWER_KW,
+            self.v2l_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.capacity_fade_pct,
             tk::CAPACITY_FADE_PCT,
             self.degradation.capacity_fade_fraction() * 100.0,
         );
-        self.telemetry
-            .set(tk::AWAY_CHARGE_POWER_KW, self.away_charge_actual_w);
-        self.telemetry
-            .set(tk::CAPACITY_KWH, self.battery_capacity_j);
-        self.telemetry
-            .set(tk::CAPACITY_KWH_RATED, self.battery_capacity_j_rated);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.away_charge_power_kw,
+            tk::AWAY_CHARGE_POWER_KW,
+            self.away_charge_actual_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.capacity_kwh,
+            tk::CAPACITY_KWH,
+            self.battery_capacity_j,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.capacity_kwh_rated,
+            tk::CAPACITY_KWH_RATED,
+            self.battery_capacity_j_rated,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_economy_kwh_per_mi,
             tk::FUEL_ECONOMY_KWH_PER_MI,
             // The reporting unit is kWh/mi; the held value is J/m (SI),
             // converted once here.
@@ -1511,14 +1640,27 @@ impl Ev {
             )
             .get::<uom::si::energy::kilowatt_hour>(),
         );
-        self.telemetry
-            .set(tk::DRIVE_SHORTFALL_KWH, self.drive_shortfall_j);
-        self.telemetry
-            .set(tk::DR_POWER_FRACTION, self.dr_power_fraction());
-        self.telemetry
-            .set(tk::DR_LEVEL, dr_level_code(self.dr_level));
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, self.reactive_power_var);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.drive_shortfall_kwh,
+            tk::DRIVE_SHORTFALL_KWH,
+            self.drive_shortfall_j,
+        );
+        let dr_power_fraction = self.dr_power_fraction();
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dr_power_fraction,
+            tk::DR_POWER_FRACTION,
+            dr_power_fraction,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dr_level,
+            tk::DR_LEVEL,
+            dr_level_code(self.dr_level),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            self.reactive_power_var,
+        );
 
         #[cfg(feature = "observe")]
         tracing::debug!(
