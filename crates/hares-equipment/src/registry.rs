@@ -39,9 +39,8 @@ pub struct ClassDeclaredSurface {
 ///
 /// There is no second table to drift: the declaration is the
 /// constructor's, and the surface is read from it (once per process,
-/// then cached). The two tankless classes require a typed fuel to
-/// construct and are read at the gas configuration their canonical
-/// resolvers write.
+/// then cached). The two tankless classes are read at the gas
+/// configuration their canonical resolvers write.
 pub fn class_declared_surface(class: &str) -> Option<ClassDeclaredSurface> {
     static SURFACES: OnceLock<HashMap<String, ClassDeclaredSurface>> = OnceLock::new();
     let surfaces = SURFACES.get_or_init(|| {
@@ -71,8 +70,8 @@ pub fn class_declared_surface(class: &str) -> Option<ClassDeclaredSurface> {
 }
 
 /// The default configuration a class constructs from: the raw default
-/// payload, except the two tankless classes, whose constructor requires
-/// a typed fuel (their canonical resolvers write gas).
+/// payload, except the two tankless classes, whose declared surface is
+/// read at the typed gas configuration their canonical resolvers write.
 fn default_construction_config(class: &str) -> EquipmentConfig {
     use crate::water_heater::wh_config::TanklessWaterHeaterConfig;
     match class {

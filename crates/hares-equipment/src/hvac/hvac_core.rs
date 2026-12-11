@@ -18,7 +18,7 @@ use super::curve_config::{
     CurveParentBounds, HvacCurveMode, load_curve_set, reject_curve_conflicts, resolve_curve_set,
 };
 use super::default_curves::{BiquadraticCurveSource, maybe_substitute_defaults};
-use super::helpers::{resolve_served_zone, validate_zone_id};
+use super::helpers::{parse_zone_id_key, resolve_served_zone};
 use super::speed_control::{SpeedControlMode, StartupConfig, capacity_fractions_for};
 use super::staging::{
     DEFAULT_LOW_SPEED_CAPACITY_FRACTION, DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD,
@@ -1218,17 +1218,8 @@ impl HvacEquipment {
             self.config.space_fraction = f;
         }
 
-        if let Some(raw) = extract_numeric(config, "basement_zone_id") {
-            if raw == 0.0 {
-                tracing::warn!(
-                    basement_zone_id = raw,
-                    "basement_zone_id=0 is not a valid thermal zone; zones are 1-indexed, rejecting"
-                );
-            }
-            if validate_zone_id(raw) {
-                self.config.basement_zone_id = Some(ZoneId(raw as u16));
-            }
-        }
+        self.config.basement_zone_id =
+            parse_zone_id_key(config, "basement_zone_id")?.or(self.config.basement_zone_id);
         self.config.basement_heat_frac =
             extract_numeric(config, "basement_airflow_ratio").unwrap_or(0.0);
 
@@ -3444,6 +3435,14 @@ mod tests {
         hvac.init(&config, &env(20.0, 60, 0)).expect("init ok");
         assert_eq!(hvac.config.basement_zone_id, Some(ZoneId(4)));
         assert!((hvac.config.basement_heat_frac - 0.2).abs() < 1e-12);
+
+        hvac.init(&EquipmentConfig::default(), &env(20.0, 60, 0))
+            .expect("re-init with an absent basement zone ok");
+        assert_eq!(
+            hvac.config.basement_zone_id,
+            Some(ZoneId(4)),
+            "an absent basement_zone_id preserves the zone already resolved"
+        );
     }
 
     /// The load fraction controls metered output and class-specific zone

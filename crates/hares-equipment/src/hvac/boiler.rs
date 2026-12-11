@@ -27,10 +27,9 @@ use super::{
         apply_simple_mode_override_in_control, lookup_zone, loop_id_from_config, outage_forces_off,
         register_ebm_telemetry_keys, require_loop_id, served_zone_ports, step_equivalent_battery,
         unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
-        zone_id_from_config,
     },
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 use hares_physics::constants::cp_j_kg_k;
 
@@ -228,7 +227,7 @@ struct BoilerState {
 impl ElectricBoiler {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let loop_id = loop_id_from_config(&config, &["loop_id", "hydronic_loop_id"]);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
@@ -769,7 +768,7 @@ impl Equipment for ElectricBoiler {
 impl GasBoiler {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let loop_id = loop_id_from_config(&config, &["loop_id", "hydronic_loop_id"]);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),

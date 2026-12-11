@@ -13,6 +13,14 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: equipment `zone_id`, `duct_zone_id` and `basement_zone_id` parsing
+  fails closed. A present but malformed zone id (zero, negative, fractional,
+  out of range, non-finite, or a wrong type such as a string, boolean or
+  array) now raises an equipment error naming the key, received value and
+  equipment instead of reading as absent and falling back to the conditioned
+  zone; an absent key or an explicit `null` keeps the existing fallback, and
+  a valid `1..=65535` zone id resolves unchanged.
+
 - Changed: HPXML numeric parsing and the post-autosize typed-config rebuild
   fail closed. A present but empty, non-numeric or non-finite numeric HPXML
   element now raises a parse error naming the element and raw text, with

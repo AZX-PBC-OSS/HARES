@@ -28,11 +28,9 @@ use super::{
         build_setpoint_source, extract_numeric, extract_text, load_bounds_pair,
         parse_biquadratic_list, validate_load_fraction,
     },
-    helpers::{
-        register_ebm_telemetry_keys, resolve_served_zone, served_zone_ports, zone_id_from_config,
-    },
+    helpers::{register_ebm_telemetry_keys, resolve_served_zone, served_zone_ports},
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 /// Biquadratic curve pair (capacity + EIR) with shared input bounds.
 /// Encapsulates the temperature-correction curves used by the non-ideal
@@ -165,7 +163,7 @@ struct IdealHvacState {
 impl IdealHvac {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,

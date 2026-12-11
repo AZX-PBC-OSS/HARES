@@ -32,24 +32,12 @@ fn validate_u16_id(raw: f64) -> bool {
     raw.is_finite() && raw >= 0.0 && raw.fract() == 0.0 && raw <= u16::MAX as f64
 }
 
-pub(super) fn validate_zone_id(raw: f64) -> bool {
-    raw.is_finite() && raw >= 1.0 && raw.fract() == 0.0 && raw <= u16::MAX as f64
-}
-
-pub fn zone_id_from_config(config: &EquipmentConfig) -> Option<ZoneId> {
-    let raw = config
-        .get_f64(crate::config::KEY_ZONE_ID)
-        .or_else(|| typed_f64(config, crate::config::KEY_ZONE_ID))?;
-    if raw == 0.0 {
-        tracing::warn!(
-            zone_id = raw,
-            "zone_id=0 is not a valid thermal zone; zones are 1-indexed, rejecting"
-        );
-    }
-    if !validate_zone_id(raw) {
-        return None;
-    }
-    Some(ZoneId(raw as u16))
+/// The zone a config names, fail-closed: delegates to the single strict
+/// parser in [`crate::config`], so a malformed zone (0, negative,
+/// fractional, out of range, non-finite, or a wrong type) is a typed error
+/// rather than reading as absent.
+pub fn zone_id_from_config(config: &EquipmentConfig) -> crate::Result<Option<ZoneId>> {
+    crate::config::parse_zone_id_key(config, crate::config::KEY_ZONE_ID)
 }
 
 /// The zone a unit that conditions the dwelling's own air serves: the
@@ -60,7 +48,7 @@ pub(crate) fn resolve_served_zone(
     config: &EquipmentConfig,
     current: Option<ZoneId>,
 ) -> crate::Result<ZoneId> {
-    zone_id_from_config(config)
+    zone_id_from_config(config)?
         .or(current)
         .or_else(|| {
             config
@@ -91,13 +79,11 @@ pub(crate) fn served_zone_ports(
     leading.iter().copied().chain(zone_ports).collect()
 }
 
-/// Parse an optional `ZoneId` from a named config key.
-pub fn parse_zone_id_key(config: &EquipmentConfig, key: &str) -> Option<ZoneId> {
-    let raw = config.get_f64(key).or_else(|| typed_f64(config, key))?;
-    if !validate_zone_id(raw) {
-        return None;
-    }
-    Some(ZoneId(raw as u16))
+/// Parse an optional `ZoneId` from a named config key, fail-closed: the
+/// single strict parser in [`crate::config`], so a malformed value is a
+/// typed error rather than reading as absent.
+pub fn parse_zone_id_key(config: &EquipmentConfig, key: &str) -> crate::Result<Option<ZoneId>> {
+    crate::config::parse_zone_id_key(config, key)
 }
 
 pub fn loop_id_from_config(config: &EquipmentConfig, keys: &[&str]) -> Option<LoopId> {
@@ -852,7 +838,7 @@ mod tests {
             Some(42)
         );
         assert_eq!(
-            zone_id_from_config(&gas_furnace),
+            zone_id_from_config(&gas_furnace).unwrap(),
             Some(hares_types::ZoneId(7))
         );
 
@@ -888,10 +874,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            zone_id_from_config(&config),
-            None,
-            "zone_id=0 must be rejected (zones are 1-indexed)"
+        let err = zone_id_from_config(&config)
+            .expect_err("zone_id=0 must fail closed (zones are 1-indexed)");
+        assert!(
+            err.to_string().contains("zone_id") && err.to_string().contains("Z0"),
+            "the error must name the key and equipment, got: {err}"
         );
     }
 
@@ -909,7 +896,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            zone_id_from_config(&config),
+            zone_id_from_config(&config).unwrap(),
             Some(hares_types::ZoneId(1)),
             "zone_id=1 must be accepted"
         );
@@ -928,10 +915,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            parse_zone_id_key(&config, "zone_id"),
-            None,
-            "parse_zone_id_key must reject zone_id=0"
+        assert!(
+            parse_zone_id_key(&config, "zone_id").is_err(),
+            "parse_zone_id_key must fail closed on zone_id=0"
         );
     }
 
@@ -970,7 +956,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            zone_id_from_config(&config),
+            zone_id_from_config(&config).unwrap(),
             None,
             "zone_id_from_config must return None when zone_id key is absent from the typed config"
         );

@@ -90,11 +90,24 @@ fn gain_fraction_override(equipment_name: &str, sensible_gain_fraction: f64) -> 
 /// parameters the HVAC, water-heating, EV, battery, and PV resolvers do
 /// not inject.
 fn first_scheduled_load_name(hpxml: &Path) -> String {
+    resolved_specs(hpxml)
+        .into_iter()
+        .find(|spec| {
+            spec.name != "Occupancy" && spec.parameters.contains_key("sensible_gain_fraction")
+        })
+        .unwrap_or_else(|| panic!("{} must resolve a scheduled load", hpxml.display()))
+        .name
+}
+
+/// Every equipment spec the fixture resolves, through the same defaults and
+/// resolution the production assembly reads, so an override key names
+/// equipment the input actually declares.
+fn resolved_specs(hpxml: &Path) -> Vec<hares_input::EquipmentSpec> {
     let building = hares_input::parse_hpxml(hpxml).expect("the fixture's HPXML must parse");
     let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
         .expect("the defaults load");
     let mut warnings = Vec::new();
-    let specs = hares_input::hpxml::equipment::resolve_equipment(
+    hares_input::hpxml::equipment::resolve_equipment(
         &building,
         building.climate_zone_iecc.as_deref(),
         None,
@@ -102,15 +115,58 @@ fn first_scheduled_load_name(hpxml: &Path) -> String {
         None,
         &mut warnings,
     )
-    .expect("the fixture's equipment must resolve");
-    specs
-        .iter()
+    .expect("the fixture's equipment must resolve")
+}
+
+/// The first HVAC equipment the input resolves, named from the resolved
+/// specs so the override lands on equipment the input declares.
+fn first_hvac_name(hpxml: &Path) -> String {
+    resolved_specs(hpxml)
+        .into_iter()
         .find(|spec| {
-            spec.name != "Occupancy" && spec.parameters.contains_key("sensible_gain_fraction")
+            !spec.name.contains("Water Heater")
+                && [
+                    "Furnace",
+                    "Boiler",
+                    "Baseboard",
+                    "Air Conditioner",
+                    "Heater",
+                    "Cooler",
+                ]
+                .iter()
+                .any(|class| spec.name.contains(class))
         })
-        .unwrap_or_else(|| panic!("{} must resolve a scheduled load", hpxml.display()))
-        .name
-        .clone()
+        .map(|spec| {
+            spec.instance_name
+                .clone()
+                .unwrap_or_else(|| spec.name.clone())
+        })
+        .unwrap_or_else(|| panic!("{} must resolve an HVAC unit", hpxml.display()))
+}
+
+/// An HVAC unit whose override sets a malformed `zone_id` fails the BUILD
+/// naming the equipment, key, and received value, rather than reading the
+/// malformed zone as absent and falling back to the conditioned zone.
+#[test]
+fn malformed_zone_id_override_fails_assembly() {
+    let hpxml = fixture("base.xml");
+    let name = first_hvac_name(&hpxml);
+
+    for (label, zone, received) in [("zero", json!(0), "0"), ("array", json!([1]), "[1]")] {
+        let mut cfg = config(&hpxml);
+        cfg.settings.overrides = Some(json!({ name.clone(): { "zone_id": zone } }));
+
+        let err = Dwelling::from_config(cfg)
+            .err()
+            .expect("an override setting a malformed zone_id must fail construction");
+        let message = err.to_string();
+        assert!(
+            message.contains(&name)
+                && message.contains("zone_id")
+                && message.contains(&format!("'{received}'")),
+            "{label}: the error must name the equipment, key, and received value, got: {message}"
+        );
+    }
 }
 
 /// A scheduled load whose `init` fails must fail the BUILD, not skip the

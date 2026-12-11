@@ -3238,6 +3238,26 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn spec_bag_malformed_zone_id_preserves_the_received_value() {
+        let mut spec = spec_with_payload(
+            "Electric Baseboard",
+            json!({"capacity_w": 1.0, "eir": 1.0}),
+            "zone_id",
+            json!([1]),
+        );
+
+        let err = apply_spec_bag_to_typed_config(&mut spec)
+            .expect_err("a malformed zone id must fail the spec-parameter landing");
+        let message = err.to_string();
+        assert!(
+            message.contains("Electric Baseboard")
+                && message.contains("zone_id")
+                && message.contains("'[1]'"),
+            "the error must name the equipment, key, and received value, got: {message}"
+        );
+    }
+
     /// Every registered config class takes an override of an unset
     /// optional field: the field is absent from the payload's serialized
     /// data (`skip_serializing_if`), and the schema still reads it. The

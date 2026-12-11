@@ -61,10 +61,10 @@ use super::{
         cycling_load_fraction, lookup_zone, netted_cycling_duty, outage_forces_off,
         publish_high_side_curve_clamp, register_ebm_telemetry_keys, resolve_served_zone,
         served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        write_ebm_telemetry, zone_id_from_config,
+        write_ebm_telemetry,
     },
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 const CRANKCASE_HEATER_W: f64 = 50.0;
 const CRANKCASE_HEATER_THRESHOLD_C: f64 = 12.8;
@@ -723,7 +723,7 @@ impl CoolingCore {
     }
 
     fn new(config: EquipmentConfig, is_room_ac: bool) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let equipment_type = if is_room_ac {
             "Room AC"
         } else {
@@ -824,7 +824,7 @@ impl CoolingCore {
             self.hvac.config.duct_zone_id = None;
         } else {
             self.hvac.config.duct_zone_id =
-                super::helpers::parse_zone_id_key(config, "duct_zone_id");
+                super::helpers::parse_zone_id_key(config, "duct_zone_id")?;
         }
 
         self.init_from_typed(config, env)?;

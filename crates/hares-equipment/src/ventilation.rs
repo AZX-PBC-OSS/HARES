@@ -195,8 +195,8 @@ impl VentilationConfig {
     }
 }
 
-use crate::config::constructor_equipment_id;
-use crate::hvac::helpers::{resolve_served_zone, served_zone_ports, zone_id_from_config};
+use crate::config::{constructor_equipment_id, constructor_zone_id};
+use crate::hvac::helpers::{resolve_served_zone, served_zone_ports};
 
 /// Default rated fan power [W].
 ///
@@ -389,7 +389,7 @@ impl Ventilation {
         let equipment_id = constructor_equipment_id(&config);
         // The zone resolves at init, where the dwelling's zone map is
         // available; the constructor knows only an explicit zone_id.
-        let zone_id = zone_id_from_config(&config);
+        let zone_id = constructor_zone_id(&config);
 
         let ventilation_type = match parse_ventilation_type(config.get_str("ventilation_type")) {
             Ok(vt) => vt,
