@@ -1,0 +1,258 @@
+//! Fleet-level parallel dwelling simulation: the report and error types
+//! shared by the fleet's runners, the cached worker pool, and the submodules
+//! for batch simulation, stepping, time-grid alignment and ResStock discovery.
+
+use hares_core::RunResult;
+use hares_types::HaresError;
+use rayon::ThreadPoolBuilder;
+use thiserror::Error;
+
+mod batch;
+mod resstock;
+mod steppable;
+mod time_grid;
+
+#[cfg(test)]
+mod tests;
+
+pub use batch::Fleet;
+pub use steppable::SteppableFleet;
+
+/// The report name the fleet appends to every home's config; a home
+/// whose own config already carries it is a construction error.
+pub const FLEET_REPORT_NAME: &str = "fleet";
+
+/// Result type for fleet construction operations.
+pub type Result<T> = std::result::Result<T, FleetError>;
+
+/// The outcome class of one home's run, decided by [`home_status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeStatus {
+    /// The run finished clean: no warning, no health event, the warm-up
+    /// converged or disabled.
+    Ok,
+    /// The run finished but carried a degradation: the reason names the
+    /// first warning and each non-zero health field. A degraded home is
+    /// never a fleet success.
+    Degraded(String),
+    /// The run did not finish: the error or panic.
+    Failed(String),
+}
+
+/// The one classification of a home's run. A clean run is
+/// [`HomeStatus::Ok`]; a run that finished but carries a warning, a
+/// non-zero health counter or an unconverged warm-up is
+/// [`HomeStatus::Degraded`], its reason naming the first warning and each
+/// non-zero health field; a run error or panic, a `HealthPolicyViolation`
+/// under the fleet's health policy included, is [`HomeStatus::Failed`]
+/// with the error.
+pub fn home_status(run: &std::result::Result<RunResult, HaresError>) -> HomeStatus {
+    let result = match run {
+        Ok(result) => result,
+        Err(err) => return HomeStatus::Failed(err.to_string()),
+    };
+    let mut events: Vec<String> = Vec::new();
+    if let Some(warning) = result.warnings.first() {
+        events.push(format!("warning: {warning}"));
+    }
+    // The run health's one degradation enumeration: every counter and the
+    // warm-up outcome, classified from the same list a report fold reads.
+    events.extend(result.health.degradation_events());
+    if events.is_empty() {
+        HomeStatus::Ok
+    } else {
+        HomeStatus::Degraded(events.join("; "))
+    }
+}
+
+/// The fleet's construction report: what a ResStock fleet build parsed and
+/// built, and how many homes' weather files resolved.
+///
+/// The counts describe one [`Fleet::from_resstock`] build: every metadata
+/// row is a parsed building, the dwellings that survived the filter are the
+/// built ones, and the weather counts classify the built dwellings by
+/// whether their weather file resolved to a readable file. A fleet built by
+/// any other constructor carries no report, because no metadata parse or
+/// weather resolution happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FleetBuildReport {
+    /// Metadata rows parsed into buildings, before any filter.
+    pub buildings_parsed: usize,
+    /// Dwellings built from the parsed buildings (post-filter entries).
+    pub dwellings_built: usize,
+    /// Built dwellings whose weather file resolved to a readable file.
+    pub weather_resolved: usize,
+    /// Built dwellings whose weather file did not resolve (no FIPS, no
+    /// file, or an unreadable file).
+    pub weather_failed: usize,
+    /// The master random seed every home's stochastic streams derive
+    /// from: the caller's, or the documented default of 0 when the
+    /// caller passed none.
+    pub master_seed: u64,
+}
+
+/// Error captured when building an individual dwelling for [`SteppableFleet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwellingBuildError {
+    pub bldg_id: i64,
+    pub message: String,
+}
+
+/// Errors returned while building a [`Fleet`].
+#[derive(Debug, Error)]
+pub enum FleetError {
+    #[error("resstock metadata parse failed: {0}")]
+    ResStock(String),
+    #[error("from_configs requires at least one dwelling config")]
+    EmptySteppableFleetConfig,
+    #[error(
+        "all dwellings failed to initialize ({} failure(s)): {}",
+        count,
+        causes.join("; ")
+    )]
+    AllSteppableDwellingsFailed { count: usize, causes: Vec<String> },
+    #[error("failed to build local rayon thread pool: {0}")]
+    ThreadPoolBuild(String),
+    #[error(
+        "the fleet's ok weight is zero: {ok} ok home(s), {degraded} degraded, {failed} failed; \
+         every home's status and reason is in the homes table"
+    )]
+    NoCoveredWeight {
+        ok: usize,
+        degraded: usize,
+        failed: usize,
+        homes: arrow::record_batch::RecordBatch,
+    },
+    #[error("sample_weights length ({provided}) must match fleet size ({expected})")]
+    SampleWeightLengthMismatch { expected: usize, provided: usize },
+    #[error(
+        "dwelling {bldg_id} has invalid sample_weight {value} (must be finite and non-negative)"
+    )]
+    InvalidSampleWeight { bldg_id: i64, value: f64 },
+    #[error(
+        "dwelling at index {index} has invalid sample_weight {value} (must be finite and non-negative)"
+    )]
+    InvalidAggregationWeight { index: usize, value: f64 },
+    #[error("verbosity {value} exceeds the maximum of {max}")]
+    InvalidOutputVerbosity { value: u8, max: u8 },
+    #[error(
+        "dwelling {bldg_id} declares a report named '{FLEET_REPORT_NAME}': the name is \
+         reserved for the report the fleet appends; rename the home's own report"
+    )]
+    ReservedReportName { bldg_id: i64 },
+    #[error(
+        "the schema field '{name}' carries no declared-kind tag: a report schema field \
+         without the declared `kind` metadata is a contract violation (the fleet folds \
+         every variable by its declared kind; no rule is guessed from the column name)"
+    )]
+    UndeclaredKind { name: String },
+    #[error(
+        "no home declares {names:?}: a selection name must be declared by at least one \
+         home's catalogue (a home that does not declare a name folds no value for it)"
+    )]
+    UnmatchedSelection { names: Vec<String> },
+    #[error(
+        "homes {first} and {second} write file destinations to the same path ({path}): \
+         every home's file destination must resolve to its own path"
+    )]
+    DuplicateDestination {
+        first: i64,
+        second: i64,
+        path: String,
+    },
+    #[error(
+        "fleet already finished: all {total_steps} configured steps have run; \
+         stepping past the configured end is an error, not a failure per home"
+    )]
+    AlreadyFinished { total_steps: u64 },
+    #[error("dwelling_index {index} out of range (len={len})")]
+    NoSuchHome { index: usize, len: usize },
+    #[error("dwelling at index {index} refused the grid voltage override: {message}")]
+    InvalidGridVoltage { index: usize, message: String },
+    #[error("dwelling at index {index} refused the grid frequency override: {message}")]
+    InvalidGridFrequency { index: usize, message: String },
+    #[error("dwelling {bldg_id} telemetry snapshot failed: {source}")]
+    Telemetry {
+        bldg_id: i64,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error(
+        "the fleet's homes span more than one UTC offset ({offsets_s:?} s) and declare no \
+         alignment: declare one with `with_alignment` (an `Instant` offset the homes \
+         reduce and label on, or `LocalClock`)"
+    )]
+    AlignmentRequired { offsets_s: Vec<i32> },
+    #[error(
+        "dwelling {bldg_id} breaks the fleet's time grid: the homes' runs must share \
+         duration and resolution, and by the fleet's alignment a shared naive local \
+         start (or, under an `Instant` alignment, start instants on the declared \
+         offset's step grid covering at least one whole reference period)"
+    )]
+    HeterogeneousTimeGrid { bldg_id: i64 },
+    #[error(
+        "ResStock {version} ships typical (TMY3) weather: pass the run's calendar year \
+         as `typical_year`; there is no built-in year"
+    )]
+    TypicalYearRequired { version: String },
+    #[error(
+        "ResStock {version} ships actual-year (AMY) weather and reads every file's own \
+         year: `typical_year` must be None, got {year}"
+    )]
+    TypicalYearConflict { version: String, year: i32 },
+    #[error(
+        "the ResStock fleet's weather failed for {count} building(s); every building was \
+         resolved before this error: {details}"
+    )]
+    ResStockWeatherUnresolved { count: usize, details: String },
+}
+
+/// Errors returned by [`Fleet::simulate`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SimError {
+    #[error("failed to build local rayon thread pool: {0}")]
+    ThreadPoolBuild(String),
+    #[error("dwelling {bldg_id} failed: {message}")]
+    Failed { bldg_id: i64, message: String },
+    #[error("dwelling {bldg_id} engine error: {message}")]
+    Engine { bldg_id: i64, message: String },
+    #[error("dwelling {bldg_id} panicked: {message}")]
+    Panic { bldg_id: i64, message: String },
+    #[error("dwelling {bldg_id} skipped due to prior failure: {message}")]
+    Skipped { bldg_id: i64, message: String },
+}
+
+/// The process-global pool cache, keyed by thread count: a pool's
+/// threads are built once per distinct count and reused across every
+/// later call that asks for the same count. The fleet's `simulate`
+/// rebuilt a pool per call, paying the worker threads' spawn on every
+/// batch run; the cache pays it once. The pools live for the process's
+/// life (a handful of distinct counts at most), their threads parked
+/// while idle.
+static FLEET_POOLS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<rayon::ThreadPool>>>,
+> = std::sync::OnceLock::new();
+
+/// Returns the process's pool for `n_threads` worker threads, built on
+/// the first request for the count and shared after. The pool is
+/// shared read-only: `install` schedules work on it from any thread.
+///
+/// # Errors
+///
+/// [`FleetError::ThreadPoolBuild`] when the pool cannot be built.
+fn cached_fleet_pool(n_threads: usize) -> Result<std::sync::Arc<rayon::ThreadPool>> {
+    let cache = FLEET_POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut pools = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pool) = pools.get(&n_threads) {
+        return Ok(std::sync::Arc::clone(pool));
+    }
+    let pool = std::sync::Arc::new(
+        ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build()
+            .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))?,
+    );
+    pools.insert(n_threads, std::sync::Arc::clone(&pool));
+    Ok(pool)
+}
