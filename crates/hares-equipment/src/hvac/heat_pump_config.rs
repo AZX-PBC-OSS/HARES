@@ -321,8 +321,8 @@ impl HeatPumpCommonConfig {
     /// left at `None`.
     ///
     /// One mapping for the GSHP heater's init, the GSHP cooler's init, and
-    /// [`validate_borehole_fields`], so the geometry validation refuses is
-    /// bitwise the geometry the model would otherwise receive.
+    /// [`validate_borehole_fields`], so validation checks exactly the geometry
+    /// the model would otherwise receive.
     pub(crate) fn borehole_config(&self) -> BoreholeConfig {
         let defaults = BoreholeConfig::default();
         BoreholeConfig {

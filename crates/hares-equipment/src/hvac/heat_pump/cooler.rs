@@ -2436,6 +2436,9 @@ mod tests {
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
+                    // Component telemetry is scaled by the served-space
+                    // fraction, but the borehole needs the unit's gross draw.
+                    fraction_cooling_load_served: Some(0.5),
                     // Four boreholes keep the per-borehole rejection rate
                     // moderate, so the unit keeps running across all steps
                     // instead of collapsing its output against an oversized
@@ -2448,13 +2451,14 @@ mod tests {
         )
         .unwrap();
         // Zone well above the default cooling setpoint so the thermostat
-        // issues a cooling call. Off-nominal voltage also checks that the
-        // ground load uses the compressor's actual electric power, not its
-        // reference-voltage draw.
+        // issues a cooling call. Off-nominal voltage and partial space service
+        // check that the ground load uses the compressor's actual gross power,
+        // not its reference-voltage draw or its scaled telemetry value.
         let mut env = cooling_env(28.0, 35.0);
         env.grid.voltage_pu = 0.9;
         let mut eq = GshpCooler::new(cfg.clone());
         eq.init(&cfg, &env).unwrap();
+        assert_eq!(eq.inner.core.hvac.config.space_fraction, 0.5);
         let reference = hares_physics::borehole::BoreholeGFunctionModel::new(
             hares_physics::borehole::BoreholeConfig {
                 number_of_boreholes: 4,
@@ -2491,7 +2495,7 @@ mod tests {
                  cooling call the borehole would never see a load"
             );
             let ewt = eq.inner.core.source_temp.compute(&env);
-            let expected_heat_w = coil_sens_w + coil_lat_w + compressor_w;
+            let expected_heat_w = coil_sens_w + coil_lat_w + compressor_w / 0.5;
             reference.record_heat_rate(expected_heat_w, 900.0);
             let expected_ewt = reference.compute_entering_water_temp(&env);
             assert!(

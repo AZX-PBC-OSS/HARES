@@ -9913,6 +9913,9 @@ mod tests {
     #[test]
     fn gshp_heater_step_records_extraction_that_cools_entering_water() {
         let mut typed = gshp_typed_config();
+        // Component telemetry is scaled by the served-space fraction, but the
+        // borehole needs the unit's gross compressor draw.
+        typed.common.fraction_heating_load_served = Some(0.5);
         // Four boreholes keep the per-borehole extraction rate moderate, so
         // the unit keeps running across all steps instead of collapsing its
         // output against an oversized single-borehole temperature swing.
@@ -9926,6 +9929,7 @@ mod tests {
         let e = env(18.0, -5.0, 0.002);
         let mut eq = GshpHeater::new(cfg.clone());
         eq.init(&cfg, &e).unwrap();
+        assert_eq!(eq.core.hvac.config.space_fraction, 0.5);
         let reference = hares_physics::borehole::BoreholeGFunctionModel::new(
             hares_physics::borehole::BoreholeConfig {
                 number_of_boreholes: 4,
@@ -9958,7 +9962,7 @@ mod tests {
             let ewt = eq.core.source_temp.compute(&e);
             let tel = eq.telemetry();
             let expected_heat_w = -(tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0)
-                - tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0));
+                - tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0) / 0.5);
             reference.record_heat_rate(expected_heat_w, 900.0);
             let expected_ewt = reference.compute_entering_water_temp(&e);
             assert!(
@@ -9986,6 +9990,59 @@ mod tests {
                  the physical range of a ground-loop fluid"
             );
         }
+    }
+
+    /// Backup resistance heat is delivered indoors and must not add to the
+    /// ground-loop extraction recorded during combined heat-pump operation.
+    #[test]
+    fn gshp_heater_combined_mode_excludes_backup_heat_from_ground_extraction() {
+        let mut typed = gshp_typed_config();
+        typed.common.backup_capacity_w = Some(4_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.number_of_boreholes = Some(4);
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_combined".to_string(),
+            "GSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let e = env(18.0, -5.0, 0.002);
+        let mut eq = GshpHeater::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHPAndER,
+        })
+        .unwrap();
+        eq.update_control(&e);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&e, Duration::from_secs(900), &mut ports).unwrap();
+
+        let tel = eq.telemetry();
+        let hp_capacity_w = tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let compressor_w = tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0);
+        assert!(hp_capacity_w > 0.0 && compressor_w > 0.0);
+        assert!(
+            tel.get(tk::ER_CAPACITY_W).unwrap_or(0.0) > 0.0,
+            "the combined-mode fixture must actually run backup resistance heat"
+        );
+
+        let reference = hares_physics::borehole::BoreholeGFunctionModel::new(
+            hares_physics::borehole::BoreholeConfig {
+                number_of_boreholes: 4,
+                ..Default::default()
+            },
+        );
+        reference.record_heat_rate(-(hp_capacity_w - compressor_w), 900.0);
+        let expected_ewt = reference.compute_entering_water_temp(&e);
+        let actual_ewt = eq.core.source_temp.compute(&e);
+        assert!(
+            (actual_ewt - expected_ewt).abs() < 1e-9,
+            "backup heat must not change ground extraction: actual {actual_ewt:.12} \
+             degrees C, heat-pump-only reference {expected_ewt:.12}"
+        );
     }
 
     /// Verify that CAP_RATIO_RAW captures the negative pre-clamp biquadratic
