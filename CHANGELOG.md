@@ -13,6 +13,28 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: the optional keyword-only `PV(iam=..., inverter_model=...,
+  export_limit_w=..., bifacial=...)` options with the matching read-only
+  `PV.iam`, `PV.inverter_model`, `PV.export_limit_w` and `PV.bifacial`
+  properties. `iam` selects an optical incidence-angle modifier (`none`,
+  `martin_ruiz`, `physical`, `tabulated`); `inverter_model` selects a
+  part-load conversion curve (`sandia`, `tabulated`) resolved against
+  `inverter_capacity_w`; `export_limit_w` caps device-terminal AC export; and
+  `bifacial` selects a rear-irradiance model (`none`, `opposite_surface`,
+  `ground_view_factor`). Each option is validated immediately at `PV(...)`:
+  an unknown key, an out-of-range value, or an `inverter_model` without
+  `inverter_capacity_w` raises `ValueError`, and the dict getters return a
+  fresh copy so mutating one cannot change the equipment. A dynamically added
+  or replaced `opposite_surface` panel registers and preflights its
+  opposite-facing rear irradiance surface through `add_pv` /
+  `replace_equipment`, and the roster change releases it. The `iam_factor`
+  and `rear_irradiance_w_m2` equipment telemetry are published only when the
+  corresponding model is active, and `inverter_efficiency` reports the
+  realised AC/DC ratio when a part-load model is active. The models and their
+  invariants are described in
+  [docs/equipment/pv.md](docs/equipment/pv.md) and
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Added: `SimulationConfig::strict_envelope_lut` (Rust, default `false`),
   exposed in Python as the `SimulationConfig(strict_envelope_lut=...)`
   keyword and property, and the `ResolvedBoundary.lut` read-back, exposed as

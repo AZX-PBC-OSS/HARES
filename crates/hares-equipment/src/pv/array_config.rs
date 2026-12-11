@@ -3,6 +3,8 @@
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 
+use super::bifacial::{PvBifacialConfig, ResolvedBifacial};
+use super::iam::{PvIamConfig, ResolvedIam};
 use super::shading::{PvShadingConfig, ResolvedShading};
 
 /// PV array mounting type matching SAM's `array_type` parameter.
@@ -71,7 +73,7 @@ pub enum ModuleType {
 
 impl ModuleType {
     /// Strict parse: an unrecognised module type is a configuration error,
-    /// not `Standard` — the type selects the temperature coefficient of
+    /// not `Standard`: the type selects the temperature coefficient of
     /// power, so a typo would silently skew every PV output.
     pub(crate) fn from_str(s: &str) -> Result<Self, HaresError> {
         match crate::config::normalize_config_name(s).as_str() {
@@ -108,6 +110,21 @@ pub struct PvArray {
     /// The shading resolved once at initialisation from the array's spec or
     /// the system-level fallback. Immutable runtime configuration.
     pub shading: ResolvedShading,
+    /// The incidence-angle modifier resolved once at initialisation, the
+    /// default (inactive) model when the array has none.
+    pub iam: ResolvedIam,
+    /// The rear-irradiance model resolved once at initialisation, the
+    /// default (monofacial) model when the array has none.
+    pub bifacial: ResolvedBifacial,
+    /// The opposite-facing rear surface this array reads irradiance from,
+    /// `Some` only for the `OppositeSurface` model. The front orientation
+    /// stays in `tilt_deg`/`azimuth_deg`/`surface_id`; this is the second
+    /// surface `PV::pv_orientations` publishes.
+    pub rear_surface_id: Option<u32>,
+    /// The shading resolved at the rear orientation, used by active bifacial
+    /// rear-irradiance models (`OppositeSurface` and `GroundViewFactor`). The
+    /// default (unshaded) model when the array is monofacial.
+    pub rear_shading: ResolvedShading,
 }
 
 impl PvArray {
@@ -175,6 +192,16 @@ pub struct PvArraySpec {
     /// `model: "none"` opts this array out of the fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shading: Option<PvShadingConfig>,
+    /// This array's optical incidence-angle-modifier override. Absent inherits
+    /// the system-level [`PvConfig::iam`](super::config::PvConfig::iam); an
+    /// explicit `model: "none"` opts this array out of the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iam: Option<PvIamConfig>,
+    /// This array's bifacial override. Absent inherits the system-level
+    /// [`PvConfig::bifacial`](super::config::PvConfig::bifacial); an explicit
+    /// `model: "none"` opts this array out of the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bifacial: Option<PvBifacialConfig>,
 }
 
 impl PvArraySpec {
@@ -203,6 +230,12 @@ impl PvArraySpec {
         }
         if let Some(shading) = &self.shading {
             shading.validate()?;
+        }
+        if let Some(iam) = &self.iam {
+            iam.validate()?;
+        }
+        if let Some(bifacial) = &self.bifacial {
+            bifacial.validate()?;
         }
         Ok(())
     }
@@ -267,6 +300,10 @@ pub fn surface_id_for_orientation(
 mod tests {
     use super::ArrayType;
     use super::ModuleType;
+    use super::PvBifacialConfig;
+    use super::PvIamConfig;
+    use super::ResolvedBifacial;
+    use super::ResolvedIam;
     use super::ResolvedShading;
 
     #[test]
@@ -343,6 +380,8 @@ mod tests {
             sam_lut_path: None,
             attached_boundary_id: None,
             shading: None,
+            iam: None,
+            bifacial: None,
         }
     }
 
@@ -418,6 +457,38 @@ mod tests {
         assert_eq!(spec.tilt_deg, None);
         assert_eq!(spec.azimuth_deg, None);
         assert_eq!(spec.module_type, None);
+        assert_eq!(spec.iam, None);
+        assert_eq!(spec.bifacial, None);
+    }
+
+    #[test]
+    fn array_spec_round_trips_optical_overrides() {
+        let mut spec = minimal_array_spec();
+        spec.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.21 });
+        spec.bifacial = Some(PvBifacialConfig::OppositeSurface {
+            bifaciality_factor: 0.8,
+            rear_obstruction_factor: 0.9,
+        });
+        let json = serde_json::to_string(&spec).unwrap();
+        let recovered: PvArraySpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered, spec);
+    }
+
+    #[test]
+    fn array_spec_validate_rejects_invalid_optical_models() {
+        let mut spec = minimal_array_spec();
+        spec.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.0 });
+        assert!(spec.validate().is_err());
+
+        let mut spec = minimal_array_spec();
+        spec.bifacial = Some(PvBifacialConfig::GroundViewFactor {
+            bifaciality_factor: 1.5,
+            ground_clearance_m: 1.0,
+            module_length_m: 1.7,
+            ground_albedo: None,
+            rear_obstruction_factor: 1.0,
+        });
+        assert!(spec.validate().is_err());
     }
 
     // --- PvArray validate() and Default tests ---
@@ -435,6 +506,10 @@ mod tests {
             surface_id: None,
             sam_lut_path: None,
             shading: ResolvedShading::default(),
+            iam: ResolvedIam::default(),
+            bifacial: ResolvedBifacial::default(),
+            rear_surface_id: None,
+            rear_shading: ResolvedShading::default(),
         }
     }
 

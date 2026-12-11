@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 import hares
@@ -142,6 +144,256 @@ class TestPvInterface:
             inverter_capacity_w=800.0,
         )
         assert pv.inverter_capacity_w == 800.0
+
+    def test_optics_and_inverter_options_default_to_none(self) -> None:
+        pv = hares.PV(name="pv", capacity_w=4000, tilt=30.0, azimuth=180.0)
+        assert pv.iam is None
+        assert pv.inverter_model is None
+        assert pv.export_limit_w is None
+        assert pv.bifacial is None
+
+    @pytest.mark.parametrize(
+        ("keyword", "value", "expected"),
+        [
+            ("iam", {"model": "none"}, {"model": "none"}),
+            (
+                "iam",
+                {"model": "martin_ruiz"},
+                {"model": "martin_ruiz", "a_r": 0.16},
+            ),
+            (
+                "iam",
+                {"model": "martin_ruiz", "a_r": 0.2},
+                {"model": "martin_ruiz", "a_r": 0.2},
+            ),
+            (
+                "iam",
+                {"model": "physical"},
+                {
+                    "model": "physical",
+                    "n": 1.526,
+                    "k_per_m": 4.0,
+                    "thickness_m": 0.002,
+                },
+            ),
+            (
+                "iam",
+                {"model": "tabulated", "points": [[0.0, 1.0], [60.0, 0.9], [90.0, 0.0]]},
+                {"model": "tabulated", "points": [[0.0, 1.0], [60.0, 0.9], [90.0, 0.0]]},
+            ),
+            (
+                "inverter_model",
+                {"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+                {"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0, "c0_per_w": 0.0},
+            ),
+            (
+                "inverter_model",
+                {"model": "tabulated", "points": [[0.5, 0.9], [1.0, 0.95]]},
+                {"model": "tabulated", "points": [[0.5, 0.9], [1.0, 0.95]]},
+            ),
+            ("export_limit_w", 1000.0, 1000.0),
+            ("export_limit_w", 0.0, 0.0),
+            ("bifacial", {"model": "none"}, {"model": "none"}),
+            (
+                "bifacial",
+                {"model": "opposite_surface", "bifaciality_factor": 0.8},
+                {
+                    "model": "opposite_surface",
+                    "bifaciality_factor": 0.8,
+                    "rear_obstruction_factor": 1.0,
+                },
+            ),
+            (
+                "bifacial",
+                {
+                    "model": "ground_view_factor",
+                    "bifaciality_factor": 0.8,
+                    "ground_clearance_m": 1.0,
+                },
+                {
+                    "model": "ground_view_factor",
+                    "bifaciality_factor": 0.8,
+                    "ground_clearance_m": 1.0,
+                    "module_length_m": 1.7,
+                    "rear_obstruction_factor": 1.0,
+                },
+            ),
+        ],
+        ids=[
+            "iam-none",
+            "iam-martin-ruiz-default",
+            "iam-martin-ruiz-explicit",
+            "iam-physical",
+            "iam-tabulated",
+            "inverter-sandia",
+            "inverter-tabulated",
+            "export-limit",
+            "export-limit-zero",
+            "bifacial-none",
+            "bifacial-opposite-surface",
+            "bifacial-ground-view-factor",
+        ],
+    )
+    def test_optics_and_inverter_options_round_trip(
+        self, keyword: str, value: Any, expected: object
+    ) -> None:
+        pv = hares.PV(
+            name="pv",
+            capacity_w=4000,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_w=4000.0,
+            **{keyword: value},
+        )
+        assert getattr(pv, keyword) == expected
+
+    def test_optics_getters_are_read_only_and_return_copies(self) -> None:
+        pv = hares.PV(
+            name="pv",
+            capacity_w=4000,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_w=4000.0,
+            iam={"model": "martin_ruiz"},
+            inverter_model={"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+            export_limit_w=1000.0,
+            bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+        )
+
+        for name in ("iam", "inverter_model", "export_limit_w", "bifacial"):
+            with pytest.raises(AttributeError):
+                setattr(pv, name, None)
+
+        iam = pv.iam
+        assert iam is not None
+        iam["a_r"] = 0.9
+        assert pv.iam == {"model": "martin_ruiz", "a_r": 0.16}
+
+        inverter_model = pv.inverter_model
+        assert inverter_model is not None
+        inverter_model["p_dc0_w"] = 1.0
+        assert pv.inverter_model == {
+            "model": "sandia",
+            "p_dc0_w": 4200.0,
+            "p_s0_w": 50.0,
+            "c0_per_w": 0.0,
+        }
+
+        bifacial = pv.bifacial
+        assert bifacial is not None
+        bifacial["bifaciality_factor"] = 0.1
+        assert pv.bifacial == {
+            "model": "opposite_surface",
+            "bifaciality_factor": 0.8,
+            "rear_obstruction_factor": 1.0,
+        }
+
+    def test_inverter_model_without_capacity_raises_at_construction(self) -> None:
+        with pytest.raises(ValueError, match="inverter_capacity_w"):
+            hares.PV(
+                name="pv",
+                capacity_w=4000,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_model={"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+            )
+
+    @pytest.mark.parametrize(
+        "inverter_capacity_w",
+        [0.0, -1.0, float("nan"), float("inf")],
+        ids=["zero", "negative", "nan", "infinite"],
+    )
+    def test_inverter_model_rejects_invalid_capacity_at_construction(
+        self, inverter_capacity_w: float
+    ) -> None:
+        with pytest.raises(ValueError, match="inverter_capacity_w"):
+            hares.PV(
+                name="pv",
+                capacity_w=4000,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_capacity_w=inverter_capacity_w,
+                inverter_model={"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+            )
+
+    @pytest.mark.parametrize(
+        ("keyword", "value", "match"),
+        [
+            ("iam", [], "model"),
+            ("inverter_model", [], "model"),
+            ("bifacial", [], "model"),
+            ("export_limit_w", "1000", "export_limit_w"),
+            ("iam", {"model": "dormer"}, "unknown variant"),
+            ("iam", {"model": "martin_ruiz", "a_r": 1.5}, "a_r"),
+            ("iam", {"model": "martin_ruiz", "extra": 1}, "unknown field"),
+            ("iam", {"model": "physical", "n": 0.5}, "n must be"),
+            ("iam", {"model": "tabulated", "points": [[60.0, 0.9]]}, "points"),
+            (
+                "bifacial",
+                {"model": "opposite_surface", "bifaciality_factor": 0.0},
+                "bifaciality_factor",
+            ),
+            (
+                "bifacial",
+                {
+                    "model": "ground_view_factor",
+                    "bifaciality_factor": 0.8,
+                    "ground_clearance_m": -1.0,
+                },
+                "ground_clearance_m",
+            ),
+            (
+                "inverter_model",
+                {"model": "sandia", "p_dc0_w": 3000.0, "p_s0_w": 50.0},
+                "p_dc0_w",
+            ),
+            (
+                "inverter_model",
+                {
+                    "model": "sandia",
+                    "p_dc0_w": 4200.0,
+                    "p_s0_w": 50.0,
+                    "extra": 1,
+                },
+                "unknown field",
+            ),
+            ("bifacial", {"model": "none", "extra": 1}, "unknown field"),
+            ("export_limit_w", -1.0, "export_limit_w"),
+            ("export_limit_w", float("nan"), "export_limit_w"),
+            ("export_limit_w", float("inf"), "export_limit_w"),
+        ],
+        ids=[
+            "iam-wrong-container-type",
+            "inverter-wrong-container-type",
+            "bifacial-wrong-container-type",
+            "export-wrong-scalar-type",
+            "iam-unknown-model",
+            "iam-a-r-out-of-range",
+            "iam-unknown-key",
+            "iam-refractive-index",
+            "iam-single-point",
+            "bifacial-factor-out-of-range",
+            "bifacial-negative-clearance",
+            "inverter-dc-below-rating",
+            "inverter-unknown-key",
+            "bifacial-unknown-key",
+            "export-negative",
+            "export-nan",
+            "export-infinite",
+        ],
+    )
+    def test_invalid_optics_or_inverter_options_raise_at_construction(
+        self, keyword: str, value: Any, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            hares.PV(
+                name="pv",
+                capacity_w=4000,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_capacity_w=4000.0,
+                **{keyword: value},
+            )
 
     @pytest.mark.parametrize(
         ("shading", "expected"),

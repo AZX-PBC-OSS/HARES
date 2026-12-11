@@ -2840,6 +2840,10 @@ pub(super) mod tests {
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         };
         let mut parameters = serde_json::to_value(&typed_cfg)
             .expect("serializable PV config")

@@ -14,7 +14,10 @@
 use hares_equipment::BatteryConfig;
 use hares_equipment::EvConfig;
 use hares_equipment::GeneratorConfig;
+use hares_equipment::PvBifacialConfig;
 use hares_equipment::PvConfig;
+use hares_equipment::PvIamConfig;
+use hares_equipment::PvInverterModelConfig;
 use hares_equipment::PvShadingConfig;
 use hares_equipment::hvac::CentralAirConditionerConfig;
 use hares_equipment::hvac::HeatPumpCoolerConfig;
@@ -114,6 +117,21 @@ fn full_pv_config() -> PvConfig {
             sky_view_factor: None,
             ground_view_factor: None,
         }),
+        // This fixture sets every optional field, including the mutually
+        // exclusive inverter_efficiency / inverter_model pair, so the key
+        // walk sees each field's name. It is a key-name walk, not a
+        // validity test.
+        export_limit_w: Some(4000.0),
+        iam: Some(PvIamConfig::MartinRuiz { a_r: 0.16 }),
+        inverter_model: Some(PvInverterModelConfig::Sandia {
+            p_dc0_w: 5200.0,
+            p_s0_w: 100.0,
+            c0_per_w: -2e-6,
+        }),
+        bifacial: Some(PvBifacialConfig::OppositeSurface {
+            bifaciality_factor: 0.8,
+            rear_obstruction_factor: 1.0,
+        }),
         arrays: Some(vec![PvArraySpec {
             capacity_w: 3000.0,
             tilt_deg: Some(30.0),
@@ -126,6 +144,10 @@ fn full_pv_config() -> PvConfig {
             shading: Some(PvShadingConfig::Fixed {
                 annual_fraction: 0.1,
             }),
+            iam: Some(PvIamConfig::Tabulated {
+                points: vec![(0.0, 1.0), (60.0, 0.9)],
+            }),
+            bifacial: Some(PvBifacialConfig::None {}),
         }]),
         der_1547: None,
     }

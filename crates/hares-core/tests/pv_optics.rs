@@ -1,0 +1,302 @@
+//! Assembled-dwelling coverage for the active PV optics, part-load inverter,
+//! device export cap and bifacial rear irradiance.
+//!
+//! These tests run the real assembly path (`Dwelling::from_config`) and the
+//! typed override channel, so the conditional telemetry, the automatic rear
+//! Perez surface registration and the catalogue's mixed-declaration merge are
+//! verified end to end rather than at the equipment unit boundary.
+
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
+use hares_equipment::{Equipment, EquipmentConfig, EquipmentRegistry, PvConfig};
+use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
+use hares_types::{SurfaceIrradiance, telemetry_keys as tk};
+use serde_json::json;
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn sim_config() -> SimulationConfig {
+    SimulationConfig::from_toml(
+        r#"
+start_time = "2023-06-01T12:00:00-07:00"
+duration = 21600
+time_res = 900
+"#,
+    )
+    .expect("the sim config parses")
+}
+
+/// The base-pv sample dwelling with the given typed overrides.
+fn base_pv_dwelling(overrides: serde_json::Value) -> Dwelling {
+    let root = repo_root();
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base-pv.xml")),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+    })
+    .expect("the base-pv dwelling builds")
+}
+
+/// The PV equipment named `name`.
+fn pv<'a>(dwelling: &'a Dwelling, name: &str) -> &'a dyn Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .unwrap_or_else(|| panic!("the dwelling carries {name}"))
+        .as_ref()
+}
+
+/// Whether the environment has registered a surface with this id.
+fn registered(dwelling: &Dwelling, surface_id: u32) -> bool {
+    dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .any(|surface| surface.surface_id == surface_id)
+}
+
+/// A monofacial single-array PV at the base-pv sample's second array
+/// orientation.
+fn monofacial_pv_config() -> PvConfig {
+    PvConfig {
+        equipment_id: None,
+        zone_id: None,
+        capacity_w: 1500.0,
+        tilt_deg: Some(20.0),
+        azimuth_deg: Some(90.0),
+        attached_boundary_id: None,
+        module_type: None,
+        noct_c: None,
+        array_type: None,
+        system_losses_fraction: None,
+        inverter_efficiency: None,
+        inverter_capacity_w: None,
+        power_factor: None,
+        export_limit_w: None,
+        surface_resolution_deg: None,
+        sam_lut_path: None,
+        soiling: None,
+        shading: None,
+        iam: None,
+        inverter_model: None,
+        bifacial: None,
+        arrays: None,
+        der_1547: None,
+    }
+}
+
+/// The typed override enabling an incidence-angle modifier, a part-load
+/// inverter, an export cap and opposite-surface bifacial rear irradiance on
+/// every PV array.
+fn active_optics_override() -> serde_json::Value {
+    json!({
+        "PV": {
+            "iam": {"model": "martin_ruiz"},
+            "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8},
+            "inverter_efficiency": null,
+            "inverter_model": {
+                "model": "sandia",
+                "p_dc0_w": 4200.0,
+                "p_s0_w": 50.0,
+                "c0_per_w": -2e-6
+            },
+            "inverter_capacity_w": 4000.0,
+            "export_limit_w": 1000.0
+        }
+    })
+}
+
+#[test]
+fn an_assembled_dwelling_runs_with_active_optics_inverter_and_export_cap() {
+    let mut dwelling = base_pv_dwelling(active_optics_override());
+    // Midday: the PV generates through the part-load inverter and the export
+    // cap, and the conditional internal channels are present.
+    for _ in 0..4 {
+        dwelling.step().expect("the active-optics dwelling steps");
+    }
+    let pv = pv(&dwelling, "PV #1");
+    let ac = pv
+        .telemetry()
+        .get(tk::AC_POWER_KW)
+        .expect("AC power is published");
+    assert!(
+        (ac - 1000.0).abs() < 1e-6,
+        "the device export cap binds through real assembly: {ac}"
+    );
+    let iam = pv
+        .telemetry()
+        .get(tk::IAM_FACTOR)
+        .expect("an active modifier registers IAM_FACTOR");
+    assert!(
+        iam > 0.0 && iam < 1.0,
+        "the assembled array applies its optical modifier: {iam}"
+    );
+    let rear = pv
+        .telemetry()
+        .get(tk::REAR_IRRADIANCE_W_M2)
+        .expect("an active bifacial model registers REAR_IRRADIANCE_W_M2");
+    assert!(
+        rear > 0.0,
+        "the assembled array harvests its registered rear surface: {rear}"
+    );
+}
+
+#[test]
+fn opposite_surface_registers_and_reclaims_the_rear_perez_surface() {
+    let mut dwelling = base_pv_dwelling(json!({
+        "PV": {"bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}}
+    }));
+
+    let orientations = pv(&dwelling, "PV #1").pv_orientations();
+    assert_eq!(
+        orientations.len(),
+        2,
+        "a bifacial single-array PV publishes its front and opposite rear orientation"
+    );
+    for orientation in &orientations {
+        assert!(
+            registered(&dwelling, orientation.surface_id),
+            "assembly registers the PV surface {}",
+            orientation.surface_id
+        );
+    }
+
+    let removed = dwelling
+        .remove_equipment("PV #1")
+        .expect("the first assembled panel removes");
+    for orientation in removed.pv_orientations() {
+        assert!(
+            !registered(&dwelling, orientation.surface_id),
+            "the removal reclaims the panel's surface {}",
+            orientation.surface_id
+        );
+    }
+
+    dwelling
+        .add_equipment(removed)
+        .expect("the bifacial panel rejoins the roster");
+    for orientation in pv(&dwelling, "PV #1").pv_orientations() {
+        assert!(
+            registered(&dwelling, orientation.surface_id),
+            "re-adding the panel restores its surface {}",
+            orientation.surface_id
+        );
+    }
+}
+
+#[test]
+fn replacing_bifacial_with_monofacial_reclaims_the_rear_perez_surface() {
+    let mut dwelling = base_pv_dwelling(json!({
+        "PV": {"bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}}
+    }));
+    let old_rear = pv(&dwelling, "PV #1").pv_orientations()[1].surface_id;
+    assert!(registered(&dwelling, old_rear));
+
+    // The replacement's front orientation is already registered for PV #2,
+    // so initialization uses the live environment without manual surfaces.
+    let config = EquipmentConfig::from_typed(
+        "PV #1".to_string(),
+        "PV".to_string(),
+        monofacial_pv_config(),
+    )
+    .expect("the monofacial replacement config converts");
+    let mut replacement = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the monofacial replacement");
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("the replacement initializes against the live environment");
+    dwelling
+        .replace_equipment("PV #1", replacement)
+        .expect("the monofacial replacement joins the roster");
+
+    assert!(
+        !registered(&dwelling, old_rear),
+        "the replaced panel's rear surface leaves with it"
+    );
+    assert_eq!(pv(&dwelling, "PV #1").pv_orientations().len(), 1);
+}
+
+#[test]
+fn a_single_array_bifacial_pv_still_auto_attaches_to_its_roof() {
+    let dwelling = base_pv_dwelling(json!({
+        "PV": {"bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}}
+    }));
+    for name in ["PV #1", "PV #2"] {
+        let attachments = pv(&dwelling, name).pv_roof_attachments();
+        assert!(
+            !attachments.is_empty(),
+            "{name} must still auto-attach to its matching roof boundary"
+        );
+    }
+}
+
+#[test]
+fn a_bifacial_and_a_monofacial_pv_build_one_catalogue_without_conflict() {
+    let mut dwelling = base_pv_dwelling(json!({
+        "PV": {
+            "iam": {"model": "martin_ruiz"},
+            "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}
+        }
+    }));
+    // Make the roster mixed: the surviving assembled panel is bifacial, the
+    // added replacement is monofacial.
+    dwelling
+        .remove_equipment("PV #2")
+        .expect("the second assembled panel removes");
+    let config = EquipmentConfig::from_typed(
+        "PV Mono".to_string(),
+        "PV".to_string(),
+        monofacial_pv_config(),
+    )
+    .expect("the monofacial config converts");
+    let surface_id = config
+        .require_typed::<PvConfig>("PV")
+        .expect("the typed config is readable")
+        .array_orientations("PV Mono")
+        .expect("the monofacial orientation resolves")[0]
+        .surface_id;
+    // The roster change registers the orientation surface; seed the
+    // initialization environment with a placeholder, as the replace path does.
+    let mut init_env = dwelling.latest_env().clone();
+    init_env.weather.solar_irradiance.push(SurfaceIrradiance {
+        surface_id,
+        direct_w_m2: 0.0,
+        diffuse_w_m2: 0.0,
+        reflected_w_m2: 0.0,
+        angle_of_incidence_rad: 0.0,
+    });
+    let mut mono = EquipmentRegistry::new()
+        .create("PV", config.clone())
+        .expect("the registry creates the monofacial PV");
+    mono.init(&config, &init_env)
+        .expect("the monofacial PV initializes against the live environment");
+    dwelling
+        .add_equipment(mono)
+        .expect("the mixed monofacial and bifacial roster builds one catalogue");
+
+    let catalogue = dwelling.catalogue();
+    for variable in catalogue.variables() {
+        if let Some(key) = catalogue.telemetry_key(&variable.name) {
+            assert_ne!(
+                key,
+                tk::IAM_FACTOR,
+                "the internal IAM channel must not become a catalogue column"
+            );
+            assert_ne!(
+                key,
+                tk::REAR_IRRADIANCE_W_M2,
+                "the internal rear-irradiance channel must not become a catalogue column"
+            );
+        }
+    }
+}

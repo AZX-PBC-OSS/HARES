@@ -580,6 +580,10 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         sam_lut_path: pv.sam_lut_path.clone(),
         soiling,
         shading: pv.shading.clone(),
+        iam: pv.iam.clone(),
+        inverter_model: pv.inverter_model.clone(),
+        bifacial: pv.bifacial.clone(),
+        export_limit_w: pv.export_limit_w,
         arrays: None,
         der_1547: pv.der_1547.clone(),
     };
@@ -2932,9 +2936,13 @@ impl PyDwelling {
             .equipment_registry
             .create("PV", config.clone())
             .map_err(to_py_err)?;
+        // `irradiance_orientations` publishes each array's front surface and,
+        // for an OppositeSurface bifacial model, its opposite-facing rear
+        // surface, so a dynamically added bifacial panel preflights and
+        // initializes both Perez surfaces.
         let orientations = config
             .require_typed::<PvConfig>("PV")
-            .and_then(|typed| typed.array_orientations(&pv.name))
+            .and_then(|typed| typed.irradiance_orientations(&pv.name))
             .map_err(to_py_err)?;
 
         let mut init_env = dwelling.latest_env().clone();
@@ -4112,6 +4120,10 @@ mod tests {
             soiling: None,
             inverter_capacity_w: None,
             shading: None,
+            iam: None,
+            inverter_model: None,
+            export_limit_w: None,
+            bifacial: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
@@ -4138,12 +4150,54 @@ mod tests {
             soiling: None,
             inverter_capacity_w: Some(800.0),
             shading: Some(shading.clone()),
+            iam: None,
+            inverter_model: None,
+            export_limit_w: None,
+            bifacial: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let typed: PvConfig = config.typed().expect("typed PvConfig");
         assert_eq!(typed.inverter_capacity_w, Some(800.0));
         assert_eq!(typed.shading.as_ref(), Some(&shading));
+    }
+
+    #[test]
+    fn pypv_optics_and_inverter_options_round_trip_into_typed_config() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let iam = hares_equipment::pv::PvIamConfig::MartinRuiz { a_r: 0.17 };
+        let inverter_model = hares_equipment::pv::PvInverterModelConfig::Sandia {
+            p_dc0_w: 4200.0,
+            p_s0_w: 50.0,
+            c0_per_w: -2e-6,
+        };
+        let bifacial = hares_equipment::pv::PvBifacialConfig::OppositeSurface {
+            bifaciality_factor: 0.8,
+            rear_obstruction_factor: 0.9,
+        };
+        let pv = PyPv {
+            name: "PV Optics".to_string(),
+            capacity_w: 4000.0,
+            tilt: 30.0,
+            azimuth: 180.0,
+            sam_lut_path: None,
+            soiling: None,
+            inverter_capacity_w: Some(4000.0),
+            shading: None,
+            iam: Some(iam.clone()),
+            inverter_model: Some(inverter_model.clone()),
+            export_limit_w: Some(1000.0),
+            bifacial: Some(bifacial.clone()),
+            der_1547: None,
+        };
+        let config = pv_config_from_py(&pv).expect("PV config");
+        let typed: PvConfig = config.typed().expect("typed PvConfig");
+        assert_eq!(typed.iam.as_ref(), Some(&iam));
+        assert_eq!(typed.inverter_model.as_ref(), Some(&inverter_model));
+        assert_eq!(typed.export_limit_w, Some(1000.0));
+        assert_eq!(typed.bifacial.as_ref(), Some(&bifacial));
     }
 
     #[test]
@@ -4160,6 +4214,10 @@ mod tests {
             soiling: None,
             inverter_capacity_w: None,
             shading: None,
+            iam: None,
+            inverter_model: None,
+            export_limit_w: None,
+            bifacial: None,
             der_1547: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
@@ -4191,6 +4249,10 @@ mod tests {
                 soiling: None,
                 inverter_capacity_w: None,
                 shading: None,
+                iam: None,
+                inverter_model: None,
+                export_limit_w: None,
+                bifacial: None,
                 der_1547: None,
             };
             let config = pv_config_from_py(&pv).expect("PV config");

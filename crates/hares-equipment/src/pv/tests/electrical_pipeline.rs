@@ -1,0 +1,366 @@
+//! Unit tests for the PV part-load inverter, export cap, curtailment, and
+//! IEEE 1547 frequency-droop electrical pipeline.
+
+use hares_types::{ControlSignal, telemetry_keys as tk};
+
+use super::super::{DEFAULT_INVERTER_EFFICIENCY, Equipment, PvArraySpec};
+use super::fixtures::{
+    dim_front, front_surface_id, initialized_pv, part_load_config, sandia_model, step_once,
+    sunny_front, tabulated_model, very_sunny_front,
+};
+use super::{approx_eq, base_pv_typed_config, cat2_settings, env_with_surfaces};
+
+#[test]
+fn a_part_load_inverter_is_dark_below_the_self_consumption_onset() {
+    for model in [sandia_model(), tabulated_model()] {
+        let cfg = part_load_config(model, None);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![dim_front(sid)]);
+        let ports = step_once(&mut pv, &env);
+        assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+        assert_eq!(pv.telemetry().get(tk::INVERTER_EFFICIENCY), Some(0.0));
+        assert_eq!(ports.electrical.generation_power_w, 0.0);
+    }
+}
+
+#[test]
+fn a_dark_part_load_inverter_suppresses_commanded_reactive_power() {
+    for model in [sandia_model(), tabulated_model()] {
+        let cfg = part_load_config(model, None);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![dim_front(sid)]);
+        pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 1500.0 })
+            .expect("the reactive command is accepted");
+
+        let ports = step_once(&mut pv, &env);
+
+        assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+        assert_eq!(pv.telemetry().get(tk::REACTIVE_POWER_KVAR), Some(0.0));
+        assert_eq!(ports.electrical.reactive_power_var, 0.0);
+        assert_eq!(pv.core_output().flows.reactive_power_var, Some(0.0));
+    }
+}
+
+#[test]
+fn part_load_inverters_convert_the_aggregate_dc_once() {
+    for model in [sandia_model(), tabulated_model()] {
+        let spec = PvArraySpec {
+            capacity_w: 2000.0,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            sam_lut_path: None,
+            attached_boundary_id: None,
+            shading: None,
+            iam: None,
+            bifacial: None,
+        };
+        let mut cfg = part_load_config(model, None);
+        cfg.capacity_w = 4000.0;
+        cfg.arrays = Some(vec![spec.clone(), spec]);
+        let sid = front_surface_id(&cfg);
+        let mut front = dim_front(sid);
+        front.direct_w_m2 = 40.0;
+        let (mut pv, env) = initialized_pv(cfg, vec![front]);
+
+        step_once(&mut pv, &env);
+
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        assert!(
+            dc / 2.0 < 100.0 && dc > 100.0 && ac > 0.0,
+            "each array is below the onset but their aggregate is online: dc={dc}, ac={ac}"
+        );
+        let expected = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc).0;
+        approx_eq(ac, expected);
+    }
+}
+
+#[test]
+fn a_part_load_inverter_publishes_the_realised_efficiency_and_conserves_energy() {
+    for model in [sandia_model(), tabulated_model()] {
+        let cfg = part_load_config(model, None);
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+        step_once(&mut pv, &env);
+
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+        approx_eq(
+            pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
+            ac / dc,
+        );
+        assert_eq!(curt, 0.0);
+        let (capped, hw_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+        approx_eq(capped + hw_clip, ac + clip + curt);
+    }
+}
+
+#[test]
+fn an_export_cap_books_the_reduction_as_curtailment() {
+    for model in [sandia_model(), tabulated_model()] {
+        let cfg = part_load_config(model, Some(1000.0));
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+        step_once(&mut pv, &env);
+
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+        let (capped, hw_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+        let pre_clip = capped + hw_clip;
+        assert!(pre_clip > 1000.0, "the cap binds: pre-clip {pre_clip}");
+        approx_eq(ac, 1000.0);
+        approx_eq(pre_clip, ac + clip + curt);
+        approx_eq(curt, pre_clip - 1000.0);
+    }
+}
+
+#[test]
+fn combined_operator_power_limit_and_export_cap_enforces_the_tighter_ceiling() {
+    for (power_limit_w, export_limit_w, expected_ac_w) in
+        [(1200.0, 2000.0, 1200.0), (2000.0, 1200.0, 1200.0)]
+    {
+        let cfg = part_load_config(sandia_model(), Some(export_limit_w));
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+        pv.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: power_limit_w,
+            ramp_rate_w_per_s: None,
+        })
+        .expect("the power limit is accepted");
+        step_once(&mut pv, &env);
+
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+        let (hardware_ac, hardware_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+        assert!(hardware_ac > 2000.0, "both limits are below available AC");
+        approx_eq(ac, expected_ac_w);
+        approx_eq(clip, hardware_clip);
+        approx_eq(curt, hardware_ac - expected_ac_w);
+    }
+}
+
+#[test]
+fn part_load_curtailment_fraction_precedes_the_export_cap() {
+    let cfg = part_load_config(sandia_model(), Some(2000.0));
+    let sid = front_surface_id(&cfg);
+    let (mut pv, env) = initialized_pv(cfg, vec![very_sunny_front(sid)]);
+    pv.apply_control(&ControlSignal::CurtailmentPercent { percent: 50.0 })
+        .expect("the curtailment command is accepted");
+    step_once(&mut pv, &env);
+
+    let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+    let (hardware_ac, hardware_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+    let after_fraction = 0.5 * hardware_ac;
+    assert!(hardware_clip > 0.0 && after_fraction > 2000.0);
+    approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 2000.0);
+    approx_eq(
+        pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap(),
+        hardware_clip,
+    );
+    approx_eq(
+        pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(),
+        after_fraction - 2000.0,
+    );
+}
+
+#[test]
+fn an_export_cap_without_a_part_load_model_preserves_scalar_hardware_clipping() {
+    let mut baseline_cfg = base_pv_typed_config();
+    baseline_cfg.inverter_capacity_w = Some(3000.0);
+    let sid = front_surface_id(&baseline_cfg);
+    let sunny = very_sunny_front(sid);
+    let (mut baseline, env) = initialized_pv(baseline_cfg.clone(), vec![sunny.clone()]);
+    step_once(&mut baseline, &env);
+    let baseline_ac = baseline.telemetry().get(tk::AC_POWER_KW).unwrap();
+    let baseline_clip = baseline.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+    let raw_ac = baseline_ac + baseline_clip;
+    assert_eq!(baseline_ac, 3000.0);
+    assert!(baseline_clip > 0.0);
+
+    let mut capped_cfg = baseline_cfg;
+    capped_cfg.export_limit_w = Some(1000.0);
+    let (mut capped, env) = initialized_pv(capped_cfg, vec![sunny]);
+    step_once(&mut capped, &env);
+    let ac = capped.telemetry().get(tk::AC_POWER_KW).unwrap();
+    let clip = capped.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+    let curt = capped.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+
+    approx_eq(ac, 1000.0);
+    approx_eq(clip, baseline_clip);
+    approx_eq(raw_ac, ac + clip + curt);
+    approx_eq(
+        capped.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
+        DEFAULT_INVERTER_EFFICIENCY,
+    );
+}
+
+#[test]
+fn a_zero_export_cap_with_der1547_uses_the_hardware_rating() {
+    let mut cfg = part_load_config(sandia_model(), Some(0.0));
+    cfg.der_1547 = Some(cat2_settings());
+    let sid = front_surface_id(&cfg);
+    let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+    // Initializing succeeds: the IEEE 1547 per-unit base is the hardware
+    // inverter rating (5000 W), not the zero export cap.
+    step_once(&mut pv, &env);
+    let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+    let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+    let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+    let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+    let (capped, hw_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+    approx_eq(ac, 0.0);
+    approx_eq(capped + hw_clip, ac + clip + curt);
+    approx_eq(pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(), 0.0);
+}
+
+#[test]
+fn a_part_load_inverter_reports_no_clipping_during_a_grid_outage() {
+    let cfg = part_load_config(sandia_model(), None);
+    let sid = front_surface_id(&cfg);
+    let sunny = very_sunny_front(sid);
+    let (mut pv, nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+    step_once(&mut pv, &nominal);
+    assert!(
+        pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap() > 0.0,
+        "the sunny nominal step clips at the AC rating"
+    );
+
+    let mut outage = env_with_surfaces(vec![sunny], 25.0);
+    outage.grid.voltage_pu = 0.0;
+    step_once(&mut pv, &outage);
+    assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+    assert_eq!(pv.telemetry().get(tk::DC_POWER_KW), Some(0.0));
+    assert_eq!(
+        pv.telemetry().get(tk::INVERTER_CLIPPING_KW),
+        Some(0.0),
+        "a dead bus books no hardware clipping"
+    );
+}
+
+#[test]
+fn an_export_cap_without_an_explicit_rating_uses_the_hardware_rating_for_der1547() {
+    let mut cfg = base_pv_typed_config();
+    cfg.export_limit_w = Some(4000.0);
+    cfg.der_1547 = Some(cat2_settings());
+    let sid = front_surface_id(&cfg);
+    let sunny = very_sunny_front(sid);
+    let (mut pv, nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+    step_once(&mut pv, &nominal);
+    assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(4000.0));
+    assert!(
+        pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap() > 0.0,
+        "nominal irradiance clips at the 5000 W hardware rating before the export cap"
+    );
+    approx_eq(pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(), 1000.0);
+
+    let mut high_frequency = env_with_surfaces(vec![sunny], 25.0);
+    high_frequency.grid.frequency_hz = 60.536;
+    step_once(&mut pv, &high_frequency);
+
+    // The default hardware rating is the 5000 W DC nameplate, not the
+    // legacy 4800 W nameplate-times-scalar-efficiency DER base. Category
+    // II's 0.036 Hz deadband and 0.05 slope give a 1/6 pu reduction.
+    let expected_ac = (0.8 - 1.0 / 6.0) * 5000.0;
+    approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), expected_ac);
+    approx_eq(
+        pv.telemetry().get(tk::DC_POWER_KW).unwrap(),
+        expected_ac / DEFAULT_INVERTER_EFFICIENCY,
+    );
+    assert_eq!(
+        pv.telemetry().get(tk::INVERTER_CLIPPING_KW),
+        Some(0.0),
+        "droop back-calculates DC below the hardware rating, clearing pre-droop clipping"
+    );
+    // Export-cap curtailment remains distinct from hardware clipping.
+    approx_eq(pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(), 1000.0);
+}
+
+#[test]
+fn a_part_load_inverter_back_calculates_dc_on_a_der1547_droop() {
+    for inverter_model in [sandia_model(), tabulated_model()] {
+        let mut cfg = part_load_config(inverter_model, None);
+        cfg.der_1547 = Some(cat2_settings());
+        let sid = front_surface_id(&cfg);
+        let sunny = sunny_front(sid);
+        let (mut pv, env_nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+        step_once(&mut pv, &env_nominal);
+        let baseline_ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+
+        let mut hi_f = env_with_surfaces(vec![sunny], 25.0);
+        hi_f.grid.frequency_hz = 60.536;
+        step_once(&mut pv, &hi_f);
+        let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        assert!(
+            ac < baseline_ac,
+            "the droop sheds power: {ac} vs {baseline_ac}"
+        );
+        // The DC was recovered through the model's exact inverse, so
+        // re-converting it returns the AC reference with zero clipping.
+        let model = pv.inverter_model.as_ref().unwrap();
+        let (curve_ac, curve_clip) = model.ac_from_dc(dc);
+        approx_eq(curve_ac, ac);
+        assert_eq!(curve_clip, 0.0);
+        assert_eq!(pv.telemetry().get(tk::INVERTER_CLIPPING_KW), Some(0.0));
+        approx_eq(
+            pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
+            ac / dc,
+        );
+    }
+}
+
+#[test]
+fn a_clipping_part_load_inverter_clears_pre_droop_clipping_on_der1547_droop() {
+    for inverter_model in [sandia_model(), tabulated_model()] {
+        let mut cfg = part_load_config(inverter_model, None);
+        cfg.system_losses_fraction = Some(0.0);
+        cfg.der_1547 = Some(cat2_settings());
+        let sid = front_surface_id(&cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut pv, nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+
+        // Nominal: the inverter clips at its 5000 W AC rating.
+        step_once(&mut pv, &nominal);
+        let nominal_clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        assert!(
+            nominal_clip > 0.0,
+            "the sunny nominal step must clip at the AC rating, got {nominal_clip}"
+        );
+        assert_eq!(pv.telemetry().get(tk::CURTAILMENT_KW), Some(0.0));
+
+        // Over-frequency excursion: droop sheds active power and back-calculates
+        // DC to the unclipped curve operating point.
+        let mut hi_f = env_with_surfaces(vec![sunny], 25.0);
+        hi_f.grid.frequency_hz = 60.536;
+        step_once(&mut pv, &hi_f);
+
+        let dc_w = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let ac_w = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let reported_clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let reported_curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+
+        let (curve_ac_w, curve_clip_w) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc_w);
+        approx_eq(curve_ac_w, ac_w);
+        assert_eq!(
+            curve_clip_w, 0.0,
+            "the reported DC is below the clipping onset"
+        );
+        assert_eq!(
+            reported_clip, 0.0,
+            "the reported DC/AC pair is unclipped, so inverter_clipping_kw must be zero"
+        );
+        assert_eq!(
+            reported_curt, 0.0,
+            "without an operator or export limit, curtailment_kw remains zero"
+        );
+    }
+}

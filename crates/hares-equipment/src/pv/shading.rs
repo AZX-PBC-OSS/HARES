@@ -476,11 +476,28 @@ where
     let sin_beta = beta.sin();
     let tan_beta = beta.tan();
     let step_deg = 360.0 / steps as f64;
+    // A downward-facing surface (tilt > 90 deg) sees sky only where its own
+    // plane rises above the horizon. The upward branch keeps the original
+    // floating-point operation order, so its 0-ULP results do not move.
+    let downward = tilt_deg > 90.0;
     let mut sum = 0.0;
     for step in 0..steps {
         let phi_deg = (step as f64 + 0.5) * step_deg;
         let phi = phi_deg * DEG_TO_RAD;
         let cos_delta = (phi - gamma).cos();
+        let horizon = (horizon_elevation_deg(phi_deg) * DEG_TO_RAD).max(0.0);
+        if downward {
+            if cos_delta <= 0.0 {
+                continue;
+            }
+            let alpha_self = (-tan_beta * cos_delta).atan();
+            if horizon >= alpha_self {
+                continue;
+            }
+            sum += antiderivative(cos_beta, sin_beta, cos_delta, horizon)
+                - antiderivative(cos_beta, sin_beta, cos_delta, alpha_self);
+            continue;
+        }
         // A vertical array's own plane rises to the zenith on its back side;
         // guard tan(90 deg) explicitly rather than evaluating the overflow.
         let alpha_self = if tilt_deg >= 90.0 && cos_delta < 0.0 {
@@ -488,11 +505,8 @@ where
         } else {
             (-tan_beta * cos_delta).atan().max(0.0)
         };
-        let alpha = (horizon_elevation_deg(phi_deg) * DEG_TO_RAD).max(alpha_self);
-        let sin_alpha = alpha.sin();
-        let cos_alpha = alpha.cos();
-        sum += cos_beta * cos_alpha * cos_alpha
-            + sin_beta * cos_delta * (HALF_PI - alpha - sin_alpha * cos_alpha);
+        let alpha = horizon.max(alpha_self);
+        sum += antiderivative(cos_beta, sin_beta, cos_delta, alpha);
     }
     let view_factor = sum / steps as f64;
     let unobstructed = (1.0 + cos_beta) / 2.0;
@@ -500,6 +514,18 @@ where
         return 1.0;
     }
     (view_factor / unobstructed).clamp(0.0, 1.0)
+}
+
+/// The closed-form antiderivative of the tilted-plane view-factor integrand,
+/// evaluated from `alpha` to `pi/2`. The integral over an interval
+/// `[alpha_lower, alpha_upper]` is its value at `alpha_lower` minus its value
+/// at `alpha_upper`.
+#[inline]
+fn antiderivative(cos_beta: f64, sin_beta: f64, cos_delta: f64, alpha: f64) -> f64 {
+    let sin_alpha = alpha.sin();
+    let cos_alpha = alpha.cos();
+    cos_beta * cos_alpha * cos_alpha
+        + sin_beta * cos_delta * (HALF_PI - alpha - sin_alpha * cos_alpha)
 }
 
 /// Linear interpolation of a horizon profile's elevation at an azimuth,
@@ -552,6 +578,46 @@ mod tests {
             (a - b).abs() < tolerance,
             "left={a}, right={b}, tolerance={tolerance}"
         );
+    }
+
+    /// The original upward-plane expression, retained as a numerical
+    /// reference for the zero-ULP compatibility contract.
+    fn upward_sky_view_reference<F>(
+        tilt_deg: f64,
+        azimuth_deg: f64,
+        horizon_elevation_deg: F,
+    ) -> f64
+    where
+        F: Fn(f64) -> f64,
+    {
+        let beta = tilt_deg * DEG_TO_RAD;
+        let gamma = azimuth_deg * DEG_TO_RAD;
+        let cos_beta = beta.cos();
+        let sin_beta = beta.sin();
+        let tan_beta = beta.tan();
+        let step_deg = 360.0 / SKY_VIEW_QUADRATURE_STEPS as f64;
+        let mut sum = 0.0;
+        for step in 0..SKY_VIEW_QUADRATURE_STEPS {
+            let phi_deg = (step as f64 + 0.5) * step_deg;
+            let phi = phi_deg * DEG_TO_RAD;
+            let cos_delta = (phi - gamma).cos();
+            let alpha_self = if tilt_deg >= 90.0 && cos_delta < 0.0 {
+                HALF_PI
+            } else {
+                (-tan_beta * cos_delta).atan().max(0.0)
+            };
+            let alpha = (horizon_elevation_deg(phi_deg) * DEG_TO_RAD).max(alpha_self);
+            let sin_alpha = alpha.sin();
+            let cos_alpha = alpha.cos();
+            sum += cos_beta * cos_alpha * cos_alpha
+                + sin_beta * cos_delta * (HALF_PI - alpha - sin_alpha * cos_alpha);
+        }
+        let view_factor = sum / SKY_VIEW_QUADRATURE_STEPS as f64;
+        let unobstructed = (1.0 + cos_beta) / 2.0;
+        if unobstructed <= 0.0 {
+            return 1.0;
+        }
+        (view_factor / unobstructed).clamp(0.0, 1.0)
     }
 
     fn obstruction(azimuth_deg: f64, elevation_deg: f64, width_deg: f64) -> PvShadingConfig {
@@ -797,6 +863,81 @@ mod tests {
             "coarse={coarse} medium={medium}"
         );
         assert!((medium - fine).abs() < 1e-5, "medium={medium} fine={fine}");
+    }
+
+    #[test]
+    fn downward_tilt_unobstructed_sky_view_is_unity() {
+        // The rear of a downward-facing surface sees the unobstructed sky
+        // fraction, so the ratio stays at unity until a horizon appears.
+        for tilt in [100.0, 120.0, 135.0, 150.0, 165.0, 179.0] {
+            let ratio = tilted_sky_view_ratio(tilt, 180.0, |_| 0.0);
+            approx(ratio, 1.0, 1e-4);
+        }
+    }
+
+    #[test]
+    fn downward_tilt_at_180_is_unity() {
+        // A downward-facing rear has zero unobstructed sky view; the ratio
+        // is defined as unity there.
+        assert_eq!(tilted_sky_view_ratio(180.0, 180.0, |_| 45.0), 1.0);
+    }
+
+    #[test]
+    fn downward_tilt_horizon_attenuates_monotonically() {
+        let ratio = |elevation: f64| {
+            tilted_sky_view_ratio(150.0, 180.0, |azimuth| {
+                if (90.0..=270.0).contains(&azimuth) {
+                    elevation
+                } else {
+                    0.0
+                }
+            })
+        };
+        let mut previous = ratio(0.0);
+        approx(previous, 1.0, 1e-4);
+        for step in 1..=6 {
+            let current = ratio(step as f64 * 10.0);
+            assert!(
+                current <= previous + 1e-9,
+                "sky view rose with the horizon: {previous} -> {current}"
+            );
+            assert!((0.0..=1.0).contains(&current));
+            previous = current;
+        }
+        assert!(
+            previous < 0.5,
+            "a high horizon must cut the view: {previous}"
+        );
+    }
+
+    #[test]
+    fn downward_tilt_horizon_above_the_plane_blocks_all_sky() {
+        // A 30 degree rear plane rises to at most 30 degrees above the
+        // horizon, so a uniform 31 degree horizon occludes its entire sky.
+        assert_eq!(tilted_sky_view_ratio(150.0, 180.0, |_| 31.0), 0.0);
+    }
+
+    #[test]
+    fn upward_tilt_results_are_bit_identical_to_the_original_expression() {
+        for tilt in [0.0, 15.0, 30.0, 45.0, 60.0, 89.0, 90.0] {
+            for azimuth in [0.0, 90.0, 180.0, 270.0] {
+                let horizon = |az| {
+                    if angular_distance(az, 45.0) <= 60.0 {
+                        25.0
+                    } else {
+                        0.0
+                    }
+                };
+                let actual = tilted_sky_view_ratio(tilt, azimuth, horizon);
+                let expected = upward_sky_view_reference(tilt, azimuth, horizon);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "upward result changed at tilt={tilt}, azimuth={azimuth}: \
+                     {actual} != {expected}"
+                );
+            }
+        }
     }
 
     // -- Validation --

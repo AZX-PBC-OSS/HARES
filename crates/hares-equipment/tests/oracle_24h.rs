@@ -347,6 +347,10 @@ fn oracle_pv_24h_constant_irradiance() {
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         },
     )
     .unwrap();
@@ -518,6 +522,10 @@ fn oracle_pv_24h_lut_parity() {
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         },
     )
     .unwrap();

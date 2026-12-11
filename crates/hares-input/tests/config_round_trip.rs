@@ -15,8 +15,8 @@ use hares_equipment::water_heater::wh_config::{
 };
 use hares_equipment::{
     BatteryConfig, DefrostConfig, DuctConfig, EquipmentConfig, EquipmentRegistry,
-    EquipmentTypedConfig, EvConfig, GeneratorConfig, HvacSetpointConfig, PvConfig, PvShadingConfig,
-    VentilationConfig,
+    EquipmentTypedConfig, EvConfig, GeneratorConfig, HvacSetpointConfig, PvBifacialConfig,
+    PvConfig, PvIamConfig, PvInverterModelConfig, PvShadingConfig, VentilationConfig,
 };
 use hares_types::{
     BoundaryPolicy, EnvironmentState, FuelType, GridState, ScheduleSourceConfig, SurfaceIrradiance,
@@ -579,6 +579,10 @@ fn sample_pv_config() -> PvConfig {
         }),
         arrays: None,
         der_1547: None,
+        export_limit_w: None,
+        iam: None,
+        inverter_model: None,
+        bifacial: None,
     }
 }
 
@@ -981,6 +985,26 @@ typed_config_tests!(
     PvConfig,
     sample_pv_config
 );
+#[test]
+fn active_pv_models_round_trip_through_toml() {
+    let mut config = sample_pv_config();
+    config.inverter_efficiency = None;
+    config.inverter_capacity_w = Some(5000.0);
+    config.export_limit_w = Some(4000.0);
+    config.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+    config.inverter_model = Some(PvInverterModelConfig::Sandia {
+        p_dc0_w: 5200.0,
+        p_s0_w: 100.0,
+        c0_per_w: -2e-6,
+    });
+    config.bifacial = Some(PvBifacialConfig::OppositeSurface {
+        bifaciality_factor: 0.8,
+        rear_obstruction_factor: 0.9,
+    });
+    config.validate().unwrap();
+    assert_toml_round_trip(config);
+}
+
 typed_config_tests!(
     round_trip_generator_config,
     deny_unknown_field_generator_config,

@@ -106,7 +106,7 @@ pub use protocol_bridge::{
 };
 pub use pv::{
     PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH, PV_DC_AC_RATIO_WARN_LOW,
-    PvConfig, PvOrientation, PvShadingConfig,
+    PvBifacialConfig, PvConfig, PvIamConfig, PvInverterModelConfig, PvOrientation, PvShadingConfig,
 };
 pub use raw_params::{IndexCount, ParamForm, ParamKind, RawParam, RawParams, raw_params_for_class};
 pub use registry::{
