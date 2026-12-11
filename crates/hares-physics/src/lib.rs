@@ -11,6 +11,7 @@ pub mod film_coefficients;
 pub mod ground;
 pub mod hvac_ratings;
 pub mod infiltration;
+pub mod natural_ventilation;
 pub mod psychrometrics;
 pub mod pump;
 pub mod pv_sizing;

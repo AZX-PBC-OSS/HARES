@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, TimeZone};
-use hares_core::{Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource};
+use hares_core::{
+    Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource, SideRatioSource,
+    WindowHeightSource,
+};
 use hares_input::{
     DefaultsSource, InputSource, RowSelection, SetpointSource, SimulationConfig,
     SiteLocationOverride, WeatherInput,
@@ -1236,6 +1239,7 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
+        subsurface_area_m2: 0.0,
     }
 }
 
@@ -2155,6 +2159,348 @@ fn overlay_replacing_an_interior_wall_row_changes_the_resolved_layers_in_both_po
         assert_ne!(
             overlaid_layers, baseline_layers,
             "strict={strict}: the overlay must change the assembled RC layers"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolved natural ventilation
+// ---------------------------------------------------------------------------
+
+fn fixture_dir(name: &str) -> PathBuf {
+    project_root().join("tests/fixtures").join(name)
+}
+
+/// Build a dwelling through the production `from_hpxml` entry point with the
+/// fixture's own schedule and weather.
+fn dwelling_from_fixture(hpxml: &Path, schedule: &Path, weather: &Path) -> Dwelling {
+    Dwelling::from_hpxml(
+        hpxml,
+        schedule,
+        weather,
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        Duration::minutes(60),
+        Duration::hours(1),
+        None,
+        &project_root().join("python/hares/defaults"),
+    )
+    .unwrap_or_else(|err| panic!("{}: dwelling builds: {err}", hpxml.display()))
+}
+
+/// The parsed building behind a fixture, for the test to check the read-back's
+/// geometry against the same inputs the solver assembled from.
+fn parsed_building(hpxml: &Path) -> hares_input::hpxml::Building {
+    let xml = std::fs::read_to_string(hpxml).expect("the fixture HPXML reads");
+    hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture HPXML parses")
+}
+
+/// The read-back's natural-ventilation block mirrors the solver's assembled
+/// configuration aperture for aperture: the same scalar config, the same
+/// geometry, so the read-back cannot drift from what the physics runs.
+fn assert_natural_ventilation_mirrors_solver(dwelling: &Dwelling) {
+    let read_back = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the dwelling declares operable windows");
+    let config = dwelling
+        .thermal_solver()
+        .config()
+        .natural_ventilation
+        .as_ref()
+        .expect("the solver assembled a natural-ventilation config");
+    assert_eq!(read_back.terrain, config.terrain);
+    assert_eq!(read_back.open_fraction, config.open_fraction);
+    assert_eq!(read_back.t_base_c, config.t_base_c);
+    assert_eq!(
+        read_back.max_outdoor_humidity_ratio,
+        config.max_outdoor_humidity_ratio
+    );
+    assert_eq!(read_back.max_ach, config.max_ach);
+    assert_eq!(
+        read_back.openings.len(),
+        config.openings.len(),
+        "the read-back reports every assembled aperture"
+    );
+    for (resolved, spec) in read_back.openings.iter().zip(&config.openings) {
+        assert_eq!(resolved.azimuth_deg, spec.azimuth_deg);
+        assert_eq!(resolved.openable_area_m2, spec.openable_area_m2);
+        assert_eq!(resolved.height_m, spec.height_m);
+        assert_eq!(resolved.z_bot_m, spec.z_bot_m);
+        assert_eq!(resolved.side_ratio, spec.side_ratio);
+        assert_eq!(resolved.discharge_coefficient, spec.discharge_coefficient);
+    }
+}
+
+/// A single-storey HPXML dwelling reports one aperture per operable window on
+/// its facade: the default 4 ft height, the neutral side-ratio fallback when
+/// no orthogonal wall geometry is available, the exact OpenStudio-HPXML
+/// `area * 0.67 * 0.5` openable area, and the sill centred in the storey.
+#[test]
+fn resolved_model_reports_single_storey_natural_ventilation() {
+    let dwelling =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the base dwelling declares operable windows");
+    assert_eq!(
+        nv.terrain,
+        hares_physics::infiltration::TerrainClass::Suburban
+    );
+    assert_eq!(nv.open_fraction, 0.20);
+    assert_eq!(nv.t_base_c, 22.778);
+    assert_eq!(nv.max_outdoor_humidity_ratio, 0.0115);
+    assert_eq!(nv.max_ach, 20.0);
+    assert_eq!(nv.openings.len(), 4, "one aperture per operable window");
+
+    // The base dwelling's 8 ft ceiling places the 4 ft aperture's sill at
+    // the foundation top plus half the leftover storey height.
+    let building = parsed_building(&fixture("base.xml"));
+    let foundation_top_m = hares_input::hpxml::infiltration_geometry::foundation_top_m(&building)
+        .expect("the base dwelling has a foundation top");
+    let centered_sill_m = foundation_top_m + (building.ceiling_height_m - 1.2192) / 2.0;
+    for opening in &nv.openings {
+        assert_eq!(opening.height_source, WindowHeightSource::Default);
+        assert_eq!(opening.side_ratio_source, SideRatioSource::Fallback);
+        assert!((opening.height_m - 1.2192).abs() < 1e-12);
+        assert!(
+            (opening.z_bot_m - centered_sill_m).abs() < 1e-12,
+            "the default aperture's sill is centred in the storey"
+        );
+        assert_eq!(opening.side_ratio, 1.0);
+        assert_eq!(opening.discharge_coefficient, 0.6);
+    }
+
+    // Window1 (108 ft^2, north) and Window2 (72 ft^2, east): the openable area
+    // is the window area times the default operable fraction and sash share.
+    let north = nv
+        .openings
+        .iter()
+        .find(|opening| opening.azimuth_deg == 0.0)
+        .expect("the north window produced an aperture");
+    let expected_north = 108.0 * 0.092_903_04 * 0.67 * 0.5;
+    assert!(
+        (north.openable_area_m2 - expected_north).abs() < 1e-12,
+        "north openable area {} must equal 108 ft^2 * 0.67 * 0.5 = {expected_north}",
+        north.openable_area_m2
+    );
+    let east = nv
+        .openings
+        .iter()
+        .find(|opening| opening.azimuth_deg == 90.0)
+        .expect("the east window produced an aperture");
+    let expected_east = 72.0 * 0.092_903_04 * 0.67 * 0.5;
+    assert!(
+        (east.openable_area_m2 - expected_east).abs() < 1e-12,
+        "east openable area {} must equal 72 ft^2 * 0.67 * 0.5 = {expected_east}",
+        east.openable_area_m2
+    );
+}
+
+/// A declared operable fraction, rather than the 0.67 default, determines
+/// that window's openable area without changing the other windows.
+#[test]
+fn resolved_model_uses_each_windows_declared_operable_fraction() {
+    let xml = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let edited = xml.replacen(
+        "<FractionOperable>0.67</FractionOperable>",
+        "<FractionOperable>0.25</FractionOperable>",
+        1,
+    );
+    assert_ne!(edited, xml, "the first window's operable fraction changes");
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let dwelling = Dwelling::from_config(config(&hpxml_path)).expect("the edited dwelling builds");
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the other windows remain operable");
+    assert_eq!(nv.openings.len(), 4);
+    let north = nv
+        .openings
+        .iter()
+        .find(|opening| opening.azimuth_deg == 0.0)
+        .expect("the edited north window produced an aperture");
+    let expected_north = 108.0 * 0.092_903_04 * 0.25 * 0.5;
+    assert!(
+        (north.openable_area_m2 - expected_north).abs() < 1e-12,
+        "the declared 0.25 fraction sets the north aperture's area"
+    );
+    let east = nv
+        .openings
+        .iter()
+        .find(|opening| opening.azimuth_deg == 90.0)
+        .expect("the unedited east window produced an aperture");
+    let expected_east = 72.0 * 0.092_903_04 * 0.67 * 0.5;
+    assert!(
+        (east.openable_area_m2 - expected_east).abs() < 1e-12,
+        "the unedited east window keeps the default operable fraction"
+    );
+}
+
+/// A multi-storey HPXML dwelling reports each window's overhang-derived
+/// aperture height and gross-wall side ratio, split evenly across the storey
+/// bands with each band's sill centred in its storey.
+#[test]
+fn resolved_model_reports_multi_storey_natural_ventilation() {
+    let dir = fixture_dir("resstock/2025.1/bldg0000022");
+    let dwelling = dwelling_from_fixture(
+        &dir.join("home.xml"),
+        &dir.join("in.schedules.csv"),
+        &fixture_dir("resstock/2025.1/weather/G1500030_2018.csv"),
+    );
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the fixture declares operable windows");
+    assert_eq!(nv.openings.len(), 20, "10 windows split across 2 storeys");
+
+    // The overhang distances and the gross exterior wall geometry are both
+    // recorded as their own provenance, never as a resolved default.
+    for opening in &nv.openings {
+        assert_eq!(opening.height_source, WindowHeightSource::Overhang);
+        assert_eq!(opening.side_ratio_source, SideRatioSource::GrossWallArea);
+    }
+    for expected_ft in [3.5, 3.1, 3.3] {
+        assert!(
+            nv.openings
+                .iter()
+                .any(|opening| (opening.height_m - expected_ft * 0.3048).abs() < 1e-9),
+            "a {expected_ft} ft overhang aperture must be present"
+        );
+    }
+
+    // Group the apertures by their window identity: for two storeys each
+    // window emits two bands with identical geometry and half its openable
+    // area, one ceiling-plus-rim above the other. Two windows may share a
+    // geometry, so a group holds a whole number of two-band pairs.
+    let mut bands: std::collections::BTreeMap<(u64, u64, u64, u64), Vec<f64>> =
+        std::collections::BTreeMap::new();
+    for opening in &nv.openings {
+        bands
+            .entry((
+                opening.azimuth_deg.to_bits(),
+                opening.height_m.to_bits(),
+                opening.side_ratio.to_bits(),
+                opening.openable_area_m2.to_bits(),
+            ))
+            .or_default()
+            .push(opening.z_bot_m);
+    }
+    assert!(!bands.is_empty());
+    let mut step_m: Option<f64> = None;
+    for ((_, height_bits, _, _), sills) in &bands {
+        assert_eq!(
+            sills.len() % 2,
+            0,
+            "each window contributes one band per storey"
+        );
+        let height_m = f64::from_bits(*height_bits);
+        let lower = sills.iter().copied().fold(f64::INFINITY, f64::min);
+        let upper = sills.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lower_count = sills
+            .iter()
+            .filter(|sill| (**sill - lower).abs() < 1e-9)
+            .count();
+        let upper_count = sills
+            .iter()
+            .filter(|sill| (**sill - upper).abs() < 1e-9)
+            .count();
+        assert_eq!(
+            lower_count, upper_count,
+            "a window's bands each carry half its openable area"
+        );
+        assert_eq!(lower_count + upper_count, sills.len());
+
+        let this_step = upper - lower;
+        match step_m {
+            Some(previous) => assert!(
+                (previous - this_step).abs() < 1e-9,
+                "every band pair shares the storey-plus-rim spacing"
+            ),
+            None => step_m = Some(this_step),
+        }
+        let ceiling_m = this_step - 0.1524;
+        assert!(
+            (lower - (ceiling_m - height_m) / 2.0).abs() < 1e-9,
+            "the lower band's sill is centred in the first storey"
+        );
+    }
+}
+
+/// A dwelling whose windows declare no operable fraction reports `None` for
+/// its resolved natural ventilation rather than an empty configuration.
+#[test]
+fn resolved_model_reports_no_natural_ventilation_without_operable_windows() {
+    let xml = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let closed = xml.replace(
+        "<FractionOperable>0.67</FractionOperable>",
+        "<FractionOperable>0.0</FractionOperable>",
+    );
+    assert_ne!(closed, xml, "the operable fraction anchor must match");
+    let (_dir, hpxml_path) = write_hpxml(&closed);
+
+    let dwelling =
+        Dwelling::from_config(config(&hpxml_path)).expect("the window-closed dwelling builds");
+    assert_eq!(
+        dwelling.resolved_model().natural_ventilation,
+        None,
+        "a dwelling with no operable windows reports no natural ventilation"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .config()
+            .natural_ventilation
+            .is_none(),
+        "the solver assembles no natural-ventilation config either"
+    );
+}
+
+/// A four-facade dwelling whose exterior walls declare their azimuths reports
+/// the exact gross-area side ratios the pressure coefficient reads.
+#[test]
+fn resolved_model_reports_gross_wall_side_ratios() {
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    let dwelling = dwelling_from_fixture(
+        &dir.join("building.xml"),
+        &dir.join("schedule.csv"),
+        &dir.join("weather.epw"),
+    );
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the fixture declares operable windows");
+    assert!(!nv.openings.is_empty());
+    for opening in &nv.openings {
+        // This fixture declares 4 ft overhang geometry. Its height equals the
+        // default numerically, but its provenance remains the declaration.
+        assert_eq!(opening.height_source, WindowHeightSource::Overhang);
+        assert!((opening.height_m - 1.2192).abs() < 1e-12);
+        let expected = match opening.azimuth_deg as i64 {
+            0 | 180 => 4.0 / 3.0,
+            90 | 270 => 0.75,
+            other => panic!("unexpected facade azimuth {other}"),
+        };
+        assert_eq!(opening.side_ratio_source, SideRatioSource::GrossWallArea);
+        assert!(
+            (opening.side_ratio - expected).abs() < 1e-12,
+            "azimuth {}: side ratio {} must be the gross ratio {expected}",
+            opening.azimuth_deg,
+            opening.side_ratio
         );
     }
 }

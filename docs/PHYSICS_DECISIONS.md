@@ -1071,75 +1071,119 @@ once. The EV driver's behavioural defaults are named SI constants
 (`ev_driver::defaults`) written from the documented values (30 mi,
 30 mph, 20 mi, 6.6 kW); no value moved.
 
-## Natural ventilation keeps the fixed geometry discharge coefficient
+## Natural ventilation is the EnergyPlus AirflowNetwork single-zone model
 
 The natural-ventilation model in
-`crates/hares-physics/src/infiltration.rs`
-(`natural_ventilation_flow_m3_s`) is a stated hybrid of three sources,
-and the discharge coefficient stays the ASHRAE fixed geometry values
-(single-sided 0.20, cross 0.60), not EnergyPlus's AutoCalculate
-correlation.
+`crates/hares-physics/src/natural_ventilation.rs` is a direct port of the
+EnergyPlus `AirflowNetwork` low-rise formulation: a set of vertical
+apertures connected to one indoor zone node, each driven by the local
+wind pressure and by vertical buoyancy, solved for the zone reference
+pressure that balances their mass flows.
 
-The three sources:
+The primary sources, per equation:
 
-- EnergyPlus `ZoneVentilation:WindandStackOpenArea` supplies the
-  structure: the wind and stack flow components computed separately and
-  combined in quadrature (`VVF = sqrt(Qw² + Qst²)`,
-  `ZoneEquipmentManager.cc`'s WindAndStack block, v24.2.0 lines
-  5716-5806), and the auto opening effectiveness (Cw: 0.55 for
-  perpendicular wind, linear to 0.30 at 45°, zero leeward). HARES's
-  `compute_natural_ventilation_cw` implements the same auto-Cw exactly.
-- ASHRAE HoF 2009 Ch. 16.14 supplies the discharge coefficient, fixed by
-  opening geometry: single-sided openings 0.15-0.25 (turbulent buoyancy,
-  no well-defined pressure head; HARES holds the midpoint 0.20),
-  cross-ventilation 0.60-0.65 (HARES holds 0.60).
-- OCHRE supplies the comfort gating: the three flow conditions and the
-  adjustment factor `adj = (T_zone - T_base)/(T_zone - T_outdoor)`
-  clamped to [0, 1], and the 20-ACH cap
-  (`Envelope.py`'s `_natural_ventilation`, lines 28-55, itself ResStock's
-  `apply_natural_ventilation_and_whole_house_fan`).
+- **Local terrain wind profile.** The meteorological 10 m wind is
+  corrected to each aperture's mid-height with the ASHRAE power law
+  (EnergyPlus `DataEnvironment::WindSpeedAt`; ASHRAE Handbook of
+  Fundamentals, Chapter 24, Eq. 4 and Table 1). The existing
+  `TerrainClass` pairs supply the exponents (`Rural` 0.14/270,
+  `Suburban` 0.22/370, `Urban` 0.33/460); the per-aperture factor
+  `v_terrain_factor = V_ref(z_mid) / V_met` and the 10 m factor are
+  precomputed once at construction, so the hot loop evaluates no `pow`.
+- **Surface-averaged wind pressure coefficient.** The Swami & Chandra
+  (1988) low-rise correlation, "Correlations for Pressure Distribution
+  on Buildings and Calculation of Natural-Ventilation Airflow", ASHRAE
+  Transactions 94(1): 243-266 (EnergyPlus `Solver.cpp` `CalcWindPressureCoeffs`).
+  The correlation is sampled at `0, 30, ..., 360` degrees into
+  `WindPressureTable { cp: [f64; 13] }` at construction, with
+  `cp[12] == cp[0]` so runtime interpolation wraps without a
+  discontinuity; the hot loop interpolates linearly and evaluates no
+  `sin`, `cos` or `log`.
+- **Vertical aperture integration.** Each aperture integrates its
+  vertical buoyancy and wind pressure exactly as EnergyPlus
+  `SimpleOpening` (Walton 1989, NISTIR 89-4072; Brown & Solvason 1962,
+  "Natural convection through rectangular openings in partitions",
+  International Journal of Heat and Mass Transfer 5: 859-868). The
+  neutral height `Y = Delta P_0 / B` splits the one-way and two-way
+  regimes, and `|y|^{3/2}` is evaluated as `|y| * sqrt(|y|)` with no
+  `pow`. A single buoyant aperture recovers the Brown & Solvason
+  exchange `(Cd / 3) A sqrt(g H |Delta rho| / rho)` in the Boussinesq
+  limit.
+- **1D mass balance.** The zone reference pressure is the unique root of
+  `Phi(p) = sum_k m_dot_net,k(p) = 0`, found by safeguarded
+  Newton-Raphson with a bisection fallback in one allocation-free scan.
+  Non-convergence fails closed with a typed `HaresError`; the solver
+  never returns a midpoint or zero on failure.
+- **Single-sided floor.** When every active aperture lies on one facade,
+  or on opposite facades under parallel wind, uniform wall-averaged
+  pressure coefficients leave no cross-facade pressure. The solved
+  exchange is floored by the Warren & Parkins (1985) 10 m reference-wind
+  estimator, "Single-sided ventilation through open windows",
+  ASHRAE/DOE/BTECC Conference on Thermal Performance of the Exterior
+  Envelopes of Buildings III, pp. 209-228 (Eq. 14):
+  `Q_w,SS = 0.025 * sum(A_eff) * V_ref(10 m)`, combined with the AFN
+  exchange by `max(Q_AFN, Q_w,SS)` per CIBSE AM10 and EN 16798-7:2017,
+  not in quadrature.
+- **Comfort gate and cap.** The OCHRE comfort gate and the 20 ACH cap
+  apply outside the pressure solve
+  (`apply_comfort_gating_and_cap`), recording
+  `ClampSite::NaturalVentilationAdj` and
+  `ClampSite::NaturalVentilationAchCap` under the `observe` feature.
 
-The decision - why not E+'s auto Cd
-(`Cd = 0.40 + 0.0045|T_ext - T_mat|`, the `DiscCoef` AutoCalculate arm
-of the same E+ block):
+### Deliberate divergences
 
-1. E+'s auto correlation is geometry-blind. The `WindandStackOpenArea`
-   object takes the discharge coefficient as an input and offers the
-   correlation as the default for objects that specify nothing; the
-   ASHRAE chapter the model cites gives the coefficient BY GEOMETRY
-   (single-sided versus cross), and the ASHRAE ranges are the measured
-   evidence. HARES's geometry-aware split is more physical than either
-   E+'s object default or a single flat value: adopting the auto
-   correlation erases the single-sided/cross distinction the module
-   models, and one flat value erases the single-sided leg's refinement.
-   At a 6 K delta-T the auto Cd (0.427)
-   more than doubles the single-sided stack flow (0.20 -> 0.427) and cuts
-   the cross flow by about 30% (0.60 -> 0.427).
-2. E+'s own literal for the gravitational acceleration in the same block
-   is 9.81; HARES holds the standard 9.80665. The divergence pin holds
-   both literals' effect.
+- **Continuous isothermal open-orifice limit.** When the density
+  difference is below the numerical threshold, EnergyPlus falls back to a
+  `generic_crack` closed-window relation whose crack coefficient HPXML
+  does not supply. HARES instead evaluates the exact `B -> 0`
+  open-orifice limit,
+  `m_dot_k = sgn(Delta P_mid,k) Cd_k A_eff,k sqrt(2 rho_up |Delta P_mid,k|)`,
+  which is continuous with the buoyancy branches and needs no invented
+  crack coefficient.
+- **Standard gravity `g = 9.80665`.** EnergyPlus's `SimpleOpening`
+  integration uses the literal 9.8; HARES holds the standard value.
+- **Centered sill.** OpenStudio-HPXML places a window's origin at the
+  foundation top (`geometry.rb`, `z_origin = foundation_top`); HARES
+  centres each aperture in its storey band,
+  `z_bot,k = z_fnd + k (H_c + H_rim) + (H_c - H_w) / 2`, introducing no
+  arbitrary sill constant. `H_rim = 0.5 ft = 0.1524 m` is the OS-HPXML
+  rim-joist-plus-subfloor height per storey above the first.
+- **Warren floor on parallel-wind terraces.** Warren & Parkins validated
+  the estimator for single-sided openings; HARES extends it to
+  opposite-facade terraces under exact parallel wind, where the AFN
+  cross-pressure also vanishes. This is a conservative extension beyond
+  the validated single-sided case.
+- **Terrain-only wind pressure, no Deru & Burns `SC`.** The window wind
+  pressure uses the terrain-corrected wind alone. The Deru & Burns
+  shielding multiplier `SC` remains on the AIM-2/ELA infiltration path
+  and is deliberately not applied on top of the AirflowNetwork pressure,
+  matching EnergyPlus, which corrects the wind globally upstream.
 
-A note on OCHRE, not a reason: OCHRE uses a fixed coefficient itself,
-the ResStock convention's flat 0.6 multiplier on the window area
-(`Envelope.py:48`, `area = open_window_area * 0.6`), with no auto
-correlation anywhere. The cross leg's 0.60 is consistent with that
-value; the single-sided leg refines it with the ASHRAE single-sided
-physics.
+### Grounded HPXML geometry
 
-The docstring's former claim ("Implements the EnergyPlus
-`ZoneVentilation:WindandStackOpenArea` model") was wrong by omission -
-the gating and the discharge coefficient are not E+'s - and now names
-the hybrid. The magnitude is pinned:
-`infiltration::tests::natural_ventilation_pin_matches_the_recorded_divergence_vector`
-ports the E+ AutoCalculate arms verbatim (from the upstream source,
-including the 9.81 literal), pins HARES's reference-case vector at 1e-9,
-pins the port's own vector, and holds the stack terms' ratio - the
-recorded divergence's magnitude. The pin ran at the parent in its
-agreement form (HARES == the E+ port at 1e-9) and failed: HARES
-0.5779 m³/s against the port's 0.8465 m³/s on the reference case
-(a 0.5 m² south-facing cross-ventilated opening, perpendicular 3 m/s
-wind, 26 °C zone over 20 °C outdoor, 22 °C comfort base) - the
-disagreement the decision records.
+The `solver_builder` builds one `OpeningSpec` per operable window per
+storey band: the openable area is
+`window.area * window.fraction_operable * 0.5` (the ANSI/RESNET/ICC 301
+sash share) and the runtime open fraction is 0.20, yielding
+OpenStudio-HPXML's `area * fraction_operable * 0.5 * 0.2` (0.067 of the
+window area under the default 0.67 operable fraction). A window's
+openable area is distributed across `ceil(floors_above_grade)` bands
+with weights `min(1, f - k) / f`. The pressure-coefficient side ratio is
+the gross exterior conditioned wall area over the wider orthogonal side's
+area,
+recovering `area_m2 + subsurface_area_m2` so attached windows and doors
+do not distort the ratio. The aperture height is the parsed overhang
+height (`DistanceToBottomOfWindow - DistanceToTopOfWindow`) or the
+4.0 ft OS-HPXML default. Standard resolved defaults raise no warning, so
+`hares-fleet` never marks an ordinary home `HomeStatus::Degraded`.
+
+The behavioral pins live in
+`crates/hares-physics/src/natural_ventilation.rs` (the Swami & Chandra
+table against EnergyPlus, the Brown & Solvason identity, the flow
+regimes, the mass-balance residual, and the single-sided floor) and in
+`crates/hares-core/tests/natural_ventilation_stack.rs` (the gross-area
+side ratios, the OpenStudio-HPXML open area, the storey band
+distribution, and the overhang height on real HPXML fixtures).
 
 ## The runtime transcendental math is pinned to the libm crate
 

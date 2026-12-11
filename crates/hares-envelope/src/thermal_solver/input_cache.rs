@@ -754,7 +754,7 @@ mod tests {
         let config = airflow_config();
         let mut couplings = Vec::new();
         let mut latent = HashMap::new();
-        apply_infiltration_and_ventilation(&config, &env, false, &mut latent, &mut couplings)
+        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
             .unwrap();
         assert!(!couplings.is_empty(), "the fixture must produce couplings");
 

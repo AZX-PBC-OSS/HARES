@@ -2994,8 +2994,9 @@ fn assemble_from_blueprint_with_seed(
     // equipment's own resolved values (the physics's parameters, the
     // autosized capacities included) beside the setpoint sources its spec
     // carries, the envelope's assembled boundaries and windows, the
-    // infiltration inputs, the resolved site and the clock. No step and no
-    // warm-up has run, so this is the model the physics will use.
+    // infiltration inputs, the resolved AFN natural-ventilation openings and
+    // their geometry provenance, the resolved site and the clock. No step and
+    // no warm-up has run, so this is the model the physics will use.
     let resolved = {
         let override_root_empty = Map::new();
         let mut spec_setpoints: HashMap<&str, (Option<SetpointSource>, Option<SetpointSource>)> =
@@ -3047,6 +3048,7 @@ fn assemble_from_blueprint_with_seed(
             boundaries: resolved_boundaries,
             windows: resolved_windows,
             infiltration: solvers.resolved_infiltration.clone(),
+            natural_ventilation: solvers.resolved_natural_ventilation.clone(),
             site: bp.site_location,
             // Filled after assembly finishes (including actor
             // registration), so every construction-time warning is in
@@ -3894,7 +3896,8 @@ impl Dwelling {
     /// overrides and before warm-up. Per equipment its resolved values
     /// (SI) and the active setpoint sources; per boundary the assembled
     /// RC network's effective R, C and layers; the resolved windows, the
-    /// infiltration inputs, the resolved site, and the assembly's
+    /// infiltration inputs, the resolved AFN natural-ventilation openings
+    /// and their geometry provenance, the resolved site, and the assembly's
     /// construction-time warnings as caller-readable values (the same
     /// read-back `DwellingBlueprint::validate` returns). Immutable from
     /// build on: the value before the first step is the value after a

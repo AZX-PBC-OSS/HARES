@@ -444,8 +444,8 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
 /// each equipment's typed parameters, the active setpoint sources and the
 /// assembly's construction-time warnings. `Dwelling.resolved_model()` is
 /// the fuller read-back: the same equipment names, ids, end uses and
-/// parameters, with each entry's setpoint labels, plus the windows and the
-/// infiltration block.
+/// parameters, with each entry's setpoint labels, plus the windows, the
+/// infiltration block and the resolved natural-ventilation openings.
 pub(crate) fn resolved_model_to_py(
     py: Python<'_>,
     model: &hares_core::ResolvedModel,

@@ -13,6 +13,38 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: natural ventilation is solved as a single-zone per-facade
+  AirflowNetwork instead of the legacy scalar wind-and-stack estimate.
+  Every operable window becomes an aperture with a Swami & Chandra (1988)
+  surface-averaged wind-pressure coefficient keyed on the facade's gross
+  side ratio, an EnergyPlus `SimpleOpening` buoyancy-plus-wind exchange
+  solved to a 1e-12 kg/s mass balance, and a Warren & Parkins (1985)
+  10 m-reference single-sided floor combined by `max`; the open area is
+  `window_area * fraction_operable * 0.5 * 0.2` (the double-applied 0.67
+  is gone) and the aperture height is the parsed overhang distance or the
+  OpenStudio-HPXML 4 ft default. The `observe`-only natural-ventilation
+  frame columns change with it: `Natural Ventilation Cw (-)` and
+  `Natural Ventilation Wind Angle (deg)` are removed in favor of
+  `Natural Ventilation AFN Flow (m3/s)`,
+  `Natural Ventilation Single-Sided Floor (m3/s)`,
+  `Natural Ventilation Floor Active (bool)`,
+  `Natural Ventilation Zone Pressure (Pa)`,
+  `Natural Ventilation Mass Residual (kg/s)` and
+  `Natural Ventilation Iterations (count)`. Ten golden manifests are
+  re-captured; the movements and the two bitwise-identical winter
+  manifests are recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
+- Added: the resolved AFN natural-ventilation read-back on
+  `Dwelling.resolved_model()`, under the `natural_ventilation` key: the
+  terrain class, the runtime `open_fraction`, `t_base_c`,
+  `max_outdoor_humidity_ratio` and `max_ach`, and per aperture its
+  azimuth, openable area, height and height source (`overhang` or
+  `default`), sill elevation, side ratio and side-ratio source
+  (`gross_wall_area` or `fallback`), and discharge coefficient, or `None`
+  when the dwelling has no operable windows. The Python types are the
+  `ResolvedNaturalVentilationDict` and `ResolvedOpeningDict` TypedDicts.
+
 - Changed: post-autosize HVAC and water-heater typed-config rebuilds validate
   the original `zone_id` before converting it to `u16`. An out-of-range value
   no longer wraps to a different valid zone, and a wrong type no longer reads

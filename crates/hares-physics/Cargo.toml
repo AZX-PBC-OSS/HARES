@@ -25,6 +25,9 @@ observe = ["hares-types/observe"]
 approx = "0.5"
 criterion = { workspace = true }
 serde_json = { workspace = true }
+# The zero-allocation hot-loop witness installs the workspace's counting
+# allocator, which the profiling feature gates.
+hares-types = { workspace = true, features = ["profiling"] }
 
 [[bench]]
 name = "borehole"

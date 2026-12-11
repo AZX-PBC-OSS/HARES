@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use crate::NodeId;
 use crate::state_space::VentilationFlowModel;
-pub use hares_physics::infiltration::OpeningType;
+use hares_physics::infiltration::TerrainClass;
+use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::GlazingCurve;
 use hares_types::ZoneId;
 use thiserror::Error;
@@ -189,97 +190,85 @@ pub struct MechanicalVentilationParams {
 
 /// Configuration for natural ventilation through operable windows.
 ///
-/// Implements the EnergyPlus `ZoneVentilation:WindandStackOpenArea` model:
-/// wind and stack flow components are computed separately and combined in
-/// quadrature following the EnergyPlus ERM 26.1 — Zone Ventilation Wind and
-/// Stack Open Area formula
-/// `Q = sqrt(Q_wind² + Q_stack²)` and ASHRAE HoF 2009 Ch. 16.14.
-///
-/// The stack term depends on the [`OpeningType`]:
-/// - [`CrossVentilation`](OpeningType::CrossVentilation): `Q_stack = Cd × A × sqrt(2·g·dh_m·|ΔT|/T_zone)`
-///   where `dh_m` is the vertical separation between inlet and outlet openings
-///   (EnergyPlus `DH` parameter).
-/// - [`SingleSided`](OpeningType::SingleSided): `Q_stack = Cd × A × sqrt(2·g·zone_height_m·|ΔT|/T_zone)`
-///   where `zone_height_m` is the characteristic opening height.
-///
-/// The wind term uses the wind-direction-dependent opening effectiveness `Cw`
-/// from [`compute_natural_ventilation_cw`](hares_physics::infiltration::compute_natural_ventilation_cw):
-/// `Q_wind = Cw × A × U_wind`
-/// (ASHRAE HoF 2009 Ch. 16.14, Equation 37).
-///
-/// Flow is gated by temperature and outdoor humidity conditions per the
-/// OCHRE/ResStock natural ventilation model.
+/// Each entry in [`Self::openings`] is one facade/storey aperture fed to the
+/// EnergyPlus AirflowNetwork solver in
+/// [`hares_physics::natural_ventilation`]. The solver integrates the vertical
+/// buoyancy and wind pressure across every aperture, solves the zone reference
+/// pressure that balances their mass flows, and applies the OCHRE comfort gate
+/// and the air-change cap outside the pressure solve.
 ///
 /// # Defaults
 /// - `t_base_c`: 22.778 °C (73 °F) -- OCHRE default comfort base temperature
 /// - `max_outdoor_humidity_ratio`: 0.0115 kg/kg -- Building America HSP threshold
-/// - `OPEN_AREA_FRACTION`: 0.067 -- matches OCHRE (0.67 × 0.5 × 0.2 of total window area)
-/// - `opening_azimuth_deg`: 180° (South-facing, common for passive cooling in northern hemisphere)
-/// - `opening_type`: [`CrossVentilation`](OpeningType::CrossVentilation)
-/// - `dh_m`: 0.0 -- no stack benefit unless explicitly set
-/// - `zone_height_m`: 2.5 m (typical residential ceiling height)
+/// - `open_fraction`: 0.20 -- OpenStudio-HPXML runtime open fraction
+/// - `max_ach`: 20.0 -- OCHRE air-change cap
 ///
 /// # References
-/// - EnergyPlus `ZoneEquipmentManager.cc:5716-5806` (v24.2.0): the `WindAndStack` runtime calculation
-/// - EnergyPlus v26.2.0 `DataHeatBalance.hh:1207-1214` (the vendored copy) — `WindandStackOpenArea` struct (DH, DiscCoef)
-/// - ASHRAE HoF 2009 Ch. 16.14, Equation 37: `Q = Cw × A × U`
-/// - EnergyPlus ERM 26.1 — Zone Ventilation Wind and Stack Open Area: `Q = sqrt(Qw² + Qst²)`
+/// - EnergyPlus `AirflowNetwork` `Solver.cpp` and `Elements.cpp`.
+/// - OpenStudio-HPXML v1.12.0 `resources/airflow.rb` (natural ventilation).
+/// - ASHRAE Handbook of Fundamentals, Chapter 24.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NaturalVentilationConfig {
-    /// Effective operable window area (m²).
-    ///
-    /// Typically computed as `total_window_area_m2 * OPEN_AREA_FRACTION`.
-    /// Use [`NaturalVentilationConfig::from_window_area`] to apply the standard fraction.
-    pub open_area_m2: f64,
-    /// Vertical separation between inlet and outlet openings (m).
-    ///
-    /// EnergyPlus `DH` parameter. Used for cross-ventilation stack computation.
-    /// Default 0.0 — produces no stack flow unless explicitly set.
-    pub dh_m: f64,
-    /// Zone height (m); used as characteristic opening height for single-sided
-    /// stack computation. Typical residential value: 2.5 m.
-    pub zone_height_m: f64,
-    /// Opening type: single-sided or cross-ventilation.
-    /// Controls the discharge coefficient Cd and whether `dh_m` drives stack flow.
-    pub opening_type: OpeningType,
-    /// Comfort base temperature [°C]. Flow is suppressed when `T_zone ≤ t_base_c`.
+    /// The operable apertures, one per operable window and storey band.
+    pub openings: Vec<OpeningSpec>,
+    /// Terrain class driving the local wind profile.
+    pub terrain: TerrainClass,
+    /// Runtime fraction of each aperture's openable area that is open.
+    pub open_fraction: f64,
+    /// Comfort base temperature [°C]. Flow is suppressed when `T_zone <= t_base_c`.
     pub t_base_c: f64,
     /// Maximum outdoor specific humidity [kg/kg] above which nat vent is suppressed.
     pub max_outdoor_humidity_ratio: f64,
-    /// Azimuth of the opening normal [°], 0° = North, clockwise.
-    ///
-    /// Default 180° (South-facing) is the common orientation for passive cooling
-    /// in the northern hemisphere. Used to compute the opening effectiveness Cw
-    /// from the angle between wind direction and opening normal per the EnergyPlus
-    /// linear interpolation (ASHRAE HoF 2009 Ch. 16.14, Eq. 37).
-    pub opening_azimuth_deg: f64,
+    /// Air-change cap [1/h] applied outside the pressure solve.
+    pub max_ach: f64,
 }
 
 impl NaturalVentilationConfig {
-    /// OCHRE default open-window fraction of total window area (0.67 × 0.5 × 0.2).
-    pub const OPEN_AREA_FRACTION: f64 = 0.067;
-    /// OCHRE default comfort base temperature (73 °F in °C).
+    /// OpenStudio-HPXML default comfort base temperature (73 °F in °C).
     pub const DEFAULT_T_BASE_C: f64 = 22.778;
     /// Building America HSP outdoor humidity threshold [kg/kg].
     pub const DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO: f64 = 0.0115;
-    /// Default opening azimuth [°] -- South-facing, common for passive cooling in the northern hemisphere.
-    pub const DEFAULT_OPENING_AZIMUTH_DEG: f64 = 180.0;
-    /// Default zone height (m) for single-sided stack computation.
-    pub const DEFAULT_ZONE_HEIGHT_M: f64 = 2.5;
+    /// OpenStudio-HPXML runtime open fraction of the openable area.
+    pub const DEFAULT_OPEN_FRACTION: f64 = 0.20;
+    /// OCHRE air-change cap [1/h].
+    pub const DEFAULT_MAX_ACH: f64 = 20.0;
+    /// The sash share of an operable window's area
+    /// (`open_window_area = area * fraction_operable * 0.5 * 0.2`).
+    pub const OPENABLE_AREA_FRACTION: f64 = 0.5;
+    /// The ANSI/RESNET/ICC 301 default window operable fraction.
+    pub const DEFAULT_FRACTION_OPERABLE: f64 = 0.67;
+    /// OpenStudio-HPXML default window aperture height (4.0 ft).
+    pub const DEFAULT_WINDOW_HEIGHT_M: f64 = 1.2192;
+    /// An 8 ft ceiling: the reference zone height for the convenience
+    /// constructor.
+    pub const DEFAULT_CEILING_HEIGHT_M: f64 = 2.4384;
 
-    /// Construct from total window area; applies the standard 6.7% open-area fraction.
+    /// Construct a single South-facing 1-storey aperture from a total window
+    /// area, applying the ANSI/RESNET/ICC 301 default operable fraction and the
+    /// sash share so `openable_area_m2 = area * 0.67 * 0.5`.
     ///
-    /// Uses [`CrossVentilation`](OpeningType::CrossVentilation) with `dh_m = 0.0` —
-    /// no stack benefit until `dh_m` and `zone_height_m` are set explicitly.
+    /// The convenience path for callers that have only a total window area
+    /// rather than per-window geometry; real HPXML dwellings build their
+    /// apertures from parsed window and wall geometry in `solver_builder`.
     pub fn from_window_area(total_window_area_m2: f64) -> Self {
+        let height_m = Self::DEFAULT_WINDOW_HEIGHT_M;
+        let ceiling_m = Self::DEFAULT_CEILING_HEIGHT_M;
         Self {
-            open_area_m2: total_window_area_m2 * Self::OPEN_AREA_FRACTION,
-            dh_m: 0.0,
-            zone_height_m: Self::DEFAULT_ZONE_HEIGHT_M,
-            opening_type: OpeningType::CrossVentilation,
+            openings: vec![OpeningSpec {
+                azimuth_deg: 180.0,
+                openable_area_m2: total_window_area_m2
+                    * Self::DEFAULT_FRACTION_OPERABLE
+                    * Self::OPENABLE_AREA_FRACTION,
+                height_m,
+                z_bot_m: (ceiling_m - height_m) / 2.0,
+                side_ratio: 1.0,
+                discharge_coefficient: DEFAULT_DISCHARGE_COEFFICIENT,
+            }],
+            terrain: TerrainClass::Suburban,
+            open_fraction: Self::DEFAULT_OPEN_FRACTION,
             t_base_c: Self::DEFAULT_T_BASE_C,
             max_outdoor_humidity_ratio: Self::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
-            opening_azimuth_deg: Self::DEFAULT_OPENING_AZIMUTH_DEG,
+            max_ach: Self::DEFAULT_MAX_ACH,
         }
     }
 }
@@ -1150,21 +1139,25 @@ pub struct EnvelopeComponentGains {
     pub forced_vent_m3_s: f64,
     /// Natural ventilation flow rate [m³/s].
     pub natural_vent_m3_s: f64,
-    /// Natural ventilation stack-driven flow component [m³/s].
+    /// Natural ventilation AFN exchange solved from the pressure balance [m3/s].
     #[cfg(feature = "observe")]
-    pub natural_ventilation_q_stack_m3_s: f64,
-    /// Natural ventilation wind-driven flow component [m³/s].
+    pub natural_ventilation_afn_m3_s: f64,
+    /// The Warren & Parkins (1985) single-sided floor [m3/s], or zero when
+    /// its applicability conditions are not met.
     #[cfg(feature = "observe")]
-    pub natural_ventilation_q_wind_m3_s: f64,
-    /// Natural ventilation discharge coefficient Cd used this timestep [-] min.
+    pub natural_ventilation_single_sided_floor_m3_s: f64,
+    /// Whether the single-sided floor exceeded the solved AFN exchange.
     #[cfg(feature = "observe")]
-    pub natural_ventilation_cd_used: f64,
-    /// Natural ventilation opening effectiveness Cw [0.0–0.55].
+    pub natural_ventilation_floor_active: bool,
+    /// The solved zone reference pressure (Pa).
     #[cfg(feature = "observe")]
-    pub natural_ventilation_cw: f64,
-    /// Angle between wind direction and opening normal [°], in [0, 180].
+    pub natural_ventilation_zone_pressure_pa: f64,
+    /// The converged mass-balance residual [kg/s].
     #[cfg(feature = "observe")]
-    pub natural_ventilation_wind_angle_deg: f64,
+    pub natural_ventilation_mass_residual_kg_s: f64,
+    /// Newton iterations taken by the mass balance.
+    #[cfg(feature = "observe")]
+    pub natural_ventilation_iterations: f64,
     /// Exterior-skin fixed-point iterations that exited on the iteration
     /// cap this step: the iterative-path (rad_frac > 0) surfaces whose
     /// budget ran out without the 0.01 K step tolerance break. The
@@ -1255,15 +1248,18 @@ impl Clone for EnvelopeComponentGains {
             forced_vent_m3_s: self.forced_vent_m3_s,
             natural_vent_m3_s: self.natural_vent_m3_s,
             #[cfg(feature = "observe")]
-            natural_ventilation_q_stack_m3_s: self.natural_ventilation_q_stack_m3_s,
+            natural_ventilation_afn_m3_s: self.natural_ventilation_afn_m3_s,
             #[cfg(feature = "observe")]
-            natural_ventilation_q_wind_m3_s: self.natural_ventilation_q_wind_m3_s,
+            natural_ventilation_single_sided_floor_m3_s: self
+                .natural_ventilation_single_sided_floor_m3_s,
             #[cfg(feature = "observe")]
-            natural_ventilation_cd_used: self.natural_ventilation_cd_used,
+            natural_ventilation_floor_active: self.natural_ventilation_floor_active,
             #[cfg(feature = "observe")]
-            natural_ventilation_cw: self.natural_ventilation_cw,
+            natural_ventilation_zone_pressure_pa: self.natural_ventilation_zone_pressure_pa,
             #[cfg(feature = "observe")]
-            natural_ventilation_wind_angle_deg: self.natural_ventilation_wind_angle_deg,
+            natural_ventilation_mass_residual_kg_s: self.natural_ventilation_mass_residual_kg_s,
+            #[cfg(feature = "observe")]
+            natural_ventilation_iterations: self.natural_ventilation_iterations,
             #[cfg(feature = "observe")]
             skin_iteration_cap_exits: self.skin_iteration_cap_exits,
             tarp_negative_delta_skips: self.tarp_negative_delta_skips,
@@ -1329,11 +1325,14 @@ impl Clone for EnvelopeComponentGains {
         self.natural_vent_m3_s = source.natural_vent_m3_s;
         #[cfg(feature = "observe")]
         {
-            self.natural_ventilation_q_stack_m3_s = source.natural_ventilation_q_stack_m3_s;
-            self.natural_ventilation_q_wind_m3_s = source.natural_ventilation_q_wind_m3_s;
-            self.natural_ventilation_cd_used = source.natural_ventilation_cd_used;
-            self.natural_ventilation_cw = source.natural_ventilation_cw;
-            self.natural_ventilation_wind_angle_deg = source.natural_ventilation_wind_angle_deg;
+            self.natural_ventilation_afn_m3_s = source.natural_ventilation_afn_m3_s;
+            self.natural_ventilation_single_sided_floor_m3_s =
+                source.natural_ventilation_single_sided_floor_m3_s;
+            self.natural_ventilation_floor_active = source.natural_ventilation_floor_active;
+            self.natural_ventilation_zone_pressure_pa = source.natural_ventilation_zone_pressure_pa;
+            self.natural_ventilation_mass_residual_kg_s =
+                source.natural_ventilation_mass_residual_kg_s;
+            self.natural_ventilation_iterations = source.natural_ventilation_iterations;
             self.skin_iteration_cap_exits = source.skin_iteration_cap_exits;
             self.max_skin_residual_k = source.max_skin_residual_k;
         }
@@ -1623,25 +1622,27 @@ mod tests {
         assert_eq!(default.latent_recovery_efficiency, 0.0);
     }
 
-    /// OCHRE computes open_window_area = total_window_area × 0.67 × 0.5 × 0.2.
-    /// When FractionOperable = 1.0, total_operable_area == total_window_area, so
-    /// open_area must equal total_window_area × OPEN_AREA_FRACTION (= 0.067).
+    /// OpenStudio-HPXML computes
+    /// `open_window_area = window_area * fraction_operable * 0.5 * 0.2`.
+    /// The convenience constructor's openable area times the runtime open
+    /// fraction must reproduce that product with no double-applied operable
+    /// fraction.
     #[test]
-    fn open_area_fraction_matches_ochre_formula() {
+    fn from_window_area_matches_the_openstudio_hpxml_open_area() {
         let total_window_area_m2 = 10.0_f64;
-        let ochre_open_area = total_window_area_m2 * 0.67 * 0.5 * 0.2;
-        let hares_open_area = total_window_area_m2 * NaturalVentilationConfig::OPEN_AREA_FRACTION;
+        let expected = total_window_area_m2
+            * NaturalVentilationConfig::DEFAULT_FRACTION_OPERABLE
+            * 0.5
+            * NaturalVentilationConfig::DEFAULT_OPEN_FRACTION;
+        let config = NaturalVentilationConfig::from_window_area(total_window_area_m2);
+        let openable = config.openings[0].openable_area_m2;
+        let actual = openable * config.open_fraction;
         assert!(
-            (ochre_open_area - hares_open_area).abs() < 1e-9,
-            "HARES open area {hares_open_area} does not match OCHRE {ochre_open_area}"
+            (expected - actual).abs() < 1e-9,
+            "open area {actual} does not match OpenStudio-HPXML {expected}"
         );
-        // When FractionOperable = 1.0, operable area equals total area;
-        // the solver_builder formula must include the 0.67 factor.
-        let operable_area = total_window_area_m2 * 1.0_f64;
-        let solver_builder_open_area = operable_area * NaturalVentilationConfig::OPEN_AREA_FRACTION;
-        assert!(
-            (solver_builder_open_area - ochre_open_area).abs() < 1e-9,
-            "solver_builder open area {solver_builder_open_area} does not match OCHRE {ochre_open_area}"
-        );
+        // The default operable fraction is the ANSI/RESNET/ICC 301 value, so
+        // the open area is exactly 0.067 * window area.
+        assert!((actual - total_window_area_m2 * 0.067).abs() < 1e-9);
     }
 }

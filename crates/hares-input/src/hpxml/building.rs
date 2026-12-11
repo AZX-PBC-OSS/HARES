@@ -195,6 +195,17 @@ pub struct Boundary {
     /// in the thermal solver for `DrivingTemp::Ground` boundaries.
     /// `None` for above-grade boundaries. Populated during HPXML post-processing.
     pub foundation_depth_m: Option<f64>,
+    /// Gross subsurface area (m²) deducted from this boundary's `area_m2`:
+    /// the attached window and door areas on an exterior wall, capped at the
+    /// wall's declared area (a subsurface total larger than its parent is a
+    /// clamped net of 0.0, and the recovered gross stays at the parent's
+    /// declared area rather than inflating with the excess). Skylights are
+    /// excluded, leaving roof parents with zero subsurface area. On a `Wall`,
+    /// `area_m2 + subsurface_area_m2` recovers the gross area a facade's side
+    /// ratio needs without net-of-window distortion; a `FoundationWall`'s net
+    /// area is rescaled to its below-grade portion after the deduction, so its
+    /// record is the deducted area alone and recovers no gross.
+    pub subsurface_area_m2: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +231,12 @@ pub struct Window {
     /// Exterior shading transmittance multiplier for winter (0.0–1.0).
     pub exterior_shading_winter: f64,
     pub attached_to_wall_id: Option<String>,
+    /// The window's aperture height (m) from its exterior overhang's
+    /// declared distances: `<DistanceToBottomOfWindow>` minus
+    /// `<DistanceToTopOfWindow>`, converted to metres. `None` when the
+    /// window declares no `<Overhangs>`, or one whose two optional
+    /// distances are both absent (no warning either way).
+    pub height_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -638,6 +655,16 @@ fn duplicated_attribute_name(tag: &BytesStart<'_>, offset: usize) -> Option<Stri
 /// overflows the thread stack and aborts the process.
 const MAX_ELEMENT_DEPTH: usize = 64;
 
+/// The maximum conditioned storeys above grade the parser accepts. The count
+/// is external input and drives per-storey expansion: the natural-ventilation
+/// builder turns every operable window into one AFN aperture per storey band
+/// (`ceil(floors_above_grade)` bands), so an unbounded value would let a
+/// malformed document expand into an unbounded number of apertures, or loop
+/// for effectively forever on a value large enough to saturate the float to
+/// `usize` cast. Ten is far beyond any dwelling the residential scope
+/// declares; a larger value is refused with a typed error rather than clamped.
+const MAX_CONDITIONED_FLOORS_ABOVE_GRADE: f64 = 10.0;
+
 pub fn parse_xml_document(xml: &str) -> Result<XmlNode, HpxmlError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -909,22 +936,62 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     };
     let ceiling_height_m = conditioned_volume_m3 / conditioned_floor_area_m2;
 
-    let total_conditioned_floors = parse_value_with_units(
+    let total_conditioned_floors = parse_floor_count(
         summary.path(&[&BUILDING_CONSTRUCTION, &NUMBEROF_CONDITIONED_FLOORS]),
-        ValueKind::Raw,
+        "BuildingSummary/BuildingConstruction/NumberofConditionedFloors",
     )?;
-    let floors_above_grade = parse_value_with_units(
+    let floors_above_grade = parse_floor_count(
         summary.path(&[
             &BUILDING_CONSTRUCTION,
             &NUMBEROF_CONDITIONED_FLOORS_ABOVE_GRADE,
         ]),
-        ValueKind::Raw,
+        "BuildingSummary/BuildingConstruction/NumberofConditionedFloorsAboveGrade",
     )?.ok_or_else(|| HpxmlError::MissingField {
         path: "BuildingSummary/BuildingConstruction/NumberofConditionedFloorsAboveGrade",
         system_kind: "Building",
         system_id: "construction".to_string(),
         reason: "the number of conditioned floors above grade is required to set up infiltration and foundations; no silent default permitted",
     })?;
+    // Fail closed on a non-positive or over-total storey count: both feed
+    // infiltration height and foundation setup, where a silent bad value
+    // distorts every derived geometry.
+    if floors_above_grade <= 0.0 {
+        return Err(HpxmlError::InvalidField {
+            path: "BuildingSummary/BuildingConstruction/NumberofConditionedFloorsAboveGrade",
+            system_kind: "Building",
+            system_id: "construction".to_string(),
+            value_received: floors_above_grade.to_string(),
+            reason: "the conditioned floors above grade must be positive; a fractional storey (1.5, 2.5) is valid".into(),
+        });
+    }
+    if floors_above_grade > MAX_CONDITIONED_FLOORS_ABOVE_GRADE {
+        return Err(HpxmlError::InvalidField {
+            path: "BuildingSummary/BuildingConstruction/NumberofConditionedFloorsAboveGrade",
+            system_kind: "Building",
+            system_id: "construction".to_string(),
+            value_received: floors_above_grade.to_string(),
+            reason: format!(
+                "the conditioned floors above grade must not exceed \
+                 {MAX_CONDITIONED_FLOORS_ABOVE_GRADE}"
+            )
+            .into(),
+        });
+    }
+    if let Some(total) = total_conditioned_floors
+        && floors_above_grade > total
+    {
+        return Err(HpxmlError::InvalidField {
+            path: "BuildingSummary/BuildingConstruction/NumberofConditionedFloorsAboveGrade",
+            system_kind: "Building",
+            system_id: "construction".to_string(),
+            value_received: floors_above_grade.to_string(),
+            reason: format!(
+                "the conditioned floors above grade cannot exceed the declared \
+                 NumberofConditionedFloors ({total})"
+            )
+            .into(),
+        });
+    }
 
     let residential_facility_type = summary
         .path(&[&BUILDING_CONSTRUCTION, &RESIDENTIAL_FACILITY_TYPE])
@@ -1067,7 +1134,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     let mut boundaries = parsed.boundaries;
     let door_attachments = parsed.door_attachments;
     let pitch_absent_ids = parsed.pitch_absent_ids;
-    let windows = parse_windows(details, &mut boundaries)?;
+    let windows = parse_windows(details, &mut boundaries, ceiling_height_m)?;
     let skylights = parse_skylights(details, &mut boundaries)?;
 
     // Subtract window, skylight, and door areas from their attached boundaries.
@@ -1103,6 +1170,15 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                         reduction,
                         "boundary area reduced to zero by window/skylight/door subtraction"
                     );
+                }
+                // Skylights are excluded, leaving roof parents with zero
+                // subsurface area so facade recovery stays a wall-area fact.
+                // Taking the difference against the clamped net caps the
+                // record at the parent's declared area, so `area_m2 +
+                // subsurface_area_m2` cannot inflate past the gross when a
+                // clamped net of 0.0 absorbs an oversized subsurface total.
+                if bd.boundary_type != BoundaryType::Roof {
+                    bd.subsurface_area_m2 = bd.area_m2 - new_area;
                 }
                 bd.area_m2 = new_area;
             }
@@ -1310,6 +1386,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             });
         }
     }
@@ -1372,6 +1449,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 });
             }
         }
@@ -1822,6 +1900,7 @@ pub(crate) fn inherit_subsurface_interior_zone(
 fn parse_windows(
     details: &XmlNode,
     boundaries: &mut Vec<Boundary>,
+    ceiling_height_m: f64,
 ) -> Result<Vec<Window>, HpxmlError> {
     let mut windows = Vec::new();
     let Some(enclosure) = details.child(&ENCLOSURE) else {
@@ -1902,6 +1981,8 @@ fn parse_windows(
             .child(&ATTACHED_TO_WALL)
             .and_then(|n| n.attrs.get("idref").cloned());
 
+        let height_m = parse_overhang_window_height(window, &id, ceiling_height_m)?;
+
         let window_interior = parse_zone_ref(window.child(&INTERIOR_ADJACENT_TO));
         let window_exterior = parse_zone_ref(window.child(&EXTERIOR_ADJACENT_TO))
             .or_else(|| infer_exterior_zone(&BoundaryType::Window));
@@ -1962,6 +2043,7 @@ fn parse_windows(
             exterior_shading_summer,
             exterior_shading_winter,
             attached_to_wall_id,
+            height_m,
         });
 
         boundaries.push(Boundary {
@@ -1988,10 +2070,125 @@ fn parse_windows(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         });
     }
 
     Ok(windows)
+}
+
+/// Parse a window's aperture height from its exterior overhang's declared
+/// distances: `<DistanceToBottomOfWindow>` minus `<DistanceToTopOfWindow>`,
+/// in metres. `None` when the window declares no `<Overhangs>`, or one whose
+/// two optional distances are both absent (HPXML v4's `Overhangs` requires
+/// only `<Depth>`); neither case warns. An `<Overhangs>` that declares one
+/// distance without the other, names a non-finite one, inverts the pair, or
+/// yields a height taller than the building's ceiling height fails the parse
+/// naming the window and the element.
+fn parse_overhang_window_height(
+    window: &XmlNode,
+    window_id: &str,
+    ceiling_height_m: f64,
+) -> Result<Option<f64>, HpxmlError> {
+    let Some(overhangs) = window.child(&OVERHANGS) else {
+        return Ok(None);
+    };
+    let top_node = overhangs.child(&DISTANCE_TO_TOP_OF_WINDOW);
+    let bottom_node = overhangs.child(&DISTANCE_TO_BOTTOM_OF_WINDOW);
+    let top = overhang_distance(top_node, "DistanceToTopOfWindow", window_id)?;
+    let bottom = overhang_distance(bottom_node, "DistanceToBottomOfWindow", window_id)?;
+    let (top, bottom) = match (top, bottom) {
+        (Some(top), Some(bottom)) => (top, bottom),
+        // Both distances are optional in the schema's Overhangs group, so an
+        // overhang declaring neither is valid input that simply gives no
+        // aperture height. One distance alone gives no height and is a data
+        // error: fail naming the element the declaration lacks.
+        (None, None) => return Ok(None),
+        (present, _) => {
+            let missing = if present.is_some() {
+                "<DistanceToBottomOfWindow>"
+            } else {
+                "<DistanceToTopOfWindow>"
+            };
+            return Err(HpxmlError::Parse(
+                format!(
+                    "window '{window_id}': its <Overhangs> is missing {missing}; \
+                     the overhang-derived window height needs both distances"
+                )
+                .into(),
+            ));
+        }
+    };
+    let top_units = top_node.and_then(units_attr);
+    let bottom_units = bottom_node.and_then(units_attr);
+    // The two distances share one measuring stick when their unit
+    // attributes agree (the usual case, and the ResStock/OS-HPXML default
+    // of feet): subtract in the declared unit and convert once, so the
+    // aperture is one converted difference rather than a difference of two
+    // converted values. Mismatched units convert each side.
+    let height_m = if top_units == bottom_units {
+        convert_length_to_m(bottom - top, top_units.as_deref())?
+    } else {
+        let top_m = convert_length_to_m(top, top_units.as_deref())?;
+        let bottom_m = convert_length_to_m(bottom, bottom_units.as_deref())?;
+        bottom_m - top_m
+    };
+    if !height_m.is_finite() {
+        return Err(HpxmlError::Parse(
+            format!(
+                "window '{window_id}': its overhang's window distances \
+                 overflow finite range after unit conversion"
+            )
+            .into(),
+        ));
+    }
+    if height_m <= 0.0 {
+        return Err(HpxmlError::Parse(
+            format!(
+                "window '{window_id}': its overhang's DistanceToBottomOfWindow \
+                 ({bottom}) must be greater than its DistanceToTopOfWindow \
+                 ({top}), both in their declared unit; the pair gives no \
+                 positive window height"
+            )
+            .into(),
+        ));
+    }
+    if height_m > ceiling_height_m {
+        return Err(HpxmlError::Parse(
+            format!(
+                "window '{window_id}': its overhang's DistanceToBottomOfWindow minus \
+                 DistanceToTopOfWindow gives height {height_m} m, exceeding the \
+                 building's ceiling height {ceiling_height_m} m"
+            )
+            .into(),
+        ));
+    }
+    Ok(Some(height_m))
+}
+
+/// One window edge's distance below the overhang, in the element's declared
+/// unit (feet when none is stated, as HPXML assumes). A present element whose
+/// text is not a finite number fails the parse naming the window and the
+/// element; an absent element is `None`.
+fn overhang_distance(
+    node: Option<&XmlNode>,
+    element: &'static str,
+    window_id: &str,
+) -> Result<Option<f64>, HpxmlError> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let text = node.text.trim();
+    let Some(value) = parse_trimmed_f64(text) else {
+        return Err(HpxmlError::Parse(
+            format!(
+                "window '{window_id}': its overhang's <{element}> has \
+                 malformed or non-finite value '{text}'"
+            )
+            .into(),
+        ));
+    };
+    Ok(Some(value))
 }
 
 /// Parse `<Enclosure>/<Skylights>/<Skylight>` elements.
@@ -2121,6 +2318,10 @@ fn parse_skylights(
             // schema's required parent reference, whose area the skylight
             // comes off).
             attached_to_wall_id: attached_to_roof_id,
+            // <Overhangs> sits in the shared WindowInfo group, but only a
+            // <Window>'s aperture height feeds the facade model, so the
+            // parser reads the distances under <Window> alone.
+            height_m: None,
         });
 
         // Skylight tilt defaults to 0° (horizontal, roof-mounted).
@@ -2152,6 +2353,7 @@ fn parse_skylights(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         });
     }
 
@@ -2472,6 +2674,7 @@ fn parse_boundary(
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
+        subsurface_area_m2: 0.0,
     })
 }
 
@@ -3889,6 +4092,27 @@ pub(super) enum ValueKind {
     Temperature,
     Volume,
     Power,
+}
+
+/// Parse a conditioned-floor count. A present element whose text is not a
+/// finite number fails the parse naming the element and the text: a count
+/// declared as `nan` or `inf` is bad input, not an absent one, and the
+/// caller's absent-value handling is for a missing element only.
+fn parse_floor_count(
+    node: Option<&XmlNode>,
+    path: &'static str,
+) -> Result<Option<f64>, HpxmlError> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let text = node.text.trim();
+    let Some(value) = parse_trimmed_f64(text) else {
+        return Err(HpxmlError::Parse(
+            format!("'{path}' has malformed or non-finite value '{text}'; the count must be a finite number")
+                .into(),
+        ));
+    };
+    Ok(Some(value))
 }
 
 pub(super) fn parse_value_with_units(
@@ -6762,6 +6986,342 @@ mod tests {
     }
 
     #[test]
+    fn wall_area_plus_subsurface_recovers_gross_exterior_area() {
+        // SAMPLE_XML: Wall1 = 100 ft² gross, Window1 = 15 ft² attached.
+        let building = parse_building(SAMPLE_XML).expect("parse should succeed");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.boundary_type == BoundaryType::Wall && b.id == "Wall1")
+            .expect("wall expected");
+        let gross = 100.0 * 0.092_903_04;
+        let window = 15.0 * 0.092_903_04;
+        assert!(
+            (wall.subsurface_area_m2 - window).abs() < 0.01,
+            "subsurface_area_m2 should record the attached window, got {}",
+            wall.subsurface_area_m2
+        );
+        assert!(
+            (wall.area_m2 + wall.subsurface_area_m2 - gross).abs() < 0.01,
+            "net + subsurface should recover the gross wall area, got {} vs {gross}",
+            wall.area_m2 + wall.subsurface_area_m2
+        );
+        // The window's own boundary is a subsurface, not a wall: it records
+        // no subsurface area of its own.
+        let window_bd = building
+            .boundaries
+            .iter()
+            .find(|b| b.boundary_type == BoundaryType::Window && b.id == "Window1")
+            .expect("window boundary expected");
+        assert_eq!(window_bd.subsurface_area_m2, 0.0);
+    }
+
+    #[test]
+    fn oversized_subsurface_keeps_recovered_gross_at_the_declared_wall_area() {
+        // A window larger than its parent wall is clamped to a net of 0.0;
+        // the recovered gross stays at the wall's declared area instead of
+        // inflating with the excess.
+        let xml = SAMPLE_XML.replace(
+            "<Area units=\"ft2\">15</Area>\n            <Azimuth>180</Azimuth>",
+            "<Area units=\"ft2\">150</Area>\n            <Azimuth>180</Azimuth>",
+        );
+        let building = parse_building(&xml).expect("parse should succeed");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.boundary_type == BoundaryType::Wall && b.id == "Wall1")
+            .expect("wall expected");
+        let gross = 100.0 * 0.092_903_04;
+        assert_eq!(wall.area_m2, 0.0);
+        assert!(
+            (wall.subsurface_area_m2 - gross).abs() < 0.01,
+            "subsurface capped at the declared wall area, got {}",
+            wall.subsurface_area_m2
+        );
+    }
+
+    #[test]
+    fn skylight_subtraction_does_not_record_roof_subsurface_area() {
+        // A skylight's roof parent records no subsurface area (facade side
+        // ratios are a wall-area fact), while its net area still loses the
+        // skylight's area.
+        let xml = SAMPLE_XML
+            .replace(
+                "<InteriorAdjacentTo>attic vented</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            <Area units=\"ft2\">120</Area>",
+                "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            <Area units=\"ft2\">120</Area>",
+            )
+            .replace(
+                "</Windows>",
+                "</Windows>\n        <Skylights>\n          <Skylight>\n            <SystemIdentifier id=\"Skylight1\"/>\n            <Area units=\"ft2\">12</Area>\n            <Azimuth>180</Azimuth>\n            <UFactor>0.5</UFactor>\n            <SHGC>0.35</SHGC>\n            <AttachedToRoof idref=\"Roof1\"/>\n          </Skylight>\n        </Skylights>",
+            );
+        let building = parse_building(&xml).expect("parse should succeed");
+        let roof = building
+            .boundaries
+            .iter()
+            .find(|b| b.boundary_type == BoundaryType::Roof && b.id == "Roof1")
+            .expect("roof expected");
+        let skylight = 12.0 * 0.092_903_04;
+        let gross = 120.0 * 0.092_903_04;
+        assert_eq!(roof.subsurface_area_m2, 0.0);
+        assert!(
+            (roof.area_m2 - (gross - skylight)).abs() < 0.01,
+            "roof net area loses the skylight, got {}",
+            roof.area_m2
+        );
+    }
+
+    #[test]
+    fn skipped_adiabatic_party_door_leaves_no_subsurface_area() {
+        // base-bldgtype-multifamily: Wall2 is an adiabatic party surface, so
+        // a door attached to it is skipped (never subtracted, never seated).
+        // The party wall keeps its declared area with no subsurface record;
+        // the exterior wall's subsurface includes its attached door.
+        let base = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-bldgtype-multifamily.xml"
+        );
+        let with_party_door = base.replace(
+            "<Doors>\n          <Door>",
+            "<Doors>\n          <Door>\n            <SystemIdentifier id='Door2'/>\n            <AttachedToWall idref='Wall2'/>\n            <Area>10.0</Area>\n          </Door>\n          <Door>",
+        );
+        let building = parse_building(&with_party_door).expect("parse should succeed");
+        assert!(
+            !building.boundaries.iter().any(|b| b.id == "Door2"),
+            "the party door is skipped, not seated"
+        );
+        let party_wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "Wall2")
+            .expect("party wall expected");
+        assert_eq!(party_wall.subsurface_area_m2, 0.0);
+        let exterior_wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "Wall1")
+            .expect("exterior wall expected");
+        // The fixture's three windows (35.3 + 35.3 + 52.9 ft²) plus the
+        // seated door (20 ft²) all come off Wall1's 685.9 ft².
+        let subsurfaces_ft2 = 35.3 + 35.3 + 52.9 + 20.0;
+        let gross_ft2 = 685.9;
+        assert!(
+            (exterior_wall.subsurface_area_m2 - subsurfaces_ft2 * 0.092_903_04).abs() < 0.01,
+            "every seated subsurface lands in its wall's record, got {}",
+            exterior_wall.subsurface_area_m2
+        );
+        assert!(
+            (exterior_wall.area_m2 + exterior_wall.subsurface_area_m2 - gross_ft2 * 0.092_903_04)
+                .abs()
+                < 0.01,
+            "net + subsurface recovers the gross wall area, got {}",
+            exterior_wall.area_m2 + exterior_wall.subsurface_area_m2
+        );
+    }
+
+    // ── Overhang window height tests ────────────────────────────────────
+
+    /// The window-overhang fragment SAMPLE_XML's Window1 takes, with the
+    /// test's own distances: HPXML assumes feet when no unit is stated.
+    fn sample_xml_with_overhangs(top_ft: &str, bottom_ft: &str) -> String {
+        SAMPLE_XML.replace(
+            "<AttachedToWall idref=\"Wall1\"/>\n          </Window>",
+            &format!(
+                "<Overhangs>\n              <Depth>2.0</Depth>\n              <DistanceToTopOfWindow>{top_ft}</DistanceToTopOfWindow>\n              <DistanceToBottomOfWindow>{bottom_ft}</DistanceToBottomOfWindow>\n            </Overhangs>\n            <AttachedToWall idref=\"Wall1\"/>\n          </Window>"
+            ),
+        )
+    }
+
+    /// The overhang diagnostics render as one clean line: a `\` line
+    /// continuation in the literal joins the text, rather than putting a
+    /// literal backslash, a newline and its indentation in the message a
+    /// user reads when their file is rejected.
+    fn assert_single_line_diagnostic(msg: &str) {
+        assert!(
+            !msg.contains('\\') && !msg.contains('\n'),
+            "the diagnostic must render as one clean line, got: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn overhang_window_heights_parse_from_real_fixtures() {
+        // The parity fixture's two windows declare 6.22/10.22 and
+        // 7.82/11.82 ft: 4.0 ft of aperture each, 1.2192 m.
+        let cz4a = include_str!("../../../../tests/fixtures/parity/cz4a_pv_battery/building.xml");
+        let building = parse_building(cz4a).expect("the parity fixture parses");
+        for window in &building.windows {
+            let height = window
+                .height_m
+                .expect("every cz4a window declares an overhang");
+            assert!(
+                (height - 4.0 * 0.3048).abs() < 1e-9,
+                "window {} should be 4 ft = 1.2192 m tall, got {height}",
+                window.id
+            );
+        }
+
+        // The ResStock home's Window1 is 12.5 - 9.0 = 3.5 ft and Window3 is
+        // 12.1 - 9.0 = 3.1 ft; every window in the home declares an overhang.
+        let resstock =
+            include_str!("../../../../tests/fixtures/resstock/2025.1/bldg0000022/home.xml");
+        let building = parse_building(resstock).expect("the ResStock home parses");
+        let height_of = |id: &str| {
+            building
+                .windows
+                .iter()
+                .find(|w| w.id == id)
+                .unwrap_or_else(|| panic!("{id} exists"))
+                .height_m
+        };
+        let window1 = height_of("Window1").expect("Window1 declares an overhang");
+        assert!((window1 - 3.5 * 0.3048).abs() < 1e-9);
+        let window3 = height_of("Window3").expect("Window3 declares an overhang");
+        assert!((window3 - 3.1 * 0.3048).abs() < 1e-9);
+        assert!(
+            height_of("Window2").is_some(),
+            "Window2 declares an overhang too (1.0 to 4.5 ft)"
+        );
+    }
+
+    #[test]
+    fn window_without_overhangs_has_no_height() {
+        let building = parse_building(SAMPLE_XML).expect("parse should succeed");
+        assert_eq!(building.windows.len(), 1);
+        assert_eq!(building.windows[0].height_m, None);
+        assert!(
+            building
+                .parse_warnings
+                .iter()
+                .all(|warning| !warning.message.to_ascii_lowercase().contains("overhang")),
+            "an absent optional Overhangs element must not warn: {:?}",
+            building.parse_warnings
+        );
+    }
+
+    #[test]
+    fn overhang_declaring_no_window_distances_leaves_the_height_unset() {
+        // HPXML v4's Overhangs requires only Depth: both window distances
+        // are optional, so a depth-only overhang is valid input that gives
+        // no aperture height. It must neither fail the parse nor warn.
+        let xml = SAMPLE_XML.replace(
+            "<AttachedToWall idref=\"Wall1\"/>\n          </Window>",
+            "<Overhangs>\n              <Depth>2.0</Depth>\n            </Overhangs>\n            <AttachedToWall idref=\"Wall1\"/>\n          </Window>",
+        );
+        let building = parse_building(&xml).expect("a depth-only overhang is valid HPXML");
+        assert_eq!(building.windows[0].height_m, None);
+        assert!(
+            building
+                .parse_warnings
+                .iter()
+                .all(|warning| !warning.message.to_ascii_lowercase().contains("overhang")),
+            "a depth-only overhang must not warn: {:?}",
+            building.parse_warnings
+        );
+    }
+
+    #[test]
+    fn overhang_height_equal_to_ceiling_accepts_mixed_units() {
+        // SI volume and floor area make the ceiling exactly 8 m, so this
+        // exercises equality rather than a value merely close to the bound.
+        let xml = sample_xml_with_overhangs("1", "8.3048")
+            .replace(
+                "<ConditionedFloorArea units=\"ft2\">2152</ConditionedFloorArea>",
+                "<ConditionedFloorArea units=\"m2\">100</ConditionedFloorArea>",
+            )
+            .replace(
+                "<ConditionedBuildingVolume units=\"ft3\">17216</ConditionedBuildingVolume>",
+                "<ConditionedBuildingVolume units=\"m3\">800</ConditionedBuildingVolume>",
+            )
+            .replace(
+                "<DistanceToTopOfWindow>1</DistanceToTopOfWindow>",
+                "<DistanceToTopOfWindow units=\"ft\">1</DistanceToTopOfWindow>",
+            )
+            .replace(
+                "<DistanceToBottomOfWindow>8.3048</DistanceToBottomOfWindow>",
+                "<DistanceToBottomOfWindow units=\"m\">8.3048</DistanceToBottomOfWindow>",
+            );
+        let building = parse_building(&xml).expect("a ceiling-height aperture must parse");
+        assert_eq!(building.ceiling_height_m, 8.0);
+        assert_eq!(building.windows[0].height_m, Some(8.0));
+    }
+
+    #[test]
+    fn partial_overhang_distances_are_a_parse_error() {
+        let cases = [
+            (Some("1"), None, "DistanceToBottomOfWindow"),
+            (None, Some("4"), "DistanceToTopOfWindow"),
+        ];
+        for (top, bottom, missing) in cases {
+            let xml = SAMPLE_XML.replace(
+                "<AttachedToWall idref=\"Wall1\"/>\n          </Window>",
+                &format!(
+                    "<Overhangs>{}{}</Overhangs>\n            <AttachedToWall idref=\"Wall1\"/>\n          </Window>",
+                    top.map_or_else(String::new, |t| format!(
+                        "\n              <DistanceToTopOfWindow>{t}</DistanceToTopOfWindow>"
+                    )),
+                    bottom.map_or_else(String::new, |b| format!(
+                        "\n              <DistanceToBottomOfWindow>{b}</DistanceToBottomOfWindow>"
+                    ))
+                ),
+            );
+            let err = parse_building(&xml)
+                .expect_err("an incomplete overhang declaration must fail the parse");
+            let msg = err.to_string();
+            assert_single_line_diagnostic(&msg);
+            assert!(
+                msg.contains("Window1") && msg.contains(missing),
+                "error must name the window and the missing element ({missing}), got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_overhang_distance_is_a_parse_error() {
+        for (top, bottom, element, value) in [
+            ("nan", "4", "DistanceToTopOfWindow", "nan"),
+            ("1", "inf", "DistanceToBottomOfWindow", "inf"),
+        ] {
+            let xml = sample_xml_with_overhangs(top, bottom);
+            let err = parse_building(&xml).expect_err("a non-finite distance must fail the parse");
+            let msg = err.to_string();
+            assert_single_line_diagnostic(&msg);
+            assert!(
+                msg.contains("Window1") && msg.contains(element) && msg.contains(value),
+                "error must name the window, the element and the value, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverted_overhang_distances_are_a_parse_error() {
+        for (top, bottom) in [("5", "3"), ("4", "4")] {
+            let xml = sample_xml_with_overhangs(top, bottom);
+            let err = parse_building(&xml).expect_err("bottom at or below top must fail the parse");
+            let msg = err.to_string();
+            assert_single_line_diagnostic(&msg);
+            assert!(
+                msg.contains("Window1") && msg.contains("DistanceToBottomOfWindow"),
+                "error must name the window and the element, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn overhang_height_exceeding_ceiling_height_is_a_parse_error() {
+        // SAMPLE_XML's conditioned volume over floor area is 8 ft; a 19 ft
+        // window aperture cannot fit in it.
+        let xml = sample_xml_with_overhangs("1", "20");
+        let err = parse_building(&xml).expect_err("a taller-than-ceiling height must fail");
+        let msg = err.to_string();
+        assert_single_line_diagnostic(&msg);
+        assert!(
+            msg.contains("Window1")
+                && msg.contains("DistanceToBottomOfWindow")
+                && msg.contains("DistanceToTopOfWindow")
+                && msg.contains("ceiling height"),
+            "error must name the window, both distance elements and the ceiling bound, got: {msg}"
+        );
+    }
+
+    #[test]
     fn interior_wall_has_correct_lut_name() {
         let building = parse_building(SAMPLE_XML).expect("parse should succeed");
         let iw = building
@@ -9305,6 +9865,131 @@ mod tests {
             msg.contains("no silent default permitted"),
             "error must state the strictness rule, got: {msg}"
         );
+    }
+
+    #[test]
+    fn floors_above_grade_accepts_positive_fractional_storeys() {
+        for value in ["1.0", "1.5", "2.0", "2.5"] {
+            let xml = SAMPLE_XML.replace(
+                "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+                &format!(
+                    "<NumberofConditionedFloorsAboveGrade>{value}</NumberofConditionedFloorsAboveGrade>"
+                ),
+            );
+            let building = parse_building(&xml)
+                .unwrap_or_else(|err| panic!("{value} storeys must parse: {err}"));
+            let expected: f64 = value.parse().expect("the loop's own literal");
+            assert!(
+                (building.floors_above_grade - expected).abs() < 1e-9,
+                "floors_above_grade should be {expected}, got {}",
+                building.floors_above_grade
+            );
+        }
+    }
+
+    #[test]
+    fn non_positive_floors_above_grade_is_a_parse_error() {
+        for value in ["0", "0.0", "-1", "-2.5"] {
+            let xml = SAMPLE_XML.replace(
+                "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+                &format!(
+                    "<NumberofConditionedFloorsAboveGrade>{value}</NumberofConditionedFloorsAboveGrade>"
+                ),
+            );
+            let err =
+                parse_building(&xml).expect_err("a non-positive storey count must fail the parse");
+            let msg = err.to_string();
+            // The typed error reports the parsed value, so match its Display.
+            let reported = value
+                .parse::<f64>()
+                .expect("the loop's own literal")
+                .to_string();
+            assert!(
+                msg.contains("NumberofConditionedFloorsAboveGrade") && msg.contains(&reported),
+                "error must name the element and the value, got: {msg}"
+            );
+            assert!(
+                msg.contains("must be positive"),
+                "error must state the constraint, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_floors_above_grade_is_a_parse_error() {
+        for value in ["nan", "inf", "-inf"] {
+            let xml = SAMPLE_XML.replace(
+                "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+                &format!(
+                    "<NumberofConditionedFloorsAboveGrade>{value}</NumberofConditionedFloorsAboveGrade>"
+                ),
+            );
+            let err =
+                parse_building(&xml).expect_err("a non-finite storey count must fail the parse");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("NumberofConditionedFloorsAboveGrade") && msg.contains(value),
+                "error must name the element and the value, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn floors_above_grade_exceeding_total_conditioned_floors_is_a_parse_error() {
+        let with_total = |above_grade: &str, total: &str| {
+            SAMPLE_XML.replace(
+                "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+                &format!(
+                    "<NumberofConditionedFloors>{total}</NumberofConditionedFloors>\
+                     <NumberofConditionedFloorsAboveGrade>{above_grade}</NumberofConditionedFloorsAboveGrade>"
+                ),
+            )
+        };
+        let xml = with_total("2.5", "2");
+        let err = parse_building(&xml)
+            .expect_err("above-grade storeys past the total must fail the parse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("NumberofConditionedFloorsAboveGrade")
+                && msg.contains("NumberofConditionedFloors")
+                && msg.contains("2.5"),
+            "error must name both elements and the value, got: {msg}"
+        );
+        // Equal counts stay valid: a single-storey home declares 1 of 1.
+        let xml = with_total("1", "1");
+        parse_building(&xml).expect("above-grade equal to total must parse");
+    }
+
+    #[test]
+    fn excessive_floors_above_grade_is_a_parse_error() {
+        // The storey count drives per-storey AFN aperture expansion, so an
+        // implausible value must fail closed at the input boundary rather than
+        // expand into an unbounded number of apertures.
+        for value in ["11", "12.5", "1000000"] {
+            let xml = SAMPLE_XML.replace(
+                "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+                &format!(
+                    "<NumberofConditionedFloorsAboveGrade>{value}</NumberofConditionedFloorsAboveGrade>"
+                ),
+            );
+            let err =
+                parse_building(&xml).expect_err("an implausible storey count must fail the parse");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("NumberofConditionedFloorsAboveGrade") && msg.contains(value),
+                "error must name the element and the value, got: {msg}"
+            );
+            assert!(
+                msg.contains("must not exceed"),
+                "error must state the constraint, got: {msg}"
+            );
+        }
+        // The cap is inclusive: ten conditioned storeys still parse.
+        let xml = SAMPLE_XML.replace(
+            "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+            "<NumberofConditionedFloorsAboveGrade>10</NumberofConditionedFloorsAboveGrade>",
+        );
+        parse_building(&xml).expect("ten storeys is within the cap");
     }
 
     #[test]

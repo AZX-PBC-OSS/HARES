@@ -2291,6 +2291,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         }
     }
 
@@ -4436,6 +4437,7 @@ pub(super) mod tests {
             perimeter_m,
             perimeter_insulation_r_m2_k_w: insulation_r,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         }
     }
 
@@ -4728,6 +4730,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -4807,6 +4810,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -4914,6 +4918,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -4999,6 +5004,7 @@ pub(super) mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 },
                 Boundary {
                     id: "wall-fiber-cement".to_string(),
@@ -5024,6 +5030,7 @@ pub(super) mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 },
             ],
             ..minimal_building(
@@ -5353,6 +5360,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: "Win1".to_string(),
@@ -5366,6 +5374,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -5436,6 +5445,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: "Win1".to_string(),
@@ -5449,6 +5459,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -5515,6 +5526,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: "Win1".to_string(),
@@ -5528,6 +5540,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -5589,6 +5602,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             skylights: vec![Window {
                 id: "SK1".to_string(),
@@ -5602,6 +5616,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -5684,6 +5699,7 @@ pub(super) mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 }],
                 windows: vec![Window {
                     id: window_id.to_string(),
@@ -5697,6 +5713,7 @@ pub(super) mod tests {
                     exterior_shading_summer: 1.0,
                     exterior_shading_winter: 1.0,
                     attached_to_wall_id: None,
+                    height_m: None,
                 }],
                 ..minimal_building(
                     vec![Zone {
@@ -5792,6 +5809,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -5861,6 +5879,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -5923,6 +5942,7 @@ pub(super) mod tests {
                 perimeter_m: Some(18.0),
                 perimeter_insulation_r_m2_k_w: Some(0.0),
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             };
         let building = hares_input::Building {
             boundaries: vec![
@@ -5963,6 +5983,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -6037,6 +6058,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
                 vec![Zone {
@@ -6205,6 +6227,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         };
         let result = resolve_exterior(&building, &boundary, 1);
         // An exterior adjacency the boundary neither states nor can derive
@@ -6258,6 +6281,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         };
         let result = resolve_exterior(&building, &boundary, 1);
         // Unrecognised exterior zone text is an error naming it:
@@ -7638,6 +7662,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         }
     }
 
@@ -7776,6 +7801,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: "interior-window".to_string(),
@@ -7789,6 +7815,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             ..minimal_building(vec![test_zone(ZoneType::Conditioned)], Vec::new())
         };

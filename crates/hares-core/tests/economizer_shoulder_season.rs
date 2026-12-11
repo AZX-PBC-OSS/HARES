@@ -213,12 +213,12 @@ fn economizer_defers_the_cooling_call_below_the_changeover_and_zone_holds_setpoi
     }
     assert!(
         deferred_steps >= 8,
-        "the shoulder-season window must exercise the economizer's changeover; \\
+        "the shoulder-season window must exercise the economizer's changeover; \
          found {deferred_steps} damper-free cooling steps below the changeover"
     );
     assert!(
         savings_kwh > 0.0,
-        "the economizer must defer the compressor on the below-changeover \\
+        "the economizer must defer the compressor on the below-changeover \
          cooling steps: the paired savings sum to {savings_kwh:.4} kWh"
     );
 
@@ -318,7 +318,7 @@ fn economizer_shows_free_cooling_savings_against_the_damper_free_run() {
     let with_kwh = sum_kwh(&with_kw);
     assert!(
         with_kwh < without_kwh,
-        "the economizer must show free-cooling savings: with {with_kwh:.3} kWh \\
+        "the economizer must show free-cooling savings: with {with_kwh:.3} kWh \
          >= without {without_kwh:.3} kWh"
     );
 
@@ -329,7 +329,7 @@ fn economizer_shows_free_cooling_savings_against_the_damper_free_run() {
     let without_hours: f64 = without_kw.iter().filter(|v| **v > 0.0).count() as f64 * hours;
     assert!(
         with_hours <= without_hours,
-        "the economizer's compressor-hours {with_hours} must not exceed the \\
+        "the economizer's compressor-hours {with_hours} must not exceed the \
          damper-free run's {without_hours}"
     );
 }

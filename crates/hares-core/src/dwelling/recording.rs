@@ -113,13 +113,38 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
     #[cfg(feature = "observe")]
     terms.extend([
         (
-            "Natural Ventilation Cw (-)",
-            (|g: &EnvelopeComponentGains| g.natural_ventilation_cw)
+            "Natural Ventilation AFN Flow (m3/s)",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_afn_m3_s)
                 as fn(&EnvelopeComponentGains) -> f64,
         ),
         (
-            "Natural Ventilation Wind Angle (deg)",
-            (|g: &EnvelopeComponentGains| g.natural_ventilation_wind_angle_deg)
+            "Natural Ventilation Single-Sided Floor (m3/s)",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_single_sided_floor_m3_s)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Floor Active (bool)",
+            (|g: &EnvelopeComponentGains| {
+                if g.natural_ventilation_floor_active {
+                    1.0
+                } else {
+                    0.0
+                }
+            }) as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Zone Pressure (Pa)",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_zone_pressure_pa)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Mass Residual (kg/s)",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_mass_residual_kg_s)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Iterations (count)",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_iterations)
                 as fn(&EnvelopeComponentGains) -> f64,
         ),
     ]);

@@ -5,6 +5,7 @@ floats and strings, before any step runs."""
 import csv
 import io
 import shutil
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -579,3 +580,184 @@ def test_strict_envelope_lut_rejects_the_base_fixture():
             ),
         )
     assert "FoundationWall1" in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# Resolved natural ventilation
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _build_fixture(hpxml: Path, schedule: Path, weather: Path) -> Dwelling:
+    """Build a dwelling from a fixture's own HPXML, schedule and weather."""
+    return Dwelling.from_hpxml(
+        str(hpxml),
+        str(schedule),
+        str(weather),
+        config=SimulationConfig(
+            start_time="2023-01-01T00:00:00", duration=3600, time_res=3600
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+    )
+
+
+def test_resolved_model_exposes_natural_ventilation_openings():
+    """A single-storey dwelling's read-back carries the resolved AFN
+    configuration and one aperture per operable window: the default 4 ft
+    height, the neutral side-ratio fallback, the exact OpenStudio-HPXML
+    ``area * 0.67 * 0.5`` openable area and the centred sill."""
+    nv = read_back()["natural_ventilation"]
+    assert nv is not None, "the base dwelling declares operable windows"
+    assert set(nv) == {
+        "terrain",
+        "open_fraction",
+        "t_base_c",
+        "max_outdoor_humidity_ratio",
+        "max_ach",
+        "openings",
+    }
+    assert nv["terrain"] == "suburban"
+    assert nv["open_fraction"] == pytest.approx(0.20)
+    assert nv["t_base_c"] == pytest.approx(22.778)
+    assert nv["max_outdoor_humidity_ratio"] == pytest.approx(0.0115)
+    assert nv["max_ach"] == pytest.approx(20.0)
+    assert len(nv["openings"]) == 4
+
+    by_azimuth = {opening["azimuth_deg"]: opening for opening in nv["openings"]}
+    assert set(by_azimuth) == {0.0, 90.0, 180.0, 270.0}
+    for opening in nv["openings"]:
+        assert set(opening) == {
+            "azimuth_deg",
+            "openable_area_m2",
+            "height_m",
+            "height_source",
+            "z_bot_m",
+            "side_ratio",
+            "side_ratio_source",
+            "discharge_coefficient",
+        }
+        assert isinstance(opening["azimuth_deg"], float)
+        assert isinstance(opening["openable_area_m2"], float)
+        assert opening["height_m"] == pytest.approx(1.2192)
+        assert opening["height_source"] == "default"
+        assert opening["side_ratio"] == pytest.approx(1.0)
+        assert opening["side_ratio_source"] == "fallback"
+        assert opening["discharge_coefficient"] == pytest.approx(0.6)
+        # The base fixture's 8 ft storey on a 1 ft foundation top centres
+        # every equal-height aperture at 0.3048 + (2.4384 - 1.2192) / 2.
+        assert opening["z_bot_m"] == pytest.approx(0.9144, abs=1e-6)
+
+    assert by_azimuth[0.0]["openable_area_m2"] == pytest.approx(
+        108.0 * 0.09290304 * 0.67 * 0.5
+    )
+    assert by_azimuth[90.0]["openable_area_m2"] == pytest.approx(
+        72.0 * 0.09290304 * 0.67 * 0.5
+    )
+
+
+def test_resolved_model_natural_ventilation_gross_wall_geometry():
+    """The Python mirror carries the exact gross-wall side ratios and keeps
+    declared 4 ft overhang heights distinct from the numerically equal default."""
+    fixture = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+    dwelling = _build_fixture(
+        fixture / "building.xml",
+        fixture / "schedule.csv",
+        fixture / "weather.epw",
+    )
+
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert len(nv["openings"]) == 6
+    expected_ratios = {0.0: 4.0 / 3.0, 90.0: 0.75, 180.0: 4.0 / 3.0, 270.0: 0.75}
+    for opening in nv["openings"]:
+        assert opening["height_m"] == pytest.approx(1.2192)
+        assert opening["height_source"] == "overhang"
+        assert opening["side_ratio_source"] == "gross_wall_area"
+        assert opening["side_ratio"] == pytest.approx(
+            expected_ratios[opening["azimuth_deg"]]
+        )
+
+
+@pytest.mark.parametrize("site_type", ["rural", "urban"])
+def test_resolved_model_natural_ventilation_terrain_label(
+    tmp_path: Path, site_type: str
+) -> None:
+    """Every non-default HPXML site type reaches its matching Python label."""
+    original = Path(HPXML).read_text()
+    assert original.count("<SiteType>suburban</SiteType>") == 1
+    hpxml = tmp_path / f"{site_type}.xml"
+    hpxml.write_text(
+        original.replace(
+            "<SiteType>suburban</SiteType>", f"<SiteType>{site_type}</SiteType>", 1
+        )
+    )
+
+    dwelling = _build_dwelling(str(hpxml), str(HARES_DEFAULTS))
+
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["terrain"] == site_type
+
+
+def test_resolved_model_natural_ventilation_multi_storey_bands():
+    """A two-storey dwelling's read-back reports each window's
+    overhang-derived height and gross-wall side ratio, split across two storey
+    bands whose lower sill is centred in the first storey."""
+    resstock = ROOT / "tests/fixtures/resstock/2025.1"
+    building = resstock / "bldg0000022"
+    dwelling = _build_fixture(
+        building / "home.xml",
+        building / "in.schedules.csv",
+        resstock / "weather/G1500030_2018.csv",
+    )
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert len(nv["openings"]) == 20, "10 windows split across 2 storeys"
+
+    heights_ft = set()
+    for opening in nv["openings"]:
+        assert opening["height_source"] == "overhang"
+        assert opening["side_ratio_source"] == "gross_wall_area"
+        heights_ft.add(round(opening["height_m"] / 0.3048, 3))
+    assert {3.5, 3.1, 3.3} <= heights_ft
+
+    bands: dict[tuple[float, float, float, float], list[float]] = defaultdict(list)
+    for opening in nv["openings"]:
+        key = (
+            opening["azimuth_deg"],
+            opening["height_m"],
+            opening["side_ratio"],
+            opening["openable_area_m2"],
+        )
+        bands[key].append(opening["z_bot_m"])
+    assert bands
+    for (_, height_m, _, _), sills in bands.items():
+        assert len(sills) % 2 == 0, "each window contributes one band per storey"
+        lower = min(sills)
+        upper = max(sills)
+        lower_count = sum(abs(sill - lower) < 1e-9 for sill in sills)
+        upper_count = sum(abs(sill - upper) < 1e-9 for sill in sills)
+        assert lower_count == upper_count
+        assert lower_count + upper_count == len(sills)
+        ceiling_m = (upper - lower) - 0.1524
+        assert lower == pytest.approx((ceiling_m - height_m) / 2.0, abs=1e-9)
+
+
+def test_resolved_model_natural_ventilation_is_none_without_operable_windows(
+    tmp_path: Path,
+) -> None:
+    """A dwelling whose windows declare no operable fraction reports ``None``
+    for its resolved natural ventilation rather than an empty configuration."""
+    hpxml = tmp_path / "closed_windows.xml"
+    hpxml.write_text(
+        Path(HPXML)
+        .read_text()
+        .replace(
+            "<FractionOperable>0.67</FractionOperable>",
+            "<FractionOperable>0.0</FractionOperable>",
+        )
+    )
+    dwelling = _build_dwelling(str(hpxml), str(HARES_DEFAULTS))
+    assert dwelling.resolved_model()["natural_ventilation"] is None

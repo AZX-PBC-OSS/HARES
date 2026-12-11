@@ -56,6 +56,9 @@ uom.workspace = true
 [dev-dependencies]
 tempfile = { workspace = true }
 criterion = { workspace = true }
+# The observer snapshot read-back test constructs `EnvelopeComponentGains`
+# (the type of `SolverCapture::envelope_gains`) directly.
+hares-envelope = { workspace = true }
 frame_golden = { path = "../../tools/frame_golden" }
 # The py_gym allocation measurements read the leaf's profiling-gated
 # module: this dev-dependency turns the feature on for the test targets

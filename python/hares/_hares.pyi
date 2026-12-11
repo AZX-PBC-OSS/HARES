@@ -60,6 +60,12 @@ from ._hares_types import (
     ResolvedLutDict as ResolvedLutDict,
 )
 from ._hares_types import (
+    ResolvedNaturalVentilationDict as ResolvedNaturalVentilationDict,
+)
+from ._hares_types import (
+    ResolvedOpeningDict as ResolvedOpeningDict,
+)
+from ._hares_types import (
     SpeedControlModeName as SpeedControlModeName,
 )
 from ._hares_types import (
@@ -3851,7 +3857,10 @@ class Dwelling:
         ``heating_setpoint``/``cooling_setpoint`` provenance labels),
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
-        or ``None``), ``windows``, ``infiltration``, ``site``, ``clock`` (the run's
+        or ``None``), ``windows``, ``infiltration``, ``natural_ventilation``
+        (the resolved AFN configuration and per-aperture geometry/provenance
+        as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
+        has no operable windows), ``site``, ``clock`` (the run's
         first step's local wall clock, the site offset, the step and the
         simulated step count of the configured horizon) and ``warnings``
         (the assembly's construction-time warnings, one

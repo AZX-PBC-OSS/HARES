@@ -5,11 +5,13 @@
 //! entry). SI units throughout the parameter values.
 
 use chrono::NaiveDateTime;
+use hares_envelope::NaturalVentilationConfig;
 use hares_envelope::boundary_rc::{
     BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin, plan_material_layers,
 };
 use hares_input::hpxml::BoundaryType;
 use hares_input::{SetpointSource, SiteLocation};
+use hares_physics::natural_ventilation::OpeningSpec;
 use hares_types::{EndUse, EquipmentId, HaresError, ResolvedParameter, Warning};
 
 /// The envelope LUT provenance types a [`ResolvedBoundary::lut`] carries, so a
@@ -33,14 +35,19 @@ pub struct ResolvedEnvelope {
 /// The parameters the physics actually uses, per equipment (the built
 /// equipment's own resolved values, the active setpoint sources the
 /// schedule resolution stamped on its spec, and the end use the equipment
-/// declares), the assembled envelope, the resolved site and clock, and the
-/// assembly's construction-time warnings as caller-readable values.
+/// declares), the assembled envelope, the resolved AFN natural-ventilation
+/// openings and their geometry provenance, the resolved site and clock, and
+/// the assembly's construction-time warnings as caller-readable values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
     pub equipment: Vec<ResolvedEquipment>,
     pub boundaries: Vec<ResolvedBoundary>,
     pub windows: Vec<ResolvedWindow>,
     pub infiltration: ResolvedInfiltration,
+    /// The resolved AFN natural-ventilation configuration and per-aperture
+    /// geometry/provenance, or `None` when the dwelling has no operable
+    /// windows.
+    pub natural_ventilation: Option<ResolvedNaturalVentilation>,
     pub site: SiteLocation,
     /// The run's horizon and clock, so a caller can check a table's row
     /// count against the engine.
@@ -211,6 +218,145 @@ pub struct ResolvedInfiltration {
     /// `<ShieldingofHome>`, else the facility type's default; `None` when
     /// the resolution never had what it needs (no method read one).
     pub shielding: Option<hares_physics::infiltration::ShieldingClass>,
+}
+
+/// The resolved natural-ventilation read-back: the AFN configuration the
+/// physics received plus, per aperture, the geometry it was built from and
+/// where that geometry came from. Read through [`ResolvedModel::natural_ventilation`],
+/// which is `None` when the dwelling has no operable windows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedNaturalVentilation {
+    /// Terrain class driving the local wind profile.
+    pub terrain: hares_physics::infiltration::TerrainClass,
+    /// Runtime fraction of each aperture's openable area that is open.
+    pub open_fraction: f64,
+    /// Comfort base temperature, in degrees C.
+    pub t_base_c: f64,
+    /// Maximum outdoor specific humidity [kg/kg] above which flow is suppressed.
+    pub max_outdoor_humidity_ratio: f64,
+    /// Air-change cap [1/h] applied outside the pressure solve.
+    pub max_ach: f64,
+    /// The resolved apertures, one per operable window and storey band.
+    pub openings: Vec<ResolvedOpening>,
+}
+
+/// One resolved AFN aperture: the geometry the pressure solve reads, plus the
+/// provenance of its height and side ratio so a caller can tell a declared
+/// value from a resolved default.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedOpening {
+    /// Azimuth of the outward facade normal, degrees clockwise from North.
+    pub azimuth_deg: f64,
+    /// Full openable area of the aperture [m^2] (sash area before the runtime
+    /// open fraction).
+    pub openable_area_m2: f64,
+    /// Vertical height of the aperture, in metres.
+    pub height_m: f64,
+    /// Where the aperture height came from.
+    pub height_source: WindowHeightSource,
+    /// Elevation of the aperture sill above the zone reference, in metres.
+    pub z_bot_m: f64,
+    /// Facade width over adjacent wall width, used for the pressure
+    /// coefficient.
+    pub side_ratio: f64,
+    /// Where the pressure-coefficient side ratio came from.
+    pub side_ratio_source: SideRatioSource,
+    /// Aperture discharge coefficient.
+    pub discharge_coefficient: f64,
+}
+
+/// Where a resolved aperture's height came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowHeightSource {
+    /// The window's parsed overhang geometry
+    /// (`DistanceToBottomOfWindow - DistanceToTopOfWindow`).
+    Overhang,
+    /// The OpenStudio-HPXML 4 ft default when the window declared no usable
+    /// overhang height.
+    Default,
+}
+
+impl WindowHeightSource {
+    /// The provenance label the Python read-back records.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overhang => "overhang",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Where a resolved aperture's pressure-coefficient side ratio came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideRatioSource {
+    /// The gross exterior conditioned wall-area ratio between the facade and
+    /// its wider orthogonal side.
+    GrossWallArea,
+    /// The neutral `S = 1` fallback when the facade or orthogonal wall
+    /// geometry was unavailable.
+    Fallback,
+}
+
+impl SideRatioSource {
+    /// The provenance label the Python read-back records.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GrossWallArea => "gross_wall_area",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// One assembled aperture: the physics [`OpeningSpec`] the solver builds,
+/// paired with the provenance the solver builder resolved from the dwelling's
+/// window and wall geometry. The read-back reads the numeric geometry from the
+/// assembled [`NaturalVentilationConfig`] and the provenance from here, so
+/// neither surface re-derives it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AssembledOpening {
+    pub spec: OpeningSpec,
+    pub height_source: WindowHeightSource,
+    pub side_ratio_source: SideRatioSource,
+}
+
+/// The natural-ventilation read-back from the assembled config: the scalar
+/// configuration and per-aperture geometry the physics received, paired with
+/// the assembly's provenance. `assembled` is built from the same apertures as
+/// `config.openings` in one pass, so the two are index-aligned.
+pub(crate) fn resolved_natural_ventilation(
+    config: &NaturalVentilationConfig,
+    assembled: &[AssembledOpening],
+) -> ResolvedNaturalVentilation {
+    debug_assert_eq!(
+        config.openings.len(),
+        assembled.len(),
+        "the read-back's provenance must align with the assembled apertures"
+    );
+    let openings = config
+        .openings
+        .iter()
+        .zip(assembled)
+        .map(|(spec, provenance)| ResolvedOpening {
+            azimuth_deg: spec.azimuth_deg,
+            openable_area_m2: spec.openable_area_m2,
+            height_m: spec.height_m,
+            height_source: provenance.height_source,
+            z_bot_m: spec.z_bot_m,
+            side_ratio: spec.side_ratio,
+            side_ratio_source: provenance.side_ratio_source,
+            discharge_coefficient: spec.discharge_coefficient,
+        })
+        .collect();
+    ResolvedNaturalVentilation {
+        terrain: config.terrain,
+        open_fraction: config.open_fraction,
+        t_base_c: config.t_base_c,
+        max_outdoor_humidity_ratio: config.max_outdoor_humidity_ratio,
+        max_ach: config.max_ach,
+        openings,
+    }
 }
 
 /// The AIM-2 model's evaluated defaults, recorded as the solver built them:

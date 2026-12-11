@@ -74,7 +74,8 @@ pub use rand_chacha::ChaCha8Rng;
 pub use replay::{RecordedBuild, Replay};
 pub use resolved::{
     RValueSource, ResolvedBoundary, ResolvedClock, ResolvedEnvelope, ResolvedEquipment,
-    ResolvedInfiltration, ResolvedLayer, ResolvedModel, ResolvedWindow,
+    ResolvedInfiltration, ResolvedLayer, ResolvedModel, ResolvedNaturalVentilation,
+    ResolvedOpening, ResolvedWindow, SideRatioSource, WindowHeightSource,
 };
 pub use result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,

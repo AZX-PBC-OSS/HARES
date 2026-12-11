@@ -658,6 +658,40 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-11: natural ventilation is solved as a single-zone per-facade
+  AirflowNetwork instead of the legacy scalar wind-and-stack estimate.
+  Each operable window becomes an aperture with a Swami & Chandra (1988)
+  surface-averaged wind-pressure coefficient keyed on the facade's gross
+  side ratio, an EnergyPlus `SimpleOpening` buoyancy-plus-wind exchange
+  solved to a 1e-12 kg/s mass balance, and a Warren & Parkins (1985)
+  10 m-reference single-sided floor combined by `max`. The open area is
+  `window_area * fraction_operable * 0.5 * 0.2` (the double-applied 0.67
+  is gone) and the aperture height is the parsed overhang distance or the
+  OpenStudio-HPXML 4 ft default. Ten manifests are re-captured: the nine
+  default ones (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_hourly`,
+  `resstock_2025_fleet`, `weather_wrap_900s`) and the DST manifest
+  `full_year_900s_dst`. The cooling-season movements are large (the
+  consumer shape's `envelope_loads_kwh.hvac_cooling_kwh` 5067.17 to
+  3956.02 kWh and its `ventilation_kwh` -191.22 to -1827.35 kWh; the DST
+  full year's cooling 538.83 to 547.02 kWh) and the mild-winter movements
+  are small: the weather wrap's `hvac_heating_kwh` moves 336.88 to 336.98
+  kWh over the two of its 384 steps whose zone is above the 22.778 C
+  comfort base at the step's start, and the same-offset fleet's middle home
+  (the `G0600650` weather) moves its cooling 34.10 to 33.86 kWh over 37 of
+  its 576 steps.
+  `leap_year_february_900s` and `month_boundary_billing_3600s` compare
+  bitwise identical because neither run's zone crosses the comfort base.
+  The `observe`-only natural-ventilation diagnostics are replaced: the
+  wind-direction coefficient (`Natural Ventilation Cw (-)`) and wind angle
+  (`Natural Ventilation Wind Angle (deg)`) give way to the AFN exchange
+  flow, the single-sided floor, the floor-active flag, the zone pressure,
+  the mass residual and the iteration count, and the resolved apertures
+  and their provenance are readable from `Dwelling.resolved_model()` under
+  `natural_ventilation`. See `docs/PHYSICS_DECISIONS.md` and
+  `docs/thermal-envelope-solver.md`.
+
 - `<WaterFixture>/<LowFlow>` and `<HotWaterDistribution>` are now read
   from their standard `<Systems>/<WaterHeating>` parent (direct
   `<WaterHeating>` stays as a fallback), so a low-flow fixture and a

@@ -24,7 +24,8 @@ hares-envelope/src/
 └── longwave_radiation.rs  4-component EnergyPlus exterior LWR, interior linearized LWR
 
 hares-physics/src/
-├── infiltration.rs      ASHRAE wind-stack, ELA, ACH, natural ventilation
+├── infiltration.rs      ASHRAE wind-stack, ELA, ACH
+├── natural_ventilation.rs EnergyPlus AFN aperture flow and zone mass balance
 ├── solar.rs             EnergyPlus glazing curves, IAM modifier
 ├── film_coefficients.rs TARP interior + DOE-2 exterior convection
 ├── air_properties.rs    Moist air density (kg_da/m³), psychrometrics
@@ -368,10 +369,18 @@ These feed `EnvelopeComponentGains` but are summed for the u vector.
 | ELA | Q = ela · √(stack·\|ΔT\| + wind·v²) | Per ASHRAE 62.2; API takes ela in m² (SI) |
 | ACH | Q = ach · volume / 3600 | Simplest; 0.3–0.7 typical |
 
-**Natural ventilation** (operable windows):
-- Gating: suppressed if w_out ≥ max_humidity, T_zone ≤ T_out, T_zone ≤ T_base,
-  or open_area ≤ 0
-- `Q_nat = area_cm² · √(stack·|ΔT| + wind·v²)`, capped at 20 ACH
+**Natural ventilation** (operable windows, EnergyPlus AirflowNetwork):
+- Per-facade, per-storey apertures built from the parsed window and wall
+  geometry; each integrates its vertical buoyancy and wind pressure
+  (`SimpleOpening`) and the zone reference pressure balances their mass
+  flows (see `docs/PHYSICS_DECISIONS.md`, "Natural ventilation is the
+  EnergyPlus AirflowNetwork single-zone model")
+- Gating: suppressed if w_out ≥ max_outdoor_humidity_ratio, T_zone ≤ T_out,
+  or T_zone ≤ t_base_c; otherwise scaled by
+  `adj = (T_zone − t_base)/(T_zone − T_out)` clamped to [0, 1] and capped
+  at 20 ACH
+- The Warren & Parkins (1985) single-sided floor applies when every active
+  aperture lies on one facade, or on opposite facades under parallel wind
 
 **Combination with mechanical ventilation**:
 - Balanced (ERV/HRV): `q_sens = (q_inf + q_nat) + q_forced·(1 − SRE)`

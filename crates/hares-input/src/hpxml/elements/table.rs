@@ -841,12 +841,28 @@ pub static DISTANCE_TO_BOTTOM_OF_INSULATION: HpxmlElement = HpxmlElement {
     description: "the <DistanceToBottomOfInsulation> element the parser reads under its parent",
 };
 
+/// the window bottom sill's distance below the overhang
+pub static DISTANCE_TO_BOTTOM_OF_WINDOW: HpxmlElement = HpxmlElement {
+    name: "DistanceToBottomOfWindow",
+    context: "BuildingDetails/Enclosure/Windows/Window/Overhangs/DistanceToBottomOfWindow",
+    unit: None,
+    description: "the window bottom sill's distance below the overhang",
+};
+
 /// the `<DistanceToTopOfInsulation>` element the parser reads under its parent
 pub static DISTANCE_TO_TOP_OF_INSULATION: HpxmlElement = HpxmlElement {
     name: "DistanceToTopOfInsulation",
     context: "BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Insulation/Layer/DistanceToTopOfInsulation",
     unit: None,
     description: "the <DistanceToTopOfInsulation> element the parser reads under its parent",
+};
+
+/// the window top head's distance below the overhang
+pub static DISTANCE_TO_TOP_OF_WINDOW: HpxmlElement = HpxmlElement {
+    name: "DistanceToTopOfWindow",
+    context: "BuildingDetails/Enclosure/Windows/Window/Overhangs/DistanceToTopOfWindow",
+    unit: None,
+    description: "the window top head's distance below the overhang",
 };
 
 /// the `<Door>` element the parser reads under its parent
@@ -2102,6 +2118,14 @@ pub static NUMBEROF_RESIDENTS: HpxmlElement = HpxmlElement {
     description: "the <NumberofResidents> element the parser reads under its parent",
 };
 
+/// a window's exterior overhang: its depth and the window it shades
+pub static OVERHANGS: HpxmlElement = HpxmlElement {
+    name: "Overhangs",
+    context: "BuildingDetails/Enclosure/Windows/Window/Overhangs",
+    unit: None,
+    description: "a window's exterior overhang: its depth and the window it shades",
+};
+
 /// the `<PartitionWallMass>` element the parser reads under its parent
 pub static PARTITION_WALL_MASS: HpxmlElement = HpxmlElement {
     name: "PartitionWallMass",
@@ -3312,7 +3336,9 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DEPTH_BELOW_GRADE,
     &DISHWASHER,
     &DISTANCE_TO_BOTTOM_OF_INSULATION,
+    &DISTANCE_TO_BOTTOM_OF_WINDOW,
     &DISTANCE_TO_TOP_OF_INSULATION,
+    &DISTANCE_TO_TOP_OF_WINDOW,
     &DOOR,
     &DOORS,
     &DUCT_INSULATION_R_VALUE,
@@ -3469,6 +3495,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &NUMBEROF_CONDITIONED_FLOORS,
     &NUMBEROF_CONDITIONED_FLOORS_ABOVE_GRADE,
     &NUMBEROF_RESIDENTS,
+    &OVERHANGS,
     &PARTITION_WALL_MASS,
     &PERFORMANCE_ADJUSTMENT,
     &PERIMETER,

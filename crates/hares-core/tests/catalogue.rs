@@ -27,12 +27,14 @@ use rand::SeedableRng;
 use serde_json::Value;
 
 /// The observe-gated dwelling columns, tagged in the pins and filtered on
-/// both sides by the active feature set. (The `Q_Stack`, `Q_Wind` and `Cd`
-/// natural-ventilation diagnostics were ghost writes into columns the
-/// index never carried; the writes are deleted, not declared.)
+/// both sides by the active feature set.
 const OBSERVE_ONLY_COLUMNS: &[&str] = &[
-    "Natural Ventilation Cw (-)",
-    "Natural Ventilation Wind Angle (deg)",
+    "Natural Ventilation AFN Flow (m3/s)",
+    "Natural Ventilation Single-Sided Floor (m3/s)",
+    "Natural Ventilation Floor Active (bool)",
+    "Natural Ventilation Zone Pressure (Pa)",
+    "Natural Ventilation Mass Residual (kg/s)",
+    "Natural Ventilation Iterations (count)",
 ];
 
 fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentSpec {
@@ -288,6 +290,141 @@ fn catalogue_queryable_before_run() {
     assert_eq!(
         recorded, catalogue_names,
         "the recorded schema's columns must equal the catalogue's variables at the run's verbosity"
+    );
+}
+
+/// The observe-only AFN diagnostics carry the production solver's values
+/// through the recording layer on active natural-ventilation steps, and stay
+/// zero when the comfort gate is closed.
+#[cfg(feature = "observe")]
+#[test]
+fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
+    use arrow::array::{Array, Float64Array};
+
+    let fixture = std::path::Path::new("../../tests/fixtures/parity/cz4a_ashp_hpwh");
+    let defaults = std::path::Path::new("../../python/hares/defaults")
+        .canonicalize()
+        .expect("the repo defaults directory exists");
+
+    let run_window = |start_rfc3339: &str, days: i64| {
+        let mut dwelling = Dwelling::from_hpxml_with_reports(
+            hares_core::HpxmlInputs {
+                hpxml_path: &fixture.join("building.xml"),
+                schedule_path: &fixture.join("schedule.csv"),
+                weather_path: &fixture.join("weather.epw"),
+            },
+            chrono::DateTime::parse_from_rfc3339(start_rfc3339)
+                .expect("the fixture start time parses"),
+            chrono::Duration::minutes(15),
+            chrono::Duration::days(days),
+            None,
+            vec![hares_input::ReportSpec {
+                name: "frame".to_string(),
+                selection: hares_input::Selection::Verbosity(6),
+                frequency: hares_input::Frequency::default(),
+                destination: hares_input::Destination::Memory,
+            }],
+            defaults.clone(),
+        )
+        .expect("the fixture dwelling builds");
+        dwelling.simulate().expect("the fixture run completes");
+        let batches = dwelling.flushed_batches();
+        assert!(!batches.is_empty(), "the run recorded a frame");
+        let column = |name: &str| -> Vec<f64> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let values = batch
+                        .column_by_name(name)
+                        .unwrap_or_else(|| panic!("the frame carries '{name}'"))
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .expect("the diagnostic is a Float64 column")
+                        .clone();
+                    (0..values.len())
+                        .map(|row| {
+                            assert!(values.is_valid(row), "'{name}' row {row} is null");
+                            values.value(row)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        (
+            column("Natural Ventilation Heat Gain - Indoor (W)"),
+            column("Natural Ventilation AFN Flow (m3/s)"),
+            column("Natural Ventilation Single-Sided Floor (m3/s)"),
+            column("Natural Ventilation Floor Active (bool)"),
+            column("Natural Ventilation Zone Pressure (Pa)"),
+            column("Natural Ventilation Mass Residual (kg/s)"),
+            column("Natural Ventilation Iterations (count)"),
+        )
+    };
+
+    // Warm/shoulder period: natural ventilation opens and records both
+    // sensible cooling gain and non-zero AFN solver diagnostics, while
+    // closed-gate steps stay at zero across all six AFN diagnostics.
+    let (nv_gain_w, afn, floor, floor_active, pressure, residual, iterations) =
+        run_window("2023-06-15T00:00:00-07:00", 4);
+    assert!(
+        nv_gain_w
+            .iter()
+            .zip(&afn)
+            .any(|(&gain, &flow)| gain < 0.0 && flow > 0.0),
+        "the warm-period fixture must record steps with both active natural ventilation cooling and positive AFN flow"
+    );
+    assert!(
+        nv_gain_w.contains(&0.0),
+        "the warm-period fixture must include closed-gate steps"
+    );
+    for step in 0..afn.len() {
+        assert!(floor[step].is_finite() && floor[step] >= 0.0);
+        assert!(floor_active[step] == 0.0 || floor_active[step] == 1.0);
+        assert!(pressure[step].is_finite());
+        assert!(residual[step].is_finite());
+        assert!(iterations[step] >= 0.0);
+        if nv_gain_w[step] == 0.0 {
+            assert_eq!(afn[step], 0.0);
+            assert_eq!(floor[step], 0.0);
+            assert_eq!(floor_active[step], 0.0);
+            assert_eq!(pressure[step], 0.0);
+            assert_eq!(residual[step], 0.0);
+            assert_eq!(iterations[step], 0.0);
+        } else if afn[step] > 0.0 {
+            assert!(iterations[step] > 0.0);
+            let expected = if floor[step] > afn[step] { 1.0 } else { 0.0 };
+            assert_eq!(floor_active[step], expected);
+        }
+    }
+
+    // Winter period: verify closed-gate steps report strictly zero across all
+    // six AFN diagnostics instead of solving the pressure balance when the
+    // comfort gate is closed.
+    let (
+        winter_gain_w,
+        winter_afn,
+        winter_floor,
+        winter_floor_active,
+        winter_pressure,
+        winter_residual,
+        winter_iterations,
+    ) = run_window("2023-12-30T00:00:00-07:00", 2);
+    let mut winter_closed_steps = 0usize;
+    for step in 0..winter_afn.len() {
+        if winter_gain_w[step] == 0.0 {
+            winter_closed_steps += 1;
+            assert_eq!(winter_afn[step], 0.0);
+            assert_eq!(winter_floor[step], 0.0);
+            assert_eq!(winter_floor_active[step], 0.0);
+            assert_eq!(winter_pressure[step], 0.0);
+            assert_eq!(winter_residual[step], 0.0);
+            assert_eq!(winter_iterations[step], 0.0);
+        }
+    }
+    assert!(
+        winter_closed_steps > winter_afn.len() / 2,
+        "most winter steps must have a closed comfort gate ({winter_closed_steps}/{})",
+        winter_afn.len()
     );
 }
 
