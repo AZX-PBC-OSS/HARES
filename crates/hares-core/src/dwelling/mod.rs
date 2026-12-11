@@ -14839,6 +14839,10 @@ occupancy = 0.0
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         };
         hares_input::hpxml::build_typed_spec(
             "PV".to_string(),

@@ -152,6 +152,10 @@ pub(super) fn resolve_pv(
             sam_lut_path: None,
             soiling: None,
             shading: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
+            export_limit_w: None,
             arrays: None,
             der_1547: None,
         };

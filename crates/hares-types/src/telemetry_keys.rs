@@ -568,6 +568,21 @@ pub const SOILING_RATIO: &str = "soiling_ratio";
 /// scope: internal
 pub const SHADING_FACTOR: &str = "shading_factor";
 
+/// Aggregate post-IAM front plane-of-array irradiance over the pre-IAM shaded
+/// front plane-of-array irradiance, declared and emitted only when an array
+/// has an active incidence-angle modifier. 1.0 when the denominator is zero.
+///
+/// scope: internal
+pub const IAM_FACTOR: &str = "iam_factor";
+
+/// Capacity-weighted effective rear plane-of-array irradiance [W/m2] after
+/// rear shading, incidence-angle modifier and rear obstruction, before the
+/// bifaciality factor. Declared and emitted only when an array has an active
+/// bifacial model.
+///
+/// scope: internal
+pub const REAR_IRRADIANCE_W_M2: &str = "rear_irradiance_w_m2";
+
 /// PV LUT interpolation method: 0.0 = multilinear, 1.0 = nearest-neighbor.
 ///
 /// scope: internal
@@ -1295,6 +1310,8 @@ mod tests {
             INVERTER_CLIPPING_KW,
             SOILING_RATIO,
             SHADING_FACTOR,
+            IAM_FACTOR,
+            REAR_IRRADIANCE_W_M2,
             PV_LUT_INTERP_METHOD,
             PV_LUT_NN_FALLBACK_COUNT,
             Q_SOURCE,
@@ -1559,6 +1576,8 @@ mod tests {
             INVERTER_CLIPPING_KW,
             SOILING_RATIO,
             SHADING_FACTOR,
+            IAM_FACTOR,
+            REAR_IRRADIANCE_W_M2,
             PV_LUT_INTERP_METHOD,
             PV_LUT_NN_FALLBACK_COUNT,
             Q_SOURCE,

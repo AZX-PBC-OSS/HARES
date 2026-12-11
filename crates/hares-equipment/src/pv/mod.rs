@@ -12,16 +12,25 @@
 //! negated on the port (generation subtracts from the load accumulator).
 
 mod array_config;
+pub mod bifacial;
 pub mod config;
+pub mod iam;
+pub mod inverter;
 mod lut;
 pub mod shading;
 pub mod soiling;
 
 pub use array_config::{ArrayType, ModuleType, PvArray, PvArraySpec, surface_id_for_orientation};
+pub use bifacial::{
+    GroundViewFactorInputs, GroundViewFactorModel, OppositeSurfaceInputs, OppositeSurfaceModel,
+    PvBifacialConfig, ResolvedBifacial,
+};
 pub use config::{
     PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH, PV_DC_AC_RATIO_WARN_LOW,
     PvConfig, PvOrientation,
 };
+pub use iam::{PvIamConfig, ResolvedIam};
+pub use inverter::{PvInverterModelConfig, ResolvedInverterModel};
 use lut::{InterpolationMethod, PvLut};
 pub use shading::{PvShadingConfig, ResolvedShading, ShadingFactors, tilted_sky_view_ratio};
 
@@ -719,6 +728,8 @@ impl PV {
                     sam_lut_path: c.sam_lut_path.clone(),
                     attached_boundary_id: c.attached_boundary_id,
                     shading: None,
+                    iam: None,
+                    bifacial: None,
                 }];
                 &single_array[..]
             }
@@ -1940,6 +1951,10 @@ mod tests {
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         }
     }
 
@@ -2911,6 +2926,8 @@ mod tests {
                         sam_lut_path: None,
                         attached_boundary_id: None,
                         shading: None,
+                        iam: None,
+                        bifacial: None,
                     },
                     PvArraySpec {
                         capacity_w: 2000.0,
@@ -2922,6 +2939,8 @@ mod tests {
                         sam_lut_path: None,
                         attached_boundary_id: None,
                         shading: None,
+                        iam: None,
+                        bifacial: None,
                     },
                 ]),
                 ..base_pv_typed_config()
@@ -2987,6 +3006,8 @@ mod tests {
                     sam_lut_path: None,
                     attached_boundary_id: None,
                     shading: None,
+                    iam: None,
+                    bifacial: None,
                 }]),
                 ..base_pv_typed_config()
             },
@@ -3198,6 +3219,10 @@ mod tests {
                 shading: None,
                 arrays: None,
                 der_1547: None,
+                export_limit_w: None,
+                iam: None,
+                inverter_model: None,
+                bifacial: None,
             },
         )
         .unwrap();
@@ -4109,6 +4134,8 @@ mod tests {
             sam_lut_path: None,
             attached_boundary_id: None,
             shading: None,
+            iam: None,
+            bifacial: None,
         }
     }
 
@@ -6959,6 +6986,8 @@ mod tests {
             sam_lut_path: None,
             attached_boundary_id: None,
             shading,
+            iam: None,
+            bifacial: None,
         };
         let build = |array0: Option<PvShadingConfig>,
                      array1: Option<PvShadingConfig>,

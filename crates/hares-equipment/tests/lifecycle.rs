@@ -1167,6 +1167,10 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 shading: None,
                 arrays: None,
                 der_1547: None,
+                export_limit_w: None,
+                iam: None,
+                inverter_model: None,
+                bifacial: None,
             },
         ),
         "EV" | "Electric Vehicle" => typed_alias_config(

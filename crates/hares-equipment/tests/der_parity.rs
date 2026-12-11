@@ -404,6 +404,10 @@ fn pv_cell_temperature_noct_model() {
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         },
     )
     .unwrap();
@@ -522,6 +526,10 @@ fn pv_peak_generation_in_good_conditions() {
             shading: None,
             arrays: None,
             der_1547: None,
+            export_limit_w: None,
+            iam: None,
+            inverter_model: None,
+            bifacial: None,
         },
     )
     .unwrap();
@@ -630,6 +638,10 @@ fn pv_power_temperature_derating() {
                 shading: None,
                 arrays: None,
                 der_1547: None,
+                export_limit_w: None,
+                iam: None,
+                inverter_model: None,
+                bifacial: None,
             },
         )
         .unwrap();
