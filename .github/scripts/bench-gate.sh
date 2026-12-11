@@ -370,12 +370,13 @@ cmd_build_binaries() {
         fi
     done
 
-    # On x86_64, stabilize loop and branch alignment symmetrically across both
-    # base and head binaries so unrelated code-size shifts do not move tight
-    # microbenchmark loops across 32-byte DSB / JCC-erratum boundaries.
+    # On x86_64, stabilize function, loop, and branch alignment to 64-byte
+    # cache/op-cache lines symmetrically across both base and head binaries so
+    # unrelated code-size shifts do not move tight microbenchmark loops across
+    # 64-byte L1I/op-cache or 32-byte DSB/JCC-erratum boundaries.
     local bench_rustflags="${RUSTFLAGS:-}"
     if [ "$(uname -m)" = "x86_64" ]; then
-        bench_rustflags="${bench_rustflags:+$bench_rustflags }-C llvm-args=--align-loops=32 -C llvm-args=--x86-align-branch-boundary=32 -C llvm-args=--x86-align-branch=fused+jcc+jmp"
+        bench_rustflags="${bench_rustflags:+$bench_rustflags }-C llvm-args=--align-all-functions=6 -C llvm-args=--align-loops=64 -C llvm-args=--x86-align-branch-boundary=32 -C llvm-args=--x86-align-branch=fused+jcc+jmp"
     fi
 
     # Fast path: one parallel workspace build. cargo benches every target
