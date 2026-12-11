@@ -88,6 +88,9 @@ fn base_battery_config() -> BatteryConfig {
         initial_cell_temp_c: None,
         import_limit_w: None,
         export_limit_w: None,
+        dc_pv: None,
+        inverter_ac_limit_w: None,
+        dc_dc_efficiency: None,
         heater_power_w: None,
         heater_threshold_c: None,
         min_discharge_temp_c: None,
@@ -787,4 +790,1594 @@ fn battery_init_applies_bare_and_object_control_payloads() {
         err.to_string().contains("grid_export_rule"),
         "the error must name grid_export_rule, got: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// DC-coupled hybrid battery
+// ---------------------------------------------------------------------------
+
+use hares_equipment::DcPvConfig;
+use hares_types::SurfaceIrradiance;
+
+fn dc_pv_config() -> DcPvConfig {
+    DcPvConfig {
+        capacity_w: 5000.0,
+        tilt_deg: Some(30.0),
+        azimuth_deg: Some(180.0),
+        attached_boundary_id: None,
+        module_type: None,
+        noct_c: None,
+        array_type: None,
+        system_losses_fraction: None,
+        surface_resolution_deg: Some(5.0),
+        sam_lut_path: None,
+        soiling: None,
+        shading: None,
+        iam: None,
+        bifacial: None,
+        arrays: None,
+    }
+}
+
+fn hybrid_config(dc_pv: DcPvConfig, grid_forming: Option<bool>) -> EquipmentConfig {
+    EquipmentConfig::from_typed(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5000.0),
+            grid_forming,
+            ..base_battery_config()
+        },
+    )
+    .unwrap()
+}
+
+/// A daytime environment with the hybrid config's irradiance surfaces
+/// registered. `outage` de-energizes the utility; `island_bus_pu` optionally
+/// energizes the island bus.
+fn hybrid_env(
+    dc_pv: &DcPvConfig,
+    direct_w_m2: f64,
+    outage: bool,
+    island_bus_pu: Option<f64>,
+) -> EnvironmentState {
+    let mut env = base_env();
+    let orientations = dc_pv
+        .as_harvest_spec()
+        .irradiance_orientations("Battery")
+        .expect("orientations");
+    env.weather.solar_irradiance = orientations
+        .iter()
+        .map(|o| SurfaceIrradiance {
+            surface_id: o.surface_id,
+            direct_w_m2,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        })
+        .collect();
+    env.weather.dni_w_m2 = direct_w_m2;
+    env.weather.solar_altitude_deg = 45.0;
+    env.weather.solar_azimuth_deg = 180.0;
+    if outage {
+        env.grid.voltage_pu = 0.0;
+        env.grid.island_bus_voltage_pu = island_bus_pu;
+    }
+    env
+}
+
+fn make_hybrid(dc_pv: DcPvConfig, grid_forming: Option<bool>, env: &EnvironmentState) -> Battery {
+    let config = hybrid_config(dc_pv, grid_forming);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, env).expect("hybrid init");
+    bat
+}
+
+fn make_hybrid_with_config(config: BatteryConfig, env: &EnvironmentState) -> Battery {
+    let equipment =
+        EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), config)
+            .expect("hybrid config");
+    let mut bat = Battery::new(equipment.clone());
+    bat.init(&equipment, env).expect("hybrid init");
+    bat
+}
+
+#[test]
+fn hybrid_charges_from_dc_solar_and_reports_the_dc_bus() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let soc_before = bat.telemetry().get("soc").expect("soc");
+
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid step");
+
+    let soc_after = bat.telemetry().get("soc").expect("soc");
+    assert!(
+        soc_after > soc_before,
+        "DC solar must charge the pack: {soc_before:.4} -> {soc_after:.4}"
+    );
+    let dc_kw = bat.telemetry().get("dc_power_kw").expect("dc_power_kw");
+    assert!(dc_kw > 0.0, "the DC harvest is published: {dc_kw}");
+    let pv_to_batt = bat
+        .telemetry()
+        .get("pv_to_battery_dc_kw")
+        .expect("pv_to_battery_dc_kw");
+    assert!(pv_to_batt > 0.0, "PV routed to the pack: {pv_to_batt}");
+    // No load and no export allowance exceeded: the inverter injects nothing.
+    assert!(
+        ports.electrical.net_active_w().abs() < 1e-6,
+        "an unloaded self-consuming hybrid with headroom exchanges nothing with the bus"
+    );
+}
+
+#[test]
+fn hybrid_serves_load_from_pv_without_grid_exchange() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 3_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("load");
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid step");
+    // PV covers the 3 kW load: the battery's own contribution is -3 kW.
+    let contribution = bat.telemetry().get("active_power_kw").expect("active");
+    assert!(
+        (contribution + 3_000.0).abs() < 1.0,
+        "PV serves the load through the inverter: {contribution} W"
+    );
+}
+
+#[test]
+fn hybrid_grid_following_ceases_ac_and_dc_on_an_energized_island() {
+    // IEEE 1547-2018 8.1.1: a grid-following hybrid ceases even when another
+    // source energizes the island bus.
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, true, Some(1.0));
+    let mut bat = make_hybrid(dc_pv, Some(false), &env);
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid step");
+
+    assert_eq!(
+        ports.electrical.net_active_w(),
+        0.0,
+        "anti-islanding ceases AC"
+    );
+    assert_eq!(ports.electrical.reactive_power_var, 0.0);
+    assert_eq!(
+        bat.telemetry().get("dc_power_kw").expect("dc"),
+        0.0,
+        "no DC extraction"
+    );
+    assert!(
+        bat.telemetry().get("curtailment_kw").expect("curtailment") > 0.0,
+        "the available harvest is booked to curtailment"
+    );
+}
+
+#[test]
+fn hybrid_dead_bus_holds_zero_ac_dc_and_standby() {
+    let dc_pv = dc_pv_config();
+    // Utility out, no island source: the bus is dead.
+    let env = hybrid_env(&dc_pv, 800.0, true, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid step");
+
+    assert_eq!(ports.electrical.net_active_w(), 0.0);
+    assert_eq!(ports.electrical.reactive_power_var, 0.0);
+    assert_eq!(bat.telemetry().get("dc_power_kw").expect("dc"), 0.0);
+    assert_eq!(
+        bat.telemetry().get("standby_power_w").expect("standby"),
+        0.0
+    );
+    assert_eq!(bat.telemetry().get("heater_power_w").expect("heater"), 0.0);
+}
+
+#[test]
+fn hybrid_islanded_serves_load_without_exporting() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 400.0, true, Some(1.0));
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 4_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("load");
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid step");
+
+    assert_eq!(
+        bat.telemetry().get("pv_to_grid_kw").expect("pv_to_grid"),
+        0.0
+    );
+    assert_eq!(
+        bat.telemetry()
+            .get("battery_to_grid_kw")
+            .expect("batt_to_grid"),
+        0.0
+    );
+    // PV plus pack discharge serve the load, nothing exports.
+    assert!(
+        bat.telemetry().get("active_power_kw").expect("active") < 0.0,
+        "the islanded hybrid injects to serve the load"
+    );
+}
+
+#[test]
+fn ac_only_battery_keeps_the_base_descriptor_and_reinit_unregisters_hybrid_keys() {
+    use hares_equipment::Equipment;
+
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let config = hybrid_config(dc_pv, None);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("hybrid init");
+    let hybrid_fields = bat.descriptor().telemetry_fields.len();
+    assert!(
+        hybrid_fields > 29,
+        "a hybrid declares the DC-bus channels: {hybrid_fields}"
+    );
+    assert_eq!(
+        bat.telemetry().len(),
+        hybrid_fields,
+        "descriptor and telemetry agree"
+    );
+    assert!(
+        bat.descriptor()
+            .telemetry_fields
+            .iter()
+            .any(|f| f.name == "dc_power_kw")
+    );
+
+    // Re-init as AC-coupled: the descriptor returns to the base 29 fields and
+    // every hybrid channel is unregistered, leaving no NaN tombstone.
+    let ac_config = battery_config();
+    bat.init(&ac_config, &base_env()).expect("AC re-init");
+    assert_eq!(bat.descriptor().telemetry_fields.len(), 29);
+    assert_eq!(bat.telemetry().len(), 29);
+    for key in ["dc_power_kw", "pv_to_battery_dc_kw", "iam_factor"] {
+        assert!(
+            bat.telemetry().get(key).is_none(),
+            "{key} must be unregistered on an AC re-init"
+        );
+    }
+    assert!(
+        !bat.descriptor()
+            .telemetry_fields
+            .iter()
+            .any(|f| f.name == "dc_power_kw"),
+        "the AC descriptor drops the hybrid declarations"
+    );
+}
+
+#[test]
+fn hybrid_checkpoint_v4_is_refused_and_v5_round_trips() {
+    use hares_equipment::Equipment;
+
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+
+    // Move SOC and soiling away from their initial values.
+    let mut ports = PortSlots::default();
+    for _ in 0..20 {
+        bat.step(&env, Duration::from_secs(900), &mut ports)
+            .expect("step");
+    }
+    let saved = bat.save_state().expect("save");
+    let soc_saved = bat.telemetry().get("soc").expect("soc");
+
+    // A v4 blob is refused, not migrated.
+    let mut v4 = saved.clone();
+    v4[..4].copy_from_slice(&4u32.to_le_bytes());
+    let err = bat.load_state(&v4).expect_err("a v4 blob is refused");
+    assert!(err.to_string().contains("blob=4"), "{err}");
+
+    // Step further, then restore and confirm bit-identical state.
+    for _ in 0..10 {
+        bat.step(&env, Duration::from_secs(900), &mut ports)
+            .expect("step");
+    }
+    bat.load_state(&saved).expect("v5 restore");
+    assert_eq!(bat.telemetry().get("soc").expect("soc"), soc_saved);
+
+    // The next step after restore is deterministic against the saved state.
+    let mut a = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut a)
+        .expect("step");
+    let soc_a = bat.telemetry().get("soc").expect("soc");
+    bat.load_state(&saved).expect("v5 restore again");
+    let mut b = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut b)
+        .expect("step");
+    assert_eq!(bat.telemetry().get("soc").expect("soc"), soc_a);
+    assert_eq!(a.electrical.net_active_w(), b.electrical.net_active_w());
+}
+
+#[test]
+fn hybrid_prepared_harvest_is_cleared_by_load_state() {
+    use hares_equipment::Equipment;
+
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let saved = bat.save_state().expect("save");
+
+    // Prepare a harvest, then restore: the ephemeral scratch must be cleared,
+    // so the next step re-harvests rather than replaying it.
+    bat.prepare_site_pv(&env, Duration::from_secs(900))
+        .expect("prepare");
+    bat.load_state(&saved).expect("restore");
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+    let soc = bat.telemetry().get("soc").expect("soc");
+    assert!(soc > 0.5, "the re-harvest still charges: {soc}");
+}
+
+#[test]
+fn hybrid_power_attribution_balances_against_net_consumption() {
+    use hares_equipment::Equipment;
+
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 1_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("load");
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    let attr = bat.power_attribution().expect("hybrid attribution");
+    let net = bat
+        .core_output()
+        .flows
+        .electric_w
+        .expect("electric")
+        .net_consumption_w();
+    assert!(
+        (attr.primary_ac_w - attr.dc_pv_ac_generation_w - net).abs() < 1e-9,
+        "primary - dc_pv_ac must equal net consumption: {} - {} vs {net}",
+        attr.primary_ac_w,
+        attr.dc_pv_ac_generation_w
+    );
+}
+
+#[test]
+fn hybrid_optical_telemetry_is_conditional() {
+    use hares_equipment::Equipment;
+    use hares_equipment::{PvBifacialConfig, PvIamConfig};
+
+    // IAM only: `iam_factor` is declared, the rear channel is not.
+    let mut dc_pv = dc_pv_config();
+    dc_pv.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let config = hybrid_config(dc_pv, None);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    assert!(
+        bat.descriptor()
+            .telemetry_fields
+            .iter()
+            .any(|f| f.name == "iam_factor"),
+        "an active IAM declares iam_factor"
+    );
+    assert!(
+        !bat.descriptor()
+            .telemetry_fields
+            .iter()
+            .any(|f| f.name == "rear_irradiance_w_m2"),
+        "a monofacial array declares no rear channel"
+    );
+    assert_eq!(
+        bat.telemetry().len(),
+        bat.descriptor().telemetry_fields.len()
+    );
+
+    // IAM + bifacial: both conditional channels are declared.
+    let mut dc_pv = dc_pv_config();
+    dc_pv.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+    dc_pv.bifacial = Some(PvBifacialConfig::OppositeSurface {
+        bifaciality_factor: 0.8,
+        rear_obstruction_factor: 1.0,
+    });
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let config = hybrid_config(dc_pv, None);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    for key in ["iam_factor", "rear_irradiance_w_m2"] {
+        assert!(
+            bat.descriptor()
+                .telemetry_fields
+                .iter()
+                .any(|f| f.name == key),
+            "an active optical model declares {key}"
+        );
+    }
+    assert_eq!(
+        bat.telemetry().len(),
+        bat.descriptor().telemetry_fields.len()
+    );
+    // The battery's own cell temperature channel is preserved, never aliased
+    // to the PV module temperature.
+    assert!(
+        bat.descriptor()
+            .telemetry_fields
+            .iter()
+            .any(|f| f.name == "cell_temp_c")
+    );
+
+    let plain = hybrid_config(dc_pv_config(), None);
+    bat.init(&plain, &env).expect("re-init without optics");
+    for key in ["iam_factor", "rear_irradiance_w_m2"] {
+        assert!(
+            !bat.descriptor()
+                .telemetry_fields
+                .iter()
+                .any(|f| f.name == key),
+            "re-init without optics drops {key}"
+        );
+        assert!(
+            bat.telemetry().get(key).is_none(),
+            "re-init without optics unregisters {key} without a tombstone"
+        );
+    }
+    assert_eq!(
+        bat.telemetry().len(),
+        bat.descriptor().telemetry_fields.len()
+    );
+}
+
+#[test]
+fn hybrid_and_standalone_pv_declare_the_shared_keys_identically() {
+    use hares_equipment::Equipment;
+    use hares_equipment::pv::PV;
+    use hares_equipment::{PvBifacialConfig, PvIamConfig};
+
+    let mut dc_pv = dc_pv_config();
+    dc_pv.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+    dc_pv.bifacial = Some(PvBifacialConfig::OppositeSurface {
+        bifaciality_factor: 0.8,
+        rear_obstruction_factor: 1.0,
+    });
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let hconfig = hybrid_config(dc_pv, None);
+    let mut bat = Battery::new(hconfig.clone());
+    bat.init(&hconfig, &env).expect("hybrid init");
+
+    let pv_json = serde_json::json!({
+        "capacity_w": 5000.0,
+        "tilt_deg": 30.0,
+        "azimuth_deg": 180.0,
+        "surface_resolution_deg": 5.0,
+        "inverter_efficiency": 0.97,
+        "inverter_capacity_w": 5000.0,
+        "iam": {"model": "martin_ruiz", "a_r": 0.16},
+        "bifacial": {
+            "model": "opposite_surface",
+            "bifaciality_factor": 0.8,
+            "rear_obstruction_factor": 1.0
+        },
+    });
+    let pv_cfg = EquipmentConfig::with_payload(
+        "PV".to_string(),
+        "PV".to_string(),
+        ConfigPayload::Typed {
+            type_name: "PV".to_string(),
+            version: 1,
+            data: pv_json,
+        },
+    );
+    let mut pv = PV::new(pv_cfg.clone());
+    pv.init(&pv_cfg, &env).expect("pv init");
+
+    for key in [
+        "dc_power_kw",
+        "inverter_clipping_kw",
+        "curtailment_kw",
+        "irradiance_w_m2",
+        "soiling_ratio",
+        "shading_factor",
+        "iam_factor",
+        "rear_irradiance_w_m2",
+    ] {
+        let hybrid_field = bat
+            .descriptor()
+            .telemetry_fields
+            .iter()
+            .find(|f| f.name == key)
+            .unwrap_or_else(|| panic!("the hybrid must declare {key}"));
+        let pv_field = pv
+            .descriptor()
+            .telemetry_fields
+            .iter()
+            .find(|f| f.name == key)
+            .unwrap_or_else(|| panic!("the standalone PV must declare {key}"));
+        assert_eq!(
+            hybrid_field, pv_field,
+            "the shared key {key} must declare identically for a hybrid and a standalone PV"
+        );
+    }
+}
+
+#[test]
+fn hybrid_soiling_state_survives_the_checkpoint() {
+    use hares_equipment::Equipment;
+    use hares_equipment::pv::soiling::SoilingConfig;
+
+    let mut dc_pv = dc_pv_config();
+    dc_pv.soiling = Some(SoilingConfig::default());
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+
+    // Accumulate soiling over several dry steps.
+    let mut ports = PortSlots::default();
+    for _ in 0..30 {
+        bat.step(&env, Duration::from_secs(3600), &mut ports)
+            .expect("step");
+    }
+    let saved = bat.save_state().expect("save");
+
+    // Capture a rainy step immediately after the save, then mutate further.
+    let mut rainy = env.clone();
+    rainy.weather.rainfall_m = 0.001;
+    let mut expected_ports = PortSlots::default();
+    bat.step(&rainy, Duration::from_secs(3600), &mut expected_ports)
+        .expect("rainy step");
+    let ratio_next = bat.telemetry().get("soiling_ratio").expect("soiling");
+    let expected_state = bat.save_state().expect("save after rainy step");
+    let expected_power = expected_ports.electrical.net_active_w();
+    for _ in 0..30 {
+        bat.step(&env, Duration::from_secs(3600), &mut ports)
+            .expect("step");
+    }
+
+    // Restore and re-step: the rainy soiling trajectory and complete
+    // checkpoint resume bit-identically.
+    bat.load_state(&saved).expect("restore");
+    let mut ports_after = PortSlots::default();
+    bat.step(&rainy, Duration::from_secs(3600), &mut ports_after)
+        .expect("restored rainy step");
+    let ratio_after = bat.telemetry().get("soiling_ratio").expect("soiling");
+    assert_eq!(
+        ratio_after, ratio_next,
+        "the restored soiling trajectory must resume bit-identically"
+    );
+    assert_eq!(
+        ports_after.electrical.net_active_w().to_bits(),
+        expected_power.to_bits()
+    );
+    assert_eq!(bat.save_state().expect("restored save"), expected_state);
+}
+
+#[test]
+fn hybrid_pv_orientations_include_the_opposite_rear_surface() {
+    use hares_equipment::Equipment;
+    use hares_equipment::PvBifacialConfig;
+
+    let mut dc_pv = dc_pv_config();
+    dc_pv.attached_boundary_id = Some(7);
+    dc_pv.bifacial = Some(PvBifacialConfig::OppositeSurface {
+        bifaciality_factor: 0.8,
+        rear_obstruction_factor: 1.0,
+    });
+    let expected = dc_pv
+        .as_harvest_spec()
+        .irradiance_orientations("Battery")
+        .expect("orientations");
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let config = hybrid_config(dc_pv, None);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+
+    let orientations = bat.pv_orientations();
+    assert_eq!(
+        orientations.len(),
+        expected.len(),
+        "front plus the opposite-facing rear"
+    );
+    for (got, want) in orientations.iter().zip(expected.iter()) {
+        assert_eq!(got.surface_id, want.surface_id);
+        assert!((got.tilt_deg - want.tilt_deg).abs() < 1e-9);
+        assert!((got.azimuth_deg - want.azimuth_deg).abs() < 1e-9);
+    }
+    assert_eq!(
+        bat.pv_roof_attachments(),
+        vec![(7, 5000.0)],
+        "the roof attachment carries the boundary and collector capacity"
+    );
+}
+
+#[test]
+fn hybrid_inverter_ac_power_never_exceeds_the_shared_limit() {
+    use hares_equipment::Equipment;
+
+    // 15 kW DC, 3 kW load, 2 kW pack, 5 kW inverter: PV serves the load,
+    // charges the pack and exports up to the inverter ceiling; the rest clips.
+    let mut dc_pv = dc_pv_config();
+    dc_pv.capacity_w = 15000.0;
+    let env = hybrid_env(&dc_pv, 1000.0, false, None);
+    let config = EquipmentConfig::from_typed(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5000.0),
+            max_charge_w: 2000.0,
+            max_discharge_w: 2000.0,
+            ..base_battery_config()
+        },
+    )
+    .unwrap();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 3_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("load");
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    let p_inv_ac = bat.telemetry().get("active_power_kw").expect("active");
+    assert!(
+        p_inv_ac.abs() <= 5000.0 + 1e-6,
+        "the shared inverter carries at most its AC limit: {p_inv_ac} W"
+    );
+    // P_port = P_inv_ac + standby + heater (both zero in this config).
+    let standby = bat.telemetry().get("standby_power_w").expect("standby");
+    let heater = bat.telemetry().get("heater_power_w").expect("heater");
+    assert!(
+        (ports.electrical.net_active_w() - (3_000.0 + p_inv_ac)).abs() < 1e-6,
+        "P_port = P_inv_ac + standby + heater"
+    );
+    assert_eq!(standby + heater, 0.0);
+    assert!(
+        bat.telemetry().get("inverter_clipping_kw").expect("clip") > 0.0,
+        "the inverter ceiling clips the surplus DC"
+    );
+}
+
+#[test]
+fn hybrid_pv_charge_takes_priority_over_grid_charge() {
+    use hares_equipment::Equipment;
+
+    // PV alone fills the tight pack; the grid contributes nothing.
+    let mut dc_pv = dc_pv_config();
+    dc_pv.capacity_w = 5000.0;
+    let env = hybrid_env(&dc_pv, 1000.0, false, None);
+    let config = EquipmentConfig::from_typed(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5000.0),
+            max_charge_w: 2000.0,
+            max_discharge_w: 2000.0,
+            initial_soc: Some(0.949),
+            ..base_battery_config()
+        },
+    )
+    .unwrap();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 5_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        bat.telemetry().get("grid_to_battery_kw").expect("grid"),
+        0.0,
+        "the grid does not charge while PV fills the pack cap"
+    );
+    assert!(
+        bat.telemetry().get("pv_to_battery_dc_kw").expect("pv") > 0.0,
+        "PV charges the pack"
+    );
+    assert!(
+        bat.telemetry()
+            .get("battery_withhold_kw")
+            .expect("withhold")
+            > 0.0,
+        "the request beyond the pack cap is withheld"
+    );
+}
+
+#[test]
+fn hybrid_grid_charging_does_not_double_count_the_dc_dc_efficiency() {
+    use hares_equipment::Equipment;
+
+    // Two nighttime grid charges that differ only in dc_dc_efficiency must
+    // store the same energy: the DC/DC efficiency governs PV-to-cell only.
+    let mut socs = Vec::new();
+    for dc_dc in [0.99, 0.5] {
+        let dc_pv = dc_pv_config();
+        // Night: no irradiance, so the grid is the only charge source.
+        let env = hybrid_env(&dc_pv, 0.0, false, None);
+        let config = EquipmentConfig::from_typed(
+            "Battery".to_string(),
+            "Battery".to_string(),
+            BatteryConfig {
+                dc_pv: Some(dc_pv),
+                inverter_ac_limit_w: Some(5000.0),
+                dc_dc_efficiency: Some(dc_dc),
+                charge_efficiency: Some(0.9),
+                discharge_efficiency: Some(0.9),
+                inverter_efficiency: Some(0.97),
+                ..base_battery_config()
+            },
+        )
+        .unwrap();
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).expect("init");
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 1_000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("charge");
+        let before = bat.telemetry().get("soc").expect("soc");
+        let mut ports = PortSlots::default();
+        bat.step(&env, Duration::from_secs(3600), &mut ports)
+            .expect("step");
+        socs.push(bat.telemetry().get("soc").expect("soc") - before);
+    }
+    assert_eq!(
+        socs[0], socs[1],
+        "the DC/DC efficiency must not scale grid charging: {socs:?}"
+    );
+    // AC -> cell uses charge_efficiency (0.9), not inverter * charge.
+    let expected_soc_gain = (1000.0 * 0.9 * 3600.0) / (13.5 * 3.6e6);
+    assert!(
+        (socs[0] - expected_soc_gain).abs() < 0.002,
+        "grid charge stores AC * charge_efficiency: {} vs {expected_soc_gain}",
+        socs[0]
+    );
+}
+
+#[test]
+fn hybrid_apparent_power_clamp_limits_reactive_power() {
+    use hares_equipment::Equipment;
+
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 4_000.0,
+        reactive_power_var: Some(10_000.0),
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("setpoint");
+
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    let q = bat.telemetry().get("reactive_power_kvar").expect("q");
+    let q_max = (5000.0_f64.powi(2) - 4000.0_f64.powi(2)).sqrt();
+    assert!(
+        q.abs() <= q_max + 1e-6,
+        "Q is clamped to sqrt(S^2 - P^2): {q} vs {q_max}"
+    );
+}
+
+#[test]
+fn hybrid_self_consumption_absorbs_ac_surplus() {
+    for (outage, island_bus_pu, solar_only_charging) in
+        [(false, None, false), (true, Some(1.0), true)]
+    {
+        let dc_pv = dc_pv_config();
+        let env = hybrid_env(&dc_pv, 0.0, outage, island_bus_pu);
+        let mut bat = make_hybrid(dc_pv, None, &env);
+        bat.apply_control(&ControlSignal::SelfConsumption {
+            enabled: true,
+            solar_only_charging,
+        })
+        .expect("self-consumption");
+        let soc_before = bat.telemetry().get("soc").expect("soc");
+        let mut ports = PortSlots::default();
+        ports
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: -2_000.0,
+                reactive_power_var: 0.0,
+            })
+            .expect("AC surplus");
+
+        bat.step(&env, Duration::from_secs(900), &mut ports)
+            .expect("step");
+
+        assert!(
+            (bat.telemetry().get("active_power_kw").expect("active") - 2_000.0).abs() < 1e-6,
+            "self-consumption absorbs the AC surplus with outage={outage}"
+        );
+        assert!(
+            bat.telemetry().get("soc").expect("soc") > soc_before,
+            "the absorbed surplus charges the pack with outage={outage}"
+        );
+    }
+}
+
+#[test]
+fn hybrid_self_consumption_combines_dc_and_ac_surplus() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: -1_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("AC surplus");
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert!(
+        bat.telemetry()
+            .get("pv_to_battery_dc_kw")
+            .expect("PV charge")
+            > 0.0
+    );
+    assert_eq!(
+        bat.telemetry().get("active_power_kw"),
+        Some(1_000.0),
+        "remaining pack capability absorbs the AC surplus after DC PV"
+    );
+    assert_eq!(
+        bat.telemetry().get("grid_to_battery_kw"),
+        Some(0.0),
+        "the AC surplus is on-site generation, not utility import"
+    );
+}
+
+#[test]
+fn hybrid_grid_charge_respects_the_shared_inverter_limit() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, false, None);
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(1_000.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 5_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+    let mut ports = PortSlots::default();
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert!(
+        (bat.telemetry().get("active_power_kw").expect("active") - 1_000.0).abs() < 1e-6,
+        "rectification is capped by the shared inverter"
+    );
+}
+
+#[test]
+fn hybrid_import_limit_does_not_throttle_dc_solar_charging() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 1_000.0, false, None);
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            import_limit_w: Some(500.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 5_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+    let mut ports = PortSlots::default();
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert!(
+        bat.telemetry()
+            .get("pv_to_battery_dc_kw")
+            .expect("PV charge")
+            > 1_000.0,
+        "the grid import cap must not limit the DC/DC solar charge path"
+    );
+    assert!(
+        (bat.telemetry()
+            .get("grid_to_battery_kw")
+            .expect("grid charge")
+            - 500.0)
+            .abs()
+            < 1e-6,
+        "only the AC shortfall is limited to 500 W"
+    );
+}
+
+#[test]
+fn hybrid_import_limit_does_not_throttle_ac_surplus_charging() {
+    for (outage, island_bus_pu) in [(false, None), (true, Some(1.0))] {
+        let dc_pv = dc_pv_config();
+        let env = hybrid_env(&dc_pv, 0.0, outage, island_bus_pu);
+        let mut bat = make_hybrid_with_config(
+            BatteryConfig {
+                dc_pv: Some(dc_pv),
+                inverter_ac_limit_w: Some(5_000.0),
+                import_limit_w: Some(500.0),
+                ..base_battery_config()
+            },
+            &env,
+        );
+        let mut ports = PortSlots::default();
+        ports
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: -2_000.0,
+                reactive_power_var: 0.0,
+            })
+            .expect("AC surplus");
+
+        bat.step(&env, Duration::from_secs(900), &mut ports)
+            .expect("step");
+
+        assert_eq!(
+            bat.telemetry().get("active_power_kw"),
+            Some(2_000.0),
+            "on-site AC surplus is not utility import (outage={outage})"
+        );
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+        assert_eq!(
+            bat.telemetry().get("grid_to_battery_kw"),
+            Some(0.0),
+            "on-site AC absorption must not be reported as utility import (outage={outage})"
+        );
+    }
+}
+
+#[test]
+fn hybrid_ac_surplus_is_used_before_the_limited_utility_import() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, false, None);
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            import_limit_w: Some(500.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 5_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: -2_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("AC surplus");
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        bat.telemetry().get("grid_to_battery_kw"),
+        Some(500.0),
+        "only the 500 W utility shortfall is reported as grid charging"
+    );
+    assert_eq!(
+        ports.electrical.net_active_w(),
+        500.0,
+        "only the shortfall is imported from the utility"
+    );
+}
+
+#[test]
+fn hybrid_grid_following_ceases_auxiliary_and_reactive_power() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, true, Some(1.0));
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            grid_forming: Some(false),
+            standby_power_w: Some(20.0),
+            heater_power_w: Some(100.0),
+            heater_threshold_c: Some(30.0),
+            initial_cell_temp_c: Some(25.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 0.0,
+        reactive_power_var: Some(500.0),
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("reactive setpoint");
+    let mut ports = PortSlots::default();
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert_eq!(ports.electrical.net_active_w(), 0.0);
+    assert_eq!(ports.electrical.reactive_power_var, 0.0);
+    assert_eq!(bat.telemetry().get("standby_power_w"), Some(0.0));
+    assert_eq!(bat.telemetry().get("heater_power_w"), Some(0.0));
+    let attr = bat.power_attribution().expect("attribution");
+    let net = bat
+        .core_output()
+        .flows
+        .electric_w
+        .expect("electric")
+        .net_consumption_w();
+    assert_eq!(attr.primary_ac_w - attr.dc_pv_ac_generation_w, net);
+}
+
+#[test]
+fn hybrid_discharge_respects_the_cold_pack_derate() {
+    for (cell_temp_c, expected_w) in [(-10.0, -1_000.0), (-30.0, 0.0)] {
+        let dc_pv = dc_pv_config();
+        let env = hybrid_env(&dc_pv, 0.0, false, None);
+        let mut bat = make_hybrid_with_config(
+            BatteryConfig {
+                dc_pv: Some(dc_pv),
+                inverter_ac_limit_w: Some(5_000.0),
+                initial_cell_temp_c: Some(cell_temp_c),
+                min_discharge_temp_c: Some(-20.0),
+                full_power_temp_c: Some(10.0),
+                ..base_battery_config()
+            },
+            &env,
+        );
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -3_000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("discharge setpoint");
+        let mut ports = PortSlots::default();
+
+        bat.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("step");
+
+        let actual_w = bat.telemetry().get("active_power_kw").expect("active");
+        assert!(
+            (actual_w - expected_w).abs() < 1e-6,
+            "cell temperature {cell_temp_c} C must derate discharge to {expected_w} W, got {actual_w} W"
+        );
+    }
+}
+
+#[test]
+fn hybrid_soc_update_uses_temperature_derated_capacity() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, false, None);
+    let capacity_j = 13.5 * 3.6e6;
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            initial_cell_temp_c: Some(-10.0),
+            min_charge_temp_c: Some(-30.0),
+            charge_efficiency: Some(1.0),
+            discharge_efficiency: Some(1.0),
+            inverter_efficiency: Some(1.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 100.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+    let soc_before = bat.telemetry().get("soc").expect("soc");
+    let mut ports = PortSlots::default();
+
+    bat.step(&env, Duration::from_secs(3600), &mut ports)
+        .expect("step");
+
+    let derate = hares_equipment::battery::CapacityDerateModel::default().evaluate(-10.0);
+    let expected_delta = 100.0 * 3600.0 / (capacity_j * derate);
+    let actual_delta = bat.telemetry().get("soc").expect("soc") - soc_before;
+    assert!(
+        (actual_delta - expected_delta).abs() < 1e-12,
+        "SOC uses the temperature-derated capacity: {actual_delta} vs {expected_delta}"
+    );
+}
+
+#[test]
+fn hybrid_frequency_droop_respects_export_rule_and_inverter_limit() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    for (rule, inverter_limit_w, expected_w) in [
+        ("Disabled", 5_000.0, 0.0),
+        ("Unrestricted", 1_000.0, -1_000.0),
+    ] {
+        let dc_pv = dc_pv_config();
+        let mut env = hybrid_env(&dc_pv, 0.0, false, None);
+        env.grid.frequency_hz = 59.0;
+        let mut bat = make_hybrid_with_config(
+            BatteryConfig {
+                dc_pv: Some(dc_pv),
+                inverter_ac_limit_w: Some(inverter_limit_w),
+                grid_export_rule: Some(rule.to_string()),
+                der_1547: Some(Der1547Settings {
+                    category: Some(Der1547Category::CatII),
+                    grid_code: None,
+                    overrides: None,
+                }),
+                ..base_battery_config()
+            },
+            &env,
+        );
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -900.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("discharge setpoint");
+        let mut ports = PortSlots::default();
+
+        bat.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("step");
+
+        let actual_w = bat.telemetry().get("active_power_kw").expect("active");
+        assert!(
+            (actual_w - expected_w).abs() < 1e-6,
+            "rule {rule} and {inverter_limit_w} W inverter must deliver {expected_w} W, got {actual_w} W"
+        );
+    }
+}
+
+#[test]
+fn hybrid_frequency_boost_from_charging_preserves_one_way_flow() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    // The 59 Hz reference reduces the 4 kW charge without crossing zero, and
+    // reverses the 500 W charge into export. Neither may retain the original
+    // rectification leg while adding battery discharge.
+    for (charge_w, expected_w) in [
+        (4_000.0, 2_393.3333333333335),
+        (500.0, -1_106.6666666666667),
+    ] {
+        let dc_pv = dc_pv_config();
+        let mut env = hybrid_env(&dc_pv, 0.0, false, None);
+        env.grid.frequency_hz = 59.0;
+        let mut bat = make_hybrid_with_config(
+            BatteryConfig {
+                dc_pv: Some(dc_pv),
+                inverter_ac_limit_w: Some(5_000.0),
+                der_1547: Some(Der1547Settings {
+                    category: Some(Der1547Category::CatII),
+                    grid_code: None,
+                    overrides: None,
+                }),
+                ..base_battery_config()
+            },
+            &env,
+        );
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: charge_w,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("charge setpoint");
+        let mut ports = PortSlots::default();
+
+        bat.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("step");
+
+        let actual_w = bat.telemetry().get("active_power_kw").expect("active");
+        assert!(
+            (actual_w - expected_w).abs() < 1e-9,
+            "charge {charge_w} W must follow the one-way reference {expected_w} W, got {actual_w} W"
+        );
+        let rectified_w = bat
+            .telemetry()
+            .get("grid_to_battery_kw")
+            .expect("AC charge");
+        let exported_w = bat
+            .telemetry()
+            .get("battery_to_grid_kw")
+            .expect("battery export")
+            * 0.97;
+        assert!(
+            rectified_w == 0.0 || exported_w == 0.0,
+            "rectification and battery export cannot coexist: {rectified_w} W and {exported_w} W"
+        );
+    }
+}
+
+#[test]
+fn hybrid_over_frequency_reference_can_increase_charging() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    let dc_pv = dc_pv_config();
+    let mut env = hybrid_env(&dc_pv, 0.0, false, None);
+    env.grid.frequency_hz = 61.0;
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            der_1547: Some(Der1547Settings {
+                category: Some(Der1547Category::CatII),
+                grid_code: None,
+                overrides: None,
+            }),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 500.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+    let mut ports = PortSlots::default();
+
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    let actual_w = bat.telemetry().get("active_power_kw").expect("active");
+    assert!(
+        (actual_w - 2_106.6666666666665).abs() < 1e-9,
+        "the over-frequency reference must increase absorption, got {actual_w} W"
+    );
+    assert_eq!(bat.telemetry().get("battery_to_grid_kw"), Some(0.0));
+}
+
+#[test]
+fn hybrid_der_trip_ceases_ac_vars_and_dc_extraction() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    let dc_pv = dc_pv_config();
+    let mut env = hybrid_env(&dc_pv, 800.0, false, None);
+    env.grid.voltage_pu = 0.6;
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            der_1547: Some(Der1547Settings {
+                category: Some(Der1547Category::CatII),
+                grid_code: None,
+                overrides: None,
+            }),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 0.0,
+        reactive_power_var: Some(500.0),
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("reactive setpoint");
+    let mut ports = PortSlots::default();
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert_eq!(bat.telemetry().get("der1547_tripped"), Some(1.0));
+    assert_eq!(ports.electrical.net_active_w(), 0.0);
+    assert_eq!(ports.electrical.reactive_power_var, 0.0);
+    assert_eq!(bat.telemetry().get("dc_power_kw"), Some(0.0));
+    assert!(
+        bat.telemetry().get("curtailment_kw").expect("curtailment") > 0.0,
+        "the unavailable harvest is curtailed while tripped"
+    );
+}
+
+#[test]
+fn hybrid_reinit_discards_prepared_harvest_and_attribution() {
+    let dc_pv = dc_pv_config();
+    let day = hybrid_env(&dc_pv, 800.0, false, None);
+    let night = hybrid_env(&dc_pv, 0.0, false, None);
+    let config = hybrid_config(dc_pv, None);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &day).expect("day init");
+    let mut ports = PortSlots::default();
+    bat.step(&day, Duration::from_secs(900), &mut ports)
+        .expect("day step");
+    assert!(bat.power_attribution().is_some());
+    bat.prepare_site_pv(&day, Duration::from_secs(900))
+        .expect("prepare");
+
+    bat.init(&config, &night).expect("night re-init");
+    assert!(bat.power_attribution().is_none());
+    let mut ports = PortSlots::default();
+    bat.step(&night, Duration::from_secs(900), &mut ports)
+        .expect("night step");
+    assert_eq!(bat.telemetry().get("dc_available_kw"), Some(0.0));
+    assert_eq!(bat.telemetry().get("soc"), Some(0.5));
+}
+
+#[test]
+fn hybrid_export_limit_does_not_throttle_local_load() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, false, None);
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            export_limit_w: Some(0.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 3_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("local load");
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        bat.telemetry().get("battery_to_load_kw"),
+        Some(3_000.0 / 0.97),
+        "the device export ceiling must not disable discharge serving local load"
+    );
+    assert_eq!(bat.telemetry().get("battery_to_grid_kw"), Some(0.0));
+}
+
+#[test]
+fn ac_battery_site_export_allowance_limits_only_export() {
+    for (persistent_limit_w, site_limit_w, expected_w) in
+        [(5_000.0, 500.0, -2_500.0), (1_000.0, 1_500.0, -1_000.0)]
+    {
+        let config = EquipmentConfig::from_typed(
+            "Battery".to_string(),
+            "Battery".to_string(),
+            BatteryConfig {
+                export_limit_w: Some(persistent_limit_w),
+                ..base_battery_config()
+            },
+        )
+        .expect("battery config");
+        let env = base_env();
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).expect("init");
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -4_000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("discharge setpoint");
+        bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+            max_ac_export_w: site_limit_w,
+            ..Default::default()
+        })
+        .expect("site allowance");
+        let mut ports = PortSlots::default();
+        ports
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 2_000.0,
+                reactive_power_var: 0.0,
+            })
+            .expect("local load");
+
+        bat.step(&env, Duration::from_secs(900), &mut ports)
+            .expect("step");
+
+        assert!(
+            (bat.telemetry().get("active_power_kw").expect("active") - expected_w).abs() < 1e-6,
+            "2 kW local load plus the tighter of {persistent_limit_w} W persistent and {site_limit_w} W site export limits"
+        );
+    }
+}
+
+#[test]
+fn ac_battery_site_export_allowance_preserves_local_load_under_frequency() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    let config = EquipmentConfig::from_typed(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        BatteryConfig {
+            export_limit_w: Some(5_000.0),
+            der_1547: Some(Der1547Settings {
+                category: Some(Der1547Category::CatII),
+                grid_code: None,
+                overrides: None,
+            }),
+            ..base_battery_config()
+        },
+    )
+    .expect("battery config");
+    let mut env = base_env();
+    env.grid.frequency_hz = 59.0;
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("discharge setpoint");
+    bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+        max_ac_export_w: 500.0,
+        ..Default::default()
+    })
+    .expect("site allowance");
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 2_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("local load");
+
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert!(
+        (bat.telemetry().get("active_power_kw").expect("active") + 2_500.0).abs() < 1e-6,
+        "frequency response preserves 2 kW local service plus the 500 W export allowance"
+    );
+}
+
+#[test]
+fn hybrid_site_export_allowances_are_ephemeral_and_clear_on_restore() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            export_limit_w: Some(1_000.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("discharge setpoint");
+    let saved = bat.save_state().expect("save");
+    bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        max_dc_pv_export_w: 0.0,
+        max_batt_discharge_export_w: 0.0,
+    })
+    .expect("zero site allowances");
+    assert_eq!(
+        bat.save_state().expect("save with site allowances"),
+        saved,
+        "ephemeral allowances do not alter checkpointed state"
+    );
+    bat.prepare_site_pv(&env, Duration::from_secs(900))
+        .expect("prepare");
+    let mut capped_ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut capped_ports)
+        .expect("capped step");
+    assert_eq!(capped_ports.electrical.net_active_w(), 0.0);
+    assert_eq!(bat.telemetry().get("pv_to_grid_kw"), Some(0.0));
+    assert_eq!(bat.telemetry().get("battery_to_grid_kw"), Some(0.0));
+
+    bat.load_state(&saved).expect("restore clears scratch");
+    let mut resumed_ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut resumed_ports)
+        .expect("resumed step");
+    assert!(bat.telemetry().get("pv_to_grid_kw").expect("PV export") > 0.0);
+    let battery_export_dc_w = bat
+        .telemetry()
+        .get("battery_to_grid_kw")
+        .expect("battery export");
+    assert!(
+        (battery_export_dc_w - 1_000.0 / 0.97).abs() < 1e-9,
+        "the persistent 1000 W AC device limit applies after scratch clears: {battery_export_dc_w} W DC"
+    );
+    let resumed_state = bat.save_state().expect("resumed save");
+    let resumed_power = resumed_ports.electrical.net_active_w();
+
+    bat.load_state(&saved).expect("second restore");
+    let mut replayed_ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut replayed_ports)
+        .expect("replayed step");
+    assert_eq!(
+        replayed_ports.electrical.net_active_w().to_bits(),
+        resumed_power.to_bits()
+    );
+    assert_eq!(bat.save_state().expect("replayed save"), resumed_state);
+}
+
+#[test]
+fn hybrid_prepare_then_step_matches_a_direct_step() {
+    use hares_equipment::Equipment;
+    use hares_equipment::pv::soiling::SoilingConfig;
+
+    let mut dc_pv = dc_pv_config();
+    dc_pv.soiling = Some(SoilingConfig::default());
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+
+    let config = hybrid_config(dc_pv, None);
+    let mut direct = Battery::new(config.clone());
+    direct.init(&config, &env).expect("init");
+    let mut p1 = PortSlots::default();
+    direct
+        .step(&env, Duration::from_secs(3600), &mut p1)
+        .expect("step");
+
+    let mut prepared = Battery::new(config.clone());
+    prepared.init(&config, &env).expect("init");
+    prepared
+        .prepare_site_pv(&env, Duration::from_secs(3600))
+        .expect("prepare");
+    let mut p2 = PortSlots::default();
+    prepared
+        .step(&env, Duration::from_secs(3600), &mut p2)
+        .expect("step");
+
+    assert_eq!(
+        direct.telemetry().get("soiling_ratio"),
+        prepared.telemetry().get("soiling_ratio"),
+        "prepare advances soiling exactly once; the step does not re-harvest"
+    );
+    assert_eq!(
+        direct.telemetry().get("dc_power_kw"),
+        prepared.telemetry().get("dc_power_kw")
+    );
+    assert_eq!(p1.electrical.net_active_w(), p2.electrical.net_active_w());
 }

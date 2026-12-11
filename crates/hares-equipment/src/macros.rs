@@ -137,6 +137,29 @@ macro_rules! delegate_equipment {
             fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
                 self.$inner.pv_roof_attachments()
             }
+
+            fn has_integrated_dc_pv(&self) -> bool {
+                self.$inner.has_integrated_dc_pv()
+            }
+
+            fn prepare_site_pv(
+                &mut self,
+                env: &hares_types::EnvironmentState,
+                dt: std::time::Duration,
+            ) -> $crate::Result<()> {
+                self.$inner.prepare_site_pv(env, dt)
+            }
+
+            fn set_site_export_allowances(
+                &mut self,
+                allowances: $crate::EquipmentSiteExportAllowances,
+            ) -> $crate::Result<()> {
+                self.$inner.set_site_export_allowances(allowances)
+            }
+
+            fn power_attribution(&self) -> Option<$crate::EquipmentPowerAttribution> {
+                self.$inner.power_attribution()
+            }
         }
     };
 }

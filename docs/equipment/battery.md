@@ -169,6 +169,39 @@ graph TD
   degradation enter the lookup only through the LUT's own axes, never
   through the divisor.
 
+## DC-Coupled Hybrid PV
+
+A battery may carry a DC-coupled PV array behind its own AC inverter by
+setting the optional `dc_pv` block (a DC-only subset of the PV config: array
+geometry, module, losses, soiling, shading, incidence-angle and bifacial
+fields, with the AC-only PV fields rejected at parse time). A `dc_pv` block
+requires a positive `inverter_ac_limit_w` (the shared inverter's AC active
+power ceiling) and rejects `inverter_ac_limit_w` / `dc_dc_efficiency` when
+`dc_pv` is absent.
+
+Efficiency semantics, with no double counting:
+
+- `dc_dc_efficiency` (default `0.99`, the NREL SAM DC-coupled default; set
+  `0.98` to reproduce DiOrio, Freeman, & Blair 2018 Table 1) applies strictly
+  to PV DC to battery cell charging.
+- `charge_efficiency` / `discharge_efficiency` remain the complete AC-bus to
+  cell and cell to AC-bus paths.
+- `inverter_efficiency` (default `0.97`) applies strictly to PV DC to shared
+  AC-bus inversion, and doubles as the default one-way charge/discharge
+  efficiency.
+- `inverter_capacity_va` defaults to `inverter_ac_limit_w`.
+
+Each step runs a single-commit DC-bus ladder: PV DC first serves the local AC
+load, then charges the pack through the DC/DC converter (recovering DC above
+the inverter's AC ceiling instead of clipping it), then the pack serves any
+residual load, and finally the surplus exports. When grid charging is needed
+the net one-way rule routes every PV DC watt into the pack and the grid
+serves the load, so the inverter never inverts and rectifies at the same time.
+The IEEE 1547 layer's per-unit base is `inverter_ac_limit_w`. On a utility
+outage a grid-following (`grid_forming = false`) hybrid ceases AC, vars and DC
+extraction on every outage step, even when another source energizes the
+island.
+
 ## Port Interactions
 
 ```mermaid
@@ -197,6 +230,17 @@ graph LR
 | `cycle_count` | - | Equivalent full cycles (rainflow) |
 | `capacity_fade_pct` | 0-1 | Capacity degradation fraction |
 | `reactive_power_kvar` | var | Signed bus reactive power (positive = absorbing). The key keeps its kvar reporting spelling; the value is VAR (SI) |
+
+A hybrid battery additionally declares the PV channels it reuses
+(`dc_power_kw`, `inverter_clipping_kw`, `curtailment_kw`, `irradiance_w_m2`,
+`soiling_ratio`, `shading_factor`, plus `iam_factor` / `rear_irradiance_w_m2`
+when an array has an active incidence-angle or bifacial model) with the exact
+declarations a standalone PV uses, so the two can coexist in one catalogue.
+It also declares the internal DC-bus channels `dc_available_kw`,
+`clipping_recovery_dc_kw`, `battery_withhold_kw`, `pv_to_load_kw`,
+`pv_to_battery_dc_kw`, `pv_to_grid_kw`, `battery_to_load_kw`,
+`battery_to_grid_kw` and `grid_to_battery_kw`. The battery's own `cell_temp_c`
+is never overwritten with the PV module temperature.
 
 ## Grid Outage Behaviour
 

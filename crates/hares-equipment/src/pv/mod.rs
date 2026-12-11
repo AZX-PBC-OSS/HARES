@@ -700,30 +700,7 @@ impl Equipment for PV {
     }
 
     fn pv_orientations(&self) -> Vec<PvOrientation> {
-        // Front and opposite-facing rear orientations, in the same order
-        // `PvConfig::irradiance_orientations` emits, so the surfaces the
-        // assembly registered and the surfaces the live roster reconciles
-        // cannot diverge.
-        let mut orientations = Vec::with_capacity(self.harvest.arrays().len() * 2);
-        for array in self.harvest.arrays() {
-            if let Some(surface_id) = array.surface_id {
-                orientations.push(PvOrientation {
-                    tilt_deg: array.tilt_deg,
-                    azimuth_deg: array.azimuth_deg,
-                    surface_id,
-                });
-            }
-            if let Some(surface_id) = array.rear_surface_id {
-                let (tilt_deg, azimuth_deg) =
-                    config::opposite_plane_deg(array.tilt_deg, array.azimuth_deg);
-                orientations.push(PvOrientation {
-                    tilt_deg,
-                    azimuth_deg,
-                    surface_id,
-                });
-            }
-        }
-        orientations
+        self.harvest.pv_orientations()
     }
 
     fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {

@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod config;
 pub(crate) mod degradation;
+pub(crate) mod hybrid;
 pub mod ocv;
 
 use std::borrow::Cow;
@@ -25,7 +26,10 @@ use serde::{Deserialize, Serialize};
 
 use hares_physics::constants::SECONDS_PER_HOUR;
 
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentPowerAttribution, EquipmentRegistry,
+    EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
+};
 
 pub use config::BatteryConfig;
 pub use ocv::{OcvTable, UNegTable};
@@ -38,8 +42,14 @@ pub use hares_types::BatteryLutType;
 // Config keys
 // ---------------------------------------------------------------------------
 
+use crate::PvHarvestModel;
 use crate::config::{KEY_ZONE_ID, constructor_equipment_id};
 use crate::der1547::{Der1547Controller, Der1547State, Der1547Technology};
+use crate::pv::soiling::SoilingState;
+use config::DEFAULT_DC_DC_EFFICIENCY;
+use hybrid::{
+    BatteryIntent, HybridAllowances, HybridEfficiencies, PackCapability, apply_reference, plan_step,
+};
 #[cfg(test)]
 pub(crate) const KEY_CAPACITY_J: &str = "capacity_j";
 #[cfg(test)]
@@ -303,11 +313,24 @@ struct BatteryCheckpoint {
     der1547_unconfigured_excursions: u32,
     der1547_unconfigured_warned: bool,
     der1547_unconfigured_in_excursion: bool,
+    /// v5: the DC-coupled PV soiling state. `None` for an AC-coupled
+    /// battery or one without the Kimber soiling model.
+    dc_pv_soiling_state: Option<SoilingState>,
 }
 
 // ---------------------------------------------------------------------------
 // Battery struct
 // ---------------------------------------------------------------------------
+
+/// The IEEE 1547 telemetry fields the shared step tail publishes.
+#[derive(Clone, Copy, Debug, Default)]
+struct DerTelemetry {
+    tripped: bool,
+    reason: u8,
+    ride_through_s: f64,
+    enter_service_s: f64,
+    fw_adj_pu: f64,
+}
 
 /// How the battery pack topology (n_series, n_parallel) was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +459,24 @@ pub struct Battery {
     /// `island_source_available` even when charged and dischargeable.
     grid_forming: bool,
 
+    /// The DC-coupled PV harvest engine. `empty()` for an AC-coupled
+    /// battery; stepping an empty model yields zero harvest.
+    harvest: PvHarvestModel,
+    /// The shared inverter's AC active-power limit [W]; `None` for an
+    /// AC-coupled battery.
+    inverter_ac_limit_w: Option<f64>,
+    /// PV DC -> shared AC bus inversion efficiency (`eta_i`).
+    inverter_efficiency: f64,
+    /// PV DC -> battery cell DC/DC efficiency (`eta_dc`).
+    dc_dc_efficiency: f64,
+    /// Ephemeral prepared DC harvest for the coordinated pipeline's prepare
+    /// phase. `None` means the next step evaluates the harvest inline.
+    prepared_harvest_w: Option<f64>,
+    /// The last hybrid step's end-use attribution; `None` for AC-coupled.
+    power_attribution: Option<EquipmentPowerAttribution>,
+    /// Ephemeral site-coordinator export ceilings for the next step.
+    site_export_allowances: EquipmentSiteExportAllowances,
+
     /// The inverter's grid-code controller, `Some` when the config carries
     /// a `der_1547` block. Its state rides the checkpoint. The layer
     /// governs grid-connected operation only.
@@ -482,6 +523,24 @@ struct BatteryTelemetryCaches {
     dr_power_fraction: TelemetrySlotCache,
     reactive_power_kvar: TelemetrySlotCache,
     dr_level: TelemetrySlotCache,
+    // Hybrid DC-coupled PV channels
+    dc_power_kw: TelemetrySlotCache,
+    inverter_clipping_kw: TelemetrySlotCache,
+    curtailment_kw: TelemetrySlotCache,
+    irradiance_w_m2: TelemetrySlotCache,
+    soiling_ratio: TelemetrySlotCache,
+    shading_factor: TelemetrySlotCache,
+    dc_available_kw: TelemetrySlotCache,
+    clipping_recovery_dc_kw: TelemetrySlotCache,
+    battery_withhold_kw: TelemetrySlotCache,
+    pv_to_load_kw: TelemetrySlotCache,
+    pv_to_battery_dc_kw: TelemetrySlotCache,
+    pv_to_grid_kw: TelemetrySlotCache,
+    battery_to_load_kw: TelemetrySlotCache,
+    battery_to_grid_kw: TelemetrySlotCache,
+    grid_to_battery_kw: TelemetrySlotCache,
+    iam_factor: TelemetrySlotCache,
+    rear_irradiance_w_m2: TelemetrySlotCache,
 }
 
 impl Battery {
@@ -580,6 +639,13 @@ impl Battery {
             grid_export_rule: GridExportRule::Unrestricted,
             min_dwell_steps: 0,
             grid_forming: true,
+            harvest: PvHarvestModel::empty(),
+            inverter_ac_limit_w: None,
+            inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
+            dc_dc_efficiency: DEFAULT_DC_DC_EFFICIENCY,
+            prepared_harvest_w: None,
+            power_attribution: None,
+            site_export_allowances: EquipmentSiteExportAllowances::default(),
             der1547: None,
             der1547_unconfigured_excursions: 0,
             der1547_unconfigured_warned: false,
@@ -662,10 +728,15 @@ impl Battery {
         net_load_w: f64,
         dt_hours: f64,
         dr_fraction: f64,
+        cap_delivery_limits: bool,
     ) -> crate::Result<f64> {
         // Priority 1: explicit power setpoint from external control
         if let Some(setpoint) = self.power_setpoint_w {
-            return self.clamp_power(setpoint, dr_fraction);
+            return self.clamp_power_with_delivery_limits(
+                setpoint,
+                dr_fraction,
+                cap_delivery_limits,
+            );
         }
 
         // Priority 2: SOC target (simple proportional controller)
@@ -684,7 +755,11 @@ impl Battery {
             } else {
                 dc_power * self.discharge_efficiency
             };
-            return self.clamp_power(ac_power, dr_fraction);
+            return self.clamp_power_with_delivery_limits(
+                ac_power,
+                dr_fraction,
+                cap_delivery_limits,
+            );
         }
 
         // Priority 3: self-consumption
@@ -696,12 +771,20 @@ impl Battery {
             if net_load_w > IDLE_POWER_THRESHOLD_W {
                 // Net load exceeds PV -- discharge to offset
                 let discharge = net_load_w.min(self.max_discharge_w);
-                return self.clamp_power(-discharge, dr_fraction);
+                return self.clamp_power_with_delivery_limits(
+                    -discharge,
+                    dr_fraction,
+                    cap_delivery_limits,
+                );
             } else if net_load_w < -IDLE_POWER_THRESHOLD_W {
                 // PV surplus -- charge from excess (regardless of solar_only flag,
                 // since we already know there's a PV surplus)
                 let charge = (-net_load_w).min(self.max_charge_w);
-                return self.clamp_power(charge, dr_fraction);
+                return self.clamp_power_with_delivery_limits(
+                    charge,
+                    dr_fraction,
+                    cap_delivery_limits,
+                );
             } else if self.solar_only_charging {
                 // No PV surplus and solar-only mode -- do not charge from grid
                 return Ok(0.0);
@@ -725,6 +808,19 @@ impl Battery {
     /// OCHRE `Generator.get_power_limits` + Battery schedule inputs
     /// `Battery Max Import Limit (kW)` / `Battery Max Export Limit (kW)`.
     fn clamp_power(&mut self, power_w: f64, dr_fraction: f64) -> crate::Result<f64> {
+        self.clamp_power_with_delivery_limits(power_w, dr_fraction, true)
+    }
+
+    /// Clamp dispatch to hardware and operator limits, optionally excluding
+    /// the grid import/export caps. A hybrid excludes both here and applies
+    /// them only to the plan's actual grid-charge and battery-export legs, so
+    /// neither cap throttles DC solar charging or discharge serving local load.
+    fn clamp_power_with_delivery_limits(
+        &mut self,
+        power_w: f64,
+        dr_fraction: f64,
+        cap_delivery_limits: bool,
+    ) -> crate::Result<f64> {
         let temp_derate = self
             .capacity_derate_model
             .evaluate(self.cell_temp_c)
@@ -753,20 +849,26 @@ impl Battery {
                     crate::pack_electrical::charging_lut_c_rate(power_w, self.capacity_j_nominal);
                 hw_max *= lut.interpolate(&[self.soc, self.cell_temp_c, c_rate, soh])? as f64;
             }
-            let limit = self
-                .import_limit_w
-                .map(|lim| hw_max.min(lim))
-                .unwrap_or(hw_max);
+            let limit = if cap_delivery_limits {
+                self.import_limit_w
+                    .map(|lim| hw_max.min(lim))
+                    .unwrap_or(hw_max)
+            } else {
+                hw_max
+            };
             let limit = self
                 .external_power_limit_w
                 .map_or(limit, |pl| limit.min(pl));
             Ok(power_w.min(limit))
         } else {
             let hw_max = self.max_discharge_w * dr_fraction;
-            let limit = self
-                .export_limit_w
-                .map(|lim| hw_max.min(lim))
-                .unwrap_or(hw_max);
+            let limit = if cap_delivery_limits {
+                self.export_limit_w
+                    .map(|lim| hw_max.min(lim))
+                    .unwrap_or(hw_max)
+            } else {
+                hw_max
+            };
             let limit = self
                 .external_power_limit_w
                 .map_or(limit, |pl| limit.min(pl));
@@ -1125,6 +1227,50 @@ impl Battery {
             .discharge_efficiency
             .unwrap_or(one_way_eta)
             .clamp(f64::EPSILON, 1.0);
+        // The PV DC -> shared AC bus inversion efficiency (`eta_i`). The
+        // scalar `inverter_efficiency` doubles as the charge/discharge default
+        // above, so a hybrid that sets only that field inverts at the same
+        // efficiency it charges at.
+        self.inverter_efficiency = one_way_eta;
+        self.inverter_ac_limit_w = c.inverter_ac_limit_w;
+        self.dc_dc_efficiency = c
+            .dc_dc_efficiency
+            .unwrap_or(DEFAULT_DC_DC_EFFICIENCY)
+            .clamp(f64::EPSILON, 1.0);
+
+        // Build the DC-coupled PV harvest engine from the nested DC-side
+        // block. An AC-coupled battery keeps the empty model.
+        self.harvest = match &c.dc_pv {
+            Some(dc_pv) => {
+                let mut warnings = std::mem::take(&mut self.warnings);
+                let model = PvHarvestModel::new(
+                    dc_pv.as_harvest_spec(),
+                    env,
+                    &mut warnings,
+                    &self.descriptor.name,
+                    self.inverter_efficiency,
+                )?;
+                self.warnings = warnings;
+                if let Some(limit_w) = self.inverter_ac_limit_w {
+                    let dc_capacity_w = model.total_dc_capacity();
+                    if config::hybrid_dc_ac_ratio_out_of_band(dc_capacity_w, limit_w) {
+                        self.warnings.push(Warning::new(
+                            self.descriptor.name.as_str(),
+                            format!(
+                                "hybrid PV DC/AC ratio {:.2} is outside the accepted band \
+                                 [{}, {}]; the pack still recovers DC above the inverter \
+                                 ceiling, but verify the array and inverter sizing",
+                                dc_capacity_w / limit_w,
+                                crate::pv::config::PV_DC_AC_RATIO_MIN,
+                                crate::pv::config::PV_DC_AC_RATIO_MAX,
+                            ),
+                        ));
+                    }
+                }
+                model
+            }
+            None => PvHarvestModel::empty(),
+        };
 
         if let Some(mode_str) = c.bms_mode.as_deref() {
             self.bms_mode = config::parse_bms_mode(mode_str)?;
@@ -1140,7 +1286,9 @@ impl Battery {
         // at unity power factor: the larger of the two dispatch limits.
         self.der1547 = match &c.der_1547 {
             Some(settings) => {
-                let p_max_w = self.max_charge_w.max(self.max_discharge_w);
+                let p_max_w = self
+                    .inverter_ac_limit_w
+                    .unwrap_or_else(|| self.max_charge_w.max(self.max_discharge_w));
                 Some(Der1547Controller::new(
                     settings,
                     Der1547Technology::EnergyStorage,
@@ -1156,10 +1304,12 @@ impl Battery {
         self.der1547_unconfigured_in_excursion = false;
 
         self.set_power_factor(c.power_factor.unwrap_or(1.0));
-        // An apparent power, dimensionally W: the held value is VA (SI).
-        self.inverter_capacity_va = c
-            .inverter_capacity_va
-            .unwrap_or_else(|| self.max_charge_w.max(self.max_discharge_w));
+        // An apparent power, dimensionally W: the held value is VA (SI). A
+        // hybrid defaults it to the shared inverter's AC active-power limit.
+        self.inverter_capacity_va = c.inverter_capacity_va.unwrap_or_else(|| {
+            self.inverter_ac_limit_w
+                .unwrap_or_else(|| self.max_charge_w.max(self.max_discharge_w))
+        });
         self.q_setpoint_var = None;
 
         let initial_soc = c.initial_soc.unwrap_or(DEFAULT_INITIAL_SOC);
@@ -1215,84 +1365,91 @@ impl Battery {
             0.0
         };
         self.telemetry.set(tk::IMPLIED_CAPACITY_KWH, implied_j);
+        self.register_hybrid_telemetry();
         self.core_output = CoreOutput::default();
+        self.prepared_harvest_w = None;
+        self.power_attribution = None;
+        self.site_export_allowances = EquipmentSiteExportAllowances::default();
 
         Ok(())
     }
 }
 
-impl Equipment for Battery {
-    fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
-        vec![
-            hares_types::ResolvedParameter::new(
-                "energy_capacity_j",
-                self.capacity_j,
-                hares_types::Unit::Joule,
-            ),
-            hares_types::ResolvedParameter::new(
-                "power_capacity_w",
-                self.max_charge_w,
-                hares_types::Unit::Watt,
-            ),
-            hares_types::ResolvedParameter::new(
-                "round_trip_efficiency",
-                self.charge_efficiency * self.discharge_efficiency,
-                hares_types::Unit::Fraction,
-            ),
-        ]
+impl Battery {
+    /// Whether this battery owns an integrated DC-coupled PV array and shared
+    /// AC inverter.
+    #[must_use]
+    pub(crate) fn hybrid_active(&self) -> bool {
+        self.inverter_ac_limit_w.is_some()
     }
 
-    fn descriptor(&self) -> &EquipmentDescriptor {
-        &self.descriptor
+    /// Rebuild the descriptor's telemetry declarations and register the hybrid
+    /// channels conditionally. AC-coupled batteries keep the base 29-field
+    /// descriptor; a hybrid adds the DC-bus and optical channels, and an
+    /// inactive conditional channel is unregistered (never removed, which
+    /// would leave a NaN tombstone rejected by JSON checkpoints).
+    fn register_hybrid_telemetry(&mut self) {
+        self.descriptor.telemetry_fields = battery_telemetry_fields();
+        let active = self.hybrid_active();
+        let iam_active = active && self.harvest.iam_active();
+        let bifacial_active = active && self.harvest.bifacial_active();
+        if active {
+            for field in hybrid_telemetry_fields(iam_active, bifacial_active) {
+                let initial = match field.name.as_ref() {
+                    tk::SOILING_RATIO => self
+                        .harvest
+                        .soiling_state()
+                        .map(|s| s.soiling_ratio())
+                        .unwrap_or(1.0),
+                    tk::SHADING_FACTOR | tk::IAM_FACTOR => 1.0,
+                    _ => 0.0,
+                };
+                self.telemetry.insert(field.name.clone(), initial);
+                self.descriptor.telemetry_fields.push(field);
+            }
+        }
+        if !iam_active {
+            self.telemetry.unregister(tk::IAM_FACTOR);
+        }
+        if !bifacial_active {
+            self.telemetry.unregister(tk::REAR_IRRADIANCE_W_M2);
+        }
+        if !active {
+            for key in HYBRID_TELEMETRY_KEYS {
+                self.telemetry.unregister(key);
+            }
+        }
     }
 
-    fn ports(&self) -> &[PortDeclaration] {
-        &self.ports
+    /// Resolve the hybrid BMS/external intent for the step.
+    fn hybrid_intent(&mut self, target_ac_w: f64, grid_charge_allowed: bool) -> BatteryIntent {
+        if self.self_consumption_enabled
+            && self.power_setpoint_w.is_none()
+            && self.soc_target.is_none()
+        {
+            BatteryIntent::SelfConsumption {
+                solar_only: self.solar_only_charging,
+            }
+        } else if target_ac_w > IDLE_POWER_THRESHOLD_W {
+            BatteryIntent::Charge {
+                cell_w: target_ac_w * self.charge_efficiency,
+                allow_grid: !self.solar_only_charging && grid_charge_allowed,
+            }
+        } else if target_ac_w < -IDLE_POWER_THRESHOLD_W {
+            BatteryIntent::Discharge {
+                cell_w: -target_ac_w / self.discharge_efficiency,
+            }
+        } else {
+            BatteryIntent::Charge {
+                cell_w: 0.0,
+                allow_grid: false,
+            }
+        }
     }
 
-    fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.warnings.clear();
-        self.init_typed(config, env)
-    }
-
-    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
-        out.append(&mut self.warnings);
-    }
-
-    fn island_source_available(&self) -> bool {
-        // The battery can island the home when it is grid-connected and able
-        // to discharge: SOC above its effective floor (physical min narrowed
-        // by any SOC-target window), hardware discharge capability, cell
-        // temperature above the discharge cutoff. `grid_forming` (default
-        // true) gates grid-following-only inverters that cannot form an
-        // island bus even when dischargeable. A latched IEEE 1547 trip
-        // means the inverter has ceased to energize: it cannot hold the bus
-        // up, so an island founded on it would run every load on phantom
-        // power. A DR shed is deliberately not consulted: it is a
-        // grid-supporting curtailment of grid interchange, and the
-        // islanding function is grid-forming (IEEE 1547-2018 separates the
-        // two), so a grid operator's shed must not reach through the outage
-        // gate and remove the only source serving the home.
-        let soc_floor = self
-            .soc_target_min
-            .map(|v| v.max(self.min_soc))
-            .unwrap_or(self.min_soc);
-        self.grid_forming
-            && self.grid_connected
-            && self.max_discharge_w > 0.0
-            && self.soc > soc_floor
-            && self.discharge_derate_factor() > 0.0
-            && !self
-                .der1547
-                .as_ref()
-                .is_some_and(|controller| controller.state().tripped)
-    }
-
-    fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
-        self.mode
-    }
-
-    fn step(
+    /// The DC-coupled hybrid step: harvest the shared DC bus, run the ladder,
+    /// step the IEEE 1547 layer once, commit the pack once, and publish.
+    fn step_hybrid(
         &mut self,
         env: &EnvironmentState,
         dt: Duration,
@@ -1300,156 +1457,212 @@ impl Equipment for Battery {
     ) -> std::result::Result<(), HaresError> {
         let dt_s = dt.as_secs_f64();
         let dt_hours = dt_s / SECONDS_PER_HOUR;
-
-        if dt_s <= 0.0 {
-            return Err(HaresError::Equipment(
-                "timestep must be positive".to_string(),
-            ));
-        }
-
-        // -- Read Stage 1 accumulated electrical power --
         let net_load_w = ports.electrical.net_active_w();
-
-        // Grid outage with a de-energized bus: the battery can neither charge
-        // (nothing on the bus to charge from) nor dispatch (nothing to
-        // deliver into). A dead bus during an outage is either the island's
-        // formation lag (its first step, before the source holds the bus) or
-        // a battery that cannot serve (empty, cold, disconnected,
-        // grid-following, or a latched IEEE 1547 trip); either way the
-        // dispatch is 0 W this step.
-        // Standby electronics and the cell heater lose their supply too
-        // (gated below). During islanded operation the bus is energized and
-        // dispatch proceeds normally. See docs/outage-behavior.md.
         let bus_dead = !env.grid.bus_energized();
-
-        // An unavailable period zeroing the battery's rows (`Power Outage`:
-        // `battery_charging` and `battery_discharging`) leaves the battery
-        // idle for the step, whatever the bus: an HPXML `Power Outage` is
-        // OpenStudio-HPXML's end-use convention, not a bus state, and the
-        // battery neither charges nor discharges through it. See
-        // `docs/PHYSICS_DECISIONS.md` (unavailable periods).
         let period_idle = env.unavailable_periods.zeroes_battery();
+        let grid_outage = env.grid.grid_outage();
+        let anti_island = grid_outage && !self.grid_forming;
+        let islanded = grid_outage && !bus_dead;
+        let offline = bus_dead || anti_island || period_idle || !self.grid_connected;
 
-        // -- Determine target power --
-        // While islanded (the utility out, the bus energized by an island
-        // source) the DR fraction does not scale the dispatch: a DR shed
-        // curtails grid interchange, and the island's internal balance is
-        // not grid interchange, the same separation that keeps a shed
-        // from withdrawing island availability
-        // (`island_source_available`).
-        let islanded = env.grid.grid_outage() && !bus_dead;
+        // Harvest the DC bus through the shared engine (advances soiling once,
+        // fills the per-array scratch). A prior `prepare_site_pv` has already
+        // advanced soiling and cached the harvest for this step.
+        let h_dc_w = match self.prepared_harvest_w.take() {
+            Some(prepared) => prepared,
+            None => {
+                self.harvest.step(env)?;
+                self.harvest.output().total_dc_power_w
+            }
+        };
+        let output = *self.harvest.output();
+
+        let s = self.inverter_ac_limit_w.unwrap_or(0.0);
+        let eff = HybridEfficiencies {
+            inverter: self.inverter_efficiency,
+            dc_dc: self.dc_dc_efficiency,
+            charge: self.charge_efficiency,
+            discharge: self.discharge_efficiency,
+        };
+
+        // Resolve the intent from the BMS/external control.
         let dr_fraction = if islanded {
             1.0
         } else {
             self.dr_power_fraction()
         };
-        let mut target_power_w = if self.grid_connected && !bus_dead && !period_idle {
-            self.determine_target_power(net_load_w, dt_hours, dr_fraction)?
+        let target_ac_w = if self.grid_connected && !bus_dead && !period_idle {
+            self.determine_target_power(net_load_w, dt_hours, dr_fraction, false)?
         } else {
             0.0
         };
+        let target_ac_w = if target_ac_w < 0.0 {
+            target_ac_w * self.discharge_derate_factor()
+        } else {
+            target_ac_w
+        };
+        let intent = self.hybrid_intent(target_ac_w, !grid_outage);
 
-        // -- The configured grid-code layer (grid-connected surface) --
-        // The abnormal-condition trip tables, the frequency-droop
-        // (frequency-Watt) function and the return-to-service delay apply
-        // to the inverter's grid-connected interchange, in injection
-        // space (positive = export): a tripped inverter ceases to
-        // energize (neither leg conducts), and the droop ramps the
-        // interchange toward the grid-supporting direction within the
-        // pack's charge/discharge limits. On a utility-outage step the
-        // outage model's contract governs instead - the layer is bypassed
-        // (its timers reset, a latched trip waits on the enter-service
-        // windows): an island source is never tripped off its own island.
-        // An unconfigured layer warns once on the first excursion it
-        // declines to govern. The layer's reference is a target: the
-        // pack's own SOC, temperature and limit machinery below still
-        // governs what is delivered.
-        let mut der1547_tripped = false;
-        let mut der1547_reason = crate::der1547::trip_reason::NONE;
-        let mut der1547_ride_through_s = 0.0;
-        let mut der1547_enter_service_s = 0.0;
-        let mut der1547_fw_adj_pu = 0.0;
-        // The droop's two ends are bounded the way `clamp_power` bounds
-        // the model's own output. The availability input is the
-        // deliverable discharge bound (the demand-response fraction, the
-        // export limit and the external power limit), so the under-
-        // frequency up-ramp stops at the bound the export passed below is
-        // already clamped to; the export EV carries the demand-response
-        // fraction on its availability input for the same reason. The
-        // floor is the deliverable charge bound (the same scalar
-        // composition, consumption side), so the over-frequency down-ramp
-        // cannot absorb through a service's import limit or the
-        // operator's shed. The temperature-dependent capability derates
-        // ride the delivered power, not these two operator bounds.
-        let dr_fraction = self.dr_power_fraction();
-        let hw_max = self.max_discharge_w * dr_fraction;
-        let deliverable_w = self
-            .export_limit_w
-            .map(|lim| hw_max.min(lim))
-            .unwrap_or(hw_max);
-        let deliverable_w = self
-            .external_power_limit_w
-            .map_or(deliverable_w, |pl| deliverable_w.min(pl));
-        let charge_hw_max = self.max_charge_w * dr_fraction;
-        let absorbable_w = self
-            .import_limit_w
-            .map(|lim| charge_hw_max.min(lim))
-            .unwrap_or(charge_hw_max);
-        let absorbable_w = self
-            .external_power_limit_w
-            .map_or(absorbable_w, |pl| absorbable_w.min(pl));
-        // True when the layer's reference replaced the model's own output
-        // on this step: the reference is a power command like any other,
-        // so the pack's clamp governs the delivered power below.
-        let mut layered_reference = false;
-        // The step the battery is actually dispatched on: the layer steps
-        // on every step (the trip tables watch the bus, and a trip is a
-        // de-energization), but its frequency-Watt response may not create
-        // the interchange a zeroed row, a dead bus or a disconnected pack
-        // commands away. An unavailable period is an HPXML end-use
-        // convention that leaves the battery idle for the step whatever
-        // the bus.
-        let dispatch_live = self.grid_connected && !bus_dead && !period_idle;
+        // The pack's acceptance this step: the temperature derate and charging
+        // curve (through `clamp_power`), the SOC ceiling and floor in energy
+        // terms, and the matched-impedance discharge bound.
+        let eff_min_soc = self
+            .soc_target_min
+            .map(|v| v.max(self.min_soc))
+            .unwrap_or(self.min_soc);
+        let eff_max_soc = self
+            .soc_target_max
+            .map(|v| v.min(self.max_soc))
+            .unwrap_or(self.max_soc);
+        let soc_before = self.soc;
+        let charge_blocked = !self.charge_allowed() || self.soc >= eff_max_soc;
+        let discharge_blocked = self.soc <= eff_min_soc;
+        let mut charge_ac_limit = if charge_blocked {
+            0.0
+        } else {
+            self.clamp_power_with_delivery_limits(self.max_charge_w, dr_fraction, false)?
+                .max(0.0)
+        };
+        let mut discharge_ac_limit = if discharge_blocked {
+            0.0
+        } else {
+            -self
+                .clamp_power_with_delivery_limits(-self.max_discharge_w, dr_fraction, false)?
+                .min(0.0)
+        };
+        // Match the AC-coupled path's effective capacity before deriving SOC
+        // headroom and committing cell energy.
+        let capacity_derate = self.capacity_derate_model.evaluate(self.cell_temp_c);
+        self.capacity_j = self.capacity_j_nominal * capacity_derate;
+        if !(self.capacity_j.is_finite() && self.capacity_j >= 0.0) {
+            return Err(HaresError::InvariantViolation {
+                check_name: "battery_capacity_kwh_finite_nonneg".to_string(),
+                value: self.capacity_j,
+                tolerance: 0.0,
+            });
+        }
+        // Fold the step's SOC headroom into the capability so the plan never
+        // asks for more than the pack can accept before hitting a bound.
+        if self.capacity_j > 0.0 && dt_s > 0.0 {
+            let charge_headroom_cell = ((eff_max_soc - self.soc).max(0.0)) * self.capacity_j / dt_s;
+            let discharge_headroom_cell =
+                ((self.soc - eff_min_soc).max(0.0)) * self.capacity_j / dt_s;
+            charge_ac_limit = charge_ac_limit.min(charge_headroom_cell / self.charge_efficiency);
+            discharge_ac_limit =
+                discharge_ac_limit.min(discharge_headroom_cell * self.discharge_efficiency);
+        } else if self.capacity_j == 0.0 {
+            // A fully degraded pack cannot exchange cell energy. The PV leg
+            // may still serve the AC bus, but neither battery leg may commit.
+            charge_ac_limit = 0.0;
+            discharge_ac_limit = 0.0;
+        }
+        discharge_ac_limit *= self.discharge_derate_factor();
+        // The matched-impedance discharge bound `P_max = Voc^2 / (4R)`.
+        let pack = crate::pack_electrical::PackElectrical {
+            n_series: self.n_series,
+            n_parallel: self.n_parallel,
+            cell_resistance_ohm: self.cell_resistance_ohm,
+        };
+        let cell_ocv = self.ocv_table.voltage_at_soc(self.soc);
+        let pack_ocv = pack.pack_ocv_v(cell_ocv);
+        let pack_r = pack.pack_resistance_ohm();
+        if pack_r > 0.0 && pack_ocv > 0.0 {
+            let p_max_w = pack_ocv * pack_ocv / (4.0 * pack_r);
+            discharge_ac_limit = discharge_ac_limit.min(p_max_w * self.discharge_efficiency);
+        }
+        let cap = PackCapability {
+            max_charge_w: charge_ac_limit * self.charge_efficiency,
+            max_discharge_w: discharge_ac_limit / self.discharge_efficiency,
+        };
+
+        // Site/DER/operator allowances. The coordinated pipeline owns the
+        // site budget (a later integration); this step runs uncapped except by
+        // the outage and grid-export-rule gates.
+        let grid_export_allowed = !grid_outage && self.grid_connected;
+        let grid_charge_allowed = !grid_outage && self.grid_connected;
+        let export_cap = if grid_export_allowed {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        let battery_export_allowed = grid_export_allowed
+            && !matches!(
+                self.grid_export_rule,
+                GridExportRule::Disabled | GridExportRule::SolarOnly
+            );
+        let allowances = HybridAllowances {
+            pv_export_w: export_cap.min(self.site_export_allowances.max_dc_pv_export_w),
+            battery_export_w: export_cap
+                .min(self.site_export_allowances.max_batt_discharge_export_w)
+                .min(self.export_limit_w.unwrap_or(f64::INFINITY)),
+            battery_export_allowed,
+            grid_export_allowed,
+            grid_charge_allowed,
+            grid_charge_ac_w: self.import_limit_w.unwrap_or(f64::INFINITY),
+        };
+
+        let mut plan = plan_step(h_dc_w, net_load_w, s, eff, cap, intent, allowances, offline);
+
+        // -- The configured grid-code layer steps once on the net shared
+        // inverter injection. On a trip the inverter ceases to energize and
+        // the plan is re-solved offline (all harvest booked to curtailment);
+        // an active droop reallocates in reverse priority.
+        let mut der = DerTelemetry::default();
         match &mut self.der1547 {
             Some(controller) => {
+                let p_normal_w = plan.net_injection_w();
+                let p_avail_w = (cap.max_discharge_w * self.discharge_efficiency
+                    + h_dc_w * self.inverter_efficiency)
+                    .min(s);
+                // PV available to the pack consumes charge capability before
+                // any additional AC absorption. The floor covers
+                // on-site AC surplus plus permitted utility import, not the
+                // current import a second time.
+                let pv_charge_cell_w =
+                    (cap.max_charge_w / self.dc_dc_efficiency).min(h_dc_w) * self.dc_dc_efficiency;
+                let ac_charge_headroom_w =
+                    (cap.max_charge_w - pv_charge_cell_w).max(0.0) / self.charge_efficiency;
+                let ac_charge_source_w = (-net_load_w).max(0.0)
+                    + if grid_charge_allowed {
+                        self.import_limit_w.unwrap_or(f64::INFINITY)
+                    } else {
+                        0.0
+                    };
+                let p_floor_w = -ac_charge_headroom_w.min(ac_charge_source_w).min(s);
                 let outcome = controller.step(
                     env.grid.bus_voltage_pu(),
                     env.grid.frequency_hz,
                     dt_s,
-                    !env.grid.grid_outage(),
-                    -target_power_w,
-                    deliverable_w,
-                    -absorbable_w,
+                    !grid_outage,
+                    p_normal_w,
+                    p_avail_w,
+                    p_floor_w,
                 )?;
                 if outcome.tripped {
-                    target_power_w = 0.0;
-                } else if !dispatch_live {
-                    // The step conducted nothing: the droop's anchor does
-                    // not survive it, so an excursion that ran while the
-                    // inverter was idle cannot anchor the next ramp.
+                    plan = plan_step(h_dc_w, net_load_w, s, eff, cap, intent, allowances, true);
+                } else if offline {
                     controller.note_inactive_step();
-                } else if outcome.p_ref_w != -target_power_w {
-                    // The reference governs whenever it differs from the
-                    // model's own output, even when the droop's net
-                    // adjustment is zero (a zero pre-disturbance anchor
-                    // holds injection at zero). When the droop is inactive
-                    // the layer returns the model's output bitwise, so this
-                    // comparison leaves the grid-connected path untouched.
-                    target_power_w = -outcome.p_ref_w;
-                    layered_reference = true;
+                } else if outcome.p_ref_w != p_normal_w {
+                    apply_reference(
+                        &mut plan,
+                        outcome.p_ref_w,
+                        net_load_w,
+                        s,
+                        eff,
+                        cap,
+                        allowances,
+                    );
                 }
-                der1547_tripped = outcome.tripped;
-                der1547_reason = outcome.trip_reason;
-                der1547_ride_through_s = outcome.ride_through_s;
-                der1547_enter_service_s = outcome.enter_service_s;
-                // The step's published adjustment is the one the step
-                // delivered: a step that conducted nothing publishes no
-                // adjustment, whatever the excursion the trip tables
-                // watched.
-                der1547_fw_adj_pu = if dispatch_live {
-                    outcome.fw_adj_pu
-                } else {
-                    0.0
+                der = DerTelemetry {
+                    tripped: outcome.tripped,
+                    reason: outcome.trip_reason,
+                    ride_through_s: outcome.ride_through_s,
+                    enter_service_s: outcome.enter_service_s,
+                    fw_adj_pu: if !offline && !outcome.tripped {
+                        outcome.fw_adj_pu
+                    } else {
+                        0.0
+                    },
                 };
             }
             None => {
@@ -1465,143 +1678,190 @@ impl Equipment for Battery {
                             battery = %self.descriptor.name,
                             bus_voltage_pu = v,
                             grid_frequency_hz = f,
-                            "battery inverter has no der_1547 trip tables \
+                            "hybrid battery inverter has no der_1547 trip tables \
                              configured: the grid-code voltage and frequency \
-                             response layer is inactive and the inverter rides \
-                             the excursion as a pinned source; configure \
-                             `der_1547` to enable it"
+                             response layer is inactive; configure `der_1547` \
+                             to enable it"
                         );
                     }
                 }
                 self.der1547_unconfigured_in_excursion = excursion;
             }
         }
-        if layered_reference {
-            // The droop's reference is a power command: the pack's clamp
-            // (the charge capability's temperature derate and a configured
-            // charging-curve LUT's fraction, on top of the operator bounds
-            // the layer's inputs already carry) governs what is delivered,
-            // exactly as it governs the model's own target, and exactly as
-            // the discharge derate governs the export leg below.
-            target_power_w = self.clamp_power(target_power_w, dr_fraction)?;
-        }
 
-        // -- Islanded charge clamp: no phantom grid import during an outage --
-        // While the utility is out and the bus is energized (islanded), there
-        // is no grid to import from: every watt of charge must come from
-        // on-site generation surplus already on the bus. PV and the generator
-        // run in the Independent stage before the battery, so the Stage-1
-        // accumulated `net_load_w < 0` is exactly the visible surplus. Cap
-        // any charging target at that surplus — an explicit PowerSetpoint
-        // charge command beyond it is curtailed; self-consumption is
-        // unaffected (it already charges only from surplus). Discharge is
-        // NEVER clamped here: thermal-stage loads step after the battery, so
-        // a discharge clamp would strand them — the dwelling-level island
-        // accounting (island_unserved_w / island_excess_w) captures any
-        // residual imbalance instead. See docs/outage-behavior.md.
-        if env.grid.grid_outage() && !bus_dead && target_power_w > 0.0 {
-            target_power_w = target_power_w.min((-net_load_w).max(0.0));
-        }
-
-        // -- Effective SOC bounds: physical limits narrowed by any active SOC target window --
-        let eff_min_soc = self
-            .soc_target_min
-            .map(|v| v.max(self.min_soc))
-            .unwrap_or(self.min_soc);
-        let eff_max_soc = self
-            .soc_target_max
-            .map(|v| v.min(self.max_soc))
-            .unwrap_or(self.max_soc);
-
-        // -- SOC bounds check: can we actually charge/discharge? --
-        if target_power_w > IDLE_POWER_THRESHOLD_W && self.soc >= eff_max_soc {
-            target_power_w = 0.0; // Already full
-        } else if target_power_w < -IDLE_POWER_THRESHOLD_W && self.soc <= eff_min_soc {
-            target_power_w = 0.0; // Already empty
-        }
-
-        // -- Temperature-dependent power limits --
-        // Capture intent before temp limits may zero the power
-        let wants_charge = target_power_w > IDLE_POWER_THRESHOLD_W;
-        // Charging blocked below min_charge_temp_c (Li-ion safety: lithium plating risk)
-        if wants_charge && !self.charge_allowed() {
-            target_power_w = 0.0;
-        }
-        // Discharge power derates linearly as cell temp drops
-        if target_power_w < -IDLE_POWER_THRESHOLD_W {
-            let derate = self.discharge_derate_factor();
-            target_power_w *= derate;
-        }
-
-        // -- Temperature-dependent capacity derating --
-        let capacity_derate = self.capacity_derate_model.evaluate(self.cell_temp_c);
-        self.capacity_j = self.capacity_j_nominal * capacity_derate;
-        if !(self.capacity_j.is_finite() && self.capacity_j >= 0.0) {
-            return Err(HaresError::InvariantViolation {
-                check_name: "battery_capacity_kwh_finite_nonneg".to_string(),
-                value: self.capacity_j,
-                tolerance: 0.0,
-            });
-        }
-
-        // -- Compute electrical model --
-        let (power_w, _ohmic_loss_w, terminal_v, current_a) =
-            self.compute_electrical(target_power_w);
-
-        // -- Update SOC from charge/discharge --
-        // DC power seen by the cells after inverter conversion.
-        // The terminal-voltage model in compute_electrical() already embeds ohmic
-        // losses in the power balance -- do NOT subtract I²R again here.
-        let soc_before = self.soc; // true pre-step SOC, before power and self-discharge
-        let dc_power_w = if power_w > 0.0 {
-            power_w * self.charge_efficiency
-        } else {
-            power_w / self.discharge_efficiency
-        };
-        let energy_delta_j = dc_power_w * dt_s;
-        // Guard against division by zero when battery has no effective capacity
-        // (fully degraded, SOH=0). The SOC cannot change without capacity to store
-        // energy. We guard the SOC update specifically rather than returning early
-        // from step() so that degradation tracking — which updates SOH — continues.
+        // -- Single pack commit --
+        let cell_request = plan.cell_net_w;
+        let solved = pack.solve(cell_ocv, cell_request);
+        debug_assert!(
+            !solved.clamped_to_p_max,
+            "the hybrid capability must include the matched-impedance bound"
+        );
+        let ohmic_loss_w = solved.ohmic_loss_w;
+        let terminal_v = solved.terminal_v;
+        let current_a = solved.current_a;
         if self.capacity_j > 0.0 {
-            self.soc += energy_delta_j / self.capacity_j;
+            self.soc += cell_request * dt_s / self.capacity_j;
         }
-        // The operating bounds govern the power-driven update: the floor
-        // stops discharge, the ceiling stops charge. Neither bound lifts a
-        // pack that enters below the floor: a SOC eased below it by the
-        // passive loss must not be recharged by the clamp (the loss would
-        // be refunded free every step, with zero metered power).
         let soc_floor = eff_min_soc.min(soc_before);
         self.soc = self.soc.clamp(soc_floor, eff_max_soc);
 
-        // Recompute actual grid power and ohmic losses if SOC was clamped.
-        // When SOC hits a bound, the actual energy transferred differs from
-        // the target, so we must recompute losses from the actual current.
-        let actual_soc_delta = self.soc - soc_before;
-        let actual_cell_energy_j = actual_soc_delta * self.capacity_j;
-        let (actual_power_w, ohmic_loss_w) =
-            if actual_soc_delta.abs() < f64::EPSILON && power_w.abs() > IDLE_POWER_THRESHOLD_W {
-                // SOC didn't change -- we hit a bound, no real power transfer
-                (0.0, 0.0)
-            } else if power_w.abs() < IDLE_POWER_THRESHOLD_W {
-                (0.0, 0.0)
-            } else {
-                // actual_cell_energy_j is the DC energy into/out of cells.
-                // Recover AC grid power from DC cell power + inverter conversion.
-                let actual_cell_power_w = actual_cell_energy_j / dt_s;
-                // Recompute ohmic losses from actual cell DC power (use effective DC power as proxy).
-                // Since compute_electrical works in AC terms, pass the scaled AC equivalent.
-                let ac_equivalent_w = if actual_cell_energy_j > 0.0 {
-                    // Charging: cell DC → AC = DC / charge_eta
-                    actual_cell_power_w / self.charge_efficiency
-                } else {
-                    // Discharging: cell DC → AC = DC * discharge_eta
-                    actual_cell_power_w * self.discharge_efficiency
-                };
-                let (_, actual_ohmic_w, _, _) = self.compute_electrical(ac_equivalent_w);
-                (ac_equivalent_w, actual_ohmic_w)
-            };
+        // -- Publish the hybrid channels --
+        let mean_irradiance_w_m2 = output.mean_irradiance_w_m2;
+        // An offline inverter extracts no DC even though the array still
+        // receives irradiance, so the extraction channel reports zero while
+        // the resource channel keeps the measured irradiance.
+        let dc_extracted_w = if plan.offline { 0.0 } else { h_dc_w };
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dc_power_kw,
+            tk::DC_POWER_KW,
+            dc_extracted_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inverter_clipping_kw,
+            tk::INVERTER_CLIPPING_KW,
+            plan.inverter_clip_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.curtailment_kw,
+            tk::CURTAILMENT_KW,
+            plan.site_curtail_dc_w + plan.der_curtail_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.irradiance_w_m2,
+            tk::IRRADIANCE_W_M2,
+            mean_irradiance_w_m2,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.soiling_ratio,
+            tk::SOILING_RATIO,
+            output.soiling_ratio,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.shading_factor,
+            tk::SHADING_FACTOR,
+            output.mean_shading_factor,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dc_available_kw,
+            tk::DC_AVAILABLE_KW,
+            h_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.clipping_recovery_dc_kw,
+            tk::CLIPPING_RECOVERY_DC_KW,
+            plan.clipping_recovery_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.battery_withhold_kw,
+            tk::BATTERY_WITHHOLD_KW,
+            plan.withhold_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pv_to_load_kw,
+            tk::PV_TO_LOAD_KW,
+            plan.pv_to_load_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pv_to_battery_dc_kw,
+            tk::PV_TO_BATTERY_DC_KW,
+            plan.pv_to_pack_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pv_to_grid_kw,
+            tk::PV_TO_GRID_KW,
+            plan.pv_export_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.battery_to_load_kw,
+            tk::BATTERY_TO_LOAD_KW,
+            plan.pack_to_load_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.battery_to_grid_kw,
+            tk::BATTERY_TO_GRID_KW,
+            plan.pack_export_dc_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.grid_to_battery_kw,
+            tk::GRID_TO_BATTERY_KW,
+            plan.grid_to_pack_ac_w,
+        );
+        if self.harvest.iam_active() {
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.iam_factor,
+                tk::IAM_FACTOR,
+                output.iam_factor,
+            );
+        }
+        if self.harvest.bifacial_active() {
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.rear_irradiance_w_m2,
+                tk::REAR_IRRADIANCE_W_M2,
+                output.mean_rear_irradiance_w_m2,
+            );
+        }
 
+        let result = self.finish_step(
+            env,
+            dt,
+            ports,
+            plan.p_inv_ac_w,
+            !bus_dead && !anti_island && !der.tripped,
+            ohmic_loss_w,
+            terminal_v,
+            current_a,
+            soc_before,
+            der,
+        );
+        let standby_w = self
+            .telemetry_caches
+            .standby_power_w
+            .get(&self.telemetry, tk::STANDBY_POWER_W)
+            .unwrap_or(0.0);
+        let heater_w = self
+            .telemetry_caches
+            .heater_power_w
+            .get(&self.telemetry, tk::HEATER_POWER_W)
+            .unwrap_or(0.0);
+        let pv_ac_w = (plan.pv_to_load_dc_w + plan.pv_export_dc_w) * self.inverter_efficiency;
+        let batt_ac_w =
+            (plan.pack_to_load_dc_w + plan.pack_export_dc_w) * self.discharge_efficiency;
+        self.power_attribution = Some(EquipmentPowerAttribution {
+            primary_ac_w: plan.ac_to_pack_ac_w() - batt_ac_w + standby_w + heater_w,
+            dc_pv_ac_generation_w: pv_ac_w,
+            dc_pv_to_battery_w: plan.pv_to_pack_dc_w,
+        });
+        result
+    }
+}
+
+impl Battery {
+    /// The step tail shared by the AC-coupled and DC-coupled hybrid paths:
+    /// self-discharge, the cell heater and thermal model, standby, reactive
+    /// power, the port write, the operating mode, the daily degradation
+    /// update, rainflow, telemetry, the core output and the demand-response
+    /// advance. `actual_power_w` is the battery's net AC grid-side power
+    /// (positive = charging/importing), `ac_energized` whether the inverter
+    /// and its AC auxiliaries may exchange power, and `soc_before` the
+    /// pre-step SOC.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shared step tail forwards each path's resolved commit values explicitly"
+    )]
+    fn finish_step(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+        actual_power_w: f64,
+        ac_energized: bool,
+        ohmic_loss_w: f64,
+        terminal_v: f64,
+        current_a: f64,
+        soc_before: f64,
+        der: DerTelemetry,
+    ) -> std::result::Result<(), HaresError> {
+        let dt_s = dt.as_secs_f64();
         // -- Apply self-discharge --
         // Self-discharge: absolute SOC loss per OCHRE Battery.py:337-338
         // (Li-ion calendar aging), applied after the power update and its
@@ -1619,9 +1879,9 @@ impl Equipment for Battery {
         // from freezing regardless of charge/discharge demand. Tesla PW3 Heat
         // Mode and similar systems run proactively to maintain cells above the
         // min_charge_temp threshold.
-        // A de-energized bus removes the heater's supply — it is an AC
-        // standby load, not powered from the cells.
-        let heater_w = if !bus_dead
+        // A de-energized AC supply removes the heater's supply: it is an AC
+        // load, not powered from the cells.
+        let heater_w = if ac_energized
             && self.heater_power_w > 0.0
             && self.cell_temp_c <= self.heater_threshold_c
         {
@@ -1650,10 +1910,14 @@ impl Equipment for Battery {
             self.cell_temp_c += dt_cell;
         }
 
-        // -- Standby power is consumed whenever the bus is energized --
-        // (grid up or islanded); a dead bus removes the supply for the
-        // battery's own control electronics.
-        let standby_w = if bus_dead { 0.0 } else { self.standby_power_w };
+        // -- Standby power is consumed whenever the AC supply is energized --
+        // (grid up or islanded); a dead bus or cease-to-energize state removes
+        // the supply for the battery's own control electronics.
+        let standby_w = if ac_energized {
+            self.standby_power_w
+        } else {
+            0.0
+        };
         let port_power_w = actual_power_w + standby_w + heater_w;
 
         // -- Reactive power: control-precedence then baseline pf --
@@ -1666,9 +1930,9 @@ impl Equipment for Battery {
         // cell-heater power on top (`port_power_w`). Standby electronics and
         // the resistive heater are not inverter throughput, so port-level
         // Q/P deviates slightly from tan(acos(pf)) whenever they draw power.
-        // A de-energized bus produces no vars either — a commanded
-        // q-setpoint cannot be served by an idle inverter on a dead bus.
-        let reactive_power_var = if bus_dead {
+        // A de-energized inverter produces no vars either: a commanded
+        // q-setpoint cannot be served while the inverter is offline.
+        let reactive_power_var = if !ac_energized {
             0.0
         } else {
             match self.q_setpoint_var {
@@ -1836,27 +2100,27 @@ impl Equipment for Battery {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.der1547_tripped,
             tk::DER1547_TRIPPED,
-            f64::from(der1547_tripped),
+            f64::from(der.tripped),
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.der1547_trip_reason,
             tk::DER1547_TRIP_REASON,
-            f64::from(der1547_reason),
+            f64::from(der.reason),
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.der1547_ride_through_s,
             tk::DER1547_RIDE_THROUGH_S,
-            der1547_ride_through_s,
+            der.ride_through_s,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.der1547_enter_service_s,
             tk::DER1547_ENTER_SERVICE_S,
-            der1547_enter_service_s,
+            der.enter_service_s,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.der1547_fw_adj_pu,
             tk::DER1547_FW_ADJ_PU,
-            der1547_fw_adj_pu,
+            der.fw_adj_pu,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.der1547_unconfigured_excursions,
@@ -1871,7 +2135,7 @@ impl Equipment for Battery {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.standby_power_w,
             tk::STANDBY_POWER_W,
-            self.standby_power_w,
+            standby_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.cell_temp_c,
@@ -1973,6 +2237,469 @@ impl Equipment for Battery {
 
         Ok(())
     }
+}
+
+impl Equipment for Battery {
+    fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+        vec![
+            hares_types::ResolvedParameter::new(
+                "energy_capacity_j",
+                self.capacity_j,
+                hares_types::Unit::Joule,
+            ),
+            hares_types::ResolvedParameter::new(
+                "power_capacity_w",
+                self.max_charge_w,
+                hares_types::Unit::Watt,
+            ),
+            hares_types::ResolvedParameter::new(
+                "round_trip_efficiency",
+                self.charge_efficiency * self.discharge_efficiency,
+                hares_types::Unit::Fraction,
+            ),
+        ]
+    }
+
+    fn descriptor(&self) -> &EquipmentDescriptor {
+        &self.descriptor
+    }
+
+    fn ports(&self) -> &[PortDeclaration] {
+        &self.ports
+    }
+
+    fn pv_orientations(&self) -> Vec<crate::pv::PvOrientation> {
+        self.harvest.pv_orientations()
+    }
+
+    fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
+        self.harvest.roof_attachments().to_vec()
+    }
+
+    fn has_integrated_dc_pv(&self) -> bool {
+        self.hybrid_active()
+    }
+
+    fn prepare_site_pv(&mut self, env: &EnvironmentState, _dt: Duration) -> crate::Result<()> {
+        if !self.hybrid_active() {
+            return Ok(());
+        }
+        self.harvest.step(env)?;
+        self.prepared_harvest_w = Some(self.harvest.output().total_dc_power_w);
+        Ok(())
+    }
+
+    fn set_site_export_allowances(
+        &mut self,
+        allowances: EquipmentSiteExportAllowances,
+    ) -> crate::Result<()> {
+        for (name, value) in [
+            ("max_ac_export_w", allowances.max_ac_export_w),
+            ("max_dc_pv_export_w", allowances.max_dc_pv_export_w),
+            (
+                "max_batt_discharge_export_w",
+                allowances.max_batt_discharge_export_w,
+            ),
+        ] {
+            if value.is_nan() || value < 0.0 {
+                return Err(HaresError::Control(format!(
+                    "battery site export allowance {name} must be non-negative or +inf, got {value}"
+                )));
+            }
+        }
+        self.site_export_allowances = allowances;
+        Ok(())
+    }
+
+    fn power_attribution(&self) -> Option<EquipmentPowerAttribution> {
+        self.power_attribution
+    }
+
+    fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.warnings.clear();
+        self.init_typed(config, env)
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
+    }
+
+    fn island_source_available(&self) -> bool {
+        // The battery can island the home when it is grid-connected and able
+        // to discharge: SOC above its effective floor (physical min narrowed
+        // by any SOC-target window), hardware discharge capability, cell
+        // temperature above the discharge cutoff. `grid_forming` (default
+        // true) gates grid-following-only inverters that cannot form an
+        // island bus even when dischargeable. A latched IEEE 1547 trip
+        // means the inverter has ceased to energize: it cannot hold the bus
+        // up, so an island founded on it would run every load on phantom
+        // power. A DR shed is deliberately not consulted: it is a
+        // grid-supporting curtailment of grid interchange, and the
+        // islanding function is grid-forming (IEEE 1547-2018 separates the
+        // two), so a grid operator's shed must not reach through the outage
+        // gate and remove the only source serving the home.
+        let soc_floor = self
+            .soc_target_min
+            .map(|v| v.max(self.min_soc))
+            .unwrap_or(self.min_soc);
+        self.grid_forming
+            && self.grid_connected
+            && self.max_discharge_w > 0.0
+            && self.soc > soc_floor
+            && self.discharge_derate_factor() > 0.0
+            && !self
+                .der1547
+                .as_ref()
+                .is_some_and(|controller| controller.state().tripped)
+    }
+
+    fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
+        self.mode
+    }
+
+    fn step(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+    ) -> std::result::Result<(), HaresError> {
+        let dt_s = dt.as_secs_f64();
+        let dt_hours = dt_s / SECONDS_PER_HOUR;
+
+        if dt_s <= 0.0 {
+            return Err(HaresError::Equipment(
+                "timestep must be positive".to_string(),
+            ));
+        }
+
+        // A hybrid battery owns the shared DC/AC inverter: its step runs the
+        // DC-bus ladder instead of the AC-coupled charge/discharge path.
+        if self.hybrid_active() {
+            return self.step_hybrid(env, dt, ports);
+        }
+
+        // -- Read Stage 1 accumulated electrical power --
+        let net_load_w = ports.electrical.net_active_w();
+
+        // Grid outage with a de-energized bus: the battery can neither charge
+        // (nothing on the bus to charge from) nor dispatch (nothing to
+        // deliver into). A dead bus during an outage is either the island's
+        // formation lag (its first step, before the source holds the bus) or
+        // a battery that cannot serve (empty, cold, disconnected,
+        // grid-following, or a latched IEEE 1547 trip); either way the
+        // dispatch is 0 W this step.
+        // Standby electronics and the cell heater lose their supply too
+        // (gated below). During islanded operation the bus is energized and
+        // dispatch proceeds normally. See docs/outage-behavior.md.
+        let bus_dead = !env.grid.bus_energized();
+
+        // An unavailable period zeroing the battery's rows (`Power Outage`:
+        // `battery_charging` and `battery_discharging`) leaves the battery
+        // idle for the step, whatever the bus: an HPXML `Power Outage` is
+        // OpenStudio-HPXML's end-use convention, not a bus state, and the
+        // battery neither charges nor discharges through it. See
+        // `docs/PHYSICS_DECISIONS.md` (unavailable periods).
+        let period_idle = env.unavailable_periods.zeroes_battery();
+
+        // -- Determine target power --
+        // While islanded (the utility out, the bus energized by an island
+        // source) the DR fraction does not scale the dispatch: a DR shed
+        // curtails grid interchange, and the island's internal balance is
+        // not grid interchange, the same separation that keeps a shed
+        // from withdrawing island availability
+        // (`island_source_available`).
+        let islanded = env.grid.grid_outage() && !bus_dead;
+        let dr_fraction = if islanded {
+            1.0
+        } else {
+            self.dr_power_fraction()
+        };
+        let mut target_power_w = if self.grid_connected && !bus_dead && !period_idle {
+            self.determine_target_power(net_load_w, dt_hours, dr_fraction, true)?
+        } else {
+            0.0
+        };
+
+        // -- The configured grid-code layer (grid-connected surface) --
+        // The abnormal-condition trip tables, the frequency-droop
+        // (frequency-Watt) function and the return-to-service delay apply
+        // to the inverter's grid-connected interchange, in injection
+        // space (positive = export): a tripped inverter ceases to
+        // energize (neither leg conducts), and the droop ramps the
+        // interchange toward the grid-supporting direction within the
+        // pack's charge/discharge limits. On a utility-outage step the
+        // outage model's contract governs instead - the layer is bypassed
+        // (its timers reset, a latched trip waits on the enter-service
+        // windows): an island source is never tripped off its own island.
+        // An unconfigured layer warns once on the first excursion it
+        // declines to govern. The layer's reference is a target: the
+        // pack's own SOC, temperature and limit machinery below still
+        // governs what is delivered.
+        let mut der1547_tripped = false;
+        let mut der1547_reason = crate::der1547::trip_reason::NONE;
+        let mut der1547_ride_through_s = 0.0;
+        let mut der1547_enter_service_s = 0.0;
+        let mut der1547_fw_adj_pu = 0.0;
+        // The droop's two ends are bounded the way `clamp_power` bounds
+        // the model's own output. The availability input is the
+        // deliverable discharge bound (the demand-response fraction, the
+        // export limit and the external power limit), so the under-
+        // frequency up-ramp stops at the bound the export passed below is
+        // already clamped to; the export EV carries the demand-response
+        // fraction on its availability input for the same reason. The
+        // floor is the deliverable charge bound (the same scalar
+        // composition, consumption side), so the over-frequency down-ramp
+        // cannot absorb through a service's import limit or the
+        // operator's shed. The temperature-dependent capability derates
+        // ride the delivered power, not these two operator bounds.
+        let dr_fraction = self.dr_power_fraction();
+        let hw_max = self.max_discharge_w * dr_fraction;
+        let deliverable_w = self
+            .export_limit_w
+            .map(|lim| hw_max.min(lim))
+            .unwrap_or(hw_max);
+        let deliverable_w = self
+            .external_power_limit_w
+            .map_or(deliverable_w, |pl| deliverable_w.min(pl))
+            .min(net_load_w.max(0.0) + self.site_export_allowances.max_ac_export_w);
+        let charge_hw_max = self.max_charge_w * dr_fraction;
+        let absorbable_w = self
+            .import_limit_w
+            .map(|lim| charge_hw_max.min(lim))
+            .unwrap_or(charge_hw_max);
+        let absorbable_w = self
+            .external_power_limit_w
+            .map_or(absorbable_w, |pl| absorbable_w.min(pl));
+        // True when the layer's reference replaced the model's own output
+        // on this step: the reference is a power command like any other,
+        // so the pack's clamp governs the delivered power below.
+        let mut layered_reference = false;
+        // The step the battery is actually dispatched on: the layer steps
+        // on every step (the trip tables watch the bus, and a trip is a
+        // de-energization), but its frequency-Watt response may not create
+        // the interchange a zeroed row, a dead bus or a disconnected pack
+        // commands away. An unavailable period is an HPXML end-use
+        // convention that leaves the battery idle for the step whatever
+        // the bus.
+        let dispatch_live = self.grid_connected && !bus_dead && !period_idle;
+        match &mut self.der1547 {
+            Some(controller) => {
+                let outcome = controller.step(
+                    env.grid.bus_voltage_pu(),
+                    env.grid.frequency_hz,
+                    dt_s,
+                    !env.grid.grid_outage(),
+                    -target_power_w,
+                    deliverable_w,
+                    -absorbable_w,
+                )?;
+                if outcome.tripped {
+                    target_power_w = 0.0;
+                } else if !dispatch_live {
+                    // The step conducted nothing: the droop's anchor does
+                    // not survive it, so an excursion that ran while the
+                    // inverter was idle cannot anchor the next ramp.
+                    controller.note_inactive_step();
+                } else if outcome.p_ref_w != -target_power_w {
+                    // The reference governs whenever it differs from the
+                    // model's own output, even when the droop's net
+                    // adjustment is zero (a zero pre-disturbance anchor
+                    // holds injection at zero). When the droop is inactive
+                    // the layer returns the model's output bitwise, so this
+                    // comparison leaves the grid-connected path untouched.
+                    target_power_w = -outcome.p_ref_w;
+                    layered_reference = true;
+                }
+                der1547_tripped = outcome.tripped;
+                der1547_reason = outcome.trip_reason;
+                der1547_ride_through_s = outcome.ride_through_s;
+                der1547_enter_service_s = outcome.enter_service_s;
+                // The step's published adjustment is the one the step
+                // delivered: a step that conducted nothing publishes no
+                // adjustment, whatever the excursion the trip tables
+                // watched.
+                der1547_fw_adj_pu = if dispatch_live {
+                    outcome.fw_adj_pu
+                } else {
+                    0.0
+                };
+            }
+            None => {
+                let v = env.grid.bus_voltage_pu();
+                let f = env.grid.frequency_hz;
+                let excursion = env.grid.bus_energized()
+                    && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
+                if excursion && !self.der1547_unconfigured_in_excursion {
+                    self.der1547_unconfigured_excursions += 1;
+                    if !self.der1547_unconfigured_warned {
+                        self.der1547_unconfigured_warned = true;
+                        tracing::warn!(
+                            battery = %self.descriptor.name,
+                            bus_voltage_pu = v,
+                            grid_frequency_hz = f,
+                            "battery inverter has no der_1547 trip tables \
+                             configured: the grid-code voltage and frequency \
+                             response layer is inactive and the inverter rides \
+                             the excursion as a pinned source; configure \
+                             `der_1547` to enable it"
+                        );
+                    }
+                }
+                self.der1547_unconfigured_in_excursion = excursion;
+            }
+        }
+        if layered_reference {
+            // The droop's reference is a power command: the pack's clamp
+            // (the charge capability's temperature derate and a configured
+            // charging-curve LUT's fraction, on top of the operator bounds
+            // the layer's inputs already carry) governs what is delivered,
+            // exactly as it governs the model's own target, and exactly as
+            // the discharge derate governs the export leg below.
+            target_power_w = self.clamp_power(target_power_w, dr_fraction)?;
+        }
+
+        // -- Islanded charge clamp: no phantom grid import during an outage --
+        // While the utility is out and the bus is energized (islanded), there
+        // is no grid to import from: every watt of charge must come from
+        // on-site generation surplus already on the bus. PV and the generator
+        // run in the Independent stage before the battery, so the Stage-1
+        // accumulated `net_load_w < 0` is exactly the visible surplus. Cap
+        // any charging target at that surplus: an explicit PowerSetpoint
+        // charge command beyond it is curtailed; self-consumption is
+        // unaffected (it already charges only from surplus). Discharge is
+        // NEVER clamped here: thermal-stage loads step after the battery, so
+        // a discharge clamp would strand them. The dwelling-level island
+        // accounting (island_unserved_w / island_excess_w) captures any
+        // residual imbalance instead. See docs/outage-behavior.md.
+        if env.grid.grid_outage() && !bus_dead && target_power_w > 0.0 {
+            target_power_w = target_power_w.min((-net_load_w).max(0.0));
+        }
+
+        // The site allowance caps only the exported portion; discharge that
+        // serves the already-committed local load remains available.
+        if target_power_w < 0.0 {
+            let deliverable_w = net_load_w.max(0.0) + self.site_export_allowances.max_ac_export_w;
+            target_power_w = target_power_w.max(-deliverable_w);
+        }
+
+        // -- Effective SOC bounds: physical limits narrowed by any active SOC target window --
+        let eff_min_soc = self
+            .soc_target_min
+            .map(|v| v.max(self.min_soc))
+            .unwrap_or(self.min_soc);
+        let eff_max_soc = self
+            .soc_target_max
+            .map(|v| v.min(self.max_soc))
+            .unwrap_or(self.max_soc);
+
+        // -- SOC bounds check: can we actually charge/discharge? --
+        if target_power_w > IDLE_POWER_THRESHOLD_W && self.soc >= eff_max_soc {
+            target_power_w = 0.0; // Already full
+        } else if target_power_w < -IDLE_POWER_THRESHOLD_W && self.soc <= eff_min_soc {
+            target_power_w = 0.0; // Already empty
+        }
+
+        // -- Temperature-dependent power limits --
+        // Capture intent before temp limits may zero the power
+        let wants_charge = target_power_w > IDLE_POWER_THRESHOLD_W;
+        // Charging blocked below min_charge_temp_c (Li-ion safety: lithium plating risk)
+        if wants_charge && !self.charge_allowed() {
+            target_power_w = 0.0;
+        }
+        // Discharge power derates linearly as cell temp drops
+        if target_power_w < -IDLE_POWER_THRESHOLD_W {
+            let derate = self.discharge_derate_factor();
+            target_power_w *= derate;
+        }
+
+        // -- Temperature-dependent capacity derating --
+        let capacity_derate = self.capacity_derate_model.evaluate(self.cell_temp_c);
+        self.capacity_j = self.capacity_j_nominal * capacity_derate;
+        if !(self.capacity_j.is_finite() && self.capacity_j >= 0.0) {
+            return Err(HaresError::InvariantViolation {
+                check_name: "battery_capacity_kwh_finite_nonneg".to_string(),
+                value: self.capacity_j,
+                tolerance: 0.0,
+            });
+        }
+
+        // -- Compute electrical model --
+        let (power_w, _ohmic_loss_w, terminal_v, current_a) =
+            self.compute_electrical(target_power_w);
+
+        // -- Update SOC from charge/discharge --
+        // DC power seen by the cells after inverter conversion.
+        // The terminal-voltage model in compute_electrical() already embeds ohmic
+        // losses in the power balance -- do NOT subtract I²R again here.
+        let soc_before = self.soc; // true pre-step SOC, before power and self-discharge
+        let dc_power_w = if power_w > 0.0 {
+            power_w * self.charge_efficiency
+        } else {
+            power_w / self.discharge_efficiency
+        };
+        let energy_delta_j = dc_power_w * dt_s;
+        // Guard against division by zero when battery has no effective capacity
+        // (fully degraded, SOH=0). The SOC cannot change without capacity to store
+        // energy. We guard the SOC update specifically rather than returning early
+        // from step() so that degradation tracking, which updates SOH, continues.
+        if self.capacity_j > 0.0 {
+            self.soc += energy_delta_j / self.capacity_j;
+        }
+        // The operating bounds govern the power-driven update: the floor
+        // stops discharge, the ceiling stops charge. Neither bound lifts a
+        // pack that enters below the floor: a SOC eased below it by the
+        // passive loss must not be recharged by the clamp (the loss would
+        // be refunded free every step, with zero metered power).
+        let soc_floor = eff_min_soc.min(soc_before);
+        self.soc = self.soc.clamp(soc_floor, eff_max_soc);
+
+        // Recompute actual grid power and ohmic losses if SOC was clamped.
+        // When SOC hits a bound, the actual energy transferred differs from
+        // the target, so we must recompute losses from the actual current.
+        let actual_soc_delta = self.soc - soc_before;
+        let actual_cell_energy_j = actual_soc_delta * self.capacity_j;
+        let (actual_power_w, ohmic_loss_w) =
+            if actual_soc_delta.abs() < f64::EPSILON && power_w.abs() > IDLE_POWER_THRESHOLD_W {
+                // SOC didn't change -- we hit a bound, no real power transfer
+                (0.0, 0.0)
+            } else if power_w.abs() < IDLE_POWER_THRESHOLD_W {
+                (0.0, 0.0)
+            } else {
+                // actual_cell_energy_j is the DC energy into/out of cells.
+                // Recover AC grid power from DC cell power + inverter conversion.
+                let actual_cell_power_w = actual_cell_energy_j / dt_s;
+                // Recompute ohmic losses from actual cell DC power (use effective DC power as proxy).
+                // Since compute_electrical works in AC terms, pass the scaled AC equivalent.
+                let ac_equivalent_w = if actual_cell_energy_j > 0.0 {
+                    // Charging: cell DC → AC = DC / charge_eta
+                    actual_cell_power_w / self.charge_efficiency
+                } else {
+                    // Discharging: cell DC → AC = DC * discharge_eta
+                    actual_cell_power_w * self.discharge_efficiency
+                };
+                let (_, actual_ohmic_w, _, _) = self.compute_electrical(ac_equivalent_w);
+                (ac_equivalent_w, actual_ohmic_w)
+            };
+
+        self.finish_step(
+            env,
+            dt,
+            ports,
+            actual_power_w,
+            !bus_dead,
+            ohmic_loss_w,
+            terminal_v,
+            current_a,
+            soc_before,
+            DerTelemetry {
+                tripped: der1547_tripped,
+                reason: der1547_reason,
+                ride_through_s: der1547_ride_through_s,
+                enter_service_s: der1547_enter_service_s,
+                fw_adj_pu: der1547_fw_adj_pu,
+            },
+        )
+    }
 
     fn telemetry(&self) -> &Telemetry {
         &self.telemetry
@@ -2020,7 +2747,9 @@ impl Equipment for Battery {
         //     timers, trip latch, enter-service accumulation,
         //     frequency-droop latch) and the unconfigured layer's
         //     excursion counter and warn latch.
-        4
+        // v5: gained the DC-coupled PV soiling state so a hybrid's Kimber
+        //     soiling model resumes bit-identically.
+        5
     }
 
     fn stored_energy_j(&self) -> Option<f64> {
@@ -2059,6 +2788,7 @@ impl Equipment for Battery {
                 der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
                 der1547_unconfigured_warned: self.der1547_unconfigured_warned,
                 der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
+                dc_pv_soiling_state: self.harvest.soiling_state().cloned(),
             },
             Self::checkpoint_version(),
             "Battery",
@@ -2105,6 +2835,17 @@ impl Equipment for Battery {
         if let Some(controller) = &mut self.der1547 {
             controller.restore_state(cp.der1547_state);
         }
+
+        // Restore the DC-coupled PV soiling state and clear the ephemeral
+        // prepared-PV scratch: a restored battery re-harvests on its next step
+        // rather than replaying a stale pre-checkpoint harvest.
+        self.harvest.restore_soiling(
+            self.harvest.soiling_config().cloned(),
+            cp.dc_pv_soiling_state,
+        );
+        self.prepared_harvest_w = None;
+        self.power_attribution = None;
+        self.site_export_allowances = EquipmentSiteExportAllowances::default();
 
         // Recompute capacity_kwh_nominal from rated capacity and restored SOH.
         let soh = 1.0 - self.degradation.capacity_fade_fraction();
@@ -2616,6 +3357,115 @@ fn battery_telemetry_fields() -> Vec<TelemetryField> {
     ]
 }
 
+/// Every telemetry channel a hybrid battery registers on top of the base
+/// AC-coupled set. Used to unregister the channels on an AC-coupled re-init.
+const HYBRID_TELEMETRY_KEYS: &[&str] = &[
+    tk::DC_POWER_KW,
+    tk::INVERTER_CLIPPING_KW,
+    tk::CURTAILMENT_KW,
+    tk::IRRADIANCE_W_M2,
+    tk::SOILING_RATIO,
+    tk::SHADING_FACTOR,
+    tk::DC_AVAILABLE_KW,
+    tk::CLIPPING_RECOVERY_DC_KW,
+    tk::BATTERY_WITHHOLD_KW,
+    tk::PV_TO_LOAD_KW,
+    tk::PV_TO_BATTERY_DC_KW,
+    tk::PV_TO_GRID_KW,
+    tk::BATTERY_TO_LOAD_KW,
+    tk::BATTERY_TO_GRID_KW,
+    tk::GRID_TO_BATTERY_KW,
+    tk::IAM_FACTOR,
+    tk::REAR_IRRADIANCE_W_M2,
+];
+
+/// The hybrid battery's telemetry declarations. The reused PV keys
+/// (`DC_POWER_KW`, `INVERTER_CLIPPING_KW`, `CURTAILMENT_KW`,
+/// `IRRADIANCE_W_M2`, `SOILING_RATIO`, `SHADING_FACTOR`, and the conditional
+/// `IAM_FACTOR` / `REAR_IRRADIANCE_W_M2`) match the standalone PV
+/// declarations exactly in unit, kind, aggregation and sampling so a hybrid
+/// and a standalone PV can coexist in one catalogue without a declaration
+/// conflict. The hybrid never declares `CELL_TEMP_C` for the PV module: that
+/// channel stays the battery cells' own.
+fn hybrid_telemetry_fields(iam_active: bool, bifacial_active: bool) -> Vec<TelemetryField> {
+    let mut fields = vec![
+        TelemetryField::power_kw(
+            tk::DC_POWER_KW,
+            "Total PV DC output power before inverter efficiency and curtailment",
+        ),
+        TelemetryField::power_kw(
+            tk::INVERTER_CLIPPING_KW,
+            "Power lost to inverter AC capacity clipping (DC/AC ratio > 1)",
+        ),
+        TelemetryField::power_kw(
+            tk::CURTAILMENT_KW,
+            "Power curtailed by the active power limit or device export limit",
+        ),
+        TelemetryField::flow_mean(
+            tk::IRRADIANCE_W_M2,
+            hares_types::Unit::WattPerSquareMeter,
+            "Capacity-weighted effective electrical plane-of-array irradiance, including \
+             optical modifiers, front soiling and bifaciality-weighted rear irradiance",
+        ),
+        TelemetryField::ratio(
+            tk::SOILING_RATIO,
+            "PV soiling ratio (1.0 = clean, < 1.0 = soiled). Kimber model.",
+        ),
+        TelemetryField::ratio(
+            tk::SHADING_FACTOR,
+            "Capacity-weighted POA shading factor (1.0 = unshaded, 0.0 = fully shaded)",
+        ),
+        TelemetryField::power_kw(
+            tk::DC_AVAILABLE_KW,
+            "Available PV DC harvest before the inverter, load and pack allocations",
+        ),
+        TelemetryField::power_kw(
+            tk::CLIPPING_RECOVERY_DC_KW,
+            "PV DC above the shared inverter's AC ceiling that the pack recovered",
+        ),
+        TelemetryField::power_kw(
+            tk::BATTERY_WITHHOLD_KW,
+            "Requested cell charge the pack declined (SOC, temperature, curve or \
+             matched-impedance limit)",
+        ),
+        TelemetryField::power_kw(
+            tk::PV_TO_LOAD_KW,
+            "PV DC inverted to serve the local AC load",
+        ),
+        TelemetryField::power_kw(
+            tk::PV_TO_BATTERY_DC_KW,
+            "PV DC routed through the DC/DC converter into the pack",
+        ),
+        TelemetryField::power_kw(tk::PV_TO_GRID_KW, "PV DC inverted for AC export"),
+        TelemetryField::power_kw(
+            tk::BATTERY_TO_LOAD_KW,
+            "Pack DC discharged to serve the local AC load",
+        ),
+        TelemetryField::power_kw(tk::BATTERY_TO_GRID_KW, "Pack DC discharged for AC export"),
+        TelemetryField::power_kw(
+            tk::GRID_TO_BATTERY_KW,
+            "AC power rectified from the grid into the pack",
+        ),
+    ];
+    if iam_active {
+        fields.push(TelemetryField::ratio(
+            tk::IAM_FACTOR,
+            "Aggregate post-IAM front plane-of-array irradiance over the pre-IAM shaded \
+             front plane-of-array irradiance",
+        ));
+    }
+    if bifacial_active {
+        fields.push(TelemetryField::flow_mean(
+            tk::REAR_IRRADIANCE_W_M2,
+            hares_types::Unit::WattPerSquareMeter,
+            "Capacity-weighted effective rear plane-of-array irradiance after rear \
+             shading, incidence-angle modifier and rear obstruction, before the \
+             bifaciality factor",
+        ));
+    }
+    fields
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2707,6 +3557,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -2782,6 +3635,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -2839,6 +3695,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -8287,6 +9146,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hybrid_zero_capacity_pack_cannot_exchange_energy() {
+        let mut cfg = battery_config_fields();
+        cfg.standby_power_w = Some(0.0);
+        cfg.dc_pv = Some(crate::pv::config::DcPvConfig {
+            capacity_w: 5_000.0,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            attached_boundary_id: None,
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            system_losses_fraction: None,
+            surface_resolution_deg: None,
+            sam_lut_path: None,
+            soiling: None,
+            shading: None,
+            iam: None,
+            bifacial: None,
+            arrays: None,
+        });
+        cfg.inverter_ac_limit_w = Some(5_000.0);
+        let orientation = cfg
+            .dc_pv
+            .as_ref()
+            .unwrap()
+            .as_harvest_spec()
+            .irradiance_orientations("Test Battery")
+            .unwrap()[0];
+        let config =
+            EquipmentConfig::from_typed("Test Battery".into(), "Battery".into(), cfg).unwrap();
+        let mut env = base_env();
+        env.weather
+            .solar_irradiance
+            .push(hares_types::SurfaceIrradiance {
+                surface_id: orientation.surface_id,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            });
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).unwrap();
+        bat.capacity_j_nominal = 0.0;
+
+        for power_w in [5_000.0, -5_000.0] {
+            bat.apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: power_w,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .unwrap();
+            bat.prepared_harvest_w = Some(0.0);
+            let mut ports = default_ports();
+            bat.step(&env, Duration::from_secs(300), &mut ports)
+                .unwrap();
+            assert_eq!(
+                ports.electrical.net_active_w(),
+                0.0,
+                "a zero-capacity pack cannot charge or discharge at {power_w} W"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // SOCTarget cross-field validation tests
     // -----------------------------------------------------------------------
@@ -8607,6 +9531,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -8681,6 +9608,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -8755,6 +9685,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -8821,6 +9754,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -9002,6 +9938,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -9085,6 +10024,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -9228,6 +10170,9 @@ mod tests {
                         initial_cell_temp_c: None,
                         import_limit_w: None,
                         export_limit_w: None,
+                        dc_pv: None,
+                        inverter_ac_limit_w: None,
+                        dc_dc_efficiency: None,
                         heater_power_w: None,
                         heater_threshold_c: None,
                         min_discharge_temp_c: None,

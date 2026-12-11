@@ -1326,6 +1326,31 @@ impl PvHarvestModel {
         &self.arrays
     }
 
+    /// Live front and opposite-facing rear surface orientations, in the same
+    /// order as [`PvHarvestSpec::irradiance_orientations`].
+    #[must_use]
+    pub fn pv_orientations(&self) -> Vec<PvOrientation> {
+        let mut orientations = Vec::with_capacity(self.arrays.len() * 2);
+        for array in &self.arrays {
+            if let Some(surface_id) = array.surface_id {
+                orientations.push(PvOrientation {
+                    tilt_deg: array.tilt_deg,
+                    azimuth_deg: array.azimuth_deg,
+                    surface_id,
+                });
+            }
+            if let Some(surface_id) = array.rear_surface_id {
+                let (tilt_deg, azimuth_deg) = opposite_plane_deg(array.tilt_deg, array.azimuth_deg);
+                orientations.push(PvOrientation {
+                    tilt_deg,
+                    azimuth_deg,
+                    surface_id,
+                });
+            }
+        }
+        orientations
+    }
+
     /// The `(roof boundary id, collector capacity watts)` attachment pairs.
     #[must_use]
     pub fn roof_attachments(&self) -> &[(u32, f64)] {
