@@ -1556,9 +1556,12 @@ lost the blower's and loop pump's deep-sag response, a Q-only flag
 changing real power. A unit sidecar carrying the sentinel is validated
 on its real sum alone (the reactive sum is unconstrained when pf = 0),
 so the flattening was reachable by configuration. The sentinel or
-not, the secondary's row is unchanged whenever the unit's pf is
-nonzero, so no energized 1.0 pu fixture moves and no committed golden
-moves.
+not, the secondary's row is unchanged by the unit-level `"zip"`
+sidecar whenever the unit's pf is nonzero, so no energized 1.0 pu
+fixture moves and no committed golden moves. (A per-equipment
+`secondary_pf` override is a separate, explicit retarget of the
+matching secondary component's reactive row; it likewise leaves real
+power untouched.)
 
 ## Residential load models do not read grid frequency (the named gap)
 

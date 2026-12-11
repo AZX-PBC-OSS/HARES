@@ -314,6 +314,7 @@ impl Equipment for ElectricBoiler {
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         let typed =
             require_typed_with_source_context::<ElectricBoilerConfig>(config, "Electric Boiler")?;
+        typed.validate()?;
         self.loop_id = Some(require_loop_id(
             typed.loop_id,
             "Electric Boiler",
@@ -323,8 +324,16 @@ impl Equipment for ElectricBoiler {
         self.zip = crate::config::resolve_reactive_zip(config)?;
         // The circulation pump is a secondary motor component (pf 0.84); the
         // unit ZIP describes the primary component (resistive element, pf 1.0).
-        self.pump_zip =
-            super::reactive::secondary_motor_zip(&self.zip, super::reactive::LOOP_PUMP_ZIP);
+        // The pump's reactive row takes the `secondary_pf.pump` override (only
+        // `pf` changes); its real response keeps evaluating the physical
+        // `LOOP_PUMP_ZIP` row.
+        self.pump_zip = super::reactive::secondary_motor_zip(
+            &self.zip,
+            super::reactive::secondary_motor_zip_with_pf(
+                super::reactive::LOOP_PUMP_ZIP,
+                typed.secondary_pf.and_then(|pf| pf.pump),
+            ),
+        );
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         self.pump_w = typed.fan_power_w.unwrap_or(0.0);

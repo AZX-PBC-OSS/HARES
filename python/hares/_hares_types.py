@@ -519,3 +519,17 @@ class ZipOverride(TypedDict):
     pq: NotRequired[float]
     pf: NotRequired[float]
     v0: NotRequired[float]
+
+
+class SecondaryMotorPf(TypedDict):
+    """A secondary motor power-factor override.
+
+    ``fan`` retargets an indoor blower or condenser fan motor; ``pump``
+    retargets a hydronic or ground-loop circulation pump motor. Both are
+    optional; every present value must be finite and in ``(0.0, 1.0]``
+    (``1.0`` yields zero reactive power). Unknown keys are rejected, and a
+    component the equipment does not have is refused at construction.
+    """
+
+    fan: NotRequired[float]
+    pump: NotRequired[float]

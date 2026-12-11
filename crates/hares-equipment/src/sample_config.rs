@@ -80,6 +80,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 fan_power_w: Some(0.0),
                 ducts: DuctConfig::default(),
                 setpoint: HvacSetpointConfig::default(),
+                secondary_pf: None,
             },
         ),
         "Electric Baseboard" => typed_alias_config(
@@ -127,6 +128,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 return_temp_c: 70.0,
                 fluid_type: hares_types::FluidType::Water,
                 setpoint: HvacSetpointConfig::default(),
+                secondary_pf: None,
             },
         ),
         "Air Conditioner" => typed_alias_config(
@@ -173,6 +175,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         ),
         "Room AC" => typed_alias_config(
@@ -202,6 +205,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 curves: None,
+                secondary_pf: None,
             },
         ),
         "Dehumidifier" => typed_alias_config(

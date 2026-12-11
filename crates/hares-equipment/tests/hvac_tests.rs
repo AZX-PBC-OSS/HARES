@@ -6,8 +6,8 @@ use hares_equipment::{
     CentralAirConditionerConfig, DefrostConfig, DefrostControl, DefrostStrategy, DuctConfig,
     ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig, EquipmentConfig,
     EquipmentRegistry, GasBoilerConfig, GasFurnaceConfig, HeatPumpCommonConfig,
-    HeatPumpHeaterConfig, HvacSetpointConfig, IdealHvacConfig, RejectUnknownKeys,
-    hvac::ThermostatConfig,
+    HeatPumpCoolerConfig, HeatPumpHeaterConfig, HvacSetpointConfig, IdealHvacConfig,
+    RejectUnknownKeys, RoomAcConfig, SecondaryMotorPfConfig, hvac::ThermostatConfig,
 };
 use hares_physics::constants::KW_TO_W;
 use hares_types::{
@@ -155,6 +155,7 @@ fn electric_furnace_config(name: &str) -> EquipmentConfig {
             fan_power_w: Some(0.0),
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
+            secondary_pf: None,
         },
     )
     .unwrap()
@@ -177,6 +178,7 @@ fn electric_boiler_config(name: &str) -> EquipmentConfig {
             fan_power_w: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
+            secondary_pf: None,
         },
     )
     .unwrap()
@@ -684,6 +686,7 @@ fn hvac_port_contributions_are_correct_sign() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -932,6 +935,7 @@ fn electric_resistance_heaters_use_eir_as_input_ratio() {
             fan_power_w: Some(0.0),
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -951,6 +955,7 @@ fn electric_resistance_heaters_use_eir_as_input_ratio() {
             fan_power_w: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -3779,6 +3784,7 @@ fn update_mode_cooling_transition() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -3907,6 +3913,7 @@ fn ac_core_output_carries_cop() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -4036,6 +4043,7 @@ fn speed_staging_keys_present_in_telemetry() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -4133,6 +4141,7 @@ fn single_speed_duty_cycle_equals_part_load_ratio() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -4222,6 +4231,7 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -4449,6 +4459,7 @@ fn furnace_thermal_port_equals_rated_capacity_at_sf1() {
             fan_power_w: Some(0.0),
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -4581,6 +4592,7 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -4653,6 +4665,7 @@ fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap()
@@ -5193,6 +5206,7 @@ fn a_failed_hvac_step_leaves_no_partial_state() {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap();
@@ -5451,4 +5465,425 @@ fn raw_hvac_init_applies_valid_load_fractions() {
             .expect("a valid raw load fraction must initialize");
         assert_eq!(hvac.config.space_fraction, fraction);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Secondary motor PF overrides: reactive-only, per component.
+// ---------------------------------------------------------------------------
+
+/// The sample config's typed payload for a class, ready to mutate.
+fn typed_from_sample<T: hares_equipment::EquipmentTypedConfig>(class: &str) -> T {
+    hares_equipment::sample_config::sample_config_for_class(class)
+        .unwrap_or_else(|| panic!("class '{class}' builds a sample"))
+        .typed::<T>()
+        .unwrap_or_else(|err| panic!("class '{class}' typed config reads: {err}"))
+}
+
+/// Every applicable config enforces its component set: an electric furnace,
+/// an air conditioner and a room AC refuse `pump`; an electric boiler refuses
+/// `fan`; every present value is in range.
+#[test]
+fn secondary_pf_applicability_is_enforced_by_config_validation() {
+    let pump = SecondaryMotorPfConfig {
+        fan: None,
+        pump: Some(0.9),
+    };
+    let fan = SecondaryMotorPfConfig {
+        fan: Some(0.9),
+        pump: None,
+    };
+
+    let mut furnace: ElectricFurnaceConfig = typed_from_sample("Electric Furnace");
+    furnace.secondary_pf = Some(pump);
+    assert!(
+        furnace
+            .validate()
+            .expect_err("an electric furnace has no pump")
+            .to_string()
+            .contains("secondary_pf.pump")
+    );
+
+    let mut boiler: ElectricBoilerConfig = typed_from_sample("Electric Boiler");
+    boiler.secondary_pf = Some(fan);
+    assert!(
+        boiler
+            .validate()
+            .expect_err("an electric boiler has no fan")
+            .to_string()
+            .contains("secondary_pf.fan")
+    );
+
+    let mut central: CentralAirConditionerConfig = typed_from_sample("Air Conditioner");
+    central.secondary_pf = Some(pump);
+    assert!(
+        central
+            .validate()
+            .expect_err("a central AC has no circulation pump")
+            .to_string()
+            .contains("secondary_pf.pump")
+    );
+
+    let mut room: RoomAcConfig = typed_from_sample("Room AC");
+    room.secondary_pf = Some(pump);
+    assert!(
+        room.validate()
+            .expect_err("a room AC has no circulation pump")
+            .to_string()
+            .contains("secondary_pf.pump")
+    );
+
+    let mut heat_pump: HeatPumpHeaterConfig = typed_from_sample("ASHP Heater");
+    heat_pump.common.secondary_pf = Some(SecondaryMotorPfConfig {
+        fan: Some(0.0),
+        pump: None,
+    });
+    assert!(
+        heat_pump
+            .validate()
+            .expect_err("0.0 is the reactive-off sentinel")
+            .to_string()
+            .contains("secondary_pf.fan")
+    );
+    heat_pump.common.secondary_pf = Some(fan);
+    heat_pump
+        .validate()
+        .expect("a fan override in range validates");
+}
+
+/// The static configs validate on the production init path: an inapplicable
+/// override that bypassed the Python boundary still fails closed at init.
+#[test]
+fn secondary_pf_inapplicable_component_fails_closed_at_equipment_init() {
+    let cfg = EquipmentConfig::from_typed(
+        "ef".to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            capacity_w: 10_000.0,
+            zone_id: Some(1),
+            secondary_pf: Some(SecondaryMotorPfConfig {
+                fan: None,
+                pump: Some(0.9),
+            }),
+            ..ElectricFurnaceConfig::default()
+        },
+    )
+    .unwrap();
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("Electric Furnace", cfg.clone()).unwrap();
+    let err = eq
+        .init(&cfg, &env_with_zone_temp(18.0))
+        .expect_err("a pump override is refused on an electric furnace");
+    assert!(err.to_string().contains("secondary_pf.pump"), "{err}");
+}
+
+fn electric_furnace_secondary_pf_config(fan_power_w: f64, fan_pf: Option<f64>) -> EquipmentConfig {
+    EquipmentConfig::from_typed(
+        "ef".to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            eir: 1.0,
+            fraction_load_served: None,
+            capacity_w: 10_000.0,
+            number_of_speeds: 1,
+            fan_power_w: Some(fan_power_w),
+            setpoint: HvacSetpointConfig::default(),
+            ducts: DuctConfig::default(),
+            secondary_pf: fan_pf.map(|fan| SecondaryMotorPfConfig {
+                fan: Some(fan),
+                pump: None,
+            }),
+        },
+    )
+    .unwrap()
+}
+
+fn step_electric_furnace(cfg: &EquipmentConfig) -> (f64, f64) {
+    step_electric_furnace_at_voltage(cfg, 1.0)
+}
+
+fn step_electric_furnace_at_voltage(cfg: &EquipmentConfig, voltage_pu: f64) -> (f64, f64) {
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("Electric Furnace", cfg.clone()).unwrap();
+    let mut env = env_with_zone_temp(18.0);
+    env.grid.voltage_pu = voltage_pu;
+    eq.init(cfg, &env).unwrap();
+    let mut ports = ports_for_zone1();
+    eq.update_control(&env);
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    (
+        ports.electrical.net_active_w(),
+        ports.electrical.reactive_power_var,
+    )
+}
+
+/// The electric furnace blower override retargets reactive power only: the
+/// deep-sag real response stays on the physical fan row, a lower power factor
+/// raises Q, and unity yields zero secondary reactive power.
+#[test]
+fn secondary_pf_fan_override_alters_reactive_power_only() {
+    let (p_base, q_base) =
+        step_electric_furnace(&electric_furnace_secondary_pf_config(500.0, None));
+    let (p_override, q_override) =
+        step_electric_furnace(&electric_furnace_secondary_pf_config(500.0, Some(0.5)));
+    assert!(
+        (p_base - p_override).abs() < 1e-9,
+        "the fan override must not change real power: {p_base} vs {p_override}"
+    );
+    assert!(
+        q_override > q_base + 1e-6,
+        "a lower fan power factor must raise reactive power: {q_base} -> {q_override}"
+    );
+    let (_, q_unity) =
+        step_electric_furnace(&electric_furnace_secondary_pf_config(500.0, Some(1.0)));
+    assert!(
+        q_unity.abs() < 1e-9,
+        "unity fan power factor must yield zero reactive power, got {q_unity}"
+    );
+}
+
+/// During a real deep sag, the override changes Q without changing the fan's
+/// physical real-power response. The unit-level reactive-off sentinel still
+/// wins over the secondary override and remains reactive-only.
+#[test]
+fn secondary_pf_preserves_deep_sag_real_power_and_reactive_off_sentinel() {
+    let baseline = electric_furnace_secondary_pf_config(500.0, None);
+    let overridden = electric_furnace_secondary_pf_config(500.0, Some(0.5));
+    let (p_base, q_base) = step_electric_furnace_at_voltage(&baseline, 0.5);
+    let (p_override, q_override) = step_electric_furnace_at_voltage(&overridden, 0.5);
+    assert_eq!(
+        p_base.to_bits(),
+        p_override.to_bits(),
+        "the secondary PF must not retarget the fan's deep-sag real response"
+    );
+    assert!(
+        q_override > q_base,
+        "the lower fan PF must still change Q at 0.5 pu: {q_base} -> {q_override}"
+    );
+
+    let mut disabled = overridden;
+    let mut disabled_row =
+        hares_physics::zip::zip_defaults_for_class("Electric Furnace").expect("class row");
+    disabled_row.pf = 0.0;
+    disabled.zip = Some(disabled_row);
+    let (p_disabled, q_disabled) = step_electric_furnace_at_voltage(&disabled, 0.5);
+    assert_eq!(
+        p_override.to_bits(),
+        p_disabled.to_bits(),
+        "the reactive-off sentinel must not alter real power"
+    );
+    assert_eq!(
+        q_disabled, 0.0,
+        "the unit-level sentinel must disable the overridden fan's Q too"
+    );
+}
+
+fn electric_boiler_secondary_pf_config(pump_power_w: f64, pump_pf: Option<f64>) -> EquipmentConfig {
+    EquipmentConfig::from_typed(
+        "eb".to_string(),
+        "Electric Boiler".to_string(),
+        ElectricBoilerConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            loop_id: Some(1),
+            eir: 1.0,
+            fraction_load_served: None,
+            capacity_w: 10_000.0,
+            flow_rate_kg_s: 0.5,
+            return_temp_c: 40.0,
+            fluid_type: FluidType::Water,
+            fan_power_w: Some(pump_power_w),
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig::default(),
+            secondary_pf: pump_pf.map(|pump| SecondaryMotorPfConfig {
+                fan: None,
+                pump: Some(pump),
+            }),
+        },
+    )
+    .unwrap()
+}
+
+fn step_electric_boiler(cfg: &EquipmentConfig) -> (f64, f64) {
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("Electric Boiler", cfg.clone()).unwrap();
+    let env = env_with_zone_temp(18.0);
+    eq.init(cfg, &env).unwrap();
+    let mut ports = ports_for_zone1_with_water_loop();
+    eq.update_control(&env);
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    (
+        ports.electrical.net_active_w(),
+        ports.electrical.reactive_power_var,
+    )
+}
+
+/// The electric boiler circulation pump override retargets reactive power
+/// only, mirroring the fan path on the pump component.
+#[test]
+fn secondary_pf_pump_override_alters_reactive_power_only() {
+    let (p_base, q_base) = step_electric_boiler(&electric_boiler_secondary_pf_config(300.0, None));
+    let (p_override, q_override) =
+        step_electric_boiler(&electric_boiler_secondary_pf_config(300.0, Some(0.5)));
+    assert!(
+        (p_base - p_override).abs() < 1e-9,
+        "the pump override must not change real power: {p_base} vs {p_override}"
+    );
+    assert!(
+        q_override > q_base + 1e-6,
+        "a lower pump power factor must raise reactive power: {q_base} -> {q_override}"
+    );
+}
+
+/// A `pump` override fails closed at init on an air-source heat pump (no
+/// circulation pump), while a `fan` override is accepted.
+#[test]
+fn secondary_pf_pump_rejected_on_air_source_heat_pump() {
+    let mut typed: HeatPumpHeaterConfig = typed_from_sample("ASHP Heater");
+    typed.common.zone_id = Some(1);
+    typed.common.secondary_pf = Some(SecondaryMotorPfConfig {
+        fan: None,
+        pump: Some(0.9),
+    });
+    let mut cfg =
+        EquipmentConfig::from_typed("ashp".to_string(), "ASHP Heater".to_string(), typed).unwrap();
+    cfg.ochre_class = "ASHP Heater".to_string();
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("ASHP Heater", cfg.clone()).unwrap();
+    let err = eq
+        .init(&cfg, &env_with_zone_temp(18.0))
+        .expect_err("a pump override is refused on an air-source heat pump");
+    assert!(err.to_string().contains("secondary_pf.pump"), "{err}");
+}
+
+/// A `pump` override is accepted on a ground-source heat pump, whose pump is a
+/// real component.
+#[test]
+fn secondary_pf_pump_accepted_on_ground_source_heat_pump() {
+    let mut typed: HeatPumpHeaterConfig = typed_from_sample("GSHP Heater");
+    typed.common.zone_id = Some(1);
+    typed.common.secondary_pf = Some(SecondaryMotorPfConfig {
+        fan: None,
+        pump: Some(0.9),
+    });
+    let mut cfg =
+        EquipmentConfig::from_typed("gshp".to_string(), "GSHP Heater".to_string(), typed).unwrap();
+    cfg.ochre_class = "GSHP Heater".to_string();
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create("GSHP Heater", cfg.clone()).unwrap();
+    eq.init(&cfg, &env_with_zone_temp(18.0))
+        .expect("a pump override is valid on a ground-source heat pump");
+}
+
+/// The cooler side mirrors the heater's applicability: a `pump` override is
+/// refused on an air-source cooler and accepted on a ground-source cooler.
+#[test]
+fn secondary_pf_cooler_pump_applicability_follows_the_source() {
+    let registry = EquipmentRegistry::new();
+
+    let mut typed: HeatPumpCoolerConfig = typed_from_sample("ASHP Cooler");
+    typed.common.zone_id = Some(1);
+    typed.common.secondary_pf = Some(SecondaryMotorPfConfig {
+        fan: None,
+        pump: Some(0.9),
+    });
+    let mut cfg =
+        EquipmentConfig::from_typed("ashp-cool".to_string(), "ASHP Cooler".to_string(), typed)
+            .unwrap();
+    cfg.ochre_class = "ASHP Cooler".to_string();
+    let mut eq = registry.create("ASHP Cooler", cfg.clone()).unwrap();
+    let err = eq
+        .init(&cfg, &env_with_zone_temp_hot(30.0))
+        .expect_err("a pump override is refused on an air-source cooler");
+    assert!(err.to_string().contains("secondary_pf.pump"), "{err}");
+
+    let mut typed: HeatPumpCoolerConfig = typed_from_sample("GSHP Cooler");
+    typed.common.zone_id = Some(1);
+    typed.common.secondary_pf = Some(SecondaryMotorPfConfig {
+        fan: None,
+        pump: Some(0.9),
+    });
+    let mut cfg =
+        EquipmentConfig::from_typed("gshp-cool".to_string(), "GSHP Cooler".to_string(), typed)
+            .unwrap();
+    cfg.ochre_class = "GSHP Cooler".to_string();
+    let mut eq = registry.create("GSHP Cooler", cfg.clone()).unwrap();
+    eq.init(&cfg, &env_with_zone_temp_hot(30.0))
+        .expect("a pump override is valid on a ground-source cooler");
+}
+
+fn air_conditioner_secondary_pf_config(fan_power_w: f64, fan_pf: Option<f64>) -> EquipmentConfig {
+    let mut typed: CentralAirConditionerConfig = typed_from_sample("Air Conditioner");
+    typed.zone_id = Some(1);
+    typed.fan_power_w = Some(fan_power_w);
+    typed.secondary_pf = fan_pf.map(|fan| SecondaryMotorPfConfig {
+        fan: Some(fan),
+        pump: None,
+    });
+    EquipmentConfig::from_typed("ac".to_string(), "Air Conditioner".to_string(), typed).unwrap()
+}
+
+fn step_air_conditioner(cfg: &EquipmentConfig) -> (f64, f64) {
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry.create(&cfg.ochre_class, cfg.clone()).unwrap();
+    let env = env_with_zone_temp_hot(30.0);
+    eq.init(cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(20.0),
+        cooling_setpoint_c: Some(24.0),
+        deadband_c: Some(1.0),
+    })
+    .unwrap();
+    let mut ports = ports_for_zone1();
+    eq.update_control(&env);
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    (
+        ports.electrical.net_active_w(),
+        ports.electrical.reactive_power_var,
+    )
+}
+
+/// The central AC condenser fan override retargets reactive power only.
+#[test]
+fn secondary_pf_air_conditioner_fan_override_alters_reactive_power_only() {
+    let (p_base, q_base) = step_air_conditioner(&air_conditioner_secondary_pf_config(500.0, None));
+    let (p_override, q_override) =
+        step_air_conditioner(&air_conditioner_secondary_pf_config(500.0, Some(0.5)));
+    assert!(
+        (p_base - p_override).abs() < 1e-9,
+        "the fan override must not change real power: {p_base} vs {p_override}"
+    );
+    assert!(
+        q_override > q_base + 1e-6,
+        "a lower fan power factor must raise reactive power: {q_base} -> {q_override}"
+    );
+}
+
+/// The room AC reads the same physical fan row through its own typed config
+/// branch, rather than dropping the override when the central AC config is absent.
+#[test]
+fn secondary_pf_room_ac_fan_override_alters_reactive_power_only() {
+    let config = |fan_pf: Option<f64>| {
+        let mut typed: RoomAcConfig = typed_from_sample("Room AC");
+        typed.zone_id = Some(1);
+        typed.secondary_pf = fan_pf.map(|fan| SecondaryMotorPfConfig {
+            fan: Some(fan),
+            pump: None,
+        });
+        EquipmentConfig::from_typed("room-ac".to_string(), "Room AC".to_string(), typed).unwrap()
+    };
+
+    let (p_base, q_base) = step_air_conditioner(&config(None));
+    let (p_override, q_override) = step_air_conditioner(&config(Some(0.5)));
+
+    assert_eq!(
+        p_base.to_bits(),
+        p_override.to_bits(),
+        "the room AC fan override must leave real power bit-identical"
+    );
+    assert!(
+        q_override > q_base,
+        "the room AC fan override must reach its reactive row: {q_base} -> {q_override}"
+    );
 }

@@ -2,6 +2,7 @@
 
 use hares_equipment::EquipmentConfig;
 use hares_equipment::HvacCurveSetConfig;
+use hares_equipment::SecondaryMotorPfConfig;
 use hares_equipment::hvac::SpeedControlMode;
 use hares_equipment::hvac::cooling_config::{CentralAirConditionerConfig, RoomAcConfig};
 use hares_equipment::hvac::heat_pump_config::{
@@ -100,6 +101,62 @@ fn parse_rating(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HvacRating>
     serde_json::from_value(json)
         .map(Some)
         .map_err(|err| PyValueError::new_err(format!("rating: invalid rating: {err}")))
+}
+
+/// Which secondary motor components a Python HVAC class exposes.
+#[derive(Clone, Copy)]
+enum SecondaryMotor {
+    /// A fan-only unit: a `pump` override is refused.
+    FanOnly,
+    /// A pump-only unit: a `fan` override is refused.
+    PumpOnly,
+}
+
+/// Parse the `secondary_pf` keyword into the strict typed override and
+/// enforce the class's component applicability and range. An unknown nested
+/// key, a non-numeric value, an out-of-range power factor, or an inapplicable
+/// `fan`/`pump` raises `ValueError`.
+fn parse_secondary_pf(
+    context: &str,
+    value: Option<&Bound<'_, PyAny>>,
+    motor: SecondaryMotor,
+) -> PyResult<Option<SecondaryMotorPfConfig>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let json = crate::utils::python_to_json_value(value)?;
+    let pf: SecondaryMotorPfConfig = serde_json::from_value(json)
+        .map_err(|err| PyValueError::new_err(format!("{context}: invalid secondary_pf: {err}")))?;
+    let checked = match motor {
+        SecondaryMotor::FanOnly => pf.validate_fan_only(context),
+        SecondaryMotor::PumpOnly => pf.validate_pump_only(context),
+    };
+    checked.map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok(Some(pf))
+}
+
+/// The Python dict for a `secondary_pf` override, or `None`.
+fn secondary_pf_to_py(py: Python<'_>, pf: &Option<SecondaryMotorPfConfig>) -> PyResult<Py<PyAny>> {
+    match pf {
+        Some(pf) => crate::py_tariff::json_value_to_py(py, &to_json_value(pf, "secondary_pf")?),
+        None => Ok(py.None()),
+    }
+}
+
+/// Write the `secondary_pf` override into the spec parameter map under the
+/// key the composition-time resolver reads, so an autosized or DX-extended
+/// spec never drops it during the typed-config rebuild.
+fn insert_secondary_pf_params(
+    params: &mut Map<String, Value>,
+    pf: &Option<SecondaryMotorPfConfig>,
+) -> PyResult<()> {
+    if let Some(pf) = pf {
+        params.insert("secondary_pf".into(), to_json_value(pf, "secondary_pf")?);
+    }
+    Ok(())
 }
 
 /// The Python spelling of a declared speed-control mode.
@@ -433,12 +490,14 @@ pub struct PyAirConditioner {
     pub oversizing_factor: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
+    /// The caller-declared secondary fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyAirConditioner {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, seer=None, zone_id=None, shr=None, number_of_speeds=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, seer=None, zone_id=None, shr=None, number_of_speeds=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -461,6 +520,7 @@ impl PyAirConditioner {
         stage_shrs: Option<Vec<f64>>,
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -496,6 +556,8 @@ impl PyAirConditioner {
             &dx.rating,
             &[("eir", eir.is_some()), ("seer", seer.is_some())],
         )?;
+        let secondary_pf =
+            parse_secondary_pf("AirConditioner", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -510,6 +572,7 @@ impl PyAirConditioner {
             cooling_setpoint_c,
             oversizing_factor,
             dx,
+            secondary_pf,
         })
     }
 
@@ -554,6 +617,11 @@ impl PyAirConditioner {
     fn plf_cd(&self) -> Option<f64> {
         self.dx.plf_cd
     }
+    /// The caller-declared secondary fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
+    }
 }
 
 fn resolve_eir(eir: Option<f64>, seer: Option<f64>, default_seer: f64) -> f64 {
@@ -593,6 +661,7 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
         params.insert("autosize_cooling_factor".into(), json!(v));
     }
     insert_dx_params(&mut params, &ac.dx, "stage_capacities_w", "stage_eirs")?;
+    insert_secondary_pf_params(&mut params, &ac.secondary_pf)?;
 
     // Build a typed config only for a plain explicit-efficiency spec. A
     // seasonal rating or any DX extension routes through composition-time
@@ -645,6 +714,7 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: ac.secondary_pf,
         };
         Some(
             EquipmentConfig::from_typed(ac.name.clone(), "Air Conditioner".to_string(), cfg)
@@ -693,12 +763,14 @@ pub struct PyRoomAC {
     pub oversizing_factor: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
+    /// The caller-declared secondary fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyRoomAC {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, eer=None, zone_id=None, shr=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, plf_cd=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, eer=None, zone_id=None, shr=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, plf_cd=None, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -715,6 +787,7 @@ impl PyRoomAC {
         curves: Option<&Bound<'_, PyAny>>,
         rating: Option<&Bound<'_, PyAny>>,
         plf_cd: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -747,6 +820,7 @@ impl PyRoomAC {
                  is scalar and carries no multi-speed ladder",
             ));
         }
+        let secondary_pf = parse_secondary_pf("RoomAC", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -759,6 +833,7 @@ impl PyRoomAC {
             cooling_setpoint_c,
             oversizing_factor,
             dx,
+            secondary_pf,
         })
     }
 
@@ -782,6 +857,11 @@ impl PyRoomAC {
     #[getter]
     fn plf_cd(&self) -> Option<f64> {
         self.dx.plf_cd
+    }
+    /// The caller-declared secondary fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
     }
 }
 
@@ -820,6 +900,7 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
         params.insert("autosize_cooling_factor".into(), json!(v));
     }
     insert_dx_params(&mut params, &ac.dx, "stage_capacities_w", "stage_eirs")?;
+    insert_secondary_pf_params(&mut params, &ac.secondary_pf)?;
 
     let typed_config =
         if ac.autosize || use_rating || !ac.dx.is_empty() || (ac.eir.is_none() && ac.eer.is_some())
@@ -851,6 +932,7 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
                 crankcase_capacity_curve_coeffs: None,
                 min_oat_compressor_cooling_c: None,
                 curves: None,
+                secondary_pf: ac.secondary_pf,
             };
             Some(
                 EquipmentConfig::from_typed(ac.name.clone(), "Room AC".to_string(), cfg)
@@ -903,12 +985,14 @@ pub struct PyASHPHeater {
     pub oversizing_factor: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
+    /// The caller-declared secondary fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyASHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -930,6 +1014,7 @@ impl PyASHPHeater {
         stage_eirs: Option<Vec<f64>>,
         speed_control_mode: Option<String>,
         min_compressor_fraction: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -960,6 +1045,7 @@ impl PyASHPHeater {
             min_compressor_fraction,
         )?;
         reject_rating_conflict("ASHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
+        let secondary_pf = parse_secondary_pf("ASHPHeater", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -975,6 +1061,7 @@ impl PyASHPHeater {
             cooling_setpoint_c,
             oversizing_factor,
             dx,
+            secondary_pf,
         })
     }
 
@@ -1013,6 +1100,11 @@ impl PyASHPHeater {
     #[getter]
     fn min_compressor_fraction(&self) -> Option<f64> {
         self.dx.min_compressor_fraction
+    }
+    /// The caller-declared secondary fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
     }
 }
 
@@ -1054,6 +1146,7 @@ fn heat_pump_heater_spec(
     cooling_setpoint_c: Option<f64>,
     oversizing_factor: Option<f64>,
     dx: &DxExtensions,
+    secondary_pf: &Option<SecondaryMotorPfConfig>,
 ) -> PyResult<EquipmentSpec> {
     let canonical = if is_mini_split == Some(true) {
         "MSHP Heater"
@@ -1098,6 +1191,7 @@ fn heat_pump_heater_spec(
         "stage_heating_capacities_w",
         "stage_heating_eirs",
     )?;
+    insert_secondary_pf_params(&mut params, secondary_pf)?;
 
     let typed_config = if autosize || use_rating || !dx.is_empty() || hspf.is_some() {
         None
@@ -1113,6 +1207,7 @@ fn heat_pump_heater_spec(
             backup_fuel: backup_fuel_parsed,
             fan_power_w,
             setpoint: setpoint_config(heating_setpoint_c, cooling_setpoint_c),
+            secondary_pf: *secondary_pf,
             ..HeatPumpCommonConfig::default()
         };
         let cfg = HeatPumpHeaterConfig {
@@ -1144,6 +1239,7 @@ pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
         hp.cooling_setpoint_c,
         hp.oversizing_factor,
         &hp.dx,
+        &hp.secondary_pf,
     )
 }
 
@@ -1179,12 +1275,14 @@ pub struct PyASHPCooler {
     pub oversizing_factor: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
+    /// The caller-declared secondary fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyASHPCooler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, is_mini_split=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, is_mini_split=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1206,6 +1304,7 @@ impl PyASHPCooler {
         stage_shrs: Option<Vec<f64>>,
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1235,6 +1334,7 @@ impl PyASHPCooler {
             None,
         )?;
         reject_rating_conflict("ASHPCooler", &dx.rating, &[("seer", seer.is_some())])?;
+        let secondary_pf = parse_secondary_pf("ASHPCooler", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -1248,6 +1348,7 @@ impl PyASHPCooler {
             cooling_setpoint_c,
             oversizing_factor,
             dx,
+            secondary_pf,
         })
     }
 
@@ -1292,6 +1393,11 @@ impl PyASHPCooler {
     fn plf_cd(&self) -> Option<f64> {
         self.dx.plf_cd
     }
+    /// The caller-declared secondary fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
+    }
 }
 
 /// Build a heat-pump cooler spec from the shared fields. `is_mini_split`
@@ -1311,6 +1417,7 @@ fn heat_pump_cooler_spec(
     cooling_setpoint_c: Option<f64>,
     oversizing_factor: Option<f64>,
     dx: &DxExtensions,
+    secondary_pf: &Option<SecondaryMotorPfConfig>,
 ) -> PyResult<EquipmentSpec> {
     let canonical = if is_mini_split == Some(true) {
         "MSHP Cooler"
@@ -1352,6 +1459,7 @@ fn heat_pump_cooler_spec(
         "stage_cooling_capacities_w",
         "stage_cooling_eirs",
     )?;
+    insert_secondary_pf_params(&mut params, secondary_pf)?;
 
     let typed_config = if autosize || use_rating || !dx.is_empty() || seer.is_some() {
         None
@@ -1366,6 +1474,7 @@ fn heat_pump_cooler_spec(
             shr,
             fan_power_w,
             setpoint: setpoint_config(heating_setpoint_c, cooling_setpoint_c),
+            secondary_pf: *secondary_pf,
             ..HeatPumpCommonConfig::default()
         };
         let cfg = HeatPumpCoolerConfig {
@@ -1395,6 +1504,7 @@ pub fn ashp_cooler_spec_from_py(hp: &PyASHPCooler) -> PyResult<EquipmentSpec> {
         hp.cooling_setpoint_c,
         hp.oversizing_factor,
         &hp.dx,
+        &hp.secondary_pf,
     )
 }
 
@@ -1431,12 +1541,14 @@ pub struct PyMSHPCooler {
     pub oversizing_factor: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
+    /// The caller-declared secondary fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyMSHPCooler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1457,6 +1569,7 @@ impl PyMSHPCooler {
         stage_shrs: Option<Vec<f64>>,
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1486,6 +1599,7 @@ impl PyMSHPCooler {
             None,
         )?;
         reject_rating_conflict("MSHPCooler", &dx.rating, &[("seer", seer.is_some())])?;
+        let secondary_pf = parse_secondary_pf("MSHPCooler", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -1498,6 +1612,7 @@ impl PyMSHPCooler {
             cooling_setpoint_c,
             oversizing_factor,
             dx,
+            secondary_pf,
         })
     }
 
@@ -1542,6 +1657,11 @@ impl PyMSHPCooler {
     fn plf_cd(&self) -> Option<f64> {
         self.dx.plf_cd
     }
+    /// The caller-declared secondary fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
+    }
 }
 
 /// First-class mini-split heating equipment (`MSHP Heater`). The mini-split
@@ -1576,12 +1696,14 @@ pub struct PyMSHPHeater {
     pub oversizing_factor: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
+    /// The caller-declared secondary fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyMSHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1602,6 +1724,7 @@ impl PyMSHPHeater {
         stage_eirs: Option<Vec<f64>>,
         speed_control_mode: Option<String>,
         min_compressor_fraction: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1632,6 +1755,7 @@ impl PyMSHPHeater {
             min_compressor_fraction,
         )?;
         reject_rating_conflict("MSHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
+        let secondary_pf = parse_secondary_pf("MSHPHeater", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -1646,6 +1770,7 @@ impl PyMSHPHeater {
             cooling_setpoint_c,
             oversizing_factor,
             dx,
+            secondary_pf,
         })
     }
 
@@ -1685,6 +1810,11 @@ impl PyMSHPHeater {
     fn min_compressor_fraction(&self) -> Option<f64> {
         self.dx.min_compressor_fraction
     }
+    /// The caller-declared secondary fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
+    }
 }
 
 pub fn mshp_cooler_spec_from_py(hp: &PyMSHPCooler) -> PyResult<EquipmentSpec> {
@@ -1701,6 +1831,7 @@ pub fn mshp_cooler_spec_from_py(hp: &PyMSHPCooler) -> PyResult<EquipmentSpec> {
         hp.cooling_setpoint_c,
         hp.oversizing_factor,
         &hp.dx,
+        &hp.secondary_pf,
     )
 }
 
@@ -1720,6 +1851,7 @@ pub fn mshp_heater_spec_from_py(hp: &PyMSHPHeater) -> PyResult<EquipmentSpec> {
         hp.cooling_setpoint_c,
         hp.oversizing_factor,
         &hp.dx,
+        &hp.secondary_pf,
     )
 }
 
@@ -2103,12 +2235,14 @@ pub struct PyElectricBoiler {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// The caller-declared secondary circulation pump power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyElectricBoiler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2120,6 +2254,7 @@ impl PyElectricBoiler {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2140,6 +2275,8 @@ impl PyElectricBoiler {
                 "ElectricBoiler: eir must be positive",
             ));
         }
+        let secondary_pf =
+            parse_secondary_pf("ElectricBoiler", secondary_pf, SecondaryMotor::PumpOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -2149,6 +2286,7 @@ impl PyElectricBoiler {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            secondary_pf,
         })
     }
 
@@ -2157,6 +2295,11 @@ impl PyElectricBoiler {
             "ElectricBoiler(name={:?}, autosize={}, capacity_w={:?})",
             self.name, self.autosize, self.capacity_w
         )
+    }
+    /// The caller-declared secondary circulation pump power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
     }
 }
 
@@ -2178,6 +2321,7 @@ pub fn electric_boiler_spec_from_py(eb: &PyElectricBoiler) -> PyResult<Equipment
     {
         params.insert("autosize_heating_factor".into(), json!(v));
     }
+    insert_secondary_pf_params(&mut params, &eb.secondary_pf)?;
 
     let typed_config = if eb.autosize {
         None
@@ -2187,6 +2331,7 @@ pub fn electric_boiler_spec_from_py(eb: &PyElectricBoiler) -> PyResult<Equipment
             eir,
             zone_id: eb.zone_id,
             setpoint: setpoint_config(eb.heating_setpoint_c, eb.cooling_setpoint_c),
+            secondary_pf: eb.secondary_pf,
             ..ElectricBoilerConfig::default()
         };
         Some(
@@ -2230,12 +2375,14 @@ pub struct PyElectricFurnace {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// The caller-declared secondary blower fan power-factor override.
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
 }
 
 #[pymethods]
 impl PyElectricFurnace {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2248,6 +2395,7 @@ impl PyElectricFurnace {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2268,6 +2416,8 @@ impl PyElectricFurnace {
                 "ElectricFurnace: eir must be positive",
             ));
         }
+        let secondary_pf =
+            parse_secondary_pf("ElectricFurnace", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             name,
             autosize,
@@ -2278,6 +2428,7 @@ impl PyElectricFurnace {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            secondary_pf,
         })
     }
 
@@ -2286,6 +2437,11 @@ impl PyElectricFurnace {
             "ElectricFurnace(name={:?}, autosize={}, capacity_w={:?})",
             self.name, self.autosize, self.capacity_w
         )
+    }
+    /// The caller-declared secondary blower fan power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
     }
 }
 
@@ -2308,6 +2464,7 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
     {
         params.insert("autosize_heating_factor".into(), json!(v));
     }
+    insert_secondary_pf_params(&mut params, &ef.secondary_pf)?;
 
     let typed_config = if ef.autosize {
         None
@@ -2318,6 +2475,7 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
             zone_id: ef.zone_id,
             fan_power_w: ef.fan_power_w,
             setpoint: setpoint_config(ef.heating_setpoint_c, ef.cooling_setpoint_c),
+            secondary_pf: ef.secondary_pf,
             ..ElectricFurnaceConfig::default()
         };
         Some(
@@ -2360,6 +2518,7 @@ mod tests {
             cooling_setpoint_c: None,
             oversizing_factor: None,
             dx: dx.clone(),
+            secondary_pf: None,
         };
         let mut specs = vec![(ac_spec_from_py(&ac).expect("AC spec"), "eir")];
         for is_mini_split in [false, true] {
@@ -2377,6 +2536,7 @@ mod tests {
                     None,
                     None,
                     &dx,
+                    &None,
                 )
                 .expect("cooler spec"),
                 "cooling_eir",
@@ -2397,6 +2557,7 @@ mod tests {
                     None,
                     None,
                     &dx,
+                    &None,
                 )
                 .expect("heater spec"),
                 "heating_eir",

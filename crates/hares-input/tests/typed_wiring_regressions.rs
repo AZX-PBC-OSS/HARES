@@ -187,6 +187,7 @@ fn central_ac_airflow_and_duct_airflow_round_trip_without_collision() {
         min_oat_compressor_cooling_c: None,
         economizer: None,
         curves: None,
+        secondary_pf: None,
     };
 
     let serialized = serde_json::to_value(&cfg).expect("serialize central ac config");

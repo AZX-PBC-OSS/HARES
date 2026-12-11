@@ -140,6 +140,7 @@ pub use hvac::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,
     AIRFLOW_ROOM_AC_M3_S_PER_W, EquivalentBatteryModel, HvacConfig, HvacControlState,
     HvacEquipment, HvacEquipmentType, HvacRuntimeState, MAX_SPEEDS, RuntimeSetpointOverride,
+    SecondaryMotorPfConfig,
 };
 pub use hvac::{DefrostConfig, DefrostControl, DefrostStrategy};
 pub use ndinterp::RegularGridInterpolator;

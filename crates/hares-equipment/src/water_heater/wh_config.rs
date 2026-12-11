@@ -261,12 +261,12 @@ impl GasWaterHeaterConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchCircuitConfig {
-    /// Nominal branch voltage [V]. Defaults to the service's line-to-line
+    /// Nominal branch voltage \[V\]. Defaults to the service's line-to-line
     /// voltage for split-phase and three-phase branches, and its
     /// line-to-neutral voltage for single-phase branches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voltage_v: Option<f64>,
-    /// Dedicated branch-circuit overcurrent device rating [A] (> 0).
+    /// Dedicated branch-circuit overcurrent device rating \[A\] (> 0).
     pub breaker_a: u32,
     /// Branch phase count (1 or 3). Defaults to 3 on a three-phase wye
     /// service and 1 otherwise.

@@ -121,6 +121,47 @@ def test_input_schema_publishes_the_water_heater_branch_circuit_as_an_object():
     )
 
 
+def test_input_schema_publishes_the_secondary_motor_pf_as_an_object():
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    for name in (
+        "Electric Furnace",
+        "Electric Boiler",
+        "Air Conditioner",
+        "Room AC",
+        "ASHP Heater",
+        "ASHP Cooler",
+        "MSHP Heater",
+        "MSHP Cooler",
+        "GSHP Heater",
+        "GSHP Cooler",
+        "WSHP Heater",
+        "WSHP Cooler",
+    ):
+        fields = {field["name"]: field for field in classes[name]["fields"]}
+        assert "secondary_pf" in fields, f"{name} publishes secondary_pf"
+        assert fields["secondary_pf"]["value_type"] == "object", (
+            f"{name} must publish secondary_pf as an object so the override merge accepts it"
+        )
+
+
+def test_input_schema_omits_secondary_motor_pf_on_inapplicable_classes():
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    for name in (
+        "Gas Furnace",
+        "Gas Boiler",
+        "Electric Baseboard",
+        "Ideal HVAC",
+    ):
+        fields = {field["name"] for field in classes[name]["fields"]}
+        assert "secondary_pf" not in fields, f"{name} has no secondary motor"
+
+
 def test_input_schema_defaults_files_equal_files_read():
     import hares
     from hares import ParsedDefaults

@@ -168,6 +168,7 @@ fn cfg(name: &str, class: &str, pairs: &[(&str, f64)]) -> EquipmentConfig {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap(),
@@ -1152,6 +1153,7 @@ fn two_speed_ac_config() -> EquipmentConfig {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap()

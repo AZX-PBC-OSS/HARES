@@ -790,13 +790,26 @@ impl HeatPumpHeaterCore {
         self.dr_duration_remaining_s = None;
         self.dr_level = DRLevel::Normal;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        // The secondary fan and (GSHP/WSHP only) circulation pump reactive
+        // rows take the `secondary_pf` overrides (only `pf` changes); their
+        // real responses keep evaluating the physical component rows.
+        let secondary_pf = config
+            .require_typed::<HeatPumpHeaterConfig>("Heat Pump Heater")?
+            .common
+            .secondary_pf;
         self.fan_zip = crate::hvac::reactive::secondary_motor_zip(
             &self.zip,
-            crate::hvac::reactive::FAN_MOTOR_ZIP,
+            crate::hvac::reactive::secondary_motor_zip_with_pf(
+                crate::hvac::reactive::FAN_MOTOR_ZIP,
+                secondary_pf.and_then(|pf| pf.fan),
+            ),
         );
         self.pump_zip = crate::hvac::reactive::secondary_motor_zip(
             &self.zip,
-            crate::hvac::reactive::LOOP_PUMP_ZIP,
+            crate::hvac::reactive::secondary_motor_zip_with_pf(
+                crate::hvac::reactive::LOOP_PUMP_ZIP,
+                secondary_pf.and_then(|pf| pf.pump),
+            ),
         );
         self.telemetry = default_heater_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
@@ -816,6 +829,18 @@ impl HeatPumpHeaterCore {
     ) -> crate::Result<()> {
         let cfg = config.require_typed::<HeatPumpHeaterConfig>("Heat Pump Heater")?;
         cfg.validate()?;
+        // The `pump` override applies only to ground- and water-source units;
+        // an air-source or mini-split heat pump has no circulation pump.
+        if let Some(pf) = &cfg.common.secondary_pf
+            && pf.pump.is_some()
+            && !matches!(self.variant, HeaterVariant::Gshp | HeaterVariant::Wshp)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: secondary_pf.pump is not applicable; an air-source or mini-split \
+                 heat pump has no circulation pump",
+                config.name
+            )));
+        }
 
         // The GSHP's ground model takes the borehole geometry the typed
         // config declares; the shared mapping also feeds its validation.
@@ -4718,6 +4743,78 @@ mod tests {
             eq.core_output().flows.reactive_power_var,
             Some(0.0),
             "off ⇒ CoreOutput Q == Some(0.0)"
+        );
+    }
+
+    /// The secondary fan override reaches the heater's reactive sum without
+    /// retargeting the compressor's primary component.
+    #[test]
+    fn secondary_pf_fan_override_changes_the_fan_reactive_share() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.secondary_pf = Some(crate::SecondaryMotorPfConfig {
+                fan: Some(0.5),
+                pump: None,
+            });
+        });
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let environment = env(18.0, 10.0, 0.005);
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).expect("compressor");
+        let fan_w = eq.telemetry().get(tk::FAN_KW).expect("fan");
+        assert!(compressor_w > 0.0 && fan_w > 0.0);
+        let expected = compressor_w * 0.84_f64.acos().tan() + fan_w * 0.5_f64.acos().tan();
+        assert!(
+            (ports.electrical.reactive_power_var - expected).abs() < 1e-9,
+            "Q must use compressor pf 0.84 and overridden fan pf 0.5: {}",
+            ports.electrical.reactive_power_var
+        );
+    }
+
+    /// A ground-source heater applies the pump override to its real loop-pump
+    /// contribution while leaving the fan and compressor at their defaults.
+    #[test]
+    fn secondary_pf_pump_override_changes_the_ground_loop_reactive_share() {
+        let mut typed = gshp_typed_config();
+        typed.common.secondary_pf = Some(crate::SecondaryMotorPfConfig {
+            fan: None,
+            pump: Some(0.5),
+        });
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_secondary_pf".to_string(),
+            "GSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = GshpHeater::new(cfg.clone());
+        let environment = env(18.0, 10.0, 0.005);
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).expect("compressor");
+        let fan_w = eq.telemetry().get(tk::FAN_KW).expect("fan");
+        let pump_w = eq.telemetry().get(tk::PUMP_POWER_KW).expect("pump");
+        assert!(compressor_w > 0.0 && fan_w > 0.0 && pump_w > 0.0);
+        let expected = compressor_w * 0.84_f64.acos().tan()
+            + fan_w * 0.87_f64.acos().tan()
+            + pump_w * 0.5_f64.acos().tan();
+        assert!(
+            (ports.electrical.reactive_power_var - expected).abs() < 1e-9,
+            "Q must use the overridden loop-pump pf 0.5: {}",
+            ports.electrical.reactive_power_var
         );
     }
 

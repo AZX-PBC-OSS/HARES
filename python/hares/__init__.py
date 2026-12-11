@@ -170,6 +170,7 @@ from ._hares_types import (
     HvacStageCurveBounds,
     HvacStageCurves,
     HvacStageTable,
+    SecondaryMotorPf,
     ServicePhaseName,
     SpeedControlModeName,
     ZipOverride,
@@ -303,6 +304,7 @@ __all__ = [
     # Results
     "RunResult",
     "ScenarioSpec",
+    "SecondaryMotorPf",
     "Selection",
     "ServicePhaseName",
     "Signal",

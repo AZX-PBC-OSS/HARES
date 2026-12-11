@@ -28,6 +28,7 @@ pub(super) mod staging;
 pub(super) mod thermostat;
 
 pub use cooling_config::{CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig};
+pub use core_config::SecondaryMotorPfConfig;
 pub use curve_config::{
     HvacCurveBoundsConfig, HvacCurveRatingPointConfig, HvacCurveSetConfig,
     HvacStageCurveBoundsConfig, HvacStageCurvesConfig,

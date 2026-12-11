@@ -175,6 +175,7 @@ impl HpCooler {
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             curves: hp_cfg.common.curves.clone(),
+            secondary_pf: hp_cfg.common.secondary_pf.and_then(|pf| pf.fan_only()),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             // The heat-pump cooler's economizer surface rides its own row;
             // the central-AC mapping carries none today.
@@ -232,6 +233,17 @@ impl Equipment for HpCooler {
             require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "Heat Pump Cooler")?;
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
+        // An air-source or mini-split heat pump has no circulation pump: a
+        // `pump` override fails closed rather than being silently dropped.
+        if let Some(pf) = &typed_hp_cfg.common.secondary_pf
+            && pf.pump.is_some()
+        {
+            return Err(HaresError::Equipment(format!(
+                "{}: secondary_pf.pump is not applicable; an air-source or mini-split \
+                 heat pump has no circulation pump",
+                config.name
+            )));
+        }
         let mapped = Self::typed_hp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
         self.descriptor.zone = self.inner.descriptor().zone;
@@ -497,6 +509,7 @@ impl GshpCooler {
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             curves: hp_cfg.common.curves.clone(),
+            secondary_pf: hp_cfg.common.secondary_pf.and_then(|pf| pf.fan_only()),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             plf_cd: hp_cfg.common.plf_cd,
             // GSHP: compressor is indoors on a ground loop; OAT lockout does not apply.
@@ -598,7 +611,10 @@ impl Equipment for GshpCooler {
         let resolved = crate::config::resolve_reactive_zip(config)?;
         self.pump_zip = crate::hvac::reactive::secondary_motor_zip(
             &resolved,
-            crate::hvac::reactive::LOOP_PUMP_ZIP,
+            crate::hvac::reactive::secondary_motor_zip_with_pf(
+                crate::hvac::reactive::LOOP_PUMP_ZIP,
+                typed_hp_cfg.common.secondary_pf.and_then(|pf| pf.pump),
+            ),
         );
         Ok(())
     }
@@ -947,6 +963,7 @@ impl WshpCooler {
             cap_ff_coeffs: hp_cfg.common.cap_ff_coeffs.clone(),
             eir_ff_coeffs: hp_cfg.common.eir_ff_coeffs.clone(),
             curves: hp_cfg.common.curves.clone(),
+            secondary_pf: hp_cfg.common.secondary_pf.and_then(|pf| pf.fan_only()),
             charge_defect_ratio: hp_cfg.common.charge_defect_ratio,
             plf_cd: hp_cfg.common.plf_cd,
             // WSHP: compressor is indoors on a water loop; OAT lockout does not apply.
@@ -1039,7 +1056,10 @@ impl Equipment for WshpCooler {
         let resolved = crate::config::resolve_reactive_zip(config)?;
         self.pump_zip = crate::hvac::reactive::secondary_motor_zip(
             &resolved,
-            crate::hvac::reactive::LOOP_PUMP_ZIP,
+            crate::hvac::reactive::secondary_motor_zip_with_pf(
+                crate::hvac::reactive::LOOP_PUMP_ZIP,
+                typed_hp_cfg.common.secondary_pf.and_then(|pf| pf.pump),
+            ),
         );
         Ok(())
     }
@@ -3037,6 +3057,57 @@ mod tests {
         );
         hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
             .expect("core contract must hold with REACTIVE declared");
+    }
+
+    /// Ground- and water-source coolers carry the fan override through the
+    /// inner central-AC mapping and apply the pump override to the outer loop.
+    #[test]
+    fn secondary_pf_overrides_reach_both_loop_cooler_components() {
+        for class in ["GSHP Cooler", "WSHP Cooler"] {
+            let mut typed = base_config()
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .expect("heat-pump cooler config");
+            typed.common.enter_water_temp_c = Some(20.0);
+            typed.common.secondary_pf = Some(crate::SecondaryMotorPfConfig {
+                fan: Some(0.5),
+                pump: Some(0.5),
+            });
+            let cfg =
+                EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap();
+            let mut eq: Box<dyn Equipment> = match class {
+                "GSHP Cooler" => Box::new(GshpCooler::new(cfg.clone())),
+                "WSHP Cooler" => Box::new(WshpCooler::new(cfg.clone())),
+                _ => unreachable!("the case list names both loop coolers"),
+            };
+            let env = cooling_env(28.0, 35.0);
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(18.0),
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: None,
+            })
+            .unwrap();
+            eq.update_control(&env);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+            let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).expect("compressor");
+            let fan_w = eq.telemetry().get(tk::FAN_KW).expect("fan");
+            let pump_w = eq.telemetry().get(tk::PUMP_POWER_KW).expect("pump");
+            assert!(compressor_w > 0.0 && fan_w > 0.0 && pump_w > 0.0, "{class}");
+            let expected = compressor_w * 0.96_f64.acos().tan()
+                + fan_w * 0.5_f64.acos().tan()
+                + pump_w * 0.5_f64.acos().tan();
+            assert!(
+                (ports.electrical.reactive_power_var - expected).abs() < 1e-9,
+                "{class}: Q must use overridden fan and pump pf 0.5, got {}",
+                ports.electrical.reactive_power_var
+            );
+        }
     }
 
     /// Rule R1 regression for the ASHP cooler: twin instances — one with the

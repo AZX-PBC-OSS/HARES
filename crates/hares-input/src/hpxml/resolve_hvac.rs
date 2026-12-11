@@ -1851,6 +1851,34 @@ fn curves_from_params(
         })
 }
 
+/// The typed secondary-motor power-factor override a builder publishes to a
+/// typed config.
+///
+/// The resolver writes `secondary_pf` as a JSON object. Parsing is strict: a
+/// malformed object (an unknown nested key or a non-numeric value) is an error
+/// naming the equipment rather than a silently dropped override, so the
+/// post-autosize rebuild and the direct build agree bit for bit and a corrupt
+/// payload fails loudly. Component applicability and range are enforced by the
+/// owning config's `validate` at init.
+fn secondary_pf_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<hares_equipment::SecondaryMotorPfConfig>, HpxmlError> {
+    let Some(value) = params.get("secondary_pf") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|err| {
+            HpxmlError::Parse(
+                format!("equipment '{name}': its 'secondary_pf' payload is invalid: {err}").into(),
+            )
+        })
+}
+
 /// Extract fan power from params. Preference order within this function:
 /// 1. `fan_power_w` (from HPXML `<extension>/<FanPowerWatts>`)
 /// 2. `auxiliary_power_w` (from `ElectricAuxiliaryEnergy` divided by an
@@ -2045,6 +2073,7 @@ fn try_build_electric_furnace_config(
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
         },
+        secondary_pf: secondary_pf_from_params(params, name)?,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Electric Furnace".to_string(), cfg)?
@@ -2212,6 +2241,7 @@ fn try_build_electric_boiler_config(
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
         },
+        secondary_pf: secondary_pf_from_params(params, name)?,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Electric Boiler".to_string(), cfg)?
@@ -2468,6 +2498,7 @@ fn try_build_central_ac_config(
         min_oat_compressor_cooling_c: None,
         economizer: None,
         curves: curves_from_params(params, name)?,
+        secondary_pf: secondary_pf_from_params(params, name)?,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Air Conditioner".to_string(), cfg)
@@ -2582,6 +2613,7 @@ fn try_build_room_ac_config(
         crankcase_capacity_curve_coeffs: None,
         min_oat_compressor_cooling_c: None,
         curves: curves_from_params(params, name)?,
+        secondary_pf: secondary_pf_from_params(params, name)?,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Room AC".to_string(), cfg)
@@ -2810,6 +2842,7 @@ fn try_build_heat_pump_heater_config(
                 .get("borehole_pipe_conductivity_w_per_m_k")
                 .and_then(Value::as_f64),
             curves: curves_from_params(params, name)?,
+            secondary_pf: secondary_pf_from_params(params, name)?,
         },
         hp_lockout_temp_c: params.get("hp_lockout_temp_c").and_then(Value::as_f64),
         er_lockout_temp_c: params.get("er_lockout_temp_c").and_then(Value::as_f64),
@@ -3067,6 +3100,7 @@ fn try_build_heat_pump_cooler_config(
                 .get("borehole_pipe_conductivity_w_per_m_k")
                 .and_then(Value::as_f64),
             curves: curves_from_params(params, name)?,
+            secondary_pf: secondary_pf_from_params(params, name)?,
         },
         stage_shrs: extract_stage_values(params, "shr"),
         // Crankcase heater: power (W) from HPXML extension, stored in W:

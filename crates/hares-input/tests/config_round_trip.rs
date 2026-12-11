@@ -67,6 +67,7 @@ fn sample_electric_furnace_config() -> ElectricFurnaceConfig {
         number_of_speeds: 1,
         ducts: sample_duct_config(),
         setpoint: HvacSetpointConfig::default(),
+        secondary_pf: None,
     }
 }
 
@@ -103,6 +104,7 @@ fn sample_electric_boiler_config() -> ElectricBoilerConfig {
         fan_power_w: Some(80.0),
         number_of_speeds: 1,
         setpoint: HvacSetpointConfig::default(),
+        secondary_pf: None,
     }
 }
 
@@ -191,6 +193,7 @@ fn sample_central_ac_config() -> CentralAirConditionerConfig {
         min_oat_compressor_cooling_c: None,
         economizer: None,
         curves: None,
+        secondary_pf: None,
     }
 }
 
@@ -224,6 +227,7 @@ fn sample_room_ac_config() -> RoomAcConfig {
         crankcase_capacity_curve_coeffs: None,
         min_oat_compressor_cooling_c: None,
         curves: None,
+        secondary_pf: None,
     }
 }
 
