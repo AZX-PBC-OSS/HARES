@@ -13,6 +13,20 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HPXML numeric parsing and the post-autosize typed-config rebuild
+  fail closed. A present but empty, non-numeric or non-finite numeric HPXML
+  element now raises a parse error naming the element and raw text, with
+  parent and system context for child-element reads, instead of silently
+  reading as absent and applying a default across the envelope, load, DER,
+  pool, HVAC and water-heater
+  resolvers; an absent element keeps its existing default. The autosize
+  rebuild helpers reject a malformed `number_of_speeds`,
+  `{prefix}_setpoint_source` or `fuel_type` parameter with an error naming
+  the equipment, key, received value and cause, while an absent or explicit
+  `null` keeps the documented default; the serde `FuelType::WoodPellet`
+  round-trip spellings (`woodpellet`, `wood_pellet`, `wood pellet`) resolve
+  to wood pellet.
+
 - Changed: configuration deserialization fails closed at the parse boundary.
   The internally tagged `ScheduleSourceConfig`, `HandlerConfig`, `ConfigPayload`
   and `SetpointSource` enums now reject an unrecognised key instead of

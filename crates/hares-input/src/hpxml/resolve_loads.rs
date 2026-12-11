@@ -96,7 +96,8 @@ fn resolve_bedroom_count_for_appliances(details: &XmlNode) -> std::result::Resul
             &BUILDING_CONSTRUCTION,
             &NUMBEROF_BEDROOMS,
         ])
-        .and_then(|n| parse_trimmed_f64(&n.text))
+        .map(XmlNode::text_as_f64)
+        .transpose()?
         .ok_or_else(|| HpxmlError::MissingField {
             path: "BuildingSummary/BuildingConstruction/NumberofBedrooms",
             system_kind: "BuildingConstruction",
@@ -107,7 +108,8 @@ fn resolve_bedroom_count_for_appliances(details: &XmlNode) -> std::result::Resul
         })?;
     let n_occupants = details
         .path(&[&BUILDING_SUMMARY, &BUILDING_OCCUPANCY, &NUMBEROF_RESIDENTS])
-        .and_then(|n| parse_trimmed_f64(&n.text));
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     let house_type = details
         .path(&[
             &BUILDING_SUMMARY,
@@ -207,17 +209,19 @@ fn insert_wet_appliance_apportionment(
     Ok(())
 }
 
-fn wet_appliance_occupancy_inputs(details: &XmlNode) -> OccupancyInputs {
+fn wet_appliance_occupancy_inputs(details: &XmlNode) -> Result<OccupancyInputs, HpxmlError> {
     let n_occ = details
         .path(&[&BUILDING_SUMMARY, &BUILDING_OCCUPANCY, &NUMBEROF_RESIDENTS])
-        .and_then(|n| parse_trimmed_f64(&n.text));
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     let nbeds = details
         .path(&[
             &BUILDING_SUMMARY,
             &BUILDING_CONSTRUCTION,
             &NUMBEROF_BEDROOMS,
         ])
-        .and_then(|n| parse_trimmed_f64(&n.text))
+        .map(XmlNode::text_as_f64)
+        .transpose()?
         .unwrap_or(3.0);
     let is_apartment = details
         .path(&[
@@ -228,12 +232,12 @@ fn wet_appliance_occupancy_inputs(details: &XmlNode) -> OccupancyInputs {
         .map(|n| n.text.trim().to_ascii_lowercase())
         .as_deref()
         == Some("apartment unit");
-    OccupancyInputs {
+    Ok(OccupancyInputs {
         n_occ,
         nbeds,
         is_apartment,
         eri_version: EriVersion::latest(),
-    }
+    })
 }
 
 /// The ERI version the wet appliance equations branch on: the HPXML
@@ -263,7 +267,7 @@ fn washer_label_inputs(
 ) -> Result<WasherLabelInputs, HpxmlError> {
     let system_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
     let require = |element: &'static super::elements::HpxmlElement| -> Result<f64, HpxmlError> {
-        child_f64(node, element).ok_or_else(|| {
+        child_f64(node, element)?.ok_or_else(|| {
             HpxmlError::Parse(
                 format!(
                     "Clothes Washer `{system_id}`: the HPXML provides RatedAnnualkWh, so \
@@ -275,7 +279,7 @@ fn washer_label_inputs(
             )
         })
     };
-    if child_f64(node, &RATED_ANNUALK_WH).is_none() {
+    if child_f64(node, &RATED_ANNUALK_WH)?.is_none() {
         let modern = matches!(eri_version, EriVersion::Y2019To2022 | EriVersion::Latest);
         return Ok(if modern {
             WasherLabelInputs {
@@ -302,7 +306,7 @@ fn washer_label_inputs(
     Ok(WasherLabelInputs {
         rated_annual_kwh: require(&RATED_ANNUALK_WH)?,
         capacity_ft3: require(&CAPACITY)?,
-        label_usage: match child_f64(node, &LABEL_USAGE) {
+        label_usage: match child_f64(node, &LABEL_USAGE)? {
             Some(usage) => usage,
             None if modern => require(&LABEL_USAGE)?,
             // The pre-2019A algebra never reads it: the version's default.
@@ -340,10 +344,10 @@ fn dishwasher_label_inputs(
     eri_version: EriVersion,
 ) -> Result<DishwasherLabelInputs, HpxmlError> {
     let system_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
-    let energy_factor = child_f64(node, &ENERGY_FACTOR);
+    let energy_factor = child_f64(node, &ENERGY_FACTOR)?;
     let modern = matches!(eri_version, EriVersion::Y2019To2022 | EriVersion::Latest);
     let label_field = |element: &'static super::elements::HpxmlElement| -> Result<f64, HpxmlError> {
-        match child_f64(node, element) {
+        match child_f64(node, element)? {
             Some(value) => Ok(value),
             // The pre-2019A algebra reads no label field: the version's
             // 'unused' default.
@@ -359,7 +363,7 @@ fn dishwasher_label_inputs(
             )),
         }
     };
-    if child_f64(node, &PLACE_SETTING_CAPACITY).is_none() {
+    if child_f64(node, &PLACE_SETTING_CAPACITY)?.is_none() {
         return Ok(if modern {
             DishwasherLabelInputs {
                 rated_annual_kwh: 467.0,
@@ -384,7 +388,7 @@ fn dishwasher_label_inputs(
             }
         });
     }
-    let rated_annual_kwh = match child_f64(node, &RATED_ANNUALK_WH) {
+    let rated_annual_kwh = match child_f64(node, &RATED_ANNUALK_WH)? {
         Some(rated) => rated,
         None if energy_factor.is_some() => 215.0 / energy_factor.expect("checked above"),
         None => {
@@ -400,7 +404,7 @@ fn dishwasher_label_inputs(
     };
     Ok(DishwasherLabelInputs {
         rated_annual_kwh,
-        place_setting_capacity: child_f64(node, &PLACE_SETTING_CAPACITY)
+        place_setting_capacity: child_f64(node, &PLACE_SETTING_CAPACITY)?
             .expect("PlaceSettingCapacity checked above"),
         energy_factor,
         label_usage: label_field(&LABEL_USAGE)?,
@@ -431,13 +435,13 @@ pub(super) fn resolve_scheduled_loads(
     // The wet appliances' shared occupancy and ERI-version inputs, resolved
     // once: the ERI version comes from the HPXML header and can fail the
     // parse, so it is read before any spec is built.
-    let mut occupancy_inputs = wet_appliance_occupancy_inputs(details);
+    let mut occupancy_inputs = wet_appliance_occupancy_inputs(details)?;
     occupancy_inputs.eri_version = wet_appliance_eri_version(building)?;
 
     // Occupancy
     if let Some(occupancy) = details.path(&[&BUILDING_SUMMARY, &BUILDING_OCCUPANCY]) {
         let mut params = Map::new();
-        if let Some(n) = child_f64(occupancy, &NUMBEROF_RESIDENTS) {
+        if let Some(n) = child_f64(occupancy, &NUMBEROF_RESIDENTS)? {
             params.insert("number_of_occupants".to_string(), json!(n));
             #[cfg(feature = "observe")]
             tracing::info!(
@@ -451,7 +455,8 @@ pub(super) fn resolve_scheduled_loads(
                 &BUILDING_CONSTRUCTION,
                 &NUMBEROF_BEDROOMS,
             ])
-            .and_then(|n| parse_trimmed_f64(&n.text))
+            .map(XmlNode::text_as_f64)
+            .transpose()?
         {
             // ANSI/RESNET 301-2014 §4.2.2.2.1: occupant count from bedrooms
             // (2 occupants for the first bedroom + 1 for each additional).
@@ -525,13 +530,19 @@ pub(super) fn resolve_scheduled_loads(
         // the actual ClothesWasher to parse_clothes_dryer).
         let washer_node = appliances.children_named(&CLOTHES_WASHER).next();
         let washer_rated_kwh = washer_node
-            .and_then(|n| child_f64(n, &RATED_ANNUALK_WH))
+            .map(|n| child_f64(n, &RATED_ANNUALK_WH))
+            .transpose()?
+            .flatten()
             .unwrap_or(400.0);
         let washer_imef = washer_node
-            .and_then(|n| child_f64(n, &INTEGRATED_MODIFIED_ENERGY_FACTOR))
+            .map(|n| child_f64(n, &INTEGRATED_MODIFIED_ENERGY_FACTOR))
+            .transpose()?
+            .flatten()
             .unwrap_or(1.0);
         let washer_capacity_ft3 = washer_node
-            .and_then(|n| child_f64(n, &CAPACITY))
+            .map(|n| child_f64(n, &CAPACITY))
+            .transpose()?
+            .flatten()
             .unwrap_or(3.0);
 
         for (kind, name) in [
@@ -569,8 +580,10 @@ pub(super) fn resolve_scheduled_loads(
                 };
                 let rated_kwh = node
                     .child(&EXTENSION)
-                    .and_then(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
-                    .or_else(|| child_f64(node, &RATED_ANNUALK_WH))
+                    .map(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
+                    .transpose()?
+                    .flatten()
+                    .or(child_f64(node, &RATED_ANNUALK_WH)?)
                     .or(default_kwh);
                 if let Some(kwh) = rated_kwh {
                     // The HPXML element's RatedAnnualkWh is kWh; the raw key
@@ -579,7 +592,7 @@ pub(super) fn resolve_scheduled_loads(
                 }
                 // The declared `Load` unit names one carrier, so each annual
                 // load is read once and routed to its energy key.
-                let annual_load = child_annual_energy_with_carrier(node);
+                let annual_load = child_annual_energy_with_carrier(node)?;
                 if let Some((carrier, load_j)) = annual_load {
                     match carrier {
                         AnnualEnergyCarrier::Electric => {
@@ -593,12 +606,12 @@ pub(super) fn resolve_scheduled_loads(
                 }
                 let adjusted_annual_kwh = match annual_load {
                     Some((AnnualEnergyCarrier::Electric, load_j)) => Some(load_j / 3.6e6),
-                    _ => None,
-                }
-                .or_else(|| {
-                    node.child(&EXTENSION)
-                        .and_then(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
-                });
+                    _ => node
+                        .child(&EXTENSION)
+                        .map(|ext| child_f64(ext, &ADJUSTED_ANNUALK_WH))
+                        .transpose()?
+                        .flatten(),
+                };
                 // Explicit electric energy still takes the wet appliance's
                 // occupancy and usage rules. A fuel Load supplies no electric energy.
                 let electric_energy_applies =
@@ -610,16 +623,16 @@ pub(super) fn resolve_scheduled_loads(
                 // Appliance-specific parameters
                 match kind {
                     ApplianceTag::ClothesWasher => {
-                        if let Some(capacity_ft3) = child_f64(node, &CAPACITY) {
+                        if let Some(capacity_ft3) = child_f64(node, &CAPACITY)? {
                             params.insert(
                                 "capacity_m3".to_string(),
                                 json!(conv::volume_ft3_to_m3(capacity_ft3)),
                             );
                         }
-                        if let Some(usage) = child_f64(node, &LABEL_USAGE) {
+                        if let Some(usage) = child_f64(node, &LABEL_USAGE)? {
                             params.insert("label_usage_cycles_per_week".to_string(), json!(usage));
                         }
-                        if let Some(imef) = child_f64(node, &INTEGRATED_MODIFIED_ENERGY_FACTOR) {
+                        if let Some(imef) = child_f64(node, &INTEGRATED_MODIFIED_ENERGY_FACTOR)? {
                             params.insert("imef".to_string(), json!(imef));
                         }
 
@@ -672,9 +685,9 @@ pub(super) fn resolve_scheduled_loads(
                         params.insert("phase_3_duration_s".to_string(), json!(600.0));
                     }
                     ApplianceTag::ClothesDryer => {
-                        if let Some(cef) = child_f64(node, &COMBINED_ENERGY_FACTOR) {
+                        if let Some(cef) = child_f64(node, &COMBINED_ENERGY_FACTOR)? {
                             params.insert("combined_energy_factor".to_string(), json!(cef));
-                        } else if let Some(ef) = child_f64(node, &ENERGY_FACTOR) {
+                        } else if let Some(ef) = child_f64(node, &ENERGY_FACTOR)? {
                             params.insert("energy_factor".to_string(), json!(ef));
                         }
                         let vented =
@@ -762,10 +775,10 @@ pub(super) fn resolve_scheduled_loads(
                         }
                     }
                     ApplianceTag::Dishwasher => {
-                        if let Some(cap) = child_f64(node, &PLACE_SETTING_CAPACITY) {
+                        if let Some(cap) = child_f64(node, &PLACE_SETTING_CAPACITY)? {
                             params.insert("place_setting_capacity".to_string(), json!(cap));
                         }
-                        if let Some(usage) = child_f64(node, &LABEL_USAGE) {
+                        if let Some(usage) = child_f64(node, &LABEL_USAGE)? {
                             params.insert("label_usage_cycles_per_week".to_string(), json!(usage));
                         }
 
@@ -874,7 +887,7 @@ pub(super) fn resolve_scheduled_loads(
                         }
                     }
                     ApplianceTag::Dehumidifier => {
-                        if let Some(cap_pints_day) = child_f64(node, &CAPACITY) {
+                        if let Some(cap_pints_day) = child_f64(node, &CAPACITY)? {
                             // HPXML §Dehumidifier/Capacity is in US liquid pints/day per the HPXML 4.x schema
                             // annotation. 1 US liquid pint = 0.473176473 L (exact, NIST Handbook 44).
                             params.insert(
@@ -882,18 +895,18 @@ pub(super) fn resolve_scheduled_loads(
                                 json!(cap_pints_day * 0.473_176_473),
                             );
                         }
-                        if let Some(ef) = child_f64(node, &ENERGY_FACTOR) {
+                        if let Some(ef) = child_f64(node, &ENERGY_FACTOR)? {
                             params.insert("energy_factor".to_string(), json!(ef));
                         }
-                        if let Some(ief) = child_f64(node, &INTEGRATED_ENERGY_FACTOR) {
+                        if let Some(ief) = child_f64(node, &INTEGRATED_ENERGY_FACTOR)? {
                             params.insert("integrated_energy_factor".to_string(), json!(ief));
                         }
-                        if let Some(frac) = child_f64(node, &FRACTION_DEHUMIDIFICATION_LOAD_SERVED)
-                            .or_else(|| child_f64(node, &FRACTION_LOAD_SERVED))
+                        if let Some(frac) = child_f64(node, &FRACTION_DEHUMIDIFICATION_LOAD_SERVED)?
+                            .or(child_f64(node, &FRACTION_LOAD_SERVED)?)
                         {
                             params.insert("fraction_served".to_string(), json!(frac));
                         }
-                        if let Some(setpoint) = child_f64(node, &DEHUMIDISTAT_SETPOINT) {
+                        if let Some(setpoint) = child_f64(node, &DEHUMIDISTAT_SETPOINT)? {
                             let target_rh = if setpoint > 1.0 {
                                 setpoint / 100.0
                             } else {
@@ -1064,7 +1077,7 @@ pub(super) fn resolve_scheduled_loads(
             let location = child_text(group, &LOCATION)
                 .unwrap_or_else(|| "interior".to_string())
                 .to_ascii_lowercase();
-            let frac = child_f64(group, &FRACTIONOF_UNITS_IN_LOCATION).unwrap_or(0.0);
+            let frac = child_f64(group, &FRACTIONOF_UNITS_IN_LOCATION)?.unwrap_or(0.0);
 
             let entry = by_location.entry(location).or_default();
             // A group whose energy is stated directly (a Load) needs no
@@ -1100,7 +1113,7 @@ pub(super) fn resolve_scheduled_loads(
                 }
                 None => {}
             }
-            if let Some(annual_j) = child_annual_energy_j(group) {
+            if let Some(annual_j) = child_annual_energy_j(group)? {
                 entry.explicit_j = Some(annual_j);
             }
         }
@@ -1231,10 +1244,11 @@ pub(super) fn resolve_scheduled_loads(
         if let Some(ceiling_fan) = lighting.child(&CEILING_FAN) {
             let mut params = Map::new();
             let n_bedrooms = resolve_bedroom_count_for_appliances(details)?;
-            let n_fans = child_f64(ceiling_fan, &COUNT).unwrap_or(n_bedrooms + 1.0);
+            let n_fans = child_f64(ceiling_fan, &COUNT)?.unwrap_or(n_bedrooms + 1.0);
             let efficiency_cfm_per_w = ceiling_fan
                 .path(&[&AIRFLOW, &EFFICIENCY])
-                .and_then(|n| parse_trimmed_f64(&n.text))
+                .map(XmlNode::text_as_f64)
+                .transpose()?
                 .unwrap_or(3000.0 / 42.6);
             let annual_kwh = n_fans * 3000.0 / efficiency_cfm_per_w * 10.5 * 365.0 / 1000.0;
             params.insert("count".to_string(), json!(n_fans));
@@ -1282,7 +1296,7 @@ pub(super) fn resolve_scheduled_loads(
                     // but a present value still crosses the same fail-closed
                     // validation boundary as every other plug load.
                     usage_multiplier_of(plug, "Electric Vehicle")?;
-                    if let Some(annual_j) = child_annual_energy_j(plug) {
+                    if let Some(annual_j) = child_annual_energy_j(plug)? {
                         // Splits the two EV size options from ResStock (matches OCHRE parse_ev).
                         // The read is J per year; the threshold is the parent's
                         // 1500 kWh converted once with uom.
@@ -1370,7 +1384,7 @@ pub(super) fn resolve_scheduled_loads(
             };
 
             let mut params = Map::new();
-            if let Some(kwh) = child_annual_energy_j(plug) {
+            if let Some(kwh) = child_annual_energy_j(plug)? {
                 params.insert("annual_electric_j".to_string(), json!(kwh));
             }
             for (k, v) in parse_schedule_extension_params(plug, "", name)? {
@@ -1409,7 +1423,7 @@ pub(super) fn resolve_scheduled_loads(
             };
 
             let mut params = Map::new();
-            if let Some(therms) = child_annual_fuel_energy_j(fuel_load) {
+            if let Some(therms) = child_annual_fuel_energy_j(fuel_load)? {
                 params.insert("annual_gas_j".to_string(), json!(therms));
             }
             for (k, v) in parse_schedule_extension_params(fuel_load, "", name)? {
@@ -1460,12 +1474,12 @@ pub(super) fn resolve_ventilation(
             continue;
         }
 
-        let flow_cfm = child_f64(fan, &RATED_FLOW_RATE);
+        let flow_cfm = child_f64(fan, &RATED_FLOW_RATE)?;
         let fan_type_str = child_text(fan, &FAN_TYPE);
         let fan_type_lower = fan_type_str.as_deref().unwrap_or("").to_ascii_lowercase();
         let fan_type_label = fan_type_str.as_deref().unwrap_or("<absent>");
         let flow_m3_s = flow_cfm.map(|cfm| cfm * hares_physics::constants::CFM_TO_M3_S);
-        let fan_power_w = if let Some(power_w) = child_f64(fan, &FAN_POWER) {
+        let fan_power_w = if let Some(power_w) = child_f64(fan, &FAN_POWER)? {
             Some(power_w)
         } else if let Some(cfm) = flow_cfm {
             // OCHRE default W/CFM by fan type when FanPower is absent.
@@ -1515,8 +1529,8 @@ pub(super) fn resolve_ventilation(
                 "hrv"
             }
         };
-        let sensible_re = child_f64(fan, &SENSIBLE_RECOVERY_EFFICIENCY).unwrap_or(0.0);
-        let total_re = child_f64(fan, &TOTAL_RECOVERY_EFFICIENCY).unwrap_or(0.0);
+        let sensible_re = child_f64(fan, &SENSIBLE_RECOVERY_EFFICIENCY)?.unwrap_or(0.0);
+        let total_re = child_f64(fan, &TOTAL_RECOVERY_EFFICIENCY)?.unwrap_or(0.0);
         let latent_re = (total_re - sensible_re).max(0.0);
         let cfg = VentilationConfig {
             equipment_id: None,
@@ -1534,7 +1548,7 @@ pub(super) fn resolve_ventilation(
             defrost_time_increase_rate_per_k: None,
             ventilation_type: Some(ventilation_type.to_string()),
             balanced: Some(balanced),
-            hours_in_operation: child_f64(fan, &HOURS_IN_OPERATION),
+            hours_in_operation: child_f64(fan, &HOURS_IN_OPERATION)?,
         };
         specs.push(build_typed_spec(
             "Ventilation Fan".to_string(),
@@ -2269,15 +2283,18 @@ mod tests {
         </Refrigerator>"#;
         let node = parse_xml_document(xml).expect("parse");
         let ext = node.child(&EXTENSION).unwrap();
-        let adjusted = child_f64(ext, &ADJUSTED_ANNUALK_WH);
+        let adjusted = child_f64(ext, &ADJUSTED_ANNUALK_WH).unwrap();
         assert_eq!(adjusted, Some(420.0));
-        let rated = child_f64(&node, &RATED_ANNUALK_WH);
+        let rated = child_f64(&node, &RATED_ANNUALK_WH).unwrap();
         assert_eq!(rated, Some(500.0));
         // The combined lookup should prefer adjusted.
         let result = node
             .child(&EXTENSION)
-            .and_then(|e| child_f64(e, &ADJUSTED_ANNUALK_WH))
-            .or_else(|| child_f64(&node, &RATED_ANNUALK_WH));
+            .map(|e| child_f64(e, &ADJUSTED_ANNUALK_WH))
+            .transpose()
+            .unwrap()
+            .flatten()
+            .or(child_f64(&node, &RATED_ANNUALK_WH).unwrap());
         assert_eq!(result, Some(420.0));
     }
 
@@ -2289,8 +2306,11 @@ mod tests {
         let node = parse_xml_document(xml).expect("parse");
         let result = node
             .child(&EXTENSION)
-            .and_then(|e| child_f64(e, &ADJUSTED_ANNUALK_WH))
-            .or_else(|| child_f64(&node, &RATED_ANNUALK_WH));
+            .map(|e| child_f64(e, &ADJUSTED_ANNUALK_WH))
+            .transpose()
+            .unwrap()
+            .flatten()
+            .or(child_f64(&node, &RATED_ANNUALK_WH).unwrap());
         assert_eq!(result, Some(500.0));
     }
 
@@ -3575,6 +3595,73 @@ mod tests {
         );
     }
 
+    /// A malformed building-metadata numeric leaf fails the load resolve with
+    /// a `Parse` naming the element and raw text, rather than reading as
+    /// absent and substituting a default count.
+    #[test]
+    fn malformed_building_metadata_numeric_fails_closed() {
+        for (bedrooms, residents, element, raw) in [
+            ("three", None, "NumberofBedrooms", "three"),
+            ("3", Some("many"), "NumberofResidents", "many"),
+        ] {
+            let occupancy = residents
+                .map(|r| {
+                    format!(
+                        "<BuildingOccupancy><NumberofResidents>{r}</NumberofResidents>\
+                         </BuildingOccupancy>"
+                    )
+                })
+                .unwrap_or_default();
+            let details = format!(
+                "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+                 <NumberofBedrooms>{bedrooms}</NumberofBedrooms>\
+                 </BuildingConstruction>{occupancy}</BuildingSummary>\
+                 <Appliances><Freezer/></Appliances></BuildingDetails>"
+            );
+            let building = building_with_details(&details, vec![conditioned_zone()]);
+            let mut specs = Vec::new();
+            let err = resolve_scheduled_loads(
+                &building,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut Vec::new(),
+            )
+            .expect_err("a malformed metadata leaf must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains(element) && message.contains(raw),
+                "the error must name {element} and {raw}, got: {message}"
+            );
+        }
+    }
+
+    /// A malformed `CeilingFan/Airflow/Efficiency` fails the resolve with a
+    /// `Parse` naming the element and raw text, rather than defaulting to the
+    /// 3000/42.6 W-per-CFM convention.
+    #[test]
+    fn malformed_ceiling_fan_efficiency_fails_closed() {
+        let details = "<BuildingDetails>\
+             <BuildingSummary><BuildingConstruction>\
+             <NumberofBedrooms>3</NumberofBedrooms></BuildingConstruction></BuildingSummary>\
+             <Lighting><CeilingFan><SystemIdentifier id=\"cf1\"/><Count>1</Count>\
+             <Airflow><Efficiency>abc</Efficiency></Airflow>\
+             </CeilingFan></Lighting></BuildingDetails>";
+        let building = building_with_details(details, vec![conditioned_zone()]);
+        let mut specs = Vec::new();
+        let err = resolve_scheduled_loads(
+            &building,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("a malformed ceiling fan efficiency must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("Efficiency") && message.contains("abc"),
+            "the error must name the element and raw text, got: {message}"
+        );
+    }
+
     fn dehumidifier_test_building(zones: Vec<Zone>) -> Building {
         appliance_test_building(
             r#"<Dehumidifier>
@@ -4456,6 +4543,31 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert!(warnings.is_empty(), "got {warnings:?}");
         assert!(log.is_empty(), "a recognized fan stays silent, got:\n{log}");
+    }
+
+    /// A malformed HRV recovery-efficiency leaf fails the ventilation resolve
+    /// with a `Parse` naming the element and raw text, rather than defaulting
+    /// the effectiveness to zero.
+    #[test]
+    fn malformed_recovery_efficiency_fails_closed() {
+        let details = parse_xml_document(
+            "<BuildingDetails><Systems><MechanicalVentilation><VentilationFans>\
+             <VentilationFan>\
+             <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>\
+             <FanType>heat recovery ventilator</FanType><RatedFlowRate>50</RatedFlowRate>\
+             <SensibleRecoveryEfficiency>abc</SensibleRecoveryEfficiency>\
+             </VentilationFan></VentilationFans></MechanicalVentilation></Systems></BuildingDetails>",
+        )
+        .expect("parse ventilation details");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let err = resolve_ventilation(&details, &DefaultsStore::empty(), &mut specs, &mut warnings)
+            .expect_err("a malformed recovery efficiency must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("SensibleRecoveryEfficiency") && message.contains("abc"),
+            "the error must name the element and raw text, got: {message}"
+        );
     }
 
     /// Every malformed, non-finite or negative `UsageMultiplier` under an

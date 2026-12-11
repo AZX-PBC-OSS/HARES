@@ -116,7 +116,7 @@ fn resolve_pool_pumps(
         .chain(pumps.children_named(&PUMP))
     {
         let extension_params = parse_schedule_extension_params(pump, "", "Pool Pump")?;
-        let Some(kwh) = child_annual_energy_j(pump) else {
+        let Some(kwh) = child_annual_energy_j(pump)? else {
             continue;
         };
         let mut params = Map::new();
@@ -154,7 +154,7 @@ fn resolve_pool_heater(
     // so a gas heater never probes the electric parser and warns
     // spuriously before its fuel parse succeeds.
     let extension_params = parse_schedule_extension_params(heater, "", "Pool Heater")?;
-    let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater) else {
+    let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater)? else {
         return Ok(());
     };
     let fuel = carrier.fuel_type();
@@ -219,7 +219,7 @@ fn resolve_hot_tub_pumps(
         .chain(pumps.children_named(&PUMP))
     {
         let extension_params = parse_schedule_extension_params(pump, "", "Spa Pump")?;
-        let Some(kwh) = child_annual_energy_j(pump) else {
+        let Some(kwh) = child_annual_energy_j(pump)? else {
             continue;
         };
         let mut params = Map::new();
@@ -252,7 +252,7 @@ fn resolve_hot_tub_heater(
         return Ok(());
     };
     let extension_params = parse_schedule_extension_params(heater, "", "Spa Heater")?;
-    let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater) else {
+    let Some((carrier, annual_j)) = child_annual_energy_with_carrier(heater)? else {
         return Ok(());
     };
     let fuel = carrier.fuel_type();
@@ -285,7 +285,7 @@ fn resolve_spas(
         return Ok(());
     };
     resolve_permanent_spas(spas, defaults, specs, pool_equipment)?;
-    resolve_portable_electric_spas(spas, defaults, specs);
+    resolve_portable_electric_spas(spas, defaults, specs)?;
     Ok(())
 }
 
@@ -339,10 +339,10 @@ fn resolve_portable_electric_spas(
     spas: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
-) {
+) -> Result<(), HpxmlError> {
     for spa in spas.children_named(&PORTABLE_ELECTRIC_SPA) {
         let mut params = Map::new();
-        if let Some(kwh) = child_f64(spa, &TOTAL_ANNUAL_POWER_CONSUMPTION_IN_STANDBY_MODE) {
+        if let Some(kwh) = child_f64(spa, &TOTAL_ANNUAL_POWER_CONSUMPTION_IN_STANDBY_MODE)? {
             // The HPXML element's annual consumption is kWh; the raw key is
             // J: one conversion at the write.
             let j = kwh * 3.6e6;
@@ -353,7 +353,7 @@ fn resolve_portable_electric_spas(
                  TotalAnnualPowerConsumptionInStandbyMode (annual_electric_kWh), \
                  written to annual_electric_j"
             );
-        } else if let Some(watts) = child_f64(spa, &STANDBY_POWER) {
+        } else if let Some(watts) = child_f64(spa, &STANDBY_POWER)? {
             let j = conv::power_watt_to_j_per_year(watts);
             params.insert("annual_electric_j".to_string(), json!(j));
             tracing::info!(
@@ -372,6 +372,7 @@ fn resolve_portable_electric_spas(
             ));
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,6 +1322,31 @@ mod tests {
               </BuildingDetails></Building>
             </HPXML>"#
         )
+    }
+
+    #[test]
+    fn malformed_annual_load_fails_pool_resolution() {
+        let body = "<Pools><Pool><Type>unknown</Type><PoolPumps><PoolPump>\
+                    <SystemIdentifier id=\"pump1\"/>\
+                    <Load><Units>kWh/year</Units><Value>not-a-number</Value></Load>\
+                    </PoolPump></PoolPumps></Pool></Pools>";
+        let building = parse_building(&pool_document(body)).expect("parse building");
+        let mut specs = Vec::new();
+        let err = resolve_pool_and_spa_loads(
+            &building.details_xml,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect_err("a malformed annual load must fail the pool resolve");
+        let message = err.to_string();
+        assert!(
+            matches!(err, HpxmlError::Parse(_))
+                && message.contains("Load")
+                && message.contains("Value")
+                && message.contains("not-a-number"),
+            "the error must name the annual-load value and raw text, got: {message}"
+        );
     }
 
     /// A malformed, non-finite or negative `UsageMultiplier` on any pool,

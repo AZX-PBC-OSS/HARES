@@ -95,7 +95,7 @@ pub(crate) fn parse_partition_wall_mass(
 
 fn parse_area_fraction(node: Option<&XmlNode>) -> Result<f64, HpxmlError> {
     let Some(node) = node else { return Ok(1.0) };
-    let Some(value) = node.text_as_f64() else {
+    let Ok(value) = node.text_as_f64() else {
         return Err(HpxmlError::Parse(
             format!(
                 "PartitionWallMass/AreaFraction has malformed or non-finite value '{}'",
@@ -164,7 +164,7 @@ fn parse_interior_finish(
 /// unknown-unit text fails closed.
 fn parse_finish_thickness_m(node: Option<&XmlNode>) -> Result<Option<f64>, HpxmlError> {
     let Some(node) = node else { return Ok(None) };
-    let Some(value) = node.text_as_f64() else {
+    let Ok(value) = node.text_as_f64() else {
         return Err(HpxmlError::Parse(
             format!(
                 "PartitionWallMass/InteriorFinish/Thickness has malformed or non-finite value '{}'",

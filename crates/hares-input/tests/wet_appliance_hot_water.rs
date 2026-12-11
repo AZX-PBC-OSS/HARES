@@ -252,6 +252,29 @@ fn unavailable_period_with_unknown_column_name_is_an_error() {
     }
 }
 
+/// A malformed numeric unavailable-period date fails the parse with a
+/// `Parse` naming the element and raw text, rather than reading as absent
+/// and applying a missing-field fallback.
+#[test]
+fn unavailable_period_malformed_date_fails_closed() {
+    let xml = std::fs::read_to_string(fixture(
+        "tests/fixtures/resstock/2025.1/bldg0527060/home.xml",
+    ))
+    .expect("home.xml readable");
+    // The fixture carries CRLF line endings.
+    let xml = xml.replace(
+        "<ColumnName>Vacancy</ColumnName>\r\n          <BeginMonth>1</BeginMonth>",
+        "<ColumnName>Vacancy</ColumnName>\r\n          <BeginMonth>abc</BeginMonth>",
+    );
+    let err = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect_err("a malformed BeginMonth must fail the parse");
+    let message = err.to_string();
+    assert!(
+        message.contains("BeginMonth") && message.contains("abc"),
+        "the error must name the element and raw text, got: {message}"
+    );
+}
+
 #[test]
 fn missing_appliance_power_column_is_an_error() {
     let defaults = repo_defaults();
