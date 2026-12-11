@@ -250,6 +250,34 @@ impl GasWaterHeaterConfig {
     }
 }
 
+/// The dedicated branch circuit feeding a resistance water heater.
+///
+/// The circuit is declared independently of the service so a heater can be
+/// wired to a branch smaller than the service it sits behind. At init the
+/// circuit's voltage and phase count are checked against the dwelling's
+/// resolved [`hares_types::ElectricalService`], and its breaker rating and
+/// continuous derate are used to check the combined element draw in
+/// simultaneous mode.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchCircuitConfig {
+    /// Nominal branch voltage [V]. Defaults to the service's line-to-line
+    /// voltage for split-phase and three-phase branches, and its
+    /// line-to-neutral voltage for single-phase branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_v: Option<f64>,
+    /// Dedicated branch-circuit overcurrent device rating [A] (> 0).
+    pub breaker_a: u32,
+    /// Branch phase count (1 or 3). Defaults to 3 on a three-phase wye
+    /// service and 1 otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_count: Option<u8>,
+    /// Continuous-load derate factor in (0, 1]. Defaults to 0.80 on NEC
+    /// services (NEC 422.13 / 422.10(A)) and 1.0 on IEC services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous_derate: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElectricResistanceWaterHeaterConfig {
@@ -294,13 +322,11 @@ pub struct ElectricResistanceWaterHeaterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jacket_r_value_m2_k_w: Option<f64>,
     /// Maximum combined power draw for both elements (W). When set and the
-    /// priority mode is `Simultaneous`, the lower-element power is clamped so
-    /// that `upper_power + lower_power ≤ max_combined_power_w`. Typical 30 A /
-    /// 240 V residential branch circuits are limited to ~7,200 W.
-    /// When `None`, no power ceiling is enforced; a `tracing::warn!` is emitted
-    /// at init if both elements default to 4,500 W each in Simultaneous mode.
-    /// Default residential branch-circuit limit: NEC Table 210.24(1), 30 A
-    /// branch circuit at 240 V nominal = 7,200 W continuous (80% derate).
+    /// priority mode is `Simultaneous`, upper-element power has priority and
+    /// both elements are clamped as needed so that
+    /// `upper_power + lower_power <= max_combined_power_w`, and the init's
+    /// branch-circuit adequacy check compares this clamped draw against the
+    /// resolved branch limit. When `None`, no power ceiling is enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_combined_power_w: Option<f64>,
     /// TMV fixture delivery temperature (°C). Default: 40.6°C (≈ 105°F) per OCHRE.
@@ -309,6 +335,11 @@ pub struct ElectricResistanceWaterHeaterConfig {
     /// Hot-draw delivery temperature (°C). When `None`, defaults to tank setpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_draw_temp_c: Option<f64>,
+    /// The dedicated branch circuit feeding the elements. When absent, the
+    /// init applies the NEC residential default on an NEC service and emits
+    /// an unverified-adequacy warning on an IEC service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_circuit: Option<BranchCircuitConfig>,
 }
 
 impl EquipmentTypedConfig for ElectricResistanceWaterHeaterConfig {
@@ -425,6 +456,51 @@ impl ElectricResistanceWaterHeaterConfig {
             self.max_tank_temp_c,
             self.deadband_c,
         )?;
+        if let Some(bc) = self.branch_circuit {
+            bc.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl BranchCircuitConfig {
+    /// Every check on the declared branch circuit: the breaker rating is
+    /// positive, the declared voltage is finite in `[50, 1000] V`, the
+    /// phase count is one or three, and the continuous derate is finite in
+    /// `(0, 1]`.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] naming the field and the violated rule.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.breaker_a == 0 {
+            return Err(HaresError::Equipment(
+                "resistance_wh: branch_circuit.breaker_a must be positive".to_string(),
+            ));
+        }
+        if let Some(v) = self.voltage_v
+            && (!v.is_finite() || !(50.0..=1000.0).contains(&v))
+        {
+            return Err(HaresError::Equipment(format!(
+                "resistance_wh: branch_circuit.voltage_v must be finite and within \
+                 [50, 1000] V, got {v}"
+            )));
+        }
+        if let Some(phases) = self.phase_count
+            && !matches!(phases, 1 | 3)
+        {
+            return Err(HaresError::Equipment(format!(
+                "resistance_wh: branch_circuit.phase_count must be 1 or 3, got {phases}"
+            )));
+        }
+        if let Some(derate) = self.continuous_derate
+            && (!derate.is_finite() || !(derate > 0.0 && derate <= 1.0))
+        {
+            return Err(HaresError::Equipment(format!(
+                "resistance_wh: branch_circuit.continuous_derate must be finite and in \
+                 (0, 1], got {derate}"
+            )));
+        }
         Ok(())
     }
 }
@@ -1142,7 +1218,7 @@ impl hares_types::DescribeFields for GasWaterHeaterConfig {
 /// The the electric resistance water heater's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for ElectricResistanceWaterHeaterConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -1346,7 +1422,22 @@ impl hares_types::DescribeFields for ElectricResistanceWaterHeaterConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "branch_circuit",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the dedicated branch circuit: its voltage, breaker rating, phase \
+                         count and continuous derate",
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // `branch_circuit` is an `Option<BranchCircuitConfig>` whose null
+        // default probes as `Number`; the schema must publish the object the
+        // override merge accepts.
+        crate::describe_fields::patch_object_field(&mut schemas, "branch_circuit");
+        schemas
     }
 }
 
@@ -2060,6 +2151,7 @@ mod tests {
             max_combined_power_w: Some(7_200.0),
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         };
         let ec = EquipmentConfig::from_typed(
             "resistance".to_string(),
@@ -2328,6 +2420,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -2529,6 +2622,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -2737,6 +2831,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -2947,6 +3042,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -3154,6 +3250,202 @@ mod tests {
             indirect_tank_with_sp_max_db(Some(55.0), Some(60.0), None)
                 .validate()
                 .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod branch_circuit_tests {
+    use super::*;
+    use crate::config::EquipmentConfig;
+
+    fn resistance_config_with_branch_circuit(
+        branch_circuit: Option<BranchCircuitConfig>,
+    ) -> ElectricResistanceWaterHeaterConfig {
+        ElectricResistanceWaterHeaterConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            loop_id: Some(1),
+            tank_volume_m3: None,
+            tank_height_m: None,
+            energy_factor: None,
+            uniform_energy_factor: None,
+            heating_capacity_w: None,
+            ua_w_per_k: None,
+            setpoint_c: Some(52.0),
+            deadband_c: None,
+            max_tank_temp_c: None,
+            initial_tank_temp_c: None,
+            tank_nodes: None,
+            avg_water_draw_l_per_day: None,
+            draw_flow_rate_kg_s: None,
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
+            appliance_draw_flow_rate_source: None,
+            performance_adjustment: None,
+            zone_type: None,
+            first_hour_rating_m3: None,
+            element_power_w: None,
+            max_setpoint_ramp_rate_c_per_min: None,
+            element_priority_mode: None,
+            jacket_r_value_m2_k_w: None,
+            max_combined_power_w: None,
+            fixture_delivery_temp_c: None,
+            hot_draw_temp_c: None,
+            branch_circuit,
+        }
+    }
+
+    #[test]
+    fn branch_circuit_validation_accepts_a_well_formed_circuit() {
+        let config = resistance_config_with_branch_circuit(Some(BranchCircuitConfig {
+            voltage_v: Some(240.0),
+            breaker_a: 30,
+            phase_count: Some(1),
+            continuous_derate: Some(0.80),
+        }));
+        assert!(config.validate().is_ok());
+
+        // Every field but the breaker rating is optional.
+        let minimal = resistance_config_with_branch_circuit(Some(BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 20,
+            phase_count: None,
+            continuous_derate: None,
+        }));
+        assert!(minimal.validate().is_ok());
+    }
+
+    #[test]
+    fn branch_circuit_validation_rejects_out_of_range_fields() {
+        let cases: &[(BranchCircuitConfig, &str)] = &[
+            (
+                BranchCircuitConfig {
+                    voltage_v: None,
+                    breaker_a: 0,
+                    phase_count: None,
+                    continuous_derate: None,
+                },
+                "breaker_a",
+            ),
+            (
+                BranchCircuitConfig {
+                    voltage_v: Some(49.0),
+                    breaker_a: 30,
+                    phase_count: None,
+                    continuous_derate: None,
+                },
+                "voltage_v",
+            ),
+            (
+                BranchCircuitConfig {
+                    voltage_v: Some(f64::NAN),
+                    breaker_a: 30,
+                    phase_count: None,
+                    continuous_derate: None,
+                },
+                "voltage_v",
+            ),
+            (
+                BranchCircuitConfig {
+                    voltage_v: None,
+                    breaker_a: 30,
+                    phase_count: Some(2),
+                    continuous_derate: None,
+                },
+                "phase_count",
+            ),
+            (
+                BranchCircuitConfig {
+                    voltage_v: None,
+                    breaker_a: 30,
+                    phase_count: None,
+                    continuous_derate: Some(0.0),
+                },
+                "continuous_derate",
+            ),
+            (
+                BranchCircuitConfig {
+                    voltage_v: None,
+                    breaker_a: 30,
+                    phase_count: None,
+                    continuous_derate: Some(1.5),
+                },
+                "continuous_derate",
+            ),
+            (
+                BranchCircuitConfig {
+                    voltage_v: None,
+                    breaker_a: 30,
+                    phase_count: None,
+                    continuous_derate: Some(f64::NAN),
+                },
+                "continuous_derate",
+            ),
+        ];
+        for (branch_circuit, field) in cases {
+            let config = resistance_config_with_branch_circuit(Some(*branch_circuit));
+            let err = config
+                .validate()
+                .expect_err("an out-of-range branch circuit field must fail");
+            assert!(
+                err.to_string().contains(field),
+                "the error names {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_circuit_rejects_unknown_fields_and_a_missing_breaker() {
+        let unknown = serde_json::from_value::<BranchCircuitConfig>(
+            serde_json::json!({"breaker_a": 30, "volts": 240.0}),
+        )
+        .expect_err("an unknown key fails closed");
+        assert!(
+            unknown.to_string().contains("volts"),
+            "the error names the unknown key, got: {unknown}"
+        );
+
+        let missing_breaker =
+            serde_json::from_value::<BranchCircuitConfig>(serde_json::json!({"voltage_v": 240.0}))
+                .expect_err("the breaker rating is required");
+        assert!(
+            missing_breaker.to_string().contains("breaker_a"),
+            "the error names the missing key, got: {missing_breaker}"
+        );
+    }
+
+    #[test]
+    fn branch_circuit_round_trips_through_the_typed_config() {
+        let config = resistance_config_with_branch_circuit(Some(BranchCircuitConfig {
+            voltage_v: Some(208.0),
+            breaker_a: 25,
+            phase_count: Some(1),
+            continuous_derate: Some(0.85),
+        }));
+        let ec = EquipmentConfig::from_typed(
+            "resistance".to_string(),
+            "Electric Resistance Water Heater".to_string(),
+            config.clone(),
+        )
+        .expect("the config serializes");
+        let recovered: ElectricResistanceWaterHeaterConfig =
+            ec.typed().expect("the config decodes");
+        assert_eq!(recovered, config);
+    }
+
+    #[test]
+    fn branch_circuit_schema_publishes_an_object() {
+        use hares_types::{DescribeFields, ValueType};
+        let fields = <ElectricResistanceWaterHeaterConfig as DescribeFields>::fields();
+        let field = fields
+            .iter()
+            .find(|field| field.name == "branch_circuit")
+            .expect("the schema publishes branch_circuit");
+        assert_eq!(
+            field.value_type,
+            ValueType::Object,
+            "the nested branch circuit must publish as an object, not a number"
         );
     }
 }

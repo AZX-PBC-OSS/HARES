@@ -483,3 +483,18 @@ class ElectricalService(TypedDict):
     busbar_rule: NotRequired[BusbarRuleName]
     main_breaker_a: NotRequired[int]
     busbar_rating_a: NotRequired[int]
+
+
+class BranchCircuit(TypedDict):
+    """A resistance water heater's dedicated branch circuit.
+
+    ``breaker_a`` is required; ``voltage_v`` defaults to the resolved
+    service's phase voltage, ``phase_count`` to 3 on a three-phase wye
+    service and 1 otherwise, and ``continuous_derate`` to 0.80 on an NEC
+    service and 1.0 on an IEC service. Unknown keys are rejected.
+    """
+
+    breaker_a: int
+    voltage_v: NotRequired[float]
+    phase_count: NotRequired[Literal[1, 3]]
+    continuous_derate: NotRequired[float]

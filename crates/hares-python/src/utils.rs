@@ -1,7 +1,7 @@
 //! Shared utilities for Python bindings.
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
-use hares_equipment::EquipmentConfig;
+use hares_equipment::{BranchCircuitConfig, EquipmentConfig};
 use hares_input::EquipmentSpec;
 use hares_types::{DayFilter, ElectricalService, FuelType, PriceSignal};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -220,6 +220,20 @@ pub(crate) fn electrical_service_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Ele
     let value = python_to_json_value(obj)?;
     serde_json::from_value(value)
         .map_err(|err| PyValueError::new_err(format!("invalid electrical service: {err}")))
+}
+
+/// Convert a Python branch-circuit table into the validated domain type. An
+/// unknown key or a wrong-typed field fails at deserialisation, and an
+/// out-of-range value fails the config's own `validate`; both raise
+/// `ValueError` at construction rather than deferring to `init`.
+pub(crate) fn branch_circuit_from_py(obj: &Bound<'_, PyAny>) -> PyResult<BranchCircuitConfig> {
+    let value = python_to_json_value(obj)?;
+    let config: BranchCircuitConfig = serde_json::from_value(value)
+        .map_err(|err| PyValueError::new_err(format!("invalid branch circuit: {err}")))?;
+    config
+        .validate()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok(config)
 }
 
 /// Insert an optional value into a JSON map under the given key.

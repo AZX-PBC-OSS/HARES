@@ -369,6 +369,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 max_combined_power_w: None,
                 fixture_delivery_temp_c: None,
                 hot_draw_temp_c: None,
+                branch_circuit: None,
             },
         ),
         "Tankless Water Heater" | "Gas Tankless Water Heater" => typed_alias_config(

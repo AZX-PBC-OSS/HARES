@@ -392,6 +392,7 @@ fn sample_electric_resistance_water_heater_config() -> ElectricResistanceWaterHe
         jacket_r_value_m2_k_w: None,
         fixture_delivery_temp_c: None,
         hot_draw_temp_c: None,
+        branch_circuit: None,
     }
 }
 

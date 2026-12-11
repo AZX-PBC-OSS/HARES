@@ -157,6 +157,7 @@ fn resistance_config(loop_id: Option<u16>) -> EquipmentConfig {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .expect("the config builds")

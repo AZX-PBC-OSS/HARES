@@ -428,6 +428,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -1051,6 +1052,7 @@ mod tests {
                     max_combined_power_w: None,
                     fixture_delivery_temp_c: None,
                     hot_draw_temp_c: None,
+                    branch_circuit: None,
                 },
             ),
             typed_spec(

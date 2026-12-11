@@ -152,6 +152,7 @@ from ._hares import (
 )
 from ._hares_types import (
     AmpacityStandardName,
+    BranchCircuit,
     BusbarRuleName,
     Der1547CategoryName,
     Der1547Overrides,
@@ -192,6 +193,7 @@ __all__ = [
     "BmsAction",
     "BmsMode",
     "BmsScheduleWindow",
+    "BranchCircuit",
     # Build identity
     "BuildInfo",
     "BusbarRuleName",

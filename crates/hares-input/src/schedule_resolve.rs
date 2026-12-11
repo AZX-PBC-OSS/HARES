@@ -4119,6 +4119,7 @@ mod tests {
                     jacket_r_value_m2_k_w: None,
                     fixture_delivery_temp_c: None,
                     hot_draw_temp_c: None,
+                    branch_circuit: None,
                 },
             ),
             "Gas Water Heater" => EquipmentConfig::from_typed(
@@ -4591,6 +4592,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         };
         let typed_config = EquipmentConfig::from_typed(
             "electric".to_string(),

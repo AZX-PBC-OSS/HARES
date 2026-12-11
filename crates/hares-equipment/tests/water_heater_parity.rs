@@ -125,6 +125,7 @@ fn resistance_cfg(
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap()
@@ -338,6 +339,7 @@ fn element_cycling_deadband_matches_ochre_default() {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap();
@@ -561,6 +563,7 @@ fn standby_loss_ua_magnitude() {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap();

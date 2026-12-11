@@ -7,11 +7,11 @@ use chrono::Timelike;
 use hares_physics::water_density_kg_m3;
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FluidNodeId, FluidType, FuelType, HaresError, HeatTransferDirection, LoopId,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
-    ScheduleSourceState, Telemetry, TelemetryField, ThermalCategory, demand_response_command,
-    telemetry_keys as tk,
+    CoreState, DRLevel, ElectricPower, ElectricalService, ElectricalStandard, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType,
+    FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, ServicePhase, Telemetry,
+    TelemetryField, ThermalCategory, Warning, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -39,7 +39,19 @@ pub enum ElementPriorityMode {
     Simultaneous,
 }
 
-use super::wh_config::ElectricResistanceWaterHeaterConfig;
+/// The branch circuit resolved against the dwelling's electrical service:
+/// the phase-appropriate voltage, the phase count, the continuous derate
+/// and the resulting combined-power limit [W].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResolvedBranch {
+    voltage_v: f64,
+    breaker_a: u32,
+    phase_count: u8,
+    derate: f64,
+    limit_w: f64,
+}
+
+use super::wh_config::{BranchCircuitConfig, ElectricResistanceWaterHeaterConfig};
 use super::{
     DEFAULT_CONDUCTIVITY_W_M_K, DEFAULT_MAX_TANK_TEMP_C, DEFAULT_SETPOINT_C,
     DEFAULT_TANK_DIAMETER_M, DEFAULT_TANK_HEIGHT_M, DEFAULT_TANK_VOLUME_M3, DEFAULT_UA_W_PER_K,
@@ -135,6 +147,24 @@ pub struct ResistanceWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    /// The dwelling's resolved electrical service, handed over immediately
+    /// before [`Equipment::init`]. Runtime-only: it is an init input, never
+    /// part of the checkpoint.
+    electrical_service: Option<ElectricalService>,
+    /// Warnings raised at init (branch-circuit adequacy), cleared at the
+    /// start of [`ResistanceWH::init_typed`] and drained by
+    /// [`Equipment::drain_warnings`]. Runtime-only: never checkpointed.
+    warnings: Vec<Warning>,
+}
+
+/// The human name of a service phase, for an error naming the incompatible
+/// branch and service.
+fn phase_label(phase: ServicePhase) -> &'static str {
+    match phase {
+        ServicePhase::SplitPhase => "split-phase",
+        ServicePhase::SinglePhase => "single-phase",
+        ServicePhase::ThreePhaseWye => "three-phase wye",
+    }
 }
 
 /// Parse an `element_priority_mode` override (case/whitespace-insensitive).
@@ -251,6 +281,8 @@ impl ResistanceWH {
             ctrl_load_fraction: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            electrical_service: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -302,6 +334,7 @@ impl ResistanceWH {
         config: &EquipmentConfig,
         env: &EnvironmentState,
     ) -> crate::Result<()> {
+        self.warnings.clear();
         let c = config.require_typed::<ElectricResistanceWaterHeaterConfig>(
             "Electric Resistance Water Heater",
         )?;
@@ -376,29 +409,7 @@ impl ResistanceWH {
         self.mode_override = None;
         self.element_priority = parse_element_priority_mode(c.element_priority_mode.as_deref())?;
         self.max_combined_power_w = c.max_combined_power_w;
-        if self.element_priority == ElementPriorityMode::Simultaneous
-            && self.max_combined_power_w.is_none()
-            && self.upper_element_power_w >= DEFAULT_ELEMENT_POWER_W
-            && self.lower_element_power_w >= DEFAULT_ELEMENT_POWER_W
-        {
-            // NEC Table 210.24(1): 30 A branch circuit at 240 V nominal → 7,200 W
-            // continuous (80% derate for resistive loads per NEC 422.10(A)).
-            // Two 4,500 W elements = 9,000 W draws 37.5 A → exceeds the 30 A rating.
-            // In real installations, simultaneous-operation water heaters use
-            // interlocked wiring, lower-rated elements, or dedicated dual circuits.
-            warn!(
-                equipment_id = self.descriptor.id.0,
-                equipment_name = %self.descriptor.name,
-                upper_element_w = self.upper_element_power_w,
-                lower_element_w = self.lower_element_power_w,
-                combined_w = self.upper_element_power_w + self.lower_element_power_w,
-                branch_limit_w = 7_200.0,
-                "Simultaneous operation with 2×4,500 W elements (9,000 W) \
-                 exceeds typical 30 A / 240 V branch circuit rating (7,200 W). \
-                 Set max_combined_power_w to enforce a power ceiling, or switch \
-                 to MasterSlave priority mode (the default)."
-            );
-        }
+        self.check_branch_circuit_adequacy(&c)?;
         self.upper_element_on = false;
         self.lower_element_on = false;
 
@@ -442,6 +453,166 @@ impl ResistanceWH {
         self.core_output = CoreOutput::default();
         self.draw_tracker = super::DrawVolumeTracker::new();
         Ok(())
+    }
+
+    /// Evaluate the branch-circuit adequacy at init.
+    ///
+    /// An explicit circuit is always resolved against the dwelling's service,
+    /// so an incompatible phase count or an out-of-tolerance voltage fails
+    /// whatever the element priority. The overload warning itself is
+    /// simultaneous-only: master-slave operation interlocks the elements, so
+    /// their draws cannot combine on one branch. An absent NEC circuit falls
+    /// back to the residential default; absent on an IEC service it raises an
+    /// unverified-adequacy warning rather than inventing a breaker rating.
+    fn check_branch_circuit_adequacy(
+        &mut self,
+        c: &ElectricResistanceWaterHeaterConfig,
+    ) -> crate::Result<()> {
+        let service = self
+            .electrical_service
+            .unwrap_or_else(ElectricalService::north_america_split_phase);
+        let simultaneous = self.element_priority == ElementPriorityMode::Simultaneous;
+        let effective_combined_w = (self.upper_element_power_w + self.lower_element_power_w)
+            .min(self.max_combined_power_w.unwrap_or(f64::INFINITY));
+        match c.branch_circuit {
+            Some(bc) => {
+                // An explicit circuit is always checked against the service:
+                // an incompatible phase count or an out-of-tolerance voltage
+                // is a configuration error whatever the element priority.
+                let branch = self.resolve_branch(&service, &bc)?;
+                if simultaneous && effective_combined_w > branch.limit_w {
+                    self.warn_branch_overload(effective_combined_w, &branch);
+                }
+            }
+            None if !simultaneous => {}
+            None => match service.standard {
+                ElectricalStandard::Nec => {
+                    // The residential default branch: 30 A, single phase, an
+                    // 80% continuous derate (NEC 422.13 / 422.10(A)) at the
+                    // service's phase-appropriate voltage (240 V on the
+                    // default split-phase service, giving 5,760 W).
+                    let default = BranchCircuitConfig {
+                        voltage_v: None,
+                        breaker_a: 30,
+                        phase_count: Some(1),
+                        continuous_derate: Some(0.80),
+                    };
+                    let branch = self.resolve_branch(&service, &default)?;
+                    if effective_combined_w > branch.limit_w {
+                        self.warn_branch_overload(effective_combined_w, &branch);
+                    }
+                }
+                ElectricalStandard::Iec => {
+                    warn!(
+                        equipment_id = self.descriptor.id.0,
+                        equipment_name = %self.descriptor.name,
+                        combined_w = effective_combined_w,
+                        "simultaneous-element branch-circuit adequacy is unverified: \
+                         no branch_circuit is configured on an IEC service"
+                    );
+                    self.warnings.push(Warning::new(
+                        self.descriptor.name.as_str(),
+                        format!(
+                            "simultaneous-element branch-circuit adequacy is unverified: no \
+                             branch_circuit is configured and an IEC service has no default \
+                             breaker rating to check {effective_combined_w:.0} W of combined \
+                             element draw against; configure branch_circuit to enable the check"
+                        ),
+                    ));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Resolve `bc` against `service` into the phase-appropriate branch
+    /// circuit, failing closed on a phase count the service cannot supply
+    /// or a voltage more than 5% from the service's phase voltage.
+    fn resolve_branch(
+        &self,
+        service: &ElectricalService,
+        bc: &BranchCircuitConfig,
+    ) -> crate::Result<ResolvedBranch> {
+        let phase_count =
+            bc.phase_count
+                .unwrap_or(if service.phase == ServicePhase::ThreePhaseWye {
+                    3
+                } else {
+                    1
+                });
+        if phase_count == 3 && service.phase != ServicePhase::ThreePhaseWye {
+            return Err(HaresError::Equipment(format!(
+                "resistance_wh: branch_circuit.phase_count 3 is incompatible with a \
+                 {} service, which supplies no three-phase branch",
+                phase_label(service.phase)
+            )));
+        }
+        let phase_voltage_v = match service.phase {
+            ServicePhase::ThreePhaseWye => {
+                if phase_count == 3 {
+                    service
+                        .line_to_line_v
+                        .unwrap_or_else(|| 3.0_f64.sqrt() * service.line_to_neutral_v)
+                } else {
+                    service.line_to_neutral_v
+                }
+            }
+            ServicePhase::SplitPhase => service
+                .line_to_line_v
+                .unwrap_or(2.0 * service.line_to_neutral_v),
+            ServicePhase::SinglePhase => service.line_to_neutral_v,
+        };
+        let voltage_v = bc.voltage_v.unwrap_or(phase_voltage_v);
+        if (voltage_v - phase_voltage_v).abs() > 0.05 * phase_voltage_v {
+            return Err(HaresError::Equipment(format!(
+                "resistance_wh: branch_circuit.voltage_v ({voltage_v} V) is more than 5% \
+                 from the resolved service phase voltage ({phase_voltage_v} V)"
+            )));
+        }
+        let derate = bc.continuous_derate.unwrap_or(match service.standard {
+            ElectricalStandard::Nec => 0.80,
+            ElectricalStandard::Iec => 1.0,
+        });
+        let phases_factor = if phase_count == 3 {
+            3.0_f64.sqrt()
+        } else {
+            1.0
+        };
+        Ok(ResolvedBranch {
+            voltage_v,
+            breaker_a: bc.breaker_a,
+            phase_count,
+            derate,
+            limit_w: voltage_v * f64::from(bc.breaker_a) * derate * phases_factor,
+        })
+    }
+
+    /// Warn through both channels that the combined element draw exceeds
+    /// the resolved branch-circuit limit.
+    fn warn_branch_overload(&mut self, effective_combined_w: f64, branch: &ResolvedBranch) {
+        warn!(
+            equipment_id = self.descriptor.id.0,
+            equipment_name = %self.descriptor.name,
+            combined_w = effective_combined_w,
+            branch_limit_w = branch.limit_w,
+            branch_voltage_v = branch.voltage_v,
+            branch_breaker_a = branch.breaker_a,
+            "simultaneous-element draw exceeds the branch-circuit limit"
+        );
+        self.warnings.push(Warning::new(
+            self.descriptor.name.as_str(),
+            format!(
+                "simultaneous elements draw {effective_combined_w:.0} W, above the \
+                 {voltage:.0} V / {breaker} A / {phases}-phase / {derate:.0}% continuous \
+                 branch-circuit limit of {limit:.0} W; reduce the element power, clamp \
+                 max_combined_power_w, or enlarge the branch circuit",
+                voltage = branch.voltage_v,
+                breaker = branch.breaker_a,
+                phases = branch.phase_count,
+                derate = branch.derate * 100.0,
+                limit = branch.limit_w,
+            ),
+        ));
     }
 
     /// Override the runtime max_tank_temp_c safety limit.
@@ -519,6 +690,14 @@ impl Equipment for ResistanceWH {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.init_typed(config, env)
+    }
+
+    fn set_electrical_service(&mut self, service: ElectricalService) {
+        self.electrical_service = Some(service);
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -605,7 +784,8 @@ impl Equipment for ResistanceWH {
         // OCHRE's WaterHeater.solve_ideal_capacity(). This produces time-averaged
         // power instead of full on/off cycling spikes.
         let use_ideal = env.time_res.num_seconds() >= 300;
-        let (upper_power_w, mut lower_power_w) = if use_ideal && mode == OperatingMode::Heating {
+        let (mut upper_power_w, mut lower_power_w) = if use_ideal && mode == OperatingMode::Heating
+        {
             let dt_s = dt.as_secs_f64();
             let up = if self.upper_element_on && self.upper_element_power_w > 0.0 {
                 let ideal_w = self.tank.ideal_capacity_for_node(
@@ -650,16 +830,16 @@ impl Equipment for ResistanceWH {
 
         // Clamp combined power in Simultaneous mode when max_combined_power_w is set.
         // Upper element has priority; lower element duty is limited by remaining
-        // capacity. This matches OCHRE's duty-clamping approach: upper element gets
-        // its full required power, and the lower element is bounded by whatever
-        // capacity remains under the ceiling. NEC Table 210.24(1): 30 A / 240 V
-        // branch circuit → 7,200 W continuous with 80% derate.
+        // capacity. This matches OCHRE's duty-clamping approach: the upper
+        // element receives as much of its required power as the ceiling
+        // permits, and the lower element is bounded by whatever remains.
         if self.element_priority == ElementPriorityMode::Simultaneous
             && let Some(max_w) = self.max_combined_power_w
         {
             let combined = upper_power_w + lower_power_w;
             if combined > max_w {
-                lower_power_w = (max_w - upper_power_w).max(0.0);
+                upper_power_w = upper_power_w.min(max_w);
+                lower_power_w = lower_power_w.min((max_w - upper_power_w).max(0.0));
             }
         }
 
@@ -1330,6 +1510,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -2333,6 +2514,7 @@ mod tests {
                 max_combined_power_w: None,
                 fixture_delivery_temp_c: None,
                 hot_draw_temp_c: None,
+                branch_circuit: None,
             })
         };
 
@@ -2582,6 +2764,7 @@ mod element_priority_tests {
                 max_combined_power_w: None,
                 fixture_delivery_temp_c: None,
                 hot_draw_temp_c: None,
+                branch_circuit: None,
             },
         )
         .unwrap()
@@ -2938,6 +3121,7 @@ mod element_priority_tests {
             max_combined_power_w: Some(7_200.0),
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         };
         let config = EquipmentConfig::from_typed(
             "WH".to_string(),
@@ -2979,6 +3163,47 @@ mod element_priority_tests {
         );
     }
 
+    /// A ceiling below one element's rating still bounds the combined draw:
+    /// upper-element priority allocates the ceiling to the upper element
+    /// rather than leaving that element unclamped.
+    #[test]
+    fn simultaneous_max_combined_power_below_upper_rating_clamps_both_elements() {
+        let base = cold_config("Simultaneous");
+        let typed = crate::ElectricResistanceWaterHeaterConfig {
+            max_combined_power_w: Some(1_000.0),
+            ..base
+                .typed::<crate::ElectricResistanceWaterHeaterConfig>()
+                .expect("the cold config is typed")
+        };
+        let config = EquipmentConfig::from_typed(
+            "WH".to_string(),
+            "Resistance Water Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut wh = ResistanceWH::new(config.clone());
+        wh.init(&config, &env_state()).unwrap();
+
+        let mut p = ports();
+        wh.step(&env_state(), Duration::from_secs(60), &mut p)
+            .unwrap();
+
+        let upper_w = wh
+            .telemetry()
+            .get(hares_types::telemetry_keys::UPPER_ELEMENT_POWER_W)
+            .unwrap_or(0.0);
+        let lower_w = wh
+            .telemetry()
+            .get(hares_types::telemetry_keys::LOWER_ELEMENT_POWER_W)
+            .unwrap_or(0.0);
+        assert_eq!(upper_w, 1_000.0, "upper-element priority uses the ceiling");
+        assert_eq!(lower_w, 0.0, "no ceiling remains for the lower element");
+        assert!(
+            upper_w + lower_w <= 1_000.0,
+            "the configured ceiling must bound the actual combined draw"
+        );
+    }
+
     /// Regression: MasterSlave mode is unaffected by max_combined_power_w.
     /// The clamping only engages for Simultaneous mode. MasterSlave already
     /// enforces single-element operation by hardware interlock.
@@ -3015,6 +3240,7 @@ mod element_priority_tests {
                 max_combined_power_w: max_w,
                 fixture_delivery_temp_c: None,
                 hot_draw_temp_c: None,
+                branch_circuit: None,
             };
             let config = EquipmentConfig::from_typed(
                 "WH".to_string(),
@@ -3083,6 +3309,7 @@ mod element_priority_tests {
             max_combined_power_w: Some(6_500.0),
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         };
         let config = EquipmentConfig::from_typed(
             "WH".to_string(),
@@ -3192,6 +3419,7 @@ mod ambient_tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         }
     }
 
@@ -3373,5 +3601,346 @@ mod ambient_tests {
         );
     }
 }
-// (appended by the unavailable-periods row: the freeze-protection unit
-// test lives below the test module's own tests)
+
+#[cfg(test)]
+mod branch_circuit_tests {
+    use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
+    use hares_types::{
+        ElectricalService, EnvironmentState, GridState, Warning, WeatherState, ZoneId, ZoneState,
+    };
+
+    use super::{BranchCircuitConfig, ResistanceWH};
+    use crate::{ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig};
+
+    fn env() -> EnvironmentState {
+        EnvironmentState {
+            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+            zones: vec![ZoneState {
+                id: ZoneId(1),
+                temperature_c: 21.0,
+                humidity_ratio: 0.008,
+                volume_m3: 200.0,
+            }],
+            weather: WeatherState {
+                outdoor_temp_c: 10.0,
+                outdoor_humidity_ratio: 0.005,
+                wind_speed_m_s: 2.0,
+                wind_dir_deg: 0.0,
+                ground_temp_c: 12.0,
+                sky_temp_c: 8.0,
+                pressure_kpa: 101.325,
+                solar_irradiance: vec![],
+                ghi_w_m2: 0.0,
+                dni_w_m2: 0.0,
+                dhi_w_m2: 0.0,
+                solar_altitude_deg: 0.0,
+                ..Default::default()
+            },
+            grid: GridState {
+                voltage_pu: 1.0,
+                frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: None,
+            },
+            schedule_row: None,
+            unavailable_periods: hares_types::UnavailablePeriodState::default(),
+            domains: hares_types::DomainSlots::default(),
+            equipment_telemetry: std::collections::HashMap::new(),
+            equipment_core: std::collections::HashMap::new(),
+            current_time: FixedOffset::east_opt(0)
+                .expect("UTC offset")
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid"),
+            time_res: ChronoDuration::seconds(60),
+            price_signal: Default::default(),
+            electrical: Default::default(),
+        }
+    }
+
+    fn config(
+        element_power_w: f64,
+        priority: &str,
+        max_combined_power_w: Option<f64>,
+        branch_circuit: Option<BranchCircuitConfig>,
+    ) -> EquipmentConfig {
+        EquipmentConfig::from_typed(
+            "WH".to_string(),
+            "Resistance Water Heater".to_string(),
+            ElectricResistanceWaterHeaterConfig {
+                equipment_id: None,
+                zone_id: Some(1),
+                loop_id: Some(1),
+                tank_volume_m3: None,
+                tank_height_m: None,
+                energy_factor: None,
+                uniform_energy_factor: None,
+                heating_capacity_w: None,
+                ua_w_per_k: None,
+                setpoint_c: Some(52.0),
+                deadband_c: Some(2.0),
+                max_tank_temp_c: Some(300.0),
+                initial_tank_temp_c: Some(40.0),
+                tank_nodes: None,
+                avg_water_draw_l_per_day: None,
+                draw_flow_rate_kg_s: Some(0.0),
+                draw_flow_rate_source: None,
+                mains_temp_c_source: None,
+                appliance_draw_flow_rate_source: None,
+                performance_adjustment: None,
+                zone_type: None,
+                first_hour_rating_m3: None,
+                element_power_w: Some(element_power_w),
+                max_setpoint_ramp_rate_c_per_min: None,
+                element_priority_mode: Some(priority.to_string()),
+                jacket_r_value_m2_k_w: None,
+                max_combined_power_w,
+                fixture_delivery_temp_c: None,
+                hot_draw_temp_c: None,
+                branch_circuit,
+            },
+        )
+        .expect("the config serializes")
+    }
+
+    /// Init the heater with `service` and drain its init warnings. When
+    /// `per_element_w` is given, the per-element powers are set directly after
+    /// the config-driven init and the adequacy predicate re-runs: the config
+    /// carries one power for both elements, so this is the only way to reach
+    /// an asymmetric pair.
+    fn init_warnings(
+        cfg: &EquipmentConfig,
+        service: ElectricalService,
+        per_element_w: Option<(f64, f64)>,
+    ) -> crate::Result<Vec<Warning>> {
+        let typed = cfg
+            .typed::<ElectricResistanceWaterHeaterConfig>()
+            .expect("the config is typed");
+        let mut wh = ResistanceWH::new(cfg.clone());
+        wh.set_electrical_service(service);
+        wh.init(cfg, &env())?;
+        if let Some((upper, lower)) = per_element_w {
+            wh.upper_element_power_w = upper;
+            wh.lower_element_power_w = lower;
+            wh.warnings.clear();
+            wh.check_branch_circuit_adequacy(&typed)?;
+        }
+        let mut out = Vec::new();
+        wh.drain_warnings(&mut out);
+        Ok(out)
+    }
+
+    #[test]
+    fn nec_default_branch_warns_above_5760_w() {
+        let cases: &[(f64, f64, Option<f64>, bool)] = &[
+            // Symmetric overload: 2 x 4,500 W.
+            (4_500.0, 4_500.0, None, true),
+            // Asymmetric overload: 5,500 + 3,500 W, same 9,000 W sum.
+            (5_500.0, 3_500.0, None, true),
+            // An unsafe clamp still leaves the effective draw above the limit.
+            (4_500.0, 4_500.0, Some(7_000.0), true),
+            // A safe clamp suppresses the warning.
+            (4_500.0, 4_500.0, Some(5_000.0), false),
+            // Exactly at the 5,760 W limit is not an overload.
+            (2_880.0, 2_880.0, None, false),
+        ];
+        for (upper_w, lower_w, max_combined_power_w, expect_warning) in cases {
+            // The config carries one power for both elements, so only the
+            // asymmetric pair needs the per-element test seam.
+            let cfg = config(*upper_w, "Simultaneous", *max_combined_power_w, None);
+            let per_element = (upper_w != lower_w).then_some((*upper_w, *lower_w));
+            let warnings = init_warnings(
+                &cfg,
+                ElectricalService::north_america_split_phase(),
+                per_element,
+            )
+            .expect("init succeeds");
+            assert_eq!(
+                !warnings.is_empty(),
+                *expect_warning,
+                "elements {upper_w} + {lower_w} W with clamp {max_combined_power_w:?}: \
+                 expected warning = {expect_warning}, got {warnings:?}"
+            );
+            if *expect_warning {
+                assert_eq!(
+                    warnings.len(),
+                    1,
+                    "exactly one overload warning, got {warnings:?}"
+                );
+                assert!(
+                    warnings[0].message.contains("5760") || warnings[0].message.contains("5,760"),
+                    "the warning states the limit, got: {}",
+                    warnings[0].message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_iec_branches_compute_their_limit_and_warn_only_above_it() {
+        let single_phase = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 20,
+            phase_count: Some(1),
+            continuous_derate: Some(1.0),
+        };
+        // 230 V * 20 A * 1.0 = 4,600 W.
+        let at_limit = config(2_300.0, "Simultaneous", None, Some(single_phase));
+        let warnings = init_warnings(&at_limit, ElectricalService::iec_single_phase_230v(), None)
+            .expect("init succeeds");
+        assert!(
+            warnings.is_empty(),
+            "a 4,600 W draw on a 4,600 W branch must not warn, got {warnings:?}"
+        );
+
+        let above = config(2_301.0, "Simultaneous", None, Some(single_phase));
+        let warnings = init_warnings(&above, ElectricalService::iec_single_phase_230v(), None)
+            .expect("init succeeds");
+        assert_eq!(warnings.len(), 1, "above the 4,600 W limit warns once");
+
+        let three_phase = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 16,
+            phase_count: None,
+            continuous_derate: None,
+        };
+        // 400 V * 16 A * sqrt(3) = 11,085.125 W. A 10,000 W draw
+        // distinguishes the defaults from a one-phase branch or an 80%
+        // derate, both of which would incorrectly warn here.
+        let within = config(5_000.0, "Simultaneous", None, Some(three_phase));
+        let warnings = init_warnings(&within, ElectricalService::iec_three_phase_400v(), None)
+            .expect("init succeeds");
+        assert!(
+            warnings.is_empty(),
+            "10,000 W is below the default three-phase IEC limit, got {warnings:?}"
+        );
+
+        let above = config(5_543.0, "Simultaneous", None, Some(three_phase));
+        let warnings = init_warnings(&above, ElectricalService::iec_three_phase_400v(), None)
+            .expect("init succeeds");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "2 x 5,543 W = 11,086 W exceeds the 11,085.1 W three-phase limit"
+        );
+        assert!(
+            warnings[0].message.contains("11085") || warnings[0].message.contains("11,085"),
+            "the warning states the three-phase limit, got: {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn absent_branch_circuit_on_iec_warns_adequacy_is_unverified() {
+        // Even a very-low-draw heater has no declared breaker against which
+        // to verify adequacy; this must not depend on crossing an invented limit.
+        let cfg = config(100.0, "Simultaneous", None, None);
+        let warnings = init_warnings(&cfg, ElectricalService::iec_single_phase_230v(), None)
+            .expect("init succeeds");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "an IEC service without a branch circuit raises one unverified warning"
+        );
+        assert!(
+            warnings[0].message.contains("unverified"),
+            "the warning states the adequacy is unverified, got: {}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn master_slave_skips_the_adequacy_check() {
+        let cfg = config(4_500.0, "MasterSlave", None, None);
+        for service in [
+            ElectricalService::north_america_split_phase(),
+            ElectricalService::iec_single_phase_230v(),
+        ] {
+            let warnings = init_warnings(&cfg, service, None).expect("init succeeds");
+            assert!(
+                warnings.is_empty(),
+                "master-slave operation needs no simultaneous-element check, got {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn incompatible_branch_phase_count_fails_closed() {
+        let three_phase = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 30,
+            phase_count: Some(3),
+            continuous_derate: Some(0.80),
+        };
+        for service in [
+            ElectricalService::north_america_split_phase(),
+            ElectricalService::iec_single_phase_230v(),
+        ] {
+            let cfg = config(4_500.0, "MasterSlave", None, Some(three_phase));
+            let err = init_warnings(&cfg, service, None)
+                .expect_err("a three-phase branch on a single-phase service must fail");
+            assert!(
+                err.to_string().contains("phase_count"),
+                "the error names the incompatible phase count, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_tolerance_branch_voltage_fails_closed() {
+        let cases = [
+            (
+                ElectricalService::north_america_split_phase(),
+                BranchCircuitConfig {
+                    voltage_v: Some(600.0),
+                    breaker_a: 30,
+                    phase_count: Some(1),
+                    continuous_derate: Some(0.80),
+                },
+            ),
+            (
+                ElectricalService::iec_three_phase_400v(),
+                BranchCircuitConfig {
+                    voltage_v: Some(100.0),
+                    breaker_a: 16,
+                    phase_count: Some(1),
+                    continuous_derate: Some(1.0),
+                },
+            ),
+        ];
+        for (service, branch_circuit) in cases {
+            let cfg = config(4_500.0, "MasterSlave", None, Some(branch_circuit));
+            let err = init_warnings(&cfg, service, None)
+                .expect_err("a branch voltage far from the service phase voltage must fail");
+            assert!(
+                err.to_string().contains("voltage_v"),
+                "the error names the out-of-tolerance voltage, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_phase_branch_on_three_phase_wye_defaults_to_line_to_neutral() {
+        // 230 V L-N * 20 A * 1.0 = 4,600 W. A 5,000 W draw exceeds
+        // that limit but would fit if 400 V L-L were used incorrectly.
+        let branch_circuit = BranchCircuitConfig {
+            voltage_v: None,
+            breaker_a: 20,
+            phase_count: Some(1),
+            continuous_derate: Some(1.0),
+        };
+        let cfg = config(2_500.0, "Simultaneous", None, Some(branch_circuit));
+        let warnings = init_warnings(&cfg, ElectricalService::iec_three_phase_400v(), None)
+            .expect("a 1-phase branch on a three-phase wye service is accepted");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "2 x 2,500 W = 5,000 W exceeds the 4,600 W line-to-neutral limit"
+        );
+        assert!(
+            warnings[0].message.contains("4600"),
+            "the warning uses the line-to-neutral limit, got: {}",
+            warnings[0].message
+        );
+    }
+}

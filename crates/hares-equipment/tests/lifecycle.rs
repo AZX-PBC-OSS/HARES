@@ -980,6 +980,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 max_combined_power_w: None,
                 fixture_delivery_temp_c: None,
                 hot_draw_temp_c: None,
+                branch_circuit: None,
             },
         ),
         "Tankless Water Heater" => typed_alias_config(

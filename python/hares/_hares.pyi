@@ -24,6 +24,9 @@ from ._hares_types import (
     ArrowStreamExportable as ArrowStreamExportable,
 )
 from ._hares_types import (
+    BranchCircuit as BranchCircuit,
+)
+from ._hares_types import (
     BusbarRuleName as BusbarRuleName,
 )
 from ._hares_types import (
@@ -2330,6 +2333,7 @@ class ElectricResistanceWH:
         zone_id: int,
         avg_water_draw_l_per_day: float | None = ...,
         oversizing_factor: float | None = ...,
+        branch_circuit: BranchCircuit | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -2349,6 +2353,8 @@ class ElectricResistanceWH:
     def avg_water_draw_l_per_day(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def branch_circuit(self) -> BranchCircuit | None: ...
     def __repr__(self) -> str: ...
 
 class HeatPumpWH:
