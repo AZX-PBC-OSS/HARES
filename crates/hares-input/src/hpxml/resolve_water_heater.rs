@@ -1175,7 +1175,10 @@ fn param_f64(params: &Map<String, Value>, key: &str) -> Option<f64> {
 }
 
 fn param_u16(params: &Map<String, Value>, key: &str) -> Option<u16> {
-    params.get(key).and_then(Value::as_u64).map(|v| v as u16)
+    params.get(key).and_then(Value::as_f64).and_then(|v| {
+        (v.is_finite() && v.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&v))
+            .then_some(v as u16)
+    })
 }
 
 fn param_str(params: &Map<String, Value>, key: &str) -> Option<String> {
@@ -1466,6 +1469,7 @@ pub fn rebuild_wh_typed_config(
     name: &str,
     params: &Map<String, Value>,
 ) -> Result<EquipmentConfig, super::HpxmlError> {
+    super::xml_helpers::validate_rebuild_zone_id(name, params)?;
     match name {
         "Gas Water Heater" => try_build_gas_wh_config(name, params),
         "Electric Resistance Water Heater" => try_build_elec_res_wh_config(name, params),
@@ -1744,6 +1748,54 @@ mod tests {
                     && message.contains(&bad.to_string()),
                 "bad fuel_type {bad}: got {message}"
             );
+        }
+    }
+
+    /// The rebuild validates the original zone parameter before a typed `u16`
+    /// conversion can truncate it or a wrong type can read as an absent zone.
+    #[test]
+    fn wh_rebuild_rejects_malformed_zone_id_params() {
+        for bad in [
+            json!(70_000),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("bad"),
+            json!(true),
+            json!([1]),
+            json!({"zone": 1}),
+        ] {
+            let mut params = Map::new();
+            params.insert("zone_id".to_string(), bad.clone());
+
+            let err = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .expect_err("a malformed zone id must fail the rebuild");
+            let message = err.to_string();
+            assert!(
+                matches!(&err, super::super::HpxmlError::Parse(_))
+                    && message.contains("Gas Water Heater")
+                    && message.contains("zone_id")
+                    && message.contains(&bad.to_string()),
+                "bad zone_id {bad}: got {message}"
+            );
+        }
+
+        for (zone, expected) in [
+            (json!(1), Some(1)),
+            (json!(1.0), Some(1)),
+            (json!(65_535), Some(65_535)),
+            (json!(65_535.0), Some(65_535)),
+            (Value::Null, None),
+        ] {
+            let mut params = Map::new();
+            params.insert("zone_id".to_string(), zone.clone());
+
+            let rebuilt = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .expect("a valid or null zone id rebuilds");
+            let cfg = rebuilt
+                .typed::<GasWaterHeaterConfig>()
+                .expect("gas wh config");
+            assert_eq!(cfg.zone_id, expected, "zone_id {zone}");
         }
     }
 

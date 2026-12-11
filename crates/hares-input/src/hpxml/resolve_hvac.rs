@@ -48,9 +48,11 @@ use crate::hvac_rating::{
 use crate::schedule_resolve::validate_setpoint_profile;
 
 fn zone_id_from_params(params: &Map<String, Value>) -> Option<u16> {
+    // The rebuild entry has already validated this value through the shared
+    // zone parser, so an integral JSON float is as valid as an integer.
     params
         .get("zone_id")
-        .and_then(Value::as_u64)
+        .and_then(Value::as_f64)
         .map(|v| v as u16)
 }
 
@@ -315,6 +317,7 @@ pub fn rebuild_hvac_typed_config(
     params: &Map<String, Value>,
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    super::xml_helpers::validate_rebuild_zone_id(name, params)?;
     match name {
         "Gas Furnace" => try_build_gas_furnace_config(name, params, duct_params),
         "Electric Furnace" => try_build_electric_furnace_config(name, params, duct_params),
@@ -12367,6 +12370,58 @@ mod tests {
                 && message.contains("not-a-number"),
             "bad setpoint source: got {message}"
         );
+    }
+
+    /// The rebuild validates the original zone parameter before a typed `u16`
+    /// conversion can truncate it or a wrong type can read as an absent zone.
+    #[test]
+    fn autosize_rebuild_rejects_malformed_zone_id_params() {
+        for bad in [
+            json!(70_000),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("bad"),
+            json!(true),
+            json!([1]),
+            json!({"zone": 1}),
+        ] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params.insert("efficiency_cop".to_string(), json!(1.0));
+            params.insert("zone_id".to_string(), bad.clone());
+
+            let err =
+                rebuild_hvac_typed_config("Electric Furnace", &params, &DuctDseParams::default())
+                    .expect_err("a malformed zone id must fail the rebuild");
+            let message = err.to_string();
+            assert!(
+                matches!(&err, HpxmlError::Parse(_))
+                    && message.contains("Electric Furnace")
+                    && message.contains("zone_id")
+                    && message.contains(&bad.to_string()),
+                "bad zone_id {bad}: got {message}"
+            );
+        }
+
+        for (zone, expected) in [
+            (json!(1), Some(1)),
+            (json!(1.0), Some(1)),
+            (json!(65_535), Some(65_535)),
+            (json!(65_535.0), Some(65_535)),
+            (Value::Null, None),
+        ] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params.insert("efficiency_cop".to_string(), json!(1.0));
+            params.insert("zone_id".to_string(), zone.clone());
+
+            let rebuilt =
+                rebuild_hvac_typed_config("Electric Furnace", &params, &DuctDseParams::default())
+                    .expect("a valid or null zone id rebuilds");
+            let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("ElectricFurnaceConfig");
+            assert_eq!(cfg.zone_id, expected, "zone_id {zone}");
+        }
     }
 
     /// A missing capacity is "typed config pending autosizing" only when the

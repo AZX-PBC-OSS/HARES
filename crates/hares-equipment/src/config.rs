@@ -166,6 +166,19 @@ fn validate_zone_number(raw: f64) -> Option<ZoneId> {
     Some(ZoneId(raw as u16))
 }
 
+/// Canonicalize a valid integral JSON float before serde reads the concrete
+/// config's `Option<u16>` field. JSON's `1` and `1.0` carry the same zone
+/// number, but serde_json otherwise rejects the floating-point spelling.
+/// Invalid values remain untouched for the strict parser or schema to reject.
+fn normalize_typed_zone_id(data: &mut serde_json::Value) {
+    let Some(raw) = data.get(KEY_ZONE_ID).and_then(serde_json::Value::as_f64) else {
+        return;
+    };
+    if let Some(zone) = validate_zone_number(raw) {
+        data[KEY_ZONE_ID] = serde_json::Value::from(zone.0);
+    }
+}
+
 fn invalid_zone_id_message(key: &str, received: &str, equipment: Option<&str>) -> String {
     let equipment = equipment.map_or_else(String::new, |name| format!(" for equipment '{name}'"));
     format!(
@@ -631,7 +644,9 @@ impl EquipmentConfig {
                         "config schema version mismatch: expected {expected_version}, got {version}"
                     )));
                 }
-                serde_json::from_value(data.clone()).map_err(|e| {
+                let mut data = data.clone();
+                normalize_typed_zone_id(&mut data);
+                serde_json::from_value(data).map_err(|e| {
                     hares_types::HaresError::Equipment(format!(
                         "typed config deserialization failed: {e}"
                     ))
@@ -809,7 +824,9 @@ pub fn validate_typed_payload_detailed(
             message: invalid_zone_id_message(KEY_ZONE_ID, &received, None),
         });
     }
-    typed_schema(type_name)?(data)
+    let mut normalized = data.clone();
+    normalize_typed_zone_id(&mut normalized);
+    typed_schema(type_name)?(&normalized)
 }
 
 /// A typed payload's schema check.

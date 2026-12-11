@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use hares_physics::units as conv;
 use hares_types::FuelType;
@@ -49,6 +49,26 @@ pub(crate) fn malformed_rebuild_param(
         format!("equipment '{equipment}' parameter '{key}' has malformed value {value}: {detail}")
             .into(),
     )
+}
+
+/// Validate a rebuild's original zone parameter before the typed builders'
+/// `u16` conversions can truncate it or read a wrong type as absent.
+pub(crate) fn validate_rebuild_zone_id(
+    name: &str,
+    params: &Map<String, Value>,
+) -> Result<(), super::HpxmlError> {
+    let config = hares_equipment::EquipmentConfig::with_payload(
+        name.to_string(),
+        name.to_string(),
+        hares_equipment::ConfigPayload::Typed {
+            type_name: name.to_string(),
+            version: 1,
+            data: Value::Object(params.clone()),
+        },
+    );
+    hares_equipment::parse_zone_id_key(&config, hares_equipment::config::KEY_ZONE_ID)
+        .map(|_| ())
+        .map_err(|err| super::HpxmlError::Parse(err.to_string().into()))
 }
 
 pub(crate) fn element_id(node: &XmlNode) -> Option<String> {

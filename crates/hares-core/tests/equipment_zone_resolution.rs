@@ -22,6 +22,10 @@ use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_types::{EndUse, EnvironmentState, LoopId, PortType};
 
+#[path = "../../../tests/support/tracing_capture.rs"]
+mod tracing_capture;
+use tracing_capture::WarningCapture;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -323,35 +327,36 @@ fn malformed_typed_zone_id_keeps_context_through_heating_equipment_init() {
     );
 }
 
-#[derive(Default)]
-struct ZoneWarningCounter(std::sync::atomic::AtomicUsize);
+/// An integral JSON float is the same zone number as its integer spelling,
+/// through the concrete typed schema as well as the shared zone parser.
+#[test]
+fn integral_float_typed_zone_id_is_accepted_through_equipment_init() {
+    let env = Dwelling::from_config(bldg0000007_config())
+        .expect("dwelling builds")
+        .latest_env()
+        .clone();
+    let mut cfg = EquipmentConfig::from_typed(
+        "Bedroom Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            zone_id: Some(1),
+            capacity_w: 1_500.0,
+            eir: 1.0,
+            ..ElectricBaseboardConfig::default()
+        },
+    )
+    .expect("the base typed config is valid");
+    let ConfigPayload::Typed { data, .. } = &mut cfg.payload else {
+        unreachable!("from_typed creates a typed payload")
+    };
+    data["zone_id"] = serde_json::json!(1.0);
 
-impl tracing::Subscriber for ZoneWarningCounter {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        if *event.metadata().level() == tracing::Level::WARN {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-
-    fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
-        id.clone()
-    }
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Baseboard", cfg.clone())
+        .expect("the infallible constructor accepts the config");
+    equipment
+        .init(&cfg, &env)
+        .expect("an integral JSON float zone remains valid through typed initialization");
 }
 
 /// Real infallible constructors across HVAC, ventilation, and water heating
@@ -363,7 +368,7 @@ fn equipment_constructors_warn_on_malformed_zone_ids_before_init_rejects() {
         .latest_env()
         .clone();
     let registry = EquipmentRegistry::new();
-    let subscriber = std::sync::Arc::new(ZoneWarningCounter::default());
+    let subscriber = WarningCapture::new("malformed zone_id");
     let _guard = tracing::subscriber::set_default(subscriber.clone());
     let config = |class: &str, zone: Option<hares_equipment::config::ConfigValue>| {
         let data = zone
@@ -372,7 +377,7 @@ fn equipment_constructors_warn_on_malformed_zone_ids_before_init_rejects() {
             .collect();
         EquipmentConfig::raw(class.to_string(), class.to_string(), data)
     };
-    let warning_count = || subscriber.0.load(std::sync::atomic::Ordering::Relaxed);
+    let warning_count = || subscriber.count();
 
     for (class, zone) in [
         ("Electric Baseboard", None),

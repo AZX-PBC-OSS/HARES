@@ -13,6 +13,13 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: post-autosize HVAC and water-heater typed-config rebuilds validate
+  the original `zone_id` before converting it to `u16`. An out-of-range value
+  no longer wraps to a different valid zone, and a wrong type no longer reads
+  as an absent zone. Typed initialization and override merging accept an
+  integral JSON float such as `1.0` as the same zone as integer `1`, matching
+  the shared zone parser instead of rejecting it at the concrete serde schema.
+
 - Changed: `BmsMode.time_of_use_optimization` applies its
   `charge_threshold_percentile` and `discharge_threshold_percentile` on the
   published `[0, 100]` scale instead of passing them unconverted into the

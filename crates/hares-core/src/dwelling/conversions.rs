@@ -2180,7 +2180,10 @@ pub(super) mod tests {
 
     use hares_equipment::{
         ConfigPayload, SetpointReconciliation,
-        hvac::heating_config::{DuctConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig},
+        hvac::heating_config::{
+            DuctConfig, ElectricBaseboardConfig, GasFurnaceConfig, HvacSetpointConfig,
+            IdealHvacConfig,
+        },
     };
     use hares_input::hpxml::{Boundary, BoundaryType, Window, Zone, ZoneType};
     use hares_types::FuelType;
@@ -3256,6 +3259,26 @@ pub(super) mod tests {
                 && message.contains("'[1]'"),
             "the error must name the equipment, key, and received value, got: {message}"
         );
+    }
+
+    #[test]
+    fn spec_bag_integral_float_zone_id_lands_as_the_same_zone() {
+        let mut spec = spec_with_payload(
+            "Electric Baseboard",
+            json!({"capacity_w": 1.0, "eir": 1.0}),
+            "zone_id",
+            json!(1.0),
+        );
+
+        apply_spec_bag_to_typed_config(&mut spec)
+            .expect("an integral JSON float zone is valid through the spec-parameter boundary");
+        let cfg = spec
+            .typed_config
+            .as_ref()
+            .expect("the baseboard keeps its typed config")
+            .require_typed::<ElectricBaseboardConfig>("Electric Baseboard")
+            .expect("the landed config decodes");
+        assert_eq!(cfg.zone_id, Some(1));
     }
 
     /// Every registered config class takes an override of an unset
