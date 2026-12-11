@@ -11,6 +11,7 @@ from typing import Any
 from unittest import mock
 
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -567,6 +568,356 @@ class TestFetchResStockFleet:
         meta = self._metadata_file(tmp_path, [1, 2])
         with pytest.raises(ValueError, match="at most one"):
             fetch_resstock_fleet(meta, bldg_ids=[1], n_buildings=1, cache_dir=tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 4b. Lazy metadata scans
+# ---------------------------------------------------------------------------
+
+
+def _write_row_group_metadata(
+    path: Path,
+    bldg_ids: list[int],
+    states: list[str],
+    weights: list[float],
+) -> Path:
+    """Write a metadata parquet with one row group per 100 rows and per-chunk
+    statistics, so a predicate can prune a whole row group."""
+    df = pl.DataFrame(
+        {
+            "bldg_id": bldg_ids,
+            "in.state": states,
+            "in.sample_weight": weights,
+            "unused_payload": [f"payload-{i}" for i in range(len(bldg_ids))],
+        }
+    )
+    df.write_parquet(path, row_group_size=100, compression="zstd", statistics=True)
+    return path
+
+
+def _corrupt_parquet_columns(
+    path: Path, columns: list[str], row_groups: list[int] | None = None
+) -> None:
+    """Corrupt the compressed bytes of the named columns' chunks in place.
+
+    Parquet addresses each column chunk by (row group, column), so
+    corrupting a chunk leaves the footer and every other chunk readable. A
+    reader that decodes a corrupted chunk raises a Parquet error; a reader
+    that projects around the column or prunes the row group does not.
+    """
+    with pq.ParquetFile(path) as pf:
+        names = list(pf.schema_arrow.names)
+        rgs = list(range(pf.metadata.num_row_groups)) if row_groups is None else row_groups
+        spans: list[tuple[int, int]] = []
+        for name in columns:
+            col_idx = names.index(name)
+            for rg_idx in rgs:
+                chunk = pf.metadata.row_group(rg_idx).column(col_idx)
+                start = (
+                    chunk.dictionary_page_offset
+                    if chunk.dictionary_page_offset is not None
+                    else chunk.data_page_offset
+                )
+                spans.append((start, chunk.total_compressed_size))
+
+    raw = bytearray(path.read_bytes())
+    for start, size in spans:
+        for i in range(start, start + size):
+            raw[i] ^= 0xFF
+    path.write_bytes(bytes(raw))
+
+
+def _corrupted_two_row_group_metadata(path: Path) -> Path:
+    """200 buildings in two row groups, with RG1's weight and both row groups'
+    unused column corrupted: a reader that touches them fails."""
+    n = 200
+    _write_row_group_metadata(
+        path,
+        bldg_ids=list(range(1, n + 1)),
+        states=["CO"] * 100 + ["TX"] * 100,
+        weights=[float(i) for i in range(1, n + 1)],
+    )
+    _corrupt_parquet_columns(path, ["unused_payload"], row_groups=[0, 1])
+    _corrupt_parquet_columns(path, ["in.sample_weight"], row_groups=[1])
+    return path
+
+
+class TestResStockMetadataLazyRead:
+    """The metadata lookups read the Parquet footer, then only the columns and
+    row groups a lookup needs, never the whole multi-hundred-column table.
+
+    A corrupt column chunk is the observable stand-in for "this data was
+    read": the footer and every other chunk stay intact, so a lookup that
+    projects around the corrupted column or prunes its row group succeeds,
+    while an eager read of the whole table fails.
+    """
+
+    def test_conflicting_selection_arguments_fail_before_opening_metadata(
+        self, tmp_path: Path
+    ):
+        """Conflicting selection arguments are rejected even if the path is absent."""
+        from hares.data.resstock import fetch_resstock_fleet
+
+        with pytest.raises(ValueError, match="at most one"):
+            fetch_resstock_fleet(
+                tmp_path / "missing.parquet",
+                bldg_ids=[1],
+                n_buildings=1,
+                cache_dir=tmp_path,
+            )
+
+    def test_weight_column_error_comes_from_the_footer_alone(self, tmp_path: Path):
+        """A parquet with no weight column is rejected from the footer, before
+        any (here corrupted) data page is decoded."""
+        from hares.data.resstock import _lookup_sample_weight, fetch_resstock_fleet
+
+        meta = tmp_path / "unweighted.parquet"
+        pl.DataFrame(
+            {
+                "bldg_id": [1, 2],
+                "in.state": ["CO", "CO"],
+                "extra": [1.0, 2.0],
+            }
+        ).write_parquet(meta, row_group_size=1, compression="zstd", statistics=True)
+        _corrupt_parquet_columns(meta, ["bldg_id", "in.state", "extra"])
+
+        with pytest.raises(pl.exceptions.ComputeError):
+            pl.read_parquet(meta)
+
+        with pytest.raises(ValueError, match="sample-weight") as excinfo:
+            _lookup_sample_weight(meta, 1)
+        assert "bldg_id" in str(excinfo.value)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+        with pytest.raises(ValueError, match="sample-weight") as excinfo:
+            fetch_resstock_fleet(meta, bldg_ids=[1], cache_dir=tmp_path)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_missing_weight_column_is_reported_before_missing_id_column(self, tmp_path: Path):
+        """A parquet omitting both weight and ID columns reports the missing
+        weight column first, matching the schema resolution order."""
+        from hares.data.resstock import _lookup_sample_weight, fetch_resstock_fleet
+
+        meta = tmp_path / "no_weight_no_id.parquet"
+        pl.DataFrame({"in.state": ["CO", "TX"], "label": ["a", "b"]}).write_parquet(meta)
+
+        with pytest.raises(ValueError, match="sample-weight") as excinfo:
+            _lookup_sample_weight(meta, 1)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+        with pytest.raises(ValueError, match="sample-weight") as excinfo:
+            fetch_resstock_fleet(meta, bldg_ids=[1], cache_dir=tmp_path)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_single_lookup_projects_around_corruption_and_prunes_row_groups(
+        self, tmp_path: Path
+    ):
+        """Looking up id 42 reads only the weight column of row group 0: the
+        corrupted unused column is unprojected and RG1 is pruned."""
+        from hares.data.resstock import _lookup_sample_weight
+
+        meta = _corrupted_two_row_group_metadata(tmp_path / "metadata.parquet")
+
+        with pytest.raises(pl.exceptions.ComputeError):
+            pl.read_parquet(meta)
+
+        assert _lookup_sample_weight(meta, 42) == pytest.approx(42.0)
+
+        with pytest.raises(ValueError, match="building 999") as excinfo:
+            _lookup_sample_weight(meta, 999)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_fleet_projects_and_pushes_predicates_into_the_scan(self, tmp_path: Path):
+        """The fleet validates IDs from the ID column alone, then reads only
+        the weight column of row groups the requested id or filter matches."""
+        from hares.data import resstock
+
+        meta = _corrupted_two_row_group_metadata(tmp_path / "metadata.parquet")
+        fake = _fake_fleet_building(tmp_path)
+
+        with mock.patch.object(resstock, "fetch_resstock_building", side_effect=fake):
+            by_id = resstock.fetch_resstock_fleet(meta, bldg_ids=[42], cache_dir=tmp_path)
+            by_state = resstock.fetch_resstock_fleet(
+                meta, filter={"in.state": "CO"}, n_buildings=3, cache_dir=tmp_path
+            )
+
+        assert [b.bldg_id for b in by_id] == [42]
+        assert by_id[0].sample_weight == pytest.approx(42.0)
+        assert len(by_state) == 3
+        assert all(1 <= b.bldg_id <= 100 for b in by_state)
+        assert all(b.sample_weight == pytest.approx(float(b.bldg_id)) for b in by_state)
+
+    def test_sampling_matches_the_eager_selection(self, tmp_path: Path):
+        """The lazy selection applies the same deterministic seed-0 sample as
+        an eager filter-then-sample over the whole table."""
+        from hares.data import resstock
+
+        n = 200
+        meta = _write_row_group_metadata(
+            tmp_path / "metadata.parquet",
+            bldg_ids=list(range(1, n + 1)),
+            states=["CO"] * 100 + ["TX"] * 100,
+            weights=[float(i) for i in range(1, n + 1)],
+        )
+        expected = (
+            pl.read_parquet(meta)
+            .filter(pl.col("in.state") == "CO")
+            .sample(n=5, shuffle=True, seed=0)["bldg_id"]
+            .to_list()
+        )
+
+        fake = _fake_fleet_building(tmp_path)
+        with mock.patch.object(resstock, "fetch_resstock_building", side_effect=fake):
+            results = resstock.fetch_resstock_fleet(
+                meta, filter={"in.state": "CO"}, n_buildings=5, cache_dir=tmp_path
+            )
+
+        assert [b.bldg_id for b in results] == expected
+
+    @pytest.mark.parametrize("dtype", [pl.Int32, pl.Int64, pl.UInt32, pl.UInt64])
+    def test_fallback_integer_id_column_is_used(self, tmp_path: Path, dtype):
+        """With no named ID column, a supported 32- or 64-bit integer column is
+        the building id and a smaller integer column before it is not."""
+        from hares.data.resstock import _lookup_sample_weight
+
+        meta = tmp_path / "fallback.parquet"
+        pl.DataFrame(
+            {
+                "in.sample_weight": [10.0, 20.0, 30.0],
+                "small_count": pl.Series([1, 2, 3], dtype=pl.Int8),
+                "not_the_id": pl.Series([7, 8, 9], dtype=dtype),
+            }
+        ).write_parquet(meta)
+
+        assert _lookup_sample_weight(meta, 8) == pytest.approx(20.0)
+
+    @pytest.mark.parametrize("dtype", [pl.Int8, pl.Int16, pl.UInt8, pl.UInt16])
+    def test_small_integer_columns_are_not_id_candidates(self, tmp_path: Path, dtype):
+        """A metadata table whose only integer columns are 8- or 16-bit has no
+        usable building id, and says so instead of picking one."""
+        from hares.data.resstock import _lookup_sample_weight
+
+        meta = tmp_path / "small.parquet"
+        pl.DataFrame(
+            {
+                "in.sample_weight": [10.0, 20.0],
+                "small_count": pl.Series([1, 2], dtype=dtype),
+            }
+        ).write_parquet(meta)
+
+        with pytest.raises(ValueError, match="Cannot find building ID column"):
+            _lookup_sample_weight(meta, 1)
+
+    def test_negative_id_against_an_unsigned_id_column_is_not_found(self, tmp_path: Path):
+        """A negative id cannot match an unsigned building id: both lookups
+        report it absent rather than reading the wrong row."""
+        from hares.data.resstock import _lookup_sample_weight, fetch_resstock_fleet
+
+        meta = tmp_path / "unsigned.parquet"
+        pl.DataFrame(
+            {
+                "bldg_id": pl.Series([1, 2, 3], dtype=pl.UInt32),
+                "in.sample_weight": [10.0, 20.0, 30.0],
+            }
+        ).write_parquet(meta)
+
+        with pytest.raises(ValueError, match="building -1") as excinfo:
+            _lookup_sample_weight(meta, -1)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+        with pytest.raises(ValueError, match=r"buildings \[-1\]") as excinfo:
+            fetch_resstock_fleet(meta, bldg_ids=[-1], cache_dir=tmp_path)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_metadata_path_with_glob_characters_is_read_literally(self, tmp_path: Path):
+        """A local parquet path names one file even when its name contains brackets."""
+        from hares.data.resstock import _lookup_sample_weight
+
+        meta = tmp_path / "metadata[1].parquet"
+        pl.DataFrame(
+            {"bldg_id": [1, 2], "in.sample_weight": [10.0, 20.0]}
+        ).write_parquet(meta)
+
+        assert _lookup_sample_weight(meta, 2) == pytest.approx(20.0)
+
+    def test_out_of_range_requested_id_is_named_absent(self, tmp_path: Path):
+        """An integer outside the metadata ID dtype's range is still simply absent."""
+        from hares.data.resstock import fetch_resstock_fleet
+
+        meta = tmp_path / "metadata.parquet"
+        pl.DataFrame(
+            {"bldg_id": [1, 2], "in.sample_weight": [10.0, 20.0]}
+        ).write_parquet(meta)
+        missing_id = 2**63
+
+        with pytest.raises(ValueError, match=rf"buildings \[{missing_id}\]") as excinfo:
+            fetch_resstock_fleet(meta, bldg_ids=[missing_id], cache_dir=tmp_path)
+
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_empty_bldg_ids_fetches_nothing(self, tmp_path: Path):
+        """An explicitly empty request selects no buildings and fetches none."""
+        from hares.data import resstock
+
+        meta = tmp_path / "metadata.parquet"
+        pl.DataFrame(
+            {"bldg_id": [1, 2], "in.sample_weight": [10.0, 20.0]}
+        ).write_parquet(meta)
+
+        fake = _fake_fleet_building(tmp_path)
+        with mock.patch.object(
+            resstock, "fetch_resstock_building", side_effect=fake
+        ) as fetch:
+            results = resstock.fetch_resstock_fleet(meta, bldg_ids=[], cache_dir=tmp_path)
+
+        assert results == []
+        fetch.assert_not_called()
+
+    def test_duplicate_ids_fail_before_a_missing_filter_column(self, tmp_path: Path):
+        """Whole-file ID integrity runs before the filter is evaluated, so a
+        duplicate id is reported even when the filter column does not exist."""
+        from hares.data import resstock
+
+        meta = tmp_path / "duplicate.parquet"
+        pl.DataFrame(
+            {
+                "bldg_id": [1, 2, 1],
+                "in.sample_weight": [10.0, 20.0, 30.0],
+            }
+        ).write_parquet(meta)
+
+        with pytest.raises(ValueError, match="appear more than once") as excinfo:
+            resstock.fetch_resstock_fleet(meta, filter={"nope": "x"}, cache_dir=tmp_path)
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_absent_ids_fail_before_a_missing_filter_column(self, tmp_path: Path):
+        """Requested-ID validation names absent IDs before filter evaluation."""
+        from hares.data import resstock
+
+        meta = tmp_path / "metadata.parquet"
+        pl.DataFrame(
+            {"bldg_id": [1, 2], "in.sample_weight": [10.0, 20.0]}
+        ).write_parquet(meta)
+
+        with pytest.raises(ValueError, match=r"buildings \[999\]") as excinfo:
+            resstock.fetch_resstock_fleet(
+                meta, bldg_ids=[999], filter={"nope": "x"}, cache_dir=tmp_path
+            )
+
+        assert excinfo.type.__name__ == "ResStockMetadataError"
+
+    def test_missing_filter_column_is_reported_by_the_scan(self, tmp_path: Path):
+        """A filter on a column the metadata lacks surfaces the Parquet
+        engine's column error instead of silently selecting everything."""
+        from hares.data import resstock
+
+        meta = tmp_path / "metadata.parquet"
+        pl.DataFrame(
+            {"bldg_id": [1, 2], "in.sample_weight": [10.0, 20.0]}
+        ).write_parquet(meta)
+
+        with pytest.raises(pl.exceptions.ColumnNotFoundError):
+            resstock.fetch_resstock_fleet(meta, filter={"nope": "x"}, cache_dir=tmp_path)
 
 
 # ---------------------------------------------------------------------------
