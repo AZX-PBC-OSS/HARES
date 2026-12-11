@@ -332,7 +332,7 @@ pub struct PV {
     /// The resolved part-load inverter model. `None` keeps the scalar
     /// `inverter_efficiency` path (and the legacy 0-ULP arithmetic).
     inverter_model: Option<ResolvedInverterModel>,
-    /// The device-terminal AC export ceiling [W], distinct from the
+    /// The device-terminal AC export ceiling `[W]`, distinct from the
     /// operator `power_limit_w`. `None` leaves the inverter's own clipping as
     /// the only ceiling.
     export_limit_w: Option<f64>,
@@ -7801,6 +7801,41 @@ mod tests {
         step_once(&mut shaded, &env);
         let shaded_rear = shaded.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap();
         approx_eq(shaded_rear, 0.5 * unshaded_rear);
+    }
+
+    #[test]
+    fn opposite_surface_resolves_geometric_shading_at_the_rear_orientation() {
+        let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+        let shading = PvShadingConfig::Obstruction {
+            azimuth_deg: 180.0,
+            elevation_deg: 30.0,
+            width_deg: 60.0,
+            sky_view_factor: None,
+            ground_view_factor: Some(0.25),
+        };
+        let front_factors = shading
+            .resolve(30.0, 180.0)
+            .unwrap()
+            .factors(10.0, 180.0, 6);
+        let rear_factors = shading.resolve(150.0, 0.0).unwrap().factors(10.0, 180.0, 6);
+        assert_ne!(front_factors.diffuse, rear_factors.diffuse);
+        let mut cfg = opposite_surface_config(0.8);
+        cfg.shading = Some(shading);
+        let mut front = sunny_front(front_sid);
+        front.direct_w_m2 = 0.0;
+        let mut rear = rear_surface(rear_sid);
+        rear.direct_w_m2 = 0.0;
+        let (mut pv, mut env) = initialized_pv(cfg, vec![front, rear]);
+        env.weather.solar_altitude_deg = 10.0;
+        env.weather.solar_azimuth_deg = 180.0;
+
+        step_once(&mut pv, &env);
+
+        approx_eq(
+            pv.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap(),
+            80.0 * rear_factors.diffuse + 40.0 * rear_factors.reflected,
+        );
     }
 
     #[test]

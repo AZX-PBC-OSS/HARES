@@ -678,7 +678,7 @@ pub struct PyPv {
     /// `inverter_capacity_w` (the AC rating) so a malformed or incompatible
     /// curve fails at `PV(...)` rather than at `add_pv`.
     pub inverter_model: Option<hares_equipment::pv::PvInverterModelConfig>,
-    /// A device-terminal AC export ceiling [W]; `None` leaves the inverter's
+    /// A device-terminal AC export ceiling `[W]`; `None` leaves the inverter's
     /// own clipping as the only ceiling.
     #[pyo3(get)]
     pub export_limit_w: Option<f64>,

@@ -85,7 +85,7 @@ pub struct PvConfig {
     /// AC output
     pub power_factor: Option<f64>,
 
-    /// A device-terminal AC export ceiling [W], distinct from a site-level
+    /// A device-terminal AC export ceiling `[W]`, distinct from a site-level
     /// export limit. `None` leaves the inverter's own clipping as the only
     /// ceiling. The active pipeline caps at `min(power_limit_w, export_limit_w)`
     /// and books the reduction as curtailment.

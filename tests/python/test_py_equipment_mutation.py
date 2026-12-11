@@ -1403,6 +1403,33 @@ class TestPvOpticsLifecycle:
         dw.remove_equipment("Bifacial")
         assert self._added_surfaces(dw, envelope) == set()
 
+    def test_shared_bifacial_surfaces_live_until_the_last_panel_is_removed(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        bifacial = {"model": "opposite_surface", "bifaciality_factor": 0.8}
+        for name in ("First", "Second"):
+            dw.add_pv(
+                PV(
+                    name,
+                    capacity_w=5000,
+                    tilt=30.0,
+                    azimuth=180.0,
+                    bifacial=bifacial,
+                )
+            )
+        assert len(self._added_surfaces(dw, envelope)) == 2
+
+        dw.remove_equipment("First")
+        assert len(self._added_surfaces(dw, envelope)) == 2
+        dw.step()
+        panel = next(eq for eq in dw.equipment() if eq.name == "Second")
+        assert "rear_irradiance_w_m2" in panel.telemetry()
+
+        dw.remove_equipment("Second")
+        assert self._added_surfaces(dw, envelope) == set()
+
     def test_replacing_monofacial_pv_with_bifacial_registers_the_rear_surface(self):
         from hares import PV
 

@@ -57,9 +57,9 @@ pub enum PvBifacialConfig {
     GroundViewFactor {
         /// The rear-to-front electrical coupling factor, in `(0, 1]`.
         bifaciality_factor: f64,
-        /// The module's lower-edge clearance above the ground [m].
+        /// The module's lower-edge clearance above the ground `[m]`.
         ground_clearance_m: f64,
-        /// The module's length along the tilt direction [m].
+        /// The module's length along the tilt direction `[m]`.
         #[serde(default = "default_module_length_m")]
         module_length_m: f64,
         /// Ground albedo override in `[0, 1]`; absent uses the environment's.
@@ -116,7 +116,7 @@ impl PvBifacialConfig {
         }
     }
 
-    /// Resolve the configuration against the array's front tilt [rad].
+    /// Resolve the configuration against the array's front tilt `[rad]`.
     pub fn resolve(&self, front_tilt_rad: f64) -> Result<ResolvedBifacial, HaresError> {
         self.validate()?;
         if !front_tilt_rad.is_finite() || !(0.0..=std::f64::consts::PI).contains(&front_tilt_rad) {
@@ -207,7 +207,7 @@ impl ResolvedBifacial {
 pub struct OppositeSurfaceModel {
     bifaciality_factor: f64,
     rear_obstruction_factor: f64,
-    /// The rear plane's tilt [rad], `pi - front_tilt`.
+    /// The rear plane's tilt `[rad]`, `pi - front_tilt`.
     rear_tilt_rad: f64,
 }
 
@@ -255,7 +255,7 @@ pub struct GroundViewFactorModel {
 struct GroundViewFactorGeometry {
     /// The rear sky view factor `(1 - cos beta) / 2`.
     sky_view_factor: f64,
-    /// The rear plane's tilt [rad], `pi - front_tilt`.
+    /// The rear plane's tilt `[rad]`, `pi - front_tilt`.
     rear_tilt_rad: f64,
     /// The Hottel crossed-string view factor from the rear to the unshaded
     /// ground beyond the row's footprint.
@@ -326,7 +326,7 @@ impl GroundViewFactorGeometry {
 /// evaluates against.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroundViewFactorInputs {
-    /// The front surface's beam incidence angle [rad].
+    /// The front surface's beam incidence angle `[rad]`.
     pub front_aoi_rad: f64,
     pub ghi_w_m2: f64,
     pub dni_w_m2: f64,
@@ -648,6 +648,30 @@ mod tests {
         let with_iam = model.rear_irradiance(&iam, inputs());
         let rear_tilt = std::f64::consts::PI - 30.0 * DEG_TO_RAD;
         approx(with_iam, no_iam * iam.ground(rear_tilt), 1e-9);
+    }
+
+    #[test]
+    fn ground_view_factor_applies_rear_iam_to_sky_and_direct_beam() {
+        let model = ground_model(1.0, Some(0.0), 1.0);
+        let iam = PvIamConfig::MartinRuiz { a_r: 0.16 }.resolve().unwrap();
+        let front_tilt = 30.0 * DEG_TO_RAD;
+        let rear_tilt = std::f64::consts::PI - front_tilt;
+        let rear_sky_view = (1.0 - front_tilt.cos()) / 2.0;
+        let rear_aoi = 60.0 * DEG_TO_RAD;
+        let actual = model.rear_irradiance(
+            &iam,
+            GroundViewFactorInputs {
+                front_aoi_rad: std::f64::consts::PI - rear_aoi,
+                ghi_w_m2: 0.0,
+                dni_w_m2: 800.0,
+                dhi_w_m2: 100.0,
+                albedo: 0.2,
+            },
+        );
+
+        let sky = 100.0 * rear_sky_view * iam.diffuse(rear_tilt);
+        let beam = 800.0 * rear_aoi.cos() * iam.beam(rear_aoi);
+        approx(actual, sky + beam, 1e-9);
     }
 
     #[test]

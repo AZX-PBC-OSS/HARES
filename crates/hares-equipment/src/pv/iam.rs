@@ -231,7 +231,7 @@ impl ResolvedIam {
         !matches!(self.model, IamModel::None)
     }
 
-    /// The beam incidence-angle modifier at an angle of incidence [rad].
+    /// The beam incidence-angle modifier at an angle of incidence `[rad]`.
     #[must_use]
     pub fn beam(&self, aoi_rad: f64) -> f64 {
         match &self.model {
@@ -257,7 +257,7 @@ impl ResolvedIam {
         }
     }
 
-    /// The sky-diffuse incidence-angle modifier at a surface tilt [rad].
+    /// The sky-diffuse incidence-angle modifier at a surface tilt `[rad]`.
     #[must_use]
     pub fn diffuse(&self, tilt_rad: f64) -> f64 {
         match &self.model {
@@ -272,7 +272,7 @@ impl ResolvedIam {
         }
     }
 
-    /// The ground-reflected incidence-angle modifier at a surface tilt [rad].
+    /// The ground-reflected incidence-angle modifier at a surface tilt `[rad]`.
     #[must_use]
     pub fn ground(&self, tilt_rad: f64) -> f64 {
         match &self.model {
@@ -289,7 +289,7 @@ impl ResolvedIam {
 }
 
 /// The De Soto, Klein & Beckman (2006) unpolarized cover transmittance at an
-/// angle of incidence [rad], singularity-free down to `theta = 0`.
+/// angle of incidence `[rad]`, singularity-free down to `theta = 0`.
 fn physical_tau(k_l: f64, n: f64, aoi_rad: f64) -> f64 {
     let cos_theta = aoi_rad.cos();
     let sin_theta = aoi_rad.sin();
@@ -332,7 +332,7 @@ enum Component {
     Ground,
 }
 
-/// The Brandemuehl & Beckman (1980) effective incidence angle [rad] for a
+/// The Brandemuehl & Beckman (1980) effective incidence angle `[rad]` for a
 /// tilted surface's sky-diffuse or ground-reflected component.
 ///
 /// For a downward-facing rear surface (`tilt_rad > pi/2`) the supplementary

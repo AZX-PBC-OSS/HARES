@@ -36,9 +36,9 @@ const FIRST_LAW_TOLERANCE_W: f64 = 1e-9;
 pub enum PvInverterModelConfig {
     /// Nominal-voltage Sandia Inverter Performance Model.
     Sandia {
-        /// The DC power [W] at which the AC output reaches its rating.
+        /// The DC power `[W]` at which the AC output reaches its rating.
         p_dc0_w: f64,
-        /// The inverter's self-consumption (night tare) onset [W].
+        /// The inverter's self-consumption (night tare) onset `[W]`.
         p_s0_w: f64,
         /// The Sandia `C0` loss coefficient [1/W].
         #[serde(default)]
@@ -49,10 +49,10 @@ pub enum PvInverterModelConfig {
         /// `(load_fraction, efficiency)` pairs with strictly ascending
         /// fractions in `(0, 1]` ending at `1.0`.
         points: Vec<(f64, f64)>,
-        /// Self-consumption onset [W]. Defaults to `0.0`.
+        /// Self-consumption onset `[W]`. Defaults to `0.0`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p_s0_w: Option<f64>,
-        /// The DC power [W] at load fraction `1.0`. Defaults to
+        /// The DC power `[W]` at load fraction `1.0`. Defaults to
         /// `P_ac0 / eta(1.0)` so the last knot lands on the AC rating.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         p_dc_rated_w: Option<f64>,
@@ -60,7 +60,7 @@ pub enum PvInverterModelConfig {
 }
 
 impl PvInverterModelConfig {
-    /// Resolve the curve against the inverter's rated AC power [W].
+    /// Resolve the curve against the inverter's rated AC power `[W]`.
     ///
     /// `p_ac0_w` is [`PvConfig::inverter_capacity_w`](crate::pv::PvConfig::inverter_capacity_w):
     /// the one place the AC rating is declared, so the curve and the
@@ -289,8 +289,8 @@ enum InverterCurve {
 }
 
 impl ResolvedInverterModel {
-    /// Convert an aggregate DC power [W] into its AC output and the energy
-    /// clipped at the AC rating [W].
+    /// Convert an aggregate DC power `[W]` into its AC output and the energy
+    /// clipped at the AC rating `[W]`.
     ///
     /// Below the self-consumption onset the inverter is dark: the night tare
     /// is clamped to zero so a non-generating inverter never reports
@@ -305,7 +305,7 @@ impl ResolvedInverterModel {
         (ac_w, (raw_ac_w - ac_w).max(0.0))
     }
 
-    /// The unclipped AC output [W] the curve produces for a DC power.
+    /// The unclipped AC output `[W]` the curve produces for a DC power.
     fn unclipped_ac_from_dc(&self, p_dc_w: f64) -> f64 {
         match &self.curve {
             InverterCurve::Sandia {
@@ -354,7 +354,7 @@ impl ResolvedInverterModel {
         }
     }
 
-    /// The exact analytical inverse: the DC power [W] that produces a given
+    /// The exact analytical inverse: the DC power `[W]` that produces a given
     /// AC output, for a target inside `(0, P_ac0]`.
     ///
     /// # Errors
