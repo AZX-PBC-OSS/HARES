@@ -202,6 +202,26 @@ outage a grid-following (`grid_forming = false`) hybrid ceases AC, vars and DC
 extraction on every outage step, even when another source energizes the
 island.
 
+### Declaring a Hybrid in Python
+
+`Battery(dc_pv={...}, inverter_ac_limit_w=..., dc_dc_efficiency=...,
+ grid_forming=..., bms_mode=..., grid_export_rule=...)` configures the same
+hybrid behind the battery's shared inverter. The nested `dc_pv` dict carries
+only the DC-side fields (`capacity_w`, geometry, `shading`, `iam`, `bifacial`,
+`soiling`, `arrays`); an AC-only key such as `inverter_model` or
+`export_limit_w` is rejected at `Battery(...)`. The block requires a positive
+`inverter_ac_limit_w` and rejects it (and `dc_dc_efficiency`) on an AC-coupled
+battery. `Battery.dc_pv` returns a fresh copy each read, so mutating it cannot
+change the equipment, and `Battery.bms_mode` accepts a bare variant identifier
+(`"Manual"`) or a typed mode object.
+
+A site-level export ceiling is declared on the grid service:
+`SimulationConfig(grid=GridServiceConfig(site_export_limit_w=0.0))` enforces
+strict zero export across the whole premise, and a finite value caps net
+export. A DC-coupled hybrid (or any declared site limit) runs the coordinated
+load-first pipeline, so the pack charges from the shared DC bus while the
+site limit is enforced.
+
 ## Port Interactions
 
 ```mermaid

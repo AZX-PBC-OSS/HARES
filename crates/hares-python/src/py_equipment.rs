@@ -253,6 +253,30 @@ pub struct PyBattery {
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
+    /// The nested DC-coupled PV block: the DC-side array, geometry,
+    /// soiling, shading, incidence-angle and bifacial fields, validated at
+    /// construction so an unknown or AC-only key fails at `Battery(...)`.
+    /// `None` leaves the battery AC-coupled.
+    pub dc_pv: Option<hares_equipment::pv::DcPvConfig>,
+    /// The shared inverter's AC active-power limit [W]; required positive
+    /// when `dc_pv` is set and rejected on an AC-coupled battery.
+    #[pyo3(get)]
+    pub inverter_ac_limit_w: Option<f64>,
+    /// The PV DC to battery cell DC/DC efficiency, in (0, 1]. Defaults to
+    /// 0.99 when `dc_pv` is set.
+    #[pyo3(get)]
+    pub dc_dc_efficiency: Option<f64>,
+    /// Whether the battery inverter can form an island bus during a utility
+    /// outage. `None` (the default) is grid-forming.
+    #[pyo3(get)]
+    pub grid_forming: Option<bool>,
+    /// The declared BMS control, canonicalized to text: a bare variant
+    /// identifier (`"Manual"`) or a typed mode object serialized to JSON.
+    pub bms_mode: Option<String>,
+    /// The declared grid-export rule, as a bare variant identifier
+    /// (`"SolarOnly"`, `"Unrestricted"`, `"Disabled"`).
+    #[pyo3(get)]
+    pub grid_export_rule: Option<String>,
 }
 
 impl PyBattery {
@@ -289,6 +313,12 @@ impl PyBattery {
             ocv_table: None,
             u_neg_table: None,
             der_1547: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
+            grid_forming: None,
+            bms_mode: None,
+            grid_export_rule: None,
         }
     }
 }
@@ -328,6 +358,12 @@ impl PyBattery {
         ocv_table=None,
         uneg_table=None,
         der_1547=None,
+        dc_pv=None,
+        inverter_ac_limit_w=None,
+        dc_dc_efficiency=None,
+        grid_forming=None,
+        bms_mode=None,
+        grid_export_rule=None,
         **unexpected,
     ))]
     // PyO3 #[new] constructor must match the Python API parameter list.
@@ -364,9 +400,69 @@ impl PyBattery {
         ocv_table: Option<&Bound<'_, PyAny>>,
         uneg_table: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
+        dc_pv: Option<&Bound<'_, PyAny>>,
+        inverter_ac_limit_w: Option<f64>,
+        dc_dc_efficiency: Option<f64>,
+        grid_forming: Option<bool>,
+        bms_mode: Option<&Bound<'_, PyAny>>,
+        grid_export_rule: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("Battery", "BatteryConfig", unexpected)?;
+        // The nested DC-coupled block crosses the Python→JSON boundary and
+        // is validated immediately: an unknown or AC-only key (rejected by
+        // serde's `deny_unknown_fields`) or an out-of-range field fails
+        // here, not later at `add_battery`.
+        let dc_pv = match dc_pv {
+            Some(obj) => {
+                let value = crate::utils::python_to_json_value(obj)?;
+                let config = serde_json::from_value::<hares_equipment::pv::DcPvConfig>(value)
+                    .map_err(crate::py_dwelling::to_py_err_display)?;
+                config
+                    .validate()
+                    .map_err(crate::py_dwelling::to_py_err_display)?;
+                Some(config)
+            }
+            None => None,
+        };
+        if let Some(limit_w) = inverter_ac_limit_w
+            && (!limit_w.is_finite() || limit_w <= 0.0)
+        {
+            return Err(PyValueError::new_err(format!(
+                "Battery inverter_ac_limit_w must be finite and > 0, got {limit_w}"
+            )));
+        }
+        if let Some(eta) = dc_dc_efficiency
+            && (!eta.is_finite() || eta <= 0.0 || eta > 1.0)
+        {
+            return Err(PyValueError::new_err(format!(
+                "Battery dc_dc_efficiency must be finite and within (0, 1], got {eta}"
+            )));
+        }
+        // The hybrid knobs travel with `dc_pv`: a nested array needs a
+        // positive shared-inverter ceiling, and an AC-coupled battery has
+        // no shared inverter to size.
+        match (&dc_pv, inverter_ac_limit_w, dc_dc_efficiency) {
+            (Some(_), None, _) => {
+                return Err(PyValueError::new_err(
+                    "Battery dc_pv requires inverter_ac_limit_w (the shared inverter's \
+                     AC active-power limit)",
+                ));
+            }
+            (None, Some(_), _) | (None, _, Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "Battery inverter_ac_limit_w and dc_dc_efficiency are only valid \
+                     with dc_pv; an AC-coupled battery has no shared DC/AC inverter",
+                ));
+            }
+            _ => {}
+        }
+        let bms_mode = bms_mode
+            .map(|obj| battery_control_text(obj, "bms_mode", true))
+            .transpose()?;
+        let grid_export_rule = grid_export_rule
+            .map(|obj| battery_control_text(obj, "grid_export_rule", false))
+            .transpose()?;
         let der_1547 = match der_1547 {
             Some(obj) => {
                 let value = crate::utils::python_to_json_value(obj)?;
@@ -391,6 +487,12 @@ impl PyBattery {
         };
         Ok(Self {
             der_1547,
+            dc_pv,
+            inverter_ac_limit_w,
+            dc_dc_efficiency,
+            grid_forming,
+            bms_mode,
+            grid_export_rule,
             name,
             capacity_j,
             max_charge_w,
@@ -494,6 +596,23 @@ impl PyBattery {
         Self::from_spec(BatteryProductId::LgResu10h.spec())
     }
 
+    /// The nested DC-coupled PV block as the dict it was built from, or
+    /// `None` when the battery is AC-coupled. A fresh copy each read.
+    #[getter]
+    fn dc_pv(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        optional_config_to_py(py, self.dc_pv.as_ref(), "dc_pv")
+    }
+
+    /// The declared BMS control as the string or dict it was built from, or
+    /// `None` when undeclared. A fresh copy each read.
+    #[getter]
+    fn bms_mode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.bms_mode
+            .as_deref()
+            .map(|text| control_text_to_py(py, text))
+            .transpose()
+    }
+
     fn __repr__(&self) -> String {
         let mut parts = vec![
             format!("name={:?}", self.name),
@@ -571,6 +690,25 @@ impl PyBattery {
         if let Some(v) = self.cell_ua_w_per_k {
             parts.push(format!("cell_ua_w_per_k={v}"));
         }
+        if let Some(dc_pv) = &self.dc_pv {
+            let text = serde_json::to_string(dc_pv).unwrap_or_default();
+            parts.push(format!("dc_pv={text}"));
+        }
+        if let Some(v) = self.inverter_ac_limit_w {
+            parts.push(format!("inverter_ac_limit_w={v}"));
+        }
+        if let Some(v) = self.dc_dc_efficiency {
+            parts.push(format!("dc_dc_efficiency={v}"));
+        }
+        if let Some(v) = self.grid_forming {
+            parts.push(format!("grid_forming={v}"));
+        }
+        if let Some(v) = &self.bms_mode {
+            parts.push(format!("bms_mode={v:?}"));
+        }
+        if let Some(v) = &self.grid_export_rule {
+            parts.push(format!("grid_export_rule={v:?}"));
+        }
         format!("Battery({})", parts.join(", "))
     }
 }
@@ -629,11 +767,11 @@ impl PyPvSoilingConfig {
     }
 }
 
-/// Serialize an optional typed PV config to a fresh Python value, mapping a
+/// Serialize an optional typed config to a fresh Python value, mapping a
 /// serialization failure to a `ValueError` naming the field. Every dict getter
 /// routes through this so the copy-on-read contract and the error text have
 /// one implementation.
-fn optional_pv_config_to_py<T: serde::Serialize>(
+fn optional_config_to_py<T: serde::Serialize>(
     py: Python<'_>,
     config: Option<&T>,
     field: &str,
@@ -641,11 +779,54 @@ fn optional_pv_config_to_py<T: serde::Serialize>(
     config
         .map(|config| {
             let value = serde_json::to_value(config).map_err(|err| {
-                PyValueError::new_err(format!("PV {field} could not be serialized: {err}"))
+                PyValueError::new_err(format!("{field} config could not be serialized: {err}"))
             })?;
             crate::py_tariff::json_value_to_py(py, &value)
         })
         .transpose()
+}
+
+/// Canonicalize a battery control field (`bms_mode`, `grid_export_rule`)
+/// from its Python spelling to the text `BatteryConfig` stores. A string
+/// passes through; with `allow_object`, a typed mode object is serialized to
+/// its JSON text. Numbers, booleans and arrays name no control policy and
+/// fail here.
+fn battery_control_text(
+    obj: &Bound<'_, PyAny>,
+    field: &str,
+    allow_object: bool,
+) -> PyResult<String> {
+    if let Ok(text) = obj.extract::<String>() {
+        return Ok(text);
+    }
+    if allow_object {
+        let value = crate::utils::python_to_json_value(obj)?;
+        if matches!(value, serde_json::Value::Object(_)) {
+            return serde_json::to_string(&value).map_err(|err| {
+                PyValueError::new_err(format!("Battery {field} could not be serialized: {err}"))
+            });
+        }
+    }
+    Err(PyValueError::new_err(format!(
+        "Battery {field} must be a string{}",
+        if allow_object { " or an object" } else { "" }
+    )))
+}
+
+/// Render a stored battery control text back to its Python spelling: a typed
+/// mode object becomes the dict it was built from, a JSON string becomes its
+/// inner string, and a bare identifier stays the string.
+fn control_text_to_py(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        match &value {
+            serde_json::Value::Object(_) => return crate::py_tariff::json_value_to_py(py, &value),
+            serde_json::Value::String(inner) => {
+                return Ok(pyo3::types::PyString::new(py, inner).into_any().unbind());
+            }
+            _ => {}
+        }
+    }
+    Ok(pyo3::types::PyString::new(py, text).into_any().unbind())
 }
 
 #[pyclass(name = "PV")]
@@ -828,28 +1009,28 @@ impl PyPv {
     /// or `None` when unshaded. A fresh copy each read.
     #[getter]
     fn shading(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.shading.as_ref(), "shading")
+        optional_config_to_py(py, self.shading.as_ref(), "shading")
     }
 
     /// The configured incidence-angle modifier as the dict it was built from,
     /// or `None` when inactive. A fresh copy each read.
     #[getter]
     fn iam(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.iam.as_ref(), "iam")
+        optional_config_to_py(py, self.iam.as_ref(), "iam")
     }
 
     /// The configured part-load inverter model as the dict it was built from,
     /// or `None` when inactive. A fresh copy each read.
     #[getter]
     fn inverter_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.inverter_model.as_ref(), "inverter_model")
+        optional_config_to_py(py, self.inverter_model.as_ref(), "inverter_model")
     }
 
     /// The configured bifacial rear-irradiance model as the dict it was built
     /// from, or `None` when monofacial. A fresh copy each read.
     #[getter]
     fn bifacial(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.bifacial.as_ref(), "bifacial")
+        optional_config_to_py(py, self.bifacial.as_ref(), "bifacial")
     }
 
     fn __repr__(&self) -> String {

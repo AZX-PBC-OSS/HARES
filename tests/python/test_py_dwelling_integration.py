@@ -1695,3 +1695,241 @@ class TestApplyControlPriority:
             f"Safety-priority signal must win arbitration: "
             f"hvac_heating_w={step['hvac_heating_w']}"
         )
+
+
+class TestHybridBatterySimulation:
+    """The DC-coupled hybrid battery end to end through the Python entry
+    points: a strict zero-export site, a standalone PV array, a hybrid array
+    with shading, IAM and OppositeSurface bifacial optics, the dwelling's HVAC
+    load, and an external BMS control."""
+
+    @staticmethod
+    def _build(bms_mode, *, with_standalone_pv=True):
+        from conftest import make_hybrid_battery, reports_for
+
+        from hares import PV, GridServiceConfig, SimulationConfig
+
+        cfg = SimulationConfig(
+            start_time="2019-07-01T00:00:00",
+            duration=86400,
+            time_res=3600,
+            master_seed=0,
+            metrics=True,
+            reports=reports_for(8),
+            grid=GridServiceConfig(site_export_limit_w=0.0),
+        )
+        dw = _init_dwelling(sim_config=cfg)
+        if with_standalone_pv:
+            dw.add_pv(
+                PV(
+                    "Roof PV",
+                    capacity_w=5000,
+                    tilt=30.0,
+                    azimuth=180.0,
+                    iam={"model": "martin_ruiz"},
+                )
+            )
+        dw.add_battery(
+            make_hybrid_battery(
+                "Hybrid",
+                capacity_w=8000.0,
+                bms_mode=bms_mode,
+                shading={"model": "fixed", "annual_fraction": 0.1},
+                iam={"model": "martin_ruiz"},
+                bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+                initial_soc=0.0,
+                min_soc=0.0,
+            )
+        )
+        return dw
+
+    @pytest.mark.parametrize(
+        "bms_mode",
+        [
+            "Manual",
+            {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 1.0,
+                    "solar_only_charging": False,
+                }
+            },
+            {
+                "TimeOfUseOptimization": {
+                    "reserve_soc": 0.2,
+                    "charge_threshold_percentile": 0.25,
+                    "discharge_threshold_percentile": 0.75,
+                    "solar_only_charging": False,
+                }
+            },
+        ],
+        ids=["manual", "self-consumption", "time-of-use"],
+    )
+    def test_hybrid_site_zero_export_populates_pv_end_use(self, bms_mode):
+        dw = self._build(bms_mode)
+        result = dw.simulate()
+        table = result.reports[0].table()
+
+        net = table["Total Electric Power (kW)"].to_list()
+        assert min(net) >= -1e-6, (
+            f"strict zero-export violated: minimum net {min(net)} kW"
+        )
+
+        pv_end_use = table["PV End Use Electric Power (kW)"].to_list()
+        assert min(pv_end_use) < -1e-9, (
+            "the PV end-use column must carry the arrays' utilized solar"
+        )
+
+        metrics = result.metrics
+        assert metrics is not None, "the run requested metrics"
+        rte = metrics.efficiency.battery_round_trip_efficiency
+        assert rte is not None, "the pack charged and discharged across the solar day"
+        assert 0.0 < rte <= 1.0, f"round-trip efficiency {rte} must be physical"
+
+        hybrid = next(eq for eq in dw.equipment() if eq.name == "Hybrid")
+        telemetry = hybrid.telemetry()
+        assert "iam_factor" in telemetry
+        assert "rear_irradiance_w_m2" in telemetry
+
+    def test_hybrid_only_dwelling_emits_and_populates_pv_end_use(self):
+        """A hybrid with no standalone PV still emits the PV end-use column
+        and books its utilized solar there, and the site limit holds."""
+        dw = self._build(
+            {"SelfConsumption": {"min_soc": 0.1, "max_soc": 1.0, "solar_only_charging": False}},
+            with_standalone_pv=False,
+        )
+        result = dw.simulate()
+        table = result.reports[0].table()
+
+        assert "PV End Use Electric Power (kW)" in table.columns
+        assert min(table["PV End Use Electric Power (kW)"].to_list()) < -1e-9
+        assert min(table["Total Electric Power (kW)"].to_list()) >= -1e-6
+
+    def test_dc_dc_efficiency_reaches_solar_charging(self):
+        """At identical solar conditions, the configured PV-to-cell
+        efficiency changes the stored charge rather than only the getter."""
+        from conftest import make_hybrid_battery
+
+        def charged_soc(efficiency):
+            dw = make_dwelling(
+                duration_s=60,
+                time_res_s=60,
+                start_time="2019-07-01T12:00:00",
+            )
+            dw.add_battery(
+                make_hybrid_battery(
+                    bms_mode={
+                        "SelfConsumption": {
+                            "min_soc": 0.0,
+                            "max_soc": 1.0,
+                            "solar_only_charging": True,
+                        }
+                    },
+                    initial_soc=0.0,
+                    min_soc=0.0,
+                    dc_dc_efficiency=efficiency,
+                )
+            )
+            dw.step()
+            equipment = dw.telemetry().equipment()
+            return equipment["soc"][equipment["names"].index("Hybrid")]
+
+        full_efficiency_soc = charged_soc(1.0)
+        half_efficiency_soc = charged_soc(0.5)
+        assert full_efficiency_soc > 0.0, "the noon fixture must charge the pack"
+        assert half_efficiency_soc < full_efficiency_soc
+
+    def test_inverter_ac_limit_reaches_hybrid_dispatch(self):
+        """The Python shared-inverter ceiling bounds a real pack discharge,
+        rather than only appearing in the constructor and getter."""
+        from conftest import make_hybrid_battery
+
+        from hares import ControlSignal
+
+        def net_with_limit(inverter_ac_limit_w):
+            dw = make_dwelling(
+                duration_s=60,
+                time_res_s=60,
+                start_time="2019-07-01T00:00:00",
+            )
+            dw.add_battery(
+                make_hybrid_battery(
+                    max_discharge_w=5000.0,
+                    inverter_ac_limit_w=inverter_ac_limit_w,
+                    initial_soc=0.8,
+                    min_soc=0.0,
+                    grid_export_rule="Unrestricted",
+                )
+            )
+            dw.apply_control("Hybrid", ControlSignal.power_setpoint(active_power_w=-5000.0))
+            return dw.step()["net_electric_power_w"]
+
+        low_cap_net_w = net_with_limit(100.0)
+        high_cap_net_w = net_with_limit(1000.0)
+        assert high_cap_net_w == pytest.approx(low_cap_net_w - 900.0, abs=1e-6), (
+            "raising the shared-inverter ceiling from 100 W to 1 kW must increase "
+            f"export by 900 W, got {low_cap_net_w} W and {high_cap_net_w} W"
+        )
+
+    def test_grid_export_rule_reaches_hybrid_dispatch(self):
+        """The Python rule, not just its getter, disables pack export while
+        leaving an explicitly unrestricted control able to export."""
+        from conftest import make_hybrid_battery
+
+        from hares import ControlSignal
+
+        def run(rule):
+            dw = make_dwelling(
+                duration_s=60,
+                time_res_s=60,
+                start_time="2019-07-01T00:00:00",
+            )
+            dw.add_battery(
+                make_hybrid_battery(
+                    initial_soc=0.8,
+                    min_soc=0.0,
+                    grid_export_rule=rule,
+                )
+            )
+            dw.apply_control(
+                "Hybrid", ControlSignal.power_setpoint(active_power_w=-5000.0)
+            )
+            return dw.step()["net_electric_power_w"]
+
+        assert run("Unrestricted") < -100.0, (
+            "the nighttime fixture must be capable of exporting before the rule can bind it"
+        )
+        assert run("Disabled") >= -1e-6
+
+    @pytest.mark.parametrize(
+        ("grid_forming", "should_island"),
+        [(False, False), (True, True)],
+        ids=["grid-following", "grid-forming"],
+    )
+    def test_grid_forming_reaches_outage_dispatch(self, grid_forming, should_island):
+        """The Python flag controls whether the hybrid can hold an island;
+        the grid-forming control proves that the outage fixture can island."""
+        from conftest import make_hybrid_battery
+
+        dw = make_dwelling(
+            duration_s=180,
+            time_res_s=60,
+            start_time="2019-07-01T12:00:00",
+        )
+        dw.add_battery(
+            make_hybrid_battery(
+                initial_soc=0.8,
+                min_soc=0.0,
+                grid_forming=grid_forming,
+            )
+        )
+        dw.step()
+        dw.set_grid_voltage(0.0)
+        dw.step()
+        dw.step()
+
+        assert dw.telemetry().islanded is should_island
+        if not should_island:
+            equipment = dw.telemetry().equipment()
+            index = equipment["names"].index("Hybrid")
+            assert equipment["power_w"][index] == pytest.approx(0.0, abs=1e-9)

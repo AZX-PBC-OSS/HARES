@@ -123,6 +123,160 @@ class TestBatteryInterface:
         b = hares.Battery(name="b", capacity_j=18000000)
         assert isinstance(repr(b), str) and repr(b)
 
+    def test_hybrid_and_control_fields_default_to_none(self) -> None:
+        b = hares.Battery(name="b", capacity_j=18000000)
+        assert b.dc_pv is None
+        assert b.inverter_ac_limit_w is None
+        assert b.dc_dc_efficiency is None
+        assert b.grid_forming is None
+        assert b.bms_mode is None
+        assert b.grid_export_rule is None
+
+    def test_hybrid_and_control_fields_round_trip(self) -> None:
+        b = hares.Battery(
+            name="hybrid",
+            capacity_j=18000000,
+            dc_pv={"capacity_w": 4000.0, "tilt_deg": 20.0, "azimuth_deg": 180.0},
+            inverter_ac_limit_w=5000.0,
+            dc_dc_efficiency=0.98,
+            grid_forming=False,
+            bms_mode="Manual",
+            grid_export_rule="SolarOnly",
+        )
+        assert b.inverter_ac_limit_w == 5000.0
+        assert b.dc_dc_efficiency == 0.98
+        assert b.grid_forming is False
+        assert b.bms_mode == "Manual"
+        assert b.grid_export_rule == "SolarOnly"
+        dc_pv = b.dc_pv
+        assert dc_pv is not None
+        assert dc_pv["capacity_w"] == 4000.0
+        assert dc_pv["tilt_deg"] == 20.0
+        representation = repr(b)
+        for field in (
+            "dc_pv=",
+            "inverter_ac_limit_w=5000",
+            "dc_dc_efficiency=0.98",
+            "grid_forming=",
+            "bms_mode=",
+            "grid_export_rule=",
+        ):
+            assert field in representation
+
+    def test_typed_bms_mode_object_round_trips_as_a_dict(self) -> None:
+        mode = {
+            "SelfConsumption": {
+                "min_soc": 0.1,
+                "max_soc": 0.95,
+                "solar_only_charging": False,
+                "surplus_deadband_w": 0.0,
+            }
+        }
+        b = hares.Battery(
+            name="hybrid",
+            capacity_j=18000000,
+            dc_pv={"capacity_w": 4000.0},
+            inverter_ac_limit_w=5000.0,
+            bms_mode=mode,
+        )
+        assert b.bms_mode == mode
+
+    def test_hybrid_getters_are_read_only_and_copy_on_read(self) -> None:
+        b = hares.Battery(
+            name="hybrid",
+            capacity_j=18000000,
+            dc_pv={"capacity_w": 4000.0, "tilt_deg": 20.0, "azimuth_deg": 180.0},
+            inverter_ac_limit_w=5000.0,
+            bms_mode={"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95}},
+        )
+        for name in (
+            "dc_pv",
+            "inverter_ac_limit_w",
+            "dc_dc_efficiency",
+            "grid_forming",
+            "bms_mode",
+            "grid_export_rule",
+        ):
+            with pytest.raises(AttributeError):
+                setattr(b, name, None)
+
+        dc_pv = b.dc_pv
+        assert dc_pv is not None
+        dc_pv["capacity_w"] = 1.0
+        fresh_dc_pv = b.dc_pv
+        assert fresh_dc_pv is not None
+        assert fresh_dc_pv["capacity_w"] == 4000.0
+
+        mode = b.bms_mode
+        assert isinstance(mode, dict)
+        mode["SelfConsumption"]["min_soc"] = 0.9
+        fresh_mode = b.bms_mode
+        assert isinstance(fresh_mode, dict)
+        assert fresh_mode["SelfConsumption"]["min_soc"] == 0.1
+
+    def test_dc_pv_rejects_ac_only_and_unknown_keys(self) -> None:
+        with pytest.raises(ValueError, match="unknown field"):
+            hares.Battery(
+                name="b",
+                capacity_j=18000000,
+                dc_pv={
+                    "capacity_w": 4000.0,
+                    "inverter_model": {"model": "sandia", "p_dc0_w": 4200.0, "p_s0_w": 50.0},
+                },
+                inverter_ac_limit_w=5000.0,
+            )
+        with pytest.raises(ValueError, match="export_limit_w"):
+            hares.Battery(
+                name="b",
+                capacity_j=18000000,
+                dc_pv={"capacity_w": 4000.0, "export_limit_w": 1000.0},
+                inverter_ac_limit_w=5000.0,
+            )
+
+    def test_hybrid_knobs_require_and_travel_with_dc_pv(self) -> None:
+        with pytest.raises(ValueError, match="dc_pv requires inverter_ac_limit_w"):
+            hares.Battery(name="b", capacity_j=18000000, dc_pv={"capacity_w": 4000.0})
+        with pytest.raises(ValueError, match="only valid with dc_pv"):
+            hares.Battery(name="b", capacity_j=18000000, inverter_ac_limit_w=5000.0)
+        with pytest.raises(ValueError, match="only valid with dc_pv"):
+            hares.Battery(name="b", capacity_j=18000000, dc_dc_efficiency=0.98)
+
+    @pytest.mark.parametrize(
+        ("keyword", "value", "match"),
+        [
+            ("inverter_ac_limit_w", 0.0, "inverter_ac_limit_w"),
+            ("inverter_ac_limit_w", -1.0, "inverter_ac_limit_w"),
+            ("inverter_ac_limit_w", float("nan"), "inverter_ac_limit_w"),
+            ("dc_dc_efficiency", 0.0, "dc_dc_efficiency"),
+            ("dc_dc_efficiency", 1.5, "dc_dc_efficiency"),
+            ("dc_dc_efficiency", float("inf"), "dc_dc_efficiency"),
+            ("bms_mode", 5, "bms_mode"),
+            ("grid_export_rule", {"Unrestricted": {}}, "grid_export_rule"),
+        ],
+        ids=[
+            "ac-limit-zero",
+            "ac-limit-negative",
+            "ac-limit-nan",
+            "dc-eta-zero",
+            "dc-eta-above-one",
+            "dc-eta-infinite",
+            "bms-mode-number",
+            "grid-rule-object",
+        ],
+    )
+    def test_invalid_hybrid_controls_raise_at_construction(
+        self, keyword: str, value: Any, match: str
+    ) -> None:
+        kwargs: dict[str, Any] = {
+            "name": "b",
+            "capacity_j": 18000000,
+            "dc_pv": {"capacity_w": 4000.0},
+            "inverter_ac_limit_w": 5000.0,
+            keyword: value,
+        }
+        with pytest.raises(ValueError, match=match):
+            hares.Battery(**kwargs)
+
 
 # ---------------------------------------------------------------------------
 # Spot-check: PV interface

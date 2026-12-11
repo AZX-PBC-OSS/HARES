@@ -6,13 +6,13 @@ import ast
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from skip_gate import pytest_addoption, pytest_configure  # noqa: F401  (hooks)
 
 if TYPE_CHECKING:
-    from hares import ParsedDefaults, ReportSpec
+    from hares import Battery, ParsedDefaults, ReportSpec
 
 # Every test runs off the network unless marked ``network`` (offline_guard).
 pytest_plugins = ["offline_guard_plugin", "pytester"]
@@ -189,6 +189,60 @@ def restore_helics_modules() -> Iterator[None]:
         hares.__dict__.pop("helics", None)
     else:
         hares.__dict__["helics"] = package
+
+
+def make_hybrid_battery(
+    name: str = "Hybrid",
+    *,
+    bms_mode: str | dict[str, Any] = "Manual",
+    capacity_w: float = 6000.0,
+    capacity_j: float = 48600000.0,
+    max_charge_w: float = 5000.0,
+    max_discharge_w: float = 5000.0,
+    inverter_ac_limit_w: float = 5000.0,
+    dc_dc_efficiency: float | None = None,
+    initial_soc: float | None = None,
+    min_soc: float | None = None,
+    shading: dict[str, Any] | None = None,
+    iam: dict[str, Any] | None = None,
+    bifacial: dict[str, Any] | None = None,
+    soiling: dict[str, Any] | None = None,
+    grid_forming: bool | None = None,
+    grid_export_rule: str | None = None,
+) -> Battery:
+    """A DC-coupled hybrid battery behind a shared AC inverter. The nested
+    `dc_pv` block carries the optional optics; the shared AC ceiling and the
+    control travel alongside it. The coordinated-pipeline and dynamic-roster
+    tests share this construction."""
+    from hares import Battery
+
+    dc_pv: dict[str, Any] = {
+        "capacity_w": capacity_w,
+        "tilt_deg": 20.0,
+        "azimuth_deg": 180.0,
+    }
+    if shading is not None:
+        dc_pv["shading"] = shading
+    if iam is not None:
+        dc_pv["iam"] = iam
+    if bifacial is not None:
+        dc_pv["bifacial"] = bifacial
+    if soiling is not None:
+        dc_pv["soiling"] = soiling
+    return Battery(
+        name,
+        capacity_j=capacity_j,
+        max_charge_w=max_charge_w,
+        max_discharge_w=max_discharge_w,
+        dc_pv=dc_pv,
+        inverter_ac_limit_w=inverter_ac_limit_w,
+        dc_dc_efficiency=dc_dc_efficiency,
+        bms_mode=bms_mode,
+        initial_soc=initial_soc,
+        min_soc=min_soc,
+        grid_forming=grid_forming,
+        grid_export_rule=grid_export_rule,
+    )
 
 
 def make_dwelling(
