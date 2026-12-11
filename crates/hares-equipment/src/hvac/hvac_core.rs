@@ -797,8 +797,8 @@ impl HvacEquipment {
         }
 
         // Build setpoint sources: CSV column > daily profile > constant (static).
-        self.thermostat_fsm.heating_setpoint_source = build_setpoint_source(config, "heating");
-        self.thermostat_fsm.cooling_setpoint_source = build_setpoint_source(config, "cooling");
+        self.thermostat_fsm.heating_setpoint_source = build_setpoint_source(config, "heating")?;
+        self.thermostat_fsm.cooling_setpoint_source = build_setpoint_source(config, "cooling")?;
 
         // Seed static setpoints from the source so the initial deadband check
         // is reasonable before the first update_mode call.
@@ -4786,6 +4786,66 @@ mod tests {
             hvac.config.biquadratic_curve_source,
             BiquadraticCurveSource::User,
             "explicit per-stage curves report User"
+        );
+    }
+
+    /// A malformed `{prefix}_setpoint_source` payload fails init naming the
+    /// equipment, key, received value and serde error, while an absent key or
+    /// an explicit `null` leaves the source unset and a valid payload reaches
+    /// the thermostat FSM.
+    #[test]
+    fn init_setpoint_source_fails_closed_on_malformed_and_accepts_absent_or_null() {
+        let env = env(20.0, 60, 0);
+
+        let malformed = typed_hvac_config(serde_json::json!({
+            "heating_setpoint_source": {
+                "kind": "daily_profile",
+                "weekday": vec![20.0; 24],
+                "weekend": vec![20.0; 24],
+                "typo_field": 1,
+            }
+        }));
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        let err = hvac
+            .init(&malformed, &env)
+            .expect_err("a malformed setpoint source must fail init");
+        let message = err.to_string();
+        assert!(
+            message.contains("unit: heating_setpoint_source"),
+            "the error names the equipment and the config key: {message}"
+        );
+        assert!(
+            message.contains("typo_field"),
+            "the error carries the received value and serde failure: {message}"
+        );
+
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"heating_setpoint_source": null}),
+        ] {
+            let config = typed_hvac_config(payload);
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+            hvac.init(&config, &env)
+                .expect("an absent or null setpoint source is not an error");
+            assert!(
+                hvac.thermostat_fsm.heating_setpoint_source.is_none(),
+                "an absent or null source leaves the FSM source unset"
+            );
+        }
+
+        let valid = typed_hvac_config(serde_json::json!({
+            "heating_setpoint_source": {
+                "kind": "daily_profile",
+                "weekday": vec![20.0; 24],
+                "weekend": vec![20.0; 24],
+            }
+        }));
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::AshpHeatPumpOnly, ZoneId(1));
+        hvac.init(&valid, &env)
+            .expect("a valid setpoint source initializes");
+        assert!(
+            hvac.thermostat_fsm.heating_setpoint_source.is_some(),
+            "a valid source reaches the thermostat FSM"
         );
     }
 

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// The active source of one side's thermostat setpoints: the resolution
 /// tier the OS-HPXML rule picked.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "source", rename_all = "snake_case")]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SetpointSource {
     /// A schedule file's setpoint column
     /// (`DwellingConfig.schedule_path` is `Some`): the column the values
@@ -114,5 +114,39 @@ mod tests {
             column["source"], "schedule_column",
             "the tier's serde spelling is the snake-case variant name"
         );
+    }
+
+    /// Every struct variant rejects an unexpected key at the parse boundary
+    /// while the valid form round-trips.
+    #[test]
+    fn setpoint_source_rejects_unknown_fields_across_every_variant() {
+        let valid = [
+            serde_json::json!({"source": "schedule_column", "column": "heating"}),
+            serde_json::json!({
+                "source": "hpxml",
+                "weekday_c": vec![20.0; 24],
+                "weekend_c": vec![20.0; 24]
+            }),
+            serde_json::json!({"source": "default_profile", "profile": "manual_thermostat"}),
+            serde_json::json!({"source": "override_constant", "setpoint_c": 20.0}),
+        ];
+        for payload in &valid {
+            let parsed: SetpointSource =
+                serde_json::from_value(payload.clone()).expect("valid payload parses");
+            let round = serde_json::to_value(&parsed).expect("serializes");
+            let recovered: SetpointSource =
+                serde_json::from_value(round).expect("the parsed payload round-trips");
+            assert_eq!(recovered, parsed);
+
+            let mut with_unknown = payload.as_object().expect("object payload").clone();
+            with_unknown.insert("typo_field".to_string(), serde_json::json!(1));
+            let err =
+                serde_json::from_value::<SetpointSource>(serde_json::Value::Object(with_unknown))
+                    .expect_err("an unknown field must be rejected");
+            assert!(
+                err.to_string().contains("typo_field"),
+                "the error names the unknown field, got: {err}"
+            );
+        }
     }
 }

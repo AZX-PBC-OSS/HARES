@@ -198,9 +198,45 @@ pub enum BoundaryPolicy {
     Error,
 }
 
-/// Parameters for a specific probability distribution.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The raw serde shape of [`DistributionKind`]: the same externally tagged
+/// variants, deserialized with `deny_unknown_fields` and then run through
+/// [`DistributionKind`]'s `TryFrom` so a malformed parameter set fails at the
+/// parse boundary instead of reaching sampling.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+enum RawDistributionKind {
+    Gaussian { mean: f64, std_dev: f64 },
+    Uniform { low: f64, high: f64 },
+    LogNormal { mu: f64, sigma: f64 },
+    Exponential { lambda: f64 },
+    Poisson { lambda: f64 },
+    Bernoulli { p: f64 },
+}
+
+impl TryFrom<RawDistributionKind> for DistributionKind {
+    type Error = HaresError;
+
+    fn try_from(raw: RawDistributionKind) -> Result<Self, Self::Error> {
+        let kind = match raw {
+            RawDistributionKind::Gaussian { mean, std_dev } => Self::Gaussian { mean, std_dev },
+            RawDistributionKind::Uniform { low, high } => Self::Uniform { low, high },
+            RawDistributionKind::LogNormal { mu, sigma } => Self::LogNormal { mu, sigma },
+            RawDistributionKind::Exponential { lambda } => Self::Exponential { lambda },
+            RawDistributionKind::Poisson { lambda } => Self::Poisson { lambda },
+            RawDistributionKind::Bernoulli { p } => Self::Bernoulli { p },
+        };
+        kind.validate()?;
+        Ok(kind)
+    }
+}
+
+/// Parameters for a specific probability distribution.
+///
+/// Deserialization is routed through a private raw mirror so invalid
+/// parameters fail at the parse boundary; [`DistributionKind::validate`]
+/// remains the single owner of the acceptance rules.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawDistributionKind")]
 pub enum DistributionKind {
     /// Gaussian (normal): result = mean + std_dev × N(0,1).
     Gaussian { mean: f64, std_dev: f64 },
@@ -254,7 +290,12 @@ impl DistributionKind {
     }
 
     /// Draw a single sample from this distribution using the given RNG.
+    ///
+    /// Validation runs before any RNG draw: a direct-Rust instance carrying
+    /// invalid parameters fails without consuming RNG state, and a valid draw
+    /// is bitwise identical to the pre-validation sequence.
     pub fn sample(&self, rng: &mut ChaCha8Rng) -> Result<f64, HaresError> {
+        self.validate()?;
         match self {
             Self::Gaussian { mean, std_dev } => {
                 let z: f64 = rand_distr::StandardNormal.sample(rng);
@@ -609,13 +650,13 @@ impl ScheduleSource {
 /// This is the canonical persisted form used in config payloads; runtime code
 /// converts it into [`ScheduleSource`] via [`ScheduleSourceConfig::into_runtime`].
 ///
-/// Why no `#[serde(deny_unknown_fields)]`: this enum is internally tagged
-/// (`tag = "kind"`), and serde's internally-tagged derive does not implement
-/// that attribute (serde_derive 1.0.229 `de/enum_internally.rs` never reads
-/// it) — unknown fields inside a variant are silently dropped. Writers must
-/// emit exact variant fields; there is no type-level guard available here.
+/// `deny_unknown_fields` rejects a mistyped key on every struct variant. The
+/// tuple variant [`ScheduleSourceConfig::Constant`] carries no named fields, so
+/// the attribute cannot guard it: internally tagged serialization cannot
+/// represent a bare primitive, and the variant is not a valid persisted
+/// payload. Constant sources are built directly as [`ScheduleSource::Constant`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 // Mirrors ScheduleSource variant for variant, so into_runtime moves the arrays without allocating.
 #[allow(clippy::large_enum_variant)]
 pub enum ScheduleSourceConfig {
@@ -2923,6 +2964,244 @@ mod tests {
         let mut src1 = stochastic(DistributionKind::Bernoulli { p: 1.0 }, [22_u8; 32]);
         for _ in 0..10 {
             assert_eq!(src1.value_at(&env).unwrap(), 1.0);
+        }
+    }
+
+    // ── Parse-boundary validation tests ──────────────────────────────
+
+    /// Every struct variant of `ScheduleSourceConfig` rejects an unexpected
+    /// key at the parse boundary, and the same payload without the extra key
+    /// round-trips. The tuple `Constant` variant has no named fields for
+    /// `deny_unknown_fields` to guard; it is not a persisted wire form.
+    #[test]
+    fn schedule_source_config_rejects_unknown_fields_across_every_struct_variant() {
+        let valid = [
+            serde_json::json!({
+                "kind": "daily_profile",
+                "weekday": vec![0.0; 24],
+                "weekend": vec![0.0; 24],
+            }),
+            serde_json::json!({"kind": "column_ref", "col_idx": 3}),
+            serde_json::json!({
+                "kind": "solar_aware",
+                "daytime_fraction": 0.1,
+                "evening_fraction": 0.2,
+                "overnight_fraction": 0.3,
+                "dusk_altitude_threshold_deg": 0.0,
+                "dawn_altitude_threshold_deg": -6.0,
+            }),
+            serde_json::json!({
+                "kind": "time_windows",
+                "windows": [],
+                "default": null,
+            }),
+        ];
+        for payload in &valid {
+            let parsed: ScheduleSourceConfig =
+                serde_json::from_value(payload.clone()).expect("valid payload parses");
+            let round = serde_json::to_value(&parsed).expect("parsed payload serializes");
+            let recovered: ScheduleSourceConfig =
+                serde_json::from_value(round).expect("the parsed payload round-trips");
+            assert_eq!(recovered, parsed);
+
+            let mut with_unknown = payload.as_object().expect("object payload").clone();
+            with_unknown.insert("typo_field".to_string(), serde_json::json!(1));
+            let result: Result<ScheduleSourceConfig, _> =
+                serde_json::from_value(serde_json::Value::Object(with_unknown));
+            let err = result.expect_err("an unknown field must be rejected");
+            assert!(
+                err.to_string().contains("typo_field"),
+                "the error names the unknown field, got: {err}"
+            );
+        }
+    }
+
+    /// Every distribution kind rejects malformed parameters at the parse
+    /// boundary, standalone and nested inside a `TimeWindows` window's noise.
+    #[test]
+    fn malformed_distribution_kinds_are_rejected_at_the_parse_boundary() {
+        let malformed = [
+            serde_json::json!({"Gaussian": {"mean": 0.0, "std_dev": -1.0}}),
+            serde_json::json!({"Gaussian": {"mean": 0.0, "std_dev": 1.0, "typo": 1}}),
+            serde_json::json!({"Uniform": {"low": 1.0, "high": 1.0}}),
+            serde_json::json!({"LogNormal": {"mu": 0.0, "sigma": 0.0}}),
+            serde_json::json!({"Exponential": {"lambda": 0.0}}),
+            serde_json::json!({"Poisson": {"lambda": -1.0}}),
+            serde_json::json!({"Bernoulli": {"p": 1.5}}),
+        ];
+        for payload in &malformed {
+            assert!(
+                serde_json::from_value::<DistributionKind>(payload.clone()).is_err(),
+                "a malformed distribution must fail the parse: {payload}"
+            );
+        }
+
+        let nested = serde_json::json!({
+            "kind": "time_windows",
+            "windows": [{
+                "day": "Any",
+                "start_minute": 0,
+                "end_minute": 1440,
+                "value": 20.0,
+                "noise": {"Gaussian": {"mean": 0.0, "std_dev": -1.0}},
+            }],
+            "default": null,
+        });
+        let err = serde_json::from_value::<ScheduleSourceConfig>(nested)
+            .expect_err("a nested malformed distribution must fail the parse");
+        assert!(
+            err.to_string().contains("std_dev"),
+            "the error names the offending parameter, got: {err}"
+        );
+    }
+
+    /// Valid distribution kinds survive the `RawDistributionKind` round trip
+    /// unchanged, so the parse-boundary validation is transparent to them.
+    #[test]
+    fn valid_distribution_kinds_round_trip_through_the_parse_boundary() {
+        let valid = [
+            DistributionKind::Gaussian {
+                mean: 1.0,
+                std_dev: 2.0,
+            },
+            DistributionKind::Uniform {
+                low: 0.0,
+                high: 1.0,
+            },
+            DistributionKind::LogNormal {
+                mu: 0.0,
+                sigma: 1.0,
+            },
+            DistributionKind::Exponential { lambda: 2.0 },
+            DistributionKind::Poisson { lambda: 3.0 },
+            DistributionKind::Bernoulli { p: 0.5 },
+        ];
+        for kind in valid {
+            let json = serde_json::to_value(&kind).expect("serializes");
+            let recovered: DistributionKind =
+                serde_json::from_value(json).expect("a valid distribution parses");
+            assert_eq!(recovered, kind);
+        }
+    }
+
+    /// Validation does not consume randomness or otherwise change the
+    /// established sample sequence for any valid distribution.
+    #[test]
+    fn valid_distribution_samples_match_the_established_rng_sequences() {
+        let cases = [
+            (
+                DistributionKind::Gaussian {
+                    mean: 1.0,
+                    std_dev: 2.0,
+                },
+                [
+                    13_830_363_383_800_631_676,
+                    4_611_906_531_153_576_097,
+                    4_605_697_687_202_878_189,
+                ],
+            ),
+            (
+                DistributionKind::Uniform {
+                    low: 0.0,
+                    high: 1.0,
+                },
+                [
+                    4_590_196_796_261_597_008,
+                    4_605_085_707_748_998_170,
+                    4_601_778_449_486_551_768,
+                ],
+            ),
+            (
+                DistributionKind::LogNormal {
+                    mu: 0.0,
+                    sigma: 1.0,
+                },
+                [
+                    4_600_369_412_280_088_479,
+                    4_610_476_611_474_228_361,
+                    4_606_469_822_148_789_765,
+                ],
+            ),
+            (
+                DistributionKind::Exponential { lambda: 2.0 },
+                [
+                    4_586_007_208_749_683_843,
+                    4_599_568_457_048_456_762,
+                    4_593_993_923_387_547_107,
+                ],
+            ),
+            (
+                DistributionKind::Poisson { lambda: 3.0 },
+                [
+                    4_611_686_018_427_387_904,
+                    4_617_315_517_961_601_024,
+                    4_616_189_618_054_758_400,
+                ],
+            ),
+            (
+                DistributionKind::Bernoulli { p: 0.5 },
+                [4_607_182_418_800_017_408, 0, 4_607_182_418_800_017_408],
+            ),
+        ];
+        for (kind, expected) in cases {
+            let mut rng = ChaCha8Rng::from_seed([42_u8; 32]);
+            let actual = [
+                kind.sample(&mut rng).expect("first valid draw").to_bits(),
+                kind.sample(&mut rng).expect("second valid draw").to_bits(),
+                kind.sample(&mut rng).expect("third valid draw").to_bits(),
+            ];
+            assert_eq!(actual, expected, "sequence changed for {kind:?}");
+        }
+    }
+
+    /// A direct-Rust instance carrying invalid parameters fails `sample`
+    /// before any RNG draw, leaving the RNG word position untouched.
+    #[test]
+    fn sample_rejects_invalid_distribution_without_advancing_the_rng() {
+        let mut rng = ChaCha8Rng::from_seed([31_u8; 32]);
+        let before = rng.get_word_pos();
+        let err = DistributionKind::Gaussian {
+            mean: 0.0,
+            std_dev: -1.0,
+        }
+        .sample(&mut rng)
+        .expect_err("negative std_dev must fail");
+        assert!(err.to_string().contains("std_dev"), "got: {err}");
+        assert_eq!(
+            rng.get_word_pos(),
+            before,
+            "an invalid sample must not consume RNG state"
+        );
+    }
+
+    /// A direct-Rust `ScheduleSource::Stochastic` instance built without serde
+    /// fails at its first draw without advancing the RNG or the draw count.
+    #[test]
+    fn stochastic_source_with_invalid_distribution_fails_without_advancing() {
+        let env = default_env();
+        let mut src = stochastic(DistributionKind::Exponential { lambda: 0.0 }, [32_u8; 32]);
+        let (before_pos, before_count) = match &src {
+            ScheduleSource::Stochastic {
+                rng, draw_count, ..
+            } => (rng.get_word_pos(), *draw_count),
+            _ => unreachable!("helper builds a stochastic source"),
+        };
+        let err = src
+            .value_at(&env)
+            .expect_err("a direct-Rust invalid distribution must fail");
+        assert!(err.to_string().contains("lambda"), "got: {err}");
+        match &src {
+            ScheduleSource::Stochastic {
+                rng, draw_count, ..
+            } => {
+                assert_eq!(
+                    rng.get_word_pos(),
+                    before_pos,
+                    "an invalid sample must not consume RNG state"
+                );
+                assert_eq!(*draw_count, before_count, "draw_count must not advance");
+            }
+            _ => unreachable!("helper builds a stochastic source"),
         }
     }
 

@@ -13,6 +13,17 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: configuration deserialization fails closed at the parse boundary.
+  The internally tagged `ScheduleSourceConfig`, `HandlerConfig`, `ConfigPayload`
+  and `SetpointSource` enums now reject an unrecognised key instead of
+  silently dropping it. `DistributionKind` validates its parameters (finite,
+  positive, ordered) when it is parsed and again before each stochastic draw,
+  so a NaN, infinity, non-positive `lambda`, negative `std_dev` or inverted
+  range cannot reach sampling. A malformed `{prefix}_setpoint_source` payload
+  fails HVAC initialisation naming the equipment, key, received value and
+  serde error instead of silently falling back to no schedule; an absent key
+  or an explicit `null` still means no source.
+
 - Added: the optional keyword-only `PV(iam=..., inverter_model=...,
   export_limit_w=..., bifacial=...)` options with the matching read-only
   `PV.iam`, `PV.inverter_model`, `PV.export_limit_w` and `PV.bifacial`

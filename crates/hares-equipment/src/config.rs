@@ -273,7 +273,7 @@ pub trait EquipmentTypedConfig: Serialize + for<'de> Deserialize<'de> + Clone + 
 /// Uses explicit tagging (not #[serde(untagged)]) to avoid ambiguous
 /// deserialization between Raw and Typed variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", deny_unknown_fields)]
 pub enum ConfigPayload {
     #[serde(rename = "raw")]
     Raw { data: HashMap<String, ConfigValue> },
@@ -1169,6 +1169,40 @@ mod tests {
         // Distinct names must stay distinct: normalisation must not
         // collapse different words into the same key.
         assert_ne!(normalize_config_name("level 12"), "level1");
+    }
+
+    /// The internally tagged config payload rejects an unexpected key on each
+    /// struct variant while the valid forms round-trip.
+    #[test]
+    fn config_payload_rejects_unknown_fields_across_variants() {
+        let valid = [
+            serde_json::json!({"kind": "raw", "data": {}}),
+            serde_json::json!({"kind": "typed", "type_name": "X", "version": 1, "data": {}}),
+        ];
+        for payload in &valid {
+            let parsed: ConfigPayload =
+                serde_json::from_value(payload.clone()).expect("valid payload parses");
+            let round = serde_json::to_value(&parsed).expect("serializes");
+            let recovered: ConfigPayload =
+                serde_json::from_value(round).expect("the parsed payload round-trips");
+            assert_eq!(recovered, parsed);
+        }
+
+        let unknown = [
+            serde_json::json!({"kind": "raw", "data": {}, "typo": 1}),
+            serde_json::json!({
+                "kind": "typed",
+                "type_name": "X",
+                "version": 1,
+                "data": {},
+                "typo": 1
+            }),
+        ];
+        for payload in &unknown {
+            let err = serde_json::from_value::<ConfigPayload>(payload.clone())
+                .expect_err("an unknown field must be rejected");
+            assert!(err.to_string().contains("typo"), "got: {err}");
+        }
     }
 
     #[test]
