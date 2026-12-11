@@ -727,11 +727,11 @@ impl EvDriverActor {
         // SOC channel: report the equipment's ground-truth SOC whenever the
         // equipment core is observable. `estimated_soc` is the driver's
         // behavioral belief — reconciled only at observation events
-        // (arrival, departure, day start) — and can sit far from truth across a
-        // multi-hour charging span, which made this channel read as "the car
-        // never charges". When the equipment is not registered the channel
-        // degrades to the estimate (`resolve_equipment_id` has already warned
-        // in that mode).
+        // (arrival, departure, connection change, day start) and can sit far
+        // from truth across a multi-hour charging span, which made this channel
+        // read as "the car never charges". When the equipment is not registered,
+        // the channel degrades to the estimate (`resolve_equipment_id` has
+        // already warned in that mode).
         let observed_soc = self.actual_soc(env);
         self.telemetry
             .set("soc", observed_soc.unwrap_or(self.estimated_soc));
@@ -1041,12 +1041,12 @@ impl EvDriverActor {
 
     /// Reconcile estimated_soc to actual equipment SOC.
     ///
-    /// Called on arrival, before departure and at day-start to align the
-    /// driver's energy-accounting estimate with the equipment BMS's measured
-    /// state of charge. This closes the drift gap that accumulates during
-    /// driving when the driver overestimates discharge and underestimates
-    /// charge, and captures overnight grid charging before the departure
-    /// decision.
+    /// Called on arrival, before departure, on a connection change and at
+    /// day-start to align the driver's energy-accounting estimate with the
+    /// equipment BMS's measured state of charge. This closes the drift gap
+    /// that accumulates during driving when the driver overestimates discharge
+    /// and underestimates charge, and captures overnight grid charging before
+    /// the departure decision.
     fn reconcile_soc(&mut self, env: &EnvironmentState, _event_label: &str) {
         if let Some(actual) = self.actual_soc(env) {
             #[cfg(feature = "observe")]
@@ -1063,6 +1063,32 @@ impl EvDriverActor {
                 );
             }
             self.estimated_soc = actual;
+        }
+    }
+
+    /// Align the home phase with the equipment's latest committed connection
+    /// state. This covers an initially disconnected vehicle as soon as its first
+    /// telemetry snapshot arrives, and a caller changing the connection between
+    /// steps. Transit phases carry their own trip plan and are left untouched.
+    fn reconcile_observed_home_connection(&mut self, env: &EnvironmentState) {
+        if !matches!(
+            self.phase,
+            DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged
+        ) {
+            return;
+        }
+        let observed = env
+            .equipment_telemetry
+            .get(self.target_name())
+            .and_then(|t| t.get(tk::CONNECTION_STATE));
+        let observed_phase = match observed {
+            Some(0.0) => DriverPhase::HomePluggedIn,
+            Some(2.0) => DriverPhase::HomeUnplugged,
+            _ => return,
+        };
+        if self.phase != observed_phase {
+            self.phase = observed_phase;
+            self.reconcile_soc(env, "connection");
         }
     }
 
@@ -1420,9 +1446,9 @@ impl EvDriverActor {
     /// reports the observed battery gap (the same face as the `soc`
     /// channel), so it tracks the shrinking gap during a charging session
     /// instead of freezing at the driver's belief, which only moves on
-    /// driving steps and the arrival/departure/day-start reconciliations.
-    /// Falls back to the belief in the warned unresolved-equipment mode,
-    /// exactly like the `soc` channel.
+    /// driving steps and the arrival, departure, connection, and day-start
+    /// reconciliations. Falls back to the belief in the warned
+    /// unresolved-equipment mode, exactly like the `soc` channel.
     fn telemetry_estimate_context<'a>(
         &self,
         env: &'a EnvironmentState,
@@ -1636,6 +1662,7 @@ impl Actor for EvDriverActor {
         let res_seconds = env.time_res.num_seconds();
         debug_assert!(res_seconds >= 1, "time_res must be >= 1 second");
         self.time_res_minutes = (res_seconds.max(1) as f64) / 60.0;
+        self.reconcile_observed_home_connection(env);
         // A schedule the driver cannot read fails the day roll: the actor
         // records the cause and reports unhealthy, so the step fails at
         // the post-decide health check. No day is invented from defaults;
@@ -1898,7 +1925,7 @@ impl Actor for EvDriverActor {
                             priority: PriorityTier::Schedule,
                         });
                         // Bound the away session at the driver's usual amount:
-                        // "charge out back up to their usual needed amount" — a
+                        // "charge out back up to their usual needed amount" - a
                         // top-up, not a fill-to-BMS-default. The target is
                         // cleared again on the away disconnect, so it never
                         // leaks into the next home session.
@@ -4590,7 +4617,7 @@ mod tests {
 
     #[test]
     fn range_anxiety_override_preempts_strategy_when_time_runs_short() {
-        // A plugged-in Nightly driver at SOC 0.20 — below the 0.2775
+        // A plugged-in Nightly driver at SOC 0.20, below the 0.2775
         // anxiety band (the day's rolled 30 mi trip blended with the
         // buffer) but with a 12 kWh pack that still covers the 9.99 kWh
         // day's trip, so the departure proceeds (cancellation is pinned
@@ -4606,7 +4633,7 @@ mod tests {
 
         // 07:45, 15 minutes before the 08:00 departure and outside the
         // Nightly window: the driver is short of the band and out of time —
-        // needed to the band ≈ 0.80 h × 1.2 ≈ 0.96 h ≫ 15 min — so the
+        // needed to the band ≈ 0.80 h × 1.2 ≈ 0.96 h ≫ 15 min, so the
         // override preempts the strategy's hold with the minimal
         // charge-to-band target.
         let out = plugged_in_step(&mut actor, 7 * 60 + 45);

@@ -36,6 +36,20 @@
 //!   keep driving through sustained sub-freezing weather (all three
 //!   defects together; real vehicles precondition while plugged in, and
 //!   OCHRE — the feature floor — has no cold-charge block at all).
+//!
+//! The assembled cold-weather proofs extend that integrated contract across
+//! the EV driver's charging-state fixes, driven through the same real
+//! `SimulationEngine` entry point on the sub-freezing winter weather fixture:
+//!
+//! - `cold_lowsoc_plug_in_policy_recovers_without_permanent_trip_deadlock`:
+//!   a `PlugInPolicy::LowSoc` vehicle self-heals out of the unplugged-at-home
+//!   deadlock and keeps charging across the horizon.
+//! - `cold_nightly_charging_holds_its_off_peak_window`: Nightly never fires a
+//!   premature peak-window override while the pack sits above the
+//!   energy-domain anxiety band, and the home time-to-charge stays bounded.
+//! - `cold_short_soc_predeparture_reaches_departure_readiness`: a short-SOC
+//!   PreDeparture vehicle charges to its departure target in sub-freezing
+//!   weather without a `1/derate` estimate blow-up.
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -109,6 +123,54 @@ fn write_constant_weather(dir: &std::path::Path, days: usize, temp_c: f64) -> Pa
     }
     std::fs::write(&path, out).expect("write synthetic weather");
     path
+}
+
+/// A 900 s-step frame-output run from 2018-01-01 in the fixture's civil zone
+/// (UTC-10), recording verbosity-5 rows to `csv_path`. The engine and the
+/// real dwelling assembly are the only producers of the observable columns;
+/// the tests never hand-assemble an equipment or actor graph.
+fn sim_config(duration: Duration, csv_path: PathBuf) -> SimulationConfig {
+    SimulationConfig {
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: FixedOffset::west_opt(10 * 3600)
+            .expect("UTC-10 offset is valid")
+            .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
+            .unwrap(),
+        duration,
+        time_res: Duration::seconds(900),
+        reports: vec![hares_input::ReportSpec {
+            name: "frame".to_string(),
+            selection: hares_input::Selection::Verbosity(5),
+            frequency: hares_input::Frequency::default(),
+            destination: hares_input::Destination::Csv {
+                path: csv_path,
+                overwrite: false,
+            },
+        }],
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 1024,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: Default::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    }
+}
+
+/// The sub-freezing winter weather fixture (a TMY3 EPW file). Referred to by
+/// path only: the fixture carries no meaning beyond a sustained cold profile
+/// for the assembled charging proofs.
+fn cold_weather() -> PathBuf {
+    project_root().join("tests/fixtures/resstock/2024.2/weather/G5500710.epw")
 }
 
 /// Builds the reported EV (75 kWh / 11.5 kW Level 2) with the probe's
@@ -371,40 +433,7 @@ fn nightly_strategy_keeps_ev_charged_through_a_sustained_cold_snap() {
         "EV": { "charging_strategy": nightly.to_string() }
     });
 
-    let sim = SimulationConfig {
-        grid: Default::default(),
-        max_memory_rows: None,
-        scenario_seed: None,
-        schedule_diversity: Default::default(),
-        start_time: FixedOffset::west_opt(10 * 3600)
-            .expect("UTC-10 offset is valid")
-            .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
-            .unwrap(),
-        duration: Duration::days(45),
-        time_res: Duration::seconds(900),
-        reports: vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(5),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Csv {
-                path: csv_path.clone(),
-                overwrite: false,
-            },
-        }],
-        diagnostics: false,
-        metrics: false,
-        output_chunk_size: 1024,
-        setpoint_deadband_c: None,
-        master_seed: 0,
-        civil_timezone: None,
-        site_location: hares_input::SiteLocationOverride::default(),
-        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-        health_policy: hares_input::HealthPolicy::default(),
-        first_hour_interpolation: Default::default(),
-        weather_year: hares_input::WeatherYear::default(),
-        warmup: hares_input::Warmup::Disabled,
-        strict_envelope_lut: false,
-    };
+    let sim = sim_config(Duration::days(45), csv_path.clone());
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
         schedule: Some(InputSource::Path(fixture_dir().join("in.schedules.csv"))),
@@ -428,6 +457,341 @@ fn nightly_strategy_keeps_ev_charged_through_a_sustained_cold_snap() {
         "no trip should be cancelled: a plugged-in EV must not sit uncharged \
          until the pack cannot cover a 30-mile trip; drive_cancelled peaked \
          at {cancelled_max}"
+    );
+}
+
+/// The observable outcomes of a cold-weather EV run, read from the frame CSV
+/// of a real `SimulationEngine` run.
+struct ColdEvRun {
+    /// Days on which the pack's stored energy actually rose.
+    charge_days: usize,
+    /// Peak of the driver's cumulative `drive_cancelled` counter.
+    cancelled_peak: f64,
+    /// Steps inside the peak window (06:00-22:00) with rising stored charge.
+    peak_charge_steps: usize,
+    /// Steps the driver flagged `range_anxiety_active`.
+    anxiety_steps: usize,
+    /// The largest `needed_charge_hours` estimate reported while home plugged
+    /// in on a step whose previous step was also home plugged in. The first
+    /// step of a home session is excluded because the estimate is folded
+    /// before the phase arm runs, so it still reflects the transit phase (no
+    /// home charging capability). A `1/derate` estimate blows this far past a
+    /// day; the supply-aware preconditioning estimate keeps it under one.
+    max_home_needed_charge_hours: f64,
+    /// Connected home steps contributing to the estimate bound.
+    home_estimate_steps: usize,
+    /// The lowest observed SOC at the 08:00 departure step of a driving day.
+    min_departure_soc: f64,
+    /// Number of driving days (departure step observed in the Driving phase).
+    driving_days: usize,
+}
+
+/// Column index of `name` in the frame CSV header.
+fn column(header: &[&str], name: &str) -> usize {
+    header.iter().position(|c| *c == name).unwrap_or_else(|| {
+        panic!("the frame CSV is missing the '{name}' column; header: {header:?}")
+    })
+}
+
+/// Run the reported fixture home with the EV injected as raw HPXML, the given
+/// `overrides` applied, and the sub-freezing winter weather fixture, through
+/// the real `SimulationEngine`, then summarize the observable outcomes from
+/// the frame CSV.
+fn cold_ev_run(days: i64, overrides: serde_json::Value) -> ColdEvRun {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let src = std::fs::read_to_string(fixture_dir().join("home.xml")).expect("fixture home.xml");
+    let hpxml_path = tmp.path().join("bldg0000007_ev.xml");
+    std::fs::write(&hpxml_path, inject_ev(&src)).expect("write injected HPXML");
+    let csv_path = tmp.path().join("ev_cold.csv");
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(hpxml_path),
+        schedule: Some(InputSource::Path(fixture_dir().join("in.schedules.csv"))),
+        weather: WeatherInput::Path(cold_weather()),
+        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            sim_config(Duration::days(days), csv_path.clone()),
+            Some(overrides),
+            100,
+            None,
+        ),
+    };
+    SimulationEngine::new()
+        .run(config)
+        .expect("engine.run should succeed");
+
+    let (charge_days, cancelled_peak) = ev_charge_days_and_peak_cancelled(&csv_path, STEPS_PER_DAY);
+    let contents = std::fs::read_to_string(&csv_path).expect("read output CSV");
+    let mut lines = contents.lines();
+    let header: Vec<&str> = lines.next().expect("frame CSV header").split(',').collect();
+    let idx_soc = column(&header, "EV SOC (-)");
+    let idx_phase = column(&header, "actor:EvDriver:EV:phase");
+    let idx_anxiety = column(&header, "actor:EvDriver:EV:range_anxiety_active");
+    let idx_needed = column(&header, "actor:EvDriver:EV:needed_charge_hours");
+
+    // Nightly's configured off-peak window is 22:00-06:00, so the peak window
+    // is [06:00, 22:00). The departure is the actor's 08:00 default; a 900 s
+    // row is 15 minutes, so the departure lands on minute 480 of the day.
+    const PEAK_START_HOUR: f64 = 6.0;
+    const PEAK_END_HOUR: f64 = 22.0;
+    const DEPARTURE_MINUTE_OF_DAY: usize = 480;
+    const SOC_RISE_EPSILON: f64 = 1e-6;
+
+    let mut run = ColdEvRun {
+        charge_days,
+        cancelled_peak,
+        peak_charge_steps: 0,
+        anxiety_steps: 0,
+        max_home_needed_charge_hours: 0.0,
+        home_estimate_steps: 0,
+        min_departure_soc: f64::INFINITY,
+        driving_days: 0,
+    };
+    let mut prev_phase: Option<f64> = None;
+    let mut prev_soc: Option<f64> = None;
+    for (row, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(',').collect();
+        let soc: f64 = fields[idx_soc].trim().parse().expect("EV SOC parses");
+        let phase: f64 = fields[idx_phase].trim().parse().expect("phase parses");
+        let anxiety: f64 = fields[idx_anxiety]
+            .trim()
+            .parse()
+            .expect("range-anxiety telemetry parses");
+        let needed: f64 = fields[idx_needed]
+            .trim()
+            .parse()
+            .expect("needed-charge-hours telemetry parses");
+        assert!(
+            soc.is_finite() && phase.is_finite() && anxiety.is_finite(),
+            "SOC, phase, and anxiety telemetry must be finite at row {row}"
+        );
+        let minute_of_day = (row % STEPS_PER_DAY) * 15;
+        let hour = minute_of_day as f64 / 60.0;
+
+        if anxiety > 0.5 {
+            run.anxiety_steps += 1;
+        }
+        if (PEAK_START_HOUR..PEAK_END_HOUR).contains(&hour)
+            && phase == 0.0
+            && prev_soc.is_some_and(|previous| soc - previous > SOC_RISE_EPSILON)
+        {
+            run.peak_charge_steps += 1;
+        }
+        if phase == 0.0 && prev_phase == Some(0.0) {
+            assert!(
+                needed.is_finite(),
+                "the connected home estimate must have a finite telemetry encoding; row {row} \
+                 has {needed}"
+            );
+            run.max_home_needed_charge_hours = run.max_home_needed_charge_hours.max(needed);
+            run.home_estimate_steps += 1;
+        }
+        if minute_of_day == DEPARTURE_MINUTE_OF_DAY && phase == 1.0 {
+            run.driving_days += 1;
+            run.min_departure_soc = run.min_departure_soc.min(soc);
+        }
+        prev_phase = Some(phase);
+        prev_soc = Some(soc);
+    }
+    run
+}
+
+/// The reported cold-weather recovery: a `PlugInPolicy::LowSoc` vehicle must
+/// not deadlock unplugged at home. When the pack falls below the policy
+/// threshold the driver reconnects, charges, and drives again, so the run
+/// keeps charging across the horizon and does not cancel trips on every
+/// driving day. Two assembled strategy/policy pairings cover the case: a
+/// Nightly strategy and a LowSoc(0.30 -> 0.80) strategy, both under a
+/// LowSoc(0.30) plug-in policy. Pre-fix the driver never emitted `EvPlugIn` on
+/// arrival, the pack drained, and nearly every subsequent trip cancelled.
+#[test]
+fn cold_lowsoc_plug_in_policy_recovers_without_permanent_trip_deadlock() {
+    let low_soc_policy = serde_json::json!({"LowSoc": {"threshold": 0.30}}).to_string();
+    let scenarios = [
+        (
+            "Nightly",
+            serde_json::json!({"Nightly": {
+                "off_peak_start_hour": 22.0,
+                "off_peak_end_hour": 6.0,
+                "target_soc": 0.90,
+            }})
+            .to_string(),
+            20usize,
+        ),
+        (
+            "LowSoc(0.30 -> 0.80)",
+            serde_json::json!({"LowSoc": {"threshold": 0.30, "target_soc": 0.80}}).to_string(),
+            12usize,
+        ),
+    ];
+    for (strategy, charging_strategy, min_charge_days) in scenarios {
+        let overrides = serde_json::json!({
+            "EV": {
+                "charging_strategy": charging_strategy,
+                "plug_in_policy": low_soc_policy.clone(),
+            }
+        });
+        let run = cold_ev_run(45, overrides);
+        assert!(
+            run.charge_days >= min_charge_days,
+            "{strategy} + LowSoc(0.30) plug-in: the driver must self-heal into \
+             the charger and keep charging across the 45-day cold horizon, got \
+             {} charge-days",
+            run.charge_days
+        );
+        assert!(
+            run.cancelled_peak <= 3.0,
+            "{strategy} + LowSoc(0.30) plug-in: the vehicle must not deadlock \
+             with every trip cancelled; drive_cancelled peaked at {}",
+            run.cancelled_peak
+        );
+    }
+}
+
+/// A vehicle configured to start disconnected at low SOC must reconnect before
+/// its first departure. The initial equipment state is a real configuration
+/// boundary, not an arrival transition: if the driver assumes it starts plugged
+/// in, its charge targets never connect the vehicle and every trip can cancel.
+#[test]
+fn initially_disconnected_low_soc_ev_recovers_before_first_departure() {
+    let overrides = serde_json::json!({
+        "EV": {
+            "charging_strategy": serde_json::json!({"Immediate": {"target_soc": 0.80}})
+                .to_string(),
+            "plug_in_policy": serde_json::json!({"LowSoc": {"threshold": 0.30}}).to_string(),
+            "initial_connection_state": "Disconnected",
+            "initial_soc": 0.10,
+        }
+    });
+
+    let run = cold_ev_run(2, overrides);
+
+    assert!(
+        run.charge_days >= 1,
+        "the initially disconnected vehicle must reconnect and store charge before \
+         driving; got {} charge-days",
+        run.charge_days
+    );
+    assert_eq!(
+        run.cancelled_peak, 0.0,
+        "initial disconnection must not become a permanent trip-cancellation deadlock; \
+         drive_cancelled peaked at {}",
+        run.cancelled_peak
+    );
+}
+
+/// Cold Nightly charging holds its off-peak window. Nightly(22:00-06:00)
+/// charges only inside its window, so any SOC rise at home during the peak
+/// window (06:00-22:00) is a premature range-anxiety or deadline override.
+/// Heater-only power is deliberately not counted as charging. With the
+/// energy-domain anxiety band the driver never flags anxiety at the healthy
+/// SOC the nightly top-up maintains, and the supply-aware preconditioning
+/// estimate keeps the home time-to-charge bounded, so the override never fires
+/// early. Pre-fix the squared temperature multiplier inflated the band and the
+/// `1/derate` estimate blew past a day, both firing peak overrides.
+#[test]
+fn cold_nightly_charging_holds_its_off_peak_window() {
+    let overrides = serde_json::json!({
+        "EV": {"charging_strategy": serde_json::json!({"Nightly": {
+            "off_peak_start_hour": 22.0,
+            "off_peak_end_hour": 6.0,
+            "target_soc": 0.90,
+        }}).to_string()}
+    });
+    let run = cold_ev_run(45, overrides);
+    assert!(
+        run.charge_days >= 30,
+        "Nightly in sub-freezing weather must still top the pack up on most \
+         days; got {} charge-days",
+        run.charge_days
+    );
+    assert_eq!(
+        run.cancelled_peak, 0.0,
+        "a nightly-topped pack must never cancel a trip; drive_cancelled \
+         peaked at {}",
+        run.cancelled_peak
+    );
+    assert_eq!(
+        run.anxiety_steps, 0,
+        "the nightly top-up keeps SOC above the energy-domain anxiety band, so \
+         range_anxiety_active must never fire; fired on {} steps",
+        run.anxiety_steps
+    );
+    assert_eq!(
+        run.peak_charge_steps, 0,
+        "Nightly must not charge during its peak window (06:00-22:00); found \
+         {} charging steps, a premature override",
+        run.peak_charge_steps
+    );
+    assert!(
+        run.home_estimate_steps > 0,
+        "the estimate bound must observe connected home steps"
+    );
+    assert!(
+        run.max_home_needed_charge_hours <= 24.0,
+        "the supply-aware preconditioning estimate must bound the home \
+         time-to-charge under a day; peaked at {} h, the 1/derate blow-up",
+        run.max_home_needed_charge_hours
+    );
+}
+
+/// A genuinely short-SOC `PreDeparture` vehicle in sub-freezing weather must
+/// schedule enough preheating and charging to reach its departure target. The
+/// run starts at 10% SOC with a 0.80 departure target and drives the real
+/// `Ev` -> `ActorSeed::Ev` -> `EvDriverActor` composition through
+/// `SimulationEngine`; every driving day must leave the driveway at or above
+/// the target, no trip may cancel, and the home time-to-charge estimate must
+/// stay bounded (the supply-aware preconditioning estimate, not `1/derate`).
+#[test]
+fn cold_short_soc_predeparture_reaches_departure_readiness() {
+    let overrides = serde_json::json!({
+        "EV": {
+            "charging_strategy": serde_json::json!({"PreDeparture": {
+                "target_soc": 0.80,
+                "departure_schedule": [
+                    {"day_filter": "Any", "departure_minute": 480, "target_soc": 0.80}
+                ],
+            }})
+            .to_string(),
+            "initial_soc": 0.10,
+        }
+    });
+    let run = cold_ev_run(45, overrides);
+    assert!(
+        run.driving_days >= 20,
+        "the fixture schedule must produce a substantial set of driving days \
+         for the readiness contract to bite; got {}",
+        run.driving_days
+    );
+    assert!(
+        run.min_departure_soc >= 0.78,
+        "every driving day must leave at or above the 0.80 departure target; \
+         the lowest departure SOC was {}",
+        run.min_departure_soc
+    );
+    assert_eq!(
+        run.cancelled_peak, 0.0,
+        "a vehicle that charges to its departure target must never cancel a \
+         trip; drive_cancelled peaked at {}",
+        run.cancelled_peak
+    );
+    assert!(
+        run.charge_days >= 40,
+        "the vehicle must charge on nearly every day of the cold horizon; got \
+         {} charge-days",
+        run.charge_days
+    );
+    assert!(
+        run.home_estimate_steps > 0,
+        "the estimate bound must observe connected home steps"
+    );
+    assert!(
+        run.max_home_needed_charge_hours <= 24.0,
+        "the supply-aware preconditioning estimate must bound the home \
+         time-to-charge under a day; peaked at {} h, the 1/derate blow-up",
+        run.max_home_needed_charge_hours
     );
 }
 
@@ -458,40 +822,7 @@ fn override_keyed_by_unknown_equipment_name_errors_loudly() {
         "ReproEV1": { "charging_strategy": nightly.to_string() }
     });
 
-    let sim = SimulationConfig {
-        grid: Default::default(),
-        max_memory_rows: None,
-        scenario_seed: None,
-        schedule_diversity: Default::default(),
-        start_time: FixedOffset::west_opt(10 * 3600)
-            .expect("UTC-10 offset is valid")
-            .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
-            .unwrap(),
-        duration: Duration::days(2),
-        time_res: Duration::seconds(900),
-        reports: vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(5),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Csv {
-                path: tmp.path().join("ev_regr_diag.csv"),
-                overwrite: false,
-            },
-        }],
-        diagnostics: false,
-        metrics: false,
-        output_chunk_size: 1024,
-        setpoint_deadband_c: None,
-        master_seed: 0,
-        civil_timezone: None,
-        site_location: hares_input::SiteLocationOverride::default(),
-        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-        health_policy: hares_input::HealthPolicy::default(),
-        first_hour_interpolation: Default::default(),
-        weather_year: hares_input::WeatherYear::default(),
-        warmup: hares_input::Warmup::Disabled,
-        strict_envelope_lut: false,
-    };
+    let sim = sim_config(Duration::days(2), tmp.path().join("ev_regr_diag.csv"));
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
         schedule: Some(InputSource::Path(fixture_dir().join("in.schedules.csv"))),
@@ -598,40 +929,7 @@ fn override_keyed_by_spec_handled_outside_registry_errors_loudly() {
         "Occupancy": { "number_of_occupants": 3 }
     });
 
-    let sim = SimulationConfig {
-        grid: Default::default(),
-        max_memory_rows: None,
-        scenario_seed: None,
-        schedule_diversity: Default::default(),
-        start_time: FixedOffset::west_opt(10 * 3600)
-            .expect("UTC-10 offset is valid")
-            .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
-            .unwrap(),
-        duration: Duration::days(2),
-        time_res: Duration::seconds(900),
-        reports: vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(5),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Csv {
-                path: tmp.path().join("ev_regr_diag.csv"),
-                overwrite: false,
-            },
-        }],
-        diagnostics: false,
-        metrics: false,
-        output_chunk_size: 1024,
-        setpoint_deadband_c: None,
-        master_seed: 0,
-        civil_timezone: None,
-        site_location: hares_input::SiteLocationOverride::default(),
-        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-        health_policy: hares_input::HealthPolicy::default(),
-        first_hour_interpolation: Default::default(),
-        weather_year: hares_input::WeatherYear::default(),
-        warmup: hares_input::Warmup::Disabled,
-        strict_envelope_lut: false,
-    };
+    let sim = sim_config(Duration::days(2), tmp.path().join("ev_regr_diag.csv"));
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
         schedule: Some(InputSource::Path(fixture_dir().join("in.schedules.csv"))),
@@ -675,40 +973,7 @@ fn non_object_overrides_payload_fails_the_build_loudly() {
     let hpxml_path = tmp.path().join("bldg0000007_ev.xml");
     std::fs::write(&hpxml_path, inject_ev(&src)).expect("write injected HPXML");
 
-    let sim = SimulationConfig {
-        grid: Default::default(),
-        max_memory_rows: None,
-        scenario_seed: None,
-        schedule_diversity: Default::default(),
-        start_time: FixedOffset::west_opt(10 * 3600)
-            .expect("UTC-10 offset is valid")
-            .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
-            .unwrap(),
-        duration: Duration::days(2),
-        time_res: Duration::seconds(900),
-        reports: vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(5),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Csv {
-                path: tmp.path().join("ev_regr_diag.csv"),
-                overwrite: false,
-            },
-        }],
-        diagnostics: false,
-        metrics: false,
-        output_chunk_size: 1024,
-        setpoint_deadband_c: None,
-        master_seed: 0,
-        civil_timezone: None,
-        site_location: hares_input::SiteLocationOverride::default(),
-        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-        health_policy: hares_input::HealthPolicy::default(),
-        first_hour_interpolation: Default::default(),
-        weather_year: hares_input::WeatherYear::default(),
-        warmup: hares_input::Warmup::Disabled,
-        strict_envelope_lut: false,
-    };
+    let sim = sim_config(Duration::days(2), tmp.path().join("ev_regr_diag.csv"));
     let base = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path.clone()),
         schedule: Some(InputSource::Path(fixture_dir().join("in.schedules.csv"))),
