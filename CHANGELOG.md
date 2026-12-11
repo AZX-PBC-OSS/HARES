@@ -26,6 +26,13 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   [docs/equipment/ev.md](docs/equipment/ev.md) and
   [docs/python.md](docs/python.md).
 
+- Changed: checkpoint restore now fails closed when the checkpoint's actor
+  roster does not match the target dwelling's registered actors in either
+  direction (for example, restoring an `Auto`-EV checkpoint with a saved
+  `EvDriver:<name>` state onto a `Manual`-EV dwelling), instead of silently
+  dropping extra checkpointed actor states. Valid checkpoints with matching
+  rosters remain wire-compatible without a schema bump.
+
 - Added: class-level ZIP overrides on `ParsedDefaults`. Python exposes
   `ParsedDefaults(base, files=None, zip_class_overrides=None)`,
   `ParsedDefaults.with_zip_overrides(overrides)` and

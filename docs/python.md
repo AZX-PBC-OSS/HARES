@@ -268,8 +268,9 @@ dwelling, so the vehicle-use simulation owns its charging. `Manual` leaves
 the EV actorless: `Dwelling.add_ev(ev)` registers no driver, and every
 `ControlSignal` the EV accepts (`PowerSetpoint`, `SOCTarget`, `EvPlugIn`,
 `EvDrive`, `EvAwayCharge`) is yours to write. Use
-`Dwelling.add_ev_with_driver(vehicle_id, archetype_id, seed)` to attach the
-built-in driver explicitly, or `Dwelling.add_actor_by_name` to pair a
+`Dwelling.add_ev_with_driver(vehicle_id, archetype_id, seed)` to attach an
+archetype driver explicitly (replacing the default built-in driver), or
+`Dwelling.add_actor_by_name` to pair a
 `Manual` EV with your own actor. The ownership contract, the idle
 `ControlSignal.power_setpoint(active_power_w=0.0)` behavior and the
 `EvPlugIn` / `EvDrive` / `EvAwayCharge` controls are described in

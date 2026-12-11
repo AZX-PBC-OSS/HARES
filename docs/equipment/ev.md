@@ -233,8 +233,10 @@ driver's scheduled departure and arrival events.
 
 `driver_mode` is config-backed (`EvConfig::driver_mode`, the Python
 `EV(driver_mode=...)` keyword and `EV.driver_mode` property, and the
-`"driver_mode"` HPXML override), so it survives assembly, checkpoint restore
-and roster rebuilds. An omitted or `None` value resolves to `Auto`. A
+`"driver_mode"` HPXML override), so the target configuration supplies the mode
+across assembly, same-config checkpoint restore, and roster rebuilds (restoring
+a checkpoint whose actor roster does not match the target dwelling fails
+closed). An omitted or `None` value resolves to `Auto`. A
 `Manual` EV that also states an explicit `charging_strategy` or
 `plug_in_policy` still parses and validates those fields (malformed input
 fails closed) and emits one warning: without a built-in driver the fields are
