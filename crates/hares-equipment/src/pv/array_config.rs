@@ -73,7 +73,7 @@ pub enum ModuleType {
 
 impl ModuleType {
     /// Strict parse: an unrecognised module type is a configuration error,
-    /// not `Standard` — the type selects the temperature coefficient of
+    /// not `Standard`: the type selects the temperature coefficient of
     /// power, so a typo would silently skew every PV output.
     pub(crate) fn from_str(s: &str) -> Result<Self, HaresError> {
         match crate::config::normalize_config_name(s).as_str() {
@@ -121,9 +121,9 @@ pub struct PvArray {
     /// stays in `tilt_deg`/`azimuth_deg`/`surface_id`; this is the second
     /// surface `PV::pv_orientations` publishes.
     pub rear_surface_id: Option<u32>,
-    /// The shading resolved at the rear orientation, used only by the
-    /// `OppositeSurface` rear harvest. The default (unshaded) model when the
-    /// array registers no rear surface.
+    /// The shading resolved at the rear orientation, used by active bifacial
+    /// rear-irradiance models (`OppositeSurface` and `GroundViewFactor`). The
+    /// default (unshaded) model when the array is monofacial.
     pub rear_shading: ResolvedShading,
 }
 

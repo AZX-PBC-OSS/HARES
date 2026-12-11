@@ -193,22 +193,47 @@ fn resolve_orientation(
     })
 }
 
+/// The opposite-facing rear plane angles `(tilt_deg, azimuth_deg)` for a
+/// front plane: `(180 - front_tilt_deg, (front_azimuth_deg + 180) mod 360)`.
+#[must_use]
+pub(crate) fn opposite_plane_deg(front_tilt_deg: f64, front_azimuth_deg: f64) -> (f64, f64) {
+    (
+        180.0 - front_tilt_deg,
+        normalize_azimuth(front_azimuth_deg + 180.0),
+    )
+}
+
+/// The opposite-facing rear tilt `[rad]` for a front plane tilt `[rad]`,
+/// matching [`opposite_plane_deg`].
+#[must_use]
+pub(crate) fn opposite_tilt_rad(front_tilt_rad: f64) -> f64 {
+    std::f64::consts::PI - front_tilt_rad
+}
+
+/// The opposite-facing rear [`PvOrientation`] (including its quantized
+/// surface ID) for a front orientation.
+pub(crate) fn opposite_orientation(
+    front: PvOrientation,
+    resolution_deg: f64,
+) -> crate::Result<PvOrientation> {
+    let (tilt_deg, azimuth_deg) = opposite_plane_deg(front.tilt_deg, front.azimuth_deg);
+    Ok(PvOrientation {
+        tilt_deg,
+        azimuth_deg,
+        surface_id: surface_id_for_orientation(tilt_deg, azimuth_deg, resolution_deg)?,
+    })
+}
+
 /// The opposite-facing rear orientation for a front orientation, when the
 /// array resolves to [`PvBifacialConfig::OppositeSurface`].
 fn rear_orientation(
-    front: &PvOrientation,
+    front: PvOrientation,
     bifacial: Option<&PvBifacialConfig>,
     resolution_deg: f64,
 ) -> crate::Result<Option<PvOrientation>> {
     match bifacial {
         Some(PvBifacialConfig::OppositeSurface { .. }) => {
-            let tilt_deg = 180.0 - front.tilt_deg;
-            let azimuth_deg = normalize_azimuth(front.azimuth_deg + 180.0);
-            Ok(Some(PvOrientation {
-                tilt_deg,
-                azimuth_deg,
-                surface_id: surface_id_for_orientation(tilt_deg, azimuth_deg, resolution_deg)?,
-            }))
+            Ok(Some(opposite_orientation(front, resolution_deg)?))
         }
         _ => Ok(None),
     }
@@ -323,7 +348,7 @@ impl PvConfig {
                     )?;
                     let rear = self.array_bifacial(Some(spec));
                     orientations.push(front);
-                    if let Some(rear) = rear_orientation(&front, rear, resolution_deg)? {
+                    if let Some(rear) = rear_orientation(front, rear, resolution_deg)? {
                         orientations.push(rear);
                     }
                 }
@@ -338,7 +363,7 @@ impl PvConfig {
                 )?;
                 let rear = self.array_bifacial(None);
                 orientations.push(front);
-                if let Some(rear) = rear_orientation(&front, rear, resolution_deg)? {
+                if let Some(rear) = rear_orientation(front, rear, resolution_deg)? {
                     orientations.push(rear);
                 }
             }
@@ -346,10 +371,35 @@ impl PvConfig {
         Ok(orientations)
     }
 
+    /// The shading model an array resolves to: its own block when present
+    /// (an explicit `model: "none"` opts out), otherwise the system-level
+    /// fallback.
+    pub(crate) fn array_shading<'a>(
+        &'a self,
+        spec: Option<&'a PvArraySpec>,
+    ) -> Option<&'a PvShadingConfig> {
+        spec.and_then(|spec| spec.shading.as_ref())
+            .or(self.shading.as_ref())
+    }
+
+    /// The incidence-angle modifier an array resolves to: its own block when
+    /// present (an explicit `model: "none"` opts out), otherwise the
+    /// system-level fallback.
+    pub(crate) fn array_iam<'a>(
+        &'a self,
+        spec: Option<&'a PvArraySpec>,
+    ) -> Option<&'a PvIamConfig> {
+        spec.and_then(|spec| spec.iam.as_ref())
+            .or(self.iam.as_ref())
+    }
+
     /// The bifacial model an array resolves to: its own block when present
     /// (an explicit `model: "none"` opts out), otherwise the system-level
     /// fallback.
-    fn array_bifacial<'a>(&'a self, spec: Option<&'a PvArraySpec>) -> Option<&'a PvBifacialConfig> {
+    pub(crate) fn array_bifacial<'a>(
+        &'a self,
+        spec: Option<&'a PvArraySpec>,
+    ) -> Option<&'a PvBifacialConfig> {
         spec.and_then(|spec| spec.bifacial.as_ref())
             .or(self.bifacial.as_ref())
     }
@@ -425,14 +475,12 @@ impl PvConfig {
             for (i, spec) in arrays.iter().enumerate() {
                 spec.validate()
                     .map_err(|e| HaresError::Equipment(format!("PV array[{i}]: {e}")))?;
-                let effective_iam = spec.iam.as_ref().or(self.iam.as_ref());
-                let effective_bifacial = spec.bifacial.as_ref().or(self.bifacial.as_ref());
                 validate_array_optics(
                     &format!("PV array[{i}]"),
                     spec.sam_lut_path.as_deref(),
                     spec.array_type.as_deref(),
-                    effective_iam,
-                    effective_bifacial,
+                    self.array_iam(Some(spec)),
+                    self.array_bifacial(Some(spec)),
                 )?;
             }
             let sum: f64 = arrays.iter().map(|a| a.capacity_w).sum();
@@ -471,8 +519,8 @@ impl PvConfig {
                 "PV array",
                 self.sam_lut_path.as_deref(),
                 self.array_type.as_deref(),
-                self.iam.as_ref(),
-                self.bifacial.as_ref(),
+                self.array_iam(None),
+                self.array_bifacial(None),
             )?;
             self.capacity_w
         };
@@ -1424,5 +1472,35 @@ mod tests {
         .unwrap();
         let recovered: PvConfig = ec.typed().unwrap();
         assert_eq!(recovered, cfg);
+    }
+
+    #[test]
+    fn opposite_plane_helpers_agree_across_degrees_radians_and_surface_id() {
+        for (tilt_deg, azimuth_deg, expected_tilt, expected_az) in [
+            (0.0, 0.0, 180.0, 180.0),
+            (30.0, 180.0, 150.0, 0.0),
+            (45.0, 270.0, 135.0, 90.0),
+            (90.0, 350.0, 90.0, 170.0),
+        ] {
+            let front = PvOrientation {
+                tilt_deg,
+                azimuth_deg,
+                surface_id: surface_id_for_orientation(tilt_deg, azimuth_deg, 1.0).unwrap(),
+            };
+            let (rear_tilt_deg, rear_az_deg) = opposite_plane_deg(tilt_deg, azimuth_deg);
+            assert_eq!(rear_tilt_deg, expected_tilt);
+            assert_eq!(rear_az_deg, expected_az);
+            let rear = opposite_orientation(front, 1.0).unwrap();
+            assert_eq!(rear.tilt_deg, expected_tilt);
+            assert_eq!(rear.azimuth_deg, expected_az);
+            assert_eq!(
+                rear.surface_id,
+                surface_id_for_orientation(expected_tilt, expected_az, 1.0).unwrap()
+            );
+            assert!(
+                (opposite_tilt_rad(tilt_deg.to_radians()) - rear_tilt_deg.to_radians()).abs()
+                    < 1e-12
+            );
+        }
     }
 }

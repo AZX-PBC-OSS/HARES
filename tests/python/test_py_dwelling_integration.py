@@ -753,7 +753,9 @@ class TestPvActiveOptics:
         dw = _init_dwelling(duration_s=3600, time_res_s=3600)
         envelope = set(dw.surface_ids())
         dw.add_pv(PV("PV Mono", capacity_w=5000, tilt=30.0, azimuth=180.0))
-        front = next(iter(set(dw.surface_ids()) - envelope))
+        front_ids = [sid for sid in dw.surface_ids() if sid not in envelope]
+        assert len(front_ids) == 1, f"expected one front surface, got {front_ids}"
+        front = front_ids[0]
         dw.add_pv(
             PV(
                 "PV Bifacial",
@@ -763,7 +765,10 @@ class TestPvActiveOptics:
                 bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
             )
         )
-        rear = next(iter(set(dw.surface_ids()) - envelope - {front}))
+        rear_ids = [sid for sid in dw.surface_ids() if sid not in envelope and sid != front]
+        assert len(rear_ids) == 1, f"expected one rear surface, got {rear_ids}"
+        rear = rear_ids[0]
+        assert rear != front
 
         dw.set_solar_override(
             self._override(
@@ -798,7 +803,9 @@ class TestPvActiveOptics:
                 iam={"model": "martin_ruiz"},
             )
         )
-        front = next(iter(set(dw.surface_ids()) - envelope))
+        front_ids = [sid for sid in dw.surface_ids() if sid not in envelope]
+        assert len(front_ids) == 1, f"expected one front surface, got {front_ids}"
+        front = front_ids[0]
         dw.set_solar_override(self._override(dw, {front: (800.0, 100.0, 20.0, 1.0)}))
         dw.step()
 
@@ -859,7 +866,9 @@ class TestPvActiveOptics:
                 },
             )
         )
-        front = next(iter(set(dw.surface_ids()) - envelope))
+        front_ids = [sid for sid in dw.surface_ids() if sid not in envelope]
+        assert len(front_ids) == 1, f"expected one front surface, got {front_ids}"
+        front = front_ids[0]
         dw.set_solar_override(self._override(dw, {front: (1000.0, 0.0, 0.0, 0.0)}))
         dw.step()
 
@@ -891,7 +900,9 @@ class TestPvActiveOptics:
                 export_limit_w=1000.0,
             )
         )
-        front = next(iter(set(dw.surface_ids()) - envelope))
+        front_ids = [sid for sid in dw.surface_ids() if sid not in envelope]
+        assert len(front_ids) == 1, f"expected one front surface, got {front_ids}"
+        front = front_ids[0]
         dw.set_solar_override(self._override(dw, {front: (1000.0, 0.0, 0.0, 0.0)}))
         dw.step()
 

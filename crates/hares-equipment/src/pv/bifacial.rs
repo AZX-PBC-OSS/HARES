@@ -132,7 +132,7 @@ impl PvBifacialConfig {
             } => Ok(ResolvedBifacial::OppositeSurface(OppositeSurfaceModel {
                 bifaciality_factor: *bifaciality_factor,
                 rear_obstruction_factor: *rear_obstruction_factor,
-                rear_tilt_rad: std::f64::consts::PI - front_tilt_rad,
+                rear_tilt_rad: super::config::opposite_tilt_rad(front_tilt_rad),
             })),
             Self::GroundViewFactor {
                 bifaciality_factor,
@@ -273,7 +273,7 @@ impl GroundViewFactorGeometry {
         let cos_beta = front_tilt_rad.cos();
         let sin_beta = front_tilt_rad.sin();
         let sky_view_factor = (1.0 - cos_beta) / 2.0;
-        let rear_tilt_rad = std::f64::consts::PI - front_tilt_rad;
+        let rear_tilt_rad = super::config::opposite_tilt_rad(front_tilt_rad);
         let total_ground_view_factor = (1.0 + cos_beta) / 2.0;
         // The rear faces the ground while the module tilts up to vertical.
         // Beyond vertical the rear turns skyward and no longer sees the ground
@@ -322,8 +322,8 @@ impl GroundViewFactorGeometry {
     }
 }
 
-/// The horizontal irradiance and sun geometry a `GroundViewFactor` model
-/// evaluates against.
+/// The horizontal irradiance, sun geometry and rear shading a
+/// `GroundViewFactor` model evaluates against.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroundViewFactorInputs {
     /// The front surface's beam incidence angle `[rad]`.
@@ -333,12 +333,14 @@ pub struct GroundViewFactorInputs {
     pub dhi_w_m2: f64,
     /// The environment's ground albedo; overridden by `ground_albedo`.
     pub albedo: f64,
+    /// The rear shading resolved at the rear orientation.
+    pub shading: ShadingFactors,
 }
 
 impl GroundViewFactorModel {
-    /// The effective rear plane-of-array irradiance [W/m2] after rear
-    /// incidence-angle modifier and rear obstruction, before the bifaciality
-    /// factor.
+    /// The effective rear plane-of-array irradiance [W/m2] after rear shading,
+    /// rear incidence-angle modifier and rear obstruction, before the
+    /// bifaciality factor.
     #[must_use]
     pub fn rear_irradiance(
         &self,
@@ -348,14 +350,20 @@ impl GroundViewFactorModel {
         let rear_tilt = self.geometry.rear_tilt_rad;
         let albedo = self.ground_albedo.unwrap_or(inputs.albedo).clamp(0.0, 1.0);
 
-        // Sky diffuse the rear sees, reduced by the rear IAM.
-        let sky = inputs.dhi_w_m2 * self.geometry.sky_view_factor * iam.diffuse(rear_tilt);
+        // Sky diffuse the rear sees, reduced by rear shading and the rear IAM.
+        let sky = inputs.dhi_w_m2
+            * self.geometry.sky_view_factor
+            * inputs.shading.diffuse
+            * iam.diffuse(rear_tilt);
 
         // Direct beam reaches the rear only when the sun is behind the front
         // plane; the rear incidence angle is the supplement of the front one.
         let cos_rear_aoi = -inputs.front_aoi_rad.cos();
         let beam = if cos_rear_aoi > 0.0 {
-            inputs.dni_w_m2 * cos_rear_aoi * iam.beam(std::f64::consts::PI - inputs.front_aoi_rad)
+            inputs.dni_w_m2
+                * cos_rear_aoi
+                * inputs.shading.beam
+                * iam.beam(std::f64::consts::PI - inputs.front_aoi_rad)
         } else {
             0.0
         };
@@ -363,12 +371,13 @@ impl GroundViewFactorModel {
         // Ground reflection: the unshaded ground beyond the row reflects the
         // global horizontal irradiance; the shaded ground under the row
         // reflects only the diffuse sky that reaches it through the module's
-        // obstruction.
+        // obstruction. Reduced by rear ground shading and the rear ground IAM.
         let reflected = albedo
             * (inputs.ghi_w_m2 * self.geometry.unshaded_ground_view_factor
                 + inputs.dhi_w_m2
                     * self.geometry.shaded_ground_view_factor
                     * self.geometry.sky_under_module_view_factor)
+            * inputs.shading.reflected
             * iam.ground(rear_tilt);
 
         (sky + beam + reflected).max(0.0) * self.rear_obstruction_factor
@@ -420,6 +429,7 @@ mod tests {
             dni_w_m2: 0.0,
             dhi_w_m2: 0.0,
             albedo: 0.2,
+            shading: ShadingFactors::UNSHADED,
         }
     }
 
@@ -666,12 +676,46 @@ mod tests {
                 dni_w_m2: 800.0,
                 dhi_w_m2: 100.0,
                 albedo: 0.2,
+                shading: ShadingFactors::UNSHADED,
             },
         );
 
         let sky = 100.0 * rear_sky_view * iam.diffuse(rear_tilt);
         let beam = 800.0 * rear_aoi.cos() * iam.beam(rear_aoi);
         approx(actual, sky + beam, 1e-9);
+    }
+
+    #[test]
+    fn ground_view_factor_applies_rear_shading_per_component() {
+        let model = ground_model(1.0, Some(0.25), 0.9);
+        let iam = PvIamConfig::MartinRuiz { a_r: 0.16 }.resolve().unwrap();
+        let rear_tilt = std::f64::consts::PI - 30.0 * DEG_TO_RAD;
+        let rear_aoi = 50.0 * DEG_TO_RAD;
+        let shading = ShadingFactors {
+            beam: 0.0,
+            diffuse: 0.6,
+            reflected: 0.4,
+        };
+        let actual = model.rear_irradiance(
+            &iam,
+            GroundViewFactorInputs {
+                front_aoi_rad: std::f64::consts::PI - rear_aoi,
+                ghi_w_m2: 900.0,
+                dni_w_m2: 700.0,
+                dhi_w_m2: 120.0,
+                albedo: 0.2,
+                shading,
+            },
+        );
+        let expected_sky = 120.0 * model.geometry.sky_view_factor * 0.6 * iam.diffuse(rear_tilt);
+        let expected_reflected = 0.25
+            * (900.0 * model.geometry.unshaded_ground_view_factor
+                + 120.0
+                    * model.geometry.shaded_ground_view_factor
+                    * model.geometry.sky_under_module_view_factor)
+            * 0.4
+            * iam.ground(rear_tilt);
+        approx(actual, (expected_sky + expected_reflected) * 0.9, 1e-9);
     }
 
     #[test]
