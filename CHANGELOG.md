@@ -328,10 +328,26 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `SimulationConfig.grid`, so a 60 Hz profile cannot attach to a 50 Hz
   service. Absent (the default) leaves the layer unconfigured: the
   pre-1547 behavior with the run's first grid excursion warned and every
-  excursion counted, watched on a band scaled to the declared service
-  frequency. The per-DER trip state (0.0 online, 1.0 tripped) reads on
+  excursion counted, watched on the declared 50 or 60 Hz service's
+  continuous-operation band. The per-DER trip state (0.0 online, 1.0 tripped) reads on
   the telemetry surface's `equipment()` dict under `der1547_tripped`,
   aligned with `names`.
+
+- Added: the `grid_code` key in the `der_1547` dict on the `PV`, `Battery`
+  and `EV` constructors: a named grid-code profile (`ieee_1547_cat_i`,
+  `ieee_1547_cat_ii`, `ieee_1547_cat_iii`, `en_50549_1`,
+  `as_nzs_4777_2_2020_a2_region_a`, `iec_61727`) or `custom`, mutually
+  exclusive with the legacy `category`. EN 50549-1 has no built-in
+  interface protection and requires all sixteen DSO-delegated fields;
+  `custom` requires all twenty-six core fields; IEC 61727 is PV-only and
+  rejects the frequency-Watt overrides; a named profile pins its nominal
+  frequency and rejects `overrides.nominal_freq_hz`. The `overrides` dict
+  gains `fw_of_ref` (`rated_power` or `frozen_power`). The single-stage
+  50 Hz profiles report the stage-1 trip label (`UF1`/`OF1`), and an
+  unconfigured DER on a 50 Hz service watches `[0.85, 1.10] pu` and
+  `[49.0, 51.0] Hz`. The runtime `Der1547Settings`, `Der1547Overrides`,
+  `GridCodeName`, `Der1547CategoryName` and `DroopPowerReferenceName`
+  types are exported from `hares`.
 
 - Added: `EnergyClosureReport` (with `system`, `zones`,
   `residual_ppm_of_gross`), `ClosureRow` (with `stored_delta_wh`,

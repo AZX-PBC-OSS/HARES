@@ -406,6 +406,422 @@ fn witness_der1547_ev_export_over_frequency_droop_reduces_export() {
     assert_eq!(ev.telemetry().get(tk::DER1547_TRIPPED), Some(0.0));
 }
 
+/// The EV resolves AS/NZS 4777.2 as energy storage, not as a PV generator:
+/// the first over-frequency stage curtails a 0.6 pu discharge linearly to
+/// zero at 50.75 Hz instead of following the generation curve toward 52 Hz.
+#[test]
+fn der1547_as_nzs_storage_response_curtails_v2g_discharge() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    command_v2g_discharge(&mut ev, 3000.0);
+
+    let mut high_f = nominal;
+    high_f.grid.frequency_hz = 50.5;
+    let mut ports = PortSlots::default();
+    ev.step(&high_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    let power_w = ev.telemetry().get(tk::ACTIVE_POWER_KW).unwrap_or(0.0);
+    assert!(
+        (power_w + 1500.0).abs() < 1e-6,
+        "half of the 3000 W discharge remains at 50.5 Hz, got {power_w} W"
+    );
+    assert_eq!(ev.telemetry().get(tk::DER1547_TRIPPED), Some(0.0));
+}
+
+/// The storage profile also governs an EV that is charging: at f_stop-ch
+/// the charge is fully curtailed rather than continuing as an ungoverned
+/// load while the grid needs support.
+#[test]
+fn der1547_as_nzs_storage_response_curtails_ev_charging() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 3000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+
+    let mut low_f = nominal;
+    low_f.grid.frequency_hz = 49.0;
+    let mut ports = PortSlots::default();
+    ev.step(&low_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        ev.telemetry().get(tk::ACTIVE_POWER_KW),
+        Some(0.0),
+        "charging stops at the storage profile's f_stop-ch"
+    );
+}
+
+/// EN 50549-1 storage uses the Generic curve on the charge leg too: at
+/// 49.30 Hz the under-frequency reference removes 0.2 pu from the 3,000 W
+/// charge on the fixture's 5,000 W inverter rating.
+#[test]
+fn der1547_en50549_storage_response_governs_ev_charging() {
+    let settings: crate::der1547::Der1547Settings = serde_json::from_value(serde_json::json!({
+        "grid_code": "en_50549_1",
+        "overrides": {
+            "uv1_v": 0.85, "uv1_s": 1.5,
+            "uv2_v": 0.50, "uv2_s": 0.2,
+            "ov1_v": 1.15, "ov1_s": 1.5,
+            "ov2_v": 1.20, "ov2_s": 0.2,
+            "uf1_hz": 48.5, "uf1_s": 1.5,
+            "uf2_hz": 47.5, "uf2_s": 0.2,
+            "of1_hz": 51.5, "of1_s": 1.5,
+            "of2_hz": 52.0, "of2_s": 0.2
+        }
+    }))
+    .expect("valid EN 50549-1 settings");
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 3000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+
+    let mut low_f = nominal;
+    low_f.grid.frequency_hz = 49.30;
+    let mut ports = PortSlots::default();
+    ev.step(&low_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    let power_w = ev.telemetry().get(tk::ACTIVE_POWER_KW).unwrap_or(0.0);
+    assert!(
+        (power_w - 2000.0).abs() < 1e-6,
+        "the storage response curtails 1,000 W of charge, got {power_w} W"
+    );
+}
+
+/// Above the discharge-curtailment stage the same EV storage inverter ramps
+/// into charge toward its configured charging capability.
+#[test]
+fn der1547_as_nzs_storage_response_ramps_ev_from_export_to_charge() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    command_v2g_discharge(&mut ev, 3000.0);
+
+    let mut transition = nominal.clone();
+    transition.grid.frequency_hz = 50.75;
+    let mut ports = PortSlots::default();
+    ev.step(&transition, Duration::from_secs(60), &mut ports)
+        .expect("transition step");
+    assert_eq!(ev.telemetry().get(tk::ACTIVE_POWER_KW), Some(0.0));
+
+    let mut stage_two = nominal;
+    stage_two.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&stage_two, Duration::from_secs(60), &mut ports)
+        .expect("stage-two step");
+
+    let power_w = ev.telemetry().get(tk::ACTIVE_POWER_KW).unwrap_or(0.0);
+    assert!(
+        (power_w - 6900.0).abs() < 1e-6,
+        "60% of the 11,500 W charging capability is delivered, got {power_w} W"
+    );
+}
+
+/// The absorption the stage-two ramp creates on the export leg is accounted
+/// on the charge leg: the pack gains `P_ac * eta` DC, not the discharge
+/// leg's `P_ac / eta`, so the port energy and the pack energy reconcile.
+#[test]
+fn der1547_as_nzs_storage_absorption_credits_the_pack_at_the_charger_efficiency() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    command_v2g_discharge(&mut ev, 3000.0);
+
+    // Settle the latch at the transition, then step into stage two.
+    let mut transition = nominal.clone();
+    transition.grid.frequency_hz = 50.75;
+    let mut ports = PortSlots::default();
+    ev.step(&transition, Duration::from_secs(60), &mut ports)
+        .expect("transition step");
+
+    let soc_before = ev.telemetry().get(tk::SOC).unwrap();
+    // `CAPACITY_KWH` holds the usable capacity in joules.
+    let capacity_j = ev.telemetry().get(tk::CAPACITY_KWH).unwrap();
+    let mut stage_two = nominal;
+    stage_two.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&stage_two, Duration::from_secs(60), &mut ports)
+        .expect("stage-two step");
+
+    let soc_after = ev.telemetry().get(tk::SOC).unwrap();
+    let charge_w = ev.telemetry().get(tk::ACTIVE_POWER_KW).unwrap();
+    let implied_eta = (soc_after - soc_before) * capacity_j / (charge_w * 60.0);
+    assert!(
+        (implied_eta - 0.9).abs() < 1e-6,
+        "the pack must gain P_ac * eta: implied efficiency {implied_eta}"
+    );
+}
+
+/// The storage profile's charge ramp respects the plating cutoff: a pack
+/// below `min_charge_temp_c` has a zero deliverable charge bound, so the
+/// stage-two ramp cannot force-charge it.
+#[test]
+fn der1547_as_nzs_storage_charge_ramp_respects_the_plating_cutoff() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let cfg = EvConfig {
+        der_1547: Some(settings),
+        v2g_enabled: Some(true),
+        v2g_soc_reserve: Some(0.2),
+        v2g_max_discharge_w: Some(5000.0),
+        initial_soc: Some(0.8),
+        battery_temp_c: Some(-10.0),
+        min_charge_temp_c: Some(0.0),
+        ..minimal_ev_config()
+    };
+    let config = EquipmentConfig::from_typed("EV #1".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    command_v2g_discharge(&mut ev, 3000.0);
+
+    let mut stage_two = nominal;
+    stage_two.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&stage_two, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        ev.telemetry().get(tk::ACTIVE_POWER_KW),
+        Some(0.0),
+        "a pack below the plating cutoff absorbs nothing"
+    );
+}
+
+/// Away charging is supplied by another site, so the home grid's frequency
+/// excursion must not curtail it through the EV's home DER profile.
+#[test]
+fn der1547_as_nzs_storage_response_leaves_away_charging_ungoverned() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let config = v2g_config_with_der1547(Some(settings));
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    ev.apply_control(&ControlSignal::EvPlugIn {
+        state: EvConnectionState::Disconnected,
+    })
+    .expect("disconnect");
+    ev.apply_control(&ControlSignal::EvPlugIn {
+        state: EvConnectionState::AwayPluggedIn,
+    })
+    .expect("plug in away");
+    ev.apply_control(&ControlSignal::EvAwayCharge { power_w: 7200.0 })
+        .expect("away charge command");
+
+    let mut home_excursion = nominal;
+    home_excursion.grid.frequency_hz = 49.0;
+    let mut ports = PortSlots::default();
+    ev.step(&home_excursion, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        ev.telemetry().get(tk::AWAY_CHARGE_POWER_KW),
+        Some(7200.0),
+        "the away charger delivers its commanded power"
+    );
+    assert_eq!(ev.telemetry().get(tk::ACTIVE_POWER_KW), Some(0.0));
+}
+
+/// Charge curtailment frees supply for the heater under the ordinary
+/// charge-first allocation; it must not leave preconditioning at its
+/// previously squeezed allocation after the charge leg reaches zero.
+#[test]
+fn der1547_as_nzs_charge_curtailment_frees_supply_for_the_heater() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let cfg = EvConfig {
+        der_1547: Some(settings),
+        v2g_enabled: Some(true),
+        initial_soc: Some(0.8),
+        battery_temp_c: Some(10.0),
+        heater_power_w: Some(2000.0),
+        heater_threshold_c: Some(15.0),
+        power_limit_w: Some(4000.0),
+        ..minimal_ev_config()
+    };
+    let config = EquipmentConfig::from_typed("EV #1".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+
+    let mut low_f = nominal;
+    low_f.grid.frequency_hz = 49.0;
+    let mut ports = PortSlots::default();
+    ev.step(&low_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(ev.telemetry().get(tk::HEATER_POWER_W), Some(2000.0));
+    let power_w = ev.telemetry().get(tk::ACTIVE_POWER_KW).unwrap_or(0.0);
+    assert!(
+        (power_w - 2000.0 / 0.9).abs() < 1e-6,
+        "the freed charger supply covers the heater, got {power_w} W"
+    );
+}
+
+/// Grid-support absorption remains subject to the configured SOC ceiling:
+/// a full pack cannot draw charge power while its stored energy stays fixed.
+#[test]
+fn der1547_as_nzs_storage_charge_ramp_respects_the_soc_ceiling() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let cfg = EvConfig {
+        der_1547: Some(settings),
+        v2g_enabled: Some(true),
+        initial_soc: Some(0.8),
+        soc_max: Some(0.8),
+        ..minimal_ev_config()
+    };
+    let config = EquipmentConfig::from_typed("EV #1".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+
+    let mut high_f = nominal;
+    high_f.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&high_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(ev.telemetry().get(tk::ACTIVE_POWER_KW), Some(0.0));
+    assert_eq!(ev.telemetry().get(tk::SOC), Some(0.8));
+}
+
+/// When frequency response turns an export step into absorption, the charge
+/// leg and heater still share the charger's dispatched AC input limit.
+#[test]
+fn der1547_as_nzs_storage_absorption_shares_the_charger_limit_with_the_heater() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let cfg = EvConfig {
+        der_1547: Some(settings),
+        v2g_enabled: Some(true),
+        v2g_soc_reserve: Some(0.2),
+        v2g_max_discharge_w: Some(5000.0),
+        initial_soc: Some(0.8),
+        battery_temp_c: Some(10.0),
+        heater_threshold_c: Some(15.0),
+        power_limit_w: Some(4000.0),
+        ..minimal_ev_config()
+    };
+    let config = EquipmentConfig::from_typed("EV #1".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    command_v2g_discharge(&mut ev, 3000.0);
+
+    let mut high_f = nominal;
+    high_f.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&high_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        ev.telemetry().get(tk::ACTIVE_POWER_KW),
+        Some(4000.0),
+        "2,400 W of absorption leaves 1,600 W AC for the heater"
+    );
+}
+
+/// A storage response cannot turn a charge-plus-heater allocation into draw
+/// above the operator's total PowerSetpoint.
+#[test]
+fn der1547_as_nzs_storage_charge_response_respects_the_total_power_setpoint() {
+    let settings = crate::der1547::Der1547Settings::from_grid_code(
+        crate::der1547::GridCode::AsNzs4777_2RegionA,
+    );
+    let cfg = EvConfig {
+        der_1547: Some(settings),
+        v2g_enabled: Some(true),
+        initial_soc: Some(0.8),
+        battery_temp_c: Some(10.0),
+        heater_power_w: Some(2000.0),
+        heater_threshold_c: Some(15.0),
+        ..minimal_ev_config()
+    };
+    let config = EquipmentConfig::from_typed("EV #1".to_string(), "EV".to_string(), cfg).unwrap();
+    let mut ev = Ev::new(config.clone());
+    let mut nominal = sample_env();
+    nominal.grid.nominal_frequency_hz = 50.0;
+    nominal.grid.frequency_hz = 50.0;
+    ev.init(&config, &nominal).expect("init");
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 5000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("charge setpoint");
+
+    let mut high_f = nominal;
+    high_f.grid.frequency_hz = 51.5;
+    let mut ports = PortSlots::default();
+    ev.step(&high_f, Duration::from_secs(60), &mut ports)
+        .expect("step");
+
+    assert_eq!(
+        ev.telemetry().get(tk::ACTIVE_POWER_KW),
+        Some(5000.0),
+        "the heater retains its allocation inside the 5,000 W command"
+    );
+}
+
 /// The frequency-Watt reference cannot inject more than the demand
 /// response level allows. The DR fraction is the operator's cap on the
 /// delivered export, the same authority the stationary battery's

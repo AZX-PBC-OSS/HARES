@@ -317,7 +317,8 @@ fn v2g_config_with_der1547(settings: Option<crate::der1547::Der1547Settings>) ->
 
 fn cat2_settings() -> crate::der1547::Der1547Settings {
     crate::der1547::Der1547Settings {
-        category: crate::der1547::Der1547Category::CatII,
+        category: Some(crate::der1547::Der1547Category::CatII),
+        grid_code: None,
         overrides: None,
     }
 }

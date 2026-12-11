@@ -133,7 +133,7 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::code_code(
             tk::DER1547_TRIPPED,
             &["online", "tripped"],
-            "IEEE 1547 export-inverter trip state: 0.0 = online, 1.0 = \
+            "Grid-code export-inverter trip state: 0.0 = online, 1.0 = \
                  tripped (cease to energize). Always 0.0 when no `der_1547` \
                  block is configured.",
         ),
@@ -145,19 +145,21 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::flow_mean(
             tk::DER1547_RIDE_THROUGH_S,
             hares_types::Unit::Second,
-            "Seconds accumulated in the governing IEEE 1547 trip band this \
+            "Seconds accumulated in the governing grid-code trip band this \
                  disturbance (the clearing-time window's position)",
         ),
         TelemetryField::flow_mean(
             tk::DER1547_ENTER_SERVICE_S,
             hares_types::Unit::Second,
-            "Seconds accumulated inside the IEEE 1547 enter-service windows \
+            "Seconds accumulated inside the grid-code enter-service windows \
                  while tripped (the return-to-service delay's position)",
         ),
         TelemetryField::ratio(
             tk::DER1547_FW_ADJ_PU,
-            "The IEEE 1547 frequency-droop adjustment, per unit of the \
-                 export inverter's active-power rating (negative = curtailed)",
+            "The grid-code frequency-droop adjustment this step, per unit of \
+                 the inverter's active-power rating: the droop reference minus \
+                 the pre-disturbance output (the charge leg publishes its own \
+                 adjustment when a storage profile governs it)",
         ),
         TelemetryField::running_total(
             tk::DER1547_UNCONFIGURED_EXCURSIONS,

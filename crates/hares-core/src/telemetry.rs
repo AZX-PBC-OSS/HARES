@@ -18,7 +18,7 @@ pub struct DwellingTelemetry {
     pub equipment_modes: Vec<f64>,
     pub equipment_soc: Vec<f64>,
     pub equipment_power_w: Vec<f64>,
-    /// Per-equipment IEEE 1547 trip state (0.0 online, 1.0 tripped), one
+    /// Per-equipment grid-code trip state (0.0 online, 1.0 tripped), one
     /// entry per equipment in the same order as `equipment_names`. 0.0
     /// for equipment without a `der_1547` block (the layer's unconfigured
     /// contract: the pre-1547 behavior, the excursion counted in the

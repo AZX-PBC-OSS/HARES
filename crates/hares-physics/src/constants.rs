@@ -401,9 +401,9 @@ pub const COOLING_DISABLED_SETPOINT_C: f64 = 999.0;
 /// Hz: the 60 Hz service the standard's default tables and droop slopes are
 /// published for. A resolved profile carries its own
 /// `Der1547Tables::nominal_freq_hz` (60 Hz unless the operator overrides
-/// it), and this constant supplies that default and anchors the unconfigured
-/// DERs' 60 Hz watch band. It is never read by `Der1547Controller::step`,
-/// whose deadbands and droop denominators come from the resolved profile.
+/// it), and this constant supplies that default. It is never read by
+/// `Der1547Controller::step`, whose deadbands and droop denominators come
+/// from the resolved profile.
 pub const IEEE1547_NOMINAL_FREQ_HZ: f64 = 60.0;
 
 /// Over-voltage must-trip point OV2's voltage, in per unit. IEEE 1547-2018 default
@@ -550,6 +550,210 @@ pub const IEEE1547_ES_F_HIGH_HZ: f64 = 60.1;
 /// Guideline Table 9 and EPRI OpenDER's applied-settings file
 /// (`ES_DELAY`).
 pub const IEEE1547_ES_DELAY_S: f64 = 300.0;
+
+// --- 50 Hz grid-code presets ---
+//
+// The named 50 Hz profiles the DER response layer resolves for a 50 Hz
+// service: EN 50549-1, AS/NZS 4777.2:2020 Amd 2 Region A, and IEC 61727.
+// Each constant carries its primary-source clause; the preset tables in
+// `hares-equipment/src/der1547.rs` assemble them.
+
+/// Nominal frequency the 50 Hz grid-code presets are written against, in
+/// Hz (IEC 60038 Table 1 lower value).
+pub const GRID_CODE_50HZ_NOMINAL_FREQ_HZ: f64 = 50.0;
+
+// EN 50549-1:2019 + A1:2023, the static LFSM subset the residential
+// generation/storage interface models. Clause 4.9.3 delegates the interface
+// protection thresholds to the DSO, so this preset pins no trip defaults:
+// the operator must declare all sixteen DSO protection fields.
+
+/// LFSM-O over-frequency deadband, in Hz (EN 50549-1 clause 4.9.3.2).
+/// `nominal_freq_hz + this` is the over-frequency droop's deadband edge.
+pub const EN50549_1_FW_DEADBAND_OF_HZ: f64 = 0.20;
+
+/// LFSM-U under-frequency deadband, in Hz (EN 50549-1 clause 4.9.3.3).
+pub const EN50549_1_FW_DEADBAND_UF_HZ: f64 = 0.20;
+
+/// LFSM-O over-frequency droop slope, in per unit power per per unit
+/// frequency beyond the deadband edge (EN 50549-1 clause 4.9.3.2: 2 %/Hz of
+/// P_M at 50 Hz, i.e. k = 0.05 pu per pu frequency).
+pub const EN50549_1_FW_SLOPE_OF: f64 = 0.05;
+
+/// LFSM-U under-frequency droop slope (EN 50549-1 clause 4.9.3.3).
+pub const EN50549_1_FW_SLOPE_UF: f64 = 0.05;
+
+/// Enter-service voltage window's lower bound, in per unit (EN 50549-1
+/// clause 4.9.3.4 reconnection criteria).
+pub const EN50549_1_ES_V_LOW_PU: f64 = 0.85;
+
+/// Enter-service voltage window's upper bound, in per unit.
+pub const EN50549_1_ES_V_HIGH_PU: f64 = 1.10;
+
+/// Enter-service frequency window's lower bound, in Hz.
+pub const EN50549_1_ES_F_LOW_HZ: f64 = 49.5;
+
+/// Enter-service frequency window's upper bound, in Hz.
+pub const EN50549_1_ES_F_HIGH_HZ: f64 = 50.2;
+
+/// Enter-service minimum delay, in seconds (EN 50549-1 clause 4.9.3.4:
+/// reconnection after the network has been within the window for 60 s).
+pub const EN50549_1_ES_DELAY_S: f64 = 60.0;
+
+// AS/NZS 4777.2:2020 + Amd 1:2021 + Amd 2:2024, Region A (Table 4.4
+// frequency withstand limits, Table 4.5 frequency response limits, clause
+// 4.5.3.2/4.5.3.3 response equations). Amendment 3:2026 is a later table set
+// and is deliberately not aliased to this preset.
+
+/// Under-voltage trip point 2's threshold, in per unit of the 230 V nominal
+/// (70 V, Table 4.4).
+pub const ASNZS4777_2_UV2_TRIP_V_PU: f64 = 70.0 / 230.0;
+
+/// Under-voltage trip point 2's maximum clearing time, in seconds.
+pub const ASNZS4777_2_UV2_TRIP_T_S: f64 = 2.0;
+
+/// Under-voltage trip point 1's threshold, in per unit (180 V).
+pub const ASNZS4777_2_UV1_TRIP_V_PU: f64 = 180.0 / 230.0;
+
+/// Under-voltage trip point 1's maximum clearing time, in seconds.
+pub const ASNZS4777_2_UV1_TRIP_T_S: f64 = 11.0;
+
+/// Over-voltage trip point 1's threshold, in per unit (265 V).
+pub const ASNZS4777_2_OV1_TRIP_V_PU: f64 = 265.0 / 230.0;
+
+/// Over-voltage trip point 1's maximum clearing time, in seconds.
+pub const ASNZS4777_2_OV1_TRIP_T_S: f64 = 2.0;
+
+/// Over-voltage trip point 2's threshold, in per unit (275 V).
+pub const ASNZS4777_2_OV2_TRIP_V_PU: f64 = 275.0 / 230.0;
+
+/// Over-voltage trip point 2's maximum clearing time, in seconds.
+pub const ASNZS4777_2_OV2_TRIP_T_S: f64 = 0.2;
+
+/// Single-stage under-frequency trip threshold, in Hz (Table 4.4; the
+/// standard's sustained-operation protection is one stage, so UF1 and UF2
+/// share it).
+pub const ASNZS4777_2_UF1_TRIP_F_HZ: f64 = 47.0;
+
+/// Single-stage under-frequency trip maximum clearing time, in seconds.
+pub const ASNZS4777_2_UF1_TRIP_T_S: f64 = 2.0;
+
+/// Single-stage over-frequency trip threshold, in Hz.
+pub const ASNZS4777_2_OF1_TRIP_F_HZ: f64 = 52.0;
+
+/// Single-stage over-frequency trip maximum clearing time, in seconds.
+pub const ASNZS4777_2_OF1_TRIP_T_S: f64 = 0.2;
+
+/// Lower limit of the continuous-operation frequency range (f_LLCO), in Hz
+/// (Table 4.4 Region A).
+pub const ASNZS4777_2_F_LLCO_HZ: f64 = 49.75;
+
+/// Upper limit of the continuous-operation frequency range (f_ULCO), in Hz.
+pub const ASNZS4777_2_F_ULCO_HZ: f64 = 50.25;
+
+/// Frequency at which the generation response reaches its maximum (f_Pmax),
+/// in Hz (Table 4.5 Region A).
+pub const ASNZS4777_2_F_PMAX_HZ: f64 = 48.0;
+
+/// Frequency at which the over-frequency response reaches its minimum
+/// (f_Pmin), in Hz.
+pub const ASNZS4777_2_F_PMIN_HZ: f64 = 52.0;
+
+/// Frequency at which a storage system's charging power reaches zero
+/// (f_stop-ch), in Hz.
+pub const ASNZS4777_2_F_STOP_CH_HZ: f64 = 49.0;
+
+/// Frequency at which a storage system's discharging power reaches zero
+/// (f_transition), in Hz.
+pub const ASNZS4777_2_F_TRANSITION_HZ: f64 = 50.75;
+
+/// Enter-service voltage window's lower bound, in per unit (207 V).
+pub const ASNZS4777_2_ES_V_LOW_PU: f64 = 207.0 / 230.0;
+
+/// Enter-service voltage window's upper bound, in per unit (253 V).
+pub const ASNZS4777_2_ES_V_HIGH_PU: f64 = 253.0 / 230.0;
+
+/// Enter-service frequency window's lower bound, in Hz.
+pub const ASNZS4777_2_ES_F_LOW_HZ: f64 = 47.5;
+
+/// Enter-service frequency window's upper bound, in Hz.
+pub const ASNZS4777_2_ES_F_HIGH_HZ: f64 = 50.15;
+
+/// Enter-service minimum delay, in seconds (clause 4.5.4: 60 s).
+pub const ASNZS4777_2_ES_DELAY_S: f64 = 60.0;
+
+// IEC 61727:2004 clauses 5.2 (voltage) and 5.4 (frequency), a PV-only
+// profile: it has no storage/charging response and no frequency-Watt
+// function.
+
+/// Under-voltage trip point 2's threshold, in per unit (clause 5.2).
+pub const IEC61727_UV2_TRIP_V_PU: f64 = 0.50;
+
+/// Under-voltage trip point 2's maximum clearing time, in seconds.
+pub const IEC61727_UV2_TRIP_T_S: f64 = 0.1;
+
+/// Under-voltage trip point 1's threshold, in per unit.
+pub const IEC61727_UV1_TRIP_V_PU: f64 = 0.85;
+
+/// Under-voltage trip point 1's maximum clearing time, in seconds.
+pub const IEC61727_UV1_TRIP_T_S: f64 = 2.0;
+
+/// Over-voltage trip point 1's threshold, in per unit.
+pub const IEC61727_OV1_TRIP_V_PU: f64 = 1.10;
+
+/// Over-voltage trip point 1's maximum clearing time, in seconds.
+pub const IEC61727_OV1_TRIP_T_S: f64 = 2.0;
+
+/// Over-voltage trip point 2's threshold, in per unit.
+pub const IEC61727_OV2_TRIP_V_PU: f64 = 1.35;
+
+/// Over-voltage trip point 2's maximum clearing time, in seconds.
+pub const IEC61727_OV2_TRIP_T_S: f64 = 0.05;
+
+/// Single-stage under-frequency trip threshold, in Hz (clause 5.4).
+pub const IEC61727_UF1_TRIP_F_HZ: f64 = 49.0;
+
+/// Single-stage under-frequency trip maximum clearing time, in seconds.
+pub const IEC61727_UF1_TRIP_T_S: f64 = 0.2;
+
+/// Single-stage over-frequency trip threshold, in Hz.
+pub const IEC61727_OF1_TRIP_F_HZ: f64 = 51.0;
+
+/// Single-stage over-frequency trip maximum clearing time, in seconds.
+pub const IEC61727_OF1_TRIP_T_S: f64 = 0.2;
+
+/// Enter-service voltage window's lower bound, in per unit (clause 5.2
+/// continuous-operation range).
+pub const IEC61727_ES_V_LOW_PU: f64 = 0.85;
+
+/// Enter-service voltage window's upper bound, in per unit.
+pub const IEC61727_ES_V_HIGH_PU: f64 = 1.10;
+
+/// Enter-service frequency window's lower bound, in Hz.
+pub const IEC61727_ES_F_LOW_HZ: f64 = 49.0;
+
+/// Enter-service frequency window's upper bound, in Hz.
+pub const IEC61727_ES_F_HIGH_HZ: f64 = 51.0;
+
+/// Enter-service minimum delay, in seconds. IEC 61727 clause 5.4 permits a
+/// 20 s to 300 s reconnection window; 60 s is the model's chosen value,
+/// matching the other 50 Hz presets.
+pub const IEC61727_ES_DELAY_S: f64 = 60.0;
+
+// The unconfigured-DER excursion watch band on a 50 Hz service: the
+// continuous-operation band shared by EN 50549-1 clause 4.4.2 (unlimited
+// operation) and IEC 61727 clause 5.2, [0.85, 1.10] pu and [49.0, 51.0] Hz.
+// The 60 Hz watch band keeps the IEEE 1547 category-III/OV1 bounds
+// [0.88, 1.10] pu and the [58.5, 61.2] Hz trip thresholds.
+
+/// Unconfigured-DER under-voltage watch bound on a 50 Hz service, in per
+/// unit.
+pub const GRID_CODE_50HZ_UV_WATCH_PU: f64 = 0.85;
+
+/// Unconfigured-DER under-frequency watch bound on a 50 Hz service, in Hz.
+pub const GRID_CODE_50HZ_UF_WATCH_HZ: f64 = 49.0;
+
+/// Unconfigured-DER over-frequency watch bound on a 50 Hz service, in Hz.
+pub const GRID_CODE_50HZ_OF_WATCH_HZ: f64 = 51.0;
 
 #[cfg(test)]
 mod tests {

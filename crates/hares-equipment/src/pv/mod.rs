@@ -390,7 +390,7 @@ pub struct PV {
     last_ac_power_w: f64,
     soiling_config: Option<soiling::SoilingConfig>,
     soiling_state: Option<soiling::SoilingState>,
-    /// The inverter's IEEE 1547 controller, `Some` when the config carries
+    /// The inverter's grid-code controller, `Some` when the config carries
     /// a `der_1547` block. Its state rides the checkpoint.
     der1547: Option<Der1547Controller>,
     /// Grid excursions seen while the layer is unconfigured (the counted
@@ -1014,7 +1014,7 @@ impl PV {
         // to compute the supplying-vars reactive output. pf=1.0 (default) →
         // tan_phi = 0 → no reactive output.
         self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
-        // The IEEE 1547 layer: built from the config's `der_1547` block.
+        // The grid-code layer: built from the config's `der_1547` block.
         // The active electrical path's droop base is the same hardware
         // rating the conversion and apparent-power limit use: the explicit
         // inverter capacity, else total DC capacity. Preserve the legacy
@@ -1030,6 +1030,7 @@ impl PV {
                 });
                 Some(Der1547Controller::new(
                     settings,
+                    crate::der1547::Der1547Technology::NonSynchronous,
                     p_max_w,
                     &self.descriptor.name,
                     env.grid.nominal_frequency_hz,
@@ -1560,7 +1561,7 @@ impl Equipment for PV {
             hw_clipping_w = 0.0;
         }
 
-        // The configured IEEE 1547 layer: the abnormal-condition trip
+        // The configured grid-code layer: the abnormal-condition trip
         // tables, the frequency-droop (frequency-Watt) function and the
         // return-to-service delay, on the bus voltage and the grid
         // frequency the inverter's terminals see. A de-energized bus is
@@ -1635,7 +1636,7 @@ impl Equipment for PV {
                             bus_voltage_pu = v,
                             grid_frequency_hz = f,
                             "PV has no der_1547 trip tables configured: the \
-                             IEEE 1547 voltage and frequency response layer is \
+                             grid-code voltage and frequency response layer is \
                              inactive and the inverter rides the excursion as a \
                              pinned source; configure `der_1547` to enable it"
                         );
@@ -1950,7 +1951,7 @@ impl Equipment for PV {
         } else {
             self.system_losses_fraction
         };
-        // The IEEE 1547 layer's run state: restored into the live
+        // The grid-code layer's run state: restored into the live
         // controller when the layer is configured (init_typed built it
         // from the config before load_state ran).
         self.der1547_unconfigured_excursions = decoded.der1547_unconfigured_excursions;
@@ -2168,7 +2169,7 @@ fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::code_code(
             tk::DER1547_TRIPPED,
             &["online", "tripped"],
-            "IEEE 1547 trip state: 0.0 = online, 1.0 = tripped (cease to \
+            "Grid-code trip state: 0.0 = online, 1.0 = tripped (cease to \
                  energize). Always 0.0 when no `der_1547` block is configured.",
         ),
         TelemetryField::code_code(
@@ -2179,18 +2180,18 @@ fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::flow_mean(
             tk::DER1547_RIDE_THROUGH_S,
             hares_types::Unit::Second,
-            "Seconds accumulated in the governing IEEE 1547 trip band this \
+            "Seconds accumulated in the governing grid-code trip band this \
                  disturbance (the clearing-time window's position)",
         ),
         TelemetryField::flow_mean(
             tk::DER1547_ENTER_SERVICE_S,
             hares_types::Unit::Second,
-            "Seconds accumulated inside the IEEE 1547 enter-service windows \
+            "Seconds accumulated inside the grid-code enter-service windows \
                  while tripped (the return-to-service delay's position)",
         ),
         TelemetryField::ratio(
             tk::DER1547_FW_ADJ_PU,
-            "The IEEE 1547 frequency-droop adjustment, per unit of the \
+            "The grid-code frequency-droop adjustment, per unit of the \
                  inverter's active-power rating (negative = curtailed)",
         ),
         TelemetryField::running_total(
@@ -2581,9 +2582,44 @@ mod tests {
 
     fn cat2_settings() -> Der1547Settings {
         Der1547Settings {
-            category: crate::der1547::Der1547Category::CatII,
+            category: Some(crate::der1547::Der1547Category::CatII),
+            grid_code: None,
             overrides: None,
         }
+    }
+
+    /// An EN 50549-1 profile: the 50 Hz LFSM subset with its sixteen
+    /// DSO-delegated interface-protection fields.
+    fn en50549_1_settings() -> Der1547Settings {
+        Der1547Settings {
+            category: None,
+            grid_code: Some(crate::der1547::GridCode::En50549_1),
+            overrides: Some(crate::der1547::Der1547Overrides {
+                uv1_v: Some(0.85),
+                uv1_s: Some(1.5),
+                uv2_v: Some(0.50),
+                uv2_s: Some(0.2),
+                ov1_v: Some(1.15),
+                ov1_s: Some(1.5),
+                ov2_v: Some(1.20),
+                ov2_s: Some(0.2),
+                uf1_hz: Some(48.5),
+                uf1_s: Some(1.5),
+                uf2_hz: Some(47.5),
+                uf2_s: Some(0.2),
+                of1_hz: Some(51.5),
+                of1_s: Some(1.5),
+                of2_hz: Some(52.0),
+                of2_s: Some(0.2),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// An AS/NZS 4777.2:2020 Amd 2 Region A profile: its preset tables
+    /// need no overrides.
+    fn as_nzs_settings() -> Der1547Settings {
+        Der1547Settings::from_grid_code(crate::der1547::GridCode::AsNzs4777_2RegionA)
     }
 
     /// A pre-1547 PV checkpoint (format v4, before the layer's state
@@ -2729,7 +2765,8 @@ mod tests {
         // holds the latch across the restored step, so the clock's
         // published value is that step's own 900 s rather than zero.
         let settings = Der1547Settings {
-            category: crate::der1547::Der1547Category::CatII,
+            category: Some(crate::der1547::Der1547Category::CatII),
+            grid_code: None,
             overrides: Some(crate::der1547::Der1547Overrides {
                 es_delay_s: Some(10_000.0),
                 ..Default::default()

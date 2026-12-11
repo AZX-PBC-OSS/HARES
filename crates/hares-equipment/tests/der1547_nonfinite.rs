@@ -6,16 +6,26 @@
 //! vocabulary's extension past the eight standard conditions (0 "none",
 //! 1 UV2 ... 8 OF2).
 
-use hares_equipment::der1547::{Der1547Category, Der1547Controller, Der1547Settings};
+use hares_equipment::der1547::{
+    Der1547Category, Der1547Controller, Der1547Settings, Der1547Technology,
+};
 
 const INPUT_INVALID: u8 = 9;
 
 fn controller() -> Der1547Controller {
     let settings = Der1547Settings {
-        category: Der1547Category::CatII,
+        category: Some(Der1547Category::CatII),
+        grid_code: None,
         overrides: None,
     };
-    Der1547Controller::new(&settings, 5000.0, "TestDER", 60.0).expect("valid controller")
+    Der1547Controller::new(
+        &settings,
+        Der1547Technology::NonSynchronous,
+        5000.0,
+        "TestDER",
+        60.0,
+    )
+    .expect("valid controller")
 }
 
 /// A poisoned reading trips with the fail-safe's own code and the trip

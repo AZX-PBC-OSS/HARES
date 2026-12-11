@@ -99,9 +99,10 @@ pub struct Ev {
     v2g_soc_reserve: f64,
     v2g_max_discharge_w: f64,
     discharge_respects_deadline: bool,
-    /// The export inverter's IEEE 1547 controller, `Some` when the config
+    /// The export inverter's grid-code controller, `Some` when the config
     /// carries a `der_1547` block. Its state rides the checkpoint. The
-    /// layer governs the grid-connected export function only.
+    /// layer's trip tables govern the grid-connected export function only;
+    /// a storage profile's frequency response also governs home charging.
     der1547: Option<crate::der1547::Der1547Controller>,
     /// The layer's outcome for the step in flight, `Some` on the steps
     /// the layer stepped: the step's outcome is authoritative for the
@@ -480,7 +481,7 @@ impl Ev {
         self.v2g_max_discharge_w = c.v2g_max_discharge_w.unwrap_or(DEFAULT_V2G_MAX_DISCHARGE_W);
 
         self.discharge_respects_deadline = c.discharge_respects_deadline;
-        // The export inverter's IEEE 1547 layer: built from the config's
+        // The export inverter's grid-code layer: built from the config's
         // `der_1547` block. The droop's per-unit base is the export
         // rating: the larger of the two legs' discharge ceilings. An EV
         // with no enabled export leg has no DER function for the layer to
@@ -497,6 +498,7 @@ impl Ev {
                 }
                 Some(crate::der1547::Der1547Controller::new(
                     settings,
+                    crate::der1547::Der1547Technology::EnergyStorage,
                     p_max_w,
                     &self.descriptor.name,
                     env.grid.nominal_frequency_hz,
@@ -643,14 +645,18 @@ impl Ev {
     /// leg and the heater, and the DR multiplier, happen in
     /// [`run_charging_physics`] — one allocator, one priority rule.
     ///
-    /// Returns `(demand_w, deadline_raise_active)`: the flag is true when
+    /// Returns `(demand_w, deadline_raise_active, capability_w)`: the flag
+    /// is true when
     /// a `DeadlineGuarantee` ready-by deadline raised the demand above what
     /// the commanded setpoint alone would allow — the documented exception
     /// under which the allocator lets the total draw exceed the command
     /// (the setpoint is a soft floor under that priority; without the flag
     /// the allocator could not distinguish a BMS raise from an
     /// setpoint-derived demand and would either defeat the deadline
-    /// contract or let the heater ignore dispatched commands).
+    /// contract or let the heater ignore dispatched commands). The
+    /// capability is the pack's own derated charge ceiling (see
+    /// [`Ev::derated_charge_ceiling_w`]); the droop additionally composes
+    /// the SOC headroom and charger input bound at its call site.
     ///
     /// `charge_derate` is applied before the taper limit so that the taper
     /// correctly prevents SOC overshoot even under cold-temperature derating.
@@ -663,15 +669,19 @@ impl Ev {
         charge_derate: f64,
         evse_ceiling_w: f64,
         heater_ac_eq_w: f64,
-    ) -> crate::Result<(f64, bool)> {
+    ) -> crate::Result<(f64, bool, f64)> {
         // `min_charge_temp_c` safety cutoff, unconditional: charging Li-ion
         // at or below the plating boundary is blocked under every
         // configuration, including a charging-curve LUT whose temperature
         // axis was fitted only above the cutoff (the normal measurement
         // regime) — a curve cannot grant permission the BMS physics denies.
         if self.battery_temp_c <= self.min_charge_temp_c {
-            return Ok((0.0, false));
+            return Ok((0.0, false, 0.0));
         }
+
+        // The pack's own derated charge ceiling. The droop's floor also
+        // composes SOC headroom and the charger input bound at the call site.
+        let derated_rated = self.derated_charge_ceiling_w(evse_ceiling_w, charge_derate)?;
 
         // A controller-set `soc_target` and a latched ready-by deadline
         // target are two different contracts — "charge toward this
@@ -706,64 +716,11 @@ impl Ev {
         // With no controller target set there is nothing to compete with
         // the deadline's own target, which is the destination under both
         // priorities.
-        let target = match (self.soc_target, self.ready_by_soc) {
-            (Some(controller), Some(deadline)) => match self.charging_priority {
-                ChargingPriority::DeadlineGuarantee => controller.max(deadline),
-                ChargingPriority::ExternalAuthority => controller,
-            },
-            (Some(controller), None) => controller,
-            (None, Some(deadline)) => deadline,
-            (None, None) => self.ready_soc,
-        };
-        let soc_limit = {
-            let mut limit = target;
-            if let Some(min) = self.soc_target_min {
-                limit = limit.max(min);
-            }
-            if let Some(max) = self.soc_target_max {
-                limit = limit.min(max);
-            }
-            if let Some(max) = self.power_setpoint_max_soc {
-                limit = limit.min(max);
-            }
-            limit.clamp(0.0, self.soc_max)
-        };
+        let soc_limit = self.charge_soc_limit();
 
         if self.soc >= soc_limit {
-            return Ok((0.0, false));
+            return Ok((0.0, false, derated_rated));
         }
-
-        let dt_s = dt.as_secs_f64().max(MIN_TIMESTEP_HOURS * 3600.0);
-        let rated = evse_ceiling_w;
-        // The shared c-rate rule (pack_electrical): power over the
-        // degradation-adjusted rating, never the live usable capacity —
-        // the LUT's own [soc, temp, c_rate, soh] axes already carry the
-        // temperature and degradation effects, so a temperature-derated
-        // divisor would apply the temperature twice (the c-rate inflated
-        // ≈1.3× at 0 °C, bin-shifting the lookup) and diverge from the
-        // Battery sibling (whose `capacity_kwh_nominal` is the same
-        // rated × SOH rating). Hoisted above the `as_mut` borrow: the
-        // method reads all of `self`, which the LUT borrow excludes.
-        let lut_divisor_j = self.degradation_adjusted_capacity_j();
-        let curve_limited_rated = if let Some(lut) = self.charging_curve_lut.as_mut() {
-            let soh = 1.0 - self.degradation.capacity_fade_fraction();
-            let c_rate = crate::pack_electrical::charging_lut_c_rate(rated, lut_divisor_j);
-            rated * lut.interpolate(&[self.soc, self.battery_temp_c, c_rate, soh])? as f64
-        } else {
-            rated
-        };
-        // One physical effect, applied once: a configured charging-curve
-        // LUT's temperature axis IS the temperature-dependent charge
-        // capability — a measured curve already contains the
-        // manufacturer's low-temperature derate — so the linear BMS ramp's
-        // derate is NOT multiplied on top of it. Without a LUT the linear
-        // ramp (`min_charge_temp_c` → `full_power_temp_c`) is the model.
-        // The plating cutoff above applies either way.
-        let derated_rated = if self.charging_curve_lut.is_some() {
-            curve_limited_rated
-        } else {
-            curve_limited_rated * charge_derate
-        };
 
         // A commanded `power_setpoint_w` is a total-draw bound: the
         // heater's AC-equivalent is carved out within the command and the
@@ -876,8 +833,8 @@ impl Ev {
         #[cfg(feature = "observe")]
         {
             let lut_active = self.charging_curve_lut.is_some();
-            let lut_derate = if derated_rated > 0.0 {
-                curve_limited_rated / rated
+            let lut_derate = if lut_active && evse_ceiling_w > 0.0 {
+                derated_rated / evse_ceiling_w
             } else {
                 1.0
             };
@@ -904,9 +861,7 @@ impl Ev {
         // as bounding the *total* import at `(headroom_dc + heater_dc)/η`
         // with the heater carved out; either form lands the pack exactly on
         // target, never above it.
-        let taper_limit = (soc_limit - self.soc).max(0.0) * self.battery_capacity_j
-            / dt_s
-            / self.charging_efficiency;
+        let taper_limit = self.charge_headroom_w(dt);
 
         let power = requested.min(derated_rated).min(taper_limit).max(0.0);
         // A DeadlineGuarantee ready-by raise pushed the demand above what
@@ -915,8 +870,90 @@ impl Ev {
         let deadline_raise_active = self
             .power_setpoint_w
             .is_some_and(|_| power > setpoint_charge_bound_w + 1e-12);
-        Ok((power, deadline_raise_active))
+        Ok((power, deadline_raise_active, derated_rated))
     }
+
+    /// The SOC destination regular and grid-support charging both respect.
+    /// The configured priority resolves controller and deadline targets;
+    /// explicit target and setpoint windows then narrow the result.
+    fn charge_soc_limit(&self) -> f64 {
+        let target = match (self.soc_target, self.ready_by_soc) {
+            (Some(controller), Some(deadline)) => match self.charging_priority {
+                ChargingPriority::DeadlineGuarantee => controller.max(deadline),
+                ChargingPriority::ExternalAuthority => controller,
+            },
+            (Some(controller), None) => controller,
+            (None, Some(deadline)) => deadline,
+            (None, None) => self.ready_soc,
+        };
+        let mut limit = target;
+        if let Some(min) = self.soc_target_min {
+            limit = limit.max(min);
+        }
+        if let Some(max) = self.soc_target_max {
+            limit = limit.min(max);
+        }
+        if let Some(max) = self.power_setpoint_max_soc {
+            limit = limit.min(max);
+        }
+        limit.clamp(0.0, self.soc_max)
+    }
+
+    /// The AC charge power that lands exactly on the SOC destination this
+    /// step. Sharing the ordinary taper bound with the droop floor prevents
+    /// grid-support absorption from drawing energy into an already-full pack.
+    fn charge_headroom_w(&self, dt: Duration) -> f64 {
+        let dt_s = dt.as_secs_f64().max(MIN_TIMESTEP_HOURS * 3600.0);
+        (self.charge_soc_limit() - self.soc).max(0.0) * self.battery_capacity_j
+            / dt_s
+            / self.charging_efficiency
+    }
+
+    /// The deliverable charge ceiling [W] at the current pack state: the
+    /// effective charge ceiling under a configured charging-curve LUT (its
+    /// temperature axis carries the manufacturer's derate) or the linear BMS
+    /// temperature ramp, whichever model is active. The single source both
+    /// `compute_charging_power_w` and the droop's negative charge floor use,
+    /// so a grid code cannot drive the charge past the pack's own capability.
+    ///
+    /// One physical effect, applied once: a configured LUT's temperature
+    /// axis IS the temperature-dependent charge capability, so the linear
+    /// ramp's derate is not multiplied on top of it. Without a LUT the linear
+    /// ramp (`min_charge_temp_c` to `full_power_temp_c`) is the model. The
+    /// plating cutoff is enforced here too, so a LUT fitted only above the
+    /// cutoff cannot grant permission the BMS physics denies.
+    fn derated_charge_ceiling_w(
+        &mut self,
+        evse_ceiling_w: f64,
+        charge_derate: f64,
+    ) -> crate::Result<f64> {
+        if self.battery_temp_c <= self.min_charge_temp_c {
+            return Ok(0.0);
+        }
+        // The shared c-rate rule (pack_electrical): power over the
+        // degradation-adjusted rating, never the live usable capacity
+        // (the LUT's own [soc, temp, c_rate, soh] axes already carry the
+        // temperature and degradation effects, so a temperature-derated
+        // divisor would apply the temperature twice (the c-rate inflated
+        // ≈1.3× at 0 °C, bin-shifting the lookup) and diverge from the
+        // Battery sibling (whose `capacity_kwh_nominal` is the same
+        // rated × SOH rating). Hoisted above the `as_mut` borrow: the
+        // method reads all of `self`, which the LUT borrow excludes.
+        let lut_divisor_j = self.degradation_adjusted_capacity_j();
+        let curve_limited_rated = if let Some(lut) = self.charging_curve_lut.as_mut() {
+            let soh = 1.0 - self.degradation.capacity_fade_fraction();
+            let c_rate = crate::pack_electrical::charging_lut_c_rate(evse_ceiling_w, lut_divisor_j);
+            evse_ceiling_w * lut.interpolate(&[self.soc, self.battery_temp_c, c_rate, soh])? as f64
+        } else {
+            evse_ceiling_w
+        };
+        Ok(if self.charging_curve_lut.is_some() {
+            curve_limited_rated
+        } else {
+            curve_limited_rated * charge_derate
+        })
+    }
+
     /// Returns the CC‑CV tapering multiplier for a given SOC.
     ///
     /// When `soc < transition_soc`: multiplier = 1.0 (constant-power CC region).
@@ -1282,6 +1319,23 @@ impl Ev {
         }
     }
 
+    /// The AC input ceiling the charger may draw [W]: the effective charge
+    /// ceiling capped by the home's dispatched power limit (the away site's
+    /// EVSE is independent of the home circuit, so the limit does not bind
+    /// away). The charge leg's supply bound and the droop's negative charge
+    /// floor are the same scalar, so a configured grid code cannot drive the
+    /// charge past the operator's limit.
+    fn charge_input_ceiling_w(&self) -> f64 {
+        let evse_rating_w = self.effective_charge_ceiling_w();
+        match self.connection_state {
+            EvConnectionState::HomePluggedIn => self
+                .power_limit_w
+                .map(|lim| evse_rating_w.min(lim.max(0.0)))
+                .unwrap_or(evse_rating_w),
+            _ => evse_rating_w,
+        }
+    }
+
     /// Compute reactive power [kVAR] for the given grid-side active power.
     ///
     /// Precedence (mirrors battery/mod.rs exactly):
@@ -1316,7 +1370,7 @@ impl Ev {
     fn write_telemetry(&mut self) {
         self.telemetry.set(tk::SOC, self.soc);
         self.telemetry.set(tk::ACTIVE_POWER_KW, self.active_power_w);
-        // The IEEE 1547 layer's channels. The step the layer stepped
+        // The grid-code layer's channels. The step the layer stepped
         // publishes its outcome, the same source the PV's and the
         // battery's channels read: a fail-safe trip on a poisoned grid
         // reading latches like the standard trips, and the firing
@@ -1640,7 +1694,7 @@ impl Ev {
             let (mut export_ac_w, heater_dc_w) =
                 self.compute_discharge(leg, dt, heater_desired_dc_w);
 
-            // The configured IEEE 1547 layer (grid-connected export
+            // The configured grid-code layer (grid-connected export
             // surface): the abnormal-condition trip tables, the
             // frequency-droop (frequency-Watt) function and the
             // return-to-service delay apply to the export leg's
@@ -1649,9 +1703,10 @@ impl Ev {
             // bypassed (its timers reset, a latched trip waits on the
             // enter-service windows): the export leg can be the island's
             // source and is never tripped off its own island. The charge
-            // leg is the vehicle's load-side behavior and is never the
-            // DER function. An unconfigured layer warns once on the first
-            // excursion it declines to govern.
+            // leg is the vehicle's load-side behavior and never trips; a
+            // storage profile's frequency response still governs it at home (see
+            // the charge leg below). An unconfigured layer warns once on
+            // the first excursion it declines to govern.
             // The availability input is the export the delivered power is
             // already under: the resolved leg's own budget (its rating,
             // the pack's energy above the leg's floor, and the pack
@@ -1665,6 +1720,24 @@ impl Ev {
             // same deliverable-bound composition.
             let export_budget_w = self.leg_discharge_budget_w(leg, dt, heater_desired_dc_w);
             let droop_availability_w = export_budget_w * self.dr_power_fraction();
+            // A storage profile's frequency response may drive the export
+            // leg into absorption (the AS/NZS stage-two charge ramp): the
+            // floor is the negative deliverable charge bound, the pack's
+            // own derated charge ceiling (the configured charging-curve LUT
+            // or the temperature ramp) capped by SOC headroom, the charger's
+            // input ceiling, and demand response. Profiles without a
+            // charge-leg response floor at zero injection, so their export
+            // function never becomes a load.
+            let droop_floor_w = if self.der1547.as_ref().is_some_and(|c| c.governs_charge()) {
+                let evse_rating_w = self.effective_charge_ceiling_w();
+                let capability_w = self.derated_charge_ceiling_w(evse_rating_w, charge_derate)?;
+                -(capability_w
+                    .min(self.charge_input_ceiling_w())
+                    .min(self.charge_headroom_w(dt))
+                    * self.dr_power_fraction())
+            } else {
+                0.0
+            };
             match &mut self.der1547 {
                 Some(controller) => {
                     // `compute_discharge` returns the port's sign
@@ -1677,7 +1750,7 @@ impl Ev {
                         !env.grid.grid_outage(),
                         -export_ac_w,
                         droop_availability_w,
-                        0.0,
+                        droop_floor_w,
                     )?;
                     if outcome.tripped {
                         export_ac_w = 0.0;
@@ -1710,7 +1783,7 @@ impl Ev {
                                 bus_voltage_pu = v,
                                 grid_frequency_hz = f,
                                 "EV export inverter has no der_1547 trip \
-                                 tables configured: the IEEE 1547 voltage and \
+                                 tables configured: the grid-code voltage and \
                                  frequency response layer is inactive and the \
                                  export rides the excursion as a pinned source; \
                                  configure `der_1547` to enable it"
@@ -1721,6 +1794,27 @@ impl Ev {
                 }
             }
 
+            if export_ac_w > 0.0 {
+                // The droop drove the export leg into absorption (the
+                // AS/NZS stage-two charge ramp): the inverter is now
+                // charging, so the step is accounted on the charge leg. The
+                // discharge leg's net-rate formula
+                // (`-(-P_ac/eta + heater)`) assumes an export and would
+                // credit the pack `P_ac/eta` rather than `P_ac * eta`,
+                // over-charging the SOC by `1/eta^2`. Above the plating
+                // cutoff the charge leg has supply priority, so the heater
+                // receives only the charger input the absorption leaves.
+                let eta = self.charging_efficiency.max(0.01);
+                let charger_limit_w = self.charge_input_ceiling_w() * self.dr_power_fraction();
+                let heater_ac_w = (heater_dc_w / eta).min((charger_limit_w - export_ac_w).max(0.0));
+                return Ok(ChargeStepPower {
+                    charge_leg_ac_w: export_ac_w,
+                    heater_draw_w: heater_ac_w * eta,
+                    export_ac_w: 0.0,
+                    is_discharge: false,
+                });
+            }
+
             return Ok(ChargeStepPower {
                 charge_leg_ac_w: 0.0,
                 heater_draw_w: (heater_dc_w),
@@ -1729,37 +1823,30 @@ impl Ev {
             });
         }
 
-        // No export leg conducts this step: the charge leg is the
-        // vehicle's load-side behavior, never the DER function, so the
-        // droop's pre-disturbance latch clears rather than surviving into
-        // the next export as a stale anchor.
-        if let Some(controller) = &mut self.der1547 {
-            controller.note_inactive_step();
-        }
+        // No export leg conducts this step: the charge leg runs. It is the
+        // vehicle's load-side behavior and never trips, but EN 50549-1,
+        // custom, and AS/NZS storage profiles govern it at home. The seam
+        // advances their shared pre-disturbance latch and clears it for the
+        // IEEE profiles, exactly as an inactive step does.
 
         // Charger capability bound: one effective ceiling derived from the
         // connection and level (home EVSE rating, the away charger bounded
         // by the vehicle's rated power, or zero while disconnected).
         let evse_rating_w = self.effective_charge_ceiling_w();
 
-        let (charge_demand_w, deadline_raise_active) = self.compute_charging_power_w(
-            env.current_time,
-            dt,
-            charge_derate,
-            evse_rating_w,
-            heater_ac_eq_w,
-        )?;
+        let (charge_demand_w, deadline_raise_active, charge_capability_w) = self
+            .compute_charging_power_w(
+                env.current_time,
+                dt,
+                charge_derate,
+                evse_rating_w,
+                heater_ac_eq_w,
+            )?;
 
         // Supply bound on the charger's AC input: `min(rating, dispatched
         // power_limit)` at home; the away charger's rating away (the away
         // site's EVSE is not dispatched through the home's power_limit).
-        let supply_bound_w = match self.connection_state {
-            EvConnectionState::HomePluggedIn => self
-                .power_limit_w
-                .map(|lim| evse_rating_w.min(lim.max(0.0)))
-                .unwrap_or(evse_rating_w),
-            _ => evse_rating_w,
-        };
+        let supply_bound_w = self.charge_input_ceiling_w();
         // A commanded `power_setpoint_w` (including a commanded 0.0) is a
         // total-draw bound on charge + heater AC-equivalent — UNLESS a
         // `DeadlineGuarantee` ready-by deadline raised the charge demand
@@ -1797,9 +1884,39 @@ impl Ev {
 
         // DR multiplier on the allocated AC total.
         let dr = self.dr_power_fraction();
+        let mut charge_ac_w = charge_ac_w * dr;
+        let mut heater_ac_w = heater_ac_w * dr;
+        let charge_headroom_w = self.charge_headroom_w(dt);
+        if let Some(controller) = &mut self.der1547 {
+            // The charge floor composes pack capability, SOC headroom, the
+            // charger input bound, and demand response. Under a binding
+            // PowerSetpoint the heater keeps its priority allocation; under
+            // the ordinary supply bound the adjusted charge leg has priority
+            // and the heater takes the remaining supply, up to its request.
+            let total_limit_w = total_bound_w * dr;
+            let mut charge_floor_w = charge_capability_w
+                .min(supply_bound_w)
+                .min(charge_headroom_w)
+                * dr;
+            if setpoint_binding {
+                charge_floor_w = charge_floor_w.min((total_limit_w - heater_ac_w).max(0.0));
+            }
+            let model_charge_ac_w = charge_ac_w;
+            let p_ref_w = controller.droop_charge_reference_w(
+                env.grid.frequency_hz,
+                self.connection_state == EvConnectionState::HomePluggedIn
+                    && !env.grid.grid_outage(),
+                -charge_ac_w,
+                -charge_floor_w,
+            );
+            charge_ac_w = (-p_ref_w).clamp(0.0, charge_floor_w);
+            if !setpoint_binding && charge_ac_w != model_charge_ac_w {
+                heater_ac_w = (heater_ac_eq_w * dr).min((total_limit_w - charge_ac_w).max(0.0));
+            }
+        }
         Ok(ChargeStepPower {
-            charge_leg_ac_w: charge_ac_w * dr,
-            heater_draw_w: (heater_ac_w * dr * self.charging_efficiency.max(0.01)),
+            charge_leg_ac_w: charge_ac_w,
+            heater_draw_w: heater_ac_w * self.charging_efficiency.max(0.01),
             export_ac_w: 0.0,
             is_discharge: false,
         })
@@ -2391,7 +2508,7 @@ impl Equipment for Ev {
         self.drive_shortfall_j = cp.drive_shortfall_j;
         self.pending_drive_j = cp.pending_drive_j;
         self.last_mode = cp.last_mode;
-        // The IEEE 1547 layer's run state: restored into the live
+        // The grid-code layer's run state: restored into the live
         // controller when the layer is configured (init_typed built it
         // from the config before load_state ran).
         self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;

@@ -366,3 +366,77 @@ class HvacStageTable(TypedDict):
     plf_cd: NotRequired[float]
     rating: NotRequired[HvacRating]
     autosize: bool
+
+
+# ---------------------------------------------------------------------------
+# DER grid-code configuration
+# ---------------------------------------------------------------------------
+
+GridCodeName = Literal[
+    "ieee_1547_cat_i",
+    "ieee_1547_cat_ii",
+    "ieee_1547_cat_iii",
+    "en_50549_1",
+    "as_nzs_4777_2_2020_a2_region_a",
+    "iec_61727",
+    "custom",
+]
+
+Der1547CategoryName = Literal["I", "II", "III"]
+
+DroopPowerReferenceName = Literal["rated_power", "frozen_power"]
+
+
+class Der1547Overrides(TypedDict):
+    """Operator overrides on a DER grid-code profile.
+
+    Every field names the standard parameter it overrides. A named profile
+    pins its nominal frequency and does not accept ``nominal_freq_hz``; a
+    profile whose response is fixed by the standard (AS/NZS 4777.2) or
+    disabled (IEC 61727) rejects the frequency-Watt parameters. An
+    out-of-range or non-finite value is a configuration error naming the
+    parameter.
+    """
+
+    uv1_v: NotRequired[float]
+    uv1_s: NotRequired[float]
+    uv2_v: NotRequired[float]
+    uv2_s: NotRequired[float]
+    ov1_v: NotRequired[float]
+    ov1_s: NotRequired[float]
+    ov2_v: NotRequired[float]
+    ov2_s: NotRequired[float]
+    nominal_freq_hz: NotRequired[float]
+    uf1_hz: NotRequired[float]
+    uf1_s: NotRequired[float]
+    uf2_hz: NotRequired[float]
+    uf2_s: NotRequired[float]
+    of1_hz: NotRequired[float]
+    of1_s: NotRequired[float]
+    of2_hz: NotRequired[float]
+    of2_s: NotRequired[float]
+    fw_db_of_hz: NotRequired[float]
+    fw_db_uf_hz: NotRequired[float]
+    fw_k_of: NotRequired[float]
+    fw_k_uf: NotRequired[float]
+    es_v_low_pu: NotRequired[float]
+    es_v_high_pu: NotRequired[float]
+    es_f_low_hz: NotRequired[float]
+    es_f_high_hz: NotRequired[float]
+    es_delay_s: NotRequired[float]
+    fw_of_ref: NotRequired[DroopPowerReferenceName]
+
+
+class Der1547Settings(TypedDict):
+    """A DER's grid-code response configuration.
+
+    Exactly one of ``category`` (the legacy IEEE 1547-2018
+    abnormal-performance category) or ``grid_code`` (a named profile, or
+    ``custom`` for a fully declared profile) must be set. ``overrides``
+    tunes the resolved profile; a named profile rejects
+    ``overrides.nominal_freq_hz``.
+    """
+
+    category: NotRequired[Der1547CategoryName]
+    grid_code: NotRequired[GridCodeName]
+    overrides: NotRequired[Der1547Overrides]

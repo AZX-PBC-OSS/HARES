@@ -4520,7 +4520,7 @@ impl Dwelling {
             equipment_modes,
             equipment_soc,
             equipment_power_w,
-            // The per-DER IEEE 1547 trip state, read from each
+            // The per-DER grid-code trip state, read from each
             // equipment's own telemetry snapshot (0.0 for equipment
             // without the channel: the unconfigured contract).
             equipment_der1547_tripped: self
@@ -4528,7 +4528,7 @@ impl Dwelling {
                 .iter()
                 .map(|eq| {
                     eq.telemetry()
-                        // allowed: the 1547 trip state is the equipment's published
+                        // allowed: the grid-code trip state is the equipment's published
                         // trip telemetry until the DER surface gains a typed field;
                         // the key is the shared tk:: constant.
                         .get(hares_types::telemetry_keys::DER1547_TRIPPED)

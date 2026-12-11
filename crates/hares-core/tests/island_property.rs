@@ -175,7 +175,8 @@ fn build_case(scratch: &Path, case: (usize, IslandCase)) -> Dwelling {
         // drives while grid-connected.
         der_1547: if c.trip_1547 {
             Some(hares_equipment::der1547::Der1547Settings {
-                category: hares_equipment::der1547::Der1547Category::CatII,
+                category: Some(hares_equipment::der1547::Der1547Category::CatII),
+                grid_code: None,
                 overrides: None,
             })
         } else {

@@ -1779,21 +1779,25 @@ the layer is not silent about it: the first grid excursion the layer
 declines to govern is warned once per equipment (naming the equipment,
 the excursion and the `der_1547` key) and every excursion event is
 counted in `der1547_unconfigured_excursions` telemetry. The excursion
-watch band scales with the declared service: the 60 Hz default band
-[58.5, 61.2] Hz is scaled proportionally to
-`simulation.grid.frequency_hz`, so a 50 Hz service watches
-[48.75, 51.0] Hz and nominal operation is not flagged. **Configured:**
-the block states the DER's assigned abnormal-performance category (I, II
-or III) and optionally overrides any parameter, including the profile's
-own `nominal_freq_hz` (default 60 Hz). A non-60 Hz nominal is a
-different grid code, so every frequency threshold and enter-service
-bound must be declared explicitly, and the resolved profile must match
-the declared service `simulation.grid.frequency_hz`: a 60 Hz profile
-cannot be attached to a 50 Hz service. The category selects the
-standard's default settings; the overrides are the operator-settable
-surface (each parameter maps to one of the standard's setting names, and
-an out-of-range or non-finite override is a configuration error naming
-the parameter).
+watch band is the service's grid-code continuous-operation band: the
+60 Hz default band [58.5, 61.2] Hz (with the category-III UV1 0.88 pu and
+shared OV1 1.10 pu), or the 50 Hz band [49.0, 51.0] Hz and
+[0.85, 1.10] pu shared by EN 50549-1 clause 4.4.2 and IEC 61727 clause
+5.2 on a 50 Hz service. **Configured:** the block names the DER's grid
+code: a legacy `category` (I, II or III), a named `grid_code`
+(`ieee_1547_cat_i`/`ii`/`iii`, `en_50549_1`,
+`as_nzs_4777_2_2020_a2_region_a`, `iec_61727`), or `custom`, plus
+optional parameter overrides. Exactly one of `category` and `grid_code`
+must be set. A named profile pins its nominal frequency (a non-standard
+service frequency belongs to `custom`), and the resolved profile must
+match the declared service `simulation.grid.frequency_hz`: a 60 Hz
+profile cannot be attached to a 50 Hz service. The legacy `category`
+path keeps its own `nominal_freq_hz` override plus the six-field
+completeness guard; a non-60 Hz nominal requires every frequency
+threshold and enter-service bound declared explicitly. The overrides are
+the operator-settable surface (each parameter maps to one of the
+standard's setting names, and an out-of-range or non-finite override is
+a configuration error naming the parameter).
 
 The category this model's defaults follow is **Category II** (the
 residential DER class the engine models). The default values, and the
@@ -1951,8 +1955,9 @@ fraction with the import and external power limits), and the pack's
 charge capability derate and a configured charging-curve LUT's fraction
 apply to the delivered charge through `clamp_power`. Without the bound
 an over-frequency excursion would absorb through a service's import
-limit or a full shed. The EV export's floor is zero (a
-generation-only inverter does not absorb), and an under-frequency
+limit or a full shed. An EV profile without charge-leg response keeps a
+zero export floor; EN 50549-1, custom, and AS/NZS storage instead carry the
+negative deliverable charge bound. An under-frequency
 excursion would export a near-reserve pack's heater headroom without
 the availability's heater budget, landing the pack's SOC below its
 reserve floor. Both ramps' references compose as the floor-bounded ask
@@ -1974,8 +1979,8 @@ named witness; the layer's inputs in parentheses):
 |---|---|---|
 | PV | the array's irradiance output (weather, soiling, shading), then the operator curtailment (fraction, then limit), then the layer's reference, then the DC follows the delivery. The availability input IS the irradiance-capped output, so the layer's window is the whole composition and no caller-side re-clamp exists | `pv::tests::witness_der1547_pv_droop_reference_never_exceeds_the_available_irradiance` (a falling sky inside a held excursion: the composed output is the dim sky's deliverable, not the stale anchor's ask) |
 | Battery | `determine_target_power` (whose `clamp_power` applies the temperature capability and a configured charging-curve LUT), then the layer's reference (the availability input = the deliverable discharge bound, the floor = the deliverable charge bound: the DR fraction, the import/export limits, the external power limit), then `clamp_power` again on the layered reference, then the pack's SOC and thermal machinery. The droop runs only on a step the pack is dispatched on: a zeroed row, a dead bus and a disconnected pack take no response (the trip tables still watch) | `battery::tests::witness_der1547_battery_droop_absorption_obeys_the_charge_bound` (the import limit, the full shed), `witness_der1547_layered_reference_delivery_obeys_the_charge_capability` (the cold pack's derate on the delivered charge) and `witness_der1547_an_unavailable_period_takes_no_droop_response` (the zeroed rows) |
-| EV (export leg) | `compute_discharge` (the heater's priority budget), then the layer's reference (the availability input = the resolved leg's own export budget times the DR fraction: its rating, the pack's energy above that leg's floor, and the heater's priority share, never the pack-wide dispatch ceiling that may be a smaller sibling leg's; the floor = 0) | `ev::tests::witness_der1547_ev_droop_export_obeys_the_heater_budgeted_ceiling` and `witness_der1547_ev_droop_availability_is_the_resolved_legs_budget` (both legs enabled: a smaller V2L rating does not bind the V2G leg's reference) |
-| EV (charge leg) | outside the layer entirely: the vehicle's load-side behavior (the charge leg is never the DER function), the droop anchor cleared on the steps it conducts. Both faces are the exclusion's: a sag neither trips it, and an over-frequency excursion does not curtail it (the configured step delivers the unconfigured twin's port power) | `ev::tests::witness_der1547_ev_export_trips_on_a_sustained_06pu_sag_and_charge_is_load_side` |
+| EV (export leg) | `compute_discharge` (the heater's priority budget), then the layer's reference (the availability input = the resolved leg's own export budget times the DR fraction: its rating, the pack's energy above that leg's floor, and the heater's priority share, never the pack-wide dispatch ceiling that may be a smaller sibling leg's; the floor = the negative deliverable charge bound for a storage profile, 0 for a generation profile). A reference that drives the leg into absorption is re-tagged as the charge leg, so the pack credits `P_ac * eta` and the port energy reconciles | `ev::tests::witness_der1547_ev_droop_export_obeys_the_heater_budgeted_ceiling`, `witness_der1547_ev_droop_availability_is_the_resolved_legs_budget` (both legs enabled: a smaller V2L rating does not bind the V2G leg's reference), `der1547_as_nzs_storage_response_ramps_ev_from_export_to_charge` (the AS/NZS stage-two ramp drives the export leg into absorption) and `der1547_as_nzs_storage_absorption_credits_the_pack_at_the_charger_efficiency` (the pack credits `P_ac * eta`) |
+| EV (home charge leg) | EN 50549-1 and custom storage apply the Generic response; AS/NZS storage applies its under-frequency charge curtailment and over-frequency ramp toward the negative deliverable charge bound. SOC headroom and the charger/setpoint allocation shared with the heater still govern; away charging remains on its own site's supply. IEEE profiles leave the charge leg bitwise and clear the droop anchor. The trip tables never govern the charge leg | `ev::tests::der1547_en50549_storage_response_governs_ev_charging`, `der1547_as_nzs_storage_response_curtails_ev_charging`, `der1547_as_nzs_charge_curtailment_frees_supply_for_the_heater`, `der1547_as_nzs_storage_charge_ramp_respects_the_soc_ceiling`, `der1547_as_nzs_storage_charge_response_respects_the_total_power_setpoint`, and `witness_der1547_ev_export_trips_on_a_sustained_06pu_sag_and_charge_is_load_side` |
 
 The PV needs no caller-side re-clamp and the battery needs one because
 of what each class's availability input can carry: the PV's input is
@@ -2008,9 +2013,10 @@ instead (its timers reset and a latched trip waits on the enter-service
 windows), because those inverters can be their island's grid-forming
 source and the layer must never trip one off the island it is holding up
 (the brownout round's F7 lesson). The EV's charge leg is the vehicle's
-load-side behavior and is not the DER function; the layer gates the
-export leg alone, while the battery's layer gates its inverter's both
-legs (one bidirectional DER inverter).
+load-side behavior and never trips, but a storage profile's frequency
+response still governs it; the layer's trip tables gate the export leg
+alone, while the battery's layer gates its inverter's both legs (one
+bidirectional DER inverter).
 
 The step's own availability follows from that scope. The EV's export
 function conducts only on a commanded discharge step, so the steps it
@@ -2033,12 +2039,12 @@ the battery's delay accrues on the period's in-window steps and the
 inverter can reconnect through the period, while the EV's unstepped
 layer holds its latch and its clock through it.
 
-The fail-safe is a per-step answer and never more: a non-finite bus
-voltage or frequency de-energizes the inverter for that step without
-latching it (a poisoned grid state is not evidence about any table's
-condition: no trip reason, no ride-through window spent, no
-enter-service time accrued), and the next finite step resumes the state
-exactly as it stood. The composition with the unavailable period follows
+The fail-safe de-energizes an inverter on a non-finite bus voltage or
+frequency and latches `input_invalid` on an untripped controller. The trip
+spends the ride-through timers and starts the enter-service wait from zero;
+an already-latched controller keeps its original reason and wait unchanged.
+Return to service still requires the resolved enter-service windows and
+delay. The composition with the unavailable period follows
 from each class's scope: the battery's layer steps through the period,
 so the fail-safe fires on its unavailable steps too; the EV's layer does
 not step there, so the period's idleness cannot fire it (an unstepped
@@ -2055,6 +2061,87 @@ full dynamic chain (the low-pass filter, the reaction time, momentary
 cessation, the enter-service soft-start ramp), is deferred: none of it
 is observable at the engine's timestep resolution, and each piece would
 be untestable behavior at this resolution rather than pinned physics.
+
+## The DER inverters resolve named grid-code profiles, and the dynamic-DER pieces are deferred
+
+The 50 Hz international profiles: the same `der_1547` surface accepts a
+named `grid_code` alongside the legacy `category`, so a PV, Battery or
+EV inverter can be configured against a primary-source 50 Hz grid code
+instead of a hand-declared 50 Hz override set. The named profiles and
+their tables:
+
+- **EN 50549-1:2019 + A1:2023 (static LFSM subset).** Nominal 50 Hz.
+  Clause 4.9.3 delegates the interface-protection thresholds to the
+  DSO, so this profile pins no trip defaults: all sixteen UV/OV/UF/OF
+  fields are mandatory, and an incomplete profile fails in one error
+  naming every absent field. LFSM-O: `dbOF = 0.20 Hz`, `kOF = 0.05`,
+  reference `FrozenPower` (`P_M`, the pre-disturbance output) for a
+  non-synchronous generator and `RatedPower` (`P_max`) for storage.
+  LFSM-U: `dbUF = 0.20 Hz`, `kUF = 0.05`, reference `RatedPower` for
+  both. Enter-service [0.85, 1.10] pu, [49.5, 50.2] Hz, 60 s.
+- **AS/NZS 4777.2:2020 + Amd 1:2021 + Amd 2:2024, Region A.** Nominal
+  50 Hz. Voltage trips UV2 70/230 pu / 2 s, UV1 180/230 pu / 11 s, OV1
+  265/230 pu / 2 s, OV2 275/230 pu / 0.2 s (Table 4.4). Single-stage
+  frequency trips UF1 = UF2 47.0 Hz / 2 s and OF1 = OF2 52.0 Hz /
+  0.2 s. The frequency-Watt curve is the standard's own (Table 4.5,
+  clauses 4.5.3.2/4.5.3.3): f_LLCO 49.75, f_ULCO 50.25, f_Pmax 48.0,
+  f_Pmin 52.0, f_stop-ch 49.0, f_transition 50.75 Hz. Generation ramps
+  under-frequency from the pre-disturbance output toward `P_max` at
+  `f_Pmax` and over-frequency toward zero at `f_Pmin`; storage
+  interpolates a discharge the same way, curtails a charging pack to
+  zero at `f_stop-ch`, curtails a discharging pack to zero at
+  `f_transition`, and ramps the charge toward the configured charge
+  floor at `f_Pmin`. A pack already charging preserves its charge rate
+  through the discharge-curtailment stage, and the stage-2 ramp starts
+  from that preserved rate so the curve is continuous at the
+  transition. Enter-service [207/230, 253/230] pu, [47.5, 50.15] Hz,
+  60 s. Amendment 3:2026 is a later table set and is deliberately not
+  aliased to this profile.
+- **IEC 61727:2004 (clauses 5.2 and 5.4).** Nominal 50 Hz, PV-only.
+  Voltage trips UV2 0.50 pu / 0.1 s, UV1 0.85 pu / 2 s, OV1 1.10 pu /
+  2 s, OV2 1.35 pu / 0.05 s. Single-stage frequency trips UF1 = UF2
+  49.0 Hz / 0.2 s, OF1 = OF2 51.0 Hz / 0.2 s. The frequency-Watt
+  function is disabled, so attaching the profile to an energy-storage
+  inverter or supplying any `fw_*` override fails closed. Enter-service
+  [0.85, 1.10] pu, [49.0, 51.0] Hz, 60 s (a modelling choice inside the
+  clause's 20 s to 300 s reconnection window).
+- **`custom`.** Every one of the twenty-six core fields (the nominal
+  frequency, the sixteen interface-protection fields, the four
+  frequency-Watt parameters and the five enter-service parameters) is
+  mandatory, so a custom profile can never inherit a 50 Hz trip point
+  from a 60 Hz default. `fw_of_ref` alone keeps a default
+  (`RatedPower`).
+- **IEEE 1547 categories I/II/III by name.** The named profiles resolve
+  to the same tables as the legacy categories, so a `grid_code` spelling
+  can replace `category` without changing the arithmetic; the legacy
+  `category` serde shape (`{"category":"II"}`) is unchanged.
+
+The technology is a property of the equipment, not the configuration:
+the PV inverter is a non-synchronous generator and the battery and EV
+inverters are energy-storage inverters. The profile resolves against
+that technology once at `init()`, so the per-step response carries no
+technology branch and no allocation. EN 50549-1 and custom storage apply
+the Generic response to the EV's home charge leg as well as its export leg;
+AS/NZS storage applies its charge curtailment at `f_stop-ch` and stage-2
+ramp toward the negative deliverable charge bound. SOC headroom and the
+charger's operator and heater allocation limits still govern. Away charging
+stays on its own site's supply. IEEE profiles retain their export-only
+charge-leg behavior, and non-synchronous or disabled profiles never govern
+charging. The single-stage 50 Hz
+profiles report the stage-1 label (`UF1`, `OF1`, and `UV1`/`OV1` for an
+identical voltage pair) while the numeric codes stay the historical
+`0..=9`; the deeper point's on-delay timer still fires first, and the
+label is remapped to the stage-1 name when the two stages are identical.
+
+The deferred dynamic-DER non-goals, stated so the boundary is explicit:
+the open-loop response timing (IEEE 5 s, EN 30 s, AS/NZS 1 s/10 s), the
+20 s hysteresis hold, the enter-service soft ramp-up (`es_ramp_s`, WGra
+16.67 %/min), the rolling 10-minute mean over-voltage (258 V), UVRT /
+OVRT, ROCOF, phase-jump immunity, reactive-power control (volt-var,
+volt-watt) and anti-islanding are not modeled. None is observable at the
+engine's timestep resolution, and each would be untestable behaviour at
+that resolution rather than pinned physics. IEEE 1547 immediate
+reconnection remains bit-identical.
 
 ## The DR release lands ahead of the solve, and the solve reads the thermostat's call
 

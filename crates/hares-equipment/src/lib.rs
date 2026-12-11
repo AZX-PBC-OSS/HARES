@@ -108,7 +108,8 @@ pub use config::{
 };
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547Overrides, Der1547Settings, Der1547State,
-    Der1547Tables, trip_reason,
+    Der1547Tables, Der1547Technology, DroopPowerReference, FrequencyResponseKind, GridCode,
+    trip_reason,
 };
 pub use ev::ChargingCurveLut;
 pub use ev::EV_AC_MAX_CHARGING_POWER_W;

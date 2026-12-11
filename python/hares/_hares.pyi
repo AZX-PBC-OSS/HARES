@@ -21,10 +21,25 @@ from ._hares_types import (
     ArrowStreamExportable as ArrowStreamExportable,
 )
 from ._hares_types import (
+    Der1547CategoryName as Der1547CategoryName,
+)
+from ._hares_types import (
+    Der1547Overrides as Der1547Overrides,
+)
+from ._hares_types import (
+    Der1547Settings as Der1547Settings,
+)
+from ._hares_types import (
+    DroopPowerReferenceName as DroopPowerReferenceName,
+)
+from ._hares_types import (
     FleetStepEntry,
     ProfilingSummary,
     SteppableBuildError,
     StepResult,
+)
+from ._hares_types import (
+    GridCodeName as GridCodeName,
 )
 from ._hares_types import (
     HvacCurveBounds as HvacCurveBounds,
@@ -1361,7 +1376,7 @@ class Battery:
         charging_curve_lut: str | dict[str, Any] | None = ...,
         ocv_table: list[tuple[float, float]] | dict[str, Any] | None = ...,
         uneg_table: list[tuple[float, float]] | dict[str, Any] | None = ...,
-        der_1547: dict[str, Any] | None = ...,
+        der_1547: Der1547Settings | None = ...,
     ) -> None: ...
     @staticmethod
     def from_product(product_id: BatteryProductId) -> Battery: ...
@@ -1459,7 +1474,7 @@ class PV:
         inverter_model: dict[str, Any] | None = None,
         export_limit_w: float | None = None,
         bifacial: dict[str, Any] | None = None,
-        der_1547: dict[str, Any] | None = ...,
+        der_1547: Der1547Settings | None = ...,
     ) -> None: ...
     def __repr__(self) -> str: ...
 
@@ -1627,7 +1642,7 @@ class EV:
         chemistry: BatteryChemistry | None = ...,
         fuel_economy_j_per_m: float | None = ...,
         charging_curve_lut: str | dict[str, Any] | None = ...,
-        der_1547: dict[str, Any] | None = ...,
+        der_1547: Der1547Settings | None = ...,
     ) -> None: ...
     @staticmethod
     def from_vehicle(vehicle_id: VehicleId) -> EV: ...

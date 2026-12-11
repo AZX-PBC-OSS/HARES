@@ -248,8 +248,8 @@ pub struct PyBattery {
     pub charging_curve_lut: Option<RegularGridInterpolator>,
     pub ocv_table: Option<OcvTable>,
     pub u_neg_table: Option<UNegTable>,
-    /// The inverter's IEEE 1547-2018 response surface (`der_1547`): a
-    /// dict with `category` ("I", "II" or "III") and optional
+    /// The inverter's grid-code response surface (`der_1547`): a dict with
+    /// exactly one legacy `category` or `grid_code`, plus optional
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
@@ -686,8 +686,8 @@ pub struct PyPv {
     /// construction so an unknown key or out-of-range value fails at
     /// `PV(...)`.
     pub bifacial: Option<hares_equipment::pv::PvBifacialConfig>,
-    /// The inverter's IEEE 1547-2018 response surface (`der_1547`): a
-    /// dict with `category` ("I", "II" or "III") and optional
+    /// The inverter's grid-code response surface (`der_1547`): a dict with
+    /// exactly one legacy `category` or `grid_code`, plus optional
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
@@ -927,8 +927,8 @@ pub struct PyEv {
     pub fuel_economy_j_per_m: Option<f64>,
     /// Optional 4D charging curve LUT (soc × temp × c_rate × soh → power_fraction).
     pub charging_curve_lut: Option<RegularGridInterpolator>,
-    /// The export inverter's IEEE 1547-2018 response surface (`der_1547`):
-    /// a dict with `category` ("I", "II" or "III") and optional
+    /// The export inverter's grid-code response surface (`der_1547`): a
+    /// dict with exactly one legacy `category` or `grid_code`, plus optional
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,

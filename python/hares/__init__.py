@@ -150,6 +150,11 @@ from ._hares import (
     size_pv_system,
 )
 from ._hares_types import (
+    Der1547CategoryName,
+    Der1547Overrides,
+    Der1547Settings,
+    DroopPowerReferenceName,
+    GridCodeName,
     HvacCurveBounds,
     HvacCurveRatingPoint,
     HvacCurveSet,
@@ -192,8 +197,12 @@ __all__ = [
     "Coverage",
     "DRLevel",
     "DepartureConstraint",
+    "Der1547CategoryName",
+    "Der1547Overrides",
+    "Der1547Settings",
     "Destination",
     "DispatchRequest",
+    "DroopPowerReferenceName",
     "DutyCycleComponent",
     # Core simulation
     "Dwelling",
@@ -229,6 +238,7 @@ __all__ = [
     "GasTariffBuilder",
     # Water heater equipment
     "GasWaterHeater",
+    "GridCodeName",
     "GridExportRule",
     "GridInteractionMetrics",
     "GridServiceConfig",

@@ -59,9 +59,21 @@ pub(super) fn initialized_pv(
     cfg: PvConfig,
     surfaces: Vec<SurfaceIrradiance>,
 ) -> (PV, EnvironmentState) {
+    initialized_pv_on_service(cfg, surfaces, 60.0)
+}
+
+/// Initializes a PV on a declared service whose nominal frequency is
+/// `nominal_frequency_hz`, so a 50 Hz grid-code profile can attach.
+pub(super) fn initialized_pv_on_service(
+    cfg: PvConfig,
+    surfaces: Vec<SurfaceIrradiance>,
+    nominal_frequency_hz: f64,
+) -> (PV, EnvironmentState) {
     let config =
         EquipmentConfig::from_typed("PV South".to_string(), "PV".to_string(), cfg).unwrap();
-    let env = env_with_surfaces(surfaces, 25.0);
+    let mut env = env_with_surfaces(surfaces, 25.0);
+    env.grid.nominal_frequency_hz = nominal_frequency_hz;
+    env.grid.frequency_hz = nominal_frequency_hz;
     let mut pv = PV::new(config.clone());
     pv.init(&config, &env).expect("PV initializes");
     (pv, env)
