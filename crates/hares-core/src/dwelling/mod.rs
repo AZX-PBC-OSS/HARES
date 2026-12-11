@@ -611,7 +611,7 @@ fn register_pv_surfaces(
     overrides: &Value,
 ) -> Result<()> {
     for spec in specs.iter().filter(|s| s.name == "PV") {
-        for orientation in pv_orientations(spec, overrides)? {
+        for orientation in pv_irradiance_orientations(spec, overrides)? {
             env.register_pv_orientation(orientation)?;
         }
     }
@@ -631,14 +631,17 @@ fn merged_pv_config(
         .require_typed::<hares_equipment::PvConfig>("PV")
 }
 
-/// A PV spec's array orientations, read from the same merged typed config
-/// the PV equipment initialises from.
-fn pv_orientations(
+/// A PV spec's irradiance orientations, read from the same merged typed
+/// config the PV equipment initialises from. Emits each array's front
+/// orientation plus its opposite-facing rear orientation when the array
+/// resolves to `OppositeSurface`, so the registered surfaces cover every
+/// surface the PV harvest reads.
+fn pv_irradiance_orientations(
     spec: &hares_input::EquipmentSpec,
     overrides: &Value,
 ) -> Result<Vec<hares_equipment::PvOrientation>> {
     let owner = spec.instance_name.as_deref().unwrap_or(&spec.name);
-    merged_pv_config(spec, overrides)?.array_orientations(owner)
+    merged_pv_config(spec, overrides)?.irradiance_orientations(owner)
 }
 
 /// Whether the override layers that reach the PV class explicitly name

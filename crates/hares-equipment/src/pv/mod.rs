@@ -168,15 +168,111 @@ fn compute_direct_power(
     (dc_power_w, ac_power_w)
 }
 
+/// The array's front shaded plane-of-array irradiance before the
+/// incidence-angle modifier and before soiling.
+///
+/// Mirrors the harvest's three shading branches so the `IAM_FACTOR`
+/// aggregate's denominator is the shaded POA the modifier acts on, not the
+/// soiled value; soiling is deliberately excluded so the ratio isolates the
+/// modifier. The harvest keeps its own inline branches because its uniform
+/// case multiplies soiling before the shading factor, and reusing this
+/// helper there would perturb the bitwise legacy parity.
+#[inline]
+fn shaded_front_poa_w_m2(
+    direct_w_m2: f64,
+    diffuse_w_m2: f64,
+    reflected_w_m2: f64,
+    factors: ShadingFactors,
+) -> f64 {
+    if factors.is_unshaded() {
+        (direct_w_m2 + diffuse_w_m2 + reflected_w_m2).max(0.0)
+    } else if let Some(factor) = factors.uniform() {
+        (direct_w_m2 + diffuse_w_m2 + reflected_w_m2).max(0.0) * factor
+    } else {
+        (direct_w_m2 * factors.beam
+            + diffuse_w_m2 * factors.diffuse
+            + reflected_w_m2 * factors.reflected)
+            .max(0.0)
+    }
+}
+
+/// The array's effective rear plane-of-array irradiance after rear shading,
+/// incidence-angle modifier and rear obstruction, before the bifaciality
+/// factor. Zero for a monofacial array; fails closed when an `OppositeSurface`
+/// array's registered rear surface is absent from the step's weather.
+fn array_rear_poa(
+    env: &EnvironmentState,
+    front_irr: &SurfaceIrradiance,
+    array: &PvArray,
+    month: u32,
+) -> crate::Result<f64> {
+    match &array.bifacial {
+        ResolvedBifacial::None => Ok(0.0),
+        ResolvedBifacial::OppositeSurface(model) => {
+            let surface_id = array.rear_surface_id.ok_or_else(|| {
+                HaresError::Equipment(format!(
+                    "PV array tilt={} azimuth={} has an OppositeSurface bifacial model but no \
+                     registered rear surface",
+                    array.tilt_deg, array.azimuth_deg
+                ))
+            })?;
+            let rear_surface = env
+                .weather
+                .solar_irradiance
+                .iter()
+                .find(|entry| entry.surface_id == surface_id)
+                .ok_or_else(|| {
+                    HaresError::Equipment(format!(
+                        "PV rear surface_id {surface_id} not found in weather.solar_irradiance"
+                    ))
+                })?;
+            let shading = array.rear_shading.factors(
+                env.weather.solar_altitude_deg,
+                env.weather.solar_azimuth_deg,
+                month,
+            );
+            Ok(model.rear_irradiance(
+                &array.iam,
+                OppositeSurfaceInputs {
+                    rear_surface,
+                    shading,
+                },
+            ))
+        }
+        ResolvedBifacial::GroundViewFactor(model) => {
+            let inputs = GroundViewFactorInputs {
+                front_aoi_rad: front_irr.angle_of_incidence_rad,
+                ghi_w_m2: env.weather.ghi_w_m2.max(0.0),
+                dni_w_m2: env.weather.dni_w_m2.max(0.0),
+                dhi_w_m2: env.weather.dhi_w_m2.max(0.0),
+                albedo: env.weather.ground_albedo,
+            };
+            Ok(model.rear_irradiance(&array.iam, inputs))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ArrayStepOutput {
     dc_power_w: f64,
     ac_power_w: f64,
+    /// The electrical plane-of-array irradiance (`G_elec`): the front
+    /// effective POA plus the bifaciality-weighted rear POA. Published as
+    /// `tk::IRRADIANCE_W_M2` and used for the DC power.
     irradiance_w_m2: f64,
     cell_temp_c: f64,
     /// The POA-weighted effective shading fraction for this array's step,
     /// aggregated into the capacity-weighted `tk::SHADING_FACTOR` telemetry.
     effective_shading: f64,
+    /// The front shaded POA before the incidence-angle modifier and before
+    /// soiling; the `IAM_FACTOR` aggregate's denominator.
+    front_shaded_poa_w_m2: f64,
+    /// The front shaded POA after the incidence-angle modifier and before
+    /// soiling; the `IAM_FACTOR` aggregate's numerator.
+    front_iam_poa_w_m2: f64,
+    /// The effective rear POA after rear shading, incidence-angle modifier
+    /// and rear obstruction, before the bifaciality factor.
+    rear_poa_w_m2: f64,
     interp_method: Option<InterpolationMethod>,
     #[cfg(any(test, feature = "observe"))]
     dc_power_kw_before_losses: f64,
@@ -233,6 +329,19 @@ pub struct PV {
     inverter_efficiency: f64,
     /// AC output cap imposed by physical inverter size (DC/AC ratio scenarios).
     inverter_capacity_w: Option<f64>,
+    /// The resolved part-load inverter model. `None` keeps the scalar
+    /// `inverter_efficiency` path (and the legacy 0-ULP arithmetic).
+    inverter_model: Option<ResolvedInverterModel>,
+    /// The device-terminal AC export ceiling [W], distinct from the
+    /// operator `power_limit_w`. `None` leaves the inverter's own clipping as
+    /// the only ceiling.
+    export_limit_w: Option<f64>,
+    /// Whether any array resolved an active incidence-angle modifier. Gates
+    /// the conditional `IAM_FACTOR` telemetry channel.
+    iam_active: bool,
+    /// Whether any array resolved an active bifacial model. Gates the
+    /// conditional `REAR_IRRADIANCE_W_M2` telemetry channel.
+    bifacial_active: bool,
     power_factor: f64,
     system_losses_fraction: f64,
     /// Effective system loss fraction after soiling-component reconciliation.
@@ -354,6 +463,10 @@ impl PV {
             capacity_w: 0.0,
             inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
             inverter_capacity_w: None,
+            inverter_model: None,
+            export_limit_w: None,
+            iam_active: false,
+            bifacial_active: false,
             power_factor: DEFAULT_POWER_FACTOR,
             system_losses_fraction: DEFAULT_SYSTEM_LOSSES_FRACTION,
             effective_system_losses_fraction: DEFAULT_SYSTEM_LOSSES_FRACTION,
@@ -421,7 +534,8 @@ impl PV {
         array: &PvArray,
         soiling_ratio: f64,
         factors: ShadingFactors,
-    ) -> ArrayStepOutput {
+        month: u32,
+    ) -> crate::Result<ArrayStepOutput> {
         // Soiling and shading reduce effective irradiance reaching the cells.
         // Applied before cell temperature and power calculations so that a
         // shaded/soiled panel also runs cooler (less absorbed irradiance as heat).
@@ -431,8 +545,26 @@ impl PV {
         // arrays scale the summed POA by their scalar factor directly rather
         // than through the POA-weighted division, preserving their bitwise
         // fast path. Geometric variants scale each component by its own
-        // view factor.
-        let irradiance_w_m2 = if factors.is_unshaded() {
+        // view factor. An active incidence-angle modifier scales each
+        // component by its own factor before the sum.
+        let tilt_rad = array.tilt_deg.to_radians();
+        let front_shaded_poa = shaded_front_poa_w_m2(
+            irr.direct_w_m2,
+            irr.diffuse_w_m2,
+            irr.reflected_w_m2,
+            factors,
+        );
+        let front_iam_poa = if array.iam.is_active() {
+            (irr.direct_w_m2 * factors.beam * array.iam.beam(irr.angle_of_incidence_rad)
+                + irr.diffuse_w_m2 * factors.diffuse * array.iam.diffuse(tilt_rad)
+                + irr.reflected_w_m2 * factors.reflected * array.iam.ground(tilt_rad))
+            .max(0.0)
+        } else {
+            front_shaded_poa
+        };
+        let irradiance_w_m2 = if array.iam.is_active() {
+            front_iam_poa * soiling_ratio
+        } else if factors.is_unshaded() {
             (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2).max(0.0) * soiling_ratio
         } else if let Some(factor) = factors.uniform() {
             (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2).max(0.0)
@@ -572,23 +704,35 @@ impl PV {
             // rather than in dc_no_losses so the before-losses value is
             // comparable with the non-LUT path (where irradiance already
             // includes soiling).
-            return ArrayStepOutput {
+            return Ok(ArrayStepOutput {
                 dc_power_w,
                 ac_power_w,
                 irradiance_w_m2,
                 cell_temp_c,
                 effective_shading,
+                front_shaded_poa_w_m2: front_shaded_poa,
+                front_iam_poa_w_m2: front_iam_poa,
+                rear_poa_w_m2: 0.0,
                 interp_method: Some(interp_method),
                 #[cfg(any(test, feature = "observe"))]
                 dc_power_kw_before_losses: dc_soiled,
                 #[cfg(any(test, feature = "observe"))]
                 lut_path_active: true,
-            };
+            });
         }
+
+        let rear_poa_w_m2 = array_rear_poa(env, irr, array, month)?;
+        // The electrical plane of array couples the bifaciality factor into
+        // the rear; the thermal plane absorbs both faces' irradiance
+        // unweighted (SAM PVWatts / Vogt et al. 2023). With no active
+        // bifacial model the factor is 0.0 and the rear is 0.0, so both sums
+        // reduce bit-for-bit to the front POA.
+        let g_elec_w_m2 = irradiance_w_m2 + array.bifacial.bifaciality_factor() * rear_poa_w_m2;
+        let g_thermal_w_m2 = irradiance_w_m2 + rear_poa_w_m2;
 
         let cell_temp_c = cell_temperature_noct_wind(
             ambient_temp_c,
-            irradiance_w_m2,
+            g_thermal_w_m2,
             array.noct_c,
             env.weather.wind_speed_m_s,
         );
@@ -596,27 +740,48 @@ impl PV {
         let gamma = array.module_type.gamma_per_c();
         let temp_derate = (1.0 + gamma * (cell_temp_c - DEFAULT_T_REF_C)).max(0.0);
         let dc_before_losses =
-            array.capacity_w * (irradiance_w_m2 / IRRADIANCE_AT_STC_W_M2) * temp_derate;
+            array.capacity_w * (g_elec_w_m2 / IRRADIANCE_AT_STC_W_M2) * temp_derate;
         let mut dc_power_w = dc_before_losses;
         dc_power_w *= 1.0 - self.effective_system_losses_fraction;
         let ac_power_w = (dc_power_w * self.inverter_efficiency).max(0.0);
 
-        ArrayStepOutput {
+        Ok(ArrayStepOutput {
             dc_power_w,
             ac_power_w,
-            irradiance_w_m2,
+            irradiance_w_m2: g_elec_w_m2,
             cell_temp_c,
             effective_shading,
+            front_shaded_poa_w_m2: front_shaded_poa,
+            front_iam_poa_w_m2: front_iam_poa,
+            rear_poa_w_m2,
             interp_method: None,
             #[cfg(any(test, feature = "observe"))]
             dc_power_kw_before_losses: dc_before_losses,
             #[cfg(any(test, feature = "observe"))]
             lut_path_active: false,
-        }
+        })
     }
 
     fn total_dc_capacity(&self) -> f64 {
         self.arrays.iter().map(|a| a.capacity_w).sum()
+    }
+
+    /// The DC power that produces a given AC delivery through the active
+    /// conversion path: the part-load model's exact inverse when one is
+    /// configured, else the scalar efficiency division (bit-identical to the
+    /// legacy droop back-calculation). Fails closed when a model cannot
+    /// invert the target.
+    fn dc_from_ac(&self, ac_w: f64) -> crate::Result<f64> {
+        match &self.inverter_model {
+            Some(model) => model.dc_from_ac(ac_w).map_err(|err| {
+                HaresError::Equipment(format!(
+                    "PV '{}': the der_1547 droop's AC reference {ac_w} W cannot be inverted to \
+                     DC: {err}",
+                    self.descriptor.name
+                ))
+            }),
+            None => Ok(ac_w / self.inverter_efficiency),
+        }
     }
 
     fn apply_inverter_limits(&self, p_w: f64, q_var: f64) -> (f64, f64) {
@@ -734,6 +899,7 @@ impl PV {
                 &single_array[..]
             }
         };
+        let resolution_deg = self.surface_resolution_deg;
         self.arrays = array_specs
             .iter()
             .zip(&orientations)
@@ -752,14 +918,46 @@ impl PV {
                     .transpose()?
                     .unwrap_or(ArrayType::OpenRack);
                 // Per-array override wins; otherwise the system-level
-                // fallback; otherwise unshaded.
-                let shading = spec
-                    .shading
-                    .as_ref()
-                    .or(c.shading.as_ref())
+                // fallback; otherwise unshaded / inactive.
+                let shading_config = spec.shading.as_ref().or(c.shading.as_ref());
+                let shading = shading_config
                     .map(|config| config.resolve(orientation.tilt_deg, orientation.azimuth_deg))
                     .transpose()?
                     .unwrap_or_default();
+                let iam = spec
+                    .iam
+                    .as_ref()
+                    .or(c.iam.as_ref())
+                    .map(|config| config.resolve())
+                    .transpose()?
+                    .unwrap_or_default();
+                let bifacial = spec
+                    .bifacial
+                    .as_ref()
+                    .or(c.bifacial.as_ref())
+                    .map(|config| config.resolve(orientation.tilt_deg.to_radians()))
+                    .transpose()?
+                    .unwrap_or_default();
+                // The opposite-facing rear orientation and its own shading:
+                // the same derivation `PvConfig::irradiance_orientations`
+                // makes, so the surface the roster registers and the surface
+                // this array reads cannot diverge.
+                let rear_orientation = match &bifacial {
+                    ResolvedBifacial::OppositeSurface(_) => Some((
+                        180.0 - orientation.tilt_deg,
+                        array_config::normalize_azimuth(orientation.azimuth_deg + 180.0),
+                    )),
+                    _ => None,
+                };
+                let rear_surface_id = rear_orientation
+                    .map(|(tilt, azimuth)| {
+                        surface_id_for_orientation(tilt, azimuth, resolution_deg)
+                    })
+                    .transpose()?;
+                let rear_shading = match (shading_config, rear_orientation) {
+                    (Some(config), Some((tilt, azimuth))) => config.resolve(tilt, azimuth)?,
+                    _ => ResolvedShading::default(),
+                };
                 let array = PvArray {
                     tilt_deg: orientation.tilt_deg,
                     azimuth_deg: orientation.azimuth_deg,
@@ -770,12 +968,18 @@ impl PV {
                     surface_id: Some(orientation.surface_id),
                     sam_lut_path: spec.sam_lut_path.clone(),
                     shading,
+                    iam,
+                    bifacial,
+                    rear_surface_id,
+                    rear_shading,
                 };
                 array.validate()?;
                 Ok(array)
             })
             .collect::<crate::Result<Vec<_>>>()?;
         self.roof_attachments = c.roof_attachments();
+        self.iam_active = self.arrays.iter().any(|array| array.iam.is_active());
+        self.bifacial_active = self.arrays.iter().any(|array| array.bifacial.is_active());
 
         self.inverter_efficiency = c
             .inverter_efficiency
@@ -783,6 +987,22 @@ impl PV {
             .clamp(0.0, 1.0);
 
         self.inverter_capacity_w = c.inverter_capacity_w;
+        // The part-load inverter model, resolved against the AC rating
+        // `inverter_capacity_w` (the single source of the rating, which
+        // `PvConfig::validate` requires alongside the model).
+        self.inverter_model = match &c.inverter_model {
+            Some(model) => {
+                let p_ac0_w = self.inverter_capacity_w.ok_or_else(|| {
+                    HaresError::Equipment(
+                        "PV inverter_model requires inverter_capacity_w as the AC rating"
+                            .to_string(),
+                    )
+                })?;
+                Some(model.resolve(p_ac0_w)?)
+            }
+            None => None,
+        };
+        self.export_limit_w = c.export_limit_w;
         // PvConfig::validate() (called above) rejects any configured
         // power_factor that is non-finite or outside (0, 1], matching
         // battery/EV config validation — a misconfigured pf fails at init
@@ -793,15 +1013,19 @@ impl PV {
         // tan_phi = 0 → no reactive output.
         self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
         // The IEEE 1547 layer: built from the config's `der_1547` block.
-        // The droop's per-unit base is the inverter's active-power rating
-        // at unity power factor: the explicit inverter capacity when
-        // configured, else the DC nameplate times the inverter
-        // efficiency (the model's AC ceiling).
+        // The active electrical path's droop base is the same hardware
+        // rating the conversion and apparent-power limit use: the explicit
+        // inverter capacity, else total DC capacity. Preserve the legacy
+        // nameplate-times-efficiency base only when that path is inactive.
         self.der1547 = match &c.der_1547 {
             Some(settings) => {
-                let p_max_w = self
-                    .inverter_capacity_w
-                    .unwrap_or(self.capacity_w * self.inverter_efficiency);
+                let p_max_w = self.inverter_capacity_w.unwrap_or_else(|| {
+                    if self.inverter_model.is_some() || self.export_limit_w.is_some() {
+                        self.total_dc_capacity()
+                    } else {
+                        self.capacity_w * self.inverter_efficiency
+                    }
+                });
                 Some(Der1547Controller::new(
                     settings,
                     p_max_w,
@@ -846,6 +1070,19 @@ impl PV {
                     array.tilt_deg, array.azimuth_deg, surface_id
                 )));
             };
+            if let Some(rear_id) = array.rear_surface_id
+                && !env
+                    .weather
+                    .solar_irradiance
+                    .iter()
+                    .any(|entry| entry.surface_id == rear_id)
+            {
+                return Err(HaresError::Equipment(format!(
+                    "PV array tilt={} azimuth={} has no matching rear SurfaceIrradiance entry \
+                     (surface_id={rear_id})",
+                    array.tilt_deg, array.azimuth_deg
+                )));
+            }
             if let Some(path) = array.sam_lut_path.as_deref() {
                 let lut = PvLut::from_path(Path::new(path))?;
                 let source = self.descriptor.name.clone();
@@ -1018,6 +1255,37 @@ impl PV {
             .map(|s| s.soiling_ratio())
             .unwrap_or(1.0);
         self.telemetry.set(tk::SOILING_RATIO, init_soiling_ratio);
+        // Conditional internal telemetry: a channel is declared and
+        // registered only while an array resolves the model that produces
+        // it. The descriptor's declarations are rebuilt from the base list
+        // first so a re-init never duplicates a field, and an inactive
+        // channel is unregistered (never removed, which would leave a NaN
+        // tombstone rejected by JSON checkpoints).
+        self.descriptor.telemetry_fields = telemetry_fields();
+        if self.iam_active {
+            self.telemetry.insert(tk::IAM_FACTOR, 1.0);
+            self.descriptor.telemetry_fields.push(TelemetryField::ratio(
+                tk::IAM_FACTOR,
+                "Aggregate post-IAM front plane-of-array irradiance over the pre-IAM \
+                 shaded front plane-of-array irradiance",
+            ));
+        } else {
+            self.telemetry.unregister(tk::IAM_FACTOR);
+        }
+        if self.bifacial_active {
+            self.telemetry.insert(tk::REAR_IRRADIANCE_W_M2, 0.0);
+            self.descriptor
+                .telemetry_fields
+                .push(TelemetryField::flow_mean(
+                    tk::REAR_IRRADIANCE_W_M2,
+                    hares_types::Unit::WattPerSquareMeter,
+                    "Capacity-weighted effective rear plane-of-array irradiance after rear \
+                     shading, incidence-angle modifier and rear obstruction, before the \
+                     bifaciality factor",
+                ));
+        } else {
+            self.telemetry.unregister(tk::REAR_IRRADIANCE_W_M2);
+        }
         self.core_output = CoreOutput::default();
         Ok(())
     }
@@ -1078,16 +1346,28 @@ impl Equipment for PV {
     }
 
     fn pv_orientations(&self) -> Vec<PvOrientation> {
-        self.arrays
-            .iter()
-            .filter_map(|array| {
-                array.surface_id.map(|surface_id| PvOrientation {
+        // Front and opposite-facing rear orientations, in the same order
+        // `PvConfig::irradiance_orientations` emits, so the surfaces the
+        // assembly registered and the surfaces the live roster reconciles
+        // cannot diverge.
+        let mut orientations = Vec::with_capacity(self.arrays.len() * 2);
+        for array in &self.arrays {
+            if let Some(surface_id) = array.surface_id {
+                orientations.push(PvOrientation {
                     tilt_deg: array.tilt_deg,
                     azimuth_deg: array.azimuth_deg,
                     surface_id,
-                })
-            })
-            .collect()
+                });
+            }
+            if let Some(surface_id) = array.rear_surface_id {
+                orientations.push(PvOrientation {
+                    tilt_deg: 180.0 - array.tilt_deg,
+                    azimuth_deg: array_config::normalize_azimuth(array.azimuth_deg + 180.0),
+                    surface_id,
+                });
+            }
+        }
+        orientations
     }
 
     fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
@@ -1165,6 +1445,9 @@ impl Equipment for PV {
         let mut total_cell_temp_weighted = 0.0;
         let mut total_capacity_w = 0.0;
         let mut total_shading_weighted = 0.0;
+        let mut total_iam_pre_weighted = 0.0;
+        let mut total_iam_post_weighted = 0.0;
+        let mut total_rear_weighted = 0.0;
         let mut lut_nn_fallback = false;
         #[cfg(feature = "observe")]
         let (mut any_lut_path, mut total_dc_before_losses) = (false, 0.0);
@@ -1192,7 +1475,7 @@ impl Equipment for PV {
                 env.weather.solar_azimuth_deg,
                 month,
             );
-            let output = self.step_one_array(env, irr, array, soiling_ratio, factors);
+            let output = self.step_one_array(env, irr, array, soiling_ratio, factors, month)?;
             if output.interp_method == Some(InterpolationMethod::NearestNeighbor) {
                 lut_nn_fallback = true;
             }
@@ -1208,18 +1491,52 @@ impl Equipment for PV {
             total_irradiance_weighted += output.irradiance_w_m2 * array.capacity_w;
             total_cell_temp_weighted += output.cell_temp_c * array.capacity_w;
             total_shading_weighted += output.effective_shading * array.capacity_w;
+            total_iam_pre_weighted += output.front_shaded_poa_w_m2 * array.capacity_w;
+            total_iam_post_weighted += output.front_iam_poa_w_m2 * array.capacity_w;
+            total_rear_weighted += output.rear_poa_w_m2 * array.capacity_w;
             total_capacity_w += array.capacity_w;
         }
 
-        // Apply operator curtailment fraction.
+        // Hardware AC conversion. The part-load model converts the aggregate
+        // DC once and reports the energy clipped at its AC rating; the scalar
+        // path (an export cap without a model) clips per the inverter
+        // capacity. The legacy path pre-clips nothing here: its clipping is
+        // booked by `apply_inverter_limits` below, exactly as before, so the
+        // no-active-model arithmetic stays bit-for-bit.
+        let active_electrical = self.inverter_model.is_some() || self.export_limit_w.is_some();
+        let (mut total_ac_power_w, mut hw_clipping_w) = if let Some(model) = &self.inverter_model {
+            model.ac_from_dc(total_dc_power_w)
+        } else if active_electrical {
+            let inv_cap = self
+                .inverter_capacity_w
+                .unwrap_or_else(|| self.total_dc_capacity());
+            let hw_ac_w = total_ac_power_w.min(inv_cap);
+            (hw_ac_w, (total_ac_power_w - hw_ac_w).max(0.0))
+        } else {
+            (total_ac_power_w, 0.0)
+        };
+        // A part-load curve produces zero here only at or below its
+        // self-consumption onset. The night-tare clamp suppresses reactive
+        // delivery as well as active generation, including an explicit Q
+        // command, without discarding the array's DC-side observation.
+        let part_load_inverter_dark = self.inverter_model.is_some() && total_ac_power_w == 0.0;
+
+        // Apply operator curtailment fraction, then the operator power limit
+        // and the device export ceiling. A device-terminal export cap is
+        // distinct from the site-level limit; both bound the AC delivery and
+        // the reduction is booked as curtailment.
         if self.curtailment_fraction > 0.0 {
             total_ac_power_w *= 1.0 - self.curtailment_fraction;
         }
-
-        // Apply operator curtailment limit (control signal).
         let unclipped_ac_w = total_ac_power_w;
-        if let Some(limit_w) = self.power_limit_w {
-            total_ac_power_w = total_ac_power_w.min(limit_w.max(0.0));
+        let limit_w = match (self.power_limit_w, self.export_limit_w) {
+            (Some(power), Some(export)) => Some(power.max(0.0).min(export)),
+            (Some(power), None) => Some(power.max(0.0)),
+            (None, Some(export)) => Some(export),
+            (None, None) => None,
+        };
+        if let Some(limit_w) = limit_w {
+            total_ac_power_w = total_ac_power_w.min(limit_w);
         }
         let curtailment_w = (unclipped_ac_w - total_ac_power_w).max(0.0);
 
@@ -1234,6 +1551,9 @@ impl Equipment for PV {
         if !inverter_online {
             total_ac_power_w = 0.0;
             total_dc_power_w = 0.0;
+            // The inverter delivers nothing because the bus is dead, not
+            // because of its rating: book no hardware clipping for the step.
+            hw_clipping_w = 0.0;
         }
 
         // The configured IEEE 1547 layer: the abnormal-condition trip
@@ -1267,6 +1587,7 @@ impl Equipment for PV {
                 if outcome.tripped {
                     total_ac_power_w = 0.0;
                     total_dc_power_w = 0.0;
+                    hw_clipping_w = 0.0;
                     inverter_online = false;
                 } else if outcome.p_ref_w != total_ac_power_w {
                     // The reference governs whenever it differs from the
@@ -1284,7 +1605,7 @@ impl Equipment for PV {
                     // layer's operator-bound inputs, while this
                     // availability input already is the full capability.
                     total_ac_power_w = outcome.p_ref_w;
-                    total_dc_power_w = total_ac_power_w / self.inverter_efficiency;
+                    total_dc_power_w = self.dc_from_ac(total_ac_power_w)?;
                 }
                 der1547_tripped = outcome.tripped;
                 der1547_reason = outcome.trip_reason;
@@ -1332,7 +1653,7 @@ impl Equipment for PV {
         // override; only `None` falls through to the power-factor baseline.
         // A tripped inverter (de-energized bus) produces no vars regardless
         // of any commanded setpoint.
-        let (bus_q_var, q_source) = if !inverter_online {
+        let (bus_q_var, q_source) = if !inverter_online || part_load_inverter_dark {
             (0.0, 0.0_f64)
         } else {
             match self.q_setpoint_var {
@@ -1355,7 +1676,7 @@ impl Equipment for PV {
         // function receives the signed bus_q and returns a magnitude-clamped
         // signed q that respects the inverter's apparent-power rating.
         let (final_p_w, final_q_var) = self.apply_inverter_limits(total_ac_power_w, bus_q_var);
-        let inverter_clipping_w = (total_ac_power_w - final_p_w).max(0.0);
+        let inverter_clipping_w = hw_clipping_w + (total_ac_power_w - final_p_w).max(0.0);
 
         // T-0424 invariant: if an explicit ReactiveSetpoint { var: 0.0 }
         // was applied (q_setpoint_active && q_setpoint_source == 1 for
@@ -1437,8 +1758,20 @@ impl Equipment for PV {
         self.telemetry.set(tk::CELL_TEMP_C, mean_cell_temp_c);
         self.telemetry
             .set(tk::IRRADIANCE_W_M2, mean_irradiance_w_m2);
+        // With a part-load model the efficiency is the realised AC over the
+        // aggregate DC; without one the scalar efficiency is reported
+        // unchanged (0-ULP legacy parity).
+        let efficiency_telemetry = if self.inverter_model.is_some() {
+            if total_dc_power_w > 0.0 {
+                final_p_w / total_dc_power_w
+            } else {
+                0.0
+            }
+        } else {
+            self.inverter_efficiency
+        };
         self.telemetry
-            .set(tk::INVERTER_EFFICIENCY, self.inverter_efficiency);
+            .set(tk::INVERTER_EFFICIENCY, efficiency_telemetry);
         self.telemetry.set(tk::CURTAILMENT_KW, curtailment_w);
         self.telemetry
             .set(tk::INVERTER_CLIPPING_KW, inverter_clipping_w);
@@ -1449,6 +1782,26 @@ impl Equipment for PV {
             1.0
         };
         self.telemetry.set(tk::SHADING_FACTOR, mean_shading_factor);
+        if self.iam_active {
+            // Aggregate post-IAM front POA over the pre-IAM shaded front POA;
+            // 1.0 when the denominator is zero (night, or a fully shaded
+            // array).
+            let iam_factor = if total_iam_pre_weighted > 0.0 {
+                total_iam_post_weighted / total_iam_pre_weighted
+            } else {
+                1.0
+            };
+            self.telemetry.set(tk::IAM_FACTOR, iam_factor);
+        }
+        if self.bifacial_active {
+            let mean_rear_irradiance_w_m2 = if total_capacity_w > 0.0 {
+                total_rear_weighted / total_capacity_w
+            } else {
+                0.0
+            };
+            self.telemetry
+                .set(tk::REAR_IRRADIANCE_W_M2, mean_rear_irradiance_w_m2);
+        }
         self.telemetry.set(tk::Q_SOURCE, q_source);
         self.telemetry
             .set(tk::PV_LUT_INTERP_METHOD, f64::from(lut_nn_fallback));
@@ -1760,15 +2113,16 @@ fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::flow_mean(
             tk::IRRADIANCE_W_M2,
             hares_types::Unit::WattPerSquareMeter,
-            "Capacity-weighted average incident irradiance on PV arrays",
+            "Capacity-weighted effective electrical plane-of-array irradiance, including \
+             optical modifiers, front soiling and bifaciality-weighted rear irradiance",
         ),
         TelemetryField::ratio(
             tk::INVERTER_EFFICIENCY,
-            "Inverter efficiency applied to DC power",
+            "Configured scalar efficiency, or realised AC/DC ratio with a part-load model",
         ),
         TelemetryField::power_kw(
             tk::CURTAILMENT_KW,
-            "Power curtailed by active PowerLimit signal",
+            "Power curtailed by the active power limit or device export limit",
         ),
         TelemetryField::power_kw(
             tk::INVERTER_CLIPPING_KW,
@@ -1868,9 +2222,9 @@ mod tests {
         ArrayType, DEFAULT_GAMMA_PER_C, DEFAULT_INVERTER_EFFICIENCY, DEFAULT_NOCT_C,
         DEFAULT_POWER_FACTOR, DEFAULT_SYSTEM_LOSSES_FRACTION, Equipment, EquipmentConfig,
         ModuleType, NOCT_REFERENCE_IRRADIANCE_W_M2, NOCT_REFERENCE_TEMP_C, PV,
-        PVWATTS_SOILING_COMPONENT, PvArray, PvArraySpec, PvConfig, PvShadingConfig,
-        ResolvedShading, ResolvedZip, ShadingFactors, cell_temperature_noct_wind,
-        surface_id_for_orientation,
+        PVWATTS_SOILING_COMPONENT, PvArray, PvArraySpec, PvBifacialConfig, PvConfig, PvIamConfig,
+        PvInverterModelConfig, PvShadingConfig, ResolvedBifacial, ResolvedIam, ResolvedShading,
+        ResolvedZip, ShadingFactors, cell_temperature_noct_wind, surface_id_for_orientation,
     };
     use crate::der1547::Der1547Settings;
 
@@ -5507,6 +5861,10 @@ mod tests {
             surface_id: Some(1),
             sam_lut_path: None,
             shading: ResolvedShading::default(),
+            iam: ResolvedIam::default(),
+            bifacial: ResolvedBifacial::default(),
+            rear_surface_id: None,
+            rear_shading: ResolvedShading::default(),
         };
 
         // At STC: irradiance=1000, temp=25, wind=1.0, losses=0, inv_eff=1.0
@@ -6105,8 +6463,16 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_a =
-            pv_a.step_one_array(&env, irr_a, &pv_a.arrays[0], 1.0, ShadingFactors::UNSHADED);
+        let out_a = pv_a
+            .step_one_array(
+                &env,
+                irr_a,
+                &pv_a.arrays[0],
+                1.0,
+                ShadingFactors::UNSHADED,
+                0,
+            )
+            .expect("the non-LUT harvest succeeds");
         let dc_a = out_a.dc_power_w;
 
         // PV B: soiling active, system_losses = 0.14, effective = 0.12
@@ -6124,8 +6490,16 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_b =
-            pv_b.step_one_array(&env, irr_b, &pv_b.arrays[0], 0.97, ShadingFactors::UNSHADED);
+        let out_b = pv_b
+            .step_one_array(
+                &env,
+                irr_b,
+                &pv_b.arrays[0],
+                0.97,
+                ShadingFactors::UNSHADED,
+                0,
+            )
+            .expect("the non-LUT harvest succeeds");
         let dc_b = out_b.dc_power_w;
 
         // Both should produce DC within a 2% relative tolerance: the layered
@@ -6318,13 +6692,16 @@ mod tests {
 
         // 10% soiling (ratio = 0.90), no shading.
         let soil_ratio = 0.90;
-        let output = pv.step_one_array(
-            &env,
-            irr,
-            &pv.arrays[0],
-            soil_ratio,
-            ShadingFactors::UNSHADED,
-        );
+        let output = pv
+            .step_one_array(
+                &env,
+                irr,
+                &pv.arrays[0],
+                soil_ratio,
+                ShadingFactors::UNSHADED,
+                0,
+            )
+            .expect("the LUT harvest succeeds");
 
         assert!(output.lut_path_active, "must use LUT path");
         let dc = output.dc_power_w;
@@ -6420,13 +6797,16 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_no_lut = pv_no_lut.step_one_array(
-            &env,
-            irr,
-            &pv_no_lut.arrays[0],
-            soil_ratio,
-            ShadingFactors::UNSHADED,
-        );
+        let out_no_lut = pv_no_lut
+            .step_one_array(
+                &env,
+                irr,
+                &pv_no_lut.arrays[0],
+                soil_ratio,
+                ShadingFactors::UNSHADED,
+                0,
+            )
+            .expect("the non-LUT harvest succeeds");
         let ac_no_lut = out_no_lut.ac_power_w;
         let dc_no_lut = out_no_lut.dc_power_w;
 
@@ -6486,13 +6866,16 @@ mod tests {
             .iter()
             .find(|e| e.surface_id == sid)
             .unwrap();
-        let out_lut = pv_lut.step_one_array(
-            &env_lut,
-            irr_lut,
-            &pv_lut.arrays[0],
-            soil_ratio,
-            ShadingFactors::UNSHADED,
-        );
+        let out_lut = pv_lut
+            .step_one_array(
+                &env_lut,
+                irr_lut,
+                &pv_lut.arrays[0],
+                soil_ratio,
+                ShadingFactors::UNSHADED,
+                0,
+            )
+            .expect("the LUT harvest succeeds");
         let ac_lut_path = out_lut.ac_power_w;
         let dc_lut_path = out_lut.dc_power_w;
 
@@ -7092,5 +7475,843 @@ mod tests {
         let after = hares_types::alloc_count::thread_allocations()
             .expect("the test build installs the counting allocator");
         assert_eq!(after, before, "PV::step must not allocate");
+    }
+
+    // --- Active optical harvest, part-load inverter, export cap, bifacial ---
+
+    fn front_surface_id(cfg: &PvConfig) -> u32 {
+        cfg.array_orientations("PV South")
+            .expect("the front orientation resolves")[0]
+            .surface_id
+    }
+
+    fn sunny_front(surface_id: u32) -> SurfaceIrradiance {
+        SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: 800.0,
+            diffuse_w_m2: 100.0,
+            reflected_w_m2: 50.0,
+            angle_of_incidence_rad: 0.5,
+        }
+    }
+
+    fn dim_front(surface_id: u32) -> SurfaceIrradiance {
+        SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: 10.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        }
+    }
+
+    fn very_sunny_front(surface_id: u32) -> SurfaceIrradiance {
+        SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: 1600.0,
+            diffuse_w_m2: 150.0,
+            reflected_w_m2: 50.0,
+            angle_of_incidence_rad: 0.5,
+        }
+    }
+
+    fn rear_surface(surface_id: u32) -> SurfaceIrradiance {
+        SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: 300.0,
+            diffuse_w_m2: 80.0,
+            reflected_w_m2: 40.0,
+            angle_of_incidence_rad: 0.3,
+        }
+    }
+
+    fn initialized_pv(cfg: PvConfig, surfaces: Vec<SurfaceIrradiance>) -> (PV, EnvironmentState) {
+        let config =
+            EquipmentConfig::from_typed("PV South".to_string(), "PV".to_string(), cfg).unwrap();
+        let env = env_with_surfaces(surfaces, 25.0);
+        let mut pv = PV::new(config.clone());
+        pv.init(&config, &env).expect("PV initializes");
+        (pv, env)
+    }
+
+    fn step_once(pv: &mut PV, env: &EnvironmentState) -> PortSlots {
+        let mut ports = PortSlots::default();
+        pv.step(env, Duration::from_secs(900), &mut ports)
+            .expect("the step succeeds");
+        ports
+    }
+
+    fn declared_field_count(pv: &PV, key: &str) -> usize {
+        pv.descriptor()
+            .telemetry_fields
+            .iter()
+            .filter(|field| field.name.as_ref() == key)
+            .count()
+    }
+
+    fn sandia_model() -> PvInverterModelConfig {
+        PvInverterModelConfig::Sandia {
+            p_dc0_w: 5200.0,
+            p_s0_w: 100.0,
+            c0_per_w: -2e-6,
+        }
+    }
+
+    fn tabulated_model() -> PvInverterModelConfig {
+        PvInverterModelConfig::Tabulated {
+            points: vec![(0.2, 0.94), (1.0, 0.96)],
+            p_s0_w: Some(100.0),
+            p_dc_rated_w: None,
+        }
+    }
+
+    fn part_load_config(model: PvInverterModelConfig, export_limit_w: Option<f64>) -> PvConfig {
+        let mut cfg = base_pv_typed_config();
+        cfg.inverter_efficiency = None;
+        cfg.inverter_capacity_w = Some(5000.0);
+        cfg.inverter_model = Some(model);
+        cfg.export_limit_w = export_limit_w;
+        cfg
+    }
+
+    fn opposite_surface_config(bifaciality_factor: f64) -> PvConfig {
+        let mut cfg = base_pv_typed_config();
+        cfg.bifacial = Some(PvBifacialConfig::OppositeSurface {
+            bifaciality_factor,
+            rear_obstruction_factor: 1.0,
+        });
+        cfg
+    }
+
+    #[test]
+    fn active_iam_variants_attenuate_the_front_and_publish_the_factor() {
+        let variants = [
+            PvIamConfig::MartinRuiz { a_r: 0.16 },
+            PvIamConfig::Physical {
+                n: 1.526,
+                k_per_m: 4.0,
+                thickness_m: 0.002,
+            },
+            PvIamConfig::Tabulated {
+                points: vec![(0.0, 1.0), (60.0, 0.9)],
+            },
+        ];
+
+        let mut base_cfg = base_pv_typed_config();
+        base_cfg.iam = None;
+        let base_sid = front_surface_id(&base_cfg);
+        let (mut base, env) = initialized_pv(base_cfg, vec![sunny_front(base_sid)]);
+        step_once(&mut base, &env);
+        let base_irradiance = base.telemetry().get(tk::IRRADIANCE_W_M2).unwrap();
+        assert_eq!(
+            base.telemetry().get(tk::IAM_FACTOR),
+            None,
+            "no IAM_FACTOR channel without an active modifier"
+        );
+
+        for iam in variants {
+            let mut cfg = base_pv_typed_config();
+            cfg.iam = Some(iam.clone());
+            let sid = front_surface_id(&cfg);
+            let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+            step_once(&mut pv, &env);
+            let factor = pv
+                .telemetry()
+                .get(tk::IAM_FACTOR)
+                .unwrap_or_else(|| panic!("{iam:?} must register IAM_FACTOR"));
+            assert!(
+                factor > 0.0 && factor < 1.0,
+                "{iam:?} must attenuate the front: factor {factor}"
+            );
+            let irradiance = pv.telemetry().get(tk::IRRADIANCE_W_M2).unwrap();
+            assert!(
+                irradiance < base_irradiance,
+                "{iam:?} must lower the front POA: {irradiance} vs {base_irradiance}"
+            );
+        }
+    }
+
+    #[test]
+    fn iam_factor_is_the_capacity_weighted_iam_ratio() {
+        let iam = PvIamConfig::MartinRuiz { a_r: 0.16 }.resolve().unwrap();
+        let mut cfg = base_pv_typed_config();
+        cfg.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+        let sid = front_surface_id(&cfg);
+        let front = sunny_front(sid);
+        let (mut pv, env) = initialized_pv(cfg, vec![front.clone()]);
+        step_once(&mut pv, &env);
+
+        let tilt = 30.0_f64.to_radians();
+        let pre = front.direct_w_m2 + front.diffuse_w_m2 + front.reflected_w_m2;
+        let post = front.direct_w_m2 * iam.beam(front.angle_of_incidence_rad)
+            + front.diffuse_w_m2 * iam.diffuse(tilt)
+            + front.reflected_w_m2 * iam.ground(tilt);
+        approx_eq(pv.telemetry().get(tk::IAM_FACTOR).unwrap(), post / pre);
+    }
+
+    #[test]
+    fn a_per_array_none_opt_out_leaves_the_array_unattenuated() {
+        fn multi(second_iam: Option<PvIamConfig>) -> PvConfig {
+            let spec = |capacity_w, iam: Option<PvIamConfig>| PvArraySpec {
+                capacity_w,
+                tilt_deg: Some(30.0),
+                azimuth_deg: Some(180.0),
+                module_type: None,
+                noct_c: None,
+                array_type: None,
+                sam_lut_path: None,
+                attached_boundary_id: None,
+                shading: None,
+                iam,
+                bifacial: None,
+            };
+            PvConfig {
+                capacity_w: 4000.0,
+                arrays: Some(vec![spec(3000.0, None), spec(1000.0, second_iam)]),
+                iam: Some(PvIamConfig::MartinRuiz { a_r: 0.16 }),
+                ..base_pv_typed_config()
+            }
+        }
+
+        let active = multi(None);
+        let sid = front_surface_id(&active);
+        let (mut all_active, env) = initialized_pv(active, vec![sunny_front(sid)]);
+        step_once(&mut all_active, &env);
+        let all_factor = all_active.telemetry().get(tk::IAM_FACTOR).unwrap();
+
+        let (mut mixed, env) =
+            initialized_pv(multi(Some(PvIamConfig::None {})), vec![sunny_front(sid)]);
+        step_once(&mut mixed, &env);
+        let mixed_factor = mixed.telemetry().get(tk::IAM_FACTOR).unwrap();
+        assert!(
+            mixed_factor > all_factor && mixed_factor < 1.0,
+            "the opted-out array stays at unity: {mixed_factor} vs {all_factor}"
+        );
+        approx_eq(mixed_factor, 0.75 * all_factor + 0.25);
+    }
+
+    #[test]
+    fn a_per_array_bifacial_opt_out_excludes_its_rear_harvest() {
+        let spec = |bifacial| PvArraySpec {
+            capacity_w: 2000.0,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            sam_lut_path: None,
+            attached_boundary_id: None,
+            shading: None,
+            iam: None,
+            bifacial,
+        };
+        let mut cfg = base_pv_typed_config();
+        cfg.capacity_w = 4000.0;
+        cfg.arrays = Some(vec![spec(None), spec(Some(PvBifacialConfig::None {}))]);
+        cfg.bifacial = Some(PvBifacialConfig::OppositeSurface {
+            bifaciality_factor: 0.8,
+            rear_obstruction_factor: 1.0,
+        });
+        let front_sid = front_surface_id(&cfg);
+        let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+        let (mut pv, env) =
+            initialized_pv(cfg, vec![sunny_front(front_sid), rear_surface(rear_sid)]);
+
+        step_once(&mut pv, &env);
+
+        assert_eq!(pv.pv_orientations().len(), 3);
+        approx_eq(pv.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap(), 210.0);
+        approx_eq(
+            pv.telemetry().get(tk::IRRADIANCE_W_M2).unwrap(),
+            950.0 + 0.8 * 210.0,
+        );
+    }
+
+    #[test]
+    fn opposite_surface_bifacial_splits_the_electrical_and_thermal_planes() {
+        let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+        let front = sunny_front(front_sid);
+        let rear = rear_surface(rear_sid);
+
+        let mut mono_cfg = base_pv_typed_config();
+        mono_cfg.bifacial = None;
+        let (mut mono, env) = initialized_pv(mono_cfg, vec![front.clone(), rear.clone()]);
+        step_once(&mut mono, &env);
+        assert_eq!(mono.telemetry().get(tk::REAR_IRRADIANCE_W_M2), None);
+
+        let (mut bifacial, env) = initialized_pv(opposite_surface_config(0.8), vec![front, rear]);
+        step_once(&mut bifacial, &env);
+
+        let rear_poa = bifacial.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap();
+        assert!(rear_poa > 0.0, "the rear harvest produces a rear POA");
+        let g_elec = bifacial.telemetry().get(tk::IRRADIANCE_W_M2).unwrap();
+        let g_front = mono.telemetry().get(tk::IRRADIANCE_W_M2).unwrap();
+        approx_eq(g_elec, g_front + 0.8 * rear_poa);
+        let expected_cell_temp = cell_temperature_noct_wind(
+            env.weather.outdoor_temp_c,
+            g_front + rear_poa,
+            DEFAULT_NOCT_C,
+            env.weather.wind_speed_m_s,
+        );
+        approx_eq(
+            bifacial.telemetry().get(tk::CELL_TEMP_C).unwrap(),
+            expected_cell_temp,
+        );
+        assert!(
+            bifacial.telemetry().get(tk::CELL_TEMP_C).unwrap()
+                > mono.telemetry().get(tk::CELL_TEMP_C).unwrap(),
+            "the thermal plane absorbs the unweighted rear"
+        );
+        assert!(
+            bifacial.telemetry().get(tk::DC_POWER_KW).unwrap()
+                > mono.telemetry().get(tk::DC_POWER_KW).unwrap()
+        );
+    }
+
+    #[test]
+    fn opposite_surface_applies_the_rear_iam_and_shading() {
+        let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+        let front = sunny_front(front_sid);
+        let rear = rear_surface(rear_sid);
+
+        let (mut unshaded, env) = initialized_pv(
+            opposite_surface_config(0.8),
+            vec![front.clone(), rear.clone()],
+        );
+        step_once(&mut unshaded, &env);
+        let unshaded_rear = unshaded.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap();
+
+        let mut iam_cfg = opposite_surface_config(0.8);
+        iam_cfg.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+        let (mut with_iam, env) = initialized_pv(iam_cfg, vec![front.clone(), rear.clone()]);
+        step_once(&mut with_iam, &env);
+        let iam_rear = with_iam.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap();
+        assert!(
+            iam_rear < unshaded_rear,
+            "the rear IAM attenuates the rear: {iam_rear} vs {unshaded_rear}"
+        );
+
+        let mut shade_cfg = opposite_surface_config(0.8);
+        shade_cfg.shading = Some(PvShadingConfig::Fixed {
+            annual_fraction: 0.5,
+        });
+        let (mut shaded, env) = initialized_pv(shade_cfg, vec![front, rear]);
+        step_once(&mut shaded, &env);
+        let shaded_rear = shaded.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap();
+        approx_eq(shaded_rear, 0.5 * unshaded_rear);
+    }
+
+    #[test]
+    fn ground_view_factor_bifacial_harvests_the_rear_without_a_rear_surface() {
+        let mut cfg = base_pv_typed_config();
+        cfg.bifacial = Some(PvBifacialConfig::GroundViewFactor {
+            bifaciality_factor: 0.75,
+            ground_clearance_m: 1.0,
+            module_length_m: 1.7,
+            ground_albedo: None,
+            rear_obstruction_factor: 1.0,
+        });
+        let sid = front_surface_id(&cfg);
+        let (mut pv, mut env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+        env.weather.ghi_w_m2 = 900.0;
+        env.weather.dni_w_m2 = 800.0;
+        env.weather.dhi_w_m2 = 100.0;
+        env.weather.ground_albedo = 0.2;
+        step_once(&mut pv, &env);
+
+        let rear = pv.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap();
+        assert!(
+            rear > 0.0,
+            "the ground-view rear harvest produces a rear POA"
+        );
+        assert_eq!(
+            pv.pv_orientations().len(),
+            1,
+            "GroundViewFactor registers no extra Perez surface"
+        );
+        let g_front = sunny_front(sid).direct_w_m2
+            + sunny_front(sid).diffuse_w_m2
+            + sunny_front(sid).reflected_w_m2;
+        approx_eq(
+            pv.telemetry().get(tk::IRRADIANCE_W_M2).unwrap(),
+            g_front + 0.75 * rear,
+        );
+    }
+
+    #[test]
+    fn bifacial_soiling_attenuates_only_the_front_in_both_modes() {
+        let models = [
+            PvBifacialConfig::OppositeSurface {
+                bifaciality_factor: 0.8,
+                rear_obstruction_factor: 1.0,
+            },
+            PvBifacialConfig::GroundViewFactor {
+                bifaciality_factor: 0.8,
+                ground_clearance_m: 1.0,
+                module_length_m: 1.7,
+                ground_albedo: None,
+                rear_obstruction_factor: 1.0,
+            },
+        ];
+        for bifacial in models {
+            let mut clean_cfg = base_pv_typed_config();
+            clean_cfg.system_losses_fraction = Some(0.0);
+            clean_cfg.bifacial = Some(bifacial);
+            let mut soiled_cfg = clean_cfg.clone();
+            soiled_cfg.soiling = Some(super::soiling::SoilingConfig {
+                rain_accum_period_s: 900.0,
+                cleaning_threshold_m: 1.0,
+                soiling_loss_rate_per_s: 0.0,
+                grace_period_s: 0.0,
+                max_soiling: 0.5,
+                initial_soiling: 0.5,
+            });
+            let front_sid = front_surface_id(&clean_cfg);
+            let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+            let surfaces = vec![sunny_front(front_sid), rear_surface(rear_sid)];
+            let run = |cfg| {
+                let (mut pv, mut env) = initialized_pv(cfg, surfaces.clone());
+                env.weather.ghi_w_m2 = 900.0;
+                env.weather.dni_w_m2 = 800.0;
+                env.weather.dhi_w_m2 = 100.0;
+                env.weather.ground_albedo = 0.2;
+                step_once(&mut pv, &env);
+                (
+                    pv.telemetry().get(tk::IRRADIANCE_W_M2).unwrap(),
+                    pv.telemetry().get(tk::REAR_IRRADIANCE_W_M2).unwrap(),
+                )
+            };
+
+            let (clean_elec, clean_rear) = run(clean_cfg);
+            let (soiled_elec, soiled_rear) = run(soiled_cfg);
+
+            assert!(clean_rear > 0.0);
+            approx_eq(clean_elec, 950.0 + 0.8 * clean_rear);
+            approx_eq(soiled_rear, clean_rear);
+            approx_eq(soiled_elec, 0.5 * 950.0 + 0.8 * clean_rear);
+        }
+    }
+
+    #[test]
+    fn a_part_load_inverter_is_dark_below_the_self_consumption_onset() {
+        for model in [sandia_model(), tabulated_model()] {
+            let cfg = part_load_config(model, None);
+            let sid = front_surface_id(&cfg);
+            let (mut pv, env) = initialized_pv(cfg, vec![dim_front(sid)]);
+            let ports = step_once(&mut pv, &env);
+            assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+            assert_eq!(pv.telemetry().get(tk::INVERTER_EFFICIENCY), Some(0.0));
+            assert_eq!(ports.electrical.generation_power_w, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_dark_part_load_inverter_suppresses_commanded_reactive_power() {
+        for model in [sandia_model(), tabulated_model()] {
+            let cfg = part_load_config(model, None);
+            let sid = front_surface_id(&cfg);
+            let (mut pv, env) = initialized_pv(cfg, vec![dim_front(sid)]);
+            pv.apply_control(&ControlSignal::ReactiveSetpoint { var: 1500.0 })
+                .expect("the reactive command is accepted");
+
+            let ports = step_once(&mut pv, &env);
+
+            assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+            assert_eq!(pv.telemetry().get(tk::REACTIVE_POWER_KVAR), Some(0.0));
+            assert_eq!(ports.electrical.reactive_power_var, 0.0);
+            assert_eq!(pv.core_output().flows.reactive_power_var, Some(0.0));
+        }
+    }
+
+    #[test]
+    fn part_load_inverters_convert_the_aggregate_dc_once() {
+        for model in [sandia_model(), tabulated_model()] {
+            let spec = PvArraySpec {
+                capacity_w: 2000.0,
+                tilt_deg: Some(30.0),
+                azimuth_deg: Some(180.0),
+                module_type: None,
+                noct_c: None,
+                array_type: None,
+                sam_lut_path: None,
+                attached_boundary_id: None,
+                shading: None,
+                iam: None,
+                bifacial: None,
+            };
+            let mut cfg = part_load_config(model, None);
+            cfg.capacity_w = 4000.0;
+            cfg.arrays = Some(vec![spec.clone(), spec]);
+            let sid = front_surface_id(&cfg);
+            let mut front = dim_front(sid);
+            front.direct_w_m2 = 40.0;
+            let (mut pv, env) = initialized_pv(cfg, vec![front]);
+
+            step_once(&mut pv, &env);
+
+            let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+            let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+            assert!(
+                dc / 2.0 < 100.0 && dc > 100.0 && ac > 0.0,
+                "each array is below the onset but their aggregate is online: dc={dc}, ac={ac}"
+            );
+            let expected = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc).0;
+            approx_eq(ac, expected);
+        }
+    }
+
+    #[test]
+    fn a_part_load_inverter_publishes_the_realised_efficiency_and_conserves_energy() {
+        for model in [sandia_model(), tabulated_model()] {
+            let cfg = part_load_config(model, None);
+            let sid = front_surface_id(&cfg);
+            let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+            step_once(&mut pv, &env);
+
+            let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+            let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+            let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+            let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+            approx_eq(
+                pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
+                ac / dc,
+            );
+            assert_eq!(curt, 0.0);
+            let (capped, hw_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+            approx_eq(capped + hw_clip, ac + clip + curt);
+        }
+    }
+
+    #[test]
+    fn an_export_cap_books_the_reduction_as_curtailment() {
+        for model in [sandia_model(), tabulated_model()] {
+            let cfg = part_load_config(model, Some(1000.0));
+            let sid = front_surface_id(&cfg);
+            let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+            step_once(&mut pv, &env);
+
+            let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+            let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+            let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+            let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+            let (capped, hw_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+            let pre_clip = capped + hw_clip;
+            assert!(pre_clip > 1000.0, "the cap binds: pre-clip {pre_clip}");
+            approx_eq(ac, 1000.0);
+            approx_eq(pre_clip, ac + clip + curt);
+            approx_eq(curt, pre_clip - 1000.0);
+        }
+    }
+
+    #[test]
+    fn part_load_curtailment_fraction_precedes_the_export_cap() {
+        let cfg = part_load_config(sandia_model(), Some(2000.0));
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![very_sunny_front(sid)]);
+        pv.apply_control(&ControlSignal::CurtailmentPercent { percent: 50.0 })
+            .expect("the curtailment command is accepted");
+        step_once(&mut pv, &env);
+
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let (hardware_ac, hardware_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+        let after_fraction = 0.5 * hardware_ac;
+        assert!(hardware_clip > 0.0 && after_fraction > 2000.0);
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 2000.0);
+        approx_eq(
+            pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap(),
+            hardware_clip,
+        );
+        approx_eq(
+            pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(),
+            after_fraction - 2000.0,
+        );
+    }
+
+    #[test]
+    fn an_export_cap_without_a_part_load_model_preserves_scalar_hardware_clipping() {
+        let mut baseline_cfg = base_pv_typed_config();
+        baseline_cfg.inverter_capacity_w = Some(3000.0);
+        let sid = front_surface_id(&baseline_cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut baseline, env) = initialized_pv(baseline_cfg.clone(), vec![sunny.clone()]);
+        step_once(&mut baseline, &env);
+        let baseline_ac = baseline.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let baseline_clip = baseline.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let raw_ac = baseline_ac + baseline_clip;
+        assert_eq!(baseline_ac, 3000.0);
+        assert!(baseline_clip > 0.0);
+
+        let mut capped_cfg = baseline_cfg;
+        capped_cfg.export_limit_w = Some(1000.0);
+        let (mut capped, env) = initialized_pv(capped_cfg, vec![sunny]);
+        step_once(&mut capped, &env);
+        let ac = capped.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let clip = capped.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let curt = capped.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+
+        approx_eq(ac, 1000.0);
+        approx_eq(clip, baseline_clip);
+        approx_eq(raw_ac, ac + clip + curt);
+        approx_eq(
+            capped.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
+            DEFAULT_INVERTER_EFFICIENCY,
+        );
+    }
+
+    #[test]
+    fn a_zero_export_cap_with_der1547_uses_the_hardware_rating() {
+        let mut cfg = part_load_config(sandia_model(), Some(0.0));
+        cfg.der_1547 = Some(cat2_settings());
+        let sid = front_surface_id(&cfg);
+        let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+        // Initializing succeeds: the IEEE 1547 per-unit base is the hardware
+        // inverter rating (5000 W), not the zero export cap.
+        step_once(&mut pv, &env);
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+        let clip = pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+        let curt = pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+        let (capped, hw_clip) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc);
+        approx_eq(ac, 0.0);
+        approx_eq(capped + hw_clip, ac + clip + curt);
+        approx_eq(pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_part_load_inverter_reports_no_clipping_during_a_grid_outage() {
+        let cfg = part_load_config(sandia_model(), None);
+        let sid = front_surface_id(&cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut pv, nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+        step_once(&mut pv, &nominal);
+        assert!(
+            pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap() > 0.0,
+            "the sunny nominal step clips at the AC rating"
+        );
+
+        let mut outage = env_with_surfaces(vec![sunny], 25.0);
+        outage.grid.voltage_pu = 0.0;
+        step_once(&mut pv, &outage);
+        assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(0.0));
+        assert_eq!(pv.telemetry().get(tk::DC_POWER_KW), Some(0.0));
+        assert_eq!(
+            pv.telemetry().get(tk::INVERTER_CLIPPING_KW),
+            Some(0.0),
+            "a dead bus books no hardware clipping"
+        );
+    }
+
+    #[test]
+    fn an_export_cap_without_an_explicit_rating_uses_the_hardware_rating_for_der1547() {
+        let mut cfg = base_pv_typed_config();
+        cfg.export_limit_w = Some(4000.0);
+        cfg.der_1547 = Some(cat2_settings());
+        let sid = front_surface_id(&cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut pv, nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+        step_once(&mut pv, &nominal);
+        assert_eq!(pv.telemetry().get(tk::AC_POWER_KW), Some(4000.0));
+
+        let mut high_frequency = env_with_surfaces(vec![sunny], 25.0);
+        high_frequency.grid.frequency_hz = 60.536;
+        step_once(&mut pv, &high_frequency);
+
+        // The default hardware rating is the 5000 W DC nameplate, not the
+        // legacy 4800 W nameplate-times-scalar-efficiency DER base. Category
+        // II's 0.036 Hz deadband and 0.05 slope give a 1/6 pu reduction.
+        let expected_ac = (0.8 - 1.0 / 6.0) * 5000.0;
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), expected_ac);
+    }
+
+    #[test]
+    fn a_part_load_inverter_back_calculates_dc_on_a_der1547_droop() {
+        for inverter_model in [sandia_model(), tabulated_model()] {
+            let mut cfg = part_load_config(inverter_model, None);
+            cfg.der_1547 = Some(cat2_settings());
+            let sid = front_surface_id(&cfg);
+            let sunny = sunny_front(sid);
+            let (mut pv, env_nominal) = initialized_pv(cfg, vec![sunny.clone()]);
+            step_once(&mut pv, &env_nominal);
+            let baseline_ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+
+            let mut hi_f = env_with_surfaces(vec![sunny], 25.0);
+            hi_f.grid.frequency_hz = 60.536;
+            step_once(&mut pv, &hi_f);
+            let ac = pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+            let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+            assert!(
+                ac < baseline_ac,
+                "the droop sheds power: {ac} vs {baseline_ac}"
+            );
+            // The DC was recovered through the model's exact inverse, so
+            // re-converting it returns the AC reference.
+            let model = pv.inverter_model.as_ref().unwrap();
+            approx_eq(model.ac_from_dc(dc).0, ac);
+            approx_eq(
+                pv.telemetry().get(tk::INVERTER_EFFICIENCY).unwrap(),
+                ac / dc,
+            );
+        }
+    }
+
+    #[test]
+    fn reinitializing_toggles_the_conditional_channels_cleanly() {
+        assert_eq!(
+            PV::checkpoint_version(),
+            6,
+            "the checkpoint version is unchanged"
+        );
+
+        let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+        let surfaces = vec![sunny_front(front_sid), rear_surface(rear_sid)];
+
+        let mut active = base_pv_typed_config();
+        active.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+        active.bifacial = Some(PvBifacialConfig::OppositeSurface {
+            bifaciality_factor: 0.8,
+            rear_obstruction_factor: 1.0,
+        });
+        let active_ec =
+            EquipmentConfig::from_typed("PV South".to_string(), "PV".to_string(), active).unwrap();
+        let inactive_ec = EquipmentConfig::from_typed(
+            "PV South".to_string(),
+            "PV".to_string(),
+            base_pv_typed_config(),
+        )
+        .unwrap();
+        let env = env_with_surfaces(surfaces, 25.0);
+
+        let mut pv = PV::new(active_ec.clone());
+        pv.init(&active_ec, &env).unwrap();
+        assert!(pv.telemetry().contains_key(tk::IAM_FACTOR));
+        assert!(pv.telemetry().contains_key(tk::REAR_IRRADIANCE_W_M2));
+        assert_eq!(declared_field_count(&pv, tk::IAM_FACTOR), 1);
+        assert_eq!(declared_field_count(&pv, tk::REAR_IRRADIANCE_W_M2), 1);
+
+        pv.init(&inactive_ec, &env).unwrap();
+        assert!(!pv.telemetry().contains_key(tk::IAM_FACTOR));
+        assert!(!pv.telemetry().contains_key(tk::REAR_IRRADIANCE_W_M2));
+        assert_eq!(declared_field_count(&pv, tk::IAM_FACTOR), 0);
+        assert_eq!(declared_field_count(&pv, tk::REAR_IRRADIANCE_W_M2), 0);
+        let inactive_json = serde_json::to_string(pv.telemetry()).unwrap();
+        assert!(
+            !inactive_json.contains(tk::IAM_FACTOR),
+            "an unregistered channel leaves no JSON tombstone: {inactive_json}"
+        );
+
+        pv.init(&active_ec, &env).unwrap();
+        assert!(pv.telemetry().contains_key(tk::IAM_FACTOR));
+        assert_eq!(declared_field_count(&pv, tk::IAM_FACTOR), 1);
+        assert_eq!(declared_field_count(&pv, tk::REAR_IRRADIANCE_W_M2), 1);
+        let active_json = serde_json::to_string(pv.telemetry()).unwrap();
+        let decoded: hares_types::Telemetry = serde_json::from_str(&active_json).unwrap();
+        assert!(decoded.contains_key(tk::IAM_FACTOR));
+        assert!(decoded.contains_key(tk::REAR_IRRADIANCE_W_M2));
+    }
+
+    #[test]
+    fn opposite_surface_init_requires_the_rear_irradiance_surface() {
+        let cfg = opposite_surface_config(0.8);
+        let front_sid = front_surface_id(&cfg);
+        let config =
+            EquipmentConfig::from_typed("PV South".to_string(), "PV".to_string(), cfg).unwrap();
+        let env = env_with_surfaces(vec![sunny_front(front_sid)], 25.0);
+        let mut pv = PV::new(config.clone());
+
+        let err = pv
+            .init(&config, &env)
+            .expect_err("an opposite-surface array needs its rear irradiance");
+        assert!(
+            err.to_string().contains("rear SurfaceIrradiance"),
+            "the error names the missing rear surface: {err}"
+        );
+    }
+
+    #[test]
+    fn init_fails_closed_for_optics_paired_with_a_sam_lut_or_insulated_back() {
+        let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let env = env_with_surfaces(vec![sunny_front(front_sid)], 25.0);
+
+        let cases: Vec<(&str, PvConfig)> = vec![
+            ("iam", {
+                let mut cfg = base_pv_typed_config();
+                cfg.sam_lut_path = Some("lut.csv".to_string());
+                cfg.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+                cfg
+            }),
+            ("bifacial", {
+                let mut cfg = base_pv_typed_config();
+                cfg.sam_lut_path = Some("lut.csv".to_string());
+                cfg.bifacial = Some(PvBifacialConfig::OppositeSurface {
+                    bifaciality_factor: 0.8,
+                    rear_obstruction_factor: 1.0,
+                });
+                cfg
+            }),
+            ("inverter_model", {
+                let mut cfg = base_pv_typed_config();
+                cfg.sam_lut_path = Some("lut.csv".to_string());
+                cfg.inverter_efficiency = None;
+                cfg.inverter_capacity_w = Some(5000.0);
+                cfg.inverter_model = Some(sandia_model());
+                cfg
+            }),
+            ("InsulatedBack", {
+                let mut cfg = base_pv_typed_config();
+                cfg.array_type = Some("InsulatedBack".to_string());
+                cfg.bifacial = Some(PvBifacialConfig::OppositeSurface {
+                    bifaciality_factor: 0.8,
+                    rear_obstruction_factor: 1.0,
+                });
+                cfg
+            }),
+        ];
+
+        for (needle, cfg) in cases {
+            let config =
+                EquipmentConfig::from_typed("PV South".to_string(), "PV".to_string(), cfg).unwrap();
+            let mut pv = PV::new(config.clone());
+            let err = pv
+                .init(&config, &env)
+                .expect_err("the conflicting configuration must fail closed at init");
+            assert!(
+                err.to_string().contains(needle),
+                "the error must name {needle}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stepping_with_active_optics_and_inverter_allocates_nothing() {
+        let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+        let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+        let mut cfg = base_pv_typed_config();
+        cfg.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+        cfg.bifacial = Some(PvBifacialConfig::OppositeSurface {
+            bifaciality_factor: 0.8,
+            rear_obstruction_factor: 0.9,
+        });
+        cfg.inverter_efficiency = None;
+        cfg.inverter_capacity_w = Some(5000.0);
+        cfg.inverter_model = Some(sandia_model());
+        cfg.export_limit_w = Some(3000.0);
+        let (mut pv, env) =
+            initialized_pv(cfg, vec![sunny_front(front_sid), rear_surface(rear_sid)]);
+        let mut ports = PortSlots::default();
+        // Warm-in: the first step fills any lazily sized structure.
+        pv.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test build installs the counting allocator");
+        for _ in 0..4 {
+            ports.zero();
+            pv.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        }
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test build installs the counting allocator");
+        assert_eq!(after, before, "the active PV step must not allocate");
     }
 }

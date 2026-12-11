@@ -36,7 +36,7 @@
 //! event classes below, each a real state change or a real event
 //! record, never a per-step cost.
 //!
-//! The three windows partition the row's five census sites across the
+//! The dwelling windows partition the row's five census sites across the
 //! fixture set (the coverage claim, checked by each window's own
 //! precondition reads):
 //!
@@ -341,6 +341,72 @@ fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
          anything else moves this bound and must be named",
         after - before,
     );
+}
+
+/// The active-PV-optics override: the cz6b fixture's battery declaration
+/// plus an incidence-angle modifier, a part-load inverter, an export cap and
+/// the given bifacial model on its single PV array.
+fn optics_overrides(bifacial: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "Battery": {"bms_mode": "\"Manual\""},
+        "PV": {
+            "iam": {"model": "martin_ruiz"},
+            "bifacial": bifacial,
+            "inverter_efficiency": null,
+            "inverter_model": {
+                "model": "sandia",
+                "p_dc0_w": 4200.0,
+                "p_s0_w": 50.0,
+                "c0_per_w": -2e-6
+            },
+            "inverter_capacity_w": 4000.0,
+            "export_limit_w": 3000.0
+        }
+    })
+}
+
+/// The active-optics steady-state allocation witness: the cz6b PV dwelling
+/// with an incidence-angle modifier, a part-load inverter, an export cap and
+/// the given bifacial mode allocates exactly zero across the asserted window.
+/// The optics live in per-array structures precomputed at init and the
+/// aggregate electrical pipeline, so no step site allocates.
+fn assert_optics_window_allocates_nothing(bifacial: serde_json::Value) {
+    let mut dwelling = window_dwelling(
+        "cz6b_pv_battery_ev",
+        None,
+        Some(optics_overrides(bifacial)),
+        192,
+    );
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 96, "optics warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "optics asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the active-PV-optics step allocated {} times over the 96 steps after \
+         the warm-in; every precomputation belongs to init",
+        after - before,
+    );
+}
+
+/// The `OppositeSurface` bifacial mode's steady-state allocation witness.
+#[test]
+fn the_active_opposite_surface_optics_step_allocates_nothing_in_steady_state() {
+    assert_optics_window_allocates_nothing(
+        serde_json::json!({"model": "opposite_surface", "bifaciality_factor": 0.8}),
+    );
+}
+
+/// The `GroundViewFactor` bifacial mode's steady-state allocation witness.
+#[test]
+fn the_active_ground_view_factor_optics_step_allocates_nothing_in_steady_state() {
+    assert_optics_window_allocates_nothing(serde_json::json!({
+        "model": "ground_view_factor",
+        "bifaciality_factor": 0.75,
+        "ground_clearance_m": 1.0
+    }));
 }
 
 /// Recording-enabled steady-state allocation witness: configures real `Memory`

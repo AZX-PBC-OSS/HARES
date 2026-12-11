@@ -3,8 +3,8 @@
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 
-use super::bifacial::PvBifacialConfig;
-use super::iam::PvIamConfig;
+use super::bifacial::{PvBifacialConfig, ResolvedBifacial};
+use super::iam::{PvIamConfig, ResolvedIam};
 use super::shading::{PvShadingConfig, ResolvedShading};
 
 /// PV array mounting type matching SAM's `array_type` parameter.
@@ -110,6 +110,21 @@ pub struct PvArray {
     /// The shading resolved once at initialisation from the array's spec or
     /// the system-level fallback. Immutable runtime configuration.
     pub shading: ResolvedShading,
+    /// The incidence-angle modifier resolved once at initialisation, the
+    /// default (inactive) model when the array has none.
+    pub iam: ResolvedIam,
+    /// The rear-irradiance model resolved once at initialisation, the
+    /// default (monofacial) model when the array has none.
+    pub bifacial: ResolvedBifacial,
+    /// The opposite-facing rear surface this array reads irradiance from,
+    /// `Some` only for the `OppositeSurface` model. The front orientation
+    /// stays in `tilt_deg`/`azimuth_deg`/`surface_id`; this is the second
+    /// surface `PV::pv_orientations` publishes.
+    pub rear_surface_id: Option<u32>,
+    /// The shading resolved at the rear orientation, used only by the
+    /// `OppositeSurface` rear harvest. The default (unshaded) model when the
+    /// array registers no rear surface.
+    pub rear_shading: ResolvedShading,
 }
 
 impl PvArray {
@@ -287,6 +302,8 @@ mod tests {
     use super::ModuleType;
     use super::PvBifacialConfig;
     use super::PvIamConfig;
+    use super::ResolvedBifacial;
+    use super::ResolvedIam;
     use super::ResolvedShading;
 
     #[test]
@@ -489,6 +506,10 @@ mod tests {
             surface_id: None,
             sam_lut_path: None,
             shading: ResolvedShading::default(),
+            iam: ResolvedIam::default(),
+            bifacial: ResolvedBifacial::default(),
+            rear_surface_id: None,
+            rear_shading: ResolvedShading::default(),
         }
     }
 
