@@ -107,6 +107,9 @@ from ._hares_types import (
 from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
 )
+from ._hares_types import (
+    ZipOverride as ZipOverride,
+)
 
 # Thermostat switching band bounds [°C]: the sensor-resolution floor of a
 # cycling or tank thermostat, and the widest HVAC and tank bands.
@@ -3800,9 +3803,20 @@ class ParsedSchedule:
     def from_text(cls, text: str, weather_meta: ParsedWeather | None = ...) -> ParsedSchedule: ...
 
 class ParsedDefaults:
-    def __init__(self, base: str, files: dict[str, str] | None = ...) -> None: ...
+    def __init__(
+        self,
+        base: str,
+        files: dict[str, str] | None = ...,
+        zip_class_overrides: dict[str, ZipOverride] | None = ...,
+    ) -> None: ...
     def read_files(self) -> list[str]: ...
     def with_file(self, relative_path: str, content: str) -> ParsedDefaults: ...
+    def with_zip_overrides(
+        self, overrides: dict[str, ZipOverride]
+    ) -> ParsedDefaults: ...
+    def with_zip_for_class(
+        self, class_name: str, **coefficients: float
+    ) -> ParsedDefaults: ...
 
 class ParsedInputs:
     """The parsed-input handles one blueprint is built from."""

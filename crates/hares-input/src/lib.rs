@@ -42,7 +42,7 @@ pub use config::{
 };
 pub use defaults::{
     BiquadraticCoefficients, DefaultsCategory, DefaultsError, DefaultsStore, EquipmentDefaults,
-    HvacCurveSet, HvacCurveVariant, PvPanelDefaults, ZipLoad,
+    HvacCurveSet, HvacCurveVariant, PvPanelDefaults, ZipLoad, ZipOverride,
 };
 pub use draw_profile::{
     DistributionSystem, FixtureEfficiency, ansi_resnet_daily_hot_water_l,

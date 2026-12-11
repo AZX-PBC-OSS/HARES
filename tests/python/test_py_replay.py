@@ -33,7 +33,7 @@ def replay_config() -> Any:
     )
 
 
-def build_replayable(tmp_path: Path, defaults: object | None = None) -> Any:
+def build_replayable(tmp_path: Path, defaults: Any = None) -> Any:
     """The cz4a inputs copied into the temporary directory, the dwelling
     built from the copies: the originals can be deleted before replay.
     `defaults` overrides the defaults source; `None` reads the packaged
@@ -46,7 +46,7 @@ def build_replayable(tmp_path: Path, defaults: object | None = None) -> Any:
         str(tmp_path / "building.xml"),
         str(tmp_path / "schedule.csv"),
         str(tmp_path / "weather.epw"),
-        defaults=str(HARES_DEFAULTS) if defaults is None else str(defaults),
+        defaults=defaults if defaults is not None else str(HARES_DEFAULTS),
         bldg_id=1,
         config=replay_config(),
     )
@@ -89,7 +89,7 @@ def test_replay_defaults_to_the_packaged_tree(tmp_path: Path) -> None:
 
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    original_dwelling = build_replayable(inputs, defaults=hares.defaults_dir())
+    original_dwelling = build_replayable(inputs, defaults=str(hares.defaults_dir()))
     original = original_dwelling.simulate()
 
     export = tmp_path / "export"
@@ -126,3 +126,59 @@ def test_provenance_tariff_readable(tmp_path: Path) -> None:
     assert record is not None, "the attached tariff reads back"
     assert record["zone"] == "America/Denver", "the zone reads back"
     assert isinstance(record["tariff"], dict), "the tariff is a dict"
+
+
+def test_replay_round_trip_preserves_zip_class_overrides(tmp_path: Path) -> None:
+    """A run whose defaults carried a class-level ZIP override replays
+    bit-identically: the generated ``zip_parameters.toml`` replacement
+    travels the export's replacement bytes, and the reloaded run's frames,
+    metrics and defaults digests equal the original's. The export itself
+    succeeds, which is the no-replay-blocker evidence (a blocked run's
+    export refuses)."""
+    import hares
+
+    defaults_root = tmp_path / "defaults-tree"
+    defaults_root.mkdir()
+    for child in HARES_DEFAULTS.iterdir():
+        (defaults_root / child.name).symlink_to(child)
+    defaults = hares.ParsedDefaults(str(defaults_root)).with_zip_for_class(
+        "Indoor Lighting", zp=0.5, ip=0.5, pp=0.0, pf=0.9
+    )
+    # Construction and provenance recording use the parsed handle's retained
+    # bytes, not a second read of its now-deleted base tree.
+    shutil.rmtree(defaults_root)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original_dwelling = build_replayable(inputs, defaults=defaults)
+    original = original_dwelling.simulate()
+
+    export = tmp_path / "export"
+    original.export_replay(str(export))
+    stored = export / "defaults" / "zip_parameters.toml"
+    assert stored.is_file(), "the export stores the generated replacement bytes"
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert replayed.reports[0].table().equals(
+        original.reports[0].table()
+    ), "the replayed frames equal the original's"
+    assert replayed.metrics == original.metrics, "the metrics equal"
+    original_warnings = [
+        (w.step_index, w.source, w.message) for w in original.warnings
+    ]
+    replay_warnings = [(w.step_index, w.source, w.message) for w in replayed.warnings]
+    assert replay_warnings == original_warnings, "the warnings round-trip"
+    assert (
+        replayed.warnings_dropped == original.warnings_dropped
+    ), "the dropped-warning count round-trips"
+    original_inputs = original.provenance.inputs
+    replay_inputs = replayed.provenance.inputs
+    assert original_inputs is not None and replay_inputs is not None
+    assert (
+        original_inputs["defaults_files_sha256"]
+        == replay_inputs["defaults_files_sha256"]
+    ), "the defaults digest round-trips"
+    assert original_inputs["defaults_replacements"] == replay_inputs["defaults_replacements"]
+    files = [entry["file"] for entry in original_inputs["defaults_replacements"]]
+    assert files == ["zip_parameters.toml"], (
+        "the generated replacement is the run's one defaults replacement"
+    )

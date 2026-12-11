@@ -18,6 +18,7 @@ from conftest import make_dwelling
 
 from hares import (
     PV,
+    Der1547Settings,
     Destination,
     DwellingConfig,
     GridServiceConfig,
@@ -32,7 +33,7 @@ EXAMPLES = ROOT / "data" / "examples"
 
 # A 50 Hz grid-code profile: the non-60 Hz nominal with every frequency
 # override it requires, around the IEC 60038 50 Hz service.
-FIFTY_HZ_DER = {
+FIFTY_HZ_DER: Der1547Settings = {
     "category": "II",
     "overrides": {
         "nominal_freq_hz": 50.0,

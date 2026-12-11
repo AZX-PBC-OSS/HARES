@@ -498,3 +498,24 @@ class BranchCircuit(TypedDict):
     voltage_v: NotRequired[float]
     phase_count: NotRequired[Literal[1, 3]]
     continuous_derate: NotRequired[float]
+
+
+class ZipOverride(TypedDict):
+    """A partial override of one equipment class's ZIP coefficients.
+
+    Every field is optional: a present field replaces the class's effective
+    value (including any earlier replacement), an absent one keeps it. The
+    merged row must still satisfy the ZIP invariants (``zp + ip + pp`` ≈ 1.0
+    and, when ``pf`` is nonzero,
+    ``zq + iq + pq`` ≈ 1.0), or the override is rejected. Unknown keys are
+    rejected.
+    """
+
+    zp: NotRequired[float]
+    ip: NotRequired[float]
+    pp: NotRequired[float]
+    zq: NotRequired[float]
+    iq: NotRequired[float]
+    pq: NotRequired[float]
+    pf: NotRequired[float]
+    v0: NotRequired[float]

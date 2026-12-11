@@ -661,3 +661,211 @@ class TestDeepSagShapes:
             "the reported scale must carry the rows' deep-sag forms (the "
             f"held turn), not the raw polynomial's {raw_row}"
         )
+
+
+class TestZipClassOverrides:
+    """A class-level ZIP override reaches the equipment of that class and
+    governs its stepped draw, without touching any other class."""
+
+    def _override_defaults(self, class_name="Indoor Lighting", **coefficients):
+        import hares
+
+        return hares.ParsedDefaults(str(HARES_DEFAULTS)).with_zip_for_class(
+            class_name, **coefficients
+        )
+
+    def test_override_reaches_the_class_row_and_leaves_others(self):
+        overridden = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=self._override_defaults(zp=0.5, ip=0.5, pp=0.0, pf=0.9),
+        )
+        row = overridden.equipment_zip("Indoor Lighting")
+        assert row is not None
+        assert (row["zp"], row["ip"], row["pp"]) == (0.5, 0.5, 0.0)
+        assert row["pf"] == pytest.approx(0.9)
+        # The absent reactive coefficients keep the class's packaged values.
+        packaged = make_dwelling(duration_s=600, time_res_s=60)
+        assert overridden.equipment_zip("Refrigerator") == packaged.equipment_zip(
+            "Refrigerator"
+        ), "an unmentioned class keeps its packaged row"
+
+    def test_override_reaches_every_instance_of_the_class(self, tmp_path):
+        """Two HPXML-resolved instances of one class both take the
+        override: the class row is shared, not copied per instance."""
+        import re
+
+        fixture = Path(HPXML).parent / "base-dhw-multiple.xml"
+        source = fixture.read_text()
+        match = re.search(
+            r"([ \t]*<WaterHeatingSystem>\s*<SystemIdentifier id='WaterHeatingSystem1'/>"
+            r".*?</WaterHeatingSystem>)",
+            source,
+            re.DOTALL,
+        )
+        assert match is not None, "fixture: the first water heating system exists"
+        original = match.group(1).replace(
+            "<FractionDHWLoadServed>0.2</FractionDHWLoadServed>",
+            "<FractionDHWLoadServed>0.1</FractionDHWLoadServed>",
+        )
+        duplicate = original.replace("WaterHeatingSystem1", "WaterHeatingSystem7")
+        patched = source.replace(
+            match.group(1), original + "\n" + duplicate, 1
+        )
+        two_heaters = tmp_path / "two_resistance_water_heaters.xml"
+        two_heaters.write_text(patched)
+
+        from hares import Dwelling, SimulationConfig
+
+        defaults = self._override_defaults(
+            "Electric Resistance Water Heater", zp=0.5, ip=0.5, pp=0.0
+        )
+        dwelling = Dwelling.from_hpxml(
+            str(two_heaters),
+            SCHEDULE,
+            WEATHER,
+            defaults=defaults,
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        dwelling.initialize()
+        instances = [
+            name
+            for name in dwelling.equipment_names()
+            if name.startswith("Electric Resistance Water Heater")
+        ]
+        assert len(instances) == 2, f"fixture: two instances, got {instances}"
+        for name in instances:
+            row = dwelling.equipment_zip(name)
+            assert row is not None
+            assert (row["zp"], row["ip"], row["pp"]) == (0.5, 0.5, 0.0), (
+                f"{name}: every instance of the overridden class takes the row"
+            )
+
+    def test_override_reaches_a_python_constructed_equipment(self):
+        """An equipment added through the Python constructor takes its
+        class's overridden row through the same composition-time defaults
+        seam an HPXML-resolved instance uses."""
+        from hares import DwellingBlueprint, ElectricResistanceWH, SimulationConfig
+
+        defaults = self._override_defaults(
+            "Electric Resistance Water Heater", zp=0.5, ip=0.5, pp=0.0
+        )
+        blueprint = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=defaults,
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        blueprint.add_equipment(
+            ElectricResistanceWH(
+                "Added Water Heater",
+                tank_volume_m3=0.19,
+                uniform_energy_factor=0.95,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=200.0,
+            )
+        )
+        dwelling = blueprint.build()
+        dwelling.initialize()
+        instances = [
+            name
+            for name in dwelling.equipment_names()
+            if name.startswith("Electric Resistance Water Heater")
+        ]
+        assert len(instances) == 2, f"fixture: two instances, got {instances}"
+        # The base fixture's one instance is HPXML-resolved; the other is the
+        # Python-constructed one. Both must carry the overridden class row.
+        for name in instances:
+            row = dwelling.equipment_zip(name)
+            assert row is not None
+            assert (row["zp"], row["ip"], row["pp"]) == (0.5, 0.5, 0.0), (
+                f"{name}: the overridden class row must reach the Python-constructed "
+                f"instance through the composition-time defaults seam"
+            )
+
+    def test_override_scales_the_stepped_draw(self):
+        """At an off-nominal bus voltage the overridden class's stepped
+        draw is the raw draw times the override row's deep-sag form, not
+        the packaged row's."""
+        # The packaged run stays at nominal voltage, where the deep-sag form
+        # is exactly 1.0, so its published draw recovers the raw schedule
+        # draw bit-exactly; the overridden run at 0.8 pu then publishes the
+        # raw draw times the override row's evaluated response.
+        packaged = make_dwelling(duration_s=600, time_res_s=60)
+        overridden = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=self._override_defaults(zp=0.5, ip=0.5, pp=0.0),
+        )
+        v = 0.8
+        overridden.set_grid_voltage(v)
+        override_row = overridden.equipment_zip("Indoor Lighting")
+        override_mult = _deep_sag_real_multiplier(override_row, v, as_fitted=False)
+        witness_steps = 0
+        for _ in range(10):
+            packaged.step()
+            overridden.step()
+            p_base = dict(
+                zip(
+                    list(packaged.telemetry().equipment()["names"]),
+                    list(packaged.telemetry().equipment()["power_w"]),
+                    strict=True,
+                )
+            )
+            p_override = dict(
+                zip(
+                    list(overridden.telemetry().equipment()["names"]),
+                    list(overridden.telemetry().equipment()["power_w"]),
+                    strict=True,
+                )
+            )
+            if p_base.get("Indoor Lighting", 0.0) == 0.0:
+                continue
+            raw = p_base["Indoor Lighting"]
+            expected = raw * override_mult
+            assert _f64_bits(p_override["Indoor Lighting"]) == _f64_bits(expected), (
+                f"the overridden draw must be the raw draw {raw} W times the "
+                f"override response {override_mult} ({expected} W), got "
+                f"{p_override['Indoor Lighting']} W"
+            )
+            witness_steps += 1
+        assert witness_steps > 0, "the fixture must draw lighting power in the window"
+
+    def test_constructor_and_method_overrides_agree(self):
+        """``zip_class_overrides`` and ``with_zip_overrides`` build the same
+        effective class row."""
+        import hares
+        from hares import ZipOverride
+
+        overrides: dict[str, ZipOverride] = {"Indoor Lighting": {"pf": 0.9}}
+        via_constructor = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=hares.ParsedDefaults(
+                str(HARES_DEFAULTS), zip_class_overrides=overrides
+            ),
+        )
+        via_method = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=hares.ParsedDefaults(str(HARES_DEFAULTS)).with_zip_overrides(
+                overrides
+            ),
+        )
+        assert via_constructor.equipment_zip("Indoor Lighting") == via_method.equipment_zip(
+            "Indoor Lighting"
+        )

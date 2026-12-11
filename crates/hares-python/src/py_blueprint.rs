@@ -278,20 +278,18 @@ pub(crate) fn builder_inputs(
         defaults_handle,
         inputs.generation,
     )?;
-    // Every argument a source (the caller's path or content): the run
-    // built from them records its inputs, the parse's own records. An
-    // argument a pre-parsed handle: this construction read no file for
-    // it, the handle's own parse recorded it where it happened, and a
-    // mixed assembly records nothing (the records' `None` discloses
-    // that not every input was a source here).
-    let all_sources = matches!(inputs.hpxml, crate::py_inputs::HpxmlArg::Source(_))
+    // The HPXML, weather and schedule handles re-read their sources for
+    // the record digests, so records are computed only when those three
+    // are sources (a handle there may outlive its file). The defaults
+    // handle carries its own read log and profiles bytes, so it records
+    // from memory whether it was passed as a source or a handle.
+    let sources_recordable = matches!(inputs.hpxml, crate::py_inputs::HpxmlArg::Source(_))
         && matches!(inputs.weather, crate::py_inputs::WeatherArg::Source(_))
-        && matches!(inputs.defaults, DefaultsArg::Source(_))
         && inputs
             .schedule
             .as_ref()
             .is_none_or(|schedule| matches!(schedule, ScheduleArg::Source(_)));
-    if all_sources {
+    if sources_recordable {
         parsed.compute_records()?;
     }
     Ok(parsed)

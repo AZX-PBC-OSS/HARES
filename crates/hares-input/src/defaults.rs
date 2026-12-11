@@ -47,7 +47,7 @@ use hares_physics::constants::BTU_PER_HR_PER_W;
 /// class table [`hares_physics::zip::zip_defaults_for_class`] are dual
 /// representations of the same data — a drift test in this module keeps them
 /// in exact agreement.
-pub use hares_physics::zip::ZipLoad;
+pub use hares_physics::zip::{ZipLoad, ZipOverride};
 
 pub use crate::hvac_rating::{
     COMBUSTION_EXTRAPOLATED_EFF_MAX, COMBUSTION_EXTRAPOLATED_EFF_MIN, CanonicalRating,
@@ -1208,6 +1208,15 @@ impl DefaultsStore {
     #[must_use]
     pub fn zip_count(&self) -> usize {
         self.zip_by_equipment.len()
+    }
+
+    /// The effective ZIP rows by normalized equipment key: the class-level
+    /// override path reads the current table (including any earlier
+    /// `zip_parameters.toml` replacement) to merge onto. Read-only: no
+    /// caller mutates the store's table in place.
+    #[must_use]
+    pub(crate) fn zip_rows(&self) -> &HashMap<String, ZipLoad> {
+        &self.zip_by_equipment
     }
 
     /// Number of entries loaded for one generic defaults category.
@@ -2487,7 +2496,7 @@ fn check_hspf_cop_monotonicity(rows: &[HvacMultispeedParameters]) -> Vec<(String
     findings
 }
 
-fn normalize_equipment_key(raw: &str) -> String {
+pub(crate) fn normalize_equipment_key(raw: &str) -> String {
     let mut normalized = String::with_capacity(raw.len());
     let mut last_was_sep = false;
 

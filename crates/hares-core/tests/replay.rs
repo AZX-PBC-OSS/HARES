@@ -530,6 +530,81 @@ destination = "memory"
     assert_runs_bitwise_equal(&original, &result, "text-weather replay vs original");
 }
 
+/// `replay_round_trips_zip_class_overrides`: a run whose defaults carried a
+/// class-level ZIP override exports and replays bitwise. The generated
+/// `zip_parameters.toml` replacement is stored in the export, recorded in
+/// the run's defaults provenance, and the replayed frames and metrics equal
+/// the original's on bits with no replay blocker.
+#[test]
+fn replay_round_trips_zip_class_overrides() {
+    use hares_input::{ParsedDefaults, ZipOverride};
+    use std::collections::BTreeMap;
+
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let mut config = consumer_shape_config(inputs.path(), 4 * 3600, false);
+
+    // Merge the override onto the consumer shape's own defaults source, so
+    // its envelope replacement survives alongside the generated ZIP one.
+    let parsed = ParsedDefaults::parse(&config.defaults).expect("the consumer defaults load");
+    let overrides = BTreeMap::from([(
+        "Indoor Lighting".to_string(),
+        ZipOverride {
+            zp: Some(0.5),
+            ip: Some(0.5),
+            pp: Some(0.0),
+            pf: Some(0.9),
+            ..ZipOverride::default()
+        },
+    )]);
+    let overridden = parsed
+        .with_zip_overrides(&overrides)
+        .expect("the ZIP override applies");
+    config.defaults = overridden.record().clone();
+
+    let original = run(config);
+
+    let export = tempfile::tempdir().expect("the export directory");
+    original
+        .export_replay(export.path())
+        .expect("the export writes");
+    assert!(
+        exported_file(export.path(), "defaults/zip_parameters.toml").is_file(),
+        "the generated ZIP replacement is stored in the export"
+    );
+
+    let inputs = original
+        .provenance
+        .inputs
+        .as_ref()
+        .expect("the run records its inputs");
+    let replaced: Vec<&str> = inputs
+        .defaults_replacements
+        .iter()
+        .map(|(relative, _)| relative.as_str())
+        .collect();
+    assert!(
+        replaced.contains(&"zip_parameters.toml"),
+        "the ZIP replacement is recorded in the defaults provenance: {replaced:?}"
+    );
+
+    let replayed = replay::load(export.path(), &repo_root().join("python/hares/defaults"))
+        .expect("the export loads");
+    let result = replayed
+        .build()
+        .expect("the replay builds")
+        .simulate()
+        .expect("the replay runs");
+    assert_runs_bitwise_equal(&original, &result, "ZIP override replay vs original");
+    assert_eq!(
+        original.warnings, result.warnings,
+        "ZIP override replay vs original: the warnings round-trip"
+    );
+    assert_eq!(
+        original.warnings_dropped, result.warnings_dropped,
+        "ZIP override replay vs original: the dropped-warning count round-trips"
+    );
+}
+
 /// `replay_with_attached_tariff_reproduces_billing`: the run with
 /// `tests/fixtures/urdb/flat_rate.json` attached in `America/Denver`
 /// exports `tariff.json`, and the replay's billing summaries equal the

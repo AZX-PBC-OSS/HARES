@@ -12,13 +12,14 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
-use crate::defaults::DefaultsStore;
+use crate::defaults::{DefaultsStore, ZipLoad, normalize_equipment_key};
 use crate::forcing::{ForcingKey, ForcingTable};
 use crate::hpxml::Building;
 use crate::input::{InputRecord, InputRecordSource};
 use crate::schedule::ScheduleTimeSeries;
 use crate::schedule_resolve::{DEFAULT_SCHEDULES_CSV, DefaultProfiles};
 use crate::weather::{WeatherFormat, WeatherMeta, WeatherTimeSeries};
+use hares_physics::zip::{ZipOverride, validate_zip_load};
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -1038,6 +1039,11 @@ pub struct ParsedDefaults {
     store: Arc<DefaultsStore>,
     profiles: Arc<DefaultProfiles>,
     source: DefaultsSource,
+    /// The schedule profiles file's bytes, as read (or replaced) at load:
+    /// the handle's own copy, so [`Self::composed_digest`] never re-reads
+    /// the base tree and a handle built from a deleted tree still records
+    /// its inputs.
+    profiles_bytes: Arc<[u8]>,
 }
 
 impl ParsedDefaults {
@@ -1071,22 +1077,13 @@ impl ParsedDefaults {
         source: &DefaultsSource,
         profiles: Option<DefaultProfiles>,
     ) -> Result<Self, HaresError> {
-        let load_profiles = || match (profiles.clone(), &source.base) {
-            (Some(profiles), _) => Ok(profiles),
-            (None, base) => match source.files.get(DEFAULT_SCHEDULES_CSV) {
-                Some(overrides) => {
-                    let content = overrides.read_text()?;
-                    crate::parse_default_profiles_str(&content, &base.join(DEFAULT_SCHEDULES_CSV))
-                }
-                None => crate::load_default_profiles(base),
-            },
-        };
-        let profiles = load_profiles()?;
+        let (profiles, profiles_bytes) = load_profiles_and_bytes(source, profiles)?;
         let store = Self::load_store(source)?;
         Ok(Self {
             store: Arc::new(store),
             profiles: Arc::new(profiles),
             source: source.clone(),
+            profiles_bytes: Arc::from(profiles_bytes),
         })
     }
 
@@ -1100,30 +1097,21 @@ impl ParsedDefaults {
         profiles: Option<DefaultProfiles>,
         profiles_first: bool,
     ) -> Result<Self, HaresError> {
-        let load_profiles = || match (profiles.clone(), &source.base) {
-            (Some(profiles), _) => Ok(profiles),
-            (None, base) => match source.files.get(DEFAULT_SCHEDULES_CSV) {
-                Some(overrides) => {
-                    let content = overrides.read_text()?;
-                    crate::parse_default_profiles_str(&content, &base.join(DEFAULT_SCHEDULES_CSV))
-                }
-                None => crate::load_default_profiles(base),
-            },
-        };
         let store;
-        let profiles;
+        let loaded;
         if profiles_first {
-            profiles = Some(load_profiles()?);
+            loaded = Some(load_profiles_and_bytes(source, profiles)?);
             store = Self::load_store(source)?;
         } else {
             store = Self::load_store(source)?;
-            profiles = Some(load_profiles()?);
+            loaded = Some(load_profiles_and_bytes(source, profiles)?);
         }
-        let profiles = profiles.expect("the profiles load in either order");
+        let (profiles, profiles_bytes) = loaded.expect("the profiles load in either order");
         Ok(Self {
             store: Arc::new(store),
             profiles: Arc::new(profiles),
             source: source.clone(),
+            profiles_bytes: Arc::from(profiles_bytes),
         })
     }
 
@@ -1145,6 +1133,7 @@ impl ParsedDefaults {
             store: Arc::new(DefaultsStore::empty()),
             profiles: Arc::new(DefaultProfiles::default()),
             source: DefaultsSource::directory(PathBuf::new()),
+            profiles_bytes: Arc::from(Vec::new()),
         }
     }
 
@@ -1155,6 +1144,7 @@ impl ParsedDefaults {
             store: Arc::new(store),
             profiles: Arc::new(profiles),
             source: DefaultsSource::directory(PathBuf::new()),
+            profiles_bytes: Arc::from(Vec::new()),
         }
     }
 
@@ -1212,13 +1202,14 @@ impl ParsedDefaults {
         // store carries none): the profiles re-parse only when the
         // replacement names the profiles file, every other replacement
         // shares this handle's.
-        let profiles = if relative_path == DEFAULT_SCHEDULES_CSV {
-            Arc::new(crate::parse_default_profiles_str(
+        let (profiles, profiles_bytes) = if relative_path == DEFAULT_SCHEDULES_CSV {
+            let parsed = Arc::new(crate::parse_default_profiles_str(
                 &content,
                 &base.join(DEFAULT_SCHEDULES_CSV),
-            )?)
+            )?);
+            (parsed, Arc::from(content.into_bytes()))
         } else {
-            Arc::clone(&self.profiles)
+            (Arc::clone(&self.profiles), Arc::clone(&self.profiles_bytes))
         };
         Ok(Self {
             store: Arc::new(store),
@@ -1227,7 +1218,80 @@ impl ParsedDefaults {
                 base: self.source.base.clone(),
                 files,
             },
+            profiles_bytes,
         })
+    }
+
+    /// The tree with class-level ZIP rows overridden: each named class's
+    /// effective row (the packaged row, or an earlier `zip_parameters.toml`
+    /// replacement's) has the override's present fields merged onto it, the
+    /// merged table is validated, serialized deterministically to TOML, and
+    /// applied through [`Self::with_file`], so the override travels the same
+    /// provenance and replay path as any other defaults replacement.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] naming the unknown class and the valid class keys
+    /// when a name resolves to no row, when a merged row fails
+    /// [`hares_physics::zip::validate_zip_load`], or when the generated
+    /// replacement cannot be loaded.
+    pub fn with_zip_overrides(
+        &self,
+        overrides: &BTreeMap<String, ZipOverride>,
+    ) -> Result<Self, HaresError> {
+        if overrides.is_empty() {
+            return Ok(self.clone());
+        }
+        let store = self.store();
+        let mut merged: BTreeMap<String, ZipLoad> = store
+            .zip_rows()
+            .iter()
+            .map(|(key, row)| (key.clone(), *row))
+            .collect();
+        for (class_name, override_zip) in overrides {
+            let key = normalize_equipment_key(class_name);
+            let Some(base) = merged.get(&key).copied() else {
+                let mut valid: Vec<&str> = merged.keys().map(String::as_str).collect();
+                valid.sort_unstable();
+                return Err(HaresError::Io(format!(
+                    "'{class_name}' is not a ZIP equipment class the defaults tree \
+                     carries; the known classes are: {}",
+                    valid.join(", ")
+                )));
+            };
+            let row = (*override_zip).apply_to(base);
+            merged.insert(key, row);
+        }
+        // Validate the whole effective table, not only the rows named now:
+        // an earlier replacement is part of the generated replacement too.
+        for (key, row) in &merged {
+            validate_zip_load(row).map_err(|err| {
+                HaresError::Io(format!(
+                    "ZIP class '{key}' in the merged defaults is invalid: {err}"
+                ))
+            })?;
+        }
+        let toml_text = toml::to_string(&merged).map_err(|err| {
+            HaresError::Io(format!(
+                "the ZIP override table could not be serialized: {err}"
+            ))
+        })?;
+        self.with_file("zip_parameters.toml", InputSource::Text(toml_text.into()))
+    }
+
+    /// [`Self::with_zip_overrides`] for one class: the thin wrapper over the
+    /// multi-class path so both share one validation and provenance route.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_zip_overrides`].
+    pub fn with_zip_for_class(
+        &self,
+        class_name: &str,
+        override_zip: ZipOverride,
+    ) -> Result<Self, HaresError> {
+        let overrides = BTreeMap::from([(class_name.to_string(), override_zip)]);
+        self.with_zip_overrides(&overrides)
     }
 
     /// Every file the tree carries, relative to the base: the store's read
@@ -1256,35 +1320,68 @@ impl ParsedDefaults {
     /// The digest over every defaults file this handle's load read, in
     /// load order: the store's input log (the replaced files' entries
     /// carry the replacements' bytes) composed with the schedule profiles
-    /// file, which every run with a defaults directory reads. The one
+    /// file's bytes, which the handle holds from its load. The one
     /// composition the provenance's defaults digest and a replay export's
-    /// verification share.
-    ///
-    /// # Errors
-    ///
-    /// [`HaresError`] when the profiles file cannot be read.
+    /// verification share. The `Result` is retained for the existing call
+    /// sites; the held bytes make the computation infallible.
     pub fn composed_digest(&self) -> Result<[u8; 32], HaresError> {
-        let source = &self.source;
         let mut log = self.store.input_log().to_vec();
-        // The schedule profiles file: the replacement's content when
-        // the defaults source replaced it, the base tree's file
-        // otherwise, the bytes the profiles load reads.
-        let relative = crate::schedule_resolve::DEFAULT_SCHEDULES_CSV;
-        let bytes = match source.files.get(relative) {
-            Some(overrides) => overrides.read()?,
-            None => {
-                let profiles = source.base.join(relative);
-                std::fs::read(&profiles).map_err(|err| {
-                    HaresError::Io(format!(
-                        "the defaults schedule profiles '{}' could not be read \
-                         for their input record: {err}",
-                        profiles.display()
-                    ))
-                })?
-            }
-        };
-        log.push((relative.to_string(), bytes));
+        // The schedule profiles file: the bytes the profiles load read (the
+        // base tree's file, or the replacement's content), held on the
+        // handle so the digest never re-reads the tree.
+        log.push((
+            crate::schedule_resolve::DEFAULT_SCHEDULES_CSV.to_string(),
+            self.profiles_bytes.to_vec(),
+        ));
         Ok(crate::input::defaults_files_digest(&log))
+    }
+}
+
+/// The schedule profiles and the bytes they were parsed from: the base
+/// tree's file, or the replacement's content. The bytes are kept so a
+/// handle's [`ParsedDefaults::composed_digest`] needs no file read.
+fn load_profiles_and_bytes(
+    source: &DefaultsSource,
+    pre_parsed: Option<DefaultProfiles>,
+) -> Result<(DefaultProfiles, Vec<u8>), HaresError> {
+    match pre_parsed {
+        Some(profiles) => {
+            let bytes = read_profiles_bytes(source)?;
+            Ok((profiles, bytes))
+        }
+        None => match source.files.get(DEFAULT_SCHEDULES_CSV) {
+            Some(overrides) => {
+                let content = overrides.read_text()?;
+                let profiles = crate::parse_default_profiles_str(
+                    &content,
+                    &source.base.join(DEFAULT_SCHEDULES_CSV),
+                )?;
+                Ok((profiles, content.into_bytes()))
+            }
+            None => {
+                let profiles = crate::load_default_profiles(&source.base)?;
+                let bytes = read_profiles_bytes(source)?;
+                Ok((profiles, bytes))
+            }
+        },
+    }
+}
+
+/// The schedule profiles file's bytes: the replacement's content when the
+/// source replaced it, the base tree's file otherwise.
+fn read_profiles_bytes(source: &DefaultsSource) -> Result<Vec<u8>, HaresError> {
+    match source.files.get(DEFAULT_SCHEDULES_CSV) {
+        Some(overrides) => overrides.read(),
+        None => {
+            let profiles = source.base.join(DEFAULT_SCHEDULES_CSV);
+            std::fs::read(&profiles).map_err(|err| {
+                HaresError::Io(format!(
+                    "the defaults schedule profiles '{}' could not be read for \
+                     their input record: {err}",
+                    profiles.display()
+                ))
+            })
+        }
     }
 }
 
@@ -1519,8 +1616,8 @@ impl ParsedInputs {
                 // schedule's file never comes from a working-directory
                 // guess). The profiles load first and the generation
                 // fails on the profile it is missing before the store
-                // loads, the config path's order; the profiles ride into
-                // the defaults handle, one read.
+                // loads, the config path's order; the profiles and their
+                // provenance bytes ride into the defaults handle.
                 let generation = generation.ok_or_else(|| {
                     HaresError::Io(
                         "no schedule source and no generation span: a generated schedule \
@@ -2749,6 +2846,212 @@ mod tests {
                 .expect("the in-flight thread joins")
                 .is_ok(),
             "the in-flight build finishes cleanly"
+        );
+    }
+
+    // ── with_zip_overrides / with_zip_for_class ──────────────────────────
+
+    fn repo_defaults() -> ParsedDefaults {
+        ParsedDefaults::parse(&DefaultsSource::directory(
+            repo_root().join("python/hares/defaults"),
+        ))
+        .expect("the repo defaults load")
+    }
+
+    fn override_zip(pf: f64) -> ZipOverride {
+        ZipOverride {
+            pf: Some(pf),
+            ..ZipOverride::default()
+        }
+    }
+
+    /// A class override merges onto the effective row, leaves every other
+    /// class at its packaged value, records the generated replacement for
+    /// provenance and replay, and never writes the packaged file.
+    #[test]
+    fn with_zip_overrides_merges_onto_the_effective_row() {
+        let defaults_dir = repo_root().join("python/hares/defaults");
+        let packaged = std::fs::read(defaults_dir.join("zip_parameters.toml"))
+            .expect("the packaged file reads");
+        let source = repo_defaults();
+        let overrides = BTreeMap::from([(
+            "Indoor Lighting".to_string(),
+            ZipOverride {
+                zp: Some(0.5),
+                ip: Some(0.5),
+                pp: Some(0.0),
+                pf: Some(0.9),
+                ..ZipOverride::default()
+            },
+        )]);
+        let replaced = source
+            .with_zip_overrides(&overrides)
+            .expect("the override applies");
+
+        let row = replaced
+            .store()
+            .zip_params("Indoor Lighting")
+            .copied()
+            .expect("the overridden row resolves");
+        assert_eq!((row.zp, row.ip, row.pp), (0.5, 0.5, 0.0));
+        assert_eq!(row.pf, 0.9);
+        // The absent reactive coefficients keep the class's packaged values.
+        let base = source
+            .store()
+            .zip_params("Indoor Lighting")
+            .copied()
+            .expect("the packaged row resolves");
+        assert_eq!((row.zq, row.iq, row.pq), (base.zq, base.iq, base.pq));
+
+        // An unmentioned class keeps its packaged row.
+        assert_eq!(
+            replaced.store().zip_params("Refrigerator"),
+            source.store().zip_params("Refrigerator")
+        );
+
+        // The generated replacement is recorded for provenance and replay.
+        assert!(
+            replaced.record().files.contains_key("zip_parameters.toml"),
+            "the generated replacement is the handle's recorded source"
+        );
+        assert_ne!(
+            source.composed_digest().expect("digest"),
+            replaced.composed_digest().expect("digest"),
+            "the override changes the defaults digest the run records"
+        );
+
+        // The packaged file on disk is untouched.
+        assert_eq!(
+            std::fs::read(defaults_dir.join("zip_parameters.toml")).expect("reads"),
+            packaged,
+            "the packaged zip_parameters.toml must never be written"
+        );
+    }
+
+    /// The override merges onto an earlier `zip_parameters.toml`
+    /// replacement (the effective row), not the packaged row.
+    #[test]
+    fn with_zip_overrides_merges_onto_an_earlier_replacement() {
+        let source = repo_defaults();
+        let custom = "[indoor_lighting]\nzp = 0.5\nip = 0.5\npp = 0.0\n\
+                      zq = 0.46\niq = 0.51\npq = 0.03\npf = 1.0\n";
+        let prior = source
+            .with_file("zip_parameters.toml", InputSource::Text(custom.into()))
+            .expect("the prior replacement loads");
+        let replaced = prior
+            .with_zip_overrides(&BTreeMap::from([(
+                "indoor_lighting".to_string(),
+                override_zip(0.8),
+            )]))
+            .expect("the override applies over the replacement");
+        let row = replaced
+            .store()
+            .zip_params("Indoor Lighting")
+            .copied()
+            .expect("the merged row resolves");
+        assert_eq!(row.zp, 0.5, "the earlier replacement is the merge base");
+        assert_eq!(row.pf, 0.8, "the override's present field replaces it");
+    }
+
+    /// The generated replacement is valid as a whole, including an
+    /// unmentioned class inherited from an earlier replacement.
+    #[test]
+    fn with_zip_overrides_rejects_an_invalid_row_from_an_earlier_replacement() {
+        let source = repo_defaults();
+        let custom = "[indoor_lighting]\nzp = 0.5\nip = 0.5\npp = 0.0\n\
+                      zq = 0.46\niq = 0.51\npq = 0.03\npf = 1.0\n\
+                      [refrigerator]\nzp = 0.0\nip = 0.0\npp = 0.9\n\
+                      zq = 0.0\niq = 0.0\npq = 1.0\npf = 0.8\n";
+        let prior = source
+            .with_file("zip_parameters.toml", InputSource::Text(custom.into()))
+            .expect("the earlier replacement parses");
+
+        let err = match prior.with_zip_for_class("Indoor Lighting", override_zip(0.8)) {
+            Ok(_) => panic!("an invalid inherited row must fail the merged table"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(message.contains("refrigerator"), "{message}");
+        assert!(message.contains("zp + ip + pp"), "{message}");
+    }
+
+    #[test]
+    fn with_zip_overrides_rejects_unknown_class_listing_valid_keys() {
+        let source = repo_defaults();
+        let err = source
+            .with_zip_overrides(&BTreeMap::from([(
+                "No Such Equipment".to_string(),
+                override_zip(0.9),
+            )]))
+            .expect_err("an unknown class must fail closed");
+        let message = err.to_string();
+        assert!(message.contains("No Such Equipment"), "{message}");
+        assert!(
+            message.contains("indoor_lighting"),
+            "the error must list the valid class keys: {message}"
+        );
+    }
+
+    #[test]
+    fn with_zip_overrides_rejects_a_merged_row_that_violates_the_sums() {
+        let source = repo_defaults();
+        let err = source
+            .with_zip_overrides(&BTreeMap::from([(
+                "Indoor Lighting".to_string(),
+                ZipOverride {
+                    zp: Some(0.5),
+                    ..ZipOverride::default()
+                },
+            )]))
+            .expect_err("a merged row with a bad real sum must fail closed");
+        assert!(
+            err.to_string().contains("zp + ip + pp"),
+            "the error must name the violated sum: {err}"
+        );
+    }
+
+    #[test]
+    fn with_zip_overrides_serializes_deterministically() {
+        let source = repo_defaults();
+        let overrides = BTreeMap::from([("Indoor Lighting".to_string(), override_zip(0.9))]);
+        let first = source.with_zip_overrides(&overrides).expect("first");
+        let second = source.with_zip_overrides(&overrides).expect("second");
+        let first_bytes = first
+            .record()
+            .files
+            .get("zip_parameters.toml")
+            .expect("replacement")
+            .read()
+            .expect("read");
+        let second_bytes = second
+            .record()
+            .files
+            .get("zip_parameters.toml")
+            .expect("replacement")
+            .read()
+            .expect("read");
+        assert_eq!(first_bytes, second_bytes, "byte-identical replacements");
+        assert_eq!(
+            first.composed_digest().expect("digest"),
+            second.composed_digest().expect("digest")
+        );
+    }
+
+    #[test]
+    fn with_zip_for_class_matches_with_zip_overrides() {
+        let source = repo_defaults();
+        let via_class = source
+            .with_zip_for_class("Indoor Lighting", override_zip(0.9))
+            .expect("the single-class override applies");
+        let via_map = source
+            .with_zip_overrides(&BTreeMap::from([(
+                "Indoor Lighting".to_string(),
+                override_zip(0.9),
+            )]))
+            .expect("the map override applies");
+        assert_eq!(
+            via_class.store().zip_params("Indoor Lighting"),
+            via_map.store().zip_params("Indoor Lighting")
         );
     }
 }

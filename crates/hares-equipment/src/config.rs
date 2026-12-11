@@ -1011,13 +1011,6 @@ fn resolve_zip_load(config: &EquipmentConfig) -> hares_physics::zip::ZipLoad {
         .unwrap_or_else(hares_physics::zip::ZipLoad::constant_power)
 }
 
-/// The ZIP polynomial coefficient sums must equal 1.0 so that the model is
-/// a pure redistribution at reference voltage.
-pub(crate) const ZIP_SUM_TARGET: f64 = 1.0;
-/// Tolerance for the coefficient-sum invariant (floating-point roundoff on
-/// literature coefficient sets).
-pub(crate) const ZIP_SUM_TOLERANCE: f64 = 1e-9;
-
 /// Resolve the governing ZIP model for typed equipment.
 ///
 /// The effective ZIP is resolved through the same chain as
@@ -1058,81 +1051,18 @@ fn resolve_governing_with_recorded_shape(
     resolved
 }
 
-/// Validate the coefficient-sum invariants of a resolved [`ZipLoad`].
+/// Validate the coefficient invariants of a resolved [`ZipLoad`].
 ///
-/// The real-power sum `zp + ip + pp` must always be ≈ 1.0. The reactive sum
-/// `zq + iq + pq` must be ≈ 1.0 whenever `pf != 0.0` (with the `pf = 0.0`
-/// sentinel the reactive polynomial is never evaluated, so it is not
-/// constrained). Called at equipment init so a bad `"zip"` override fails
-/// fast with a config error instead of skewing power silently.
-///
-/// Non-finite coefficients are rejected before the sum checks: a NaN sum
-/// defeats `(sum - 1.0).abs() > tolerance` (NaN comparisons are false) and
-/// then poisons every comparison and conversion it meets downstream, while
-/// an infinite `pf` clamps to 1 (silently zeroing Q) and an infinite `v0`
-/// rescales real power to `pp` at every voltage. `v0` must also be
-/// positive: it is a division operand at `apply` (`v / v0`), so `v0 <= 0`
-/// is a division-by-zero/negative-voltage hazard, not a modelling choice.
+/// Delegates to [`hares_physics::zip::validate_zip_load`] (the single home
+/// of the finiteness, reference-voltage, magnitude and coefficient-sum
+/// invariants) and prefixes the equipment name so a bad `"zip"` override
+/// fails fast at equipment init with a config error naming its owner.
 pub(crate) fn validate_zip_sums(
     zip: &hares_physics::zip::ZipLoad,
     equipment_name: &str,
 ) -> crate::Result<()> {
-    let fields = [
-        ("zp", zip.zp),
-        ("ip", zip.ip),
-        ("pp", zip.pp),
-        ("zq", zip.zq),
-        ("iq", zip.iq),
-        ("pq", zip.pq),
-        ("pf", zip.pf),
-        ("v0", zip.v0),
-    ];
-    for (field, value) in fields {
-        if !value.is_finite() {
-            return Err(hares_types::HaresError::Equipment(format!(
-                "{equipment_name}: non-finite ZIP coefficient {field} = {value}; \
-                 ZIP coefficients must be finite"
-            )));
-        }
-    }
-    if zip.v0 <= 0.0 {
-        return Err(hares_types::HaresError::Equipment(format!(
-            "{equipment_name}: ZIP reference voltage v0 = {} must be positive \
-             (division operand in the ZIP polynomial)",
-            zip.v0
-        )));
-    }
-    // Magnitude bounds, not point probes: a row like
-    // `zp = 1.79e308, ip = -1.79e308, pp = 1.0` cancels to exactly 1.0 at
-    // nominal voltage — passing the sum checks and any single-voltage
-    // probe — yet produces `inf - inf = NaN` real power at 1.05 pu, the
-    // service voltage this engine is driven at. Bounds within physical
-    // plausibility make the overflow class unrepresentable across the
-    // whole band instead of sampling it; see
-    // `hares_physics::zip::validate_plausible_magnitudes` for the bound
-    // derivation.
-    hares_physics::zip::validate_plausible_magnitudes(zip)
-        .map_err(|err| hares_types::HaresError::Equipment(format!("{equipment_name}: {err}")))?;
-    let real_sum = zip.zp + zip.ip + zip.pp;
-    if (real_sum - ZIP_SUM_TARGET).abs() > ZIP_SUM_TOLERANCE {
-        return Err(hares_types::HaresError::Equipment(format!(
-            "{equipment_name}: invalid ZIP coefficients: zp + ip + pp = {real_sum} \
-             (zp={}, ip={}, pp={}), expected {ZIP_SUM_TARGET}",
-            zip.zp, zip.ip, zip.pp
-        )));
-    }
-    if zip.pf != 0.0 {
-        let reactive_sum = zip.zq + zip.iq + zip.pq;
-        if (reactive_sum - ZIP_SUM_TARGET).abs() > ZIP_SUM_TOLERANCE {
-            return Err(hares_types::HaresError::Equipment(format!(
-                "{equipment_name}: invalid reactive ZIP coefficients: \
-                 zq + iq + pq = {reactive_sum} (zq={}, iq={}, pq={}), \
-                 expected {ZIP_SUM_TARGET}",
-                zip.zq, zip.iq, zip.pq
-            )));
-        }
-    }
-    Ok(())
+    hares_physics::zip::validate_zip_load(zip)
+        .map_err(|err| hares_types::HaresError::Equipment(format!("{equipment_name}: {err}")))
 }
 
 #[cfg(test)]

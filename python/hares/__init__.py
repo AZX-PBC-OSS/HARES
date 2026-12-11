@@ -172,6 +172,7 @@ from ._hares_types import (
     HvacStageTable,
     ServicePhaseName,
     SpeedControlModeName,
+    ZipOverride,
 )
 
 __all__ = [
@@ -332,6 +333,7 @@ __all__ = [
     "WarmupResiduals",
     "Warning",
     "WeatherTimeSeries",
+    "ZipOverride",
     "__version__",
     # Gym / RL
     "batch_step",
