@@ -215,7 +215,7 @@ pub struct NaturalVentilationConfig {
     pub terrain: TerrainClass,
     /// Runtime fraction of each aperture's openable area that is open.
     pub open_fraction: f64,
-    /// Comfort base temperature [C]. Flow is suppressed when `T_zone <= t_base_c`.
+    /// Comfort base temperature [°C]. Flow is suppressed when `T_zone <= t_base_c`.
     pub t_base_c: f64,
     /// Maximum outdoor specific humidity [kg/kg] above which nat vent is suppressed.
     pub max_outdoor_humidity_ratio: f64,
@@ -1149,7 +1149,7 @@ pub struct EnvelopeComponentGains {
     /// Whether the single-sided floor exceeded the solved AFN exchange.
     #[cfg(feature = "observe")]
     pub natural_ventilation_floor_active: bool,
-    /// The solved zone reference pressure [Pa].
+    /// The solved zone reference pressure (Pa).
     #[cfg(feature = "observe")]
     pub natural_ventilation_zone_pressure_pa: f64,
     /// The converged mass-balance residual [kg/s].

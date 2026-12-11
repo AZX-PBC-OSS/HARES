@@ -195,7 +195,7 @@ pub struct Boundary {
     /// in the thermal solver for `DrivingTemp::Ground` boundaries.
     /// `None` for above-grade boundaries. Populated during HPXML post-processing.
     pub foundation_depth_m: Option<f64>,
-    /// Gross subsurface area [m²] deducted from this boundary's `area_m2`:
+    /// Gross subsurface area (m²) deducted from this boundary's `area_m2`:
     /// the attached window and door areas on an exterior wall, capped at the
     /// wall's declared area (a subsurface total larger than its parent is a
     /// clamped net of 0.0, and the recovered gross stays at the parent's
@@ -231,7 +231,7 @@ pub struct Window {
     /// Exterior shading transmittance multiplier for winter (0.0–1.0).
     pub exterior_shading_winter: f64,
     pub attached_to_wall_id: Option<String>,
-    /// The window's aperture height [m] from its exterior overhang's
+    /// The window's aperture height (m) from its exterior overhang's
     /// declared distances: `<DistanceToBottomOfWindow>` minus
     /// `<DistanceToTopOfWindow>`, converted to metres. `None` when the
     /// window declares no `<Overhangs>`, or one whose two optional
