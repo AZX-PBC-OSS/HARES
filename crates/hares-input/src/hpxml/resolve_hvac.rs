@@ -348,7 +348,7 @@ pub fn rebuild_hvac_typed_config(
 
 /// The operating axis of a programmatic DX equipment spec.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DxAxis {
+pub(crate) enum DxAxis {
     Cooling,
     Heating,
 }
@@ -356,7 +356,7 @@ enum DxAxis {
 impl DxAxis {
     /// The axis a programmatic DX equipment family resolves, or `None` for a
     /// spec the composition-time resolver does not own.
-    fn for_equipment(name: &str) -> Option<Self> {
+    pub(crate) fn for_equipment(name: &str) -> Option<Self> {
         match name {
             "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" => Some(Self::Cooling),
             "ASHP Heater" | "MSHP Heater" => Some(Self::Heating),
@@ -364,11 +364,11 @@ impl DxAxis {
         }
     }
 
-    fn is_heating(self) -> bool {
+    pub(crate) fn is_heating(self) -> bool {
         matches!(self, Self::Heating)
     }
 
-    fn autosize_key(self) -> &'static str {
+    pub(crate) fn autosize_key(self) -> &'static str {
         if self.is_heating() {
             "autosize_heating"
         } else {
@@ -376,7 +376,7 @@ impl DxAxis {
         }
     }
 
-    fn capacity_key(self) -> &'static str {
+    pub(crate) fn capacity_key(self) -> &'static str {
         if self.is_heating() {
             "heating_capacity_w"
         } else {
@@ -384,7 +384,7 @@ impl DxAxis {
         }
     }
 
-    fn stage_capacity_key(self) -> &'static str {
+    pub(crate) fn stage_capacity_key(self) -> &'static str {
         if self.is_heating() {
             "heating_capacity_w_stage"
         } else {
@@ -392,11 +392,21 @@ impl DxAxis {
         }
     }
 
-    fn stage_eir_key(self) -> &'static str {
+    pub(crate) fn stage_eir_key(self) -> &'static str {
         if self.is_heating() {
             "heating_eir_stage"
         } else {
             "cooling_eir_stage"
+        }
+    }
+
+    /// The per-stage capacity-ratio key prefix the resolver writes beside
+    /// the absolute stage capacities.
+    pub(crate) fn stage_ratio_key(self) -> &'static str {
+        if self.is_heating() {
+            "heating_capacity_ratio_stage"
+        } else {
+            "cooling_capacity_ratio_stage"
         }
     }
 }
@@ -414,7 +424,7 @@ impl DxAxis {
 /// Caller-declared inputs win: an explicit curve set suppresses only default
 /// curve emission, while a measured stage table bypasses rating-based stage
 /// fabrication. Otherwise the axis resolves from the spec's rating through
-/// [`apply_multispeed_parameters`]. The typed config is rebuilt when the
+/// `apply_multispeed_parameters`. The typed config is rebuilt when the
 /// resolve changed the parameters and the spec is not autosized.
 ///
 /// # Errors
@@ -550,11 +560,12 @@ pub fn resolve_dx_spec_with_defaults(
     // A declared curve set or measured stage table is authoritative; only an
     // otherwise-unresolved axis with a resolvable efficiency is fabricated
     // from the rating. An `eir`-only spec keeps its caller-built typed config
-    // rather than being routed through the efficiency-derived builder.
-    let declared_curves = spec
-        .parameters
-        .get("curves")
-        .is_some_and(|value| !value.is_null())
+    // rather than being routed through the efficiency-derived builder. Parse
+    // every declared typed set here, including one on an unchanged typed
+    // config that needs no rebuild: composition stores only payloads the
+    // read-only stage-table extractor can deserialize without panicking.
+    let declared_curve_set = curves_from_params(&spec.parameters, &display)?;
+    let declared_curves = declared_curve_set.is_some()
         || [
             "capacity_biquadratic_coeffs",
             "eir_biquadratic_coeffs",
@@ -679,11 +690,16 @@ fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
         typed_eir,
     );
     // `number_of_speeds` is a non-optional typed field with a serde default
-    // of one. Only an explicit override may promote that default into the
-    // declaration channel; otherwise an omitted count must remain eligible
-    // for rating-based inference. Constructors that serialize the typed
-    // fields into `parameters` already supply an explicit count directly.
-    if spec.typed_overrides.contains_key("number_of_speeds") {
+    // of one. An explicit override or a non-default typed value is a real
+    // declaration; an unoverridden default of one remains eligible for
+    // rating-based inference. Constructors that serialize the typed fields
+    // into `parameters` already supply their count directly.
+    if spec.typed_overrides.contains_key("number_of_speeds")
+        || fields
+            .and_then(|fields| fields.get("number_of_speeds"))
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count != 1)
+    {
         copy_typed_parameter(
             &mut spec.parameters,
             fields,
@@ -697,6 +713,7 @@ fn materialize_typed_dx_parameters(spec: &mut EquipmentSpec, axis: DxAxis) {
         "plf_cd",
         "speed_control_mode",
         "min_compressor_fraction",
+        "system_type",
         "shr",
         "biquadratic_x1_min",
         "biquadratic_x1_max",
@@ -1520,7 +1537,7 @@ fn n_speeds_from_params(params: &Map<String, Value>) -> u8 {
 /// heating by elapsed time, matching the equipment layer's own conventions.
 /// An absent or unrecognized token yields `None`, leaving the typed config to
 /// derive its mode from the declared stage count.
-fn speed_control_mode_from_params(
+pub(crate) fn speed_control_mode_from_params(
     params: &Map<String, Value>,
     is_heating: bool,
 ) -> Option<SpeedControlMode> {
@@ -1572,7 +1589,7 @@ fn static_setpoint_from_source(source: &Option<ScheduleSourceConfig>) -> Option<
     }
 }
 
-fn extract_stage_values(params: &Map<String, Value>, prefix: &str) -> Option<Vec<f64>> {
+pub(crate) fn extract_stage_values(params: &Map<String, Value>, prefix: &str) -> Option<Vec<f64>> {
     let mut out = Vec::new();
     for i in 0..32 {
         let key = format!("{prefix}_{i}");
@@ -5182,7 +5199,23 @@ fn apply_multispeed_parameters_with_curve_emission(
         )
     };
 
-    let rated_capacity_w = params.get(cap_key).and_then(Value::as_f64);
+    let autosize_key = if is_heating {
+        "autosize_heating"
+    } else {
+        "autosize_cooling"
+    };
+    let autosized = params
+        .get(autosize_key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // A scalar left beside autosize=true is a placeholder that autosizing
+    // will replace, not a rated reference. Emit only ratios for it so no
+    // stale absolute ladder can outrank the rebuilt scalar after sizing.
+    let rated_capacity_w = if autosized {
+        None
+    } else {
+        params.get(cap_key).and_then(Value::as_f64)
+    };
 
     // Try primary efficiency key, then fall back to generic efficiency key
     // with its companion units key to derive the correct eff_kind.

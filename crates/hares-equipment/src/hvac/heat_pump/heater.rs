@@ -34,13 +34,14 @@ use super::constants::{
     DEFAULT_ER_SETPOINT_OFFSET_MULTIPLIER, DEFAULT_HEATING_CAPACITY_W, DEFAULT_HEATING_EIR,
     DEFAULT_HP_LOCKOUT_HYSTERESIS_C, DEFAULT_HP_LOCKOUT_TEMP_C, DEFAULT_MIN_COMPRESSOR_FRACTION,
     DEFAULT_MIN_ER_CYCLE_TIME_S, DEFROST_CAPACITY_MULTIPLIER_BASE, MAX_OAT_SUPPLEMENTAL_C,
-    MSHP_DEFAULT_STAGE_RATIOS, MSHP_PAN_HEATER_DEFAULT_KW, MSHP_PAN_HEATER_DEFAULT_TEMP_C,
+    MSHP_PAN_HEATER_DEFAULT_KW, MSHP_PAN_HEATER_DEFAULT_TEMP_C,
 };
 use super::defrost::{
     DefrostConfig, DefrostControl, DefrostCycleTracker, DefrostInputs, DefrostResult,
     DefrostStrategy, evaluate_defrost, resistive_defrost_destination,
 };
 use super::heater_config::{default_heater_telemetry, heater_telemetry_fields};
+use super::mini_split::mini_split_fallback_capacity_ratios;
 use crate::config::constructor_equipment_id;
 use hares_physics::constants::KW_TO_W;
 use hares_physics::ground::SourceTemperature;
@@ -921,7 +922,6 @@ impl HeatPumpHeaterCore {
             if declared_stages > 1 && self.hvac.config.heating_capacities_w.len() == 1 {
                 let base_cap = self.hvac.config.heating_capacities_w[0];
                 let base_eir = self.hvac.config.eir_by_stage[0];
-                let n: usize = declared_stages;
                 // The default stage table is OCHRE's `MSHP Heater` row
                 // (MSHP_DEFAULT_STAGE_RATIOS): the top stage exceeds rated and
                 // the CSV's per-stage COP columns are adopted at the resolve
@@ -932,17 +932,14 @@ impl HeatPumpHeaterCore {
                 // has no spacing default. A declared min_compressor_fraction
                 // (HPXML MinimumCapacity), including exactly 0.25, keeps the even
                 // family from that fraction as the explicit override; undeclared
-                // takes OCHRE's table.
-                let ratios: Vec<f64> = match cfg.common.min_compressor_fraction {
-                    Some(min_frac) => (0..n)
-                        .map(|i| min_frac + (1.0 - min_frac) * i as f64 / (n - 1) as f64)
-                        .collect(),
-                    None if n == 2 => vec![
-                        MSHP_DEFAULT_STAGE_RATIOS[0],
-                        MSHP_DEFAULT_STAGE_RATIOS[MSHP_DEFAULT_STAGE_RATIOS.len() - 1],
-                    ],
-                    None => MSHP_DEFAULT_STAGE_RATIOS.to_vec(),
-                };
+                // takes OCHRE's table. The inspection surface reads this same
+                // shared ladder.
+                let ratios = mini_split_fallback_capacity_ratios(
+                    true,
+                    speed_mode.declared_stage_count(),
+                    cfg.common.min_compressor_fraction,
+                );
+                let n = ratios.len();
                 self.hvac.config.heating_capacities_w =
                     ratios.iter().map(|r| base_cap * r).collect();
                 if cfg.common.stage_heating_eirs.is_none() {

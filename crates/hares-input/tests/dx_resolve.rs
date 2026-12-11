@@ -655,6 +655,39 @@ fn landed_resolver_field_overrides_win_over_serialized_parameters() {
     assert_eq!(cfg.stage_capacities_w.as_ref().map(Vec::len), Some(4));
 }
 
+/// A direct typed Rust config's non-default speed count is a declaration,
+/// even when its raw parameter bag does not duplicate that field. Only the
+/// serde default of one stays eligible for rating-based count inference.
+#[test]
+fn typed_non_default_speed_count_drives_resolution_without_a_raw_duplicate() {
+    let defaults = repo_defaults();
+    let config: CentralAirConditionerConfig = serde_json::from_value(json!({
+        "capacity_w": 24_000.0,
+        "eir": 0.22,
+        "number_of_speeds": 4
+    }))
+    .expect("the four-speed typed config deserializes");
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("efficiency_seer".to_string(), json!(16.0));
+    let mut spec = dx_spec("Air Conditioner", params);
+    spec.typed_config = Some(
+        hares_equipment::EquipmentConfig::from_typed(
+            "AC".to_string(),
+            "Air Conditioner".to_string(),
+            config,
+        )
+        .expect("the typed config builds"),
+    );
+
+    resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+        .expect("the typed four-speed declaration resolves");
+
+    let cfg: CentralAirConditionerConfig = typed(&spec);
+    assert_eq!(cfg.number_of_speeds, 4);
+    assert_eq!(cfg.stage_capacities_w.as_ref().map(Vec::len), Some(4));
+}
+
 /// Room AC has no consumer for a multi-stage EIR table or a two-speed control
 /// mode, so either declaration is rejected instead of being silently dropped.
 #[test]
@@ -686,6 +719,10 @@ fn autosize_resolution_populates_capacity_independent_parameters() {
     let defaults = repo_defaults();
     let mut params = Map::new();
     params.insert("autosize_cooling".to_string(), json!(true));
+    // A scalar capacity may accompany the deferral (the Python constructor
+    // permits it), but it must not materialize an absolute ladder that would
+    // stale out when autosizing replaces the scalar.
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
     params.insert("rating".to_string(), json!({"kind": "SEER", "value": 16.0}));
     params.insert("number_of_speeds".to_string(), json!(2));
     params.insert("speed_control_mode".to_string(), json!("two_speed"));

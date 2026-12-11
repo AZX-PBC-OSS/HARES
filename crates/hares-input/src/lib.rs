@@ -5,6 +5,7 @@
 pub mod config;
 pub mod defaults;
 pub mod draw_profile;
+pub mod dx_stage_table;
 pub mod envelope_lut;
 pub mod envelope_scales;
 pub mod epw;
@@ -48,6 +49,7 @@ pub use draw_profile::{
     combined_daily_hot_water_l, distribution_daily_hot_water_l, fixture_daily_hot_water_l,
     normalize_draw_profile,
 };
+pub use dx_stage_table::{HvacStageTable, declares_autosize};
 pub use envelope_lut::{
     EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupResult, EnvelopeLutError,
     EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy, LutRowRef,

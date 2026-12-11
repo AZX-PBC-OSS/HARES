@@ -51,7 +51,7 @@ use super::coil_physics::{
     effective_shr_with_latent_degradation,
 };
 use super::default_curves::BiquadraticCurveSource;
-use super::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS;
+use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
 use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
@@ -920,19 +920,16 @@ impl CoolingCore {
             self.hvac.config.cooling_capacities_w = if let Some(stages) = &cfg.stage_capacities_w {
                 stages.clone()
             } else if cfg.system_type.as_deref() == Some("mini-split") {
-                // Mirror `HeatPumpHeaterCore::init`: a mini-split whose rating
-                // kind has no stage-table match builds its cooling fallback
-                // ladder from the shipped `MSHP Cooler` ratios according to
-                // its declared speed-control mode.
-                let ratios = MSHP_COOLING_DEFAULT_STAGE_RATIOS;
-                match cfg.cooling_speed_control_mode().declared_stage_count() {
-                    Some(1) => vec![cfg.capacity_w],
-                    Some(2) => vec![
-                        cfg.capacity_w * ratios[0],
-                        cfg.capacity_w * ratios[ratios.len() - 1],
-                    ],
-                    _ => ratios.map(|ratio| cfg.capacity_w * ratio).to_vec(),
-                }
+                // A mini-split whose rating kind has no stage-table match
+                // builds its cooling fallback ladder from the shipped
+                // `MSHP Cooler` ratios according to its declared speed-control
+                // mode, the same shared ladder the inspection surface reads.
+                let ratios = mini_split_fallback_capacity_ratios(
+                    false,
+                    cfg.cooling_speed_control_mode().declared_stage_count(),
+                    None,
+                );
+                ratios.iter().map(|ratio| cfg.capacity_w * ratio).collect()
             } else {
                 vec![cfg.capacity_w]
             };

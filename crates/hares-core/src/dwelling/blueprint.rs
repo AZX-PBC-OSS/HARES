@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
 use hares_input::{
-    EquipmentSpec, InputRecords, InputSource, ParsedInputs, SiteLocation, WeatherInput,
-    epw::DesignConditions, hpxml::resolve_equipment, site_location::resolve_site_location,
+    EquipmentSpec, HvacStageTable, InputRecords, InputSource, ParsedInputs, SiteLocation,
+    WeatherInput, epw::DesignConditions, hpxml::resolve_equipment, resolve_dx_spec_with_defaults,
+    site_location::resolve_site_location,
 };
 use hares_output::Catalogue;
 use hares_types::{EndUse, HaresError, Warning};
@@ -67,6 +68,17 @@ pub struct DwellingBlueprint {
     pub(super) input_records: Option<InputRecords>,
 }
 
+/// The composition-resolved stage table of the DX equipment named `name`
+/// among `specs`, or `None` when no such equipment exists or it is not a DX
+/// unit the composition-time resolver owns. `name` matches the display name
+/// (the instance name when set, the canonical name otherwise).
+fn hvac_stage_table_for(specs: &[EquipmentSpec], name: &str) -> Option<HvacStageTable> {
+    let spec = specs
+        .iter()
+        .find(|spec| spec.instance_name.as_deref().unwrap_or(&spec.name) == name)?;
+    HvacStageTable::from_spec(spec)
+}
+
 impl DwellingBlueprint {
     /// Build the blueprint from a config by parsing every input once: the
     /// one construction path through
@@ -102,6 +114,18 @@ impl DwellingBlueprint {
     #[must_use]
     pub fn settings(&self) -> &DwellingSettings {
         &self.settings
+    }
+
+    /// The composition-resolved stage table of the DX equipment named
+    /// `name`, or `None` when no such equipment exists or it is not a DX
+    /// unit the composition-time resolver owns.
+    ///
+    /// `name` matches the equipment's display name (its instance name when
+    /// set, its canonical name otherwise), the same names the builder's
+    /// `equipment_names` reports.
+    #[must_use]
+    pub fn hvac_stage_table(&self, name: &str) -> Option<HvacStageTable> {
+        hvac_stage_table_for(&self.equipment_specs, name)
     }
 
     /// The weather series resampled to the blueprint's step, shared with
@@ -472,6 +496,18 @@ impl DwellingBlueprintBuilder {
         Ok(())
     }
 
+    /// The composition-resolved stage table of the DX equipment named
+    /// `name`, or `None` when no such equipment exists or it is not a DX
+    /// unit the composition-time resolver owns.
+    ///
+    /// `name` matches the equipment's display name (its instance name when
+    /// set, its canonical name otherwise), the same names
+    /// [`equipment_names`](Self::equipment_names) reports.
+    #[must_use]
+    pub fn hvac_stage_table(&self, name: &str) -> Option<HvacStageTable> {
+        hvac_stage_table_for(&self.equipment_specs, name)
+    }
+
     /// Return display names (instance_name if set, otherwise canonical name) of all
     /// equipment specs (excluding "Occupancy").
     pub fn equipment_names(&self) -> Vec<&str> {
@@ -520,11 +556,6 @@ impl DwellingBlueprintBuilder {
     /// instance name (or canonical name, when instance name is absent) already
     /// exists in the blueprint.
     pub fn add_equipment_spec(&mut self, mut spec: EquipmentSpec) -> Result<(), HaresError> {
-        // The caller's spec-level overrides land from the dedicated
-        // override field here, so the one config generation the assembly
-        // builds from carries them; an override key no schema field reads
-        // is an error naming the equipment and the field.
-        super::conversions::apply_spec_bag_to_typed_config(&mut spec)?;
         let name = spec.instance_name.as_deref().unwrap_or(&spec.name);
         if self
             .equipment_specs
@@ -535,6 +566,22 @@ impl DwellingBlueprintBuilder {
                 "duplicate equipment name '{name}' — each equipment must have a unique name"
             )));
         }
+        // The caller's spec-level overrides land from the dedicated
+        // override field here, so the one config generation the assembly
+        // builds from carries them; an override key no schema field reads
+        // is an error naming the equipment and the field.
+        super::conversions::apply_spec_bag_to_typed_config(&mut spec)?;
+        // The composition-time defaults seam: a programmatic or Python DX
+        // spec shares the shipped defaults store's rating lookup, curve
+        // selection, and stage-table resolution instead of duplicating it.
+        // A non-DX spec is a no-op. Warnings publish only with the spec, so
+        // a failed resolution cannot leave a warning for equipment that
+        // never joined the blueprint.
+        let defaults = self.inputs.defaults.store();
+        let mut resolution_warnings = Vec::new();
+        resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut resolution_warnings)
+            .map_err(|err| HaresError::Equipment(err.to_string()))?;
+        self.equipment_warnings.append(&mut resolution_warnings);
         self.blueprint_edited = true;
         self.equipment_specs.push(spec);
         Ok(())
@@ -771,4 +818,540 @@ pub fn site_offset_cached_with_diagnostics(
         }
     };
     resolve_offset_from_headers(&site, &weather_meta, override_location)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dwelling::{DwellingConfig, DwellingSettings};
+    use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
+    use hares_types::FuelType;
+    use serde_json::{Map, Value, json};
+    use std::path::PathBuf;
+
+    /// The parity fixture every test here builds its blueprint over. It
+    /// carries an ASHP; the tests add their own programmatic DX specs beside
+    /// it under distinct instance names.
+    fn fixture_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn fixture_home() -> PathBuf {
+        fixture_root().join("tests/fixtures/parity/cz4a_ashp_hpwh")
+    }
+
+    fn builder() -> DwellingBlueprintBuilder {
+        builder_at("2024-02-27T00:00:00-07:00", Duration::seconds(7200))
+    }
+
+    fn builder_at(start_time: &str, duration: Duration) -> DwellingBlueprintBuilder {
+        let home = fixture_home();
+        let mut sim_config = SimulationConfig::from_toml(
+            "start_time = \"2024-02-27T00:00:00-07:00\"\nduration = 7200\ntime_res = 900\nwarmup = \"disabled\"\n",
+        )
+        .expect("the window's sim config parses");
+        sim_config.start_time =
+            DateTime::parse_from_rfc3339(start_time).expect("the window's start time parses");
+        sim_config.duration = duration;
+        DwellingBlueprintBuilder::from_config(DwellingConfig {
+            hpxml: InputSource::Path(home.join("building.xml")),
+            schedule: Some(InputSource::Path(home.join("schedule.csv"))),
+            weather: WeatherInput::Path(home.join("weather.epw")),
+            defaults: DefaultsSource::directory(fixture_root().join("python/hares/defaults")),
+            settings: DwellingSettings::new(sim_config, None, 1, None),
+        })
+        .expect("the blueprint builds")
+    }
+
+    fn dx_spec(name: &str, instance: &str, params: Map<String, Value>) -> EquipmentSpec {
+        EquipmentSpec {
+            name: name.to_string(),
+            instance_name: Some(instance.to_string()),
+            fuel_type: FuelType::Electric,
+            parameters: params,
+            typed_overrides: Map::new(),
+            zip_params: None,
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        }
+    }
+
+    fn two_speed_params() -> Map<String, Value> {
+        let mut params = Map::new();
+        params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        params.insert("efficiency_seer".to_string(), json!(16.0));
+        params.insert("number_of_speeds".to_string(), json!(2));
+        params.insert("speed_control_mode".to_string(), json!("two_speed"));
+        params
+    }
+
+    /// Adding a programmatic DX spec resolves its defaults at composition
+    /// time: the rating supplies a two-stage ladder and a typed curve set,
+    /// which the pre-build stage table reports.
+    #[test]
+    fn add_equipment_spec_resolves_dx_defaults_and_exposes_hvac_stage_table() {
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(dx_spec(
+                "Air Conditioner",
+                "Programmatic AC",
+                two_speed_params(),
+            ))
+            .expect("the programmatic DX spec adds");
+
+        let table = builder
+            .hvac_stage_table("Programmatic AC")
+            .expect("the composition-resolved spec exposes a stage table");
+        assert_eq!(
+            table.stage_capacity_ratios.as_ref().map(Vec::len),
+            Some(2),
+            "the rating resolves a two-stage capacity ladder"
+        );
+        assert_eq!(
+            table.stage_capacities_w.as_ref().map(Vec::len),
+            Some(2),
+            "a declared capacity fills the absolute ladder"
+        );
+        assert_eq!(table.stage_eirs.len(), 2, "the rating supplies stage EIRs");
+        assert!(
+            table.curves.is_some(),
+            "the resolver emits the default curve family"
+        );
+        assert!(!table.autosize, "the capacity was declared, not deferred");
+    }
+
+    /// The stage table is `None` for a missing name and for a non-DX unit the
+    /// composition-time resolver does not own.
+    #[test]
+    fn hvac_stage_table_returns_none_for_missing_and_non_dx_equipment() {
+        let mut builder = builder();
+        assert!(
+            builder.hvac_stage_table("No Such Equipment").is_none(),
+            "an unknown name has no stage table"
+        );
+
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+        params.insert("efficiency_afue".to_string(), json!(0.8));
+        builder
+            .add_equipment_spec(dx_spec("Gas Furnace", "Programmatic Furnace", params))
+            .expect("the non-DX spec adds");
+        assert!(
+            builder.hvac_stage_table("Programmatic Furnace").is_none(),
+            "a non-DX unit exposes no stage table"
+        );
+    }
+
+    /// A malformed curve payload on a caller-supplied typed config is a
+    /// composition error, not a later panic in the inspection surface.
+    #[test]
+    fn add_equipment_spec_rejects_malformed_typed_curves() {
+        let mut builder = builder();
+        let config: hares_equipment::CentralAirConditionerConfig = serde_json::from_value(json!({
+            "capacity_w": 24_000.0,
+            "eir": 0.3
+        }))
+        .expect("the base typed config deserializes");
+        let mut typed = hares_equipment::EquipmentConfig::from_typed(
+            "Invalid AC".to_string(),
+            "Air Conditioner".to_string(),
+            config,
+        )
+        .expect("the base typed config builds");
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &mut typed.payload else {
+            unreachable!("from_typed produces a typed payload")
+        };
+        data.as_object_mut()
+            .expect("the typed payload is an object")
+            .insert("curves".to_string(), json!({"stages": "not an array"}));
+        let mut spec = dx_spec("Air Conditioner", "Invalid AC", Map::new());
+        spec.typed_config = Some(typed);
+
+        let err = builder
+            .add_equipment_spec(spec)
+            .expect_err("malformed typed curves fail at composition");
+        assert!(
+            err.to_string().contains("curves"),
+            "the rejection names the malformed field: {err}"
+        );
+    }
+
+    /// An autosized DX spec defers only the absolute capacities: the
+    /// pre-build table reports the ratios and EIRs with no absolute ladder,
+    /// and flags the deferral.
+    #[test]
+    fn autosized_hvac_stage_table_reports_ratios_without_capacities_before_build() {
+        let mut builder = builder();
+        let mut params = two_speed_params();
+        // Python permits a scalar capacity beside autosize=true. It is not
+        // the resolved ladder: autosizing will overwrite it during build.
+        params.insert("autosize_cooling".to_string(), json!(true));
+        builder
+            .add_equipment_spec(dx_spec("Air Conditioner", "Autosized AC", params))
+            .expect("the autosized DX spec adds");
+
+        let table = builder
+            .hvac_stage_table("Autosized AC")
+            .expect("the autosized spec exposes a stage table");
+        assert!(table.autosize, "the capacity is deferred to autosizing");
+        assert!(
+            table.stage_capacities_w.is_none(),
+            "an autosized capacity has no absolute ladder before the build"
+        );
+        assert_eq!(
+            table.stage_capacity_ratios.as_ref().map(Vec::len),
+            Some(2),
+            "the capacity-independent ratios are ready before the build"
+        );
+        assert_eq!(table.stage_eirs.len(), 2, "the stage EIRs are ready too");
+    }
+
+    /// The frozen blueprint exposes the same composition-resolved table as
+    /// the builder.
+    #[test]
+    fn frozen_blueprint_exposes_the_composition_resolved_hvac_stage_table() {
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(dx_spec(
+                "Air Conditioner",
+                "Programmatic AC",
+                two_speed_params(),
+            ))
+            .expect("the programmatic DX spec adds");
+        let blueprint = builder.freeze().expect("the blueprint freezes");
+
+        let table = blueprint
+            .hvac_stage_table("Programmatic AC")
+            .expect("the frozen blueprint exposes the stage table");
+        assert_eq!(table.stage_capacity_ratios.as_ref().map(Vec::len), Some(2));
+        assert_eq!(table.stage_capacities_w.as_ref().map(Vec::len), Some(2));
+        assert!(table.curves.is_some());
+    }
+
+    /// A built dwelling reports the post-autosize ladder: the deferred
+    /// capacity is filled while the table still flags the deferral.
+    #[test]
+    fn built_dwelling_hvac_stage_table_reports_the_autosized_ladder() {
+        let mut builder = builder();
+        let mut params = two_speed_params();
+        params.insert("autosize_cooling".to_string(), json!(true));
+        builder
+            .add_equipment_spec(dx_spec("Air Conditioner", "Autosized AC", params))
+            .expect("the autosized DX spec adds");
+        let dwelling = builder.build().expect("the dwelling builds");
+
+        let table = dwelling
+            .hvac_stage_table("Autosized AC")
+            .expect("the built dwelling exposes the stage table");
+        assert!(table.autosize, "the table still reports the deferral");
+        assert!(
+            table
+                .stage_capacities_w
+                .as_ref()
+                .is_some_and(|caps| caps.len() == 2),
+            "autosizing fills the absolute ladder"
+        );
+        assert_eq!(table.stage_capacity_ratios.as_ref().map(Vec::len), Some(2));
+        assert!(
+            dwelling.hvac_stage_table("No Such Equipment").is_none(),
+            "an unknown name has no stage table on the dwelling either"
+        );
+        // The fixture's own HPXML DX equipment is inspectable through the
+        // same surface: the table is not limited to programmatic specs.
+        dwelling
+            .hvac_stage_table("ASHP Cooler")
+            .expect("the fixture's HPXML cooler exposes a stage table");
+    }
+
+    /// A measured-EIR mini-split without a seasonal rating uses the same
+    /// shipped fallback ratios as the equipment, before and after autosizing.
+    #[test]
+    fn autosized_mini_split_rating_miss_exposes_the_fallback_stage_table() {
+        let expected_ratios =
+            hares_equipment::hvac::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS.to_vec();
+        let mut builder = builder();
+        let mut params = Map::new();
+        params.insert("autosize_cooling".to_string(), json!(true));
+        params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+        params.insert("cooling_eir".to_string(), json!(0.3));
+        params.insert("number_of_speeds".to_string(), json!(4));
+        params.insert("speed_control_mode".to_string(), json!("variable_speed"));
+        builder
+            .add_equipment_spec(dx_spec("MSHP Cooler", "Autosized MSHP", params))
+            .expect("the measured-EIR mini-split resolves without a seasonal rating");
+
+        let table = builder
+            .hvac_stage_table("Autosized MSHP")
+            .expect("the autosized mini-split exposes a stage table");
+        assert!(table.stage_capacities_w.is_none());
+        assert_eq!(table.stage_capacity_ratios, Some(expected_ratios.clone()));
+
+        let dwelling = builder
+            .build()
+            .expect("the mini-split autosizes and builds");
+        let table = dwelling
+            .hvac_stage_table("Autosized MSHP")
+            .expect("the built mini-split exposes a stage table");
+        assert_eq!(table.stage_capacity_ratios, Some(expected_ratios));
+        assert_eq!(
+            table.stage_capacities_w.as_ref().map(Vec::len),
+            Some(4),
+            "autosizing fills every fallback stage's absolute capacity"
+        );
+    }
+
+    /// A typed standalone mini-split keeps its system type through the
+    /// autosize rebuild, so inspection and the assembled equipment use the
+    /// same four-stage fallback rather than collapsing to the scalar default.
+    #[test]
+    fn typed_autosized_mini_split_keeps_runtime_fallback_stage_table() {
+        let config: hares_equipment::CentralAirConditionerConfig = serde_json::from_value(json!({
+            "capacity_w": 24_000.0,
+            "eir": 0.3,
+            "system_type": "mini-split"
+        }))
+        .expect("the typed mini-split config deserializes");
+        let mut spec = dx_spec("Air Conditioner", "Typed Autosized MSHP", Map::new());
+        spec.parameters
+            .insert("autosize_cooling".to_string(), json!(true));
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Typed Autosized MSHP".to_string(),
+                "Air Conditioner".to_string(),
+                config,
+            )
+            .expect("the typed mini-split config builds"),
+        );
+        let expected_ratios =
+            hares_equipment::hvac::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS.to_vec();
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(spec)
+            .expect("the typed autosized mini-split resolves");
+        assert_eq!(
+            builder
+                .hvac_stage_table("Typed Autosized MSHP")
+                .expect("the pre-build mini-split has a stage table")
+                .stage_capacity_ratios,
+            Some(expected_ratios.clone())
+        );
+
+        let dwelling = builder
+            .build()
+            .expect("the typed mini-split autosizes and builds");
+        let table = dwelling
+            .hvac_stage_table("Typed Autosized MSHP")
+            .expect("the built mini-split has a stage table");
+        assert_eq!(table.stage_capacity_ratios, Some(expected_ratios));
+        let capacities = table
+            .stage_capacities_w
+            .expect("autosizing fills the fallback ladder");
+        assert_eq!(capacities.len(), 4);
+        let rated_capacity = dwelling
+            .resolved_model()
+            .equipment
+            .iter()
+            .find(|equipment| equipment.name == "Typed Autosized MSHP")
+            .and_then(|equipment| {
+                equipment
+                    .parameters
+                    .iter()
+                    .find(|parameter| parameter.name == "rated_capacity_w")
+            })
+            .expect("the assembled mini-split reports its first-stage capacity");
+        assert_eq!(
+            rated_capacity.value.to_bits(),
+            capacities[0].to_bits(),
+            "the runtime and inspection ladders start at the same capacity"
+        );
+    }
+
+    /// Resolution warnings from a programmatic DX spec reach the same
+    /// caller-visible construction log as warnings from HPXML resolution.
+    #[test]
+    fn add_equipment_spec_collects_dx_resolution_warnings() {
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(dx_spec(
+                "MSHP Cooler",
+                "Programmatic MSHP",
+                two_speed_params(),
+            ))
+            .expect("the downsampled mini-split resolves with a warning");
+        builder
+            .add_equipment_spec(dx_spec(
+                "MSHP Cooler",
+                "Programmatic MSHP",
+                two_speed_params(),
+            ))
+            .expect_err("a duplicate name is rejected");
+        let mut dwelling = builder.build().expect("the dwelling builds");
+
+        let warnings: Vec<_> = dwelling
+            .take_warnings()
+            .into_iter()
+            .filter(|warning| warning.message.contains("equipment 'MSHP Cooler'"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the programmatic resolver contributes one consolidated warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].message.contains("downsampled")
+                && warnings[0].message.contains("ASHP Cooler Double_1..2"),
+            "the warning retains the resolver's cause and curve fallback: {}",
+            warnings[0]
+        );
+    }
+
+    /// Removing a built DX unit also removes its inspection entry: the
+    /// post-build surface follows the live roster rather than reporting a
+    /// stage table for equipment that is no longer present.
+    #[test]
+    fn removing_dx_equipment_removes_its_hvac_stage_table() {
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(dx_spec(
+                "Air Conditioner",
+                "Programmatic AC",
+                two_speed_params(),
+            ))
+            .expect("the programmatic DX spec adds");
+        let mut dwelling = builder.build().expect("the dwelling builds");
+        assert!(dwelling.hvac_stage_table("Programmatic AC").is_some());
+
+        dwelling
+            .remove_equipment("Programmatic AC")
+            .expect("the DX unit removes from the live roster");
+        assert!(
+            dwelling.hvac_stage_table("Programmatic AC").is_none(),
+            "a removed unit has no stage table"
+        );
+    }
+
+    /// Replacing a DX unit with a trait object under the same display name
+    /// drops the predecessor's table: the replacement carries no resolved
+    /// spec from which a new inspection table could be derived.
+    #[test]
+    fn replacing_dx_equipment_drops_the_predecessors_hvac_stage_table() {
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(dx_spec(
+                "Air Conditioner",
+                "Programmatic AC",
+                two_speed_params(),
+            ))
+            .expect("the programmatic DX spec adds");
+        let mut dwelling = builder.build().expect("the dwelling builds");
+        let mut replacement = dwelling
+            .remove_equipment("ASHP Cooler")
+            .expect("the fixture cooler leaves before its name is reused");
+        replacement.rename("Programmatic AC".to_string());
+
+        dwelling
+            .replace_equipment("Programmatic AC", replacement)
+            .expect("the trait-object replacement accepts the reused name");
+        assert!(
+            dwelling.hvac_stage_table("Programmatic AC").is_none(),
+            "the replacement must not serve the evicted unit's stage table"
+        );
+        assert!(
+            dwelling.hvac_stage_table("ASHP Cooler").is_none(),
+            "the removed fixture unit has no stale table either"
+        );
+    }
+
+    /// A dwelling built from a custom multi-stage curve set (with per-stage
+    /// bounds) checkpoints and restores into a continuation that matches the
+    /// uninterrupted run, with the rebuilt stage table matching too. The
+    /// checkpoint version and schema are untouched: the stage table lives on
+    /// the dwelling, not in `DwellingCheckpoint`.
+    #[test]
+    fn custom_curve_dwelling_checkpoint_round_trips() {
+        let custom_curves = json!({
+            "stages": [
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "bounds": {"ff_min": 0.6, "ff_max": 1.2}
+                },
+                {
+                    "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    "bounds": {"ff_min": 0.7, "ff_max": 1.3}
+                }
+            ],
+            "bounds": {"x1_min_c": 10.0, "x1_max_c": 30.0, "x2_min_c": 20.0, "x2_max_c": 50.0}
+        });
+        let build = || {
+            let mut builder = builder_at("2024-06-01T12:00:00-07:00", Duration::days(1));
+            // Start the only cooler against a setpoint below the initial zone
+            // so the checkpoint captures active custom-curve state.
+            builder.settings.overrides = Some(json!({
+                "Air Conditioner": {"setpoint": {"cooling_setpoint_c": 15.0}}
+            }));
+            builder
+                .remove_equipment("ASHP Cooler")
+                .expect("the fixture's stock cooler leaves the custom AC as the only cooler");
+            let mut params = two_speed_params();
+            params.insert("curves".to_string(), custom_curves.clone());
+            builder
+                .add_equipment_spec(dx_spec("Air Conditioner", "Custom Curve AC", params))
+                .expect("the custom-curve DX spec adds");
+            builder.build().expect("the custom-curve dwelling builds")
+        };
+
+        let custom_ac_running = |dwelling: &crate::Dwelling| {
+            dwelling.equipment().iter().any(|equipment| {
+                equipment.descriptor().name == "Custom Curve AC"
+                    && equipment
+                        .nominal_electric_draw_w()
+                        .is_some_and(|power| power > 0.0)
+            })
+        };
+        let mut continuous = build();
+        for _ in 0..96 {
+            continuous.step().expect("the continuous run steps");
+            if custom_ac_running(&continuous) {
+                break;
+            }
+        }
+        assert!(
+            custom_ac_running(&continuous),
+            "the custom-curve AC must operate before the checkpoint: zones={:?}, equipment={:?}",
+            continuous.latest_env().zones,
+            continuous
+                .equipment()
+                .iter()
+                .find(|equipment| equipment.descriptor().name == "Custom Curve AC")
+                .map(|equipment| equipment.telemetry())
+        );
+        let checkpoint = continuous.save_checkpoint().expect("the run checkpoints");
+
+        let mut restored = build();
+        restored
+            .load_checkpoint(checkpoint)
+            .expect("the checkpoint restores into a fresh build");
+        let restored_steps: Vec<_> = (0..3)
+            .map(|_| restored.step().expect("the restored run steps"))
+            .collect();
+        let continuous_steps: Vec<_> = (0..3)
+            .map(|_| continuous.step().expect("the continuous run steps on"))
+            .collect();
+
+        assert_eq!(
+            restored_steps, continuous_steps,
+            "the custom-curve run continues bit-identically after checkpoint restore"
+        );
+        assert_eq!(
+            restored.hvac_stage_table("Custom Curve AC"),
+            continuous.hvac_stage_table("Custom Curve AC"),
+            "the rebuilt stage table matches the continuous run's"
+        );
+    }
 }

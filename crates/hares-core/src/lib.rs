@@ -60,6 +60,7 @@ pub use environment::{
     EnvironmentInitOptions, EnvironmentManager, FORCE_PER_STEP_FORCING, FORCING_COMPUTATIONS,
     FORCING_NANOS, resample_weather,
 };
+pub use hares_input::HvacStageTable;
 pub use hares_input::SimulationConfig;
 pub use hares_input::{InputRecord, InputRecordSource, InputRecords};
 #[cfg(feature = "profiling")]
