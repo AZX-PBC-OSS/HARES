@@ -1127,17 +1127,10 @@ impl Battery {
             .clamp(f64::EPSILON, 1.0);
 
         if let Some(mode_str) = c.bms_mode.as_deref() {
-            // Parse-then-validate, mirroring the EV charging_strategy path:
-            // JSON shape alone must not admit a domain-invalid mode.
-            let mode: BmsMode = serde_json::from_str(mode_str)
-                .map_err(|e| HaresError::Equipment(format!("invalid bms_mode: {e}")))?;
-            mode.validate()
-                .map_err(|e| HaresError::Equipment(format!("invalid bms_mode: {e}")))?;
-            self.bms_mode = mode;
+            self.bms_mode = config::parse_bms_mode(mode_str)?;
         }
         if let Some(rule_str) = c.grid_export_rule.as_deref() {
-            self.grid_export_rule = serde_json::from_str(rule_str)
-                .map_err(|e| HaresError::Equipment(format!("invalid grid_export_rule: {e}")))?;
+            self.grid_export_rule = config::parse_grid_export_rule(rule_str)?;
         }
         self.min_dwell_steps = c.min_dwell_steps;
         self.grid_forming = c.grid_forming.unwrap_or(true);

@@ -913,8 +913,8 @@ const RESERVED_ZIP_OVERRIDE: &str = "zip";
 /// mapping the registry's factories implement) and an old key fails
 /// naming its replacement. A JSON-string payload field (`bms_mode`,
 /// `charging_strategy`) is parsed and its keys are pathed under the
-/// variant; an array field's element objects are walked under the `[]`
-/// row.
+/// variant; a typed JSON object payload is walked the same way; an array
+/// field's element objects are walked under the `[]` row.
 fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Value) -> Result<()> {
     let Some(config_type) = hares_equipment::config_type_for_class(class) else {
         return Ok(());
@@ -931,16 +931,21 @@ fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Valu
         Ok(())
     };
     reject(format!("{config_type}.{key}"))?;
-    // The payload fields: the string's own variant keys are pathed under
-    // the field.
-    if let Some(text) = value.as_str()
-        && (key == "bms_mode" || key == "charging_strategy")
-        && let Ok(serde_json::Value::Object(payload)) = serde_json::from_str::<Value>(text)
-    {
-        for (variant, fields) in &payload {
-            if let serde_json::Value::Object(map) = fields {
-                for field in map.keys() {
-                    reject(format!("{config_type}.{key}.{variant}.{field}"))?;
+    // The payload fields: the field's variant keys are pathed under the
+    // field, whether the override carries the legacy JSON-string payload
+    // or the typed JSON object the deserializer accepts.
+    if key == "bms_mode" || key == "charging_strategy" {
+        let payload = match value {
+            Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+            object @ Value::Object(_) => Some(object.clone()),
+            _ => None,
+        };
+        if let Some(Value::Object(variants)) = payload {
+            for (variant, fields) in &variants {
+                if let Value::Object(map) = fields {
+                    for field in map.keys() {
+                        reject(format!("{config_type}.{key}.{variant}.{field}"))?;
+                    }
                 }
             }
         }
@@ -1077,18 +1082,31 @@ pub(crate) fn validate_battery_controls(
                 hpxml_display
             ))
         })?;
+        let context =
+            format!("battery '{display}' (SystemIdentifier '{system}', input '{hpxml_display}')");
+        // The merged configuration is validated before any equipment is
+        // constructed, so an invalid field (including `bms_mode` or
+        // `grid_export_rule`) fails the build with the battery's identity,
+        // not an anonymous init-time failure.
+        battery.validate().map_err(|err| {
+            HaresError::Equipment(format!(
+                "{context}: its merged configuration is invalid: {err}"
+            ))
+        })?;
         if battery.bms_mode.is_some() {
             continue;
         }
         return Err(HaresError::Equipment(format!(
-            "battery '{display}' (SystemIdentifier '{system}', input '{}'): \
-             no control is declared for it and HPXML has none to resolve; \
-             built as is, the battery takes the `Manual` default, seeds no \
-             management actor and idles for the whole run. Declare \
-             `bms_mode` on the battery's override (\"Manual\" follows \
-             commands) or add a `BatteryManagement` actor targeting \
-             '{display}'",
-            hpxml_display
+            "{context}: no control is declared for it and HPXML has none to \
+             resolve; built as is, the battery takes the `Manual` default, \
+             seeds no management actor and idles for the whole run. Declare \
+             `bms_mode` on the battery's override (a bare \"Manual\" follows \
+             commands; a typed mode object like {{\"SelfConsumption\": \
+             {{\"min_soc\": 0.1, \"max_soc\": 1.0, \"solar_only_charging\": \
+             false, \"surplus_deadband_w\": 0.0}}}} configures a policy), or \
+             build the dwelling first, then add the battery with \
+             `Dwelling::add_equipment` and drive it with a \
+             `BatteryManagement` actor attached via `Dwelling::add_actor`"
         )));
     }
     Ok(())
@@ -7419,6 +7437,16 @@ pub(super) mod tests {
                 "BatteryConfig.bms_mode.SelfConsumption.surplus_deadband_w (W)",
             ),
             (
+                "Battery",
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95, "solar_only_charging": false, "surplus_deadband_kw": 1.0}}}),
+                "BatteryConfig.bms_mode.SelfConsumption.surplus_deadband_w (W)",
+            ),
+            (
+                "EV",
+                json!({"charging_strategy": {"V2G": {"min_soc": 0.3, "max_export_kw": 1.0, "price_threshold": 0.25}}}),
+                "EvConfig.charging_strategy.V2G.max_export_w (W)",
+            ),
+            (
                 "EV",
                 json!({"capacity_kwh": 1.0}),
                 "EvConfig.capacity_j (J)",
@@ -7613,6 +7641,20 @@ pub(super) mod tests {
             &json!({"EV": {"charging_strategy": strategy}}),
         )
         .expect("the SI strategy spelling merges");
+
+        // The typed object spelling merges too: the deserializer
+        // canonicalizes a `bms_mode` object the same as its JSON-string
+        // spelling.
+        merged_equipment_config(
+            &override_test_spec("Battery"),
+            &json!({"Battery": {"bms_mode": {"SelfConsumption": {
+                "min_soc": 0.1,
+                "max_soc": 0.95,
+                "solar_only_charging": false,
+                "surplus_deadband_w": 500.0,
+            }}}}),
+        )
+        .expect("the typed object spelling merges");
     }
 
     // ── Same-zone fail-closed conversion ───────────────────────────────

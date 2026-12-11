@@ -459,6 +459,17 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   remaining terms are the step map's affine decomposition against a 0 C
   boundary reference, not physical quantities.
 
+- Changed: the battery override's `bms_mode` and `grid_export_rule`
+  accept the spellings a config naturally writes: a bare variant
+  identifier (`"Manual"`, `"Disabled"`), the legacy double-encoded JSON
+  text (`'"Manual"'`), a typed mode object serialised to a string, or
+  the typed object itself (`{"SelfConsumption": {...}}`), which
+  previously failed the build. Numbers, booleans, arrays, unknown
+  variants and domain-invalid mode parameters fail the build naming the
+  field and the battery. The missing-control diagnostic for an HPXML
+  battery names the routes that work: the override's `bms_mode` or a
+  `BatteryManagement` actor joined after the dwelling is built.
+
 - Changed: the `Battery`, `PV` and `EV` constructors take the SI names,
   keyword-only: `Battery(name, *, capacity_j, max_charge_w=None,
   max_discharge_w=None, ..., inverter_capacity_va=None, ...)`,

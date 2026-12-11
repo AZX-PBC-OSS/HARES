@@ -125,10 +125,12 @@ The two ways to declare a control:
 
 1. **The battery override's `bms_mode`**, on the dwelling config's
    equipment override map (`overrides={"Battery": {"bms_mode": ...}}` in
-   Python; the JSON text of the `BmsMode`, e.g. `'"Manual"'` or a
-   `{"SelfConsumption": {...}}` object serialised to a string). `Manual`
-   declared explicitly is a declared control: the battery follows commands,
-   as a gym or co-simulation drives it.
+   Python). Accepted spellings: a bare variant identifier (`"Manual"`),
+   the legacy double-encoded JSON text (`'"Manual"'`), a
+   `{"SelfConsumption": {...}}` object serialised to a string, or the
+   typed object itself. `Manual` declared explicitly is a declared
+   control: the battery follows commands, as a gym or co-simulation
+   drives it.
 2. **A registered `BatteryManagement` actor targeting the battery**,
    added to the built dwelling (`add_actor_by_name("BatteryManagement",
    name, {"target": "Battery", ...})`).

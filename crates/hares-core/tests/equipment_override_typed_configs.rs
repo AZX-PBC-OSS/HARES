@@ -606,58 +606,68 @@ fn water_heater_setpoint_override_changes_behaviour() {
     );
 }
 
+/// The maximum SOC the BMS actor's telemetry reports over a full-day run
+/// with the given overrides.
+fn max_observed_soc(overrides: Option<Value>, csv: &PathBuf) -> f64 {
+    let mut cfg = config(&fixture("base-battery.xml"), overrides, 10);
+    cfg.settings.sim_config.reports = vec![hares_input::ReportSpec {
+        name: "frame".to_string(),
+        selection: hares_input::Selection::Verbosity(0),
+        frequency: hares_input::Frequency::default(),
+        destination: hares_input::Destination::Csv {
+            path: csv.to_path_buf(),
+            overwrite: false,
+        },
+    }];
+    hares_core::SimulationEngine::new()
+        .run(cfg)
+        .expect("the engine run must succeed");
+    let contents = std::fs::read_to_string(csv).expect("read output CSV");
+    let header: Vec<&str> = contents
+        .lines()
+        .next()
+        .expect("header")
+        .split(',')
+        .collect();
+    let soc_col = header
+        .iter()
+        .position(|c| *c == "actor:BatteryManagementActor:Battery:soc")
+        .unwrap_or_else(|| panic!("BMS soc column missing; header: {header:?}"));
+    contents
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split(',').nth(soc_col))
+        .filter_map(|v| v.trim().parse::<f64>().ok())
+        .fold(0.0_f64, f64::max)
+}
+
 #[test]
 fn battery_control_override_makes_the_pack_cycle() {
-    fn max_observed_soc(overrides: Option<Value>, csv: &PathBuf) -> f64 {
-        let mut cfg = config(&fixture("base-battery.xml"), overrides, 10);
-        cfg.settings.sim_config.reports = vec![hares_input::ReportSpec {
-            name: "frame".to_string(),
-            selection: hares_input::Selection::Verbosity(0),
-            frequency: hares_input::Frequency::default(),
-            destination: hares_input::Destination::Csv {
-                path: csv.to_path_buf(),
-                overwrite: false,
-            },
-        }];
-        hares_core::SimulationEngine::new()
-            .run(cfg)
-            .expect("the engine run must succeed");
-        let contents = std::fs::read_to_string(csv).expect("read output CSV");
-        let header: Vec<&str> = contents
-            .lines()
-            .next()
-            .expect("header")
-            .split(',')
-            .collect();
-        let soc_col = header
-            .iter()
-            .position(|c| *c == "actor:BatteryManagementActor:Battery:soc")
-            .unwrap_or_else(|| panic!("BMS soc column missing; header: {header:?}"));
-        contents
-            .lines()
-            .skip(1)
-            .filter_map(|l| l.split(',').nth(soc_col))
-            .filter_map(|v| v.trim().parse::<f64>().ok())
-            .fold(0.0_f64, f64::max)
-    }
-
-    let tmp = tempfile::tempdir().expect("temp dir");
     let bms_mode = json!({"SelfConsumption": {
         "min_soc": 0.1,
         "max_soc": 1.0,
         "solar_only_charging": false,
         "surplus_deadband_w": 0.0,
     }});
-    let cycling = max_observed_soc(
-        Some(json!({"Battery": {"bms_mode": bms_mode.to_string()}})),
-        &tmp.path().join("cycling.csv"),
-    );
+    // The legacy spelling serializes the mode object into a JSON string;
+    // the typed spelling carries the object itself. Both are declared
+    // controls that seed the pack's management actor.
+    for (spelling, overrides) in [
+        (
+            "stringified",
+            json!({"Battery": {"bms_mode": bms_mode.to_string()}}),
+        ),
+        ("typed object", json!({"Battery": {"bms_mode": bms_mode}})),
+    ] {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let cycling = max_observed_soc(Some(overrides), &tmp.path().join("cycling.csv"));
 
-    assert!(
-        cycling > 0.0,
-        "a SelfConsumption control override must seed the pack's management \
-         actor and cycle the battery, got max observed soc {cycling}"
-    );
+        assert!(
+            cycling > 0.0,
+            "a SelfConsumption control override ({spelling}) must seed the pack's \
+             management actor and cycle the battery, got max observed soc {cycling}"
+        );
+    }
 }
 
 #[test]
@@ -806,23 +816,39 @@ fn battery_without_declared_control_is_a_construction_error() {
         msg.contains("bms_mode"),
         "the error must name the declaration the input is missing, got: {msg}"
     );
+    assert!(
+        msg.contains("Dwelling::add_actor"),
+        "the error must name the programmatic actor route (which joins a \
+         built dwelling, not a failing from_config), got: {msg}"
+    );
+    assert!(
+        msg.contains("\"SelfConsumption\""),
+        "the error must name the typed mode object route, got: {msg}"
+    );
 }
 
 #[test]
 fn explicit_manual_battery_builds() {
-    let overrides = json!({ "Battery": { "bms_mode": MANUAL_BMS_MODE } });
-    let mut dwelling =
-        Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
-            .expect("an explicitly declared Manual battery is a declared control and must build");
-    dwelling
-        .step()
-        .expect("the declared control must step without an error");
-    let soc = bms_observed_soc(&dwelling);
-    assert_eq!(
-        soc, 0.0,
-        "a declared Manual battery seeds no management actor of its own: it \
-         follows commands, so no BMS channel may report for it"
-    );
+    // The legacy double-encoded spelling and the bare variant identifier
+    // are both declared controls: the battery follows commands, so no BMS
+    // channel may report for it.
+    for bms_mode in [MANUAL_BMS_MODE, "Manual"] {
+        let overrides = json!({ "Battery": { "bms_mode": bms_mode } });
+        let mut dwelling =
+            Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+                .unwrap_or_else(|e| {
+                    panic!("an explicitly declared Manual battery ({bms_mode}) must build: {e}")
+                });
+        dwelling
+            .step()
+            .expect("the declared control must step without an error");
+        let soc = bms_observed_soc(&dwelling);
+        assert_eq!(
+            soc, 0.0,
+            "a declared Manual battery seeds no management actor of its own: it \
+             follows commands, so no BMS channel may report for it"
+        );
+    }
 }
 
 #[test]
@@ -957,4 +983,92 @@ fn unreadable_battery_config_fails_the_build_naming_the_battery() {
         msg.contains("typed config"),
         "the error must carry the deserialization cause, got: {msg}"
     );
+}
+
+/// A control override the schema or the domain rejects fails the build
+/// naming the equipment and the offending field, before any equipment is
+/// constructed: fail-closed, never a silent default control. A payload
+/// the typed deserialization rejects fails at the merge that applied it
+/// (naming the equipment key and the field path); a payload that
+/// deserializes but is not a valid control fails the control validation
+/// with the battery's full HPXML identity.
+#[test]
+fn battery_override_with_an_invalid_control_fails_the_build() {
+    let unknown_variant = json!({"Battery": {"bms_mode": {"NoSuchMode": {"min_soc": 0.1}}}});
+    let err = Dwelling::from_config(config(
+        &fixture("base-battery.xml"),
+        Some(unknown_variant),
+        10,
+    ))
+    .err()
+    .expect("an unknown mode variant must fail the build");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Battery1") && msg.contains("base-battery.xml"),
+        "the error must name the battery's HPXML identity and input, got: {msg}"
+    );
+    assert!(
+        msg.contains("bms_mode") && msg.contains("NoSuchMode"),
+        "the error must name the field and the offending variant, got: {msg}"
+    );
+
+    // A known variant with a mistyped parameter must retain serde's
+    // payload error rather than being misreported as an unknown variant.
+    let wrong_nested_type = json!({"Battery": {"bms_mode": {"SelfConsumption": {
+        "min_soc": "0.1",
+        "max_soc": 1.0,
+        "solar_only_charging": false,
+        "surplus_deadband_w": 0.0,
+    }}}});
+    let err = Dwelling::from_config(config(
+        &fixture("base-battery.xml"),
+        Some(wrong_nested_type),
+        10,
+    ))
+    .err()
+    .expect("a mistyped mode parameter must fail the build");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Battery1")
+            && msg.contains("bms_mode")
+            && msg.contains("invalid type")
+            && msg.contains("expected f64"),
+        "the error must preserve the typed payload's cause, got: {msg}"
+    );
+
+    let unknown_rule = json!({"Battery": {"grid_export_rule": "Nonsense"}});
+    let err = Dwelling::from_config(config(&fixture("base-battery.xml"), Some(unknown_rule), 10))
+        .err()
+        .expect("an unknown grid_export_rule must fail the build");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Battery1") && msg.contains("grid_export_rule"),
+        "the error must name the battery and the field, got: {msg}"
+    );
+
+    // A non-string non-object value names no control policy: the typed
+    // deserialization rejects it at the merge that applied the override,
+    // naming the equipment key and the field path.
+    let wrong_type = json!({"Battery": {"bms_mode": 42}});
+    let err = Dwelling::from_config(config(&fixture("base-battery.xml"), Some(wrong_type), 10))
+        .err()
+        .expect("a numeric bms_mode must fail the build");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("'Battery'") && msg.contains("bms_mode"),
+        "the error must name the equipment and the field, got: {msg}"
+    );
+}
+
+/// A bare `grid_export_rule` override is a declared rule: the build
+/// succeeds and the rule reaches the battery's init.
+#[test]
+fn bare_grid_export_rule_override_builds() {
+    let overrides = json!({ "Battery": { "bms_mode": "Manual", "grid_export_rule": "Disabled" } });
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+            .expect("bare control identifiers are declared controls and must build");
+    dwelling
+        .step()
+        .expect("the declared control must step without an error");
 }

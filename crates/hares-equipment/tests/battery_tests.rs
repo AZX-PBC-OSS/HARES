@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
-use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig, battery::Battery};
+use hares_equipment::{BatteryConfig, ConfigPayload, Equipment, EquipmentConfig, battery::Battery};
 use hares_types::{
-    ControlSignal, EnvironmentState, GridState, PortContribution, PortSlots, WeatherState, ZoneId,
-    ZoneState,
+    BmsMode, ControlSignal, EnvironmentState, GridExportRule, GridState, PortContribution,
+    PortSlots, WeatherState, ZoneId, ZoneState,
 };
 
 // ---------------------------------------------------------------------------
@@ -586,5 +586,205 @@ fn checkpoint_preserves_soc_and_mode() {
     assert!(
         soc_stepped > soc_before_save,
         "Battery should continue charging after restore (soc={soc_stepped:.6} > pre-save={soc_before_save:.6})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// bms_mode / grid_export_rule parsing
+// ---------------------------------------------------------------------------
+
+use serde_json::{Value, json};
+
+/// The battery config as a typed JSON payload with the control fields
+/// patched to the given values: the JSON shape every config source (the
+/// override merge, the Python surface) ultimately deserializes from.
+fn config_json_with_controls(bms_mode: Value, grid_export_rule: Value) -> Value {
+    let mut base = serde_json::to_value(base_battery_config()).expect("the base config serializes");
+    let object = base.as_object_mut().expect("the config is a JSON object");
+    object.insert("bms_mode".to_string(), bms_mode);
+    object.insert("grid_export_rule".to_string(), grid_export_rule);
+    base
+}
+
+fn config_from_payload(payload: Value) -> EquipmentConfig {
+    EquipmentConfig::with_payload(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        ConfigPayload::Typed {
+            type_name: "Battery".to_string(),
+            version: 1,
+            data: payload,
+        },
+    )
+}
+
+/// A bare variant identifier, the legacy double-encoded JSON string, and
+/// the typed mode object are all accepted spellings of the same control;
+/// the typed object is canonicalized to its JSON text in the field.
+#[test]
+fn battery_config_accepts_bare_double_encoded_and_object_control_payloads() {
+    let self_consumption = json!({"SelfConsumption": {
+        "min_soc": 0.1,
+        "max_soc": 1.0,
+        "solar_only_charging": false,
+        "surplus_deadband_w": 0.0,
+    }});
+
+    for (bms_mode, grid_export_rule) in [
+        (json!("Manual"), json!("Unrestricted")),
+        (json!("Manual"), json!("SolarOnly")),
+        (json!("Manual"), json!("Disabled")),
+        (json!("\"Manual\""), json!("\"Unrestricted\"")),
+        (self_consumption.clone(), json!("\"Disabled\"")),
+    ] {
+        let cfg: BatteryConfig = serde_json::from_value(config_json_with_controls(
+            bms_mode.clone(),
+            grid_export_rule,
+        ))
+        .expect("the spelling is a declared control");
+        cfg.validate()
+            .expect("the spelling parses into a valid control");
+    }
+
+    let object_payload: BatteryConfig = serde_json::from_value(config_json_with_controls(
+        self_consumption.clone(),
+        json!("Unrestricted"),
+    ))
+    .expect("the typed object is a declared control");
+    assert_eq!(
+        object_payload.bms_mode.as_deref(),
+        Some(self_consumption.to_string().as_str()),
+        "a typed object payload is canonicalized to its JSON text"
+    );
+}
+
+/// Numbers, booleans, arrays, and null-typed junk name no control policy:
+/// the field deserializer rejects them fail-closed instead of letting a
+/// mistyped value through to a default.
+#[test]
+fn battery_config_rejects_non_control_payload_types() {
+    for bad in [json!(42), json!(true), json!(["Manual"]), json!(1.5)] {
+        for field in ["bms_mode", "grid_export_rule"] {
+            let (mode, rule) = match field {
+                "bms_mode" => (bad.clone(), Value::Null),
+                _ => (Value::Null, bad.clone()),
+            };
+            let err =
+                serde_json::from_value::<BatteryConfig>(config_json_with_controls(mode, rule))
+                    .expect_err("a number, boolean, or array names no control policy");
+            assert!(
+                err.to_string()
+                    .contains("expected a JSON string, object, or null"),
+                "the {field} rejection must name the expected shape, got: {err}"
+            );
+        }
+    }
+}
+
+/// An unknown bare variant, a malformed payload string, and a
+/// domain-invalid mode all fail `validate()` naming the offending field:
+/// JSON shape alone must not admit an invalid control.
+#[test]
+fn battery_config_validate_rejects_invalid_control_payloads() {
+    let rejects = |bms_mode: Value, grid_export_rule: Value| {
+        let payload: BatteryConfig =
+            serde_json::from_value(config_json_with_controls(bms_mode, grid_export_rule))
+                .expect("the payload is type-valid");
+        payload.validate()
+    };
+
+    let unknown_variant = rejects(json!("Nonsense"), Value::Null)
+        .expect_err("an unknown bare variant must be rejected");
+    assert!(
+        unknown_variant.to_string().contains("bms_mode"),
+        "the error must name bms_mode, got: {unknown_variant}"
+    );
+
+    let malformed = rejects(json!("{\"SelfConsumption\":"), Value::Null)
+        .expect_err("a malformed payload string must be rejected");
+    assert!(
+        malformed.to_string().contains("bms_mode"),
+        "the error must name bms_mode, got: {malformed}"
+    );
+
+    let inverted_window = json!({"SelfConsumption": {
+        "min_soc": 0.9,
+        "max_soc": 0.2,
+        "solar_only_charging": false,
+        "surplus_deadband_w": 0.0,
+    }});
+    let domain_invalid =
+        rejects(inverted_window, Value::Null).expect_err("a domain-invalid mode must be rejected");
+    assert!(
+        domain_invalid.to_string().contains("bms_mode")
+            && domain_invalid.to_string().contains("min_soc"),
+        "the error must name bms_mode and carry the validator detail, got: {domain_invalid}"
+    );
+
+    let unknown_rule = rejects(Value::Null, json!("Nonsense"))
+        .expect_err("an unknown grid_export_rule must be rejected");
+    assert!(
+        unknown_rule.to_string().contains("grid_export_rule"),
+        "the error must name grid_export_rule, got: {unknown_rule}"
+    );
+}
+
+/// Init reads the same control spellings the config validates: bare
+/// identifiers and typed objects land as the parsed mode and rule, and
+/// an invalid rule fails init naming the field.
+#[test]
+fn battery_init_applies_bare_and_object_control_payloads() {
+    let env = base_env();
+    let self_consumption = json!({"SelfConsumption": {
+        "min_soc": 0.1,
+        "max_soc": 1.0,
+        "solar_only_charging": false,
+        "surplus_deadband_w": 0.0,
+    }});
+
+    for (bms_mode, expected_mode, grid_export_rule, expected_rule) in [
+        (
+            json!("Manual"),
+            &BmsMode::Manual,
+            json!("Disabled"),
+            &GridExportRule::Disabled,
+        ),
+        (
+            json!("\"Manual\""),
+            &BmsMode::Manual,
+            json!("\"SolarOnly\""),
+            &GridExportRule::SolarOnly,
+        ),
+        (
+            self_consumption.clone(),
+            &BmsMode::SelfConsumption {
+                min_soc: 0.1,
+                max_soc: 1.0,
+                solar_only_charging: false,
+                surplus_deadband_w: 0.0,
+            },
+            json!("Unrestricted"),
+            &GridExportRule::Unrestricted,
+        ),
+    ] {
+        let config = config_from_payload(config_json_with_controls(
+            bms_mode.clone(),
+            grid_export_rule,
+        ));
+        let mut bat = Battery::new(config.clone());
+        bat.init(&config, &env).expect("the control must init");
+        assert_eq!(bat.bms_mode(), expected_mode);
+        assert_eq!(&bat.grid_export_rule(), expected_rule);
+    }
+
+    let invalid_rule =
+        config_from_payload(config_json_with_controls(Value::Null, json!("Nonsense")));
+    let mut bat = Battery::new(invalid_rule.clone());
+    let err = bat
+        .init(&invalid_rule, &env)
+        .expect_err("an unknown grid_export_rule must fail init");
+    assert!(
+        err.to_string().contains("grid_export_rule"),
+        "the error must name grid_export_rule, got: {err}"
     );
 }

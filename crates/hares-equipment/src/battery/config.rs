@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use hares_types::{BmsMode, GridExportRule, HaresError};
+
 use crate::config::EquipmentTypedConfig;
 
 /// Typed configuration for a residential battery storage system.
@@ -68,8 +70,14 @@ pub struct BatteryConfig {
     pub charge_efficiency: Option<f64>,
     pub discharge_efficiency: Option<f64>,
 
-    // BMS / grid rules (serialised as string, parsed at init)
+    // BMS / grid rules (serialised as string, parsed at init). The
+    // override may carry the legacy double-encoded JSON string
+    // ("\"Manual\""), a bare variant identifier ("Manual"), or the typed
+    // mode object ({"SelfConsumption": {...}}); the deserializer
+    // canonicalizes all three to the string the parsers read.
+    #[serde(default, deserialize_with = "deserialize_json_or_string")]
     pub bms_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_json_or_string")]
     pub grid_export_rule: Option<String>,
     // Reactive power / smart-inverter control (VPP / RL use cases).
     // power_factor defaults to 1.0 (no reactive); inverter_capacity_va
@@ -104,6 +112,76 @@ pub struct BatteryConfig {
     pub der_1547: Option<crate::der1547::Der1547Settings>,
 }
 
+/// The deserializer of a battery control field that arrives as JSON
+/// `null`, a JSON string (the legacy double-encoded spelling, e.g.
+/// `"\"Manual\""`), or a typed mode object (e.g.
+/// `{"SelfConsumption": {...}}`) canonicalized to its JSON text so the
+/// config carries a single `Option<String>` shape. Numbers, booleans,
+/// and arrays name no control policy and fail here.
+fn deserialize_json_or_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => Ok(Some(text)),
+        payload @ serde_json::Value::Object(_) => serde_json::to_string(&payload)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a JSON string, object, or null, got {other}"
+        ))),
+    }
+}
+
+/// Parse a `bms_mode` control field carried as text: a JSON payload (the
+/// legacy double-encoded `"\"Manual\""`, or a typed mode object
+/// canonicalized to JSON text at deserialization) or a bare variant
+/// identifier (`Manual`). The domain validator runs after the parse, so
+/// a shape-valid mode with out-of-range parameters still fails here.
+///
+/// # Errors
+///
+/// [`HaresError::Equipment`] naming `bms_mode` when the text is neither
+/// a valid payload nor a bare variant identifier, or the parsed mode is
+/// domain-invalid.
+pub(crate) fn parse_bms_mode(text: &str) -> crate::Result<BmsMode> {
+    let mode = parse_control_payload::<BmsMode>(text, "bms_mode")?;
+    mode.validate()
+        .map_err(|err| HaresError::Equipment(format!("invalid bms_mode: {err}")))?;
+    Ok(mode)
+}
+
+/// Parse a `grid_export_rule` control field; see [`parse_bms_mode`] for
+/// the accepted spellings and the error contract.
+pub(crate) fn parse_grid_export_rule(text: &str) -> crate::Result<GridExportRule> {
+    parse_control_payload::<GridExportRule>(text, "grid_export_rule")
+}
+
+fn parse_control_payload<T: serde::de::DeserializeOwned>(
+    text: &str,
+    field: &str,
+) -> crate::Result<T> {
+    // Only bare identifiers fall back. Every other failure retains the
+    // JSON parser's cause instead of misclassifying a payload's contents.
+    let parsed = match serde_json::from_str::<T>(text) {
+        Ok(value) => Ok(value),
+        Err(_)
+            if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            serde_json::from_value(serde_json::Value::String(text.to_owned()))
+        }
+        Err(json_err) => Err(json_err),
+    };
+    parsed.map_err(|err| {
+        HaresError::Equipment(format!(
+            "invalid {field}: expected a JSON payload or a bare variant \
+             identifier: {err}"
+        ))
+    })
+}
+
 impl EquipmentTypedConfig for BatteryConfig {
     fn equipment_type_name() -> &'static str {
         "Battery"
@@ -113,7 +191,6 @@ impl EquipmentTypedConfig for BatteryConfig {
 impl BatteryConfig {
     /// Validate fields for physical plausibility.
     pub fn validate(&self) -> crate::Result<()> {
-        use hares_types::HaresError;
         if !self.capacity_j.is_finite() || self.capacity_j <= 0.0 {
             return Err(HaresError::Equipment(
                 "battery capacity_j must be finite and > 0".to_string(),
@@ -242,6 +319,12 @@ impl BatteryConfig {
             return Err(HaresError::Equipment(
                 "battery inverter_capacity_va must be finite and > 0".to_string(),
             ));
+        }
+        if let Some(text) = &self.bms_mode {
+            parse_bms_mode(text)?;
+        }
+        if let Some(text) = &self.grid_export_rule {
+            parse_grid_export_rule(text)?;
         }
         Ok(())
     }
