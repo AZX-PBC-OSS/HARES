@@ -526,13 +526,37 @@ impl RecordingLayer {
             .take(inputs.equipment.len())
             .enumerate()
         {
-            if let Some(idx) = agg_idx_opt
-                && !inputs.step_failed[eq_idx]
+            if inputs.step_failed[eq_idx] {
+                continue;
+            }
+            let eq = &inputs.equipment[eq_idx];
+            // A hybrid battery books the balanced internal DC-PV transfer:
+            // its Battery column carries the grid-facing flow plus the solar
+            // charging, and the shared PV column carries the utilized solar
+            // negated. The two cancel in the premise total, and the battery
+            // round-trip efficiency stays physical without `metrics.rs`
+            // knowing the hybrid exists. The booking needs both columns: a
+            // hybrid that joined after recording began has no PV column in
+            // the frozen schema, so it falls back to its net consumption and
+            // keeps the premise total balanced rather than over-booking the
+            // Battery column alone.
+            if let Some(attribution) = eq.power_attribution()
+                && let Some(pv_idx) = self.bindings.pv_end_use_slot
             {
+                if let Some(idx) = agg_idx_opt {
+                    writer.add(
+                        idx,
+                        attribution.primary_ac_w + attribution.dc_pv_to_battery_w,
+                    );
+                }
+                writer.add(
+                    pv_idx,
+                    -(attribution.dc_pv_ac_generation_w + attribution.dc_pv_to_battery_w),
+                );
+            } else if let Some(idx) = agg_idx_opt {
                 writer.add(
                     idx,
-                    inputs.equipment[eq_idx]
-                        .core_output()
+                    eq.core_output()
                         .flows
                         .electric_w
                         .map_or(0.0, |e| e.net_consumption_w()),

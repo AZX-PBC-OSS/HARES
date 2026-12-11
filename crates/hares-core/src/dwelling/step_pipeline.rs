@@ -2178,6 +2178,12 @@ impl StepPipeline {
         // the EV's import at its own rate, so the evaluator needs the EV's
         // share of this step's net flow.
         let mut battery_w = 0.0;
+        // The battery's electrical-port net, distinct from the attributed
+        // AC flow above: the base-load subtraction removes exactly the
+        // battery contribution the port classified as load, while
+        // `battery_power_w` reports the grid-facing flow. For a hybrid the
+        // two differ by its DC PV legs.
+        let mut battery_port_w = 0.0;
         let mut ev_w = 0.0;
         let mut pv_w = 0.0;
         for (idx, eq) in d.equipment.iter().enumerate() {
@@ -2186,7 +2192,16 @@ impl StepPipeline {
                 continue;
             };
             if *end_use == EndUse::BATTERY {
-                battery_w += co.flows.electric_w.map_or(0.0, |e| e.signed_w());
+                // A hybrid battery's grid-facing AC flow excludes its DC PV
+                // legs, so a solar-charging pack does not read as
+                // discharging; the port net stays the quantity the base load
+                // subtracts.
+                let port_w = co.flows.electric_w.map_or(0.0, |e| e.signed_w());
+                battery_port_w += port_w;
+                battery_w += eq.power_attribution().map_or(port_w, |a| a.primary_ac_w);
+                if let Some(pv_ac_w) = eq.pv_generation_ac_w() {
+                    pv_w -= pv_ac_w;
+                }
             } else if *end_use == EndUse::EV {
                 ev_w += co.flows.electric_w.map_or(0.0, |e| e.signed_w());
             } else if *end_use == EndUse::PV {
@@ -2231,8 +2246,10 @@ impl StepPipeline {
             // Charge-only subtraction for battery and EV alike: discharge
             // power lands in generation_power_w, never in load_power_w, so
             // subtracting a negative (discharging) value here would inflate
-            // the non-dispatchable base load.
-            base_load_w: d.ports.electrical.load_power_w - battery_w.max(0.0) - ev_w.max(0.0),
+            // the non-dispatchable base load. The battery subtracts its port
+            // net, not its attributed AC flow, so a hybrid's DC PV legs
+            // never leak into the base load an EV's solar tracking reads.
+            base_load_w: d.ports.electrical.load_power_w - battery_port_w.max(0.0) - ev_w.max(0.0),
             net_grid_w: net_grid,
             battery_power_w: battery_w,
             ev_power_w: ev_w,

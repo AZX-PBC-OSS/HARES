@@ -778,6 +778,16 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// The AC-equivalent PV generation this step contributes to the
+    /// electrical summary's observed-PV channel (W, positive = producing),
+    /// or `None` for equipment with no integrated DC PV. A hybrid battery
+    /// reports the DC PV it delivered to the AC bus plus its DC-to-battery
+    /// charge converted at the inverter efficiency, so a dispatch actor
+    /// reads the array's usable solar even while the pack is charging.
+    fn pv_generation_ac_w(&self) -> Option<f64> {
+        None
+    }
+
     // -----------------------------------------------------------------
     // LUT injection (overridden by Battery and EV)
     // -----------------------------------------------------------------

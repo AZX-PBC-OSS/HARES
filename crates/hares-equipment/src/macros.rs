@@ -160,6 +160,10 @@ macro_rules! delegate_equipment {
             fn power_attribution(&self) -> Option<$crate::EquipmentPowerAttribution> {
                 self.$inner.power_attribution()
             }
+
+            fn pv_generation_ac_w(&self) -> Option<f64> {
+                self.$inner.pv_generation_ac_w()
+            }
         }
     };
 }

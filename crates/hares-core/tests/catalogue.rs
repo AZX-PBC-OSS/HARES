@@ -154,6 +154,7 @@ fn all_classes_catalogue() -> hares_output::Catalogue {
                     end_use,
                     core_capabilities,
                     telemetry,
+                    has_integrated_dc_pv: false,
                 }
             })
             .collect(),
@@ -870,6 +871,7 @@ fn contradicting_equipment_declarations_fail_assembly() {
                     hares_types::EV_CONNECTION_STATE_LABELS,
                     "Connection state",
                 )],
+                has_integrated_dc_pv: false,
             },
             CatalogueEquipment {
                 name: "Electric Vehicle".to_string(),
@@ -882,6 +884,7 @@ fn contradicting_equipment_declarations_fail_assembly() {
                     "connection_state",
                     "the same key, declared dimensionless",
                 )],
+                has_integrated_dc_pv: false,
             },
         ],
         zones: Vec::new(),
@@ -914,6 +917,7 @@ fn static_column_contradicting_a_declared_channel_fails_assembly() {
                 "connection_state",
                 "the equipment drifts from the static table's declaration",
             )],
+            has_integrated_dc_pv: false,
         }],
         zones: Vec::new(),
         actors: Vec::new(),

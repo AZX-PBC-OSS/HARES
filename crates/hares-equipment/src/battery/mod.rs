@@ -2315,6 +2315,17 @@ impl Equipment for Battery {
         self.power_attribution
     }
 
+    fn pv_generation_ac_w(&self) -> Option<f64> {
+        let attribution = self.power_attribution?;
+        // The DC-to-battery leg is DC-bus power; converting it at the
+        // shared inverter's efficiency expresses the whole array's output on
+        // the AC basis the electrical summary's PV channel reports.
+        Some(
+            attribution.dc_pv_ac_generation_w
+                + attribution.dc_pv_to_battery_w * self.inverter_efficiency,
+        )
+    }
+
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.warnings.clear();
         self.init_typed(config, env)

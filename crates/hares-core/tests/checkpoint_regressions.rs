@@ -1403,3 +1403,124 @@ fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
         );
     }
 }
+
+/// The hybrid battery override with Kimber soiling enabled and a non-default
+/// initial SOC, so the v5 checkpoint's `dc_pv_soiling_state` and SOC both
+/// evolve before the checkpoint.
+fn hybrid_checkpoint_override() -> serde_json::Value {
+    serde_json::json!({
+        "Battery": {
+            "bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 0.95,
+                    "solar_only_charging": false
+                }
+            },
+            "dc_pv": {
+                "capacity_w": 6000.0,
+                "tilt_deg": 20.0,
+                "azimuth_deg": 180.0,
+                "soiling": {
+                    "rain_accum_period_s": 86400.0,
+                    "cleaning_threshold_m": 0.006,
+                    "soiling_loss_rate_per_s": 1.736e-8,
+                    // Zero grace so the two-day run accumulates soiling: the
+                    // Kimber default is two weeks, longer than this run.
+                    "grace_period_s": 0.0,
+                    "max_soiling": 0.3,
+                    "initial_soiling": 0.0
+                }
+            },
+            "inverter_ac_limit_w": 5000.0,
+            "initial_soc": 0.3
+        }
+    })
+}
+
+/// A hybrid-only dwelling whose DC array carries soiling, built identically
+/// for the interrupted and the resumed runs.
+fn hybrid_checkpoint_dwelling() -> Dwelling {
+    let root = repo_root();
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base-battery.xml")),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(root.join("tests/fixtures/weather/test_location.epw")),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            SimulationConfig::from_toml(
+                "start_time = \"2023-01-01T00:00:00-07:00\"\n\
+                 duration = 172800\n\
+                 time_res = 3600\n\
+                 warmup = \"disabled\"\n\
+                 output_chunk_size = 64\n",
+            )
+            .expect("the hybrid checkpoint run's config parses"),
+            Some(hybrid_checkpoint_override()),
+            100,
+            None,
+        ),
+    })
+    .expect("build the hybrid dwelling")
+}
+
+/// The hybrid battery's v5 state (soiling and SOC included) round-trips
+/// inside `DwellingCheckpoint` v27 bit-identically, and the resumed run
+/// continues bit-for-bit with the interrupted one.
+#[test]
+fn hybrid_battery_checkpoint_round_trips_bit_identically() {
+    let mut interrupted = hybrid_checkpoint_dwelling();
+    for _ in 0..12 {
+        interrupted.step().expect("the interrupted run steps");
+    }
+    // The scenario must have evolved the hybrid's own state, not just the
+    // envelope: the checkpoint is only meaningful if the array ran.
+    let battery_state = |dwelling: &Dwelling| {
+        let battery = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Battery")
+            .expect("the hybrid dwelling carries its battery");
+        (
+            battery.telemetry().get("soc"),
+            battery.telemetry().get("soiling_ratio"),
+        )
+    };
+    let (_, soiling) = battery_state(&interrupted);
+    assert!(
+        soiling.is_some_and(|s| s < 1.0),
+        "the array must have soiled before the checkpoint, got {soiling:?}"
+    );
+
+    let checkpoint = interrupted
+        .save_checkpoint()
+        .expect("save the hybrid checkpoint");
+
+    let mut resumed = hybrid_checkpoint_dwelling();
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("load the hybrid checkpoint");
+    // The restored battery's live telemetry is refreshed by its first step;
+    // the stepping comparison below is the behavioural round-trip proof.
+
+    // The resumed run continues bit-for-bit: each post-restore step's net
+    // electric power, SOC and soiling ratio match the uninterrupted run's.
+    for step in 0..4 {
+        let a = interrupted.step().expect("the interrupted run continues");
+        let b = resumed.step().expect("the resumed run continues");
+        assert_eq!(
+            a.net_electric_power_w.to_bits(),
+            b.net_electric_power_w.to_bits(),
+            "post-restore step {step}: net electric power bits differ"
+        );
+        let (a_soc, a_soiling) = battery_state(&interrupted);
+        let (b_soc, b_soiling) = battery_state(&resumed);
+        assert_eq!(a_soc, b_soc, "post-restore step {step}: SOC differs");
+        assert_eq!(
+            a_soiling, b_soiling,
+            "post-restore step {step}: soiling ratio differs"
+        );
+    }
+}

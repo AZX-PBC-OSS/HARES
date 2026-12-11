@@ -150,6 +150,11 @@ pub(super) struct RosterCaches {
     /// The invariant-read slot caches, one per live equipment in
     /// equipment-vector order (see [`EquipmentInvariantCaches`]).
     pub(super) invariant_reads: Vec<EquipmentInvariantCaches>,
+    /// Whether the live roster carries an equipment that integrates a
+    /// DC-coupled PV array behind its own AC inverter. Derived from the
+    /// roster's declarations and rebuilt on every roster change; read by the
+    /// step dispatcher to choose the coordinated site pipeline.
+    pub(super) has_dc_coupled_pv: bool,
 }
 
 impl Default for RosterCaches {
@@ -165,6 +170,7 @@ impl Default for RosterCaches {
             recording: RecordingLayer::default(),
             catalogue: Arc::new(Catalogue::default()),
             invariant_reads: Vec::new(),
+            has_dc_coupled_pv: false,
         }
     }
 }
@@ -239,6 +245,9 @@ struct RosterPlan {
     /// The invariant-read slot caches for the prospective roster, one per
     /// equipment in the plan's `equipment` order.
     invariant_reads: Vec<EquipmentInvariantCaches>,
+    /// Whether the prospective roster carries an integrated DC-coupled PV
+    /// array (a hybrid battery).
+    has_dc_coupled_pv: bool,
 }
 
 /// The actor roster a roster change commits: which live actors stay (by
@@ -1395,6 +1404,7 @@ impl Dwelling {
                     end_use: desc.end_use.clone(),
                     core_capabilities: desc.core_capabilities,
                     telemetry: desc.telemetry_fields.clone(),
+                    has_integrated_dc_pv: eq.has_integrated_dc_pv(),
                 }
             })
             .collect();
@@ -1611,6 +1621,7 @@ impl Dwelling {
             output,
             catalogue,
             invariant_reads,
+            has_dc_coupled_pv: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
         })
     }
 
@@ -1664,8 +1675,8 @@ impl Dwelling {
         // inputs resolve from that producer surface, so every metric
         // computes identically at every verbosity and with no report at
         // all; the reports project their own columns out of the full row
-        // unchanged, and a run that does not request metrics keeps the
-        // reports' union alone.
+        // unchanged. A run that does not request metrics uses the reports'
+        // union plus any explicit producer-only dependencies below.
         let mut union: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for names in &resolved {
@@ -1673,6 +1684,22 @@ impl Dwelling {
                 if seen.insert(name.clone()) {
                     union.push(name.clone());
                 }
+            }
+        }
+        // A hybrid's Battery and PV aggregates form one balanced producer:
+        // recording the Battery value requires the PV counterpart even when
+        // a named report does not project it. Keep that counterpart in the
+        // hidden union so a fresh Battery-only selection is not mistaken for
+        // a frozen schema that never had the PV producer.
+        if !self.sim_config.metrics
+            && equipment.iter().any(|eq| eq.has_integrated_dc_pv())
+            && seen.contains(&hares_output::end_use_electric_power_column(
+                &EndUse::BATTERY,
+            ))
+        {
+            let pv = hares_output::end_use_electric_power_column(&EndUse::PV);
+            if seen.insert(pv.clone()) {
+                union.push(pv);
             }
         }
         if self.sim_config.metrics {
@@ -1875,6 +1902,7 @@ impl Dwelling {
             .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;
+        self.roster.has_dc_coupled_pv = plan.has_dc_coupled_pv;
         // Every actor's equipment binding goes stale on any identity change
         // (a replacement receives a new never-reused id, and an actor
         // registered before its equipment existed had no binding), and a
