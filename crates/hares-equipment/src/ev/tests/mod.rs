@@ -40,6 +40,7 @@ const KEY_CHARGER_CAPACITY_VA: &str = "charger_capacity_va";
 const KEY_CC_CV_TRANSITION_SOC: &str = "cc_cv_transition_soc";
 const KEY_CHARGING_STRATEGY: &str = "charging_strategy";
 const KEY_PLUG_IN_POLICY: &str = "plug_in_policy";
+const KEY_DRIVER_MODE: &str = "driver_mode";
 const KEY_INITIAL_CONNECTION_STATE: &str = "initial_connection_state";
 const KEY_POWER_FACTOR: &str = "power_factor";
 const KEY_CHEMISTRY: &str = "chemistry";
@@ -196,6 +197,12 @@ fn ev_config(raw: HashMap<String, crate::config::ConfigValue>) -> EquipmentConfi
             plug_in_policy: get_str(&[KEY_PLUG_IN_POLICY]),
             power_limit_w: get_f64(&[KEY_POWER_LIMIT_W]),
             initial_connection_state: get_str(&[KEY_INITIAL_CONNECTION_STATE]),
+            // Parsed through serde, exactly as the production config
+            // deserialiser accepts it (case-sensitive `"Auto"` / `"Manual"`).
+            driver_mode: get_str(&[KEY_DRIVER_MODE]).map(|s| {
+                serde_json::from_value::<EvDriverMode>(serde_json::Value::String(s))
+                    .unwrap_or_else(|e| panic!("invalid driver_mode in fixture: {e}"))
+            }),
             power_factor: get_f64(&[KEY_POWER_FACTOR]),
             charger_capacity_va: get_f64(&[KEY_CHARGER_CAPACITY_VA]),
             cc_cv_transition_soc: get_f64(&[KEY_CC_CV_TRANSITION_SOC]),
@@ -292,6 +299,7 @@ fn minimal_ev_config() -> EvConfig {
         plug_in_policy: None,
         power_limit_w: None,
         initial_connection_state: None,
+        driver_mode: None,
         power_factor: None,
         charger_capacity_va: None,
         cc_cv_transition_soc: None,

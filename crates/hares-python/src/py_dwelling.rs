@@ -670,6 +670,9 @@ fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
         initial_connection_state: ev
             .initial_connection_state
             .map(|state| EvConnectionState::from(state).to_string()),
+        // `PyEv.driver_mode` is wired through in a later change; a Python-built
+        // EV keeps the default `Auto` for now.
+        driver_mode: None,
         power_factor: ev.power_factor,
         charger_capacity_va: ev.charger_capacity_va,
         cc_cv_transition_soc: None,
@@ -2770,15 +2773,8 @@ fn ev_driver_actor_for(
     params: hares_core::actors::EvDriverParams,
     day_roll: hares_core::ChaCha8Rng,
 ) -> hares_core::actors::EvDriverActor {
-    let pack_preconditioning = match equipment.actor_seed() {
-        Some(hares_equipment::ActorSeed::Ev {
-            pack_preconditioning,
-            ..
-        }) => pack_preconditioning,
-        _ => None,
-    };
     hares_core::actors::EvDriverActor::new(actor_name, target, params, day_roll)
-        .with_pack_preconditioning(pack_preconditioning)
+        .with_pack_preconditioning(equipment.pack_preconditioning())
 }
 
 /// The driver params an EV added through `add_ev_with_driver` is built
@@ -4986,15 +4982,13 @@ mod tests {
         }
     }
 
-    /// `add_ev_with_driver` attaches the EV's nameplate pack-preconditioning
-    /// capability to the live driver, the same wiring the dwelling's built-in
-    /// seed path performs. A cold, derated, connected home session then
-    /// reports the supply-aware two-term estimate, not the ambient fallback
-    /// the driver would publish without the capability. This exercises the
-    /// production `ev_driver_actor_for` seam, so dropping the attachment
-    /// fails it.
+    /// `ev_driver_actor_for` attaches a Manual EV's nameplate
+    /// pack-preconditioning capability to the live driver even though the EV
+    /// has no built-in actor seed. A cold, derated, connected home session
+    /// then reports the supply-aware two-term estimate, not the ambient
+    /// fallback the driver would publish without the capability.
     #[test]
-    fn add_ev_with_driver_attaches_the_equipment_pack_preconditioning() {
+    fn ev_driver_actor_for_attaches_manual_ev_pack_preconditioning() {
         let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5017,32 +5011,39 @@ mod tests {
             Some(max_power_w),
         ))
         .expect("EV config");
+        let mut typed = config
+            .typed::<hares_equipment::EvConfig>()
+            .expect("typed EV config");
+        typed.driver_mode = Some(hares_types::EvDriverMode::Manual);
+        let config = hares_equipment::EquipmentConfig::from_typed(
+            config.name.clone(),
+            config.ochre_class.clone(),
+            typed,
+        )
+        .expect("Manual EV config");
         let env = pv_env(30.0, 180.0);
         let registry = EquipmentRegistry::new();
         let mut eq = registry
             .create("EV", config.clone())
             .expect("EV should be registered");
         eq.init(&config, &env).expect("EV init");
+        assert!(
+            eq.actor_seed().is_none(),
+            "test precondition: a Manual EV has no built-in actor seed"
+        );
 
         // The producer end: the equipment publishes a usable capability.
-        match eq.actor_seed() {
-            Some(hares_equipment::ActorSeed::Ev {
-                pack_preconditioning: Some(capability),
-                ..
-            }) => {
-                assert!(
-                    capability.heater_power_w > 0.0,
-                    "precondition: the default EV carries a pack heater"
-                );
-                assert!(
-                    capability.charge_derate_at_threshold > 0.0,
-                    "precondition: the default EV has a chargeable heater threshold"
-                );
-            }
-            other => {
-                panic!("the EV must publish a pack-preconditioning capability, got {other:?}")
-            }
-        }
+        let capability = eq
+            .pack_preconditioning()
+            .expect("the EV must publish a pack-preconditioning capability");
+        assert!(
+            capability.heater_power_w > 0.0,
+            "precondition: the default EV carries a pack heater"
+        );
+        assert!(
+            capability.charge_derate_at_threshold > 0.0,
+            "precondition: the default EV has a chargeable heater threshold"
+        );
 
         let make_params = || EvDriverParams {
             strategy: ChargingStrategy::Immediate { target_soc: 1.0 },

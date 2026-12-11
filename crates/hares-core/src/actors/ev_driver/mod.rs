@@ -457,8 +457,8 @@ pub struct EvDriverActor {
     range_anxiety_distance_m: f64,
     away_charge_fraction: f64,
     away_charge_power_w: f64,
-    /// The target EV's nameplate pack-preconditioning capability, attached
-    /// from its `ActorSeed::Ev` on assembly and refreshed via
+    /// The target EV's nameplate pack-preconditioning capability, read from
+    /// `Equipment::pack_preconditioning` on assembly and refreshed via
     /// `Actor::resolve_equipment` on roster or charging-curve LUT changes.
     /// Immutable nameplate data, never checkpointed: a restore keeps the
     /// actor built for the live equipment. `None` (including LUT-equipped
@@ -655,8 +655,9 @@ impl EvDriverActor {
     }
 
     /// Attaches the target EV's nameplate pack-preconditioning capability,
-    /// carried from its `ActorSeed::Ev`. `None` leaves no capability attached
-    /// (the driver's cold-charge estimate stays on its instantaneous bound).
+    /// read from `Equipment::pack_preconditioning`. `None` leaves no capability
+    /// attached (the driver's cold-charge estimate stays on its instantaneous
+    /// bound).
     /// Paired EV construction sites use this so a cold derated pack on a
     /// connected, energized home session is
     /// estimated by its supply-aware preheat plus hold-charge time rather
@@ -8755,6 +8756,7 @@ mod tests {
                 plug_in_policy: None,
                 power_limit_w: None,
                 initial_connection_state: None,
+                driver_mode: None,
                 power_factor: None,
                 charger_capacity_va: None,
                 cc_cv_transition_soc: None,
@@ -9475,6 +9477,7 @@ mod tests {
                 plug_in_policy: None,
                 power_limit_w: None,
                 initial_connection_state: None,
+                driver_mode: None,
                 power_factor: None,
                 charger_capacity_va: None,
                 cc_cv_transition_soc: None,
@@ -9591,6 +9594,7 @@ mod tests {
                 plug_in_policy: None,
                 power_limit_w: None,
                 initial_connection_state: None,
+                driver_mode: None,
                 power_factor: None,
                 charger_capacity_va: None,
                 cc_cv_transition_soc: None,

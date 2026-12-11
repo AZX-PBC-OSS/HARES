@@ -2,6 +2,46 @@ use super::*;
 
 // ── Auto-driver attachment: every strategy needs vehicle-use simulation ──
 
+/// One sample of every `ChargingStrategy` variant, for the class-rule tests
+/// that assert the driver seed is independent of the charging schedule.
+fn charging_strategy_samples() -> Vec<hares_types::ChargingStrategy> {
+    vec![
+        hares_types::ChargingStrategy::Immediate { target_soc: 0.9 },
+        hares_types::ChargingStrategy::Nightly {
+            off_peak_start_hour: 23.0,
+            off_peak_end_hour: 6.0,
+            target_soc: 0.9,
+        },
+        hares_types::ChargingStrategy::LowSoc {
+            threshold: 0.3,
+            target_soc: 0.9,
+        },
+        hares_types::ChargingStrategy::QuickThenWait { partial_soc: 0.6 },
+        hares_types::ChargingStrategy::PreDeparture {
+            target_soc: 0.9,
+            departure_schedule: vec![],
+        },
+        hares_types::ChargingStrategy::TouAware {
+            target_soc: 0.9,
+            departure_schedule: vec![],
+            charge_buffer_hours: 2.0,
+        },
+        hares_types::ChargingStrategy::SolarSurplus {
+            min_charge_rate_w: 1400.0,
+            departure_schedule: vec![],
+        },
+        hares_types::ChargingStrategy::V2H {
+            discharge_threshold_soc: 0.8,
+            min_soc: 0.3,
+        },
+        hares_types::ChargingStrategy::V2G {
+            min_soc: 0.3,
+            max_export_w: 7200.0,
+            price_threshold: 0.25,
+        },
+    ]
+}
+
 /// `EvAwayCharge` with a non-finite or negative power must be rejected on
 /// the unchecked path too: the away-charge gate (`> 0.0`) compares false
 /// against NaN, silently dropping the command instead of reporting it.
@@ -409,46 +449,13 @@ fn actor_seed_capacity_is_independent_of_init_weather() {
     );
 }
 
-/// Class rule: no `ChargingStrategy` variant may suppress the driver seed.
-/// Charging strategy selects *when/how* to charge, never *whether* the
-/// vehicle is used.
+/// Class rule: in `Auto` mode no `ChargingStrategy` variant may suppress the
+/// driver seed. Charging strategy selects *when/how* to charge, never
+/// *whether* the vehicle is used; only `driver_mode = Manual` detaches the
+/// built-in driver.
 #[test]
 fn actor_seed_returns_ev_seed_for_every_charging_strategy() {
-    let strategies = vec![
-        hares_types::ChargingStrategy::Immediate { target_soc: 0.9 },
-        hares_types::ChargingStrategy::Nightly {
-            off_peak_start_hour: 23.0,
-            off_peak_end_hour: 6.0,
-            target_soc: 0.9,
-        },
-        hares_types::ChargingStrategy::LowSoc {
-            threshold: 0.3,
-            target_soc: 0.9,
-        },
-        hares_types::ChargingStrategy::QuickThenWait { partial_soc: 0.6 },
-        hares_types::ChargingStrategy::PreDeparture {
-            target_soc: 0.9,
-            departure_schedule: vec![],
-        },
-        hares_types::ChargingStrategy::TouAware {
-            target_soc: 0.9,
-            departure_schedule: vec![],
-            charge_buffer_hours: 2.0,
-        },
-        hares_types::ChargingStrategy::SolarSurplus {
-            min_charge_rate_w: 1400.0,
-            departure_schedule: vec![],
-        },
-        hares_types::ChargingStrategy::V2H {
-            discharge_threshold_soc: 0.8,
-            min_soc: 0.3,
-        },
-        hares_types::ChargingStrategy::V2G {
-            min_soc: 0.3,
-            max_export_w: 7200.0,
-            price_threshold: 0.25,
-        },
-    ];
+    let strategies = charging_strategy_samples();
 
     for expected in &strategies {
         let mut raw = base_raw();
@@ -488,6 +495,91 @@ fn actor_seed_returns_ev_seed_for_every_charging_strategy() {
             | hares_types::ChargingStrategy::V2G { .. } => {}
         }
     }
+}
+
+/// An omitted `driver_mode` and an explicit `"Auto"` are the same
+/// configuration: both attach the built-in driver, and for every
+/// `ChargingStrategy` variant the two produce byte-identical seeds. This
+/// pins the backward-compatibility contract that an omitted field resolves
+/// to `Auto` without changing the existing `ActorSeed::Ev`.
+#[test]
+fn omitted_and_explicit_auto_produce_identical_actor_seed() {
+    for strategy in charging_strategy_samples() {
+        let json = serde_json::to_string(&strategy).unwrap();
+
+        let mut omitted_raw = base_raw();
+        omitted_raw.insert(
+            KEY_CHARGING_STRATEGY.to_string(),
+            crate::config::ConfigValue::Text(json.clone()),
+        );
+        let omitted_config = ev_config(omitted_raw);
+        let mut omitted = Ev::new(omitted_config.clone());
+        omitted.init(&omitted_config, &sample_env()).unwrap();
+
+        let mut explicit_raw = base_raw();
+        explicit_raw.insert(
+            KEY_CHARGING_STRATEGY.to_string(),
+            crate::config::ConfigValue::Text(json),
+        );
+        explicit_raw.insert(
+            KEY_DRIVER_MODE.to_string(),
+            crate::config::ConfigValue::Text("Auto".to_string()),
+        );
+        let explicit_config = ev_config(explicit_raw);
+        let mut explicit = Ev::new(explicit_config.clone());
+        explicit.init(&explicit_config, &sample_env()).unwrap();
+
+        assert_eq!(omitted.driver_mode(), EvDriverMode::Auto);
+        assert_eq!(explicit.driver_mode(), EvDriverMode::Auto);
+        assert_eq!(
+            omitted.actor_seed(),
+            explicit.actor_seed(),
+            "omitted and explicit Auto must produce identical seeds for {strategy:?}"
+        );
+    }
+}
+
+/// `Manual` detaches the built-in driver (`actor_seed()` is `None`) while
+/// still publishing the nameplate pack preconditioning to any driver a caller
+/// registers itself. The preconditioning tracks the charging-curve LUT exactly
+/// as in `Auto` mode: omitted while a LUT is active, restored when it clears.
+#[test]
+fn manual_mode_suppresses_the_driver_seed_and_preserves_pack_preconditioning() {
+    let mut raw = base_raw();
+    raw.insert(
+        KEY_DRIVER_MODE.to_string(),
+        crate::config::ConfigValue::Text("Manual".to_string()),
+    );
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    assert_eq!(ev.driver_mode(), EvDriverMode::Manual);
+    assert!(
+        ev.actor_seed().is_none(),
+        "a Manual EV must not auto-register a built-in driver"
+    );
+    assert!(
+        ev.pack_preconditioning().is_some(),
+        "a Manual EV must still publish its pack preconditioning"
+    );
+
+    let lut = crate::ndinterp::RegularGridInterpolator::new(
+        vec![vec![0.0, 1.0], vec![-20.0, 25.0], vec![0.5], vec![1.0]],
+        vec![0.1f32, 0.1, 0.1, 0.1],
+        crate::ndinterp::ExtrapolationStrategy::Clamp,
+    )
+    .unwrap();
+    ev.set_charging_curve_lut(Some(lut)).unwrap();
+    assert!(
+        ev.pack_preconditioning().is_none(),
+        "an active charging-curve LUT must omit the linear-ramp preconditioning in Manual mode"
+    );
+    ev.set_charging_curve_lut(None).unwrap();
+    assert!(
+        ev.pack_preconditioning().is_some(),
+        "clearing the LUT must restore preconditioning in Manual mode"
+    );
 }
 
 /// A malformed `charging_strategy` override must fail loudly at `init()`,

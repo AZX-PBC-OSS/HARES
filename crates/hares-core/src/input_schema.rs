@@ -714,6 +714,49 @@ mod tests {
         );
     }
 
+    /// Both EV registry spellings publish the config-backed `driver_mode`
+    /// field, so a consumer classifying inputs reads it from the schema
+    /// rather than from HARES source.
+    #[test]
+    fn input_schema_publishes_ev_driver_mode_for_both_spellings() {
+        let schema = schema();
+        for class_name in ["EV", "Electric Vehicle"] {
+            let class = schema
+                .override_classes
+                .iter()
+                .find(|class| class.name == class_name)
+                .unwrap_or_else(|| panic!("the schema publishes the class '{class_name}'"));
+            assert!(
+                class.fields.iter().any(|field| field.name == "driver_mode"),
+                "the class '{class_name}' publishes the driver_mode field"
+            );
+        }
+    }
+
+    /// A Manual override reaches the typed config through the same merge
+    /// assembly uses, under either EV registry spelling. Publishing the field
+    /// alone would not protect this wiring from dropping the override.
+    #[test]
+    fn ev_driver_mode_override_reaches_typed_config_for_both_spellings() {
+        for class_name in ["EV", "Electric Vehicle"] {
+            let spec = sample_spec(class_name)
+                .unwrap_or_else(|| panic!("the registry builds a '{class_name}' sample"));
+            let merged = crate::dwelling::conversions::merged_equipment_config(
+                &spec,
+                &serde_json::json!({class_name: {"driver_mode": "Manual"}}),
+            )
+            .unwrap_or_else(|err| panic!("'{class_name}' accepts driver_mode: {err}"));
+            let config = merged
+                .require_typed::<hares_equipment::EvConfig>("EV")
+                .expect("the merged EV config deserializes");
+            assert_eq!(
+                config.driver_mode,
+                Some(hares_types::EvDriverMode::Manual),
+                "the Manual override must reach the '{class_name}' typed config"
+            );
+        }
+    }
+
     /// The HPXML elements' schemas are the declared lists.
     #[test]
     fn input_schema_carries_the_hpxml_elements() {

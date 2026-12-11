@@ -616,13 +616,7 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
         .map(|eq| crate::ActorEquipment {
             descriptor: eq.descriptor(),
             thermostat_axes: eq.thermostat_axes(),
-            pack_preconditioning: match eq.actor_seed() {
-                Some(hares_equipment::ActorSeed::Ev {
-                    pack_preconditioning,
-                    ..
-                }) => pack_preconditioning,
-                _ => None,
-            },
+            pack_preconditioning: eq.pack_preconditioning(),
         })
         .collect()
 }
@@ -8914,6 +8908,7 @@ destination = "memory"
                 plug_in_policy: None,
                 power_limit_w: None,
                 initial_connection_state: None,
+                driver_mode: None,
                 power_factor: None,
                 charger_capacity_va: None,
                 cc_cv_transition_soc: None,
@@ -11121,6 +11116,15 @@ occupancy = 1.0
         fn actor_seed(&self) -> Option<ActorSeed> {
             self.seed.clone()
         }
+        fn pack_preconditioning(&self) -> Option<hares_equipment::PackPreconditioning> {
+            match &self.seed {
+                Some(ActorSeed::Ev {
+                    pack_preconditioning,
+                    ..
+                }) => *pack_preconditioning,
+                _ => None,
+            }
+        }
     }
 
     // Minimal actor for testing ordering and idempotency.
@@ -11522,16 +11526,18 @@ occupancy = 1.0
     }
 
     /// An `"EvDriver"` created through `ActorRegistry` and registered via
-    /// `Dwelling::add_actor_by_name` receives the target EV's
-    /// `PackPreconditioning` capability when `resolve_equipment` runs, so it
-    /// computes the bounded supply-aware cold-charge hours instead of
-    /// blowing up on the instantaneous `1/derate` fallback.
+    /// `Dwelling::add_actor_by_name` receives a Manual EV's
+    /// `PackPreconditioning` capability when `resolve_equipment` runs. Live
+    /// charging-curve LUT changes refresh that metadata: attaching a LUT
+    /// selects the conservative instantaneous bound and clearing it restores
+    /// the bounded supply-aware estimate.
     #[test]
-    fn registry_ev_driver_receives_pack_preconditioning_through_resolve_equipment() {
-        let (_dir, toml_path) = temp_toml("registry_ev_driver_preconditioning");
+    fn manual_ev_registry_driver_tracks_pack_preconditioning_lut_changes() {
+        let (_dir, toml_path) = temp_toml("manual_registry_ev_driver_preconditioning");
         write_minimal_toml(&toml_path);
         let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
-        add_driven_ev(&mut dwelling, "EV1");
+        let manual = driven_ev_with_driver_mode("EV1", &dwelling.latest_env, Some("Manual"));
+        dwelling.add_equipment(manual).expect("add Manual EV");
 
         let registry = crate::ActorRegistry::new();
         let config = crate::ActorConfig::new("RegistryDriver", "EvDriver")
@@ -11546,8 +11552,64 @@ occupancy = 1.0
         let registry_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
         assert!(
             registry_hours.is_finite() && registry_hours > 0.0 && registry_hours < 24.0,
-            "registry-constructed EvDriver must compute bounded supply-aware preconditioning \
+            "a Manual EV's registry driver must compute bounded supply-aware preconditioning \
              hours (< 24 h), not the 1/derate blow-up; got {registry_hours}"
+        );
+
+        let lut = RegularGridInterpolator::new(
+            vec![vec![0.0, 1.0], vec![-20.0, 25.0], vec![0.5], vec![1.0]],
+            vec![0.1f32, 0.1, 0.1, 0.1],
+            hares_equipment::ndinterp::ExtrapolationStrategy::Clamp,
+        )
+        .expect("build low-cap charging curve LUT");
+        dwelling
+            .set_ev_charging_curve_lut("EV1", lut)
+            .expect("attach charging curve LUT");
+        let lut_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
+        assert!(
+            lut_hours > 5000.0,
+            "attaching a LUT must disable the linear-ramp shortcut, got {lut_hours}"
+        );
+
+        dwelling
+            .clear_ev_charging_curve_lut("EV1")
+            .expect("clear charging curve LUT");
+        let cleared_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
+        assert!(
+            cleared_hours.is_finite() && cleared_hours > 0.0 && cleared_hours < 24.0,
+            "clearing the LUT must restore bounded supply-aware preconditioning, got \
+             {cleared_hours}"
+        );
+    }
+
+    /// A `Manual` EV assembles with no built-in `EvDriver` actor, while an
+    /// `Auto` EV in the same dwelling still gets one. This is the end-to-end
+    /// wiring from the config-backed mode through `Ev::actor_seed` to the
+    /// dwelling's actor roster: a Rust caller can assemble a `Manual` EV and
+    /// drive it entirely from external control signals.
+    #[test]
+    fn manual_ev_assembles_without_a_built_in_driver_actor() {
+        let (_dir, toml_path) = temp_toml("manual_ev_no_built_in_driver");
+        write_minimal_toml(&toml_path);
+        let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+
+        add_driven_ev(&mut dwelling, "EV_AUTO");
+        assert!(
+            dwelling
+                .actors
+                .iter()
+                .any(|actor| actor.name() == "EvDriver:EV_AUTO"),
+            "an Auto EV must register its built-in driver"
+        );
+
+        let manual = driven_ev_with_driver_mode("EV_MANUAL", &dwelling.latest_env, Some("Manual"));
+        dwelling.add_equipment(manual).expect("add the Manual EV");
+        assert!(
+            !dwelling
+                .actors
+                .iter()
+                .any(|actor| actor.name() == "EvDriver:EV_MANUAL"),
+            "a Manual EV must assemble with no built-in driver actor"
         );
     }
 
@@ -17243,12 +17305,26 @@ destination = "memory"
     /// `env`: its actor seed builds an `EvDriver:<name>` that rolls driving
     /// days from its RNG stream.
     fn driven_ev(name: &str, env: &EnvironmentState) -> Box<dyn Equipment> {
-        let config: hares_equipment::EvConfig = serde_json::from_value(serde_json::json!({
+        driven_ev_with_driver_mode(name, env, None)
+    }
+
+    /// A real EV initialised against `env` with an explicit `driver_mode`
+    /// override (`None` keeps the config default of `Auto`).
+    fn driven_ev_with_driver_mode(
+        name: &str,
+        env: &EnvironmentState,
+        driver_mode: Option<&str>,
+    ) -> Box<dyn Equipment> {
+        let mut payload = serde_json::json!({
             "capacity_j": 216000000.0,
             "charging_level": "L2",
             "max_charging_power_w": 7200.0,
-        }))
-        .expect("minimal EvConfig");
+        });
+        if let Some(mode) = driver_mode {
+            payload["driver_mode"] = serde_json::json!(mode);
+        }
+        let config: hares_equipment::EvConfig =
+            serde_json::from_value(payload).expect("minimal EvConfig");
         let config = EquipmentConfig::from_typed(name.to_string(), "EV".to_string(), config)
             .expect("typed EV config");
         let mut ev = EquipmentRegistry::new()

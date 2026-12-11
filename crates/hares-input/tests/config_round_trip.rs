@@ -19,8 +19,8 @@ use hares_equipment::{
     PvConfig, PvIamConfig, PvInverterModelConfig, PvShadingConfig, VentilationConfig,
 };
 use hares_types::{
-    BoundaryPolicy, EnvironmentState, FuelType, GridState, ScheduleSourceConfig, SurfaceIrradiance,
-    WeatherState, ZoneId, ZoneState,
+    BoundaryPolicy, EnvironmentState, EvDriverMode, FuelType, GridState, ScheduleSourceConfig,
+    SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
 };
 
 fn sample_duct_config() -> DuctConfig {
@@ -552,6 +552,7 @@ fn sample_ev_config() -> EvConfig {
         plug_in_policy: None,
         power_limit_w: Some(11500.0),
         initial_connection_state: None,
+        driver_mode: None,
         power_factor: None,
         charger_capacity_va: None,
         cc_cv_transition_soc: None,
@@ -984,6 +985,72 @@ typed_config_tests!(
     EvConfig,
     sample_ev_config
 );
+
+/// `driver_mode` is an optional, backward-compatible field: omitted (the
+/// default) it is absent from both serialisations and resolves to `Auto`;
+/// explicit `Auto` and `Manual` round-trip through JSON and TOML; an invalid
+/// string is rejected by both.
+#[test]
+fn ev_driver_mode_is_omitted_when_unset_and_round_trips_when_set() {
+    let omitted = sample_ev_config();
+    assert_eq!(omitted.driver_mode, None);
+    let json = serde_json::to_value(&omitted).unwrap();
+    assert!(
+        json.get("driver_mode").is_none(),
+        "an unset driver_mode must be absent from the JSON serialisation"
+    );
+    let toml_text = toml::to_string(&omitted).unwrap();
+    assert!(
+        !toml_text.contains("driver_mode"),
+        "an unset driver_mode must be absent from the TOML serialisation, got:\n{toml_text}"
+    );
+    let from_json: EvConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(from_json.driver_mode, None);
+    let from_toml: EvConfig = toml::from_str(&toml_text).unwrap();
+    assert_eq!(from_toml.driver_mode, None);
+
+    for mode in [EvDriverMode::Auto, EvDriverMode::Manual] {
+        let cfg = EvConfig {
+            driver_mode: Some(mode),
+            ..sample_ev_config()
+        };
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            value.get("driver_mode"),
+            Some(&serde_json::json!(mode.to_string())),
+            "an explicit driver_mode serialises under its own key"
+        );
+        let back: EvConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back.driver_mode, Some(mode));
+
+        let toml_text = toml::to_string(&cfg).unwrap();
+        let back: EvConfig = toml::from_str(&toml_text).unwrap();
+        assert_eq!(back.driver_mode, Some(mode));
+    }
+
+    for bad in ["Automatic", "On", "", "auto_"] {
+        let mut value = serde_json::to_value(sample_ev_config()).unwrap();
+        value["driver_mode"] = serde_json::json!(bad);
+        assert!(
+            serde_json::from_value::<EvConfig>(value).is_err(),
+            "JSON must reject driver_mode '{bad}'"
+        );
+
+        let mut table: toml::Value =
+            toml::from_str(&toml::to_string(&sample_ev_config()).unwrap()).unwrap();
+        if let toml::Value::Table(ref mut table) = table {
+            table.insert(
+                "driver_mode".to_string(),
+                toml::Value::String(bad.to_string()),
+            );
+        }
+        assert!(
+            toml::from_str::<EvConfig>(&toml::to_string(&table).unwrap()).is_err(),
+            "TOML must reject driver_mode '{bad}'"
+        );
+    }
+}
+
 typed_config_tests!(
     round_trip_pv_config,
     deny_unknown_field_pv_config,

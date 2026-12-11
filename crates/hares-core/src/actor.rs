@@ -29,9 +29,9 @@ pub struct ActorEquipment<'a> {
     /// The setpoints its thermostat serves, as the equipment declares them.
     pub thermostat_axes: Option<ThermostatAxes>,
     /// The EV's nameplate pack-preconditioning capability when the equipment
-    /// publishes one from its `actor_seed()` (`None` for non-EV equipment and
-    /// for LUT-equipped EVs whose charging curve bypasses the linear
-    /// temperature ramp).
+    /// publishes one from its `Equipment::pack_preconditioning()` (`None` for
+    /// non-EV equipment and for LUT-equipped EVs whose charging curve bypasses
+    /// the linear temperature ramp).
     pub pack_preconditioning: Option<PackPreconditioning>,
 }
 

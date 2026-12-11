@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::EquipmentTypedConfig;
 
-use hares_types::{ChargingLevel, ChargingPriority, ChargingStrategy, PlugInPolicy};
+use hares_types::{ChargingLevel, ChargingPriority, ChargingStrategy, EvDriverMode, PlugInPolicy};
 
 /// The default fuel economy in SI (J/m): 0.325 kWh/mi, the same value
 /// the kW-era constant held (0.3 kWh/mi is 671.08 J/m to the printed
@@ -333,6 +333,12 @@ pub struct EvConfig {
     pub power_limit_w: Option<f64>,
     /// Initial connection state string.
     pub initial_connection_state: Option<String>,
+    /// Whether the dwelling auto-registers a built-in `EvDriver:<name>` actor.
+    /// Omitted (the default) resolves to [`EvDriverMode::Auto`];
+    /// [`EvDriverMode::Manual`] leaves the EV actorless so an external
+    /// controller owns every `ControlSignal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_mode: Option<EvDriverMode>,
     /// Power factor magnitude for the charger/inverter front-end.
     /// Defaults to 1.0 (unity — EV onboard chargers have PFC front-ends at
     /// ~0.99+; default runs bit-identical to pre-reactive behaviour).
@@ -846,6 +852,17 @@ impl hares_types::DescribeFields for EvConfig {
                 "initial_connection_state",
                 hares_types::FieldMeta {
                     description: Some("the initial connection state"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "driver_mode",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "whether the dwelling auto-registers the built-in EV driver \
+                         actor; Auto (default) attaches it, Manual leaves the EV \
+                         actorless for an external controller",
+                    ),
                     ..Default::default()
                 },
             ),
