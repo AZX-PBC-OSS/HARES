@@ -415,9 +415,16 @@ fn validate_borehole_fields(common: &HeatPumpCommonConfig, config_name: &str) ->
              borehole_pipe_outer_radius_m ({pipe_outer})"
         )));
     }
+    if shank_spacing < 2.0 * pipe_outer {
+        return Err(HaresError::Equipment(format!(
+            "{config_name}: borehole_shank_spacing_m ({shank_spacing}) must be at least \
+             twice borehole_pipe_outer_radius_m ({pipe_outer})"
+        )));
+    }
     if shank_spacing / 2.0 + pipe_outer > borehole_radius {
         return Err(HaresError::Equipment(format!(
-            "{config_name}: U-tube shanks and pipe outer radius must fit inside \
+            "{config_name}: borehole_shank_spacing_m ({shank_spacing}) and \
+             borehole_pipe_outer_radius_m ({pipe_outer}) must fit inside \
              borehole_radius_m ({borehole_radius})"
         )));
     }
@@ -2779,36 +2786,120 @@ mod tests {
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let mut heater = HeatPumpHeaterConfig::default();
             heater.common.borehole_radius_m = Some(bad);
+            let err = heater
+                .validate()
+                .expect_err("heater must reject invalid borehole_radius_m");
             assert!(
-                heater.validate().is_err(),
-                "heater accepted borehole_radius_m={bad}"
+                err.to_string().contains("borehole_radius_m"),
+                "heater rejected borehole_radius_m={bad} without naming it: {err}"
             );
 
             let mut cooler = HeatPumpCoolerConfig::default();
             cooler.common.borehole_radius_m = Some(bad);
+            let err = cooler
+                .validate()
+                .expect_err("cooler must reject invalid borehole_radius_m");
             assert!(
-                cooler.validate().is_err(),
-                "cooler accepted borehole_radius_m={bad}"
+                err.to_string().contains("borehole_radius_m"),
+                "cooler rejected borehole_radius_m={bad} without naming it: {err}"
             );
         }
 
         let mut zero_count = HeatPumpHeaterConfig::default();
         zero_count.common.number_of_boreholes = Some(0);
-        assert!(zero_count.validate().is_err());
+        let err = zero_count
+            .validate()
+            .expect_err("zero number_of_boreholes must be rejected");
+        assert!(
+            err.to_string().contains("number_of_boreholes"),
+            "error must name number_of_boreholes, got: {err}"
+        );
 
         let mut reversed_pipe = HeatPumpCoolerConfig::default();
         reversed_pipe.common.borehole_pipe_outer_radius_m = Some(0.01);
         reversed_pipe.common.borehole_pipe_inner_radius_m = Some(0.02);
-        assert!(reversed_pipe.validate().is_err());
+        let err = reversed_pipe
+            .validate()
+            .expect_err("pipe outer radius <= inner radius must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("borehole_pipe_outer_radius_m")
+                && msg.contains("borehole_pipe_inner_radius_m"),
+            "error must name both pipe radius fields, got: {msg}"
+        );
 
         let mut pipe_outside_borehole = HeatPumpHeaterConfig::default();
         pipe_outside_borehole.common.borehole_radius_m = Some(0.01);
-        assert!(pipe_outside_borehole.validate().is_err());
+        let err = pipe_outside_borehole
+            .validate()
+            .expect_err("borehole radius <= pipe outer radius must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("borehole_radius_m") && msg.contains("borehole_pipe_outer_radius_m"),
+            "error must name borehole_radius_m and borehole_pipe_outer_radius_m, got: {msg}"
+        );
+
+        // Overlapping U-tube shanks: 0.0254 m center-to-center is narrower than
+        // the default 0.0267 m pipe outer diameter (2 * 0.01335 m).
+        let mut overlapping_heater = HeatPumpHeaterConfig::default();
+        overlapping_heater.common.borehole_shank_spacing_m = Some(0.0254);
+        let err = overlapping_heater
+            .validate()
+            .expect_err("heater must reject overlapping U-tube shanks");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, hares_types::HaresError::Equipment(_)),
+            "expected HaresError::Equipment, got {err:?}"
+        );
+        assert!(
+            msg.contains("borehole_shank_spacing_m")
+                && msg.contains("borehole_pipe_outer_radius_m"),
+            "heater overlap error must name both fields, got: {msg}"
+        );
+
+        let mut overlapping_cooler = HeatPumpCoolerConfig::default();
+        overlapping_cooler.common.borehole_shank_spacing_m = Some(0.0254);
+        let err = overlapping_cooler
+            .validate()
+            .expect_err("cooler must reject overlapping U-tube shanks");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, hares_types::HaresError::Equipment(_)),
+            "expected HaresError::Equipment, got {err:?}"
+        );
+        assert!(
+            msg.contains("borehole_shank_spacing_m")
+                && msg.contains("borehole_pipe_outer_radius_m"),
+            "cooler overlap error must name both fields, got: {msg}"
+        );
+
+        // Touching U-tube shanks (s == 2 * r_po) remain physically valid.
+        let touching_spacing = 2.0 * BoreholeConfig::default().pipe_outer_radius_m;
+        let mut touching_heater = HeatPumpHeaterConfig::default();
+        touching_heater.common.borehole_shank_spacing_m = Some(touching_spacing);
+        touching_heater
+            .validate()
+            .expect("heater must accept touching U-tube shanks");
+
+        let mut touching_cooler = HeatPumpCoolerConfig::default();
+        touching_cooler.common.borehole_shank_spacing_m = Some(touching_spacing);
+        touching_cooler
+            .validate()
+            .expect("cooler must accept touching U-tube shanks");
 
         let mut shanks_outside_borehole = HeatPumpCoolerConfig::default();
         shanks_outside_borehole.common.borehole_radius_m = Some(0.03);
         shanks_outside_borehole.common.borehole_shank_spacing_m = Some(0.04);
-        assert!(shanks_outside_borehole.validate().is_err());
+        let err = shanks_outside_borehole
+            .validate()
+            .expect_err("U-tube shanks extending outside borehole must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("borehole_shank_spacing_m")
+                && msg.contains("borehole_pipe_outer_radius_m")
+                && msg.contains("borehole_radius_m"),
+            "error must name shank spacing, pipe outer radius, and borehole radius, got: {msg}"
+        );
     }
 
     /// Every scalar borehole parameter must be finite and positive on both
