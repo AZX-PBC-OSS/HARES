@@ -293,6 +293,84 @@ fn catalogue_queryable_before_run() {
     );
 }
 
+/// The observe-only AFN diagnostics carry the production solver's values
+/// through the recording layer, not merely names in the catalogue and schema.
+#[cfg(feature = "observe")]
+#[test]
+fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
+    use arrow::array::{Array, Float64Array};
+
+    let fixture = std::path::Path::new("../../tests/fixtures/parity/cz4a_ashp_hpwh");
+    let mut dwelling = Dwelling::from_hpxml_with_reports(
+        hares_core::HpxmlInputs {
+            hpxml_path: &fixture.join("building.xml"),
+            schedule_path: &fixture.join("schedule.csv"),
+            weather_path: &fixture.join("weather.epw"),
+        },
+        chrono::DateTime::parse_from_rfc3339("2023-12-30T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        chrono::Duration::minutes(15),
+        chrono::Duration::days(4),
+        None,
+        vec![hares_input::ReportSpec {
+            name: "frame".to_string(),
+            selection: hares_input::Selection::Verbosity(6),
+            frequency: hares_input::Frequency::default(),
+            destination: hares_input::Destination::Memory,
+        }],
+        std::path::Path::new("../../python/hares/defaults")
+            .canonicalize()
+            .expect("the repo defaults directory exists"),
+    )
+    .expect("the fixture dwelling builds");
+    dwelling.simulate().expect("the fixture run completes");
+
+    let batches = dwelling.flushed_batches();
+    assert!(!batches.is_empty(), "the run recorded a frame");
+    let column = |name: &str| -> Vec<f64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let values = batch
+                    .column_by_name(name)
+                    .unwrap_or_else(|| panic!("the frame carries '{name}'"))
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("the diagnostic is a Float64 column")
+                    .clone();
+                (0..values.len())
+                    .map(|row| {
+                        assert!(values.is_valid(row), "'{name}' row {row} is null");
+                        values.value(row)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let afn = column("Natural Ventilation AFN Flow (m3/s)");
+    let floor = column("Natural Ventilation Single-Sided Floor (m3/s)");
+    let floor_active = column("Natural Ventilation Floor Active (bool)");
+    let pressure = column("Natural Ventilation Zone Pressure (Pa)");
+    let residual = column("Natural Ventilation Mass Residual (kg/s)");
+    let iterations = column("Natural Ventilation Iterations (count)");
+    assert!(
+        afn.iter().any(|flow| *flow > 0.0),
+        "the winter-wrap fixture must record its active AFN steps"
+    );
+    for step in 0..afn.len() {
+        assert!(floor[step].is_finite() && floor[step] >= 0.0);
+        assert!(floor_active[step] == 0.0 || floor_active[step] == 1.0);
+        assert!(pressure[step].is_finite());
+        assert!(residual[step].is_finite());
+        assert!(iterations[step] >= 0.0);
+        if afn[step] > 0.0 {
+            assert!(iterations[step] > 0.0);
+            let expected = if floor[step] > afn[step] { 1.0 } else { 0.0 };
+            assert_eq!(floor_active[step], expected);
+        }
+    }
+}
+
 /// Every recorded column resolves to a `VariableDef`, and every
 /// non-nullable selected variable is non-null, on the all-classes fixture
 /// after one step. The structural half pins the catalogue against the
