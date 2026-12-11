@@ -654,6 +654,7 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/pv/lut.rs",
     "crates/hares-equipment/src/pv/mod.rs",
     "crates/hares-equipment/src/pv/tests/electrical_pipeline.rs",
+    "crates/hares-equipment/src/pv/tests/harvest.rs",
     "crates/hares-equipment/src/pv/tests/optics_bifacial.rs",
     "crates/hares-equipment/src/scheduled_load.rs",
     "crates/hares-equipment/src/ventilation.rs",

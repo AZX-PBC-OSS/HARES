@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use hares_types::{PortSlots, telemetry_keys as tk};
 
+use super::super::harvest::cell_temperature_noct_wind;
 use super::super::soiling::SoilingConfig;
 use super::super::{
     DEFAULT_NOCT_C, Equipment, EquipmentConfig, GroundViewFactorInputs, PV, PvArraySpec,
     PvBifacialConfig, PvConfig, PvIamConfig, PvShadingConfig, ResolvedBifacial, ResolvedIam,
-    cell_temperature_noct_wind, surface_id_for_orientation,
+    surface_id_for_orientation,
 };
 use super::fixtures::{
     declared_field_count, front_surface_id, initialized_pv, opposite_surface_config, rear_surface,
