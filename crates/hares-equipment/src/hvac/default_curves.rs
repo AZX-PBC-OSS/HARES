@@ -232,15 +232,20 @@ const MSHP_VARIABLE_HEATING_EIR: [f64; 6] = [
 
 /// GSHP single-speed heating capacity curve.
 ///
-/// Biquadratic in entering air dry-bulb temperature (°C, x1) and entering
-/// water temperature (°C, x2).  Coefficients derived from ASHRAE
-/// Handbook of Fundamentals 2021 Ch.34 (Geothermal Energy Systems)
-/// Fig.10 water-to-air heat pump performance data, cross-checked
-/// against ClimateMaster Tranquility 22 (TCH072) manufacturer data
-/// published in EnergyPlus dataset `WaterToAirHeatPumps.idf`.
+/// Representative generic biquadratic in entering air dry-bulb temperature
+/// (°C, x1) and entering water temperature (°C, x2), following the
+/// biquadratic temperature-modifier form used by EnergyPlus
+/// `Coil:Heating:WaterToAirHeatPump:VariableSpeedEquationFit` (EnergyPlus
+/// Engineering Reference, Coils). Simple temperature slopes are paired with
+/// a constant term normalized to `1.000` at the nominal rating point, with
+/// EWT sensitivity checked in sign and magnitude against the `ClimateMaster
+/// TCH072` ground-source curves (`TCH072_GSHP_HTG_CAPFT` / `PWRFT`, which
+/// use `Curve:QuadLinear` in normalized Kelvin) in EnergyPlus dataset
+/// `datasets/WaterToAirHeatPumps.idf`.
 ///
-/// Rated at ISO 13256-1 GLHP conditions: 21.1 °C (70 °F) entering air
-/// dry-bulb, 10 °C (50 °F) entering water.
+/// Normalized at 21.1 °C (70 °F) entering air dry-bulb and 10 °C (50 °F)
+/// entering water (the ISO 13256-1 GWHP heating entering water temperature;
+/// see 2019 ASHRAE Handbook, HVAC Applications, Ch. 35, Table 13).
 ///
 /// Verification at rated: cap_ratio = 1.000.
 ///   - 0 °C EWT, 21.1 °C air: cap_ratio ≈ 0.825 (17.5 % capacity loss)
@@ -250,9 +255,10 @@ const GSHP_HEATING_CAPACITY: [f64; 6] = [0.9016563, -0.003, -0.00003, 0.018, -0.
 /// GSHP single-speed heating EIR curve.
 ///
 /// Biquadratic in entering air dry-bulb temperature (°C, x1) and entering
-/// water temperature (°C, x2).  Same sources as `GSHP_HEATING_CAPACITY`.
+/// water temperature (°C, x2). Same generic biquadratic basis as
+/// `GSHP_HEATING_CAPACITY`.
 ///
-/// Rated at ISO 13256-1 GLHP conditions (21.1 °C air, 10 °C water).
+/// Normalized at 21.1 °C air and 10 °C water (ISO 13256-1 GWHP heating EWT).
 /// EIR increases (efficiency worsens) as entering water temperature drops.
 ///
 /// Verification at rated: eir_ratio = 1.000.
@@ -263,14 +269,14 @@ const GSHP_HEATING_EIR: [f64; 6] = [1.1472279, 0.001, 0.00001, -0.018, 0.00003, 
 /// GSHP single-speed cooling capacity curve.
 ///
 /// Biquadratic in entering air **wet-bulb** temperature (°C, x1) and entering
-/// water temperature (°C, x2).  Fitted for wet-bulb x1 to match the shared
+/// water temperature (°C, x2). Fitted for wet-bulb x1 to match the shared
 /// cooling path in `air_conditioner.rs`, which passes `coil_entering_wb_c` as
 /// x1 for all cooling equipment types (consistent with ASHP cooling curve
-/// convention).  Same source references as heating.
+/// convention). Same generic biquadratic basis as `GSHP_HEATING_CAPACITY`.
 ///
-/// Rated at ISO 13256-1 GLHP conditions: 27 °C (80.6 °F) entering air
-/// dry-bulb, 19.4 °C entering air wet-bulb (~50 % RH), 15 °C (59 °F)
-/// entering water (with 15 % methanol antifreeze).
+/// Normalized at 27 °C (80.6 °F) entering air dry-bulb, 19.4 °C entering air
+/// wet-bulb (~50 % RH), and 15 °C (59 °F) entering water (ISO 13256-1 GWHP
+/// cooling EWT; 2019 ASHRAE Handbook, HVAC Applications, Ch. 35, Table 13).
 ///
 /// Verification at rated: cap_ratio = 1.000.
 ///   - 5 °C EWT, 19.4 °C WB: cap_ratio ≈ 1.222 (22 % capacity gain)
@@ -280,11 +286,11 @@ const GSHP_COOLING_CAPACITY: [f64; 6] = [1.412307, -0.004, -0.00002, -0.021, -0.
 /// GSHP single-speed cooling EIR curve.
 ///
 /// Biquadratic in entering air **wet-bulb** temperature (°C, x1) and entering
-/// water temperature (°C, x2).  Fitted for wet-bulb x1 to match the shared
+/// water temperature (°C, x2). Fitted for wet-bulb x1 to match the shared
 /// cooling path in `air_conditioner.rs` (see `GSHP_COOLING_CAPACITY`).
-/// Same source references as heating.
+/// Same generic biquadratic basis as `GSHP_HEATING_CAPACITY`.
 ///
-/// Rated at ISO 13256-1 GLHP conditions (19.4 °C WB, 15 °C water).
+/// Normalized at 19.4 °C WB air and 15 °C water (ISO 13256-1 GWHP cooling EWT).
 /// EIR increases (efficiency worsens) as entering water temperature rises.
 ///
 /// Verification at rated: eir_ratio = 1.000.

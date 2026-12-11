@@ -55,16 +55,19 @@ const DEFAULT_SHANK_SPACING_M: f64 = 0.062;
 /// Default number of boreholes in the field. Single borehole for residential.
 const DEFAULT_NUMBER_OF_BOREHOLES: u32 = 1;
 
-/// Default soil thermal conductivity [W/(m·K)]. 2.0 W/(m·K) is representative
-/// of moist clay or sandy clay (ASHRAE HoF 2021 Ch.34 Table 1).
+/// Default soil thermal conductivity [W/(m·K)]. 2.0 W/(m·K) is a
+/// representative moist-soil default (2019 ASHRAE Handbook, HVAC
+/// Applications, Ch. 35, Table 2: Thermal Properties of Selected Soils,
+/// Rocks, and Bore Grouts/Fills).
 const DEFAULT_SOIL_CONDUCTIVITY_W_PER_M_K: f64 = 2.0;
 
 /// Default soil thermal diffusivity [m²/day]. Consistent with
 /// [`super::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY`].
 const DEFAULT_BOREHOLE_DIFFUSIVITY_M2_PER_DAY: f64 = DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY;
 
-/// Default grout thermal conductivity [W/(m·K)]. 0.73 W/(m·K) is standard
-/// 20% solids bentonite grout (ASHRAE HoF 2021 Ch.34 Table 3).
+/// Default grout thermal conductivity [W/(m·K)]. 0.73 W/(m·K) is a
+/// representative low-solids bentonite grout value (2019 ASHRAE Handbook,
+/// HVAC Applications, Ch. 35, Table 2).
 const DEFAULT_GROUT_CONDUCTIVITY_W_PER_M_K: f64 = 0.73;
 
 /// Default HDPE pipe outer radius [m]. 0.0133 m ≈ 0.524″ for 3/4″ SDR11
@@ -408,6 +411,31 @@ fn grout_resistance_per_unit_length(config: &BoreholeConfig) -> f64 {
 // Exponential integral E₁(x) — infinite line source kernel
 // ---------------------------------------------------------------------------
 
+/// Series weights `1 / (k · k!)` for the term index `k = 1..=20`, used by
+/// the x ≤ 1 branch of [`exp_int_e1`].
+///
+/// `k · k!` is exactly representable in f64 for `k ≤ 17` (`17 · 17!` ≈
+/// 6.05e15 < 2⁵³), so those entries are the correctly rounded reciprocals;
+/// for `k ≥ 18` the product exceeds 2⁵³, while `x^k ≤ 1` bounds those terms
+/// by `w_k ≤ 1/(18 · 18!) ≈ 8.7e-18 < 1e-16` and the convergence test exits
+/// no later than `k = 18`. Multiplying `(-x)^k` by a pre-rounded reciprocal
+/// `1 / (k · k!)` rather than dividing `(-x)^k / (k · k!)` introduces at
+/// most 1-2 ULP of rounding difference (near machine precision, well within
+/// the `4 * f64::EPSILON` series oracle tolerance).
+const E1_SERIES_WEIGHTS: [f64; 20] = {
+    let mut weights = [0.0_f64; 20];
+    let mut factorial = 1.0_f64;
+    let mut k = 1.0_f64;
+    let mut i = 0;
+    while i < 20 {
+        factorial *= k; // k!
+        weights[i] = 1.0 / (k * factorial); // 1 / (k · k!)
+        k += 1.0;
+        i += 1;
+    }
+    weights
+};
+
 /// Exponential integral E₁(x) = ∫_x^∞ e^{-t} / t dt  for x > 0.
 ///
 /// Computed piecewise: a convergent series for x ≤ 1 and a rational fit
@@ -431,14 +459,19 @@ fn exp_int_e1(x: f64) -> f64 {
         // Series expansion for small x:
         // E₁(x) = -γ - ln(x) - Σ_{k=1}^∞ (-x)^k / (k · k!)
         // Reference: Abramowitz & Stegun 1964, Eq. 5.1.11
+        //
+        // Each term is `(-x)^k · E1_SERIES_WEIGHTS[k-1]` with the weight
+        // 1/(k · k!) tabulated instead of recomputed: this eliminates the
+        // loop-carried factorial recurrence and per-term division inside
+        // the series loop (`libm::log(x)` remains part of the branch cost)
+        // for the O(log N) per-step aggregated-history walk (each block
+        // evaluates E₁ once).
         let mut e1 = -EULER_GAMMA - libm::log(x);
         let mut x_pow = 1.0_f64; // (-x)^k
-        let mut factorial: f64 = 1.0; // k!
 
-        for k in 1..=20 {
+        for &weight in E1_SERIES_WEIGHTS.iter() {
             x_pow *= -x; // (-x)^k = (-x)^{k-1} · (-x)
-            factorial *= k as f64; // k!
-            let a_k = x_pow / (k as f64 * factorial); // (-x)^k / (k · k!)
+            let a_k = x_pow * weight; // (-x)^k / (k · k!)
             e1 -= a_k;
             if a_k.abs() < 1e-16 {
                 break;
@@ -479,15 +512,23 @@ fn exp_int_e1(x: f64) -> f64 {
 /// source in an infinite homogeneous medium (Ingersoll et al. 1954).
 ///
 /// ```text
-/// g_ils(τ) = 0.5 · E₁(1 / (4 · τ · (r_b / H)²))
+/// g_ils(τ, r_b / H) = 0.5 · E₁(x),  x = 9 (r_b / H)² / (4 τ)
 /// ```
 ///
 /// where E₁ is the exponential integral and r_b / H is the dimensionless
-/// borehole radius. In the limit τ → ∞ the ILS grows logarithmically; a
-/// finite line source (FLS) correction bounds this growth to a steady-state
-/// value determined by the borehole aspect ratio. The FLS correction is
-/// omitted here for simplicity and conservatism (the ILS slightly
-/// overestimates long-term temperature change).
+/// borehole radius. Substituting `t = τ · t_s = τ H² / (9α)` into the ILS
+/// argument `x = r_b² / (4 α t)` yields `x = 9 (r_b / H)² / (4 τ)`.
+///
+/// The pure ILS response is evaluated for all positive τ with no regime
+/// handoff branch. Eskilson's radial validity condition `t > 5 r_b² / α`
+/// (equivalently `τ > 45 (r_b / H)²`) marks where the line-source
+/// idealization applies; at earlier times grout and fluid capacitance
+/// dominate and ILS overestimates the response. Pure ILS also neglects
+/// finite-length and ground-surface effects: it grows logarithmically
+/// without bound and increasingly overestimates the temperature change
+/// relative to finite line source (FLS) solutions at multi-decade times
+/// (τ ≥ 1), while staying within about 2% of FLS over 1-year residential
+/// horizons.
 ///
 /// Eskilson (1987) defines the characteristic time as:
 /// ```text
@@ -498,8 +539,9 @@ fn g_function(tau: f64, rb_over_h: f64) -> f64 {
     if tau <= 0.0 {
         return 0.0;
     }
-    // ILS g-function argument: x = rb² / (4αt) = (rb/H)² / (4τ)
-    let x = rb_over_h.powi(2) / (4.0 * tau.max(f64::MIN_POSITIVE));
+    // ILS g-function argument: with t = τ t_s = τ H² / (9α),
+    // x = rb² / (4αt) = (9/4) (rb/H)² / τ
+    let x = (9.0 / 4.0) * rb_over_h.powi(2) / tau.max(f64::MIN_POSITIVE);
     if x > 700.0 {
         // e^{-x} → 0, E₁ is negligible
         return 0.0;
@@ -724,8 +766,8 @@ mod tests {
 
     /// Tolerance for the x > 1 branch: the A&S Eq. 5.1.56 fitted error bound
     /// scaled by e^{-x}/x, plus the declared representation and rounding slack.
-    fn e1_oracle_tolerance(x: f64, actual: f64, reference: f64) -> f64 {
-        2e-8 * libm::exp(-x) / x + 64.0 * f64::EPSILON * actual.abs().max(reference.abs())
+    fn e1_oracle_tolerance(x: f64, reference: f64) -> f64 {
+        2e-8 * libm::exp(-x) / x + 64.0 * f64::EPSILON * reference.abs()
     }
 
     /// E₁ matches a 50-digit reference oracle at small-x series points.
@@ -748,7 +790,7 @@ mod tests {
         for &(x, reference) in E1_REFERENCE_POINTS.iter().filter(|&&(x, _)| x > 1.0) {
             let val = exp_int_e1(x);
             assert!(
-                (val - reference).abs() <= e1_oracle_tolerance(x, val, reference),
+                (val - reference).abs() <= e1_oracle_tolerance(x, reference),
                 "E₁({x}) = {val}, reference {reference}"
             );
         }
@@ -824,14 +866,55 @@ mod tests {
         assert_eq!(g_function(-1.0, 0.001), 0.0);
     }
 
-    /// g-function should be positive and increasing for small τ.
+    /// g-function should be positive and strictly increasing for small τ.
     #[test]
     fn g_function_increasing_with_tau() {
         let g1 = g_function(0.01, 0.001);
         let g2 = g_function(0.1, 0.001);
         let g3 = g_function(1.0, 0.001);
-        assert!(g1 <= g2, "g(0.01) ≤ g(0.1)");
-        assert!(g2 <= g3, "g(0.1) ≤ g(1.0)");
+        assert!(g1 > 0.0, "g(0.01) > 0");
+        assert!(g1 < g2, "g(0.01) < g(0.1)");
+        assert!(g2 < g3, "g(0.1) < g(1.0)");
+    }
+
+    /// `g_function(tau, r_b / H)` matches the infinite line source solution
+    /// `0.5 * E_1(9 * (r_b / H)^2 / (4 * tau))` across three aspect ratios and
+    /// eight decades of Eskilson dimensionless time (tau from 1e-6 to 1e2)
+    /// `tau = 9 * alpha * t / H^2`. Reference values computed independently
+    /// with mpmath at 80 decimal digits.
+    #[test]
+    fn g_function_matches_infinite_line_source_time_conversion() {
+        const CASES: &[(f64, f64, f64)] = &[
+            (0.0005, 1e-6, 0.245_239_384_466_532_4),
+            (0.0005, 1e-4, 2.304_467_882_855_573),
+            (0.0005, 1e-2, 4.604_272_550_593_603),
+            (0.0005, 1.0, 6.906_829_800_233_112),
+            (0.0005, 100.0, 9.209_414_614_789_697),
+            (0.00075, 1e-6, 0.071_440_932_568_966_99),
+            (0.00075, 1e-4, 1.902_502_383_484_038),
+            (0.00075, 1e-2, 4.198_842_597_128_739),
+            (0.00075, 1.0, 6.501_365_043_687_287),
+            (0.00075, 100.0, 8.803_949_510_197_158),
+            (0.001, 1e-6, 0.017_381_036_559_722_3),
+            (0.001, 1e-4, 1.619_699_186_261_316),
+            (0.001, 1e-2, 3.911_209_739_101_352),
+            (0.001, 1.0, 6.213_683_463_422_573),
+            (0.001, 100.0, 8.516_267_442_667_252),
+        ];
+
+        for &(r, tau, expected) in CASES {
+            let x = (9.0 / 4.0) * r.powi(2) / tau;
+            let actual = g_function(tau, r);
+            let tol = if x <= 1.0 {
+                4.0 * f64::EPSILON * expected.abs()
+            } else {
+                0.5 * e1_oracle_tolerance(x, 2.0 * expected)
+            };
+            assert!(
+                (actual - expected).abs() <= tol,
+                "g_function(tau={tau}, r={r}) [x={x}]: actual={actual}, expected={expected}, tol={tol}"
+            );
+        }
     }
 
     // --- borehole resistance ---
@@ -1469,6 +1552,71 @@ mod tests {
             before_latest
         );
         assert_eq!(aggregated_wall_perturbation(&model), before_perturbation);
+    }
+
+    /// Single-step wall perturbation and entering water temperature match the
+    /// analytical infinite line source solution of Ingersoll et al. (1954) and
+    /// Carslaw & Jaeger (1959):
+    /// `dt_wall(t) = (q' / (2 * pi * k_s)) * 0.5 * E_1(r_b^2 / (4 * alpha * t))`.
+    /// Drives `BoreholeGFunctionModel::new`, `record_heat_rate`, and
+    /// `compute_entering_water_temp` end to end so the `t_s = H^2 / (9 * alpha)`
+    /// to `g_function` coupling is pinned directly against dimensional physics.
+    /// Reference `dt_ref` values computed independently with mpmath at 80 digits.
+    #[test]
+    fn single_step_wall_perturbation_matches_ingersoll_ils_solution() {
+        let h_m = 100.0;
+        let r_b_m = 0.075;
+        let alpha_m2_per_s = 1.0e-6;
+        let k_s = 2.0;
+        let q_w = 5_000.0;
+        let q_prime = q_w / h_m;
+        let t_far_c = 10.0;
+
+        let cfg = BoreholeConfig {
+            borehole_depth_m: h_m,
+            borehole_radius_m: r_b_m,
+            number_of_boreholes: 1,
+            soil_conductivity_w_per_m_k: k_s,
+            soil_diffusivity_m2_per_day: alpha_m2_per_s * SECONDS_PER_DAY,
+            ..BoreholeConfig::default()
+        };
+        let r_b_avg = borehole_resistance_first_order_multipole(&cfg);
+        let env = make_test_env(t_far_c, 0.0, 35.0, 182.0);
+        let scale = q_prime / (2.0 * PI * k_s);
+
+        const CASES: &[(f64, f64)] = &[
+            (300.0, 0.003_301_715_777_538_815),
+            (3_600.0, 1.429_117_550_699_788),
+            (86_400.0, 7.076_537_025_267_911),
+            (365.0 * 86_400.0, 18.781_849_705_535_85),
+        ];
+
+        for &(elapsed_s, dt_ref) in CASES {
+            let model = BoreholeGFunctionModel::new(cfg.clone());
+            model.record_heat_rate(q_w, elapsed_s);
+
+            let x = r_b_m.powi(2) / (4.0 * alpha_m2_per_s * elapsed_s);
+            let actual_wall = aggregated_wall_perturbation(&model);
+            let tol_wall = if x <= 1.0 {
+                8.0 * f64::EPSILON * dt_ref.abs()
+            } else {
+                0.5 * scale * e1_oracle_tolerance(x, 2.0 * dt_ref / scale)
+            };
+            assert!(
+                (actual_wall - dt_ref).abs() <= tol_wall,
+                "wall perturbation at t={elapsed_s} s [x={x}]: actual={actual_wall}, \
+                 expected={dt_ref}, tol={tol_wall}"
+            );
+
+            let actual_ewt = model.compute_entering_water_temp(&env);
+            let expected_ewt = t_far_c + q_prime * r_b_avg + dt_ref;
+            let tol_ewt = tol_wall + 8.0 * f64::EPSILON * expected_ewt.abs();
+            assert!(
+                (actual_ewt - expected_ewt).abs() <= tol_ewt,
+                "entering water temp at t={elapsed_s} s [x={x}]: actual={actual_ewt}, \
+                 expected={expected_ewt}, tol={tol_ewt}"
+            );
+        }
     }
 
     // --- helpers ---

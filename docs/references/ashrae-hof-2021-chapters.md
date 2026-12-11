@@ -1,8 +1,10 @@
 # ASHRAE Handbook of Fundamentals 2021 — Chapter Index
 
-The 2021 edition is the sole authoritative HOF edition for HARES psychrometric
-constants, molecular weights, film coefficient tables, and all other
-authoritative chapter citations.
+The 2021 Fundamentals edition is the sole authoritative HoF edition for HARES
+psychrometric constants, molecular weights, film coefficient tables, and other
+Fundamentals chapter citations. Content that lives in other ASHRAE Handbook
+volumes (such as HVAC Applications) is cited from that volume's own edition
+and chapter, not from Fundamentals.
 
 Source: <https://www.ashrae.org/technical-resources/ashrae-handbook/table-of-contents-2021-ashrae-handbook-fundamentals>
 
@@ -23,7 +25,7 @@ Source: <https://www.ashrae.org/technical-resources/ashrae-handbook/table-of-con
 | 26 | Heat, Air, and Moisture Control in Building Assemblies — Material Properties |
 | 27 | Heat, Air, and Moisture Control in Building Assemblies — Examples |
 | 33 | Physical Properties of Materials |
-| 34 | Geothermal Energy |
+| 34 | Energy Resources |
 | 51 | Heat Exchangers and Water Heating |
 
 ## Topic → Correct Chapter (for Citation Verification)
@@ -43,7 +45,7 @@ Source: <https://www.ashrae.org/technical-resources/ashrae-handbook/table-of-con
 | HAM material properties | 26 | — |
 | HAM examples, zone method, framing factor | 27 | — |
 | Material physical properties, concrete, gypsum | 33 | — |
-| Geothermal, borehole, ground-source | 34 | — |
+| Geothermal, borehole, ground-source | 2019 HVAC Applications, Ch. 35, Table 2 | 2021 Fundamentals Ch. 34 |
 | Water heating, WH tank, gas WH | 51 | — |
 
 ## Corrected citations
@@ -61,3 +63,10 @@ Source: <https://www.ashrae.org/technical-resources/ashrae-handbook/table-of-con
 3. **Coil bypass factor → ASHRAE 2017 Ch. 18 Eq. 63**: The specific equation
    number could not be verified against the 2017 edition. The citation has been
    updated to a descriptive reference.
+
+4. **Geothermal borehole properties → 2019 HVAC Applications Ch. 35, Table 2**:
+   2021 Fundamentals Ch. 34 is "Energy Resources", not geothermal energy.
+   Borehole soil and grout thermal properties are cited to the 2019 ASHRAE
+   Handbook, HVAC Applications, Chapter 35, Table 2 ("Thermal Properties of
+   Selected Soils, Rocks, and Bore Grouts/Fills")
+   (see `crates/hares-physics/src/borehole.rs`).
