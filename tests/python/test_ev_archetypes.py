@@ -126,19 +126,20 @@ class TestAddEvWithDriver:
             seed=42,
         )
 
-        # Put the real equipment into a low-SOC, disconnected state, then
-        # reconnect it before the driver decision whose estimate we read.
+        # Put the real equipment into a low-SOC, cold, HomePluggedIn state so
+        # the driver observes the committed connection and pack temperature on
+        # the measurement step.
         vehicle = EV.chevy_bolt_ev()
         assert vehicle.capacity_j is not None
         capacity_j = vehicle.capacity_j
         ev_name = vehicle.name
         dw.apply_control(ev_name, ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
-        for _ in range(60):
-            dw.apply_control(
-                ev_name,
-                ControlSignal.ev_drive(energy_j=0.6 * capacity_j / 60.0),
-            )
-            dw.step()
+        dw.apply_control(ev_name, ControlSignal.ev_drive(energy_j=0.1 * capacity_j))
+        dw.step()
+
+        dw.apply_control(ev_name, ControlSignal.ev_plug_in(EvConnectionState.HomePluggedIn))
+        dw.step()
+
         equipment = next(eq for eq in dw.equipment() if eq.name == ev_name)
         pack_temp_c = equipment.telemetry()["battery_temp_c"]
         assert equipment.telemetry()["charge_derate"] == 0.0
@@ -147,7 +148,6 @@ class TestAddEvWithDriver:
         ambient_c = dw.telemetry().zone()["outdoor_temp_c"]
         assert 0.0 <= soc_before < 0.9
 
-        dw.apply_control(ev_name, ControlSignal.ev_plug_in(EvConnectionState.HomePluggedIn))
         dw.step()
         needed = dw.telemetry().actors()[f"EvDriver:{ev_name}"]["needed_charge_hours"]
 
