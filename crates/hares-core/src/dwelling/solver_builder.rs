@@ -31,6 +31,7 @@ use super::conversions::{
     shielding_to_class, site_type_to_terrain,
 };
 use super::envelope_lut::convert_building_boundaries;
+use crate::resolved::{AssembledOpening, SideRatioSource, WindowHeightSource};
 
 // ── Intermediate representation ─────────────────────────────────────────────
 
@@ -722,7 +723,8 @@ const RIM_JOIST_PER_STOREY_M: f64 = 0.1524;
 /// `z_fnd + k (H_c + H_rim) + (H_c - H_w) / 2`. The pressure-coefficient side
 /// ratio is the gross facade area over the orthogonal wall area (the width
 /// ratio, since every conditioned exterior wall spans one storey height),
-/// falling back to `1.0` when no orthogonal wall is available. A window whose
+/// falling back to `1.0` when facade or orthogonal wall geometry is unavailable.
+/// A window whose
 /// facade azimuth is unknown is skipped; standard resolved defaults (the 4 ft
 /// aperture, side ratio 1, a centred sill) log at `debug` and raise no warning,
 /// so the fleet's `HomeStatus::Degraded` check never fires on an ordinary
@@ -730,7 +732,7 @@ const RIM_JOIST_PER_STOREY_M: f64 = 0.1524;
 fn build_natural_ventilation_openings(
     building: &Building,
     ceiling_height_m: f64,
-) -> Result<Vec<OpeningSpec>> {
+) -> Result<Vec<AssembledOpening>> {
     let floors = building.floors_above_grade;
     if !(floors.is_finite() && floors > 0.0) {
         return Err(HaresError::Dwelling(format!(
@@ -788,6 +790,11 @@ fn build_natural_ventilation_openings(
         if !(openable_area_m2.is_finite() && openable_area_m2 > 0.0) {
             continue;
         }
+        let height_source = if window.height_m.is_some() {
+            WindowHeightSource::Overhang
+        } else {
+            WindowHeightSource::Default
+        };
         let height_m = window
             .height_m
             .unwrap_or(NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M)
@@ -795,22 +802,26 @@ fn build_natural_ventilation_openings(
         if !(height_m.is_finite() && height_m > 0.0) {
             continue;
         }
-        let side_ratio = facade_side_ratio(azimuth_deg, &walls);
+        let (side_ratio, side_ratio_source) = facade_side_ratio(azimuth_deg, &walls);
         let centered_sill_m = (ceiling_height_m - height_m) / 2.0;
         for band in 0..n_bands {
             let weight = (floors - band as f64).min(1.0) / floors;
             if weight <= 0.0 {
                 continue;
             }
-            openings.push(OpeningSpec {
-                azimuth_deg,
-                openable_area_m2: openable_area_m2 * weight,
-                height_m,
-                z_bot_m: z_fnd
-                    + band as f64 * (ceiling_height_m + RIM_JOIST_PER_STOREY_M)
-                    + centered_sill_m,
-                side_ratio,
-                discharge_coefficient: DEFAULT_DISCHARGE_COEFFICIENT,
+            openings.push(AssembledOpening {
+                spec: OpeningSpec {
+                    azimuth_deg,
+                    openable_area_m2: openable_area_m2 * weight,
+                    height_m,
+                    z_bot_m: z_fnd
+                        + band as f64 * (ceiling_height_m + RIM_JOIST_PER_STOREY_M)
+                        + centered_sill_m,
+                    side_ratio,
+                    discharge_coefficient: DEFAULT_DISCHARGE_COEFFICIENT,
+                },
+                height_source,
+                side_ratio_source,
             });
         }
     }
@@ -833,7 +844,7 @@ fn build_natural_ventilation_openings(
 /// ratio; summing a facade's wall segments recovers the full projected width,
 /// and a rectangle's two orthogonal sides have equal width. Falls back to
 /// `1.0` when either side is unavailable.
-fn facade_side_ratio(facade_azimuth_deg: f64, walls: &[(f64, f64)]) -> f64 {
+fn facade_side_ratio(facade_azimuth_deg: f64, walls: &[(f64, f64)]) -> (f64, SideRatioSource) {
     const TOL_DEG: f64 = 1.0e-6;
     let mut facade_area = 0.0;
     let mut orthogonal_90_area = 0.0;
@@ -853,9 +864,9 @@ fn facade_side_ratio(facade_azimuth_deg: f64, walls: &[(f64, f64)]) -> f64 {
     }
     let adjacent_area = orthogonal_90_area.max(orthogonal_270_area);
     if facade_area > 0.0 && adjacent_area > 0.0 {
-        facade_area / adjacent_area
+        (facade_area / adjacent_area, SideRatioSource::GrossWallArea)
     } else {
-        1.0
+        (1.0, SideRatioSource::Fallback)
     }
 }
 
@@ -919,6 +930,10 @@ pub(crate) struct SolverBundle {
     /// at, the shielding every method read), `None` where the declared
     /// input stood.
     pub resolved_infiltration: crate::resolved::ResolvedInfiltration,
+    /// The natural-ventilation read-back: the assembled AFN configuration
+    /// and per-aperture geometry/provenance, `None` on a dwelling with no
+    /// operable windows.
+    pub resolved_natural_ventilation: Option<crate::resolved::ResolvedNaturalVentilation>,
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
     pub envelope_diagnostics: EnvelopeDiagnostics,
 }
@@ -1558,6 +1573,11 @@ pub(crate) fn build_default_solvers(
     // conditioned zone's AIM-2 path runs: the height and flue the model
     // actually ran at, and the shielding it read.
     let mut aim2_record: Option<crate::resolved::Aim2Defaults> = None;
+    // The natural-ventilation read-back, built from the assembled AFN
+    // configuration and the geometry provenance recorded above. `None` on a
+    // dwelling with no operable windows.
+    let mut resolved_natural_ventilation: Option<crate::resolved::ResolvedNaturalVentilation> =
+        None;
 
     // --- Per-zone infiltration (Walker-Wilson 1998 / ASHRAE HOF Ch. 16) ---
     // Each zone gets a physics-appropriate infiltration method.
@@ -1896,17 +1916,21 @@ pub(crate) fn build_default_solvers(
     // `area * fraction_operable * 0.5 * 0.2`.
     {
         let ceiling_height_m = building_ceiling_height_m(building)?;
-        let openings = build_natural_ventilation_openings(building, ceiling_height_m)?;
-        if !openings.is_empty() {
-            thermal_cfg.natural_ventilation = Some(NaturalVentilationConfig {
-                openings,
+        let assembled = build_natural_ventilation_openings(building, ceiling_height_m)?;
+        if !assembled.is_empty() {
+            let config = NaturalVentilationConfig {
+                openings: assembled.iter().map(|opening| opening.spec).collect(),
                 terrain,
                 open_fraction: NaturalVentilationConfig::DEFAULT_OPEN_FRACTION,
                 t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
                 max_outdoor_humidity_ratio:
                     NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
                 max_ach: NaturalVentilationConfig::DEFAULT_MAX_ACH,
-            });
+            };
+            resolved_natural_ventilation = Some(crate::resolved::resolved_natural_ventilation(
+                &config, &assembled,
+            ));
+            thermal_cfg.natural_ventilation = Some(config);
         }
     }
 
@@ -1961,6 +1985,7 @@ pub(crate) fn build_default_solvers(
         zone_capacitances_j_k: zone_caps,
         resolved_envelope,
         resolved_infiltration,
+        resolved_natural_ventilation,
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
         envelope_diagnostics,
     })
@@ -2205,6 +2230,7 @@ mod tests {
         garage_infiltration_method, include_interior_lwr, interior_solar_absorptance, needs_wsf,
         skin_rad_coupling, unit_exterior_ach50,
     };
+    use crate::resolved::SideRatioSource;
     use hares_envelope::INTERIOR_SOLAR_ABSORPTANCE_DEFAULT;
     use hares_envelope::InfiltrationMethod;
     use hares_input::hpxml::{Boundary, BoundaryType, Window, Zone, ZoneType};
@@ -2887,10 +2913,25 @@ mod tests {
     fn facade_side_ratio_divides_gross_facade_area_by_orthogonal_area() {
         // Gross areas: north/south 16 m2, east/west 4 m2.
         let walls = [(0.0, 16.0), (90.0, 4.0), (180.0, 16.0), (270.0, 4.0)];
-        assert!((facade_side_ratio(0.0, &walls) - 4.0).abs() < 1e-12);
-        assert!((facade_side_ratio(90.0, &walls) - 0.25).abs() < 1e-12);
-        assert!((facade_side_ratio(180.0, &walls) - 4.0).abs() < 1e-12);
-        assert!((facade_side_ratio(270.0, &walls) - 0.25).abs() < 1e-12);
+        let (ratio, source) = facade_side_ratio(0.0, &walls);
+        assert!((ratio - 4.0).abs() < 1e-12);
+        assert_eq!(source, SideRatioSource::GrossWallArea);
+        let (ratio, _) = facade_side_ratio(90.0, &walls);
+        assert!((ratio - 0.25).abs() < 1e-12);
+        let (ratio, _) = facade_side_ratio(180.0, &walls);
+        assert!((ratio - 4.0).abs() < 1e-12);
+        let (ratio, _) = facade_side_ratio(270.0, &walls);
+        assert!((ratio - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn facade_side_ratio_marks_a_computed_neutral_ratio_as_gross_wall_area() {
+        let walls = [(0.0, 16.0), (90.0, 16.0), (180.0, 16.0), (270.0, 16.0)];
+
+        let (ratio, source) = facade_side_ratio(0.0, &walls);
+
+        assert_eq!(ratio, 1.0);
+        assert_eq!(source, SideRatioSource::GrossWallArea);
     }
 
     #[test]
@@ -2905,7 +2946,9 @@ mod tests {
             (180.0, 16.0),
             (270.0, 4.0),
         ];
-        assert!((facade_side_ratio(0.0, &walls) - 4.0).abs() < 1e-12);
+        let (ratio, source) = facade_side_ratio(0.0, &walls);
+        assert!((ratio - 4.0).abs() < 1e-12);
+        assert_eq!(source, SideRatioSource::GrossWallArea);
     }
 
     #[test]
@@ -2913,9 +2956,11 @@ mod tests {
         // A facade whose azimuth matches no wall, and one with no orthogonal
         // neighbour, both fall back to S = 1.
         let walls = [(0.0, 16.0), (45.0, 9.0)];
-        assert!((facade_side_ratio(123.0, &walls) - 1.0).abs() < 1e-12);
-        assert!((facade_side_ratio(45.0, &walls) - 1.0).abs() < 1e-12);
-        assert!((facade_side_ratio(0.0, &walls) - 1.0).abs() < 1e-12);
+        for azimuth in [123.0, 45.0, 0.0] {
+            let (ratio, source) = facade_side_ratio(azimuth, &walls);
+            assert!((ratio - 1.0).abs() < 1e-12);
+            assert_eq!(source, SideRatioSource::Fallback);
+        }
     }
 
     fn space_zone(

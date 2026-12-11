@@ -1565,7 +1565,8 @@ impl PyDwelling {
     /// overrides and before warm-up. A dict of SI floats and strings: per
     /// equipment its resolved parameters and the active setpoint sources
     /// (their provenance labels), the boundaries' effective R, C and
-    /// layers, the resolved windows, the infiltration inputs, the site,
+    /// layers, the resolved windows, the infiltration inputs, the resolved AFN
+    /// natural-ventilation openings and their geometry provenance, the site,
     /// the clock and the assembly's construction-time warnings (one
     /// `"{source}: {message}"` string each, as `take_warnings()` returns
     /// them).
@@ -3139,6 +3140,16 @@ fn shielding_label(shielding: hares_physics::infiltration::ShieldingClass) -> St
     }
 }
 
+/// The terrain class's provenance label the natural-ventilation read-back
+/// records.
+fn terrain_label(terrain: hares_physics::infiltration::TerrainClass) -> &'static str {
+    match terrain {
+        hares_physics::infiltration::TerrainClass::Rural => "rural",
+        hares_physics::infiltration::TerrainClass::Suburban => "suburban",
+        hares_physics::infiltration::TerrainClass::Urban => "urban",
+    }
+}
+
 /// The boundary kind's spelling in the read-back dict: the plan's kind
 /// names, lowercased, the parser's `Other` kind carrying its own text.
 fn boundary_kind_label(kind: &hares_input::hpxml::BoundaryType) -> String {
@@ -3329,6 +3340,39 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
         model.infiltration.shielding.map(shielding_label),
     )?;
     dict.set_item("infiltration", infiltration)?;
+
+    // The resolved AFN natural-ventilation read-back: the scalar configuration
+    // the physics received and, per aperture, its geometry and provenance.
+    // `None` on a dwelling with no operable windows.
+    match &model.natural_ventilation {
+        Some(natural_ventilation) => {
+            let block = PyDict::new(py);
+            block.set_item("terrain", terrain_label(natural_ventilation.terrain))?;
+            block.set_item("open_fraction", natural_ventilation.open_fraction)?;
+            block.set_item("t_base_c", natural_ventilation.t_base_c)?;
+            block.set_item(
+                "max_outdoor_humidity_ratio",
+                natural_ventilation.max_outdoor_humidity_ratio,
+            )?;
+            block.set_item("max_ach", natural_ventilation.max_ach)?;
+            let openings = PyList::empty(py);
+            for opening in &natural_ventilation.openings {
+                let entry = PyDict::new(py);
+                entry.set_item("azimuth_deg", opening.azimuth_deg)?;
+                entry.set_item("openable_area_m2", opening.openable_area_m2)?;
+                entry.set_item("height_m", opening.height_m)?;
+                entry.set_item("height_source", opening.height_source.label())?;
+                entry.set_item("z_bot_m", opening.z_bot_m)?;
+                entry.set_item("side_ratio", opening.side_ratio)?;
+                entry.set_item("side_ratio_source", opening.side_ratio_source.label())?;
+                entry.set_item("discharge_coefficient", opening.discharge_coefficient)?;
+                openings.append(entry)?;
+            }
+            block.set_item("openings", openings)?;
+            dict.set_item("natural_ventilation", block)?;
+        }
+        None => dict.set_item("natural_ventilation", py.None())?,
+    }
 
     let site = PyDict::new(py);
     site.set_item("latitude_deg", model.site.latitude_deg)?;

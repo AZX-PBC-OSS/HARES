@@ -166,6 +166,46 @@ class ResolvedLutDict(TypedDict):
     ]
     filter_outcomes: list[LutFilterOutcomeDict]
 
+class ResolvedOpeningDict(TypedDict):
+    """One resolved AFN aperture in the natural-ventilation read-back.
+
+    ``openable_area_m2`` is the sash area before the runtime open fraction,
+    ``z_bot_m`` the sill elevation above the zone reference, and
+    ``side_ratio`` the facade width over adjacent wall width the pressure
+    coefficient reads. ``height_source`` is ``"overhang"`` when the window's
+    parsed overhang geometry set the height and ``"default"`` when the
+    OpenStudio-HPXML 4 ft default stood in; ``side_ratio_source`` is
+    ``"gross_wall_area"`` when the gross exterior wall-area ratio set it and
+    ``"fallback"`` when facade or orthogonal wall geometry was unavailable.
+    """
+
+    azimuth_deg: float
+    openable_area_m2: float
+    height_m: float
+    height_source: Literal["overhang", "default"]
+    z_bot_m: float
+    side_ratio: float
+    side_ratio_source: Literal["gross_wall_area", "fallback"]
+    discharge_coefficient: float
+
+class ResolvedNaturalVentilationDict(TypedDict):
+    """The resolved AFN natural-ventilation configuration and apertures.
+
+    Read from ``Dwelling.resolved_model()`` under the ``"natural_ventilation"``
+    key, or ``None`` when the dwelling has no operable windows. ``terrain`` is
+    the terrain class driving the local wind profile, and the scalar fields are
+    the runtime configuration the natural-ventilation model applies (all SI
+    units: areas in m^2, temperatures in C, humidity ratios in kg/kg,
+    ``max_ach`` in 1/h).
+    """
+
+    terrain: Literal["rural", "suburban", "urban"]
+    open_fraction: float
+    t_base_c: float
+    max_outdoor_humidity_ratio: float
+    max_ach: float
+    openings: list[ResolvedOpeningDict]
+
 class ArrowStreamExportable(Protocol):
     """Any object exporting its data as an Arrow stream.
 

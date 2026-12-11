@@ -209,7 +209,7 @@ pub struct MechanicalVentilationParams {
 /// - ASHRAE Handbook of Fundamentals, Chapter 24.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NaturalVentilationConfig {
-    /// The operable apertures, one per facade and storey band.
+    /// The operable apertures, one per operable window and storey band.
     pub openings: Vec<OpeningSpec>,
     /// Terrain class driving the local wind profile.
     pub terrain: TerrainClass,
