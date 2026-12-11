@@ -249,6 +249,8 @@ jobs:
             feature-flags: "-F dst"
           - features: profiling
             feature-flags: "-F profiling"
+          - features: observe
+            feature-flags: "-F observe"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Init OCHRE submodule

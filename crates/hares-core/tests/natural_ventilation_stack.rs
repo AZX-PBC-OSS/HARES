@@ -99,20 +99,20 @@ fn cz4a_open_area_matches_the_openstudio_hpxml_fraction() {
         nv.open_fraction
     );
 
-    // The south wall's 48 ft^2 window.
+    // The north wall's 48 ft^2 window.
     let window_area_m2 = 48.0 * 0.092_903_04;
-    let south = nv
+    let north = nv
         .openings
         .iter()
         .find(|opening| opening.azimuth_deg == 0.0)
-        .expect("the south window produced an aperture");
+        .expect("the north window produced an aperture");
     let expected_openable = window_area_m2 * 0.67 * 0.5;
     assert!(
-        approx_eq(south.openable_area_m2, expected_openable, 1e-12),
+        approx_eq(north.openable_area_m2, expected_openable, 1e-12),
         "openable area {} must equal window_area * 0.67 * 0.5 = {expected_openable}",
-        south.openable_area_m2
+        north.openable_area_m2
     );
-    let open_area = south.openable_area_m2 * nv.open_fraction;
+    let open_area = north.openable_area_m2 * nv.open_fraction;
     let expected_open_area = window_area_m2 * 0.67 * 0.5 * 0.2;
     assert!(
         approx_eq(open_area, expected_open_area, 1e-12),
@@ -121,7 +121,7 @@ fn cz4a_open_area_matches_the_openstudio_hpxml_fraction() {
 }
 
 /// The facade side ratio is the gross exterior conditioned wall area over the
-/// wider orthogonal side's area. On `cz4a` the south wall carries a 20 ft^2
+/// wider orthogonal side's area. On `cz4a` the north wall carries a 20 ft^2
 /// door on top of its windows, so its net area (252 ft^2) is smaller than its
 /// gross (320 ft^2): the gross ratio `320/240 = 4/3` differs from the net
 /// ratio `252/204 = 1.2353` the pre-fix code would have used.
@@ -251,26 +251,26 @@ fn fractional_storeys_preserve_area_and_weight_the_partial_band() {
     );
     let nv = natural_ventilation(&fractional);
 
-    let mut south: Vec<_> = nv
+    let mut north: Vec<_> = nv
         .openings
         .iter()
         .filter(|opening| opening.azimuth_deg == 0.0)
         .collect();
-    south.sort_by(|a, b| a.z_bot_m.total_cmp(&b.z_bot_m));
-    assert_eq!(south.len(), 2, "1.5 storeys produce two bands");
+    north.sort_by(|a, b| a.z_bot_m.total_cmp(&b.z_bot_m));
+    assert_eq!(north.len(), 2, "1.5 storeys produce two bands");
     let full_openable = 48.0 * 0.092_903_04 * 0.67 * 0.5;
     assert!(approx_eq(
-        south[0].openable_area_m2,
+        north[0].openable_area_m2,
         full_openable * (2.0 / 3.0),
         1e-12
     ));
     assert!(approx_eq(
-        south[1].openable_area_m2,
+        north[1].openable_area_m2,
         full_openable * (1.0 / 3.0),
         1e-12
     ));
     assert!(approx_eq(
-        south.iter().map(|opening| opening.openable_area_m2).sum(),
+        north.iter().map(|opening| opening.openable_area_m2).sum(),
         full_openable,
         1e-12
     ));
