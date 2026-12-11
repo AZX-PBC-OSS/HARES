@@ -140,6 +140,8 @@ pub struct IdealHvac {
     /// is exactly 1 at every voltage). Wired uniformly with the rest of the
     /// fleet so the cross-equipment consistency check stays uniform.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     telemetry_caches: IdealHvacTelemetryCaches,
 }
 
@@ -245,6 +247,7 @@ impl IdealHvac {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             telemetry_caches: IdealHvacTelemetryCaches::default(),
         }
     }
@@ -633,6 +636,7 @@ impl Equipment for IdealHvac {
             }
         }
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.telemetry = ideal_hvac_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
@@ -929,7 +933,9 @@ impl Equipment for IdealHvac {
         // (port/CoreOutput/telemetry) stays uniform across the fleet.
         let bus_voltage_pu = env.grid.bus_voltage_pu();
         let fan_w = fan_power_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let reactive_power_var = self.zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
         if fan_power_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (fan_w),

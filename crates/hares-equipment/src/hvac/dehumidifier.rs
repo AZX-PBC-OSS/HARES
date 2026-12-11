@@ -197,6 +197,8 @@ pub struct Dehumidifier {
     /// deep-sag form (as fitted: the recorded Hajagos & Danai row); Q comes
     /// from `ZipLoad::reactive_var`.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal electric draw of the most recent step (W, the
     /// on-cycle share at the reference voltage plus the off-cycle parasitic
     /// share): the premise aggregate's weight for this unit, which
@@ -267,6 +269,7 @@ impl Dehumidifier {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
             telemetry_caches: DehumidifierTelemetryCaches::default(),
         }
@@ -679,6 +682,7 @@ impl Equipment for Dehumidifier {
         self.mode_override = None;
         self.accumulated_water_removal_l = 0.0;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.telemetry = default_telemetry();
         self.core_output = CoreOutput::default();
         self.write_step_telemetry(PerformanceSnapshot {
@@ -867,9 +871,11 @@ impl Equipment for Dehumidifier {
         // never splits the small internal fan from the compressor, so the
         // single-component whole-unit pf is deliberate (unlike ducted HVAC,
         // which computes Q per component — see `hvac::reactive`).
-        let reactive_power_var = self
-            .zip
-            .reactive_var(snapshot.electric_power_w, env.grid.bus_voltage_pu());
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            snapshot.electric_power_w,
+            env.grid.bus_voltage_pu(),
+        );
         if snapshot.electric_power_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: snapshot.electric_power_w,

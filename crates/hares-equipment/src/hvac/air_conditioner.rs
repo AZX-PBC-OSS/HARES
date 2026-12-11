@@ -197,6 +197,10 @@ pub(super) struct CoolingCore {
     /// included. The blower's REAL response never consults this row; it
     /// evaluates the physical `hvac::reactive::FAN_MOTOR_ZIP` row.
     fan_zip: hares_physics::zip::ZipLoad,
+    /// Memos of `zip.pf` and `fan_zip.pf`'s tangents, refreshed when the
+    /// owning rows are (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     telemetry_caches: AcTelemetryCaches,
 }
 
@@ -908,6 +912,8 @@ impl CoolingCore {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             fan_zip: hares_physics::zip::ZipLoad::constant_power(),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             telemetry_caches: AcTelemetryCaches::default(),
         }
     }
@@ -1306,6 +1312,8 @@ impl CoolingCore {
             &self.zip,
             super::reactive::secondary_motor_zip_with_pf(super::reactive::FAN_MOTOR_ZIP, fan_pf),
         );
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.fan_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.fan_zip.pf);
         self.telemetry = default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         // Per-stage SHR telemetry for diagnostic CSV output.
@@ -1858,8 +1866,14 @@ impl CoolingCore {
         // component (see `hvac::reactive`): compressor at the unit ZIP
         // (pf 0.96), blower/condenser fans at pf 0.87. The crankcase
         // heater is resistive (pf 1.0) and contributes Q ≡ 0.
-        let reactive_power_var = self.zip.reactive_var(compressor_w * sf, bus_voltage_pu)
-            + self.fan_zip.reactive_var(fan_w * sf, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, compressor_w * sf, bus_voltage_pu)
+                + self.fan_zip.reactive_var_cached(
+                    &self.fan_zip_pf_cache,
+                    fan_w * sf,
+                    bus_voltage_pu,
+                );
         if electric_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),

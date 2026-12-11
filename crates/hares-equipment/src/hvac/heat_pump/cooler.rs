@@ -364,6 +364,9 @@ pub struct GshpCooler {
     /// row). The compressor/fan/crankcase
     /// response comes from the inner [`AirConditioner`].
     pump_zip: hares_physics::zip::ZipLoad,
+    /// Memo of `pump_zip.pf`'s tangent, refreshed when `pump_zip` is
+    /// (re)assigned.
+    pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (the
     /// inner unit's assembled nominal plus the pump's pre-scaling draw):
     /// the premise aggregate's weight for this unit, which un-scales the
@@ -427,6 +430,7 @@ impl GshpCooler {
             pump_motor_efficiency: 0.40,
             pump_system_head_loss_m: 3.0,
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
+            pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
         }
     }
@@ -614,6 +618,7 @@ impl Equipment for GshpCooler {
                 typed_hp_cfg.common.secondary_pf.and_then(|pf| pf.pump),
             ),
         );
+        self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
         Ok(())
     }
 
@@ -691,9 +696,11 @@ impl Equipment for GshpCooler {
         // The inner AirConditioner already pushed the compressor/fan/crankcase
         // reactive and reported it in its CoreOutput; the pump contribution is
         // added on top so the port and CoreOutput stay consistent.
-        let pump_q = self
-            .pump_zip
-            .reactive_var(pump_w, env.grid.bus_voltage_pu());
+        let pump_q = self.pump_zip.reactive_var_cached(
+            &self.pump_zip_pf_cache,
+            pump_w,
+            env.grid.bus_voltage_pu(),
+        );
         if pump_w > 0.0 || pump_q != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (pump_w),
@@ -823,6 +830,9 @@ pub struct WshpCooler {
     /// compressor/fan/crankcase
     /// reactive comes from the inner [`AirConditioner`].
     pump_zip: hares_physics::zip::ZipLoad,
+    /// Memo of `pump_zip.pf`'s tangent, refreshed when `pump_zip` is
+    /// (re)assigned.
+    pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (the
     /// inner unit's assembled nominal plus the pump's pre-scaling draw):
     /// the premise aggregate's weight for this unit, which un-scales the
@@ -881,6 +891,7 @@ impl WshpCooler {
             pump_motor_efficiency: 0.40,
             pump_system_head_loss_m: 3.0,
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
+            pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
         }
     }
@@ -1057,6 +1068,7 @@ impl Equipment for WshpCooler {
                 typed_hp_cfg.common.secondary_pf.and_then(|pf| pf.pump),
             ),
         );
+        self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
         Ok(())
     }
 
@@ -1115,9 +1127,11 @@ impl Equipment for WshpCooler {
         // Per-component reactive (see `hvac::reactive`): the water-loop pump
         // is a circulation pump motor (pf 0.84), not a cooling compressor.
         // See GshpCooler::step for the full rationale.
-        let pump_q = self
-            .pump_zip
-            .reactive_var(pump_w, env.grid.bus_voltage_pu());
+        let pump_q = self.pump_zip.reactive_var_cached(
+            &self.pump_zip_pf_cache,
+            pump_w,
+            env.grid.bus_voltage_pu(),
+        );
         if pump_w > 0.0 || pump_q != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (pump_w),

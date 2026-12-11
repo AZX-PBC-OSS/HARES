@@ -62,6 +62,10 @@ pub struct ElectricFurnace {
     /// blower's REAL response never consults this row; it evaluates the
     /// physical `hvac::reactive::FAN_MOTOR_ZIP` row.
     fan_zip: hares_physics::zip::ZipLoad,
+    /// Memos of `zip.pf` and `fan_zip.pf`'s tangents, refreshed when the
+    /// owning rows are (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (W, the
     /// element's and blower's pre-scaling sum at the reference voltage):
     /// the premise aggregate's weight for this unit, which un-scales the
@@ -94,6 +98,8 @@ pub struct GasFurnace {
     /// evaluates the row's real polynomial at the bus voltage through the
     /// recorded deep-sag form; Q comes from ZipLoad::reactive_var.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     telemetry_caches: FurnaceTelemetryCaches,
 }
 
@@ -205,6 +211,8 @@ impl ElectricFurnace {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             fan_zip: hares_physics::zip::ZipLoad::constant_power(),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
             telemetry_caches: FurnaceTelemetryCaches::default(),
         }
@@ -255,6 +263,8 @@ impl Equipment for ElectricFurnace {
                 typed.secondary_pf.and_then(|pf| pf.fan),
             ),
         );
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.fan_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.fan_zip.pf);
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         let airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * self.rated_capacity_w;
@@ -363,8 +373,12 @@ impl Equipment for ElectricFurnace {
         // Per-component reactive (see `hvac::reactive`): the resistance
         // element at the unit ZIP (pf 1.0 → Q ≡ 0), the blower fan motor at
         // pf 0.87.
-        let reactive_power_var = self.zip.reactive_var(element_w, bus_voltage_pu)
-            + self.fan_zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, element_w, bus_voltage_pu)
+                + self
+                    .fan_zip
+                    .reactive_var_cached(&self.fan_zip_pf_cache, fan_w, bus_voltage_pu);
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
         let total_sensible_w = gross_capacity_w + fan_heat_w;
@@ -797,6 +811,7 @@ impl GasFurnace {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             telemetry_caches: FurnaceTelemetryCaches::default(),
         }
     }
@@ -834,6 +849,7 @@ impl Equipment for GasFurnace {
         let typed = require_typed_with_source_context::<GasFurnaceConfig>(config, "Gas Furnace")?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         typed.validate()?;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.fuel_efficiency = typed.afue;
@@ -935,7 +951,9 @@ impl Equipment for GasFurnace {
         } else {
             0.0
         };
-        let reactive_power_var = self.zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
         let total_sensible_w = gross_capacity_w + fan_heat_w;

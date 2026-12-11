@@ -17,7 +17,7 @@ use hares_physics::air_properties::dry_air_density_kg_m3;
 use hares_physics::constants::{
     CP_DRY_AIR_J_KG_K, LATENT_HEAT_VAPORISATION_0C_J_KG, SEA_LEVEL_PRESSURE_PA,
 };
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
@@ -342,6 +342,8 @@ pub struct Ventilation {
     /// voltage through the recorded deep-sag form; Q comes from
     /// `ZipLoad::reactive_var`. Ventilation fan pf 0.87.
     zip: ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: PowerFactorCache,
 
     ventilation_type: VentilationType,
     /// The zone the unit exchanges air with; `None` until `init` resolves it.
@@ -450,6 +452,7 @@ impl Ventilation {
             telemetry: default_telemetry(),
             core_output: CoreOutput::default(),
             zip: ResolvedZip::reactive_only(ZipLoad::constant_power()),
+            zip_pf_cache: PowerFactorCache::new(0.0),
             ventilation_type,
             zone_id,
             // Default type is HRV (balanced): pre-init split is 25 W / 25 W.
@@ -518,6 +521,7 @@ impl Ventilation {
         let c = config.require_typed::<VentilationConfig>("Ventilation")?;
         c.validate()?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = PowerFactorCache::new(self.zip.pf);
 
         self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
         self.descriptor.equipment_type = Cow::Borrowed(match self.ventilation_type {
@@ -991,7 +995,9 @@ impl Equipment for Ventilation {
         // physics (the envelope solver's ventilation exchange is unchanged).
         let bus_voltage_pu = env.grid.bus_voltage_pu();
         let fan_w = effective_fan_power_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let reactive_power_var = self.zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
 
         // Write ports
         ports.accumulate(&PortContribution::Electrical {

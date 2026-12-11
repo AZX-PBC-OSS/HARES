@@ -179,6 +179,8 @@ pub struct GasWH {
     /// fan's draw at the bus voltage through the recorded deep-sag form; Q
     /// comes from `ZipLoad::reactive_var`.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     // --- TMV tempered draw ---
     fixture_delivery_temp_c: f64,
     hot_draw_temp_c: Option<f64>,
@@ -303,6 +305,7 @@ impl GasWH {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             fixture_delivery_temp_c: 40.6,
             hot_draw_temp_c: None,
             siting,
@@ -444,6 +447,7 @@ impl GasWH {
             )
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.fixture_delivery_temp_c = c.fixture_delivery_temp_c.unwrap_or(40.6);
         self.hot_draw_temp_c = c.hot_draw_temp_c;
 
@@ -806,7 +810,9 @@ impl Equipment for GasWH {
         };
         // Q from the already-computed (voltage-scaled) fan power; fan
         // motor pf 0.87 by class default.
-        let fan_reactive_var = self.zip.reactive_var(fan_electric_w, bus_voltage_pu);
+        let fan_reactive_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_electric_w, bus_voltage_pu);
         if fan_electric_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: fan_electric_w,

@@ -135,6 +135,10 @@ pub struct ElectricBoiler {
     /// included. The pump's REAL response never consults this row; it
     /// evaluates the physical `hvac::reactive::LOOP_PUMP_ZIP` row.
     pump_zip: hares_physics::zip::ZipLoad,
+    /// Memos of `zip.pf` and `pump_zip.pf`'s tangents, refreshed when the
+    /// owning rows are (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (W, the
     /// element's and pump's pre-scaling sum at the reference voltage):
     /// the premise aggregate's weight for this unit, which un-scales the
@@ -191,6 +195,8 @@ pub struct GasBoiler {
     /// evaluates the row's real polynomial at the bus voltage through the
     /// recorded deep-sag form; Q comes from ZipLoad::reactive_var.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     telemetry_caches: BoilerTelemetryCaches,
 }
 
@@ -305,6 +311,8 @@ impl ElectricBoiler {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
             telemetry_caches: BoilerTelemetryCaches::default(),
         }
@@ -362,6 +370,8 @@ impl Equipment for ElectricBoiler {
                 typed.secondary_pf.and_then(|pf| pf.pump),
             ),
         );
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         self.pump_w = typed.fan_power_w.unwrap_or(0.0);
@@ -543,10 +553,14 @@ impl Equipment for ElectricBoiler {
         // Per-component reactive (see `hvac::reactive`): the resistance
         // element at the unit ZIP (pf 1.0 → Q ≡ 0), the circulation pump
         // motor at pf 0.84.
-        let reactive_power_var = self.zip.reactive_var(element_w, env.grid.bus_voltage_pu())
-            + self
-                .pump_zip
-                .reactive_var(pump_w, env.grid.bus_voltage_pu());
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, element_w, env.grid.bus_voltage_pu())
+                + self.pump_zip.reactive_var_cached(
+                    &self.pump_zip_pf_cache,
+                    pump_w,
+                    env.grid.bus_voltage_pu(),
+                );
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
         if electric_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
@@ -915,6 +929,7 @@ impl GasBoiler {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             telemetry_caches: BoilerTelemetryCaches::default(),
         }
     }
@@ -982,6 +997,7 @@ impl Equipment for GasBoiler {
         self.loop_id = Some(require_loop_id(typed.loop_id, "Gas Boiler", &config.name)?);
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         typed.validate()?;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.fluid_type = typed.fluid_type;
@@ -1157,7 +1173,9 @@ impl Equipment for GasBoiler {
                 consumption_w: fuel_input_w,
             })?;
         }
-        let reactive_power_var = self.zip.reactive_var(electric_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, electric_w, bus_voltage_pu);
         if electric_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),

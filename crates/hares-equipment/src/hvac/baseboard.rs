@@ -52,6 +52,8 @@ pub struct ElectricBaseboard {
     /// voltage through the recorded deep-sag form (the impedance share,
     /// P = V²/R), and the delivered heat follows the draw.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     telemetry_caches: BaseboardTelemetryCaches,
 }
 
@@ -133,6 +135,7 @@ impl ElectricBaseboard {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             telemetry_caches: BaseboardTelemetryCaches::default(),
         }
     }
@@ -173,6 +176,7 @@ impl Equipment for ElectricBaseboard {
         )?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.hvac.config.duct_dse = 1.0;
         self.hvac.config.duct_zone_id = None;
         self.hvac.config.basement_heat_frac = 0.0;
@@ -252,7 +256,9 @@ impl Equipment for ElectricBaseboard {
         let voltage_multiplier = self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
         let thermal_output_w = self.rated_capacity_w * duty * sf * voltage_multiplier;
         let electric_w = thermal_output_w * self.eir;
-        let reactive_power_var = self.zip.reactive_var(electric_w, env.grid.bus_voltage_pu());
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, electric_w, env.grid.bus_voltage_pu());
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if thermal_output_w > 0.0 {

@@ -12,7 +12,7 @@ pub mod ocv;
 use std::borrow::Cow;
 use std::time::Duration;
 
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     BatteryChemistry, BmsMode, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows,
@@ -411,6 +411,8 @@ pub struct Battery {
     // forces Q = 0 even over a pf < 1 baseline.
     q_setpoint_var: Option<f64>,
     power_factor: f64,
+    /// Memo of `power_factor`'s tangent, refreshed when the factor is set.
+    power_factor_cache: PowerFactorCache,
     inverter_capacity_va: f64,
 
     // Demand response state
@@ -566,6 +568,7 @@ impl Battery {
             soc_target_max: None,
             q_setpoint_var: None,
             power_factor: 1.0,
+            power_factor_cache: PowerFactorCache::new(1.0),
             inverter_capacity_va: DEFAULT_MAX_CHARGE_W.max(DEFAULT_MAX_DISCHARGE_W),
             dr_level: DRLevel::Normal,
             dr_duration_remaining_s: None,
@@ -809,6 +812,13 @@ impl Battery {
 // init_typed is defined below in a separate impl Battery block (see after Equipment impl).
 
 impl Battery {
+    /// Sets the displacement power factor and refreshes its tangent memo, so
+    /// the baseline reactive path reads the cached tangent.
+    fn set_power_factor(&mut self, power_factor: f64) {
+        self.power_factor = power_factor;
+        self.power_factor_cache = PowerFactorCache::new(power_factor);
+    }
+
     fn init_typed(
         &mut self,
         config: &EquipmentConfig,
@@ -1152,7 +1162,7 @@ impl Battery {
         self.der1547_unconfigured_warned = false;
         self.der1547_unconfigured_in_excursion = false;
 
-        self.power_factor = c.power_factor.unwrap_or(1.0);
+        self.set_power_factor(c.power_factor.unwrap_or(1.0));
         // An apparent power, dimensionally W: the held value is VA (SI).
         self.inverter_capacity_va = c
             .inverter_capacity_va
@@ -1671,8 +1681,7 @@ impl Equipment for Battery {
             match self.q_setpoint_var {
                 Some(q) => q,
                 None if self.power_factor < 1.0 => {
-                    let zip = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
-                    actual_power_w * zip.tan_phi()
+                    actual_power_w * self.power_factor_cache.tan_phi(self.power_factor)
                 }
                 None => 0.0,
             }
@@ -2093,7 +2102,7 @@ impl Equipment for Battery {
         self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
         self.external_power_limit_w = cp.external_power_limit_w;
         self.q_setpoint_var = cp.q_setpoint_var;
-        self.power_factor = cp.power_factor;
+        self.set_power_factor(cp.power_factor);
         // The grid-code layer's run state: restored into the live
         // controller when the layer is configured (init_typed built it
         // from the config before load_state ran).
@@ -2324,7 +2333,7 @@ impl Equipment for Battery {
                         "Battery PowerFactorSetpoint must be in (0, 1]".to_string(),
                     ));
                 }
-                self.power_factor = *power_factor;
+                self.set_power_factor(*power_factor);
                 self.q_setpoint_var = None;
             }
             ControlSignal::DemandResponse { level, duration_s } => {

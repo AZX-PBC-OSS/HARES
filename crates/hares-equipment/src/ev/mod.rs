@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Timelike};
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     BatteryChemistry, ChargingLevel, ChargingPriority, ChargingStrategy, ControlCapabilities,
@@ -236,6 +236,8 @@ pub struct Ev {
     /// power-factor path); `Some(0.0)` is a commanded zero and forces Q = 0.
     q_setpoint_var: Option<f64>,
     power_factor: f64,
+    /// Memo of `power_factor`'s tangent, refreshed when the factor is set.
+    power_factor_cache: PowerFactorCache,
     charger_capacity_va: f64,
     /// Reactive power emitted on the last step [kVAR] — same signed value on
     /// port, CoreOutput, and telemetry. Positive = absorbing, negative =
@@ -315,6 +317,13 @@ struct ChargeStepPower {
 }
 
 impl Ev {
+    /// Sets the displacement power factor and refreshes its tangent memo, so
+    /// the baseline reactive path reads the cached tangent.
+    fn set_power_factor(&mut self, power_factor: f64) {
+        self.power_factor = power_factor;
+        self.power_factor_cache = PowerFactorCache::new(power_factor);
+    }
+
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
         let descriptor = EquipmentDescriptor {
@@ -439,6 +448,7 @@ impl Ev {
             cc_cv_derating: 1.0,
             q_setpoint_var: None,
             power_factor: 1.0,
+            power_factor_cache: PowerFactorCache::new(1.0),
             charger_capacity_va: rated_power_w
                 .max(DEFAULT_V2G_MAX_DISCHARGE_W)
                 .max(DEFAULT_V2L_MAX_DISCHARGE_W),
@@ -581,7 +591,7 @@ impl Ev {
         self.driver_mode = c.driver_mode.unwrap_or_default();
         self.charging_priority = c.charging_priority.unwrap_or_default();
 
-        self.power_factor = c.power_factor.unwrap_or(1.0);
+        self.set_power_factor(c.power_factor.unwrap_or(1.0));
         // An apparent power, dimensionally W: the held value is VA (SI).
         self.charger_capacity_va = c.charger_capacity_va.unwrap_or_else(|| {
             self.rated_power_w
@@ -1423,8 +1433,8 @@ impl Ev {
     /// 1. `q_setpoint_var` (from `ReactiveSetpoint` or
     ///    `PowerSetpoint.reactive_power_var`) — absolute override, passes
     ///    through as-commanded.
-    /// 2. Else `power_factor` baseline: `Q = P · tan(acos(pf))` via
-    ///    `ZipLoad::reactive_only` (no inline formula). Baseline sign follows
+    /// 2. Else `power_factor` baseline: `Q = P · tan(acos(pf))` through
+    ///    `power_factor_cache` and the shared `ZipLoad` formula. Baseline sign follows
     ///    var flow: charging P>0 → Q>0 absorbing; V2G/V2L discharge P<0 →
     ///    Q<0 supplying.
     ///
@@ -1437,8 +1447,7 @@ impl Ev {
         let q = match self.q_setpoint_var {
             Some(q) => q,
             None if self.power_factor < 1.0 => {
-                let zip = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
-                active_power_w * zip.tan_phi()
+                active_power_w * self.power_factor_cache.tan_phi(self.power_factor)
             }
             None => 0.0,
         };
@@ -2708,7 +2717,7 @@ impl Equipment for Ev {
         self.rainflow = cp.rainflow;
         self.last_daily_update_day = cp.last_daily_update_day;
         self.q_setpoint_var = cp.q_setpoint_var;
-        self.power_factor = cp.power_factor;
+        self.set_power_factor(cp.power_factor);
         self.drive_shortfall_j = cp.drive_shortfall_j;
         self.pending_drive_j = cp.pending_drive_j;
         self.last_mode = cp.last_mode;
@@ -2997,7 +3006,7 @@ impl Equipment for Ev {
                         "EV PowerFactorSetpoint must be in (0, 1]".to_string(),
                     ));
                 }
-                self.power_factor = *power_factor;
+                self.set_power_factor(*power_factor);
                 self.q_setpoint_var = None;
             }
             ControlSignal::EvPlugIn { state } => {

@@ -28,7 +28,7 @@ use crate::schedule_helpers::{
     parse_zone_id, restore_schedule_source_state,
 };
 use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 
 /// Format version of `EventBasedLoadState` and `WetApplianceState`.
 const EVENT_LOAD_CHECKPOINT_VERSION: u32 = 4;
@@ -336,6 +336,8 @@ pub struct EventBasedLoad {
     /// Init-time warnings not yet drained through
     /// [`Equipment::drain_warnings`].
     warnings: Vec<Warning>,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: PowerFactorCache,
     telemetry_caches: EventLoadTelemetryCaches,
 }
 
@@ -377,6 +379,8 @@ pub struct WetAppliance {
     /// Init-time warnings not yet drained through
     /// [`Equipment::drain_warnings`].
     warnings: Vec<Warning>,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: PowerFactorCache,
     telemetry_caches: EventLoadTelemetryCaches,
 }
 
@@ -439,6 +443,7 @@ impl EventBasedLoad {
             start_draws: config.rng_stream.map(|stream| StartDraws::at(stream, 0)),
             replay: EventReplay::default(),
             zip: ResolvedZip::governing(ZipLoad::constant_power()),
+            zip_pf_cache: PowerFactorCache::new(0.0),
             warnings: Vec::new(),
             telemetry_caches: EventLoadTelemetryCaches::default(),
         }
@@ -576,7 +581,9 @@ impl EventBasedLoad {
             // recorded deep-sag form; the reactive side scales with the
             // evaluated real draw.
             let real_w = raw_electric_w * self.zip.deep_sag_real_multiplier(voltage_pu);
-            let reactive_var = self.zip.reactive_var(real_w, voltage_pu);
+            let reactive_var = self
+                .zip
+                .reactive_var_cached(&self.zip_pf_cache, real_w, voltage_pu);
             (real_w, reactive_var)
         } else {
             (0.0, 0.0)
@@ -775,6 +782,7 @@ impl Equipment for EventBasedLoad {
         // constant power) and validate the coefficient-sum invariants.
         warn_if_no_zip_class(config, &self.descriptor.name, &mut self.warnings);
         self.zip = crate::config::resolve_zip(config);
+        self.zip_pf_cache = PowerFactorCache::new(self.zip.pf);
         crate::config::validate_zip_sums(&self.zip, &self.descriptor.name)?;
         #[cfg(feature = "observe")]
         tracing::debug!(
@@ -1112,6 +1120,7 @@ impl WetAppliance {
             start_draws: config.rng_stream.map(|stream| StartDraws::at(stream, 0)),
             replay: EventReplay::default(),
             zip: ResolvedZip::governing(ZipLoad::constant_power()),
+            zip_pf_cache: PowerFactorCache::new(0.0),
             warnings: Vec::new(),
             telemetry_caches: EventLoadTelemetryCaches::default(),
         }
@@ -1253,7 +1262,9 @@ impl WetAppliance {
             // recorded deep-sag form; the reactive side scales with the
             // evaluated real draw.
             let real_w = raw_electric_w * self.zip.deep_sag_real_multiplier(voltage_pu);
-            let reactive_var = self.zip.reactive_var(real_w, voltage_pu);
+            let reactive_var = self
+                .zip
+                .reactive_var_cached(&self.zip_pf_cache, real_w, voltage_pu);
             (real_w, reactive_var)
         } else {
             (0.0, 0.0)
@@ -1435,6 +1446,7 @@ impl Equipment for WetAppliance {
         // constant power) and validate the coefficient-sum invariants.
         warn_if_no_zip_class(config, &self.descriptor.name, &mut self.warnings);
         self.zip = crate::config::resolve_zip(config);
+        self.zip_pf_cache = PowerFactorCache::new(self.zip.pf);
         crate::config::validate_zip_sums(&self.zip, &self.descriptor.name)?;
         #[cfg(feature = "observe")]
         tracing::debug!(

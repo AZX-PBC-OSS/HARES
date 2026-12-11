@@ -230,6 +230,11 @@ struct HeatPumpHeaterCore {
     /// pf = 0.0 sentinel included; the pump's REAL response never consults
     /// this row (it evaluates the physical `LOOP_PUMP_ZIP` row).
     pump_zip: hares_physics::zip::ZipLoad,
+    /// Memos of `zip.pf`, `fan_zip.pf`, and `pump_zip.pf`'s tangents,
+    /// refreshed when the owning rows are (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (W, the
     /// final components' pre-scaling sum at the reference voltage, the
     /// served space fraction included): the premise aggregate's weight for
@@ -814,6 +819,9 @@ impl HeatPumpHeaterCore {
             ),
             fan_zip: hares_physics::zip::ZipLoad::constant_power(),
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
             telemetry_caches: HeaterTelemetryCaches::default(),
         }
@@ -875,6 +883,9 @@ impl HeatPumpHeaterCore {
                 secondary_pf.and_then(|pf| pf.pump),
             ),
         );
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.fan_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.fan_zip.pf);
+        self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
         self.telemetry = default_heater_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.telemetry.set(
@@ -1593,15 +1604,19 @@ impl HeatPumpHeaterCore {
         // backup, pan heater, and resistive defrost elements are resistive
         // (pf 1.0) and contribute Q ≡ 0 — assigning them the compressor pf
         // would fabricate ~0.646·P_ER of phantom kvar during backup events.
-        let reactive_power_var = self
-            .zip
-            .reactive_var(step.compressor_w * sf, env.grid.bus_voltage_pu())
-            + self
-                .fan_zip
-                .reactive_var(step.fan_w * sf, env.grid.bus_voltage_pu())
-            + self
-                .pump_zip
-                .reactive_var(step.pump_w * sf, env.grid.bus_voltage_pu());
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            step.compressor_w * sf,
+            env.grid.bus_voltage_pu(),
+        ) + self.fan_zip.reactive_var_cached(
+            &self.fan_zip_pf_cache,
+            step.fan_w * sf,
+            env.grid.bus_voltage_pu(),
+        ) + self.pump_zip.reactive_var_cached(
+            &self.pump_zip_pf_cache,
+            step.pump_w * sf,
+            env.grid.bus_voltage_pu(),
+        );
         if scaled_electric_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (scaled_electric_w),

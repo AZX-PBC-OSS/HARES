@@ -213,6 +213,8 @@ pub struct HeatPumpWH {
     /// scales the draw at the bus voltage through the recorded deep-sag
     /// form; Q comes from `ZipLoad::reactive_var`.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     // --- Demand response state ---
     dr_setpoint_offset_c: f64,
     dr_load_fraction: f64,
@@ -394,6 +396,7 @@ impl HeatPumpWH {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             dr_setpoint_offset_c: 0.0,
             dr_load_fraction: 1.0,
             dr_duration_remaining_s: None,
@@ -741,6 +744,7 @@ impl HeatPumpWH {
             )
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
 
         self.compressor_on_since_s = None;
         self.compressor_off_since_s = None;
@@ -1172,7 +1176,9 @@ impl Equipment for HeatPumpWH {
         // Q from the already-computed (voltage-scaled) real power.
         // Blended pf 0.97 on the total draw: OCHRE lab values are
         // whole-unit; per-component PFs are a future refinement hook.
-        let reactive_power_var = self.zip.reactive_var(electric_power_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, electric_power_w, bus_voltage_pu);
 
         if electric_power_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {

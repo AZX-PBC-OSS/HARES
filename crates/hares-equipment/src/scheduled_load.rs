@@ -126,6 +126,8 @@ pub struct ScheduledLoad {
     /// voltage-dependent real-power polynomial (OCHRE parity), so the
     /// resolved regime is governing.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// Per-month scale factors [0..11] applied after load_fraction, e.g. a
     /// ceiling fan off in winter (divergence D-013).
     month_multipliers: Option<[f64; 12]>,
@@ -187,6 +189,8 @@ impl ScheduledLoad {
             telemetry_fields: scheduled_load_telemetry_fields(),
             zone_type: None,
         };
+        let zip = hares_physics::zip::zip_defaults_for_class(equipment_type)
+            .unwrap_or_else(hares_physics::zip::ZipLoad::constant_power);
         Self {
             descriptor,
             ports: vec![PortDeclaration::electrical()],
@@ -194,10 +198,8 @@ impl ScheduledLoad {
             core_output: CoreOutput::default(),
             gas_source: None,
             gains: GainFractions::default(),
-            zip: hares_physics::zip::ResolvedZip::governing(
-                hares_physics::zip::zip_defaults_for_class(equipment_type)
-                    .unwrap_or_else(hares_physics::zip::ZipLoad::constant_power),
-            ),
+            zip: hares_physics::zip::ResolvedZip::governing(zip),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(zip.pf),
             month_multipliers: None,
             usage_multiplier: 1.0,
             last_non_zero_power_w: 0.0,
@@ -231,6 +233,7 @@ impl ScheduledLoad {
         self.gas_source = parse_optional_gas_schedule_source(config)?;
         self.gains = GainFractions::from_config(config, &self.descriptor.name)?;
         self.zip = crate::config::resolve_zip(config);
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         crate::config::validate_zip_sums(&self.zip, &self.descriptor.name)?;
         #[cfg(feature = "observe")]
         tracing::debug!(
@@ -521,7 +524,11 @@ impl Equipment for ScheduledLoad {
                 // is the override itself: the aggregate divides the step's
                 // draw by it and answers the flat response of 1.0 the engine
                 // takes, not the resolved row's evaluation.
-                let q = self.zip.reactive_var(override_w, env.grid.bus_voltage_pu());
+                let q = self.zip.reactive_var_cached(
+                    &self.zip_pf_cache,
+                    override_w,
+                    env.grid.bus_voltage_pu(),
+                );
                 (override_w, q, 0.0, (override_w > 0.0).then_some(override_w))
             } else {
                 // Apply the month multiplier (D-013). Negative schedule
@@ -585,7 +592,9 @@ impl Equipment for ScheduledLoad {
                     // side scales with the evaluated real draw.
                     let voltage_pu = env.grid.bus_voltage_pu();
                     let real_w = scheduled_power_w * self.zip.deep_sag_real_multiplier(voltage_pu);
-                    let reactive_var = self.zip.reactive_var(real_w, voltage_pu);
+                    let reactive_var =
+                        self.zip
+                            .reactive_var_cached(&self.zip_pf_cache, real_w, voltage_pu);
                     (real_w, reactive_var)
                 } else {
                     (0.0, 0.0)
@@ -595,7 +604,7 @@ impl Equipment for ScheduledLoad {
 
         #[cfg(feature = "observe")]
         {
-            let tan_phi = self.zip.tan_phi();
+            let tan_phi = self.zip_pf_cache.tan_phi(self.zip.pf);
             tracing::debug!(
                 scheduled_load_reactive_var = reactive_power_var,
                 scheduled_load_real_w = electric_power_w,

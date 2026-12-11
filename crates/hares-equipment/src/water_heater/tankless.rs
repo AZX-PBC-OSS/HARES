@@ -91,6 +91,8 @@ pub struct TanklessWH {
     /// zero; the row is constant power by declaration, so the draw's
     /// deep-sag multiplier is exactly 1 at every voltage).
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     // --- Demand response state ---
     dr_setpoint_offset_c: f64,
     dr_load_fraction: f64,
@@ -173,6 +175,7 @@ impl TanklessWH {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             dr_setpoint_offset_c: 0.0,
             dr_load_fraction: 1.0,
             dr_duration_remaining_s: None,
@@ -338,6 +341,7 @@ impl TanklessWH {
             )
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
 
         self.dr_setpoint_offset_c = 0.0;
         self.dr_load_fraction = 1.0;
@@ -521,7 +525,11 @@ impl Equipment for TanklessWH {
             // power.
             let electric_w =
                 fuel_input_w * self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
-            let reactive_var = self.zip.reactive_var(electric_w, env.grid.bus_voltage_pu());
+            let reactive_var = self.zip.reactive_var_cached(
+                &self.zip_pf_cache,
+                electric_w,
+                env.grid.bus_voltage_pu(),
+            );
             if electric_w > 0.0 || reactive_var != 0.0 {
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: electric_w,
@@ -548,9 +556,11 @@ impl Equipment for TanklessWH {
             } else {
                 self.parasitic_power_w
             };
-            let parasitic_var = self
-                .zip
-                .reactive_var(parasitic_w, env.grid.bus_voltage_pu());
+            let parasitic_var = self.zip.reactive_var_cached(
+                &self.zip_pf_cache,
+                parasitic_w,
+                env.grid.bus_voltage_pu(),
+            );
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: parasitic_w,
                 reactive_power_var: parasitic_var,
