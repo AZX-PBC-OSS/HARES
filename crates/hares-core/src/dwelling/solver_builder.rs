@@ -8,15 +8,17 @@ use hares_envelope::{
     ElectricalSolver, ElectricalSolverConfig, EnvelopeDiagnostics, ExteriorSurfaceInfo,
     ExteriorTarget, FilmCoefficientModel, HumiditySolver, HumiditySolverConfig,
     INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionInjection, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, NodeId, SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER,
-    StateSpaceWiring, SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
-    WindowSolarProperties, assemble_building_rc, derive_zone_capacitances, skin_rad_coupling,
+    InteriorSolarZoneConfig, NaturalVentilationConfig, NodeId, SOLAR_ABSORPTANCE_DEFAULT,
+    SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring, SurfaceLayerInfo, ThermalSolver,
+    ThermalSolverConfig, VentilationFlowModel, WindowSolarProperties, assemble_building_rc,
+    derive_zone_capacitances, skin_rad_coupling,
 };
 use hares_input::{Building, DefaultsStore, EquipmentSpec, SimulationConfig, WeatherTimeSeries};
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
 #[cfg(feature = "observe")]
 use hares_physics::film_coefficients::{SurfaceRoughness, film_resistances};
 use hares_physics::infiltration::{ShieldingClass, TerrainClass};
+use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_types::{EnvironmentState, HaresError, ZoneId};
 
 use serde_json::Value;
@@ -704,51 +706,157 @@ fn include_interior_lwr(
     is_conditioned_interior || is_attic_interior || is_foundation_interior
 }
 
-/// Compute total operable window area and area-weighted opening azimuth
-/// from conditioned-zone windows.
+/// The rim-joist-plus-subfloor height added per storey above the first
+/// (OpenStudio-HPXML `defaults.rb`: a 2x6 rim joist at 5.5 in plus a half-inch
+/// subfloor), in metres.
+const RIM_JOIST_PER_STOREY_M: f64 = 0.1524;
+
+/// Build the per-facade, per-storey AFN apertures for a dwelling's operable
+/// windows.
 ///
-/// Iterates over windows attached to conditioned-zone boundaries, accumulates
-/// total operable area (area × fraction_operable) and azimuth-weighted area,
-/// then returns the total operable area and the area-weighted average azimuth.
-///
-/// Falls back to `default_azimuth_deg` when no window has a known azimuth.
-///
-/// Uses a simple arithmetic mean (not a circular/vector mean), which is adequate
-/// for typical residential buildings where operable windows are not symmetrically
-/// distributed across the 0°/360° azimuth boundary.
-fn compute_opening_azimuth_and_area(
-    windows: &[hares_input::hpxml::Window],
-    boundaries: &[hares_input::hpxml::Boundary],
-    default_azimuth_deg: f64,
-) -> (f64, f64) {
-    let (total_operable_area, az_area_sum, az_weighted_sum) = windows
+/// Each operable window attached to an exterior conditioned wall becomes one
+/// aperture per storey band: the window's openable area
+/// (`area * fraction_operable * 0.5`, the ANSI/RESNET/ICC 301 sash share) is
+/// distributed across `ceil(floors_above_grade)` bands with weights
+/// `min(1, f - k) / f`, and each band's centred sill sits at
+/// `z_fnd + k (H_c + H_rim) + (H_c - H_w) / 2`. The pressure-coefficient side
+/// ratio is the gross facade area over the orthogonal wall area (the width
+/// ratio, since every conditioned exterior wall spans one storey height),
+/// falling back to `1.0` when no orthogonal wall is available. A window whose
+/// facade azimuth is unknown is skipped; standard resolved defaults (the 4 ft
+/// aperture, side ratio 1, a centred sill) log at `debug` and raise no warning,
+/// so the fleet's `HomeStatus::Degraded` check never fires on an ordinary
+/// dwelling.
+fn build_natural_ventilation_openings(
+    building: &Building,
+    ceiling_height_m: f64,
+) -> Result<Vec<OpeningSpec>> {
+    let floors = building.floors_above_grade;
+    if !(floors.is_finite() && floors > 0.0) {
+        return Err(HaresError::Dwelling(format!(
+            "natural ventilation needs a positive floors_above_grade, got {floors}"
+        )));
+    }
+    // The parser bounds `floors_above_grade` to a small, finite count
+    // (`MAX_CONDITIONED_FLOORS_ABOVE_GRADE`), so this expansion cannot run
+    // away on hostile input; the check above only guards a directly built
+    // `Building`.
+    let n_bands = floors.ceil().max(1.0) as usize;
+    let z_fnd =
+        hares_input::hpxml::infiltration_geometry::foundation_top_m(building).map_err(|err| {
+            HaresError::Dwelling(format!("natural ventilation foundation top: {err}"))
+        })?;
+
+    // Gross exterior conditioned wall areas, keyed by azimuth: the facade and
+    // its orthogonal neighbour set the pressure-coefficient side ratio. The
+    // gross area recovers the wall width ratio the side ratio needs, because
+    // every conditioned exterior wall spans the same storey height.
+    let walls: Vec<(f64, f64)> = building
+        .boundaries
         .iter()
-        .filter(|w| {
-            w.attached_to_wall_id
-                .as_ref()
-                .and_then(|wall_id| boundaries.iter().find(|b| b.id == *wall_id))
-                .map(|b| {
-                    b.interior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Conditioned)
-                })
-                .unwrap_or(false)
+        .filter(|b| {
+            b.boundary_type == hares_input::hpxml::BoundaryType::Wall
+                && b.interior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Conditioned)
+                && b.exterior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Outdoor)
         })
-        .fold(
-            (0.0_f64, 0.0_f64, 0.0_f64),
-            |(area_sum, az_area, az_weighted), w| {
-                let eff = w.area_m2 * w.fraction_operable;
-                let (aa, aw) = match w.azimuth_deg {
-                    Some(az) => (eff, eff * az),
-                    None => (0.0, 0.0),
-                };
-                (area_sum + eff, az_area + aa, az_weighted + aw)
-            },
+        .filter_map(|b| {
+            b.azimuth_deg
+                .map(|az| (az, (b.area_m2 + b.subsurface_area_m2).max(0.0)))
+        })
+        .collect();
+
+    let mut openings = Vec::new();
+    for window in &building.windows {
+        let Some(wall) = window
+            .attached_to_wall_id
+            .as_deref()
+            .and_then(|id| building.boundaries.iter().find(|b| b.id == id))
+        else {
+            continue;
+        };
+        if wall.interior_zone.as_ref() != Some(&hares_input::hpxml::ZoneType::Conditioned)
+            || wall.exterior_zone.as_ref() != Some(&hares_input::hpxml::ZoneType::Outdoor)
+        {
+            continue;
+        }
+        let Some(azimuth_deg) = window.azimuth_deg.or(wall.azimuth_deg) else {
+            continue;
+        };
+        let openable_area_m2 = window.area_m2
+            * window.fraction_operable
+            * NaturalVentilationConfig::OPENABLE_AREA_FRACTION;
+        if !(openable_area_m2.is_finite() && openable_area_m2 > 0.0) {
+            continue;
+        }
+        let height_m = window
+            .height_m
+            .unwrap_or(NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M)
+            .min(ceiling_height_m);
+        if !(height_m.is_finite() && height_m > 0.0) {
+            continue;
+        }
+        let side_ratio = facade_side_ratio(azimuth_deg, &walls);
+        let centered_sill_m = (ceiling_height_m - height_m) / 2.0;
+        for band in 0..n_bands {
+            let weight = (floors - band as f64).min(1.0) / floors;
+            if weight <= 0.0 {
+                continue;
+            }
+            openings.push(OpeningSpec {
+                azimuth_deg,
+                openable_area_m2: openable_area_m2 * weight,
+                height_m,
+                z_bot_m: z_fnd
+                    + band as f64 * (ceiling_height_m + RIM_JOIST_PER_STOREY_M)
+                    + centered_sill_m,
+                side_ratio,
+                discharge_coefficient: DEFAULT_DISCHARGE_COEFFICIENT,
+            });
+        }
+    }
+    if !openings.is_empty() {
+        tracing::debug!(
+            target: "envelope",
+            opening_count = openings.len(),
+            floors_above_grade = floors,
+            ?openings,
+            "resolved natural ventilation openings"
         );
-    let azimuth = if total_operable_area > 0.0 && az_area_sum > 0.0 {
-        az_weighted_sum / az_area_sum
+    }
+    Ok(openings)
+}
+
+/// The Swami & Chandra side ratio `S = W_facade / W_adj` for a facade at
+/// `facade_azimuth_deg`: the total gross exterior wall area on that azimuth
+/// over the total area of the wider orthogonal side. Every conditioned
+/// exterior wall spans the same storey height, so the area ratio is the width
+/// ratio; summing a facade's wall segments recovers the full projected width,
+/// and a rectangle's two orthogonal sides have equal width. Falls back to
+/// `1.0` when either side is unavailable.
+fn facade_side_ratio(facade_azimuth_deg: f64, walls: &[(f64, f64)]) -> f64 {
+    const TOL_DEG: f64 = 1.0e-6;
+    let mut facade_area = 0.0;
+    let mut orthogonal_90_area = 0.0;
+    let mut orthogonal_270_area = 0.0;
+    for &(azimuth, area) in walls {
+        // The signed turn from the facade normal distinguishes the two
+        // orthogonal sides (90 and 270 degrees), which the absolute incidence
+        // angle cannot.
+        let turn = (azimuth - facade_azimuth_deg).rem_euclid(360.0);
+        if turn <= TOL_DEG || turn >= 360.0 - TOL_DEG {
+            facade_area += area;
+        } else if (turn - 90.0).abs() <= TOL_DEG {
+            orthogonal_90_area += area;
+        } else if (turn - 270.0).abs() <= TOL_DEG {
+            orthogonal_270_area += area;
+        }
+    }
+    let adjacent_area = orthogonal_90_area.max(orthogonal_270_area);
+    if facade_area > 0.0 && adjacent_area > 0.0 {
+        facade_area / adjacent_area
     } else {
-        default_azimuth_deg
-    };
-    (total_operable_area, azimuth)
+        1.0
+    }
 }
 
 /// Annual weather averages needed for film coefficient computation.
@@ -1781,41 +1889,23 @@ pub(crate) fn build_default_solvers(
     }
 
     // --- Natural ventilation through operable windows ---
-    // OCHRE formula: total_window_area × 0.67 × 0.5 × 0.2 = total_window_area × 0.067.
-    // The 0.67 factor accounts for only ~67% of operable window area being openable at once;
-    // HPXML FractionOperable indicates window type (operable vs fixed), not instantaneous
-    // open state, so the 0.67 factor must be applied on top of FractionOperable.
-    //
-    // Stack-driven flow uses the EnergyPlus DH-based formula (Q_stack = Cd × A × sqrt(2·g·DH·|ΔT|/T_zone))
-    // instead of the repurposed ELA stack coefficient. Wind-driven flow uses the direction-dependent
-    // Cw from compute_natural_ventilation_cw (T-0452).
+    // Per-facade, per-storey AFN apertures from the parsed window and wall
+    // geometry. The openable area is the window area times its operable
+    // fraction times the sash share; the solver's AFN model applies the
+    // runtime open fraction (0.20), yielding OpenStudio-HPXML's
+    // `area * fraction_operable * 0.5 * 0.2`.
     {
-        use hares_envelope::NaturalVentilationConfig;
-        let default_ceiling_height_m = building_ceiling_height_m(building)?;
-        let n_conditioned = building
-            .zones
-            .iter()
-            .filter(|z| z.zone_type == hares_input::hpxml::ZoneType::Conditioned)
-            .count()
-            .max(1) as f64;
-        let building_height_m = default_ceiling_height_m * n_conditioned;
-
-        let (total_operable_area, opening_azimuth_deg) = compute_opening_azimuth_and_area(
-            &building.windows,
-            &building.boundaries,
-            NaturalVentilationConfig::DEFAULT_OPENING_AZIMUTH_DEG,
-        );
-        if total_operable_area > 0.0 {
-            let open_area = total_operable_area * NaturalVentilationConfig::OPEN_AREA_FRACTION;
+        let ceiling_height_m = building_ceiling_height_m(building)?;
+        let openings = build_natural_ventilation_openings(building, ceiling_height_m)?;
+        if !openings.is_empty() {
             thermal_cfg.natural_ventilation = Some(NaturalVentilationConfig {
-                open_area_m2: open_area,
-                dh_m: 0.0,
-                zone_height_m: building_height_m,
-                opening_type: hares_envelope::OpeningType::CrossVentilation,
+                openings,
+                terrain,
+                open_fraction: NaturalVentilationConfig::DEFAULT_OPEN_FRACTION,
                 t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
                 max_outdoor_humidity_ratio:
                     NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
-                opening_azimuth_deg,
+                max_ach: NaturalVentilationConfig::DEFAULT_MAX_ACH,
             });
         }
     }
@@ -2110,8 +2200,8 @@ fn garage_infiltration_method(
 #[cfg(test)]
 mod tests {
     use super::{
-        attic_infiltration_method, attic_interior_emissivity, compute_opening_azimuth_and_area,
-        exterior_emissivity, exterior_solar_absorptance, foundation_infiltration_method,
+        attic_infiltration_method, attic_interior_emissivity, exterior_emissivity,
+        exterior_solar_absorptance, facade_side_ratio, foundation_infiltration_method,
         garage_infiltration_method, include_interior_lwr, interior_solar_absorptance, needs_wsf,
         skin_rad_coupling, unit_exterior_ach50,
     };
@@ -2794,307 +2884,38 @@ mod tests {
     }
 
     #[test]
-    fn opening_azimuth_weighted_by_operable_area() {
-        let boundaries = vec![
-            Boundary {
-                id: "wall-north".to_string(),
-                boundary_type: BoundaryType::Wall,
-                area_m2: 10.0,
-                azimuth_deg: Some(0.0),
-                assembly_r_value_m2_k_w: None,
-                r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
-                material_layers: vec![],
-                construction_type: None,
-                finish_type: None,
-                insulation_details: None,
-                has_radiant_barrier: false,
-                solar_absorptance: None,
-                emittance: None,
-                lut_boundary_name: None,
-                partition_finish: None,
-                floor_or_ceiling: None,
-                tilt_deg: None,
-                framing_factor: None,
-                perimeter_m: None,
-                perimeter_insulation_r_m2_k_w: None,
-                foundation_depth_m: None,
-                subsurface_area_m2: 0.0,
-            },
-            Boundary {
-                id: "wall-south".to_string(),
-                boundary_type: BoundaryType::Wall,
-                area_m2: 10.0,
-                azimuth_deg: Some(180.0),
-                assembly_r_value_m2_k_w: None,
-                r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
-                material_layers: vec![],
-                construction_type: None,
-                finish_type: None,
-                insulation_details: None,
-                has_radiant_barrier: false,
-                solar_absorptance: None,
-                emittance: None,
-                lut_boundary_name: None,
-                partition_finish: None,
-                floor_or_ceiling: None,
-                tilt_deg: None,
-                framing_factor: None,
-                perimeter_m: None,
-                perimeter_insulation_r_m2_k_w: None,
-                foundation_depth_m: None,
-                subsurface_area_m2: 0.0,
-            },
-            Boundary {
-                id: "wall-east-unknown".to_string(),
-                boundary_type: BoundaryType::Wall,
-                area_m2: 10.0,
-                azimuth_deg: Some(90.0),
-                assembly_r_value_m2_k_w: None,
-                r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
-                material_layers: vec![],
-                construction_type: None,
-                finish_type: None,
-                insulation_details: None,
-                has_radiant_barrier: false,
-                solar_absorptance: None,
-                emittance: None,
-                lut_boundary_name: None,
-                partition_finish: None,
-                floor_or_ceiling: None,
-                tilt_deg: None,
-                framing_factor: None,
-                perimeter_m: None,
-                perimeter_insulation_r_m2_k_w: None,
-                foundation_depth_m: None,
-                subsurface_area_m2: 0.0,
-            },
-            Boundary {
-                id: "wall-garage".to_string(),
-                boundary_type: BoundaryType::Wall,
-                area_m2: 10.0,
-                azimuth_deg: Some(270.0),
-                assembly_r_value_m2_k_w: None,
-                r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Garage),
-                exterior_zone: Some(ZoneType::Outdoor),
-                material_layers: vec![],
-                construction_type: None,
-                finish_type: None,
-                insulation_details: None,
-                has_radiant_barrier: false,
-                solar_absorptance: None,
-                emittance: None,
-                lut_boundary_name: None,
-                partition_finish: None,
-                floor_or_ceiling: None,
-                tilt_deg: None,
-                framing_factor: None,
-                perimeter_m: None,
-                perimeter_insulation_r_m2_k_w: None,
-                foundation_depth_m: None,
-                subsurface_area_m2: 0.0,
-            },
-        ];
-        let windows = vec![
-            // North window: 2 m², 50% operable → 1.0 m² operable at 0°
-            Window {
-                id: "north".to_string(),
-                area_m2: 2.0,
-                azimuth_deg: Some(0.0),
-                u_factor_w_m2_k: Some(2.0),
-                shgc: Some(0.5),
-                interior_shading_fraction: 1.0,
-                winter_shading_fraction: 1.0,
-                fraction_operable: 0.5,
-                exterior_shading_summer: 1.0,
-                exterior_shading_winter: 1.0,
-                attached_to_wall_id: Some("wall-north".to_string()),
-                height_m: None,
-            },
-            // South window: 1 m², 100% operable → 1.0 m² operable at 180°
-            Window {
-                id: "south".to_string(),
-                area_m2: 1.0,
-                azimuth_deg: Some(180.0),
-                u_factor_w_m2_k: Some(2.0),
-                shgc: Some(0.5),
-                interior_shading_fraction: 1.0,
-                winter_shading_fraction: 1.0,
-                fraction_operable: 1.0,
-                exterior_shading_summer: 1.0,
-                exterior_shading_winter: 1.0,
-                attached_to_wall_id: Some("wall-south".to_string()),
-                height_m: None,
-            },
-            // East window: 3 m², 50% operable → 1.5 m² operable, azimuth=None
-            Window {
-                id: "east".to_string(),
-                area_m2: 3.0,
-                azimuth_deg: None,
-                u_factor_w_m2_k: Some(2.0),
-                shgc: Some(0.5),
-                interior_shading_fraction: 1.0,
-                winter_shading_fraction: 1.0,
-                fraction_operable: 0.5,
-                exterior_shading_summer: 1.0,
-                exterior_shading_winter: 1.0,
-                attached_to_wall_id: Some("wall-east-unknown".to_string()),
-                height_m: None,
-            },
-            // Fixed window: 5 m², 0% operable → excluded from operable area
-            Window {
-                id: "fixed".to_string(),
-                area_m2: 5.0,
-                azimuth_deg: Some(45.0),
-                u_factor_w_m2_k: Some(2.0),
-                shgc: Some(0.5),
-                interior_shading_fraction: 1.0,
-                winter_shading_fraction: 1.0,
-                fraction_operable: 0.0,
-                exterior_shading_summer: 1.0,
-                exterior_shading_winter: 1.0,
-                attached_to_wall_id: Some("wall-north".to_string()),
-                height_m: None,
-            },
-            // Garage window: should be excluded (not conditioned zone)
-            Window {
-                id: "garage".to_string(),
-                area_m2: 4.0,
-                azimuth_deg: Some(270.0),
-                u_factor_w_m2_k: Some(2.0),
-                shgc: Some(0.5),
-                interior_shading_fraction: 1.0,
-                winter_shading_fraction: 1.0,
-                fraction_operable: 1.0,
-                exterior_shading_summer: 1.0,
-                exterior_shading_winter: 1.0,
-                attached_to_wall_id: Some("wall-garage".to_string()),
-                height_m: None,
-            },
-        ];
-
-        // Hand calculation:
-        // Operable windows: north (1.0 m² at 0°), south (1.0 m² at 180°).
-        // East window has None azimuth → excluded from azimuth average but contributes area.
-        // Fixed has 0 operable → excluded. Garage has non-conditioned zone → excluded.
-        // total_operable_area = 1.0 + 1.0 + 1.5 = 3.5
-        // az_area_sum = 1.0 + 1.0 = 2.0
-        // az_weighted_sum = 1.0×0 + 1.0×180 = 180
-        // azimuth = 180 / 2.0 = 90.0
-
-        let (total_area, azimuth) = compute_opening_azimuth_and_area(&windows, &boundaries, 180.0);
-
-        assert!(
-            (total_area - 3.5).abs() < 1e-10,
-            "total operable area: expected 3.5, got {total_area}"
-        );
-        assert!(
-            (azimuth - 90.0).abs() < 1e-10,
-            "area-weighted azimuth: expected 90.0, got {azimuth}"
-        );
+    fn facade_side_ratio_divides_gross_facade_area_by_orthogonal_area() {
+        // Gross areas: north/south 16 m2, east/west 4 m2.
+        let walls = [(0.0, 16.0), (90.0, 4.0), (180.0, 16.0), (270.0, 4.0)];
+        assert!((facade_side_ratio(0.0, &walls) - 4.0).abs() < 1e-12);
+        assert!((facade_side_ratio(90.0, &walls) - 0.25).abs() < 1e-12);
+        assert!((facade_side_ratio(180.0, &walls) - 4.0).abs() < 1e-12);
+        assert!((facade_side_ratio(270.0, &walls) - 0.25).abs() < 1e-12);
     }
 
     #[test]
-    fn opening_azimuth_falls_back_to_default_when_no_azimuth_known() {
-        let boundaries = vec![Boundary {
-            id: "wall".to_string(),
-            boundary_type: BoundaryType::Wall,
-            area_m2: 10.0,
-            azimuth_deg: None,
-            assembly_r_value_m2_k_w: None,
-            r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
-            material_layers: vec![],
-            construction_type: None,
-            finish_type: None,
-            insulation_details: None,
-            has_radiant_barrier: false,
-            solar_absorptance: None,
-            emittance: None,
-            lut_boundary_name: None,
-            partition_finish: None,
-            floor_or_ceiling: None,
-            tilt_deg: None,
-            framing_factor: None,
-            perimeter_m: None,
-            perimeter_insulation_r_m2_k_w: None,
-            foundation_depth_m: None,
-            subsurface_area_m2: 0.0,
-        }];
-        let windows = vec![Window {
-            id: "w".to_string(),
-            area_m2: 2.0,
-            azimuth_deg: None,
-            u_factor_w_m2_k: Some(2.0),
-            shgc: Some(0.5),
-            interior_shading_fraction: 1.0,
-            winter_shading_fraction: 1.0,
-            fraction_operable: 0.5,
-            exterior_shading_summer: 1.0,
-            exterior_shading_winter: 1.0,
-            attached_to_wall_id: Some("wall".to_string()),
-            height_m: None,
-        }];
-
-        let (total_area, azimuth) = compute_opening_azimuth_and_area(&windows, &boundaries, 180.0);
-
-        assert!(
-            total_area > 0.0,
-            "should have operable area even without azimuth"
-        );
-        assert!(
-            (azimuth - 180.0).abs() < 1e-10,
-            "should fall back to default 180° when no azimuth known, got {azimuth}"
-        );
+    fn facade_side_ratio_sums_a_facade_split_into_segments() {
+        // A north facade split into two collinear segments (10 m2 + 6 m2)
+        // against a 4 m2 east wall: the total 16 m2 over 4 m2 is the width
+        // ratio, not the widest segment's 10 m2.
+        let walls = [
+            (0.0, 10.0),
+            (0.0, 6.0),
+            (90.0, 4.0),
+            (180.0, 16.0),
+            (270.0, 4.0),
+        ];
+        assert!((facade_side_ratio(0.0, &walls) - 4.0).abs() < 1e-12);
     }
 
     #[test]
-    fn opening_azimuth_zero_when_no_operable_windows() {
-        let boundaries = vec![Boundary {
-            id: "wall".to_string(),
-            boundary_type: BoundaryType::Wall,
-            area_m2: 10.0,
-            azimuth_deg: None,
-            assembly_r_value_m2_k_w: None,
-            r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
-            material_layers: vec![],
-            construction_type: None,
-            finish_type: None,
-            insulation_details: None,
-            has_radiant_barrier: false,
-            solar_absorptance: None,
-            emittance: None,
-            lut_boundary_name: None,
-            partition_finish: None,
-            floor_or_ceiling: None,
-            tilt_deg: None,
-            framing_factor: None,
-            perimeter_m: None,
-            perimeter_insulation_r_m2_k_w: None,
-            foundation_depth_m: None,
-            subsurface_area_m2: 0.0,
-        }];
-        let windows = Vec::<Window>::new();
-
-        let (total_area, azimuth) = compute_opening_azimuth_and_area(&windows, &boundaries, 180.0);
-
-        assert!(
-            (total_area - 0.0).abs() < 1e-10,
-            "no windows → zero operable area, got {total_area}"
-        );
-        assert!(
-            (azimuth - 180.0).abs() < 1e-10,
-            "no windows → falls back to default azimuth"
-        );
+    fn facade_side_ratio_falls_back_to_one_without_an_orthogonal_wall() {
+        // A facade whose azimuth matches no wall, and one with no orthogonal
+        // neighbour, both fall back to S = 1.
+        let walls = [(0.0, 16.0), (45.0, 9.0)];
+        assert!((facade_side_ratio(123.0, &walls) - 1.0).abs() < 1e-12);
+        assert!((facade_side_ratio(45.0, &walls) - 1.0).abs() < 1e-12);
+        assert!((facade_side_ratio(0.0, &walls) - 1.0).abs() < 1e-12);
     }
 
     fn space_zone(

@@ -24,8 +24,9 @@ use std::time::Duration;
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
     BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod,
-    InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams, OutputMapping,
-    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
+    InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
+    NaturalVentilationConfig, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver,
+    ThermalSolverConfig, WindowSolarProperties,
 };
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
@@ -459,7 +460,7 @@ fn make_ground_airflow_solver(env: &EnvironmentState) -> ThermalSolver {
             latent_recovery_efficiency: 0.5,
             ..MechanicalVentilationParams::default()
         },
-        natural_ventilation: None,
+        natural_ventilation: Some(NaturalVentilationConfig::from_window_area(2.0)),
         supply_duct_leakage_m3_s: 0.0,
         return_duct_leakage_m3_s: 0.0,
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
@@ -683,7 +684,9 @@ fn daytime_solar_and_longwave_step_allocation_free() {
 /// setters written every step as the dwelling does.
 #[test]
 fn ground_and_airflow_caches_allocate_nothing_in_steady_state() {
-    let mut env = make_env(20.0, 0.0);
+    // Warm, dry conditions keep the AFN path active through both cache hits
+    // and misses, rather than measuring only the infiltration/forced-flow path.
+    let mut env = make_env(26.0, 15.0);
     // A non-zero amplitude makes a day-of-year move change the ground
     // temperatures, so the registry's recompute path is exercised.
     env.weather.ground_t_amplitude_c = 8.0;
@@ -725,6 +728,11 @@ fn ground_and_airflow_caches_allocate_nothing_in_steady_state() {
         gains.air_density_kg_m3 > 0.0,
         "the fixture must report the airflow solve's density, got {}",
         gains.air_density_kg_m3
+    );
+    assert!(
+        gains.natural_vent_m3_s > 0.0,
+        "the fixture must drive natural ventilation, got {} m3/s",
+        gains.natural_vent_m3_s
     );
     assert!(
         gains.driving_ground_temp_c != 0.0,

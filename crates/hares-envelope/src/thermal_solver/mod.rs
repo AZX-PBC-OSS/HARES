@@ -46,9 +46,10 @@ pub use config::{
     BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
     ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod, InteriorConvectionInjection,
     InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    MechanicalVentilationParams, NaturalVentilationConfig, OpeningType, StateSpaceWiring,
-    ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
+    MechanicalVentilationParams, NaturalVentilationConfig, StateSpaceWiring, ThermalSolverConfig,
+    ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
 };
+use hares_physics::natural_ventilation::NaturalVentilationModel;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -195,6 +196,11 @@ pub struct ThermalSolver {
     /// failed solve cleared it. The recovery/flow setters deliberately do not
     /// invalidate it (the identity catches a real change); `restore_state` does.
     airflow_cache: AirflowCache,
+    /// Construction-time AFN natural-ventilation model, built and validated once
+    /// from `config.natural_ventilation`. `apply_airflow` passes it into the
+    /// infiltration solve so the hot loop performs no `pow`, `sin` or `cos` and
+    /// no heap allocation.
+    natural_ventilation_model: Option<NaturalVentilationModel>,
     /// Pre-allocated scratch buffer for per-zone infiltration gains; swapped into component_gains.
     infiltration_by_zone_buf: Vec<(ZoneId, f64)>,
     /// Pre-allocated buffer for solar distribution absorbed values.
@@ -1665,6 +1671,18 @@ impl ThermalSolver {
                 )
             })
             .collect();
+        // The AFN natural-ventilation model: validated once here from the
+        // config's apertures, so the per-step solve allocates nothing and
+        // evaluates no transcendental. A malformed aperture is a
+        // construction-time error, not a per-step one.
+        let natural_ventilation_model = config
+            .natural_ventilation
+            .as_ref()
+            .map(|nv| NaturalVentilationModel::new(nv.openings.clone(), nv.terrain))
+            .transpose()
+            .map_err(|err| {
+                ThermalSolverError::Configuration(format!("natural ventilation apertures: {err}"))
+            })?;
         // The ground-temperature registry: every depth the solver evaluates
         // (wiring columns, interior-LWR ground surfaces, and the 0.0 m
         // diagnostic surface), deduplicated by bit pattern. The per-step
@@ -1780,6 +1798,7 @@ impl ThermalSolver {
             interior_surface_prev_temps,
             infiltration_buf: Vec::with_capacity(env.zones.len()),
             airflow_cache: AirflowCache::default(),
+            natural_ventilation_model,
             infiltration_by_zone_buf: Vec::with_capacity(env.zones.len()),
             solar_absorbed_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
@@ -2307,16 +2326,28 @@ impl ThermalSolver {
             forced_vent_m3_s: indoor_inf.map(|c| c.forced_flow_m3_s).unwrap_or(0.0),
             natural_vent_m3_s: indoor_inf.map(|c| c.nat_flow_m3_s).unwrap_or(0.0),
             #[cfg(feature = "observe")]
-            natural_ventilation_q_stack_m3_s: indoor_inf.map(|c| c.q_stack_m3_s).unwrap_or(0.0),
+            natural_ventilation_afn_m3_s: indoor_inf
+                .map(|c| c.natural_ventilation_afn_m3_s)
+                .unwrap_or(0.0),
             #[cfg(feature = "observe")]
-            natural_ventilation_q_wind_m3_s: indoor_inf.map(|c| c.q_wind_m3_s).unwrap_or(0.0),
+            natural_ventilation_single_sided_floor_m3_s: indoor_inf
+                .map(|c| c.natural_ventilation_single_sided_floor_m3_s)
+                .unwrap_or(0.0),
             #[cfg(feature = "observe")]
-            natural_ventilation_cd_used: indoor_inf.map(|c| c.cd_used).unwrap_or(0.0),
+            natural_ventilation_floor_active: indoor_inf
+                .map(|c| c.natural_ventilation_floor_active)
+                .unwrap_or(false),
             #[cfg(feature = "observe")]
-            natural_ventilation_cw: indoor_inf.map(|c| c.natural_ventilation_cw).unwrap_or(0.0),
+            natural_ventilation_zone_pressure_pa: indoor_inf
+                .map(|c| c.natural_ventilation_zone_pressure_pa)
+                .unwrap_or(0.0),
             #[cfg(feature = "observe")]
-            natural_ventilation_wind_angle_deg: indoor_inf
-                .map(|c| c.natural_ventilation_wind_angle_deg)
+            natural_ventilation_mass_residual_kg_s: indoor_inf
+                .map(|c| c.natural_ventilation_mass_residual_kg_s)
+                .unwrap_or(0.0),
+            #[cfg(feature = "observe")]
+            natural_ventilation_iterations: indoor_inf
+                .map(|c| c.natural_ventilation_iterations)
                 .unwrap_or(0.0),
             #[cfg(feature = "observe")]
             skin_iteration_cap_exits: self.skin_iteration_cap_exits,
@@ -2523,6 +2554,7 @@ impl ThermalSolver {
         let rho = apply_infiltration_and_ventilation(
             &self.config,
             env,
+            self.natural_ventilation_model.as_ref(),
             hvac_active,
             latent_by_zone,
             &mut self.infiltration_buf,
@@ -9090,16 +9122,13 @@ mod tests {
         );
     }
 
-    /// Natural ventilation observe fields `q_stack_m3_s`, `q_wind_m3_s`,
-    /// and `cd_used` populate correctly in `EnvelopeComponentGains` after a
-    /// solver step with cross-ventilation and `dh_m > 0`, proving the wiring
-    /// from `InfiltrationCoupling` through `ThermalSolver::prepare_inputs` is
-    /// correct.
+    /// The AFN natural ventilation observe fields populate in
+    /// `EnvelopeComponentGains` after a solver step with a warm zone, proving
+    /// the wiring from `InfiltrationCoupling` through
+    /// `ThermalSolver::prepare_inputs` is correct.
     #[cfg(feature = "observe")]
     #[test]
     fn natural_ventilation_observe_fields_reach_component_gains() {
-        use hares_physics::infiltration::OpeningType;
-
         let r = 2.0;
         let c = 50_000.0;
         let a_c = DMatrix::from_row_slice(1, 1, &[-1.0 / (r * c)]);
@@ -9134,16 +9163,7 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: Some(NaturalVentilationConfig {
-                open_area_m2: 1.0,
-                dh_m: 2.0,
-                zone_height_m: 2.5,
-                opening_type: OpeningType::CrossVentilation,
-                t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
-                max_outdoor_humidity_ratio:
-                    NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
-                opening_azimuth_deg: NaturalVentilationConfig::DEFAULT_OPENING_AZIMUTH_DEG,
-            }),
+            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(1.0)),
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -9165,19 +9185,24 @@ mod tests {
         let gains = solver.component_gains();
 
         assert!(
-            gains.natural_ventilation_q_stack_m3_s > 0.0,
-            "q_stack_m3_s = {} must be > 0 with dh_m=2.0 and ΔT=8 K",
-            gains.natural_ventilation_q_stack_m3_s
+            gains.natural_ventilation_afn_m3_s > 0.0,
+            "afn_m3_s = {} must be > 0 under a warm zone",
+            gains.natural_ventilation_afn_m3_s
         );
         assert!(
-            gains.natural_ventilation_q_wind_m3_s > 0.0,
-            "q_wind_m3_s = {} must be > 0 with wind_speed=3 m/s",
-            gains.natural_ventilation_q_wind_m3_s
+            gains.natural_ventilation_zone_pressure_pa.is_finite(),
+            "zone_pressure_pa = {} must be finite",
+            gains.natural_ventilation_zone_pressure_pa
         );
         assert!(
-            (gains.natural_ventilation_cd_used - 0.60).abs() < 1e-9,
-            "cd_used = {} for CrossVentilation, expected 0.60",
-            gains.natural_ventilation_cd_used
+            gains.natural_ventilation_iterations > 0.0,
+            "iterations = {} must be positive",
+            gains.natural_ventilation_iterations
+        );
+        assert!(
+            gains.natural_ventilation_mass_residual_kg_s.is_finite(),
+            "mass_residual_kg_s = {} must be finite",
+            gains.natural_ventilation_mass_residual_kg_s
         );
     }
 
@@ -10664,12 +10689,13 @@ mod tests {
     /// runs every pass of it, so the input-build reuse witnesses exercise
     /// the real hot path.
     fn env_cache_solver(env: &EnvironmentState) -> ThermalSolver {
-        env_cache_solver_with_boundary_diagnostics(env, Vec::new())
+        env_cache_solver_with_boundary_diagnostics(env, Vec::new(), None)
     }
 
     fn env_cache_solver_with_boundary_diagnostics(
         env: &EnvironmentState,
         boundary_diagnostics: Vec<crate::thermal_solver::config::BoundaryDiagnosticInfo>,
+        natural_ventilation: Option<NaturalVentilationConfig>,
     ) -> ThermalSolver {
         use crate::thermal_solver::WindowSolarProperties;
 
@@ -10788,6 +10814,7 @@ mod tests {
                 },
             ],
             boundary_diagnostics,
+            natural_ventilation,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut solver =
@@ -11513,6 +11540,7 @@ mod tests {
                     category: BoundaryCategory::Floor,
                 },
             ],
+            None,
         );
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
@@ -11811,7 +11839,13 @@ mod tests {
     fn airflow_cache_reproduces_the_fresh_solve_bitwise() {
         let run = |defeat_airflow: bool| -> Vec<CacheStepRecord> {
             let mut env = env_cache_env();
-            let mut solver = env_cache_solver(&env);
+            // Exercise the AFN-active path: the cache must be transparent over
+            // the precomputed natural-ventilation solve too.
+            let mut solver = env_cache_solver_with_boundary_diagnostics(
+                &env,
+                Vec::new(),
+                Some(NaturalVentilationConfig::from_window_area(12.0)),
+            );
             solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
             let mut records = Vec::new();
             for step in 0..12 {

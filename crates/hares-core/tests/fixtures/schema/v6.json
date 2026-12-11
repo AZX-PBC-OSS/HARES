@@ -2001,12 +2001,32 @@
   },
   {
     "arrow_type": "Float64",
-    "name": "Natural Ventilation Cw (-)",
+    "name": "Natural Ventilation AFN Flow (m3/s)",
     "nullable": true
   },
   {
     "arrow_type": "Float64",
-    "name": "Natural Ventilation Wind Angle (deg)",
+    "name": "Natural Ventilation Single-Sided Floor (m3/s)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation Floor Active (bool)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation Zone Pressure (Pa)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation Mass Residual (kg/s)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation Iterations (count)",
     "nullable": true
   },
   {

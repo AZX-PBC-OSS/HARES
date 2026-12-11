@@ -27,12 +27,14 @@ use rand::SeedableRng;
 use serde_json::Value;
 
 /// The observe-gated dwelling columns, tagged in the pins and filtered on
-/// both sides by the active feature set. (The `Q_Stack`, `Q_Wind` and `Cd`
-/// natural-ventilation diagnostics were ghost writes into columns the
-/// index never carried; the writes are deleted, not declared.)
+/// both sides by the active feature set.
 const OBSERVE_ONLY_COLUMNS: &[&str] = &[
-    "Natural Ventilation Cw (-)",
-    "Natural Ventilation Wind Angle (deg)",
+    "Natural Ventilation AFN Flow (m3/s)",
+    "Natural Ventilation Single-Sided Floor (m3/s)",
+    "Natural Ventilation Floor Active (bool)",
+    "Natural Ventilation Zone Pressure (Pa)",
+    "Natural Ventilation Mass Residual (kg/s)",
+    "Natural Ventilation Iterations (count)",
 ];
 
 fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentSpec {

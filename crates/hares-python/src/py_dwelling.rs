@@ -3611,22 +3611,29 @@ fn snapshot_to_py(
         d.set_item("natural_ventilation_w", gains.natural_ventilation_w)?;
         #[cfg(feature = "observe")]
         {
-            d.set_item("natural_ventilation_cw", gains.natural_ventilation_cw)?;
             d.set_item(
-                "natural_ventilation_wind_angle_deg",
-                gains.natural_ventilation_wind_angle_deg,
+                "natural_ventilation_afn_m3_s",
+                gains.natural_ventilation_afn_m3_s,
             )?;
             d.set_item(
-                "natural_ventilation_q_stack_m3_s",
-                gains.natural_ventilation_q_stack_m3_s,
+                "natural_ventilation_single_sided_floor_m3_s",
+                gains.natural_ventilation_single_sided_floor_m3_s,
             )?;
             d.set_item(
-                "natural_ventilation_q_wind_m3_s",
-                gains.natural_ventilation_q_wind_m3_s,
+                "natural_ventilation_floor_active",
+                gains.natural_ventilation_floor_active,
             )?;
             d.set_item(
-                "natural_ventilation_cd_used",
-                gains.natural_ventilation_cd_used,
+                "natural_ventilation_zone_pressure_pa",
+                gains.natural_ventilation_zone_pressure_pa,
+            )?;
+            d.set_item(
+                "natural_ventilation_mass_residual_kg_s",
+                gains.natural_ventilation_mass_residual_kg_s,
+            )?;
+            d.set_item(
+                "natural_ventilation_iterations",
+                gains.natural_ventilation_iterations,
             )?;
         }
         d.set_item("port_convective_w", gains.port_convective_w)?;
@@ -5962,6 +5969,113 @@ mod blueprint_readback_tests {
                 .extract()
                 .expect("the withdrawn channel is a float");
             assert!(withdrawn.is_nan());
+        });
+    }
+
+    /// The observer snapshot's `post_solvers` entry carries the AFN natural
+    /// ventilation diagnostics under their exact field names, and the legacy
+    /// scalar keys are gone: the snapshot read-back mirrors the observer's
+    /// Rust surface with no ghost columns.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn the_observer_snapshot_renders_the_afn_natural_ventilation_diagnostics() {
+        use crate::py_dwelling::snapshot_to_py;
+        use chrono::FixedOffset;
+        use chrono::TimeZone;
+        use hares_core::observer::{PhaseSnapshots, SolverCapture, StepSnapshot};
+        use hares_envelope::EnvelopeComponentGains;
+        use hares_types::{DomainUpdate, ELECTRICAL, FLUID, HUMIDITY, THERMAL};
+        use pyo3::types::PyAnyMethods;
+        use pyo3::types::PyDict;
+        use pyo3::types::PyDictMethods;
+
+        let gains = EnvelopeComponentGains {
+            natural_ventilation_afn_m3_s: 1.5,
+            natural_ventilation_single_sided_floor_m3_s: 0.25,
+            natural_ventilation_floor_active: true,
+            natural_ventilation_zone_pressure_pa: -12.5,
+            natural_ventilation_mass_residual_kg_s: 3.0e-13,
+            natural_ventilation_iterations: 5.0,
+            ..EnvelopeComponentGains::default()
+        };
+        let snapshot = StepSnapshot {
+            step_index: 0,
+            timestamp: FixedOffset::east_opt(0)
+                .expect("UTC is a valid offset")
+                .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
+                .single()
+                .expect("the timestamp is unambiguous"),
+            phases: PhaseSnapshots {
+                post_solvers: Some(SolverCapture {
+                    thermal_update: DomainUpdate::empty(THERMAL),
+                    humidity_update: DomainUpdate::empty(HUMIDITY),
+                    electrical_update: DomainUpdate::empty(ELECTRICAL),
+                    fluid_update: DomainUpdate::empty(FLUID),
+                    envelope_gains: gains,
+                    zip_load_scale: 1.0,
+                    port_load_raw_w: 0.0,
+                    port_load_adjusted_w: 0.0,
+                    residual_w: 0.0,
+                }),
+                ..PhaseSnapshots::default()
+            },
+            actor_skips: 0,
+            actor_calls: 0,
+            actor_error_count: 0,
+            moisture_invariant: None,
+            time_sin: 0.0,
+            time_cos: 0.0,
+            actor_telemetry_keys: Vec::new(),
+        };
+
+        Python::attach(|py| {
+            let rendered = snapshot_to_py(py, &snapshot).expect("the snapshot renders");
+            let dict = rendered
+                .bind(py)
+                .cast::<PyDict>()
+                .expect("the snapshot is a dict");
+            let solvers = dict
+                .get_item("post_solvers")
+                .expect("get_item must not raise")
+                .expect("the solvers phase is present")
+                .cast_into::<PyDict>()
+                .expect("post_solvers is a dict");
+            let number = |key: &str| -> f64 {
+                solvers
+                    .get_item(key)
+                    .expect("get_item must not raise")
+                    .unwrap_or_else(|| panic!("the AFN key '{key}' is present"))
+                    .extract()
+                    .expect("the AFN value is a float")
+            };
+            assert_eq!(number("natural_ventilation_afn_m3_s"), 1.5);
+            assert_eq!(number("natural_ventilation_single_sided_floor_m3_s"), 0.25);
+            assert_eq!(number("natural_ventilation_zone_pressure_pa"), -12.5);
+            assert_eq!(number("natural_ventilation_mass_residual_kg_s"), 3.0e-13);
+            assert_eq!(number("natural_ventilation_iterations"), 5.0);
+            let floor_active: bool = solvers
+                .get_item("natural_ventilation_floor_active")
+                .expect("get_item must not raise")
+                .expect("the floor-active key is present")
+                .extract()
+                .expect("the floor-active value is a bool");
+            assert!(floor_active);
+
+            for legacy in [
+                "natural_ventilation_cw",
+                "natural_ventilation_wind_angle_deg",
+                "natural_ventilation_q_stack_m3_s",
+                "natural_ventilation_q_wind_m3_s",
+                "natural_ventilation_cd_used",
+            ] {
+                assert!(
+                    solvers
+                        .get_item(legacy)
+                        .expect("get_item must not raise")
+                        .is_none(),
+                    "the legacy scalar key '{legacy}' must be absent"
+                );
+            }
         });
     }
 

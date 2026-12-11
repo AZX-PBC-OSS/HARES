@@ -1099,6 +1099,7 @@ dependencies = [
  "frame_golden",
  "hares-control",
  "hares-core",
+ "hares-envelope",
  "hares-equipment",
  "hares-fleet",
  "hares-input",

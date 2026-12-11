@@ -655,6 +655,16 @@ fn duplicated_attribute_name(tag: &BytesStart<'_>, offset: usize) -> Option<Stri
 /// overflows the thread stack and aborts the process.
 const MAX_ELEMENT_DEPTH: usize = 64;
 
+/// The maximum conditioned storeys above grade the parser accepts. The count
+/// is external input and drives per-storey expansion: the natural-ventilation
+/// builder turns every operable window into one AFN aperture per storey band
+/// (`ceil(floors_above_grade)` bands), so an unbounded value would let a
+/// malformed document expand into an unbounded number of apertures, or loop
+/// for effectively forever on a value large enough to saturate the float to
+/// `usize` cast. Ten is far beyond any dwelling the residential scope
+/// declares; a larger value is refused with a typed error rather than clamped.
+const MAX_CONDITIONED_FLOORS_ABOVE_GRADE: f64 = 10.0;
+
 pub fn parse_xml_document(xml: &str) -> Result<XmlNode, HpxmlError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -952,6 +962,19 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             system_id: "construction".to_string(),
             value_received: floors_above_grade.to_string(),
             reason: "the conditioned floors above grade must be positive; a fractional storey (1.5, 2.5) is valid".into(),
+        });
+    }
+    if floors_above_grade > MAX_CONDITIONED_FLOORS_ABOVE_GRADE {
+        return Err(HpxmlError::InvalidField {
+            path: "BuildingSummary/BuildingConstruction/NumberofConditionedFloorsAboveGrade",
+            system_kind: "Building",
+            system_id: "construction".to_string(),
+            value_received: floors_above_grade.to_string(),
+            reason: format!(
+                "the conditioned floors above grade must not exceed \
+                 {MAX_CONDITIONED_FLOORS_ABOVE_GRADE}"
+            )
+            .into(),
         });
     }
     if let Some(total) = total_conditioned_floors
@@ -9935,6 +9958,38 @@ mod tests {
         // Equal counts stay valid: a single-storey home declares 1 of 1.
         let xml = with_total("1", "1");
         parse_building(&xml).expect("above-grade equal to total must parse");
+    }
+
+    #[test]
+    fn excessive_floors_above_grade_is_a_parse_error() {
+        // The storey count drives per-storey AFN aperture expansion, so an
+        // implausible value must fail closed at the input boundary rather than
+        // expand into an unbounded number of apertures.
+        for value in ["11", "12.5", "1000000"] {
+            let xml = SAMPLE_XML.replace(
+                "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+                &format!(
+                    "<NumberofConditionedFloorsAboveGrade>{value}</NumberofConditionedFloorsAboveGrade>"
+                ),
+            );
+            let err =
+                parse_building(&xml).expect_err("an implausible storey count must fail the parse");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("NumberofConditionedFloorsAboveGrade") && msg.contains(value),
+                "error must name the element and the value, got: {msg}"
+            );
+            assert!(
+                msg.contains("must not exceed"),
+                "error must state the constraint, got: {msg}"
+            );
+        }
+        // The cap is inclusive: ten conditioned storeys still parse.
+        let xml = SAMPLE_XML.replace(
+            "<NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>",
+            "<NumberofConditionedFloorsAboveGrade>10</NumberofConditionedFloorsAboveGrade>",
+        );
+        parse_building(&xml).expect("ten storeys is within the cap");
     }
 
     #[test]

@@ -64,6 +64,8 @@ pub enum Unit {
     KilogramPerCubicMeter,
     /// Kilograms per kilogram (a humidity ratio).
     KilogramPerKilogram,
+    /// Pascals (a gauge pressure).
+    Pascal,
     /// Kilopascals (the outdoor pressure).
     Kilopascal,
     /// Metres per second (the wind speed).
@@ -124,6 +126,7 @@ impl Unit {
         Self::CubicMeterPerSecond,
         Self::KilogramPerCubicMeter,
         Self::KilogramPerKilogram,
+        Self::Pascal,
         Self::Kilopascal,
         Self::MeterPerSecond,
         Self::LitrePerDay,
@@ -178,6 +181,7 @@ impl Unit {
             Self::CubicMeterPerSecond => "m3/s",
             Self::KilogramPerCubicMeter => "kg/m3",
             Self::KilogramPerKilogram => "kg/kg",
+            Self::Pascal => "Pa",
             Self::Kilopascal => "kPa",
             Self::MeterPerSecond => "m/s",
             Self::LitrePerDay => "L/day",
@@ -1018,6 +1022,7 @@ mod tests {
         assert_eq!(Unit::Fraction.symbol(), "fraction");
         assert_eq!(Unit::Code.symbol(), "code");
         assert_eq!(Unit::Boolean.symbol(), "bool");
+        assert_eq!(Unit::Pascal.symbol(), "Pa");
     }
 
     #[test]
