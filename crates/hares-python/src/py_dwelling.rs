@@ -1829,7 +1829,6 @@ impl PyDwelling {
         archetype_id: PyEvArchetypeId,
         seed: u64,
     ) -> PyResult<()> {
-        use hares_core::actors::ev_driver::EvDriverActor;
         use hares_equipment::ev::catalog::{EvArchetypeId, VehicleId};
 
         let rust_vid: VehicleId = vehicle_id.into();
@@ -1875,7 +1874,8 @@ impl PyDwelling {
         // The canonical built-in actor name ("EvDriver:<equipment>") takes
         // the place of the driver the EV's actor seed would build, now and
         // on every later rebuild of the built-in actors (set_tariff).
-        let actor = EvDriverActor::new(
+        let actor = ev_driver_actor_for(
+            eq.as_ref(),
             &format!("EvDriver:{}", spec.label),
             spec.label,
             ev_driver_params(spec, preset, seed_bytes, max_power_w),
@@ -2719,6 +2719,30 @@ impl PyDwelling {
         dict.set_item("zones", zones)?;
         Ok(dict.into())
     }
+}
+
+/// Builds the driver actor `add_ev_with_driver` attaches to an EV, carrying
+/// the equipment's nameplate pack-preconditioning capability so the live
+/// driver's cold-charge estimate is supply-aware (the same wiring the
+/// dwelling's built-in `ActorSeed::Ev` path performs). One construction
+/// seam for the Python archetype entry point, exercised by the wiring test
+/// below.
+fn ev_driver_actor_for(
+    equipment: &dyn hares_equipment::Equipment,
+    actor_name: &str,
+    target: &str,
+    params: hares_core::actors::EvDriverParams,
+    day_roll: hares_core::ChaCha8Rng,
+) -> hares_core::actors::EvDriverActor {
+    let pack_preconditioning = match equipment.actor_seed() {
+        Some(hares_equipment::ActorSeed::Ev {
+            pack_preconditioning,
+            ..
+        }) => pack_preconditioning,
+        _ => None,
+    };
+    hares_core::actors::EvDriverActor::new(actor_name, target, params, day_roll)
+        .with_pack_preconditioning(pack_preconditioning)
 }
 
 /// The driver params an EV added through `add_ev_with_driver` is built
@@ -4854,6 +4878,145 @@ mod tests {
                 "{aid}: the catalogue figure must not be the capacity/range quotient"
             );
         }
+    }
+
+    /// `add_ev_with_driver` attaches the EV's nameplate pack-preconditioning
+    /// capability to the live driver, the same wiring the dwelling's built-in
+    /// seed path performs. A cold, derated, connected home session then
+    /// reports the supply-aware two-term estimate, not the ambient fallback
+    /// the driver would publish without the capability. This exercises the
+    /// production `ev_driver_actor_for` seam, so dropping the attachment
+    /// fails it.
+    #[test]
+    fn add_ev_with_driver_attaches_the_equipment_pack_preconditioning() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::PyEv;
+        use hares_core::Actor;
+        use hares_core::actors::EvDriverParams;
+        use hares_equipment::ev::catalog::{EvArchetypeId, VehicleId};
+        use hares_types::{
+            ChargingStrategy, CoreOutput, CoreState, EquipmentId, PlugInPolicy, ScheduleSource,
+            Soc, Telemetry, telemetry_keys as tk,
+        };
+        use rand::SeedableRng;
+
+        let spec = VehicleId::ChevyBoltEv.spec();
+        let preset = EvArchetypeId::DailyCommuterL2.preset();
+        let max_power_w = preset.effective_charging_power_w(spec);
+        let config = super::ev_config_from_py(&PyEv::from_spec_with_preset(
+            spec,
+            preset,
+            Some(max_power_w),
+        ))
+        .expect("EV config");
+        let env = pv_env(30.0, 180.0);
+        let registry = EquipmentRegistry::new();
+        let mut eq = registry
+            .create("EV", config.clone())
+            .expect("EV should be registered");
+        eq.init(&config, &env).expect("EV init");
+
+        // The producer end: the equipment publishes a usable capability.
+        match eq.actor_seed() {
+            Some(hares_equipment::ActorSeed::Ev {
+                pack_preconditioning: Some(capability),
+                ..
+            }) => {
+                assert!(
+                    capability.heater_power_w > 0.0,
+                    "precondition: the default EV carries a pack heater"
+                );
+                assert!(
+                    capability.charge_derate_at_threshold > 0.0,
+                    "precondition: the default EV has a chargeable heater threshold"
+                );
+            }
+            other => {
+                panic!("the EV must publish a pack-preconditioning capability, got {other:?}")
+            }
+        }
+
+        let make_params = || EvDriverParams {
+            strategy: ChargingStrategy::Immediate { target_soc: 1.0 },
+            plug_in_policy: PlugInPolicy::Always,
+            daily_drive_distance_m: ScheduleSource::Constant(48_280.32),
+            departure_time: ScheduleSource::Constant(480.0),
+            trip_duration: ScheduleSource::Constant(600.0),
+            arrival_time: None,
+            event_day_ratio: 0.0,
+            fuel_economy_j_per_m: 626.6045505724814,
+            capacity_j: 216_000_000.0,
+            max_charge_w: 7200.0,
+            average_speed_m_per_s: 13.4112,
+            range_anxiety_distance_m: 32_186.88,
+            away_charge_fraction: 0.0,
+            away_charge_power_w: 6600.0,
+        };
+        let mut actor = super::ev_driver_actor_for(
+            eq.as_ref(),
+            "EvDriver:EV1",
+            "EV1",
+            make_params(),
+            hares_core::ChaCha8Rng::seed_from_u64(42),
+        );
+        // Control: the same actor with no capability attached. The wiring is
+        // proven by the two drivers' estimates differing on the same cold,
+        // derated home session.
+        let mut control = hares_core::actors::EvDriverActor::new(
+            "EvDriver:control",
+            "EV1",
+            make_params(),
+            hares_core::ChaCha8Rng::seed_from_u64(42),
+        )
+        .with_pack_preconditioning(None);
+
+        let mut env = env;
+        env.weather.outdoor_temp_c = -20.0;
+        let mut telemetry = Telemetry::new();
+        telemetry.insert(tk::CHARGE_DERATE, 0.0);
+        telemetry.insert(tk::BATTERY_TEMP_C, -20.0);
+        env.equipment_telemetry.insert("EV1".to_string(), telemetry);
+        let mut by_name = HashMap::new();
+        by_name.insert("EV1".to_string(), EquipmentId(7));
+        actor.resolve_equipment_id(&by_name);
+        control.resolve_equipment_id(&by_name);
+        env.equipment_core.insert(
+            EquipmentId(7),
+            CoreOutput {
+                state: CoreState {
+                    soc: Some(Soc::try_from(0.2).expect("valid test soc")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        out.clear();
+        control.decide(&env, &mut out);
+        let needed = |actor: &dyn Actor| {
+            actor
+                .telemetry()
+                .expect("driver telemetry")
+                .get("needed_charge_hours")
+                .expect("needed_charge_hours key")
+        };
+        let with = needed(&actor);
+        let without = needed(&control);
+        assert!(
+            with.is_finite() && without.is_finite(),
+            "both drivers publish a finite telemetry encoding, got with={with}, \
+             without={without}"
+        );
+        assert!(
+            (with - without).abs() > 0.5,
+            "the live driver must report a different estimate from the same actor without the \
+             capability; got with={with}, without={without} (the capability did not reach the \
+             actor)"
+        );
     }
 }
 

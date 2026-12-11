@@ -1662,3 +1662,145 @@ fn grid_connected_charging_is_not_clamped() {
         "grid-connected charging draws the full EVSE rate, got {charge_w} W"
     );
 }
+
+// ── Pack-preconditioning capability on the driver seed ──
+
+/// The driver seed carries the EV's nameplate pack-preconditioning
+/// capability, derived from the equipment's configured thermal parameters:
+/// the heater and thermal fields verbatim, and the charge derate at the
+/// heater threshold from the equipment's own `min_charge_temp_c` /
+/// `full_power_temp_c` ramp. Without this the live driver's cold-charge
+/// estimate cannot be supply-aware.
+#[test]
+fn actor_seed_publishes_the_pack_preconditioning_capability() {
+    let mut raw = base_raw();
+    raw.insert(KEY_HEATER_POWER_W.to_string(), 5000.0.into());
+    raw.insert(KEY_HEATER_THRESHOLD_C.to_string(), 5.0.into());
+    raw.insert(KEY_MIN_CHARGE_TEMP_C.to_string(), 0.0.into());
+    raw.insert(KEY_FULL_POWER_TEMP_C.to_string(), 10.0.into());
+    raw.insert(KEY_EFFICIENCY.to_string(), 0.8.into());
+    raw.insert(KEY_THERMAL_MASS_J_PER_K.to_string(), 480_000.0.into());
+    raw.insert(KEY_UA_W_PER_K.to_string(), 15.7.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    match ev.actor_seed() {
+        Some(crate::ActorSeed::Ev {
+            pack_preconditioning: Some(capability),
+            ..
+        }) => {
+            assert_eq!(capability.heater_power_w, 5000.0);
+            assert_eq!(capability.pack_thermal_mass_j_per_k, 480_000.0);
+            assert_eq!(capability.pack_ua_w_per_k, 15.7);
+            assert_eq!(capability.heater_threshold_c, 5.0);
+            assert_eq!(capability.charging_efficiency, 0.8);
+            assert!(
+                (capability.charge_derate_at_threshold - 0.5).abs() < 1e-12,
+                "the threshold derate must be linear_temp_derate(5, 0, 10) = 0.5, got {}",
+                capability.charge_derate_at_threshold
+            );
+        }
+        other => panic!("expected a pack-preconditioning capability, got {other:?}"),
+    }
+}
+
+/// A heaterless vehicle still publishes the capability, but with a zero
+/// heater power, so the driver's estimate falls back instead of promising
+/// a warm-up the equipment cannot deliver.
+#[test]
+fn actor_seed_publishes_a_zero_heater_capability_for_a_heaterless_vehicle() {
+    let mut raw = base_raw();
+    raw.insert(KEY_HEATER_POWER_W.to_string(), 0.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    match ev.actor_seed() {
+        Some(crate::ActorSeed::Ev {
+            pack_preconditioning: Some(capability),
+            ..
+        }) => assert_eq!(
+            capability.heater_power_w, 0.0,
+            "a heaterless vehicle must publish a zero heater power"
+        ),
+        other => panic!("expected a pack-preconditioning capability, got {other:?}"),
+    }
+}
+
+/// A heater threshold at or below the plating cutoff yields a zero
+/// threshold derate: preconditioning cannot make the pack chargeable, so
+/// the driver's estimate must fall back rather than promise a charge the
+/// pack could never accept.
+#[test]
+fn actor_seed_threshold_below_the_cutoff_yields_a_zero_threshold_derate() {
+    let mut raw = base_raw();
+    raw.insert(KEY_HEATER_THRESHOLD_C.to_string(), (-5.0).into());
+    raw.insert(KEY_MIN_CHARGE_TEMP_C.to_string(), 0.0.into());
+    raw.insert(KEY_FULL_POWER_TEMP_C.to_string(), 10.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    match ev.actor_seed() {
+        Some(crate::ActorSeed::Ev {
+            pack_preconditioning: Some(capability),
+            ..
+        }) => assert_eq!(
+            capability.charge_derate_at_threshold, 0.0,
+            "a heater threshold at or below the plating cutoff has no chargeable derate"
+        ),
+        other => panic!("expected a pack-preconditioning capability, got {other:?}"),
+    }
+}
+
+/// When a charging-curve LUT is attached, `compute_charging_power_w` bypasses
+/// the linear BMS temperature ramp, so `actor_seed()` must omit the
+/// linear-ramp `PackPreconditioning` shortcut. Clearing the LUT restores it.
+#[test]
+fn actor_seed_omits_pack_preconditioning_when_charging_curve_lut_is_active() {
+    let config = ev_config(base_raw());
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    assert!(
+        matches!(
+            ev.actor_seed(),
+            Some(crate::ActorSeed::Ev {
+                pack_preconditioning: Some(_),
+                ..
+            })
+        ),
+        "precondition: an EV without a LUT publishes PackPreconditioning"
+    );
+
+    let lut = crate::ndinterp::RegularGridInterpolator::new(
+        vec![vec![0.0, 1.0], vec![-20.0, 25.0], vec![0.5], vec![1.0]],
+        vec![0.1f32, 0.1, 0.1, 0.1],
+        crate::ndinterp::ExtrapolationStrategy::Clamp,
+    )
+    .unwrap();
+    ev.set_charging_curve_lut(Some(lut)).unwrap();
+    assert!(
+        matches!(
+            ev.actor_seed(),
+            Some(crate::ActorSeed::Ev {
+                pack_preconditioning: None,
+                ..
+            })
+        ),
+        "a LUT-equipped EV must omit linear-ramp PackPreconditioning"
+    );
+
+    ev.set_charging_curve_lut(None).unwrap();
+    assert!(
+        matches!(
+            ev.actor_seed(),
+            Some(crate::ActorSeed::Ev {
+                pack_preconditioning: Some(_),
+                ..
+            })
+        ),
+        "clearing the LUT must restore PackPreconditioning"
+    );
+}

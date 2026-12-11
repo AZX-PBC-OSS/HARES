@@ -197,13 +197,13 @@ impl ChargingComposer {
 
     /// The most recent needed-charge-hours estimate from preferences
     /// (minimum across all preferences), in the telemetry channel's
-    /// encoding: finite when any preference produced a finite estimate —
+    /// encoding: finite when any preference produced a finite estimate,
     /// including the ambient-curve fallback the refresh substitutes when
-    /// the observed-capability estimate is +∞ (charging physically
-    /// impossible right now; see `refresh_needed_charge_hours`). Returns
-    /// `0.0` only when no preference provides any estimate at all (the
-    /// empty-stack case, unreachable in production), preserving the
-    /// channel's finiteness contract.
+    /// the instantaneous fallback returns `+inf` (see
+    /// `refresh_needed_charge_hours`). Returns `0.0` only when no
+    /// preference provides any estimate at all (the empty-stack case,
+    /// unreachable in production), preserving the channel's finiteness
+    /// contract.
     pub fn last_needed_charge_hours(&self) -> f64 {
         if self.last_needed_charge_hours.is_finite() {
             self.last_needed_charge_hours
@@ -228,17 +228,17 @@ impl ChargingComposer {
             fold_value = fold_value.min(hours);
         }
         let observed = fold_value;
-        // +∞ from the observed-capability estimate means charging is
-        // physically impossible right now (the equipment's published
-        // derate is 0 — pack at/below the plating cutoff, preconditioning
-        // in progress). The control consumers call the estimate directly
-        // and get the true ∞ (maximum urgency); this cached value feeds
-        // the telemetry channel, whose finiteness contract requires a
-        // finite encoding — the ambient-curve fallback (the cold-rate
-        // approximation for the same gap). The blocked state itself is
-        // carried exactly by the equipment's own `CHARGE_DERATE` and
-        // power columns, so the diagnostic contrast (estimate sane,
-        // power zero, derate zero) stays visible where it belongs.
+        // A connected, energized home session with a usable
+        // `PackPreconditioning` capability produces a finite supply-aware
+        // preheat plus hold-charge estimate even at zero observed derate.
+        // `+inf` here comes from the instantaneous fallback when charging is
+        // blocked right now and preconditioning cannot bound the session
+        // (unmet precondition, heaterless or LUT-equipped pack, unplugged,
+        // or de-energized bus). Control consumers read that `+inf` directly
+        // (maximum urgency); this cached value feeds the telemetry channel,
+        // whose finiteness contract requires a finite encoding, so it falls
+        // back to the ambient-curve estimate while the equipment's own
+        // `CHARGE_DERATE` and power columns retain the blocked state.
         self.last_needed_charge_hours = if observed.is_finite() {
             observed
         } else {
@@ -593,6 +593,9 @@ mod tests {
             next_departure_minute: None,
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         }
     }
 
@@ -1558,6 +1561,9 @@ mod tests {
             next_departure_minute: Some(420),
             time_res_minutes: 1.0,
             observed_charge_derate: None,
+            pack_preconditioning: None,
+            pack_temp_c: None,
+            home_plugged_in: false,
         };
 
         let departure_pref = crate::actors::ev_driver::departure::DepartureDeadline {

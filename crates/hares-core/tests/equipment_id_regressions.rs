@@ -67,7 +67,7 @@ fn fixture_dir_with_unserved_zones() -> PathBuf {
 /// Injects a 75 kWh / 11.5 kW Level-2 EV into the fixture's `<Systems>`
 /// element, matching the reported scenario.
 fn inject_ev(hpxml: &str) -> String {
-    common::inject_published_ev(hpxml, "EVVehicle", "EV")
+    common::inject_published_ev(hpxml, "ReproEVVehicle", "ReproEV1")
 }
 
 /// Writes the EV-injected fixture HPXML into `dir` and returns its path.

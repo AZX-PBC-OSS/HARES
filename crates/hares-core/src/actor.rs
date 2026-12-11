@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hares_control::{DispatchRequest, DispatchTarget};
+use hares_equipment::PackPreconditioning;
 use hares_types::{
     ControlCapabilities, EnvironmentState, EquipmentDescriptor, EquipmentId, HaresError, Telemetry,
     TelemetryField, ThermostatAxes, ZoneId,
@@ -27,6 +28,11 @@ pub struct ActorEquipment<'a> {
     pub descriptor: &'a EquipmentDescriptor,
     /// The setpoints its thermostat serves, as the equipment declares them.
     pub thermostat_axes: Option<ThermostatAxes>,
+    /// The EV's nameplate pack-preconditioning capability when the equipment
+    /// publishes one from its `actor_seed()` (`None` for non-EV equipment and
+    /// for LUT-equipped EVs whose charging curve bypasses the linear
+    /// temperature ramp).
+    pub pack_preconditioning: Option<PackPreconditioning>,
 }
 
 /// One target an actor dispatches to, with the control capabilities the

@@ -1729,6 +1729,7 @@ mod tests {
                     IDEAL_ID => Some(ThermostatAxes::Both),
                     _ => None,
                 },
+                pack_preconditioning: None,
             })
             .collect()
     }

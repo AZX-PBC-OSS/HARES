@@ -182,7 +182,7 @@ Gaussian parameterisation.
 
 - Event-based: daily (arrival_minute, duration_minutes, start_soc, weight) sampling
 - **Always** policy (default): plugs in whenever in window
-- **LowSoc** policy: only plugs in if SOC < threshold (default 0.3)
+- **LowSoc** policy: plugs in if SOC < threshold (default 0.3); the range-anxiety backstop can also connect the vehicle above that threshold
 - Arrival/departure times jittered by configurable fuzz minutes
 
 ## Charging Strategy Constraints
@@ -191,6 +191,10 @@ Applied in priority order:
 1. **Immediate Charge Hold**: if `immediate_target_soc` set and SOC >= threshold, charge blocked until `delay_until_hour`
 2. **TOU Peak Avoidance**: charging blocked during peak window `[start_hour, end_hour)` (wrap-around supported)
 3. **Ready-By Mandate**: paces the deficit at the average power that lands `ready_target_soc` by `ready_by_hour` (bounded by the home EVSE rating; a deadline in the past reads as tomorrow's - the departure recurs daily). A cancelled trip's deadline is cleared by the driver (`EvClearReadyBy`), so the mandate never outlives its trip.
+
+## Cold-Charge Estimate
+
+The driver's `needed_charge_hours` estimate keys on the equipment's published charge derate. A derated pack on a connected, energized home session with a usable heater is bounded by the supply-aware time to warm the pack to `heater_threshold_c` and hold it there, with the heater capped by the AC charger headroom left after the hold-temperature charge leg, instead of the `1/derate` singularity that would read a temporarily zero charge capability as an infinite wait. A warm pack (`derate >= 1.0`) keeps the exact full-capability arithmetic, and every other derated case (no heater, unplugged, de-energized bus, or ambient loss outrunning the heater) falls back to the instantaneous bound.
 
 ## V2L / V2G Discharge
 

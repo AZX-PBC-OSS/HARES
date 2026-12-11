@@ -92,15 +92,22 @@ pub fn ev_charge_days_and_peak_cancelled(
             .trim()
             .parse()
             .expect("EV SOC column parses as f64");
+        assert!(soc.is_finite(), "EV SOC must be finite");
         if let Some(prev) = prev_soc
             && soc - prev > RISE_EPSILON
         {
             day_charged = true;
         }
         prev_soc = Some(soc);
-        if let Ok(cancelled) = fields[idx_cancelled].trim().parse::<f64>() {
-            cancelled_peak = cancelled_peak.max(cancelled);
-        }
+        let cancelled: f64 = fields[idx_cancelled]
+            .trim()
+            .parse()
+            .expect("drive-cancelled telemetry parses as f64");
+        assert!(
+            cancelled.is_finite(),
+            "drive-cancelled telemetry must be finite"
+        );
+        cancelled_peak = cancelled_peak.max(cancelled);
         // Day boundaries: every `steps_per_day` rows. The header was
         // consumed, so row 0 is the first data row.
         day += 1;

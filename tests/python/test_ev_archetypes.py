@@ -97,6 +97,77 @@ class TestAddEvWithDriver:
         for _ in dw.timesteps():
             pass
 
+    def test_cold_derated_pack_uses_supply_aware_driver_estimate(self):
+        import math
+
+        from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE
+
+        from hares import ControlSignal, Dwelling, EvConnectionState, SimulationConfig
+
+        weather = ROOT / "tests/fixtures/resstock/2024.2/weather/G5500710.epw"
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            str(weather),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3720,
+                time_res=60,
+                master_seed=0,
+                metrics=False,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+        )
+        dw.initialize()
+        dw.add_ev_with_driver(
+            VehicleId.chevy_bolt_ev(),
+            EvArchetypeId.daily_commuter_l2(),
+            seed=42,
+        )
+
+        # Put the real equipment into a low-SOC, cold, HomePluggedIn state so
+        # the driver observes the committed connection and pack temperature on
+        # the measurement step.
+        vehicle = EV.chevy_bolt_ev()
+        assert vehicle.capacity_j is not None
+        capacity_j = vehicle.capacity_j
+        ev_name = vehicle.name
+        dw.apply_control(ev_name, ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
+        dw.apply_control(ev_name, ControlSignal.ev_drive(energy_j=0.1 * capacity_j))
+        dw.step()
+
+        dw.apply_control(ev_name, ControlSignal.ev_plug_in(EvConnectionState.HomePluggedIn))
+        dw.step()
+
+        equipment = next(eq for eq in dw.equipment() if eq.name == ev_name)
+        pack_temp_c = equipment.telemetry()["battery_temp_c"]
+        assert equipment.telemetry()["charge_derate"] == 0.0
+        equipment_telemetry = dw.telemetry().equipment()
+        soc_before = equipment_telemetry["soc"][equipment_telemetry["names"].index(ev_name)]
+        ambient_c = dw.telemetry().zone()["outdoor_temp_c"]
+        assert 0.0 <= soc_before < 0.9
+
+        dw.step()
+        needed = dw.telemetry().actors()[f"EvDriver:{ev_name}"]["needed_charge_hours"]
+
+        # Independent two-term calculation from the vehicle's nameplate
+        # defaults and the state the actor observed before the reconnected step.
+        efficiency = 0.9
+        threshold_derate = 0.5
+        assert vehicle.max_charging_power_w is not None
+        max_charge_w = vehicle.max_charging_power_w
+        thermal_mass = capacity_j / 3.6e6 * 6.4 * 1000.0
+        ua = 5.0 * (capacity_j / (13.5 * 3.6e6)) ** (2.0 / 3.0)
+        heater_w = min(5000.0, efficiency * (max_charge_w * (1.0 - threshold_derate)))
+        net_heat_w = heater_w - ua * max(5.0 - ambient_c, 0.0)
+        preheat_h = thermal_mass * max(5.0 - pack_temp_c, 0.0) / net_heat_w / 3600.0
+        hold_h = (0.9 - soc_before) * capacity_j / (
+            max_charge_w * efficiency * threshold_derate
+        ) / 3600.0
+        expected = math.ceil((preheat_h + hold_h) * 60.0) / 60.0
+        assert needed == pytest.approx(expected, abs=1e-9)
+
     def test_deterministic_with_same_seed(self):
         results = []
         for _ in range(2):
