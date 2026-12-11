@@ -1269,6 +1269,61 @@ fn water_heater_setpoint_equipment_resolution_stores_celsius() {
 }
 
 // ===========================================================================
+// Water-heating draw from the standard Systems/WaterHeating nesting
+// ===========================================================================
+
+/// The `base-pv-battery` sample declares a low-flow shower head and a 50 ft
+/// `Standard` distribution under the standard `<Systems>/<WaterHeating>`
+/// parent. Resolving it through the public entry point must read both into
+/// the resolved draw.
+#[test]
+fn ochre_sample_low_flow_and_piping_length_reach_the_resolved_draw() {
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml");
+    let building = parse_hpxml(&fixture_path).expect("base-pv-battery should parse");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("resolve_equipment should succeed for base-pv-battery");
+
+    let draw = specs
+        .iter()
+        .find(|s| s.name == "Electric Resistance Water Heater")
+        .expect("the fixture's electric resistance water heater must resolve")
+        .parameters
+        .get("avg_water_draw_l_per_day")
+        .and_then(serde_json::Value::as_f64)
+        .expect("the resolved draw must be present");
+
+    // 3 bedrooms, low-flow fixtures, no usage multiplier. The default piping
+    // length follows the resolver's ft2 -> m2 -> ft2 round trip for the
+    // fixture's 2700 ft2 over 2 conditioned floors.
+    let area_ft2 =
+        hares_physics::units::area_m2_to_ft2(hares_physics::units::area_ft2_to_m2(2700.0));
+    let default_piping_length_m =
+        hares_physics::units::length_ft_to_m(2.0 * (area_ft2 / 2.0).sqrt() + 20.0);
+    let expected = hares_input::combined_daily_hot_water_l(
+        3.0,
+        hares_input::FixtureEfficiency::LowFlow,
+        1.0,
+        &hares_input::DistributionSystem::Standard {
+            pipe_r_value: 0.0,
+            piping_length_m: Some(hares_physics::units::length_ft_to_m(50.0)),
+            default_piping_length_m,
+        },
+    );
+    assert!(
+        (draw - expected).abs() <= 1e-12 * expected,
+        "base-pv-battery must resolve its low-flow 50 ft draw: {draw} vs {expected}"
+    );
+}
+
+// ===========================================================================
 // 10. PV inverter MaxPowerOutput W → kW
 // ===========================================================================
 
@@ -2860,14 +2915,13 @@ fn every_xsd_boolean_site_uses_the_xs_boolean_reader() {
     // Enclosure fragments (sites 0-5) supply their own <Enclosure> content
     // and replace the minimal document's empty walls; appliance fragments
     // (sites 6-8) sit directly under BuildingDetails; the mechanical
-    // ventilation fragments (sites 9-10) are wrapped in <Systems>; the
-    // LowFlow fragment (site 11) also sits directly under BuildingDetails,
-    // which is the layout its parse path reads.
+    // ventilation and water-heating fragments (sites 9-11) are wrapped in
+    // <Systems>.
     let doc = |site: usize, v: &str| {
         let body = fragment(site, v);
         if body.starts_with("<Enclosure>") {
             minimal_xml_with_systems("").replace("<Enclosure><Walls /></Enclosure>", &body)
-        } else if (6..=8).contains(&site) || site == 11 {
+        } else if (6..=8).contains(&site) {
             minimal_xml_with_systems(&body)
         } else {
             minimal_xml_with_systems(&format!("<Systems>{body}</Systems>"))

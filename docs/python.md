@@ -658,6 +658,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- `<WaterFixture>/<LowFlow>` and `<HotWaterDistribution>` are now read
+  from their standard `<Systems>/<WaterHeating>` parent (direct
+  `<WaterHeating>` stays as a fallback), so a low-flow fixture and a
+  declared piping length or recirculation loop reach the draw instead of
+  being silently dropped. One golden was re-captured: `der_pv_battery_900s`,
+  whose `base-pv-battery.xml` low-flow shower head and 50 ft piping length
+  move `avg_water_draw_l_per_day` from 228.33 L/day (60.32 gal/day) to
+  197.19 L/day (52.09 gal/day). The other eleven manifests are bitwise
+  identical in the default and DST comparisons.
+
 - `usage_multiplier` is applied exactly once, at the load that draws the
   power, so a schedule-backed load's multiplier reaches its stepped draw
   instead of being dropped on the CSV-column path or squared on the

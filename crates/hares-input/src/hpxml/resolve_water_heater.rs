@@ -654,10 +654,22 @@ pub(super) fn resolve_water_heaters(
     Ok(())
 }
 
+/// Locate the `<WaterHeating>` section under `<BuildingDetails>`.
+///
+/// Standard HPXML nests `<WaterHeating>` under `<Systems>/<WaterHeating>`;
+/// direct `<BuildingDetails>/<WaterHeating>` is accepted as a legacy fallback
+/// when the standard path is absent.
+fn water_heating_section(details: &XmlNode) -> Option<&XmlNode> {
+    details
+        .path(&[&SYSTEMS, &WATER_HEATING])
+        .or_else(|| details.path(&[&WATER_HEATING]))
+}
+
 /// Parse the combined average daily hot water draw [L/day] and bedroom count from `<BuildingDetails>`.
 ///
 /// Reads `<BuildingSummary>/<BuildingConstruction>/<NumberofBedrooms>`,
-/// `<WaterHeating>/<WaterFixture>/<LowFlow>`, the `<WaterFixturesUsageMultiplier>` extension,
+/// `<Systems>/<WaterHeating>/<WaterFixture>/<LowFlow>` (with a direct
+/// `<WaterHeating>` fallback), the `<WaterFixturesUsageMultiplier>` extension,
 /// and `<HotWaterDistribution>` to compute the OCHRE/ANSI-RESNET 301 draw estimate.
 ///
 /// A missing bedroom count is [`super::HpxmlError::MissingField`] naming the
@@ -700,7 +712,7 @@ fn parse_avg_water_draw_and_bedrooms(
 
     // Fixture efficiency: low-flow if any WaterFixture has <LowFlow>true</LowFlow>.
     let mut any_low_flow = false;
-    if let Some(wh_section) = details.path(&[&WATER_HEATING]) {
+    if let Some(wh_section) = water_heating_section(details) {
         for fixture in descendants_named(wh_section, &WATER_FIXTURE) {
             any_low_flow |=
                 child_bool(fixture, &LOW_FLOW, "WaterFixture/LowFlow", "Water Fixture")?
@@ -718,9 +730,7 @@ fn parse_avg_water_draw_and_bedrooms(
     // resolver already accepts. A present value is validated fail-closed; a
     // malformed, non-finite or negative multiplier is an InvalidField rather
     // than a silent 1.0.
-    let usage_multiplier = match details
-        .path(&[&SYSTEMS, &WATER_HEATING, &EXTENSION])
-        .or_else(|| details.path(&[&WATER_HEATING, &EXTENSION]))
+    let usage_multiplier = match water_heating_section(details).and_then(|wh| wh.child(&EXTENSION))
     {
         Some(ext) => match ext.child(&WATER_FIXTURES_USAGE_MULTIPLIER) {
             Some(node) => parse_usage_multiplier(
@@ -848,13 +858,16 @@ fn parse_water_heater_fuel(
     }
 }
 
-/// Parse `<HotWaterDistribution>` from the `<WaterHeating>` section.
+/// Parse `<HotWaterDistribution>` from `<Systems>/<WaterHeating>` or the legacy
+/// direct `<WaterHeating>` fallback.
 ///
 /// Falls back to `DistributionSystem::Unknown` when the section is absent or the type
 /// is unrecognised.  Default piping length for Standard distribution is derived from
 /// conditioned floor area and number of floors following the OCHRE formula.
 fn parse_distribution_system(details: &XmlNode, n_bedrooms: f64) -> DistributionSystem {
-    let Some(dist_node) = details.path(&[&WATER_HEATING, &HOT_WATER_DISTRIBUTION]) else {
+    let Some(dist_node) =
+        water_heating_section(details).and_then(|wh| wh.child(&HOT_WATER_DISTRIBUTION))
+    else {
         return DistributionSystem::Unknown;
     };
 
@@ -3650,6 +3663,261 @@ mod tests {
             (scaled - baseline * 1.5).abs() <= 1e-12 * baseline,
             "the direct WaterHeating multiplier must keep scaling the draw: \
              baseline={baseline}, scaled={scaled}"
+        );
+    }
+
+    /// Build the `<BuildingDetails>` fragment the water-heating nesting tests
+    /// parse: a 3-bedroom, 1800 ft2, single-floor home whose water-heating
+    /// content the caller supplies.
+    fn water_heating_details(water_heating_xml: &str) -> XmlNode {
+        parse_xml_document(&format!(
+            "<BuildingDetails><BuildingSummary><BuildingConstruction>\
+             <NumberofBedrooms>3</NumberofBedrooms>\
+             <ConditionedFloorArea units=\"ft2\">1800</ConditionedFloorArea>\
+             <NumberofConditionedFloors>1</NumberofConditionedFloors>\
+             </BuildingConstruction></BuildingSummary>{water_heating_xml}</BuildingDetails>"
+        ))
+        .expect("xml")
+    }
+
+    /// The default piping length the resolver derives for the test home,
+    /// mirroring `derive_default_piping_length_m`'s ft2 -> m2 -> ft2 round
+    /// trip so the expected draw matches the resolved one.
+    fn default_piping_length_m(area_ft2: f64, n_floors: f64) -> f64 {
+        let area_ft2 = conv::area_m2_to_ft2(conv::area_ft2_to_m2(area_ft2));
+        conv::length_ft_to_m(2.0 * (area_ft2 / n_floors).sqrt() + 10.0 * n_floors)
+    }
+
+    fn resolved_draw(details: &XmlNode) -> f64 {
+        parse_avg_water_draw_and_bedrooms(details, None)
+            .expect("the draw resolves")
+            .0
+            .expect("a draw is computed")
+    }
+
+    /// A low-flow fixture under the standard `<Systems>/<WaterHeating>` parent
+    /// selects the low-flow efficiency, and a malformed boolean there fails
+    /// closed exactly as the direct-child form does.
+    #[test]
+    fn low_flow_fixture_under_systems_water_heating_reduces_draw() {
+        let draw_for = |low_flow: &str| {
+            resolved_draw(&water_heating_details(&format!(
+                "<Systems><WaterHeating><WaterFixture>\
+                 <WaterFixtureType>shower head</WaterFixtureType>\
+                 <LowFlow>{low_flow}</LowFlow></WaterFixture></WaterHeating></Systems>"
+            )))
+        };
+
+        let low_flow = draw_for("true");
+        let standard = draw_for("false");
+        let expected_low_flow = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::LowFlow,
+            1.0,
+            &DistributionSystem::Unknown,
+        );
+        let expected_standard = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Unknown,
+        );
+        assert!(
+            (low_flow - expected_low_flow).abs() <= 1e-12 * expected_low_flow,
+            "Systems/WaterHeating LowFlow=true must select the low-flow draw: \
+             {low_flow} vs {expected_low_flow}"
+        );
+        assert!(
+            (standard - expected_standard).abs() <= 1e-12 * expected_standard,
+            "Systems/WaterHeating LowFlow=false must keep the standard draw: \
+             {standard} vs {expected_standard}"
+        );
+
+        crate::hpxml::xml_helpers::assert_reads_xs_boolean("WaterFixture/LowFlow", |v| {
+            let details = water_heating_details(&format!(
+                "<Systems><WaterHeating><WaterFixture>\
+                 <WaterFixtureType>shower head</WaterFixtureType>\
+                 <LowFlow>{v}</LowFlow></WaterFixture></WaterHeating></Systems>"
+            ));
+            parse_avg_water_draw_and_bedrooms(&details, None).map(|(draw, _)| draw)
+        });
+    }
+
+    /// `<Systems>/<WaterHeating>/<HotWaterDistribution>` selects the Standard
+    /// branch and applies both the declared piping length and the pipe
+    /// insulation R-value.
+    #[test]
+    fn standard_distribution_under_systems_water_heating_applies_pipe_length_and_insulation() {
+        let draw_for = |piping_length: &str, pipe_r_value: &str| {
+            resolved_draw(&water_heating_details(&format!(
+                "<Systems><WaterHeating><HotWaterDistribution>\
+                 <SystemType><Standard>\
+                 <PipingLength>{piping_length}</PipingLength></Standard></SystemType>\
+                 <PipeInsulation><PipeRValue>{pipe_r_value}</PipeRValue></PipeInsulation>\
+                 </HotWaterDistribution></WaterHeating></Systems>"
+            )))
+        };
+
+        let default_m = default_piping_length_m(1800.0, 1.0);
+        let uninsulated = draw_for("50.0", "0.0");
+        let insulated = draw_for("50.0", "3.0");
+        let expected_uninsulated = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Standard {
+                pipe_r_value: conv::r_value_ip_to_si(0.0),
+                piping_length_m: Some(conv::length_ft_to_m(50.0)),
+                default_piping_length_m: default_m,
+            },
+        );
+        let expected_insulated = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Standard {
+                pipe_r_value: conv::r_value_ip_to_si(3.0),
+                piping_length_m: Some(conv::length_ft_to_m(50.0)),
+                default_piping_length_m: default_m,
+            },
+        );
+        assert!(
+            (uninsulated - expected_uninsulated).abs() <= 1e-12 * expected_uninsulated,
+            "Systems/WaterHeating Standard distribution must apply the declared 50 ft piping \
+             length: {uninsulated} vs {expected_uninsulated}"
+        );
+        assert!(
+            (insulated - expected_insulated).abs() <= 1e-12 * expected_insulated,
+            "Systems/WaterHeating Standard distribution must apply the declared pipe R-value: \
+             {insulated} vs {expected_insulated}"
+        );
+        assert!(
+            insulated < uninsulated,
+            "R-3 IP pipe insulation must reduce the distribution loss: {insulated} vs {uninsulated}"
+        );
+    }
+
+    /// `<Systems>/<WaterHeating>/<HotWaterDistribution>` selects the
+    /// Recirculation branch and applies the branch loop length and pipe
+    /// R-value, rather than falling back to `Unknown`.
+    #[test]
+    fn recirculation_distribution_under_systems_water_heating_applies_recirc_factors() {
+        let draw_for = |pipe_r_value: &str| {
+            resolved_draw(&water_heating_details(&format!(
+                "<Systems><WaterHeating><HotWaterDistribution>\
+                 <SystemType><Recirculation>\
+                 <BranchPipingLoopLength>20.0</BranchPipingLoopLength>\
+                 </Recirculation></SystemType>\
+                 <PipeInsulation><PipeRValue>{pipe_r_value}</PipeRValue></PipeInsulation>\
+                 </HotWaterDistribution></WaterHeating></Systems>"
+            )))
+        };
+
+        let uninsulated = draw_for("0.0");
+        let insulated = draw_for("3.0");
+        let expected_uninsulated = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Recirculation {
+                pipe_r_value: conv::r_value_ip_to_si(0.0),
+                branch_loop_length_m: Some(conv::length_ft_to_m(20.0)),
+            },
+        );
+        let expected_insulated = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Recirculation {
+                pipe_r_value: conv::r_value_ip_to_si(3.0),
+                branch_loop_length_m: Some(conv::length_ft_to_m(20.0)),
+            },
+        );
+        assert!(
+            (uninsulated - expected_uninsulated).abs() <= 1e-12 * expected_uninsulated,
+            "Systems/WaterHeating Recirculation distribution must apply the declared branch \
+             loop length: {uninsulated} vs {expected_uninsulated}"
+        );
+        assert!(
+            (insulated - expected_insulated).abs() <= 1e-12 * expected_insulated,
+            "Systems/WaterHeating Recirculation distribution must apply the declared pipe \
+             R-value: {insulated} vs {expected_insulated}"
+        );
+        let unknown = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::Standard,
+            1.0,
+            &DistributionSystem::Unknown,
+        );
+        assert!(
+            (uninsulated - unknown).abs() > 1e-9,
+            "the Recirculation branch must not resolve as Unknown: {uninsulated} vs {unknown}"
+        );
+    }
+
+    /// When both the standard `<Systems>/<WaterHeating>` and a direct
+    /// `<BuildingDetails>/<WaterHeating>` are present, the standard section
+    /// supplies the fixtures, usage multiplier, and distribution.
+    #[test]
+    fn systems_water_heating_takes_precedence_over_direct_child() {
+        let details = water_heating_details(
+            "<Systems><WaterHeating>\
+             <WaterFixture><WaterFixtureType>shower head</WaterFixtureType>\
+             <LowFlow>true</LowFlow></WaterFixture>\
+             <extension><WaterFixturesUsageMultiplier>1.5</WaterFixturesUsageMultiplier></extension>\
+             <HotWaterDistribution><SystemType><Standard>\
+             <PipingLength>50.0</PipingLength></Standard></SystemType>\
+             </HotWaterDistribution></WaterHeating></Systems>\
+             <WaterHeating>\
+             <WaterFixture><WaterFixtureType>shower head</WaterFixtureType>\
+             <LowFlow>false</LowFlow></WaterFixture>\
+             <extension><WaterFixturesUsageMultiplier>0.5</WaterFixturesUsageMultiplier></extension>\
+             </WaterHeating>",
+        );
+        let expected = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::LowFlow,
+            1.5,
+            &DistributionSystem::Standard {
+                pipe_r_value: 0.0,
+                piping_length_m: Some(conv::length_ft_to_m(50.0)),
+                default_piping_length_m: default_piping_length_m(1800.0, 1.0),
+            },
+        );
+        let draw = resolved_draw(&details);
+        assert!(
+            (draw - expected).abs() <= 1e-12 * expected,
+            "Systems/WaterHeating must win over the direct child: {draw} vs {expected}"
+        );
+    }
+
+    /// The direct `<BuildingDetails>/<WaterHeating>` shorthand keeps resolving
+    /// the low-flow flag and the distribution when `<Systems>` is absent.
+    #[test]
+    fn direct_water_heating_low_flow_and_distribution_still_resolve() {
+        let details = water_heating_details(
+            "<WaterHeating>\
+             <WaterFixture><WaterFixtureType>shower head</WaterFixtureType>\
+             <LowFlow>true</LowFlow></WaterFixture>\
+             <HotWaterDistribution><SystemType><Standard>\
+             <PipingLength>50.0</PipingLength></Standard></SystemType>\
+             </HotWaterDistribution></WaterHeating>",
+        );
+        let expected = combined_daily_hot_water_l(
+            3.0,
+            FixtureEfficiency::LowFlow,
+            1.0,
+            &DistributionSystem::Standard {
+                pipe_r_value: 0.0,
+                piping_length_m: Some(conv::length_ft_to_m(50.0)),
+                default_piping_length_m: default_piping_length_m(1800.0, 1.0),
+            },
+        );
+        let draw = resolved_draw(&details);
+        assert!(
+            (draw - expected).abs() <= 1e-12 * expected,
+            "the direct WaterHeating fallback must resolve low flow and distribution: \
+             {draw} vs {expected}"
         );
     }
 

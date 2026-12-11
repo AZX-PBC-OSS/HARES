@@ -189,20 +189,12 @@ mod tests {
                 "the generator container; no fixture declares one",
             ),
             (
-                "HotWaterDistribution",
-                "a water heater's distribution; no fixture declares one",
-            ),
-            (
                 "InsulationWidth",
                 "a foundation wall's insulation width; no fixture declares one",
             ),
             (
                 "Length",
                 "a duct's or geometry element's length; the fixtures give areas and heights",
-            ),
-            (
-                "LowFlow",
-                "a fixture's low-flow flag; no fixture declares one",
             ),
             (
                 "MaxCapacity",
@@ -226,18 +218,6 @@ mod tests {
             ),
             ("PermanentSpa", "a permanent spa; no fixture declares one"),
             (
-                "PipeInsulation",
-                "a hot-water pipe's insulation; no fixture declares one",
-            ),
-            (
-                "PipeRValue",
-                "a hot-water pipe's insulation R-value; no fixture declares one",
-            ),
-            (
-                "PipingLength",
-                "a hot-water pipe's length; no fixture declares one",
-            ),
-            (
                 "PortableElectricSpa",
                 "a portable spa; no fixture declares one",
             ),
@@ -254,14 +234,6 @@ mod tests {
                 "the cooling setup's start hour; no fixture declares a setup",
             ),
             ("Skylight", "a skylight; no checked-in fixture carries one"),
-            (
-                "Standard",
-                "a water heater's efficiency standard; no fixture declares one",
-            ),
-            (
-                "SystemType",
-                "a cooling system's type wrapper (the ducted/unducted form); the fixtures use the simple CoolingSystemType",
-            ),
             (
                 "Temperature",
                 "the tank temperature element beside HotWaterTemperature; every fixture's tank declares the other form",
@@ -294,7 +266,6 @@ mod tests {
                 "WallHeight",
                 "a wall's or foundation wall's height; the fixtures give the zone heights",
             ),
-            ("WaterFixture", "a water fixture; no fixture declares one"),
             (
                 "WaterHeaterAutosizingFactor",
                 "the water heater's autosizing factor (extension); no fixture declares one",
