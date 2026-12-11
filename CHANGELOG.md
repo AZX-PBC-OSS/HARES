@@ -13,6 +13,23 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: `BmsMode.time_of_use_optimization` applies its
+  `charge_threshold_percentile` and `discharge_threshold_percentile` on the
+  published `[0, 100]` scale instead of passing them unconverted into the
+  Rust field's `[0, 1]` fraction: both percentiles previously selected the
+  day's maximum price at the published `25.0`/`75.0` defaults, so the charge
+  and discharge thresholds coincided. The Python defaults (`25.0`, `75.0`),
+  the `[0, 100]` scale and the `__repr__` read-back are unchanged. Every
+  fallible `BmsMode` factory now validates the whole mode (finite `[0, 1]`
+  SoC fractions, non-negative deadbands, positive `min_duration_steps`,
+  finite non-negative storm wind thresholds and nested base modes) and raises
+  `ValueError` for an invalid value, and `time_of_use_optimization` rejects a
+  charge percentile above the discharge percentile. `python/hares/_hares.pyi`
+  gains the previously missing
+  `price_deadband`, `min_duration_steps`, `soc_deadband`,
+  `dr_deactivation_multiplier` and `wind_speed_deactivation_threshold_m_s`
+  parameters.
+
 - Changed: equipment `zone_id`, `duct_zone_id` and `basement_zone_id` parsing
   fails closed. A present but malformed zone id (zero, negative, fractional,
   out of range, non-finite, or a wrong type such as a string, boolean or

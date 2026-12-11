@@ -3,6 +3,8 @@ StormWatchTrigger, and DepartureConstraint bindings."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 
 from hares import (
@@ -44,6 +46,16 @@ def test_bms_tou_optimization() -> None:
     assert "reserve_soc=0.2" in r
     assert "charge_threshold_percentile=25" in r
     assert "discharge_threshold_percentile=75" in r
+
+
+def test_bms_tou_repr_scales_percentiles_without_float_noise() -> None:
+    mode = BmsMode.time_of_use_optimization(
+        charge_threshold_percentile=7.0,
+        discharge_threshold_percentile=93.0,
+    )
+    r = repr(mode)
+    assert "charge_threshold_percentile=7," in r
+    assert "discharge_threshold_percentile=93," in r
 
 
 def test_bms_backup_reserve() -> None:
@@ -181,6 +193,153 @@ def test_bms_mode_validation_rejects_bad_soc() -> None:
         BmsMode.self_consumption(min_soc=-0.1, max_soc=1.0)
     with pytest.raises(ValueError, match="min_soc must be <= max_soc"):
         BmsMode.self_consumption(min_soc=0.9, max_soc=0.1)
+
+
+@pytest.mark.parametrize("percentile", [0.0, 100.0], ids=["zero", "hundred"])
+def test_bms_tou_percentile_boundaries_accepted(percentile: float) -> None:
+    mode = BmsMode.time_of_use_optimization(
+        charge_threshold_percentile=percentile,
+        discharge_threshold_percentile=100.0,
+    )
+    assert f"charge_threshold_percentile={percentile:g}" in repr(mode)
+
+
+@pytest.mark.parametrize(
+    "percentile",
+    [float("nan"), float("inf"), -1.0, 101.0],
+    ids=["nan", "inf", "below_zero", "above_hundred"],
+)
+def test_bms_tou_percentile_out_of_range_rejected(percentile: float) -> None:
+    with pytest.raises(
+        ValueError, match=r"charge_threshold_percentile must be in \[0\.0, 100\.0\]"
+    ):
+        BmsMode.time_of_use_optimization(
+            charge_threshold_percentile=percentile,
+            discharge_threshold_percentile=100.0,
+        )
+
+
+@pytest.mark.parametrize(
+    "percentile",
+    [float("nan"), float("inf"), -1.0, 101.0],
+    ids=["nan", "inf", "below_zero", "above_hundred"],
+)
+def test_bms_tou_discharge_percentile_out_of_range_rejected(percentile: float) -> None:
+    with pytest.raises(
+        ValueError, match=r"discharge_threshold_percentile must be in \[0\.0, 100\.0\]"
+    ):
+        BmsMode.time_of_use_optimization(
+            charge_threshold_percentile=0.0,
+            discharge_threshold_percentile=percentile,
+        )
+
+
+def test_bms_tou_inverted_percentiles_rejected() -> None:
+    with pytest.raises(ValueError, match="charge_threshold_percentile"):
+        BmsMode.time_of_use_optimization(
+            charge_threshold_percentile=80.0,
+            discharge_threshold_percentile=20.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "build"),
+    [
+        (
+            "surplus_deadband_w",
+            lambda: BmsMode.self_consumption(surplus_deadband_w=-1.0),
+        ),
+        ("soc_deadband", lambda: BmsMode.backup_reserve(soc_deadband=-1.0)),
+        (
+            "dr_deactivation_multiplier",
+            lambda: BmsMode.demand_response(
+                base_mode=BmsMode.manual(), dr_deactivation_multiplier=-1.0
+            ),
+        ),
+        (
+            "wind_speed_threshold_m_s",
+            lambda: BmsMode.storm_watch(
+                trigger="weather_signal", wind_speed_threshold_m_s=-1.0
+            ),
+        ),
+        (
+            "min_duration_steps",
+            lambda: BmsMode.time_of_use_optimization(min_duration_steps=0),
+        ),
+        (
+            "price_deadband",
+            lambda: BmsMode.time_of_use_optimization(price_deadband=-1.0),
+        ),
+        (
+            "min_duration_steps",
+            lambda: BmsMode.demand_response(BmsMode.manual(), min_duration_steps=0),
+        ),
+        (
+            "min_duration_steps",
+            lambda: BmsMode.storm_watch(min_duration_steps=0),
+        ),
+        (
+            "wind_speed_deactivation_threshold_m_s",
+            lambda: BmsMode.storm_watch(
+                trigger="weather_signal", wind_speed_deactivation_threshold_m_s=-1.0
+            ),
+        ),
+    ],
+    ids=[
+        "self_consumption_surplus_deadband_w",
+        "backup_reserve_soc_deadband",
+        "demand_response_dr_deactivation_multiplier",
+        "storm_watch_wind_speed_threshold",
+        "tou_min_duration_steps",
+        "tou_price_deadband",
+        "demand_response_min_duration_steps",
+        "storm_watch_min_duration_steps",
+        "storm_watch_wind_speed_deactivation_threshold",
+    ],
+)
+def test_bms_factories_reject_invalid_deadbands_durations_and_thresholds(
+    field: str, build: Callable[[], BmsMode]
+) -> None:
+    with pytest.raises(ValueError, match=field):
+        build()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: BmsMode.time_of_use_optimization(min_duration_steps=-1),
+        lambda: BmsMode.demand_response(BmsMode.manual(), min_duration_steps=-1),
+        lambda: BmsMode.storm_watch(min_duration_steps=-1),
+    ],
+    ids=["time_of_use", "demand_response", "storm_watch"],
+)
+def test_bms_factories_reject_negative_min_duration(build: Callable[[], BmsMode]) -> None:
+    with pytest.raises(ValueError, match="min_duration_steps"):
+        build()
+
+
+@pytest.mark.parametrize(
+    ("with_duration", "without_duration"),
+    [
+        (
+            lambda: BmsMode.time_of_use_optimization(min_duration_steps=2),
+            BmsMode.time_of_use_optimization,
+        ),
+        (
+            lambda: BmsMode.demand_response(BmsMode.manual(), min_duration_steps=2),
+            lambda: BmsMode.demand_response(BmsMode.manual()),
+        ),
+        (
+            lambda: BmsMode.storm_watch(min_duration_steps=2),
+            BmsMode.storm_watch,
+        ),
+    ],
+    ids=["time_of_use", "demand_response", "storm_watch"],
+)
+def test_bms_factories_accept_positive_min_duration(
+    with_duration: Callable[[], BmsMode], without_duration: Callable[[], BmsMode]
+) -> None:
+    assert with_duration() != without_duration()
 
 
 def test_bms_scheduled_empty_rejects() -> None:
