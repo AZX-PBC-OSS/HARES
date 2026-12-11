@@ -353,6 +353,24 @@ pub(crate) enum DxAxis {
     Heating,
 }
 
+/// Whether the runtime treats this spec as a mini-split.
+pub(crate) fn is_mini_split_spec(spec: &EquipmentSpec) -> bool {
+    matches!(spec.name.as_str(), "MSHP Cooler" | "MSHP Heater")
+        || (spec.name == "Air Conditioner"
+            && spec.parameters.get("system_type").and_then(Value::as_str) == Some("mini-split"))
+}
+
+/// Whether a measured capacity table already describes the runtime ladder.
+/// Every cooling table and every multi-entry heating table is authoritative.
+/// A one-capacity mini-split heater instead expands through the fallback.
+pub(crate) fn measured_capacity_table_is_authoritative(
+    params: &Map<String, Value>,
+    axis: DxAxis,
+) -> bool {
+    extract_stage_values(params, axis.stage_capacity_key())
+        .is_some_and(|stages| !axis.is_heating() || stages.len() > 1)
+}
+
 impl DxAxis {
     /// The axis a programmatic DX equipment family resolves, or `None` for a
     /// spec the composition-time resolver does not own.
@@ -448,6 +466,7 @@ pub fn resolve_dx_spec_with_defaults(
     normalize_dx_speed_control_mode(&mut spec.parameters, &display)?;
     let mut changed = fold_declared_rating(
         &mut spec.parameters,
+        &name,
         is_ductless,
         axis.is_heating(),
         &display,
@@ -613,6 +632,7 @@ pub fn resolve_dx_spec_with_defaults(
     // EIR is not autosized: deriving it now keeps the deferred rebuild
     // identical to an up-front resolve, including when no rating remains.
     changed |= derive_eir_from_final_stage(&mut spec.parameters, axis, &name);
+    validate_runtime_stage_ladders(spec, axis)?;
 
     // A measured capacity ladder bypasses rating fabrication, but it must
     // not strand a multi-speed CSPF unit on the fixed-speed analytical EIR
@@ -933,6 +953,7 @@ fn set_param_str(params: &mut Map<String, Value>, key: &str, value: &str) -> boo
 /// changed.
 fn fold_declared_rating(
     params: &mut Map<String, Value>,
+    equipment_name: &str,
     is_ductless: bool,
     is_heating: bool,
     display: &str,
@@ -958,8 +979,48 @@ fn fold_declared_rating(
             .into(),
         ));
     }
+    use HvacRatingKind::{Ceer, Cop, Cspf, Eer, Eer2, Hspf, Hspf2, KwPerTon, Seer, Seer2};
+    let supported = if is_heating {
+        matches!(rating.kind, Hspf | Hspf2 | Cop)
+    } else if equipment_name == "Room AC" {
+        matches!(rating.kind, Eer | Eer2 | Ceer | KwPerTon | Cop | Cspf)
+    } else {
+        matches!(
+            rating.kind,
+            Seer | Seer2 | Eer | Eer2 | KwPerTon | Cop | Cspf
+        )
+    };
+    if !supported {
+        return Err(HpxmlError::Parse(
+            format!(
+                "equipment '{display}': rating kind {} is not supported for {equipment_name}",
+                rating.kind.as_str()
+            )
+            .into(),
+        ));
+    }
     let canonical = canonicalize_rating(rating.kind, rating.value, is_ductless);
     let mut changed = false;
+    // The declared rating is the current efficiency declaration. Remove every
+    // older channel before writing it: the multi-speed lookup prefers SEER or
+    // HSPF over the generic channel, so a stale alternate would otherwise win
+    // over an EER/COP rating and silently resolve the wrong equipment.
+    let (generic_value_key, generic_units_key) = if is_heating {
+        ("heating_efficiency", "heating_efficiency_units")
+    } else {
+        ("cooling_efficiency", "cooling_efficiency_units")
+    };
+    for key in [
+        "efficiency_seer",
+        "efficiency_eer",
+        "efficiency_hspf",
+        "efficiency_cop",
+        "efficiency_afue",
+        generic_value_key,
+        generic_units_key,
+    ] {
+        changed |= params.remove(key).is_some();
+    }
     let specific = match canonical.kind {
         HvacRatingKind::Seer => Some("efficiency_seer"),
         HvacRatingKind::Eer => Some("efficiency_eer"),
@@ -977,11 +1038,6 @@ fn fold_declared_rating(
     if let Some(key) = specific {
         changed |= set_param_f64(params, key, canonical.value);
     }
-    let (generic_value_key, generic_units_key) = if is_heating {
-        ("heating_efficiency", "heating_efficiency_units")
-    } else {
-        ("cooling_efficiency", "cooling_efficiency_units")
-    };
     changed |= set_param_f64(params, generic_value_key, canonical.value);
     changed |= set_param_str(params, generic_units_key, canonical.kind.unit_label());
     // A raw CSPF keeps its own generic channel so the multi-speed path can
@@ -1166,6 +1222,73 @@ fn dx_scalar_eir_key(axis: DxAxis, equipment_name: &str) -> &'static str {
     } else {
         "cooling_eir"
     }
+}
+
+/// Check measured EIR/SHR tables against the capacity ladder the equipment
+/// will actually build. This includes ratio-derived ladders and the shared
+/// mini-split fallback, rather than only the declared `number_of_speeds`.
+fn validate_runtime_stage_ladders(
+    spec: &EquipmentSpec,
+    axis: DxAxis,
+) -> std::result::Result<(), HpxmlError> {
+    let params = &spec.parameters;
+    let absolute = extract_stage_values(params, axis.stage_capacity_key());
+    let ratios = extract_stage_values(params, axis.stage_ratio_key());
+    let is_mini_split = is_mini_split_spec(spec);
+    let fallback_len = || {
+        let declared = speed_control_mode_from_params(params, axis.is_heating())
+            .and_then(SpeedControlMode::declared_stage_count);
+        hares_equipment::hvac::heat_pump::mini_split_fallback_capacity_ratios(
+            axis.is_heating(),
+            declared,
+            params
+                .get("min_compressor_fraction")
+                .and_then(Value::as_f64),
+        )
+        .len()
+    };
+    // A one-capacity mini-split heater expands to its fallback ladder. Every
+    // other explicit absolute table is authoritative, followed by a resolved
+    // ratio table, then the fallback, then the ordinary scalar stage.
+    let capacity_stages = if is_mini_split
+        && axis.is_heating()
+        && absolute.is_some()
+        && !measured_capacity_table_is_authoritative(params, axis)
+    {
+        fallback_len()
+    } else if let Some(stages) = absolute {
+        stages.len()
+    } else if let Some(stages) = ratios {
+        stages.len()
+    } else if is_mini_split {
+        fallback_len()
+    } else {
+        1
+    };
+    let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+    let check = |field: &str, values: Option<Vec<f64>>| -> std::result::Result<(), HpxmlError> {
+        if let Some(values) = values
+            && values.len() != capacity_stages
+        {
+            return Err(HpxmlError::Parse(
+                format!(
+                    "equipment '{display}': {field} has {} stage(s) but the runtime capacity \
+                     ladder has {capacity_stages}; supply matching stage tables or none",
+                    values.len()
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    };
+    check(
+        "stage_eirs",
+        extract_stage_values(params, axis.stage_eir_key()),
+    )?;
+    if axis == DxAxis::Cooling {
+        check("stage_shrs", extract_stage_values(params, "shr"))?;
+    }
+    Ok(())
 }
 
 /// Derive an omitted scalar EIR from the final declared stage EIR.
@@ -1497,6 +1620,24 @@ fn hspf_from_params(params: &Map<String, Value>) -> Option<f64> {
                 .and_then(Value::as_str)?;
             if units.eq_ignore_ascii_case("HSPF") {
                 params.get("heating_efficiency").and_then(Value::as_f64)
+            } else {
+                None
+            }
+        })
+}
+
+/// Extract the cooling COP from the params map. Air-source heat pumps may
+/// state a COP rating rather than SEER/EER; the cooling EIR is its reciprocal.
+fn cooling_cop_from_params(params: &Map<String, Value>) -> Option<f64> {
+    params
+        .get("efficiency_cop")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            let units = params
+                .get("cooling_efficiency_units")
+                .and_then(Value::as_str)?;
+            if units.eq_ignore_ascii_case("COP") {
+                params.get("cooling_efficiency").and_then(Value::as_f64)
             } else {
                 None
             }
@@ -2141,24 +2282,29 @@ fn try_build_central_ac_config(
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     // A measured scalar EIR wins. Otherwise SEER then EER supply the
-    // analytical rating conversion; CSPF has already landed as EER.
+    // analytical rating conversion; COP uses its reciprocal, and CSPF has
+    // already landed as EER.
     let measured_eir = params.get("eir").and_then(Value::as_f64);
     let stated_efficiency = seer_from_params(params).or_else(|| eer_from_params(params));
     let eir = match (measured_eir, stated_efficiency) {
         (Some(eir), _) => eir,
         (None, Some(efficiency)) => BTU_PER_HR_PER_W / efficiency.max(1e-6),
         (None, None) => {
-            return Err(HpxmlError::MissingField {
-                path: "CoolingSystem/AnnualCoolingEfficiency",
-                system_kind: "Central AC",
-                system_id: params
-                    .get("equipment_id")
-                    .and_then(Value::as_u64)
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
-                reason: "no EIR, SEER, EER, or CSPF rating on the cooling system; \
-                         provide a measured EIR or an AnnualCoolingEfficiency",
-            });
+            if let Some(cop) = cooling_cop_from_params(params) {
+                1.0 / cop.max(1e-6)
+            } else {
+                return Err(HpxmlError::MissingField {
+                    path: "CoolingSystem/AnnualCoolingEfficiency",
+                    system_kind: "Central AC",
+                    system_id: params
+                        .get("equipment_id")
+                        .and_then(Value::as_u64)
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    reason: "no EIR, SEER, EER, COP, or CSPF rating on the cooling system; \
+                             provide a measured EIR or an AnnualCoolingEfficiency",
+                });
+            }
         }
     };
     let Some(capacity_w) = params.get("cooling_capacity_w").and_then(Value::as_f64) else {
@@ -2306,30 +2452,33 @@ fn cooling_capacity_w_from_params(
 ///
 /// `HpxmlError::MissingField` naming `CoolingSystem/CoolingCapacity` when
 /// the cooling capacity is absent or `CoolingSystem/AnnualCoolingEfficiency`
-/// (EER, CEER, or CSPF) when the efficiency is absent, or a `from_typed` failure
-/// naming the equipment and the config type.
+/// (EER, CEER, COP, kW/ton, or CSPF) when the efficiency is absent, or a
+/// `from_typed` failure naming the equipment and the config type.
 fn try_build_room_ac_config(
     name: &str,
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = cooling_capacity_w_from_params(params, name, "Room AC")?;
-    // Room ACs are rated with EER, CEER, or CSPF, not SEER. SEER cannot be
-    // substituted because the test conditions and cycling correction factors
-    // differ; treating SEER as EER would overestimate efficiency by ~10-15%.
+    // Room ACs are rated with EER, CEER, COP, kW/ton, or CSPF, not SEER.
+    // SEER cannot be substituted because the test conditions and cycling
+    // correction factors differ.
     let measured_eir = params.get("eir").and_then(Value::as_f64);
     let eer = eer_from_params(params);
     let eir = match (measured_eir, eer) {
         (Some(eir), _) => eir,
         (None, Some(eer)) => BTU_PER_HR_PER_W / eer.max(1e-6),
         (None, None) => {
-            return Err(HpxmlError::MissingField {
-                path: "CoolingSystem/AnnualCoolingEfficiency",
-                system_kind: "Room AC",
-                system_id: name.to_string(),
-                reason: "Room ACs accept a measured EIR or an EER, CEER, or CSPF rating, \
-                         not SEER; provide EIR or AnnualCoolingEfficiency with \
-                         Units='EER', 'CEER', or 'CSPF'",
-            });
+            if let Some(cop) = cooling_cop_from_params(params) {
+                1.0 / cop.max(1e-6)
+            } else {
+                return Err(HpxmlError::MissingField {
+                    path: "CoolingSystem/AnnualCoolingEfficiency",
+                    system_kind: "Room AC",
+                    system_id: name.to_string(),
+                    reason: "Room ACs accept a measured EIR or an EER, CEER, COP, kW/ton, \
+                             or CSPF rating, not SEER; provide EIR or AnnualCoolingEfficiency",
+                });
+            }
         }
     };
 
@@ -2680,8 +2829,8 @@ fn try_build_heat_pump_cooler_config(
             seer_from_params(params)
                 .or_else(|| {
                     // Multi-speed EER systems retain their stage-EIR representation.
-                    // Without stage EIRs, EER and converted COP or kW/ton ratings need
-                    // the same direct conversion that SEER receives.
+                    // Without stage EIRs, EER and kW/ton-derived ratings need the
+                    // same direct conversion that SEER receives.
                     if stage_cooling_eirs.is_none() {
                         eer_from_params(params)
                     } else {
@@ -2689,6 +2838,15 @@ fn try_build_heat_pump_cooler_config(
                     }
                 })
                 .map(|efficiency| BTU_PER_HR_PER_W / efficiency.max(1e-6))
+        })
+        .or_else(|| {
+            // A COP-rated cooler uses the reciprocal directly rather than the
+            // SEER/EER conversion. Stage EIRs remain authoritative when present.
+            if stage_cooling_eirs.is_none() {
+                cooling_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6))
+            } else {
+                None
+            }
         });
     let shr = params.get("shr").and_then(Value::as_f64);
     let fan_power_w = fan_power_from_params(params);
@@ -5217,11 +5375,10 @@ fn apply_multispeed_parameters_with_curve_emission(
         params.get(cap_key).and_then(Value::as_f64)
     };
 
-    // Try primary efficiency key, then fall back to generic efficiency key
-    // with its companion units key to derive the correct eff_kind.
-    // HPXML Ground-source heat pumps commonly use COP for heating and
-    // EER for cooling rather than HSPF/SEER; the generic efficiency field
-    // carries the value while the companion _units field names the kind.
+    // Try the primary efficiency key, then the generic key with its companion
+    // units, then the axis's specific alternate channels. HPXML ground-source
+    // heat pumps commonly use COP for heating and EER for cooling rather than
+    // HSPF/SEER; programmatic raw specs use the specific spellings directly.
     let efficiency_key_and_kind: Option<(&str, HvacRatingKind, f64)> = params
         .get(primary_eff_key)
         .and_then(Value::as_f64)
@@ -5244,6 +5401,20 @@ fn apply_multispeed_parameters_with_curve_emission(
                 .and_then(HvacRatingKind::from_label)
                 .unwrap_or(primary_eff_kind);
             Some((generic_key, kind, value))
+        })
+        .or_else(|| {
+            [
+                ("efficiency_eer", HvacRatingKind::Eer),
+                ("efficiency_cop", HvacRatingKind::Cop),
+            ]
+            .into_iter()
+            .filter(|(_, kind)| !is_heating || *kind == HvacRatingKind::Cop)
+            .find_map(|(key, kind)| {
+                params
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .map(|value| (key, kind, value))
+            })
         });
 
     let Some((_eff_key_used, eff_kind_used, efficiency_value)) = efficiency_key_and_kind else {

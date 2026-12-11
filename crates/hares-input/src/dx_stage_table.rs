@@ -22,7 +22,10 @@ use hares_equipment::hvac::heat_pump::mini_split_fallback_capacity_ratios;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::hpxml::resolve_hvac::{DxAxis, extract_stage_values, speed_control_mode_from_params};
+use crate::hpxml::resolve_hvac::{
+    DxAxis, extract_stage_values, is_mini_split_spec, measured_capacity_table_is_authoritative,
+    speed_control_mode_from_params,
+};
 use crate::hvac_rating::HvacRating;
 
 /// The resolved stage table of one DX equipment spec.
@@ -107,20 +110,28 @@ impl HvacStageTable {
         // run, so an autosized rebuild's ladder matches an up-front resolve
         // bit for bit (`ratio * rated`, the resolver's own multiplication).
         let rated_capacity_w = params.get(axis.capacity_key()).and_then(Value::as_f64);
-        let mut stage_capacities_w = extract_stage_values(params, axis.stage_capacity_key())
-            .or_else(|| {
-                stage_capacity_ratios
-                    .as_ref()
-                    .zip(rated_capacity_w)
-                    .map(|(ratios, rated)| ratios.iter().map(|ratio| ratio * rated).collect())
-            });
-        if stage_capacities_w.is_none()
-            && params
-                .get("number_of_speeds")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                == 1
-        {
+        let absolute = extract_stage_values(params, axis.stage_capacity_key());
+        // A one-capacity mini-split heater is not a complete measured ladder:
+        // the runtime expands it, so the ratios just derived must reconstruct
+        // the absolute stages here too instead of the scalar winning again.
+        let expand_single_capacity = absolute.is_some()
+            && !measured_capacity_table_is_authoritative(params, axis)
+            && stage_capacity_ratios.is_some();
+        let mut stage_capacities_w = if expand_single_capacity {
+            None
+        } else {
+            absolute
+        }
+        .or_else(|| {
+            stage_capacity_ratios
+                .as_ref()
+                .zip(rated_capacity_w)
+                .map(|(ratios, rated)| ratios.iter().map(|ratio| ratio * rated).collect())
+        });
+        if stage_capacities_w.is_none() && !is_mini_split_spec(spec) {
+            // Every non-mini-split runtime falls back to its scalar capacity
+            // when no measured or rating-derived ladder exists, even if a
+            // caller left a contradictory legacy speed count beside it.
             stage_capacities_w = rated_capacity_w.map(|capacity| vec![capacity]);
         }
         let curves = curves_from_params(params);
@@ -167,15 +178,14 @@ pub fn declares_autosize(spec: &crate::EquipmentSpec) -> bool {
 /// scalar stage.
 fn fallback_stage_capacity_ratios(spec: &crate::EquipmentSpec, axis: DxAxis) -> Option<Vec<f64>> {
     let params = &spec.parameters;
-    let is_mini_split = matches!(spec.name.as_str(), "MSHP Cooler" | "MSHP Heater")
-        || (spec.name == "Air Conditioner"
-            && params.get("system_type").and_then(Value::as_str) == Some("mini-split"));
-    if !is_mini_split {
+    if !is_mini_split_spec(spec) {
         return None;
     }
-    // A declared measured stage table is authoritative: the runtime uses it
-    // rather than the fallback, so the inspection surface must too.
-    if extract_stage_values(params, axis.stage_capacity_key()).is_some() {
+    // A measured table with two or more stages is authoritative on both axes,
+    // and every measured cooling table is authoritative. A one-capacity
+    // mini-split heater is different: its runtime expands that rated capacity
+    // into this same fallback ladder, so inspection must expand it too.
+    if measured_capacity_table_is_authoritative(params, axis) {
         return None;
     }
     let declared_stage_count = speed_control_mode_from_params(params, axis.is_heating())
@@ -443,6 +453,33 @@ mod tests {
         );
     }
 
+    /// A one-capacity mini-split heater expands to the runtime fallback
+    /// ladder, including the absolute capacities reconstructed from its rated
+    /// scalar, rather than reporting a single-stage table the unit does not run.
+    #[test]
+    fn mini_split_heater_one_capacity_reports_the_expanded_fallback_ladder() {
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+        params.insert("heating_capacity_w_stage_0".to_string(), json!(10_000.0));
+        params.insert("heating_eir".to_string(), json!(0.35));
+        params.insert("number_of_speeds".to_string(), json!(1));
+        let table = HvacStageTable::from_spec(&spec("MSHP Heater", params))
+            .expect("a mini-split heater has a stage table");
+        assert_eq!(
+            table.stage_capacity_ratios,
+            Some(hares_equipment::hvac::heat_pump::constants::MSHP_DEFAULT_STAGE_RATIOS.to_vec())
+        );
+        assert_eq!(table.stage_capacities_w.as_ref().map(Vec::len), Some(4));
+        assert_eq!(
+            table
+                .stage_capacities_w
+                .expect("the fallback ladder is absolute")
+                .last()
+                .copied(),
+            Some(12_000.0)
+        );
+    }
+
     /// A measured absolute stage table is authoritative: the fallback does
     /// not replace it, and no ratio channel is fabricated.
     #[test]
@@ -464,6 +501,7 @@ mod tests {
         let mut params = Map::new();
         params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
         params.insert("cooling_eir".to_string(), json!(0.3));
+        params.insert("number_of_speeds".to_string(), json!(2));
         let table = HvacStageTable::from_spec(&spec("Air Conditioner", params))
             .expect("a DX spec has a stage table");
         assert_eq!(table.stage_capacity_ratios, None);

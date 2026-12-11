@@ -418,6 +418,100 @@ fn cop_rating_queries_the_cop_family() {
         Some(&json!(1)),
         "a missing COP family collapses the axis to one speed"
     );
+    let cfg: hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig = typed(&spec);
+    assert_eq!(
+        cfg.common.cooling_eir,
+        Some(0.25),
+        "the COP rating must still supply the scalar EIR after the stage-table miss"
+    );
+}
+
+/// The raw specific-COP channel reaches the same stage lookup as a typed
+/// rating instead of being mistaken for a missing efficiency declaration.
+#[test]
+fn raw_cop_efficiency_uses_the_cop_stage_lookup() {
+    let defaults = repo_defaults();
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("number_of_speeds".to_string(), json!(2));
+    params.insert("speed_control_mode".to_string(), json!("two_speed"));
+    params.insert("efficiency_cop".to_string(), json!(4.0));
+    let mut spec = dx_spec("ASHP Cooler", params);
+    let mut warnings = Vec::new();
+
+    resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut warnings)
+        .expect("the raw COP efficiency resolves");
+
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.message.contains("requests COP 4")),
+        "the raw COP value reaches the resolver: {warnings:?}"
+    );
+    assert_eq!(spec.parameters.get("number_of_speeds"), Some(&json!(1)));
+    let cfg: hares_equipment::hvac::heat_pump_config::HeatPumpCoolerConfig = typed(&spec);
+    assert_eq!(cfg.common.cooling_eir, Some(0.25));
+}
+
+/// A central air conditioner accepts a COP rating and converts it to EIR
+/// directly, rather than applying the SEER/EER conversion a second time.
+#[test]
+fn central_ac_cop_rating_supplies_scalar_eir() {
+    let defaults = repo_defaults();
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("rating".to_string(), json!({"kind": "COP", "value": 4.0}));
+    let mut spec = dx_spec("Air Conditioner", params);
+
+    resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+        .expect("a COP-rated central AC resolves");
+
+    let cfg: CentralAirConditionerConfig = typed(&spec);
+    assert_eq!(cfg.eir, 0.25);
+}
+
+/// A room AC accepts the cooling-specific COP and kW/ton ratings that the
+/// HPXML channel accepts, converting each to its scalar EIR exactly once.
+#[test]
+fn room_ac_cop_and_kw_per_ton_ratings_supply_scalar_eir() {
+    let defaults = repo_defaults();
+    for (kind, value, expected) in [
+        ("COP", 4.0, 0.25),
+        ("KW_PER_TON", 1.0, 3.412_141_633 / 12.0),
+    ] {
+        let mut params = Map::new();
+        params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
+        params.insert("rating".to_string(), json!({"kind": kind, "value": value}));
+        let mut spec = dx_spec("Room AC", params);
+
+        resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .unwrap_or_else(|err| panic!("{kind} room AC resolves: {err}"));
+
+        let cfg: RoomAcConfig = typed(&spec);
+        assert_eq!(cfg.eir, expected, "{kind}");
+    }
+}
+
+/// A rating from the wrong operating axis must not silently leave a heat
+/// pump on its built-in scalar efficiency default.
+#[test]
+fn heat_pump_rejects_ratings_from_the_wrong_axis() {
+    let defaults = repo_defaults();
+    for (name, kind) in [("ASHP Heater", "SEER"), ("ASHP Cooler", "HSPF")] {
+        let mut params = Map::new();
+        let capacity_key = if name.ends_with("Heater") {
+            "heating_capacity_w"
+        } else {
+            "cooling_capacity_w"
+        };
+        params.insert(capacity_key.to_string(), json!(24_000.0));
+        params.insert("rating".to_string(), json!({"kind": kind, "value": 16.0}));
+        let mut spec = dx_spec(name, params);
+
+        let err = resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .expect_err("a rating from the other operating axis must fail closed");
+        assert!(err.to_string().contains(kind), "{name}: {err}");
+    }
 }
 
 /// A heat-pump heater resolves on the heating axis with its backup capacity
@@ -1109,4 +1203,59 @@ fn typed_measured_stage_arrays_are_preserved() {
     assert_eq!(cfg.stage_eirs, Some(vec![0.25, 0.30]));
     assert_eq!(cfg.capacity_w, 24_000.0);
     assert_eq!(cfg.eir, 0.30);
+}
+
+/// A declared rating is the current efficiency declaration. An older
+/// efficiency channel on the raw spec must not silently win the stage lookup.
+#[test]
+fn declared_rating_supersedes_stale_efficiency_channels() {
+    let defaults = repo_defaults();
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("number_of_speeds".to_string(), json!(2));
+    params.insert("speed_control_mode".to_string(), json!("two_speed"));
+    params.insert("efficiency_seer".to_string(), json!(22.0));
+    params.insert("rating".to_string(), json!({"kind": "EER", "value": 11.0}));
+    let mut spec = dx_spec("Air Conditioner", params);
+    let mut warnings = Vec::new();
+
+    resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut warnings)
+        .expect("the declared EER rating resolves against the EER family");
+
+    assert_eq!(
+        spec.parameters.get("cooling_efficiency_units"),
+        Some(&json!("EER"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.message.contains("requests EER 11")),
+        "the lookup uses the declared EER, not the stale SEER: {warnings:?}"
+    );
+    assert_eq!(
+        spec.parameters.get("number_of_speeds"),
+        Some(&json!(1)),
+        "the shipped store has no two-speed EER family, so the EER miss falls back to one speed"
+    );
+}
+
+/// A measured EIR table must describe the same ladder the equipment will
+/// build, including a mini-split's generated fallback ladder.
+#[test]
+fn stage_eirs_without_a_matching_capacity_ladder_are_rejected() {
+    let defaults = repo_defaults();
+    for (name, declared_speeds) in [("Air Conditioner", Some(2)), ("MSHP Cooler", None)] {
+        let mut params = Map::new();
+        params.insert("cooling_capacity_w".to_string(), json!(9_000.0));
+        params.insert("cooling_eir_stage_0".to_string(), json!(0.30));
+        params.insert("cooling_eir_stage_1".to_string(), json!(0.25));
+        if let Some(speeds) = declared_speeds {
+            params.insert("number_of_speeds".to_string(), json!(speeds));
+        }
+        let mut spec = dx_spec(name, params);
+
+        let err = resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+            .expect_err("two EIRs cannot describe a different runtime capacity ladder");
+        assert!(err.to_string().contains("stage"), "{name}: {err}");
+    }
 }

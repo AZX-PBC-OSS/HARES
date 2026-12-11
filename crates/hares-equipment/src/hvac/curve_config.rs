@@ -368,7 +368,7 @@ fn validate_structure(curves: &HvacCurveSetConfig, n_stages: usize) -> crate::Re
             )));
         }
         if let Some(bounds) = &stage.bounds {
-            validate_stage_bounds("curves.stages[{index}].bounds", bounds)?;
+            validate_stage_bounds(&format!("curves.stages[{index}].bounds"), bounds)?;
         }
     }
     // Multi-stage sets must declare each family on every stage or on none:
@@ -527,7 +527,12 @@ fn biquadratic_minimum(
             // Divide before multiplying by two: `2 * e` can overflow even
             // when the stationary coordinate and polynomial are finite.
             let x2s = -(d + f * x1v) / e / 2.0;
-            if x2s.is_finite() && x2.0 < x2s && x2s < x2.1 {
+            if !x2s.is_finite() {
+                return Err(HaresError::Equipment(format!(
+                    "curve edge stationary coordinate x2 is non-finite at x1={x1v}"
+                )));
+            }
+            if x2.0 < x2s && x2s < x2.1 {
                 points.push((x1v, x2s));
             }
         }
@@ -535,7 +540,12 @@ fn biquadratic_minimum(
     for &x2v in &[x2.0, x2.1] {
         if c != 0.0 {
             let x1s = -(b + f * x2v) / c / 2.0;
-            if x1s.is_finite() && x1.0 < x1s && x1s < x1.1 {
+            if !x1s.is_finite() {
+                return Err(HaresError::Equipment(format!(
+                    "curve edge stationary coordinate x1 is non-finite at x2={x2v}"
+                )));
+            }
+            if x1.0 < x1s && x1s < x1.1 {
                 points.push((x1s, x2v));
             }
         }
@@ -577,13 +587,12 @@ fn biquadratic_minimum(
         if det_s.abs() > NEAR_SINGULAR_DET {
             let x1s = (r1 * h22 - r2 * h12) / det_s;
             let x2s = (h11 * r2 - h12 * r1) / det_s;
-            if x1s.is_finite()
-                && x2s.is_finite()
-                && x1.0 < x1s
-                && x1s < x1.1
-                && x2.0 < x2s
-                && x2s < x2.1
-            {
+            if !x1s.is_finite() || !x2s.is_finite() {
+                return Err(HaresError::Equipment(
+                    "curve interior stationary coordinate is non-finite".to_string(),
+                ));
+            }
+            if x1.0 < x1s && x1s < x1.1 && x2.0 < x2s && x2s < x2.1 {
                 points.push((x1s, x2s));
             }
         } else if det_s != 0.0 && c > 0.0 && e > 0.0 && det_s > 0.0 {
@@ -625,7 +634,12 @@ fn quadratic_minimum(coeffs: [f64; 3], u: Interval) -> crate::Result<f64> {
     let mut points = vec![u.0, u.1];
     if c != 0.0 {
         let vertex = -b / c / 2.0;
-        if vertex.is_finite() && u.0 < vertex && vertex < u.1 {
+        if !vertex.is_finite() {
+            return Err(HaresError::Equipment(
+                "quadratic vertex coordinate is non-finite".to_string(),
+            ));
+        }
+        if u.0 < vertex && vertex < u.1 {
             points.push(vertex);
         }
     }
@@ -1327,6 +1341,19 @@ mod tests {
         let err = biquadratic_minimum(coeffs, (0.0, 1.0), (0.0, 1.0))
             .expect_err("a non-finite coefficient is rejected");
         assert!(err.to_string().contains("must be finite"), "{err}");
+    }
+
+    /// A finite coefficient set whose stationary-coordinate arithmetic
+    /// overflows must fail closed rather than silently dropping the candidate.
+    #[test]
+    fn non_finite_stationary_coordinates_are_rejected() {
+        let err = biquadratic_minimum([1.0, 0.0, 0.0, 1e308, 1e-308, 0.0], (0.0, 1.0), (0.0, 1.0))
+            .expect_err("an overflowing biquadratic edge coordinate is rejected");
+        assert!(err.to_string().contains("stationary coordinate"), "{err}");
+
+        let err = quadratic_minimum([1.0, 1e308, 1e-308], (0.0, 1.0))
+            .expect_err("an overflowing quadratic vertex is rejected");
+        assert!(err.to_string().contains("vertex coordinate"), "{err}");
     }
 
     #[test]

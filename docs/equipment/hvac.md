@@ -117,7 +117,7 @@ A stage carries `capacity_ft` and `eir_ft` (six-coefficient biquadratics), `capa
 
 ### Analytical Validation Envelopes
 
-`HvacCurveSetConfig::validate` proves positivity analytically rather than by grid sampling. The biquadratic temperature curves are checked over at most nine candidate points (four corners, the four edge vertices, and the interior stationary point when the Hessian is well conditioned), and the quadratic flow and part-load curves over at most three (endpoints and the vertex). The validation domain for a temperature axis is the declared `curves.bounds` interval when present, otherwise a mode-scoped HARES operating envelope:
+Curve-set validation during equipment initialization proves positivity analytically rather than by grid sampling. The biquadratic temperature curves are checked over at most nine candidate points (four corners, the four edge vertices, and the interior stationary point when the Hessian is well conditioned), and the quadratic flow and part-load curves over at most three (endpoints and the vertex). The validation domain for a temperature axis is the declared `curves.bounds` interval when present, otherwise a mode-scoped HARES operating envelope:
 
 | Mode | `x1` (indoor) | `x2` (outdoor/source) |
 |------|---------------|-----------------------|
@@ -126,7 +126,7 @@ A stage carries `capacity_ft` and `eir_ft` (six-coefficient biquadratics), `capa
 | Cooling, water | 13.88 to 23.88 C | 5.0 to 35.0 C |
 | Heating, water | 15.0 to 27.0 C | 0.0 to 30.0 C |
 
-Flow-fraction curves default to `[0.5, 1.5]` when no bound is declared. Full-domain `capacity_ft > 0.0` is deliberately not required, so cold-climate negative capacity diagnostics survive. Rated-point positivity (`capacity_ft`, `eir_ft`, `capacity_ff`, `eir_ff` at the rated anchor and at flow fraction 1.0) is always enforced. A one-shot runtime `1e-6` floor on EIR outputs guards against out-of-envelope extrapolation.
+Flow-fraction curves default to `[0.5, 1.5]` when no bound is declared. Full-domain `capacity_ft > 0.0` is deliberately not required, so cold-climate negative capacity diagnostics survive. Rated-point positivity (`capacity_ft`, `eir_ft`, `capacity_ff`, `eir_ff` at the rated anchor and at flow fraction 1.0) is always enforced. A runtime `1e-6` floor on EIR outputs guards against out-of-envelope extrapolation, with a one-shot warning per equipment instance when it engages.
 
 ### Bounds Precedence
 
