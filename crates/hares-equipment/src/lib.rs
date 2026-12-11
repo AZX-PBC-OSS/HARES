@@ -56,7 +56,7 @@ use hares_types::{
 /// actor checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PackPreconditioning {
-    /// Pack-heater nameplate power [W]. Zero when the vehicle has no heater.
+    /// Pack-heater nameplate power \[W\]. Zero when the vehicle has no heater.
     pub heater_power_w: f64,
     /// Pack thermal mass [J/K]: the energy to raise the pack one kelvin.
     pub pack_thermal_mass_j_per_k: f64,
