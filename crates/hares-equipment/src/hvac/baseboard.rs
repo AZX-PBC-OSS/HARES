@@ -20,14 +20,15 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
+    core_config::require_typed_with_source_context,
     helpers::{
         apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
         apply_simple_mode_override_in_control, outage_forces_off, register_ebm_telemetry_keys,
         served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry, zone_id_from_config,
+        update_heating_control, write_ebm_telemetry,
     },
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 pub struct ElectricBaseboard {
     descriptor: EquipmentDescriptor,
@@ -75,7 +76,7 @@ struct BaseboardState {
 impl ElectricBaseboard {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,
@@ -148,7 +149,10 @@ impl Equipment for ElectricBaseboard {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed = config.require_typed::<ElectricBaseboardConfig>("Electric Baseboard")?;
+        let typed = require_typed_with_source_context::<ElectricBaseboardConfig>(
+            config,
+            "Electric Baseboard",
+        )?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.hvac.config.duct_dse = 1.0;
@@ -632,6 +636,40 @@ mod tests {
         assert!(
             err.to_string().contains("Baseboard"),
             "the error must name the unit, got: {err}"
+        );
+    }
+
+    /// A malformed `setpoint.heating_setpoint_source` fails init through the
+    /// contextual source parser, naming the equipment, key, received value,
+    /// and serde error, rather than the generic whole-config deserialization
+    /// error the typed boundary would raise first.
+    #[test]
+    fn baseboard_init_rejects_a_malformed_setpoint_source_with_its_config_context() {
+        let mut cfg = config(3_000.0);
+        if let crate::ConfigPayload::Typed { data, .. } = &mut cfg.payload {
+            data["setpoint"] = serde_json::json!({
+                "heating_setpoint_source": {
+                    "kind": "daily_profile",
+                    "weekday": vec![20.0; 24],
+                    "weekend": vec![20.0; 24],
+                    "typo_field": 1,
+                }
+            });
+        }
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0))
+            .expect_err("a malformed setpoint source must fail init");
+        let message = err.to_string();
+        assert!(
+            message.contains("Baseboard: heating_setpoint_source"),
+            "the error names the equipment and config key: {message}"
+        );
+        assert!(
+            message.contains("\"weekday\"")
+                && message.contains("typo_field")
+                && message.contains("unknown field"),
+            "the error carries the received value and serde failure: {message}"
         );
     }
 

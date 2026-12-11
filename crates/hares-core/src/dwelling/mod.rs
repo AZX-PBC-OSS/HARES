@@ -2909,7 +2909,7 @@ fn assemble_from_blueprint_with_seed(
         // the conditioned zone. Only HVAC's equivalent battery model reads
         // the capacitance.
         if let Some(zone_id) = merged_cfg
-            .zone_id()
+            .zone_id()?
             .or_else(|| zone_map.get(ZoneRole::Indoor))
             && let Some(&cap) = zone_cap_j_per_k.get(&zone_id)
         {

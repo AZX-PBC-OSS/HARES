@@ -485,7 +485,7 @@ pub(crate) fn parse_unavailable_periods(
         let id = element_id(node).unwrap_or_else(|| "unknown".to_string());
         let require_f64 =
             |element: &'static crate::hpxml::elements::HpxmlElement| -> Result<f64, HpxmlError> {
-                child_f64(node, element).ok_or_else(|| HpxmlError::MissingField {
+                child_f64(node, element)?.ok_or_else(|| HpxmlError::MissingField {
                     path: "SoftwareInfo/extension/UnavailablePeriods/UnavailablePeriod",
                     system_kind: "Unavailable Period",
                     system_id: id.clone(),
@@ -521,7 +521,7 @@ pub(crate) fn parse_unavailable_periods(
                             upper: f64,
                             range_reason: &'static str|
          -> Result<u32, HpxmlError> {
-            match child_f64(node, element) {
+            match child_f64(node, element)? {
                 None => Ok(default as u32),
                 // The schematron bounds the hour and the field is a whole
                 // hour of day: a negative value saturating to 0 or a

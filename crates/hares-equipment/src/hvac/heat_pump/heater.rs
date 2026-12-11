@@ -25,7 +25,6 @@ use super::super::{
         cycling_load_fraction, lookup_zone, netted_cycling_duty, outage_forces_off,
         publish_high_side_curve_clamp, register_ebm_telemetry_keys, served_zone_ports,
         step_equivalent_battery, unavailable_period_forces_off, write_ebm_telemetry,
-        zone_id_from_config,
     },
 };
 use super::constants::{
@@ -42,7 +41,7 @@ use super::defrost::{
 };
 use super::heater_config::{default_heater_telemetry, heater_telemetry_fields};
 use super::mini_split::mini_split_fallback_capacity_ratios;
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 use hares_physics::constants::KW_TO_W;
 use hares_physics::ground::SourceTemperature;
 
@@ -548,7 +547,7 @@ delegate_equipment!(WshpHeater, core);
 
 impl HeatPumpHeaterCore {
     fn new(config: EquipmentConfig, variant: HeaterVariant) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let equipment_type = match variant {
             HeaterVariant::Ashp => "ASHP Heater",
             HeaterVariant::Minisplit => "MSHP Heater",
@@ -758,8 +757,10 @@ impl HeatPumpHeaterCore {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.hvac.init(config, env)?;
-        self.hvac.config.duct_zone_id =
-            super::super::helpers::parse_zone_id_key(config, "duct_zone_id");
+        if config.raw_data().is_some() {
+            self.hvac.config.duct_zone_id =
+                super::super::helpers::parse_zone_id_key(config, "duct_zone_id")?;
+        }
         self.init_from_typed(config, env)?;
 
         self.operating_mode = OperatingMode::Off;
@@ -1003,6 +1004,7 @@ impl HeatPumpHeaterCore {
                 )?
             };
         }
+        self.hvac.config.duct_zone_id = cfg.common.duct.duct_zone_id.map(hares_types::ZoneId);
 
         // Shared init resolves Cd before this equipment selects its final
         // speed mode. Re-resolve the mini-split's declared mode now so the

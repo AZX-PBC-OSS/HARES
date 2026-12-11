@@ -27,7 +27,9 @@ use super::building::{
 use super::equipment::{EquipmentSpec, build_spec};
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
-use super::xml_helpers::{child_f64, child_text, descendants_named, element_id};
+use super::xml_helpers::{
+    child_f64, child_f64_in_system, child_text, descendants_named, element_id,
+};
 use hares_physics::constants::{
     BOILER_AUXILIARY_HOURS_PER_YEAR, BTU_PER_HR_PER_W, CFM_TO_M3_S, HOURS_PER_YEAR, KW_TO_W,
     W_PER_TON,
@@ -48,9 +50,11 @@ use crate::hvac_rating::{
 use crate::schedule_resolve::validate_setpoint_profile;
 
 fn zone_id_from_params(params: &Map<String, Value>) -> Option<u16> {
+    // The rebuild entry has already validated this value through the shared
+    // zone parser, so an integral JSON float is as valid as an integer.
     params
         .get("zone_id")
-        .and_then(Value::as_u64)
+        .and_then(Value::as_f64)
         .map(|v| v as u16)
 }
 
@@ -315,6 +319,7 @@ pub fn rebuild_hvac_typed_config(
     params: &Map<String, Value>,
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
+    super::xml_helpers::validate_rebuild_zone_id(name, params)?;
     match name {
         "Gas Furnace" => try_build_gas_furnace_config(name, params, duct_params),
         "Electric Furnace" => try_build_electric_furnace_config(name, params, duct_params),
@@ -647,7 +652,7 @@ pub fn resolve_dx_spec_with_defaults(
     // conversion. Native/bridged resolution or a measured EIR must supply
     // the efficiency instead.
     if axis == DxAxis::Cooling
-        && n_speeds_from_params(&spec.parameters) > 1
+        && n_speeds_from_params(&display, &spec.parameters)? > 1
         && cspf_from_params(&spec.parameters).is_some()
         && extract_stage_values(&spec.parameters, axis.stage_eir_key()).is_none()
         && spec
@@ -1082,7 +1087,7 @@ fn apply_fixed_speed_cspf_plf_cd(
     params: &mut Map<String, Value>,
     display: &str,
 ) -> std::result::Result<bool, HpxmlError> {
-    if cspf_from_params(params).is_none() || n_speeds_from_params(params) != 1 {
+    if cspf_from_params(params).is_none() || n_speeds_from_params(display, params)? != 1 {
         return Ok(false);
     }
     match params.get("plf_cd").and_then(Value::as_f64) {
@@ -1688,11 +1693,30 @@ fn heating_cop_from_params(params: &Map<String, Value>) -> Option<f64> {
 }
 
 /// Extract number_of_speeds from params (defaults to 1).
-fn n_speeds_from_params(params: &Map<String, Value>) -> u8 {
-    params
-        .get("number_of_speeds")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as u8
+///
+/// An absent or JSON-null parameter is the default 1. A present value must
+/// be a JSON unsigned integer in `1..=u8::MAX`; a zero, negative, fractional,
+/// string, boolean, or out-of-range value is a parse error naming the
+/// equipment, key, and received value.
+fn n_speeds_from_params(name: &str, params: &Map<String, Value>) -> Result<u8, HpxmlError> {
+    let Some(value) = params.get("number_of_speeds") else {
+        return Ok(1);
+    };
+    if value.is_null() {
+        return Ok(1);
+    }
+    let n = serde_json::from_value::<u8>(value.clone()).map_err(|err| {
+        super::xml_helpers::malformed_rebuild_param(name, "number_of_speeds", value, err)
+    })?;
+    if n == 0 {
+        return Err(super::xml_helpers::malformed_rebuild_param(
+            name,
+            "number_of_speeds",
+            value,
+            "expected an integer from 1 to 255",
+        ));
+    }
+    Ok(n)
 }
 
 /// Map the resolver's `speed_control_mode` parameter onto the typed
@@ -1727,14 +1751,19 @@ pub(crate) fn speed_control_mode_from_params(
 }
 
 fn schedule_source_from_params(
+    name: &str,
     params: &Map<String, Value>,
     prefix: &str,
-) -> Option<ScheduleSourceConfig> {
+) -> Result<Option<ScheduleSourceConfig>, HpxmlError> {
     let source_key = format!("{prefix}_setpoint_source");
-    if let Some(source) = params.get(&source_key) {
-        return serde_json::from_value::<ScheduleSourceConfig>(source.clone()).ok();
+    match params.get(&source_key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(source) => serde_json::from_value::<ScheduleSourceConfig>(source.clone())
+            .map(Some)
+            .map_err(|err| {
+                super::xml_helpers::malformed_rebuild_param(name, &source_key, source, err)
+            }),
     }
-    None
 }
 
 fn setpoint_source_value(source: ScheduleSourceConfig) -> Value {
@@ -1916,7 +1945,7 @@ fn try_build_gas_furnace_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Gas Furnace")?;
     let afue = afue_from_params(params, name, "Gas Furnace")?;
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
     let airflow_m3_s_per_w =
         airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", capacity_w)
@@ -1933,8 +1962,8 @@ fn try_build_gas_furnace_config(
     )?;
     ducts.airflow_m3_s_per_w = Some(airflow_m3_s_per_w);
 
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = GasFurnaceConfig {
@@ -1980,7 +2009,7 @@ fn try_build_electric_furnace_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Electric Furnace")?;
     let heating_efficiency = resistance_efficiency_from_params(params, name, "Electric Furnace")?;
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
     let airflow_m3_s_per_w =
         airflow_m3_s_per_w_from_explicit_cfm(params, "heating_airflow_cfm", capacity_w)
@@ -1997,8 +2026,8 @@ fn try_build_electric_furnace_config(
     )?;
     ducts.airflow_m3_s_per_w = Some(airflow_m3_s_per_w);
 
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = ElectricFurnaceConfig {
@@ -2035,7 +2064,7 @@ fn try_build_gas_boiler_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Gas Boiler")?;
     let afue = afue_from_params(params, name, "Gas Boiler")?;
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
 
     // Hydronic loop flow rate and return-temperature are configuration defaults
@@ -2072,8 +2101,8 @@ fn try_build_gas_boiler_config(
             70.0
         });
 
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let mut cfg = GasBoilerConfig {
@@ -2125,7 +2154,7 @@ fn try_build_electric_boiler_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Electric Boiler")?;
     let heating_efficiency = resistance_efficiency_from_params(params, name, "Electric Boiler")?;
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
 
     // Hydronic loop flow rate and return-temperature are configuration defaults
@@ -2161,8 +2190,8 @@ fn try_build_electric_boiler_config(
             70.0
         });
 
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = ElectricBoilerConfig {
@@ -2209,8 +2238,8 @@ fn try_build_electric_baseboard_config(
     let zone_id = zone_id_from_params(params);
     let heating_efficiency = resistance_efficiency_from_params(params, name, "Electric Baseboard")?;
 
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let cfg = ElectricBaseboardConfig {
         equipment_id: None,
@@ -2249,8 +2278,8 @@ fn try_build_ideal_hvac_config(
     let cooling_eir = seer_from_params(params).map(|seer| BTU_PER_HR_PER_W / seer.max(1e-6));
     let rated_eir = heating_eir.or(cooling_eir);
     let fraction = params.get("fraction_load_served").and_then(Value::as_f64);
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
 
     let zone_id = zone_id_from_params(params);
@@ -2264,7 +2293,7 @@ fn try_build_ideal_hvac_config(
             cooling_setpoint_source,
         },
         deadband_c: params.get("deadband_c").and_then(Value::as_f64),
-        n_speeds: Some(n_speeds_from_params(params)),
+        n_speeds: Some(n_speeds_from_params(name, params)?),
         ideal_capacity_mode: None,
         heating_capacity_w,
         cooling_capacity_w,
@@ -2348,7 +2377,7 @@ fn try_build_central_ac_config(
                      supply one; a central AC without a determinable capacity is rejected",
         });
     };
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
     let shr = params.get("shr").and_then(Value::as_f64);
     let system_type = params
@@ -2371,8 +2400,8 @@ fn try_build_central_ac_config(
         false,
         Some(airflow_m3_s_per_w),
     )?;
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
 
     let zone_id = zone_id_from_params(params);
@@ -2516,8 +2545,8 @@ fn try_build_room_ac_config(
             .unwrap_or_else(|| {
                 320.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
             });
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
     let zone_id = zone_id_from_params(params);
     let cfg = RoomAcConfig {
@@ -2619,7 +2648,7 @@ fn try_build_heat_pump_heater_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let heating_eir = params
         .get("heating_eir")
         .and_then(Value::as_f64)
@@ -2652,8 +2681,8 @@ fn try_build_heat_pump_heater_config(
                     400.0_f64 * CFM_TO_M3_S / W_PER_TON
                 }) * airflow_defect_multiplier(params)
             });
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
 
     let ref_cap = heating_capacity_w.or(cooling_capacity_w).unwrap_or(0.0);
@@ -2843,7 +2872,7 @@ fn try_build_heat_pump_cooler_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
-    let n_speeds = n_speeds_from_params(params);
+    let n_speeds = n_speeds_from_params(name, params)?;
     let heating_eir = params
         .get("heating_eir")
         .and_then(Value::as_f64)
@@ -2909,8 +2938,8 @@ fn try_build_heat_pump_cooler_config(
                     400.0_f64 * CFM_TO_M3_S / W_PER_TON
                 }) * airflow_defect_multiplier(params)
             });
-    let heating_setpoint_source = schedule_source_from_params(params, "heating");
-    let cooling_setpoint_source = schedule_source_from_params(params, "cooling");
+    let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
+    let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
 
     let ref_cap = cooling_capacity_w.or(heating_capacity_w).unwrap_or(0.0);
@@ -3364,7 +3393,7 @@ pub(super) fn resolve_hvac(
         if let Some(frac) = system.fraction_heat_load_served {
             params.insert("fraction_load_served".to_string(), json!(frac));
         }
-        if let Some(aux_kwh) = child_f64(heating, &ELECTRIC_AUXILIARY_ENERGY) {
+        if let Some(aux_kwh) = child_f64(heating, &ELECTRIC_AUXILIARY_ENERGY)? {
             // ElectricAuxiliaryEnergy is an annual total (kWh/year per HPXML Data
             // Dictionary v4.2).
             //
@@ -3389,15 +3418,22 @@ pub(super) fn resolve_hvac(
             );
         }
         if let Some(ext) = heating.child(&EXTENSION) {
-            if let Some(w_per_cfm) = child_f64(ext, &FAN_POWER_WATTS_PER_CFM) {
+            let heating_id = element_id(heating);
+            if let Some(w_per_cfm) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS_PER_CFM, heating_id.as_deref())?
+            {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
-            } else if let Some(w) = child_f64(ext, &FAN_POWER_WATTS) {
+            } else if let Some(w) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS, heating_id.as_deref())?
+            {
                 params.insert("fan_power_w".to_string(), json!(w));
             }
-            if let Some(v) = child_f64(ext, &AIRFLOW_DEFECT_RATIO) {
+            if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, heating_id.as_deref())?
+            {
                 params.insert("airflow_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &HEATING_AIRFLOW_CFM) {
+            if let Some(v) = child_f64_in_system(ext, &HEATING_AIRFLOW_CFM, heating_id.as_deref())?
+            {
                 params.insert("heating_airflow_cfm".to_string(), json!(v));
             }
         }
@@ -3587,7 +3623,7 @@ pub(super) fn resolve_hvac(
         insert_cspf_plf_cd(&mut params);
         insert_startup_degradation(&mut params, &name, false);
 
-        if let Some(shr) = child_f64(cooling, &SENSIBLE_HEAT_FRACTION) {
+        if let Some(shr) = child_f64(cooling, &SENSIBLE_HEAT_FRACTION)? {
             params.insert("shr".to_string(), json!(shr));
         }
         if let Some(frac) = system.fraction_cool_load_served {
@@ -3596,23 +3632,33 @@ pub(super) fn resolve_hvac(
         // Crankcase heater power: HPXML does not define a standard element.
         // OpenStudio-HPXML uses extension/CrankcaseHeaterPowerWatts (W).
         // Non-standard HPXML files may carry a direct CrankcaseHeaterWatts (W) child.
-        let crankcase_w = child_f64(cooling, &CRANKCASE_HEATER_WATTS);
+        let crankcase_w = child_f64(cooling, &CRANKCASE_HEATER_WATTS)?;
         if let Some(ext) = cooling.child(&EXTENSION) {
-            if let Some(w_per_cfm) = child_f64(ext, &FAN_POWER_WATTS_PER_CFM) {
+            let cooling_id = element_id(cooling);
+            if let Some(w_per_cfm) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS_PER_CFM, cooling_id.as_deref())?
+            {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
-            } else if let Some(w) = child_f64(ext, &FAN_POWER_WATTS) {
+            } else if let Some(w) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS, cooling_id.as_deref())?
+            {
                 params.insert("fan_power_w".to_string(), json!(w));
             }
-            if let Some(v) = child_f64(ext, &AIRFLOW_DEFECT_RATIO) {
+            if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, cooling_id.as_deref())?
+            {
                 params.insert("airflow_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &CHARGE_DEFECT_RATIO) {
+            if let Some(v) = child_f64_in_system(ext, &CHARGE_DEFECT_RATIO, cooling_id.as_deref())?
+            {
                 params.insert("charge_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &COOLING_AIRFLOW_CFM) {
+            if let Some(v) = child_f64_in_system(ext, &COOLING_AIRFLOW_CFM, cooling_id.as_deref())?
+            {
                 params.insert("cooling_airflow_cfm".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &CRANKCASE_HEATER_POWER_WATTS) {
+            if let Some(v) =
+                child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, cooling_id.as_deref())?
+            {
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
@@ -3811,7 +3857,7 @@ pub(super) fn resolve_hvac(
             ),
         ] {
             for xml_key in xml_keys {
-                if let Some(f_val) = child_f64(heat_pump, xml_key) {
+                if let Some(f_val) = child_f64(heat_pump, xml_key)? {
                     params.insert(
                         param_key.to_string(),
                         json!(conv::temperature_f_to_c(f_val)),
@@ -3825,7 +3871,7 @@ pub(super) fn resolve_hvac(
         // appears in some non-standard HPXML files. The resolver reads it as
         // a direct child of <HeatPump> for compatibility and stores it as
         // max_oat_supplemental_c.
-        if let Some(f_val) = child_f64(heat_pump, &SUPPLEMENTAL_HEATING_LOCKOUT_TEMPERATURE) {
+        if let Some(f_val) = child_f64(heat_pump, &SUPPLEMENTAL_HEATING_LOCKOUT_TEMPERATURE)? {
             params.insert(
                 "max_oat_supplemental_c".to_string(),
                 json!(conv::temperature_f_to_c(f_val)),
@@ -3854,7 +3900,7 @@ pub(super) fn resolve_hvac(
             system_id,
         )?;
 
-        if let Some(shr) = child_f64(heat_pump, &COOLING_SENSIBLE_HEAT_FRACTION) {
+        if let Some(shr) = child_f64(heat_pump, &COOLING_SENSIBLE_HEAT_FRACTION)? {
             params.insert("shr".to_string(), json!(shr));
         }
         if let Some(frac) = system.fraction_heat_load_served {
@@ -3864,25 +3910,30 @@ pub(super) fn resolve_hvac(
             params.insert("fraction_cooling_load_served".to_string(), json!(frac));
         }
         if let Some(ext) = heat_pump.child(&EXTENSION) {
-            if let Some(w_per_cfm) = child_f64(ext, &FAN_POWER_WATTS_PER_CFM) {
+            let hp_id = element_id(heat_pump);
+            if let Some(w_per_cfm) =
+                child_f64_in_system(ext, &FAN_POWER_WATTS_PER_CFM, hp_id.as_deref())?
+            {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
-            } else if let Some(w) = child_f64(ext, &FAN_POWER_WATTS) {
+            } else if let Some(w) = child_f64_in_system(ext, &FAN_POWER_WATTS, hp_id.as_deref())? {
                 params.insert("fan_power_w".to_string(), json!(w));
             }
-            if let Some(v) = child_f64(ext, &AIRFLOW_DEFECT_RATIO) {
+            if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, hp_id.as_deref())? {
                 params.insert("airflow_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &CHARGE_DEFECT_RATIO) {
+            if let Some(v) = child_f64_in_system(ext, &CHARGE_DEFECT_RATIO, hp_id.as_deref())? {
                 params.insert("charge_defect_ratio".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &HEATING_AIRFLOW_CFM) {
+            if let Some(v) = child_f64_in_system(ext, &HEATING_AIRFLOW_CFM, hp_id.as_deref())? {
                 params.insert("heating_airflow_cfm".to_string(), json!(v));
             }
-            if let Some(v) = child_f64(ext, &COOLING_AIRFLOW_CFM) {
+            if let Some(v) = child_f64_in_system(ext, &COOLING_AIRFLOW_CFM, hp_id.as_deref())? {
                 params.insert("cooling_airflow_cfm".to_string(), json!(v));
             }
             // Crankcase heater power (W): OpenStudio-HPXML extension convention.
-            if let Some(v) = child_f64(ext, &CRANKCASE_HEATER_POWER_WATTS) {
+            if let Some(v) =
+                child_f64_in_system(ext, &CRANKCASE_HEATER_POWER_WATTS, hp_id.as_deref())?
+            {
                 params.insert("crankcase_heater_w".to_string(), json!(v));
             }
         }
@@ -4010,7 +4061,7 @@ pub(super) fn resolve_hvac(
 
     for dehumidifier in descendants_named(hvac, &DEHUMIDIFIER) {
         let mut params = Map::new();
-        if let Some(cap_pints_day) = child_f64(dehumidifier, &CAPACITY) {
+        if let Some(cap_pints_day) = child_f64(dehumidifier, &CAPACITY)? {
             // HPXML §Dehumidifier/Capacity is in US liquid pints/day per the HPXML 4.x schema
             // annotation. 1 US liquid pint = 0.473176473 L (exact, NIST Handbook 44).
             params.insert(
@@ -4018,18 +4069,18 @@ pub(super) fn resolve_hvac(
                 json!(cap_pints_day * 0.473_176_473),
             );
         }
-        if let Some(ef) = child_f64(dehumidifier, &ENERGY_FACTOR) {
+        if let Some(ef) = child_f64(dehumidifier, &ENERGY_FACTOR)? {
             params.insert("energy_factor".to_string(), json!(ef));
         }
-        if let Some(ief) = child_f64(dehumidifier, &INTEGRATED_ENERGY_FACTOR) {
+        if let Some(ief) = child_f64(dehumidifier, &INTEGRATED_ENERGY_FACTOR)? {
             params.insert("integrated_energy_factor".to_string(), json!(ief));
         }
-        if let Some(frac) = child_f64(dehumidifier, &FRACTION_DEHUMIDIFICATION_LOAD_SERVED)
-            .or_else(|| child_f64(dehumidifier, &FRACTION_LOAD_SERVED))
+        if let Some(frac) = child_f64(dehumidifier, &FRACTION_DEHUMIDIFICATION_LOAD_SERVED)?
+            .or(child_f64(dehumidifier, &FRACTION_LOAD_SERVED)?)
         {
             params.insert("fraction_served".to_string(), json!(frac));
         }
-        if let Some(setpoint) = child_f64(dehumidifier, &DEHUMIDISTAT_SETPOINT) {
+        if let Some(setpoint) = child_f64(dehumidifier, &DEHUMIDISTAT_SETPOINT)? {
             params.insert("target_rh".to_string(), json!(setpoint));
         }
         let typed_config = Some(try_build_dehumidifier_config("Dehumidifier", &params)?);
@@ -4205,16 +4256,19 @@ fn insert_autosizing_params(
     // Direct children take precedence (HPXML 4.x schema native location).
     let read_factor = |params: &mut Map<String, Value>,
                        tag: &'static super::elements::HpxmlElement,
-                       key: &str| {
-        if let Some(factor) = child_f64(node, tag) {
+                       key: &str|
+     -> Result<(), HpxmlError> {
+        if let Some(factor) = child_f64(node, tag)? {
             params.insert(key.to_string(), json!(factor));
-            return;
+            return Ok(());
         }
+        let node_id = element_id(node);
         if let Some(ext) = node.child(&EXTENSION)
-            && let Some(factor) = child_f64(ext, tag)
+            && let Some(factor) = child_f64_in_system(ext, tag, node_id.as_deref())?
         {
             params.insert(key.to_string(), json!(factor));
         }
+        Ok(())
     };
 
     if has_heating {
@@ -4222,21 +4276,21 @@ fn insert_autosizing_params(
             params,
             &HEATING_AUTOSIZING_FACTOR,
             "autosize_heating_factor",
-        );
+        )?;
     }
     if has_cooling {
         read_factor(
             params,
             &COOLING_AUTOSIZING_FACTOR,
             "autosize_cooling_factor",
-        );
+        )?;
     }
     if has_backup {
         read_factor(
             params,
             &BACKUP_HEATING_AUTOSIZING_FACTOR,
             "autosize_backup_factor",
-        );
+        )?;
     }
 
     // Parse `<AutosizingLimits>` specifying min/max capacity bounds.
@@ -12241,6 +12295,158 @@ mod tests {
             err.to_string().contains("curves"),
             "the error names the curve payload, got: {err}"
         );
+    }
+
+    /// The autosize rebuild reads `number_of_speeds` and the setpoint sources
+    /// fail-closed: absent and JSON-null keep their defaults, valid values
+    /// succeed, and a malformed value is a `Parse` naming the equipment, key,
+    /// received value, and underlying cause.
+    #[test]
+    fn autosize_rebuild_rejects_malformed_speed_and_setpoint_params() {
+        let duct_params = DuctDseParams::default();
+        let base = || {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params.insert("efficiency_cop".to_string(), json!(1.0));
+            params
+        };
+
+        // Absent and JSON-null number_of_speeds keep the 1 default.
+        for absent in [None, Some(Value::Null)] {
+            let mut params = base();
+            if let Some(v) = absent {
+                params.insert("number_of_speeds".to_string(), v);
+            }
+            let rebuilt = rebuild_hvac_typed_config("Electric Furnace", &params, &duct_params)
+                .expect("absent or null number_of_speeds defaults to 1");
+            let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("ElectricFurnaceConfig");
+            assert_eq!(cfg.number_of_speeds, 1);
+        }
+
+        // A valid unsigned integer in 1..=255 is accepted.
+        for valid in [1u64, 3, 255] {
+            let mut params = base();
+            params.insert("number_of_speeds".to_string(), json!(valid));
+            let rebuilt = rebuild_hvac_typed_config("Electric Furnace", &params, &duct_params)
+                .expect("a valid speed count rebuilds");
+            let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("ElectricFurnaceConfig");
+            assert_eq!(u64::from(cfg.number_of_speeds), valid);
+        }
+
+        // Malformed values fail with a Parse naming equipment, key, and value.
+        for bad in [
+            json!(0),
+            json!(2.0),
+            json!(-1),
+            json!("2"),
+            json!(256),
+            json!(true),
+        ] {
+            let mut params = base();
+            params.insert("number_of_speeds".to_string(), bad.clone());
+            let err = rebuild_hvac_typed_config("Electric Furnace", &params, &duct_params)
+                .expect_err("a malformed speed count must fail the rebuild");
+            let message = err.to_string();
+            assert!(
+                matches!(&err, HpxmlError::Parse(_))
+                    && message.contains("Electric Furnace")
+                    && message.contains("number_of_speeds")
+                    && message.contains(&bad.to_string()),
+                "bad number_of_speeds {bad}: got {message}"
+            );
+        }
+
+        // Absent and JSON-null setpoint sources are Ok(None); a valid source
+        // parses; a malformed one is a Parse naming equipment, key, and value.
+        for absent in [None, Some(Value::Null)] {
+            let mut params = base();
+            if let Some(v) = absent {
+                params.insert("heating_setpoint_source".to_string(), v);
+            }
+            let rebuilt = rebuild_hvac_typed_config("Electric Furnace", &params, &duct_params)
+                .expect("absent or null setpoint source is accepted");
+            let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("ElectricFurnaceConfig");
+            assert_eq!(cfg.setpoint.heating_setpoint_source, None);
+        }
+
+        let mut params = base();
+        params.insert(
+            "heating_setpoint_source".to_string(),
+            json!({"kind": "column_ref", "col_idx": 3}),
+        );
+        let rebuilt = rebuild_hvac_typed_config("Electric Furnace", &params, &duct_params)
+            .expect("a valid setpoint source rebuilds");
+        let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("ElectricFurnaceConfig");
+        assert!(matches!(
+            cfg.setpoint.heating_setpoint_source,
+            Some(ScheduleSourceConfig::ColumnRef { col_idx: 3, .. })
+        ));
+
+        let mut params = base();
+        let bad = json!({"kind": "column_ref", "col_idx": "not-a-number"});
+        params.insert("heating_setpoint_source".to_string(), bad.clone());
+        let err = rebuild_hvac_typed_config("Electric Furnace", &params, &duct_params)
+            .expect_err("a malformed setpoint source must fail the rebuild");
+        let message = err.to_string();
+        assert!(
+            matches!(&err, HpxmlError::Parse(_))
+                && message.contains("Electric Furnace")
+                && message.contains("heating_setpoint_source")
+                && message.contains("not-a-number"),
+            "bad setpoint source: got {message}"
+        );
+    }
+
+    /// The rebuild validates the original zone parameter before a typed `u16`
+    /// conversion can truncate it or a wrong type can read as an absent zone.
+    #[test]
+    fn autosize_rebuild_rejects_malformed_zone_id_params() {
+        for bad in [
+            json!(70_000),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("bad"),
+            json!(true),
+            json!([1]),
+            json!({"zone": 1}),
+        ] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params.insert("efficiency_cop".to_string(), json!(1.0));
+            params.insert("zone_id".to_string(), bad.clone());
+
+            let err =
+                rebuild_hvac_typed_config("Electric Furnace", &params, &DuctDseParams::default())
+                    .expect_err("a malformed zone id must fail the rebuild");
+            let message = err.to_string();
+            assert!(
+                matches!(&err, HpxmlError::Parse(_))
+                    && message.contains("Electric Furnace")
+                    && message.contains("zone_id")
+                    && message.contains(&bad.to_string()),
+                "bad zone_id {bad}: got {message}"
+            );
+        }
+
+        for (zone, expected) in [
+            (json!(1), Some(1)),
+            (json!(1.0), Some(1)),
+            (json!(65_535), Some(65_535)),
+            (json!(65_535.0), Some(65_535)),
+            (Value::Null, None),
+        ] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params.insert("efficiency_cop".to_string(), json!(1.0));
+            params.insert("zone_id".to_string(), zone.clone());
+
+            let rebuilt =
+                rebuild_hvac_typed_config("Electric Furnace", &params, &DuctDseParams::default())
+                    .expect("a valid or null zone id rebuilds");
+            let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("ElectricFurnaceConfig");
+            assert_eq!(cfg.zone_id, expected, "zone_id {zone}");
+        }
     }
 
     /// A missing capacity is "typed config pending autosizing" only when the

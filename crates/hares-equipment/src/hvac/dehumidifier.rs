@@ -22,8 +22,8 @@ use super::ac_config::DehumidifierConfig;
 use super::dehumidifier_defaults::{
     DEFAULT_ENERGY_FACTOR_CURVE, DEFAULT_WATER_REMOVAL_CURVE, RATED_DB_C, RATED_RH,
 };
-use super::helpers::{resolve_served_zone, served_zone_ports, zone_id_from_config};
-use crate::config::{constructor_equipment_id, equipment_id_from_config};
+use super::helpers::{resolve_served_zone, served_zone_ports};
+use crate::config::{constructor_equipment_id, constructor_zone_id, equipment_id_from_config};
 
 // Water density assumed as 1.0 kg/L (constant approximation).
 // EnergyPlus ZoneDehumidifier.cc:723 uses RhoH2O(max(InletAirTemp - 11.0, 1.0))
@@ -184,7 +184,7 @@ pub struct Dehumidifier {
 impl Dehumidifier {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         Self {
             descriptor: EquipmentDescriptor {
                 id: EquipmentId(constructor_equipment_id(&config)),

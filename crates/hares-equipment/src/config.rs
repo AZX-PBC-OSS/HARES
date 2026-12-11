@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use hares_types::rng::RngStream;
+use hares_types::{HaresError, ZoneId};
 use serde::{Deserialize, Serialize};
 
 mod finite_walk;
@@ -103,6 +104,148 @@ pub fn constructor_equipment_id(config: &EquipmentConfig) -> u32 {
 /// Common config key for zone ID in `ConfigPayload::Raw` payloads.
 /// Typed configs carry this as a struct field instead.
 pub const KEY_ZONE_ID: &str = "zone_id";
+
+/// Config key for the duct zone ID in raw payloads and inside typed
+/// `duct`/`ducts` sub-objects.
+pub const KEY_DUCT_ZONE_ID: &str = "duct_zone_id";
+
+/// Parse an optional zone id from a named config key, fail-closed.
+///
+/// The single source of truth for zone-ID validation across both payload
+/// kinds, so a malformed zone cannot look absent and fall through to a
+/// default:
+///
+/// - the key absent (or, for a typed payload, `Value::Null`) is `Ok(None)`;
+/// - a finite integral number in `1..=u16::MAX` is `Ok(Some(zone))`;
+/// - every other present value (0, negative, fractional, out of range,
+///   non-finite, or a non-number type) is a typed equipment error naming the
+///   key, the received value, and the equipment.
+///
+/// A raw payload's value is inspected as a [`ConfigValue`], not through
+/// `get_f64`, so a present `Text`/`Bool`/`FloatArray` value fails closed
+/// instead of reading as absent; a typed payload's value is read as JSON.
+///
+/// # Errors
+///
+/// The key is present but not a finite integral number in `1..=u16::MAX`.
+pub fn parse_zone_id_key(config: &EquipmentConfig, key: &str) -> crate::Result<Option<ZoneId>> {
+    if let Some(data) = config.raw_data()
+        && let Some(value) = data.get(key)
+    {
+        return match value {
+            ConfigValue::Float(raw) => validate_zone_number(*raw)
+                .map(Some)
+                .ok_or_else(|| invalid_zone_id_error(config, key, &raw.to_string())),
+            other => Err(invalid_zone_id_error(config, key, &format!("{other:?}"))),
+        };
+    }
+    if let ConfigPayload::Typed { data, .. } = &config.payload {
+        return parse_typed_zone_id_key(data, key)
+            .map_err(|received| invalid_zone_id_error(config, key, &received));
+    }
+    Ok(None)
+}
+
+/// Read a zone key from typed JSON, returning the received value for the
+/// caller to place in its own error context.
+fn parse_typed_zone_id_key(data: &serde_json::Value, key: &str) -> Result<Option<ZoneId>, String> {
+    let Some(value) = data.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    match value.as_f64() {
+        Some(raw) => validate_zone_number(raw)
+            .map(Some)
+            .ok_or_else(|| raw.to_string()),
+        None => Err(value.to_string()),
+    }
+}
+
+fn validate_zone_number(raw: f64) -> Option<ZoneId> {
+    if !raw.is_finite() || raw.fract() != 0.0 || !(1.0..=u16::MAX as f64).contains(&raw) {
+        return None;
+    }
+    Some(ZoneId(raw as u16))
+}
+
+/// Canonicalize a valid integral JSON float before serde reads a concrete
+/// config's `Option<u16>` zone field. JSON's `1` and `1.0` carry the same
+/// zone number, but serde_json otherwise rejects the floating-point spelling.
+/// Invalid values remain untouched for the strict parser or schema to reject.
+fn normalize_typed_zone_field(obj: &mut serde_json::Value, key: &str) {
+    let Some(raw) = obj.get(key).and_then(serde_json::Value::as_f64) else {
+        return;
+    };
+    if let Some(zone) = validate_zone_number(raw) {
+        obj[key] = serde_json::Value::from(zone.0);
+    }
+}
+
+fn normalize_typed_zone_id(data: &mut serde_json::Value) {
+    normalize_typed_zone_field(data, KEY_ZONE_ID);
+    for container in ["duct", "ducts"] {
+        if let Some(duct_obj) = data.get_mut(container)
+            && duct_obj.is_object()
+        {
+            normalize_typed_zone_field(duct_obj, KEY_DUCT_ZONE_ID);
+        }
+    }
+}
+
+/// Validate a typed payload's schema-owned nested `duct.duct_zone_id` or
+/// `ducts.duct_zone_id` field before serde reads `Option<u16>`.
+fn validate_typed_nested_duct_zone_id_value(
+    data: &serde_json::Value,
+) -> Result<(), (&'static str, String)> {
+    for container in ["duct", "ducts"] {
+        if let Some(duct_obj) = data.get(container)
+            && duct_obj.is_object()
+            && let Err(received) = parse_typed_zone_id_key(duct_obj, KEY_DUCT_ZONE_ID)
+        {
+            return Err((container, received));
+        }
+    }
+    Ok(())
+}
+
+fn invalid_zone_id_message(key: &str, received: &str, equipment: Option<&str>) -> String {
+    let equipment = equipment.map_or_else(String::new, |name| format!(" for equipment '{name}'"));
+    format!(
+        "invalid {key} value '{received}'{equipment}: zone ids must be a \
+         finite integer in 1..={} (zones are 1-indexed)",
+        u16::MAX
+    )
+}
+
+fn invalid_zone_id_error(config: &EquipmentConfig, key: &str, received: &str) -> HaresError {
+    HaresError::Equipment(invalid_zone_id_message(key, received, Some(&config.name)))
+}
+
+/// Descriptor zone for an infallible constructor to stamp from its config:
+/// the configured zone when present and valid, else `None` (the served zone
+/// is then resolved from the dwelling's zone map at `init`).
+///
+/// A malformed value also maps to `None`: `new()` constructors cannot return
+/// errors, and the subsequent `init()` call re-reads the key through the
+/// strict [`parse_zone_id_key`] and fails the build, so a malformed value is
+/// never silently accepted. The error is logged so the constructor-time
+/// decision is not invisible.
+pub fn constructor_zone_id(config: &EquipmentConfig) -> Option<ZoneId> {
+    match parse_zone_id_key(config, KEY_ZONE_ID) {
+        Ok(zone) => zone,
+        Err(err) => {
+            tracing::warn!(
+                equipment = %config.name,
+                error = %err,
+                "malformed zone_id in config; the constructor leaves the zone unresolved \
+                 (init fails closed)"
+            );
+            None
+        }
+    }
+}
 
 /// Raw config key scaling a scheduled load's power and fuel schedules.
 pub const KEY_USAGE_MULTIPLIER: &str = "usage_multiplier";
@@ -273,7 +416,7 @@ pub trait EquipmentTypedConfig: Serialize + for<'de> Deserialize<'de> + Clone + 
 /// Uses explicit tagging (not #[serde(untagged)]) to avoid ambiguous
 /// deserialization between Raw and Typed variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", deny_unknown_fields)]
 pub enum ConfigPayload {
     #[serde(rename = "raw")]
     Raw { data: HashMap<String, ConfigValue> },
@@ -397,10 +540,18 @@ impl EquipmentConfig {
     }
     /// Deserialize a built-in equipment payload, surfacing a clearer error when
     /// a caller accidentally passes a raw payload to a typed-only init path.
+    /// Zone validation runs first so serde's narrower `Option<u16>` error cannot
+    /// hide the zone key, received value, and equipment instance.
     pub fn require_typed<T: EquipmentTypedConfig>(
         &self,
         equipment_label: &str,
     ) -> crate::Result<T> {
+        parse_zone_id_key(self, KEY_ZONE_ID)?;
+        if let ConfigPayload::Typed { data, .. } = &self.payload
+            && let Err((_, received)) = validate_typed_nested_duct_zone_id_value(data)
+        {
+            return Err(invalid_zone_id_error(self, KEY_DUCT_ZONE_ID, &received));
+        }
         self.typed::<T>().map_err(|err| match &self.payload {
             ConfigPayload::Raw { .. } => hares_types::HaresError::Equipment(format!(
                 "{equipment_label} requires typed config (was Raw). \
@@ -467,22 +618,16 @@ impl EquipmentConfig {
             .and_then(ConfigValue::as_f64_array)
     }
 
-    /// Extract the zone ID from either `Raw` or `Typed` payloads.
-    /// Returns `None` when `zone_id` is absent or invalid (0, non-integer, out of range).
-    pub fn zone_id(&self) -> Option<hares_types::ZoneId> {
-        let raw = self.get_f64(KEY_ZONE_ID).or_else(|| match &self.payload {
-            ConfigPayload::Typed { data, .. } => data.get(KEY_ZONE_ID).and_then(|v| v.as_f64()),
-            ConfigPayload::Raw { .. } => None,
-        })?;
-        if raw == 0.0
-            || !raw.is_finite()
-            || raw.fract() != 0.0
-            || raw < 0.0
-            || raw > u16::MAX as f64
-        {
-            return None;
-        }
-        Some(hares_types::ZoneId(raw as u16))
+    /// The zone id the config names, fail-closed across both payload kinds.
+    /// Absent or `Value::Null` is `Ok(None)`; a present malformed value is an
+    /// error naming the key, value, and equipment (see [`parse_zone_id_key`]).
+    ///
+    /// # Errors
+    ///
+    /// `zone_id` is present but not a finite integral number in
+    /// `1..=u16::MAX`.
+    pub fn zone_id(&self) -> crate::Result<Option<ZoneId>> {
+        parse_zone_id_key(self, KEY_ZONE_ID)
     }
 
     /// Test-only mutable extras for fixture tweaks.
@@ -535,7 +680,9 @@ impl EquipmentConfig {
                         "config schema version mismatch: expected {expected_version}, got {version}"
                     )));
                 }
-                serde_json::from_value(data.clone()).map_err(|e| {
+                let mut data = data.clone();
+                normalize_typed_zone_id(&mut data);
+                serde_json::from_value(data).map_err(|e| {
                     hares_types::HaresError::Equipment(format!(
                         "typed config deserialization failed: {e}"
                     ))
@@ -673,9 +820,8 @@ pub fn typed_payload_reads(
     })
 }
 
-/// A typed payload's schema failure: the serde field path when serde's path
-/// tracking can see the failing field, and the deserialization problem
-/// itself.
+/// A typed payload's schema failure: the failing field path when available,
+/// and the validation problem itself.
 ///
 /// The flattened heat-pump configs' members are invisible to serde's path
 /// tracking (flattening hands each member the whole remaining map), so
@@ -697,16 +843,32 @@ impl std::fmt::Display for TypedPayloadError {
     }
 }
 
-/// [`validate_typed_payload`] with the failure kept structured: the serde
-/// field path apart from the deserialization message, so a caller with
-/// merge context can name the field itself when the path is absent (the
+/// [`validate_typed_payload`] with the failure kept structured: the field
+/// path apart from the validation message, so a caller with merge context
+/// can name the field itself when the path is absent (the
 /// flattened heat-pump configs, whose members serde's path tracking cannot
 /// see through).
 pub fn validate_typed_payload_detailed(
     type_name: &str,
     data: &serde_json::Value,
 ) -> Result<(), TypedPayloadError> {
-    typed_schema(type_name)?(data)
+    // Validate the zone before serde's Option<u16> field can replace the
+    // received value with a type-only diagnostic.
+    if let Err(received) = parse_typed_zone_id_key(data, KEY_ZONE_ID) {
+        return Err(TypedPayloadError {
+            path: Some(KEY_ZONE_ID.to_string()),
+            message: invalid_zone_id_message(KEY_ZONE_ID, &received, None),
+        });
+    }
+    if let Err((container, received)) = validate_typed_nested_duct_zone_id_value(data) {
+        return Err(TypedPayloadError {
+            path: Some(format!("{container}.{KEY_DUCT_ZONE_ID}")),
+            message: invalid_zone_id_message(KEY_DUCT_ZONE_ID, &received, None),
+        });
+    }
+    let mut normalized = data.clone();
+    normalize_typed_zone_id(&mut normalized);
+    typed_schema(type_name)?(&normalized)
 }
 
 /// A typed payload's schema check.
@@ -1123,6 +1285,167 @@ mod tests {
         assert_eq!(super::constructor_equipment_id(&raw_id_cfg(Some(3.5))), 0);
     }
 
+    // ── zone_id fail-closed reader ────────────────────────────────────
+
+    fn raw_zone_cfg(zone: Option<ConfigValue>) -> EquipmentConfig {
+        let mut data = HashMap::new();
+        if let Some(zone) = zone {
+            data.insert("zone_id".to_string(), zone);
+        }
+        EquipmentConfig::raw("Furnace".to_string(), "Test".to_string(), data)
+    }
+
+    fn typed_zone_cfg(data: serde_json::Value) -> EquipmentConfig {
+        EquipmentConfig::with_payload(
+            "Furnace".to_string(),
+            "Test".to_string(),
+            ConfigPayload::Typed {
+                type_name: "TestEquipment".to_string(),
+                version: 1,
+                data,
+            },
+        )
+    }
+
+    #[test]
+    fn parse_zone_id_key_reads_absent_and_null_as_none_on_both_payload_kinds() {
+        for (label, cfg) in [
+            ("raw absent", raw_zone_cfg(None)),
+            ("typed absent", typed_zone_cfg(serde_json::json!({}))),
+            (
+                "typed null",
+                typed_zone_cfg(serde_json::json!({ "zone_id": null })),
+            ),
+        ] {
+            assert_eq!(
+                super::parse_zone_id_key(&cfg, "zone_id").unwrap(),
+                None,
+                "{label}: absent or null zone_id must read as Ok(None) so the caller's \
+                 fallback applies"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_zone_id_key_accepts_finite_integral_zones_in_range_on_both_payload_kinds() {
+        for (label, cfg, expected) in [
+            (
+                "raw zone 1",
+                raw_zone_cfg(Some(ConfigValue::Float(1.0))),
+                ZoneId(1),
+            ),
+            (
+                "raw zone max",
+                raw_zone_cfg(Some(ConfigValue::Float(u16::MAX as f64))),
+                ZoneId(u16::MAX),
+            ),
+            (
+                "typed zone 1",
+                typed_zone_cfg(serde_json::json!({ "zone_id": 1 })),
+                ZoneId(1),
+            ),
+            (
+                "typed zone max",
+                typed_zone_cfg(serde_json::json!({ "zone_id": u16::MAX })),
+                ZoneId(u16::MAX),
+            ),
+        ] {
+            assert_eq!(
+                super::parse_zone_id_key(&cfg, "zone_id").unwrap(),
+                Some(expected),
+                "{label}: a finite integral zone in 1..=u16::MAX must resolve"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_zone_id_key_rejects_malformed_values_on_both_payload_kinds() {
+        let raw_cases: &[(&str, ConfigValue, &str)] = &[
+            ("zero", ConfigValue::Float(0.0), "0"),
+            ("negative", ConfigValue::Float(-1.0), "-1"),
+            ("fractional", ConfigValue::Float(1.5), "1.5"),
+            ("beyond u16", ConfigValue::Float(70_000.0), "70000"),
+            ("NaN", ConfigValue::Float(f64::NAN), "NaN"),
+            ("infinite", ConfigValue::Float(f64::INFINITY), "inf"),
+            (
+                "text",
+                ConfigValue::Text("bad".to_string()),
+                "Text(\"bad\")",
+            ),
+            ("bool", ConfigValue::Bool(true), "Bool(true)"),
+            (
+                "array",
+                ConfigValue::FloatArray(vec![1.0]),
+                "FloatArray([1.0])",
+            ),
+        ];
+        let typed_cases: &[(&str, serde_json::Value)] = &[
+            ("zero", serde_json::json!(0)),
+            ("negative", serde_json::json!(-1)),
+            ("fractional", serde_json::json!(1.5)),
+            ("beyond u16", serde_json::json!(70_000)),
+            ("string", serde_json::json!("bad")),
+            ("bool", serde_json::json!(true)),
+            ("array", serde_json::json!([1])),
+            ("object", serde_json::json!({ "zone": 1 })),
+        ];
+
+        for (label, value, received) in raw_cases {
+            let cfg = raw_zone_cfg(Some(value.clone()));
+            let err = super::parse_zone_id_key(&cfg, "zone_id")
+                .expect_err(&format!("raw {label} must fail closed"));
+            let message = err.to_string();
+            assert!(
+                message.contains("zone_id")
+                    && message.contains("Furnace")
+                    && message.contains(&format!("'{received}'")),
+                "raw {label}: the error must name the key, value, and equipment, got: {message}"
+            );
+        }
+        for (label, value) in typed_cases {
+            let cfg = typed_zone_cfg(serde_json::json!({ "zone_id": value }));
+            let err = super::parse_zone_id_key(&cfg, "zone_id")
+                .expect_err(&format!("typed {label} must fail closed"));
+            let message = err.to_string();
+            assert!(
+                message.contains("zone_id")
+                    && message.contains("Furnace")
+                    && message.contains(&format!("'{value}'")),
+                "typed {label}: the error must name the key, value, and equipment, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn constructor_zone_id_maps_absent_and_malformed_to_none() {
+        assert_eq!(super::constructor_zone_id(&raw_zone_cfg(None)), None);
+        assert_eq!(
+            super::constructor_zone_id(&raw_zone_cfg(Some(ConfigValue::Float(3.0)))),
+            Some(ZoneId(3))
+        );
+        // Malformed maps to None: constructors are infallible, and the
+        // subsequent init re-reads the key strictly and fails the build.
+        assert_eq!(
+            super::constructor_zone_id(&raw_zone_cfg(Some(ConfigValue::Float(0.0)))),
+            None
+        );
+        assert_eq!(
+            super::constructor_zone_id(&raw_zone_cfg(Some(ConfigValue::Text("bad".to_string())))),
+            None
+        );
+    }
+
+    #[test]
+    fn equipment_config_zone_id_propagates_the_parser_error() {
+        let valid = raw_zone_cfg(Some(ConfigValue::Float(2.0)));
+        assert_eq!(valid.zone_id().unwrap(), Some(ZoneId(2)));
+        let malformed = raw_zone_cfg(Some(ConfigValue::Float(0.0)));
+        assert!(
+            malformed.zone_id().is_err(),
+            "the public zone_id method must propagate a malformed value's error"
+        );
+    }
+
     #[test]
     fn from_typed_round_trips_correctly() {
         let config = TestConfig {
@@ -1169,6 +1492,40 @@ mod tests {
         // Distinct names must stay distinct: normalisation must not
         // collapse different words into the same key.
         assert_ne!(normalize_config_name("level 12"), "level1");
+    }
+
+    /// The internally tagged config payload rejects an unexpected key on each
+    /// struct variant while the valid forms round-trip.
+    #[test]
+    fn config_payload_rejects_unknown_fields_across_variants() {
+        let valid = [
+            serde_json::json!({"kind": "raw", "data": {}}),
+            serde_json::json!({"kind": "typed", "type_name": "X", "version": 1, "data": {}}),
+        ];
+        for payload in &valid {
+            let parsed: ConfigPayload =
+                serde_json::from_value(payload.clone()).expect("valid payload parses");
+            let round = serde_json::to_value(&parsed).expect("serializes");
+            let recovered: ConfigPayload =
+                serde_json::from_value(round).expect("the parsed payload round-trips");
+            assert_eq!(recovered, parsed);
+        }
+
+        let unknown = [
+            serde_json::json!({"kind": "raw", "data": {}, "typo": 1}),
+            serde_json::json!({
+                "kind": "typed",
+                "type_name": "X",
+                "version": 1,
+                "data": {},
+                "typo": 1
+            }),
+        ];
+        for payload in &unknown {
+            let err = serde_json::from_value::<ConfigPayload>(payload.clone())
+                .expect_err("an unknown field must be rejected");
+            assert!(err.to_string().contains("typo"), "got: {err}");
+        }
     }
 
     #[test]

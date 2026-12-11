@@ -518,9 +518,27 @@ impl XmlNode {
         Some(element)
     }
 
-    pub(super) fn text_as_f64(&self) -> Option<f64> {
-        parse_trimmed_f64(&self.text)
+    /// The element's text parsed as a finite `f64`.
+    ///
+    /// A present but empty, non-numeric, or non-finite leaf is an error
+    /// naming the element and its raw text, so a malformed numeric element
+    /// never reads as absent.
+    pub(super) fn text_as_f64(&self) -> Result<f64, HpxmlError> {
+        parse_trimmed_f64(&self.text).ok_or_else(|| malformed_numeric_error(self))
     }
+}
+
+/// The `Parse` error a present numeric element with unusable text produces:
+/// it names the element and the raw text received.
+fn malformed_numeric_error(node: &XmlNode) -> HpxmlError {
+    HpxmlError::Parse(
+        format!(
+            "element <{}> has malformed, empty, or non-finite numeric text '{}'",
+            node.name,
+            node.text.trim()
+        )
+        .into(),
+    )
 }
 
 fn byte_to_line_col(input: &str, offset: usize) -> (usize, usize) {
@@ -773,12 +791,14 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
     };
     let latitude_primary = root
         .path(&[&BUILDING, &SITE, &LATITUDE])
-        .and_then(XmlNode::text_as_f64);
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     let latitude_fallback = find_descendant_f64(root, &LATITUDE, ValueKind::Raw)?;
     let latitude_deg = latitude_primary.or(latitude_fallback);
     let longitude_primary = root
         .path(&[&BUILDING, &SITE, &LONGITUDE])
-        .and_then(XmlNode::text_as_f64);
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     let longitude_fallback = find_descendant_f64(root, &LONGITUDE, ValueKind::Raw)?;
     let longitude_deg = longitude_primary.or(longitude_fallback);
 
@@ -788,7 +808,8 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
     let utc_offset_primary = site_node
         .child(&TIME_ZONE)
         .and_then(|tz| tz.child(&UTC_OFFSET))
-        .and_then(XmlNode::text_as_f64);
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     let utc_offset_fallback = find_descendant_f64(root, &UTC_OFFSET, ValueKind::Raw)?;
     let utc_offset_h = utc_offset_primary.or(utc_offset_fallback);
 
@@ -926,7 +947,8 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // <EffectiveLeakageArea units="sq-in"> -- convert sq inches to cm² (1 in² = 6.4516 cm²).
     let infiltration_ela_cm2 = details
         .first_descendant(&EFFECTIVE_LEAKAGE_AREA)
-        .and_then(|node| node.text_as_f64())
+        .map(|node| node.text_as_f64())
+        .transpose()?
         .map(|sq_in| sq_in * 6.4516);
 
     // <AirLeakage units="CFM50"> under AirInfiltrationMeasurement, or
@@ -1296,7 +1318,8 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // HPXML extension/FurnitureMass/AreaFraction overrides the conditioned zone default.
     let furniture_area_fraction_override = details
         .path(&[&ENCLOSURE, &EXTENSION, &FURNITURE_MASS, &AREA_FRACTION])
-        .and_then(XmlNode::text_as_f64);
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     const FURNITURE_FRACTIONS: &[(ZoneType, f64)] = &[
         (ZoneType::Conditioned, 0.4),
         (ZoneType::Foundation, 0.4),
@@ -1823,7 +1846,7 @@ fn parse_windows(
         }
         let azimuth_deg = parse_value_with_units(window.child(&AZIMUTH), ValueKind::Raw)?;
         let u_factor_w_m2_k = parse_value_with_units(window.child(&U_FACTOR), ValueKind::UValue)?;
-        let shgc = window.child(&SHGC).and_then(XmlNode::text_as_f64);
+        let shgc = window.child(&SHGC).map(XmlNode::text_as_f64).transpose()?;
 
         // InteriorShading/SummerShadingCoefficient is a transmittance multiplier
         // per ANSI/RESNET/ICC 301-2019 Table 4.2.2(1). Default 0.70 when
@@ -1833,12 +1856,14 @@ fn parse_windows(
                 Some(shading) => {
                     let summer = shading
                         .child(&SUMMER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(0.70)
                         .clamp(0.0, 1.0);
                     let winter = shading
                         .child(&WINTER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(0.85)
                         .clamp(0.0, 1.0);
                     (summer, winter)
@@ -1848,7 +1873,8 @@ fn parse_windows(
 
         let fraction_operable = window
             .child(&FRACTION_OPERABLE)
-            .and_then(XmlNode::text_as_f64)
+            .map(XmlNode::text_as_f64)
+            .transpose()?
             .unwrap_or(0.67)
             .clamp(0.0, 1.0);
 
@@ -1857,12 +1883,14 @@ fn parse_windows(
                 Some(shading) => {
                     let summer = shading
                         .child(&SUMMER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0);
                     let winter = shading
                         .child(&WINTER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0);
                     (summer, winter)
@@ -2005,7 +2033,10 @@ fn parse_skylights(
         }
         let azimuth_deg = parse_value_with_units(skylight.child(&AZIMUTH), ValueKind::Raw)?;
         let u_factor_w_m2_k = parse_value_with_units(skylight.child(&U_FACTOR), ValueKind::UValue)?;
-        let shgc = skylight.child(&SHGC).and_then(XmlNode::text_as_f64);
+        let shgc = skylight
+            .child(&SHGC)
+            .map(XmlNode::text_as_f64)
+            .transpose()?;
 
         // InteriorShading/SummerShadingCoefficient — same defaults as windows.
         let (interior_shading_fraction, winter_shading_fraction) =
@@ -2013,12 +2044,14 @@ fn parse_skylights(
                 Some(shading) => {
                     let summer = shading
                         .child(&SUMMER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(0.70)
                         .clamp(0.0, 1.0);
                     let winter = shading
                         .child(&WINTER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(0.85)
                         .clamp(0.0, 1.0);
                     (summer, winter)
@@ -2028,7 +2061,8 @@ fn parse_skylights(
 
         let fraction_operable = skylight
             .child(&FRACTION_OPERABLE)
-            .and_then(XmlNode::text_as_f64)
+            .map(XmlNode::text_as_f64)
+            .transpose()?
             .unwrap_or(0.67)
             .clamp(0.0, 1.0);
 
@@ -2037,12 +2071,14 @@ fn parse_skylights(
                 Some(shading) => {
                     let summer = shading
                         .child(&SUMMER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0);
                     let winter = shading
                         .child(&WINTER_SHADING_COEFFICIENT)
-                        .and_then(XmlNode::text_as_f64)
+                        .map(XmlNode::text_as_f64)
+                        .transpose()?
                         .unwrap_or(1.0)
                         .clamp(0.0, 1.0);
                     (summer, winter)
@@ -2257,7 +2293,7 @@ fn parse_boundary(
         parse_value_with_units(node.child(&EMITTANCE), ValueKind::Raw)?.map(|v| v.clamp(0.0, 1.0));
 
     // Extract construction metadata for OCHRE LUT matching.
-    let (construction_type, finish_type) = extract_construction_metadata(node, &boundary_type);
+    let (construction_type, finish_type) = extract_construction_metadata(node, &boundary_type)?;
     let insulation_details = extract_insulation_details(node);
 
     // Surface tilt from HPXML <Pitch> (roofs) or implied by boundary type.
@@ -2590,9 +2626,8 @@ fn parse_framing_factor(
     {
         // WallHeight defaults to 96 in (8 ft) per ASHRAE/HPXML convention.
         // HPXML WallHeight is typically in feet; convert to inches.
-        let wall_height_in = node
-            .child(&WALL_HEIGHT)
-            .and_then(|n| {
+        let wall_height_in = match node.child(&WALL_HEIGHT) {
+            Some(n) => {
                 let raw = n.text_as_f64()?;
                 let units_norm = n
                     .attrs
@@ -2617,12 +2652,13 @@ fn parse_framing_factor(
                         wall_height_in = inches,
                         "WallHeight must be positive; defaulting to 96 in (8 ft)"
                     );
-                    None
+                    96.0
                 } else {
-                    Some(inches)
+                    inches
                 }
-            })
-            .unwrap_or(96.0);
+            }
+            None => 96.0,
+        };
 
         return Ok(Some(assembly_framing_factor(
             width_in,
@@ -2829,10 +2865,12 @@ fn extract_foundation_wall_insulation(
     if let Some(ins) = node.child(&INSULATION) {
         ins.descendants(&LAYER, &mut insulation_layers);
     }
-    let r_ip: f64 = insulation_layers
-        .iter()
-        .filter_map(|layer| layer.child(&NOMINAL_R_VALUE).and_then(|n| n.text_as_f64()))
-        .sum();
+    let mut r_ip: f64 = 0.0;
+    for layer in &insulation_layers {
+        if let Some(n) = layer.child(&NOMINAL_R_VALUE) {
+            r_ip += n.text_as_f64()?;
+        }
+    }
 
     let insulation_details = if r_ip > 0.0 {
         // Insulation height from DistanceToBottom - DistanceToTop per layer.
@@ -2881,11 +2919,13 @@ fn extract_foundation_wall_insulation(
 fn extract_slab_insulation(node: &XmlNode) -> Result<Option<String>, HpxmlError> {
     let r_perimeter = node
         .path(&[&PERIMETER_INSULATION, &LAYER, &NOMINAL_R_VALUE])
-        .and_then(|n| n.text_as_f64())
+        .map(|n| n.text_as_f64())
+        .transpose()?
         .unwrap_or(0.0);
     let r_under = node
         .path(&[&UNDER_SLAB_INSULATION, &LAYER, &NOMINAL_R_VALUE])
-        .and_then(|n| n.text_as_f64())
+        .map(|n| n.text_as_f64())
+        .transpose()?
         .unwrap_or(0.0);
 
     // R >= 100 is OCHRE's threshold for "Minimal" (essentially no insulation modeled).
@@ -2895,7 +2935,8 @@ fn extract_slab_insulation(node: &XmlNode) -> Result<Option<String>, HpxmlError>
     } else if r_perimeter > 0.0 && r_under <= 0.0 {
         let depth = node
             .path(&[&PERIMETER_INSULATION, &LAYER, &INSULATION_DEPTH])
-            .and_then(|n| n.text_as_f64())
+            .map(|n| n.text_as_f64())
+            .transpose()?
             .unwrap_or(0.0);
         let d = depth.round() as i32;
         let r = r_perimeter.round() as i32;
@@ -2923,7 +2964,8 @@ fn extract_slab_insulation(node: &XmlNode) -> Result<Option<String>, HpxmlError>
         } else {
             let width = node
                 .path(&[&UNDER_SLAB_INSULATION, &LAYER, &INSULATION_WIDTH])
-                .and_then(|n| n.text_as_f64())
+                .map(|n| n.text_as_f64())
+                .transpose()?
                 .unwrap_or(0.0);
             let w = width.round() as i32;
             format!("{w}ft R{r} Exterior")
@@ -2939,8 +2981,8 @@ fn extract_slab_insulation(node: &XmlNode) -> Result<Option<String>, HpxmlError>
 fn extract_construction_metadata(
     node: &XmlNode,
     boundary_type: &BoundaryType,
-) -> (Option<String>, Option<String>) {
-    match boundary_type {
+) -> Result<(Option<String>, Option<String>), HpxmlError> {
+    let metadata = match boundary_type {
         BoundaryType::Wall | BoundaryType::FoundationWall | BoundaryType::RimJoist => {
             let construction_type = node
                 .child(&WALL_TYPE)
@@ -2962,14 +3004,17 @@ fn extract_construction_metadata(
             (construction_type, finish_type)
         }
         BoundaryType::Roof => {
-            let construction_type = node.child(&PITCH).map(|p| {
-                let val = p.text_as_f64().unwrap_or(0.0);
-                if val > 0.0 {
-                    "Pitched".to_string()
-                } else {
-                    "Flat".to_string()
+            let construction_type = match node.child(&PITCH) {
+                Some(p) => {
+                    let val = p.text_as_f64()?;
+                    Some(if val > 0.0 {
+                        "Pitched".to_string()
+                    } else {
+                        "Flat".to_string()
+                    })
                 }
-            });
+                None => None,
+            };
             let finish_type = node
                 .child(&ROOF_TYPE)
                 .map(|n| n.text.trim().to_string())
@@ -2993,7 +3038,8 @@ fn extract_construction_metadata(
         }
         BoundaryType::Window | BoundaryType::Skylight | BoundaryType::Door => (None, None),
         BoundaryType::Other(_) => (None, None),
-    }
+    };
+    Ok(metadata)
 }
 
 /// Extract insulation details string from nominal R-value layers.
@@ -3053,26 +3099,32 @@ fn parse_material_layers(node: &XmlNode, area_m2: f64) -> Result<Vec<MaterialLay
 /// Parse `<VentilationRate>` from an attic or foundation HPXML node.
 ///
 /// Returns `(ventilation_ach, ventilation_sla)` based on the `UnitofMeasure` attribute.
-fn parse_ventilation_rate(node: &XmlNode) -> (Option<f64>, Option<f64>) {
+fn parse_ventilation_rate(node: &XmlNode) -> Result<(Option<f64>, Option<f64>), HpxmlError> {
     let Some(vr) = node.child(&VENTILATION_RATE) else {
-        return (None, None);
+        return Ok((None, None));
     };
-    let value = vr.text_as_f64();
+    // The element's own text is the value in the attribute form; an empty
+    // container falls through to its nested `<Value>` child below.
+    let value = if vr.text.trim().is_empty() && vr.child(&VALUE).is_some() {
+        None
+    } else {
+        Some(vr.text_as_f64()?)
+    };
     let unit = vr
         .attrs
         .get("UnitofMeasure")
         .or_else(|| vr.attrs.get("unitofmeasure"))
         .map(|s| normalize_ascii(s));
     match (value, unit.as_deref()) {
-        (Some(v), Some("achnatural")) => (Some(v), None),
-        (Some(v), Some("sla")) => (None, Some(v)),
+        (Some(v), Some("achnatural")) => Ok((Some(v), None)),
+        (Some(v), Some("sla")) => Ok((None, Some(v))),
         _ => {
             // If there's a Value child element, try that path too
-            let value_node = vr.child(&VALUE).and_then(|n| n.text_as_f64());
+            let value_node = vr.child(&VALUE).map(|n| n.text_as_f64()).transpose()?;
             let unit_node = vr.child(&UNITOF_MEASURE).map(|n| normalize_ascii(&n.text));
             match (value_node, unit_node.as_deref()) {
-                (Some(v), Some("achnatural")) => (Some(v), None),
-                (Some(v), Some("sla")) => (None, Some(v)),
+                (Some(v), Some("achnatural")) => Ok((Some(v), None)),
+                (Some(v), Some("sla")) => Ok((None, Some(v))),
                 (_, other) => {
                     if let Some(u) = other {
                         tracing::warn!(
@@ -3080,7 +3132,7 @@ fn parse_ventilation_rate(node: &XmlNode) -> (Option<f64>, Option<f64>) {
                             "Unrecognized ventilation rate unit; expected 'ACHnatural' or 'SLA'"
                         );
                     }
-                    (None, None)
+                    Ok((None, None))
                 }
             }
         }
@@ -3182,7 +3234,7 @@ fn build_zone_map(
                     .transpose()?
                     .unwrap_or(true); // default vented for attics
 
-                let (ventilation_ach, ventilation_sla) = parse_ventilation_rate(node);
+                let (ventilation_ach, ventilation_sla) = parse_ventilation_rate(node)?;
 
                 tracing::debug!(
                     vented,
@@ -3303,7 +3355,7 @@ fn build_zone_map(
                     );
                 }
 
-                let (ventilation_ach, ventilation_sla) = parse_ventilation_rate(node);
+                let (ventilation_ach, ventilation_sla) = parse_ventilation_rate(node)?;
 
                 zones.entry("foundation".to_string()).or_insert(Zone {
                     zone_type: ZoneType::Foundation,
@@ -3620,7 +3672,8 @@ fn parse_duct_systems(
                     .unwrap_or_default();
                 if let Some(value) = leak_node
                     .first_descendant(&VALUE)
-                    .and_then(XmlNode::text_as_f64)
+                    .map(XmlNode::text_as_f64)
+                    .transpose()?
                 {
                     match units.as_str() {
                         "percent" => {
@@ -3797,16 +3850,18 @@ fn temperature_capacitance_multiplier(
     let Some(node) = control.path(&[&ADVANCED_RESEARCH_FEATURES, ELEMENT]) else {
         return Ok(hares_envelope::boundary_rc::TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT);
     };
-    match node.text_as_f64() {
-        Some(value) if value.is_finite() && value > 0.0 => Ok(value),
-        _ => Err(HpxmlError::Parse(
+    let value = node.text_as_f64()?;
+    if value > 0.0 {
+        Ok(value)
+    } else {
+        Err(HpxmlError::Parse(
             format!(
                 "AdvancedResearchFeatures/{} must be a positive number, got '{}'",
                 ELEMENT.name,
                 node.text.trim()
             )
             .into(),
-        )),
+        ))
     }
 }
 
@@ -3841,17 +3896,9 @@ pub(super) fn parse_value_with_units(
     kind: ValueKind,
 ) -> Result<Option<f64>, HpxmlError> {
     let Some(node) = node else { return Ok(None) };
-    let Some(value) = node.text_as_f64() else {
-        // Present power and R-value elements with unparseable or non-finite
-        // text fail closed instead of silently falling back to autosizing or
-        // a default construction. The other kinds keep their existing
-        // treat-as-absent behaviour.
-        return match kind {
-            ValueKind::Power => Err(malformed_power_error(node)),
-            ValueKind::RValue => Err(malformed_r_value_error(node)),
-            _ => Ok(None),
-        };
-    };
+    // A present element with unparseable or non-finite text fails closed for
+    // every kind instead of silently falling back to a default or autosizing.
+    let value = node.text_as_f64()?;
     let units = units_attr(node);
 
     match kind {
@@ -3892,9 +3939,7 @@ pub(super) fn parse_power_reading(
     node: Option<&XmlNode>,
 ) -> Result<Option<PowerReading>, HpxmlError> {
     let Some(node) = node else { return Ok(None) };
-    let Some(value) = node.text_as_f64() else {
-        return Err(malformed_power_error(node));
-    };
+    let value = node.text_as_f64()?;
     convert_power_to_w(value, units_attr(node).as_deref()).map(Some)
 }
 
@@ -3905,28 +3950,6 @@ pub(super) fn units_attr(node: &XmlNode) -> Option<String> {
         .get("units")
         .or_else(|| node.attrs.get("unit"))
         .map(|s| normalize_ascii(s))
-}
-
-fn malformed_power_error(node: &XmlNode) -> HpxmlError {
-    HpxmlError::Parse(
-        format!(
-            "power element '{}' has malformed or non-finite value '{}'",
-            node.name,
-            node.text.trim()
-        )
-        .into(),
-    )
-}
-
-fn malformed_r_value_error(node: &XmlNode) -> HpxmlError {
-    HpxmlError::Parse(
-        format!(
-            "R-value element '{}' has malformed or non-finite value '{}'",
-            node.name,
-            node.text.trim()
-        )
-        .into(),
-    )
 }
 
 fn convert_power_to_w(value: f64, units: Option<&str>) -> Result<PowerReading, HpxmlError> {
@@ -4186,11 +4209,17 @@ fn parse_air_leakage_cfm50(details: &XmlNode) -> Result<(Option<f64>, Option<f64
             .map(|n| normalize_ascii(n.text.trim()));
         if let Some(unit_str) = unit.as_deref() {
             if unit_str == "cfm" {
-                let value = bal.child(&AIR_LEAKAGE).and_then(XmlNode::text_as_f64);
+                let value = bal
+                    .child(&AIR_LEAKAGE)
+                    .map(XmlNode::text_as_f64)
+                    .transpose()?;
                 return Ok((value, None));
             }
             if unit_str == "cfmnatural" {
-                let raw = bal.child(&AIR_LEAKAGE).and_then(XmlNode::text_as_f64);
+                let raw = bal
+                    .child(&AIR_LEAKAGE)
+                    .map(XmlNode::text_as_f64)
+                    .transpose()?;
                 let converted = raw.map(|v| ach_nat_to_ach50(v, NATURAL_TO_50PA_EXPONENT));
                 return Ok((converted, raw));
             }
@@ -4218,13 +4247,12 @@ fn parse_air_leakage_cfm50(details: &XmlNode) -> Result<(Option<f64>, Option<f64
             .map(|s| normalize_ascii(s));
         if let Some(unit_str) = unit_attr.as_deref() {
             if matches!(unit_str, "cfm50" | "cfm") {
-                let value = al.text_as_f64();
-                return Ok((value, None));
+                return Ok((Some(al.text_as_f64()?), None));
             }
             if unit_str == "cfmnatural" {
-                let raw = al.text_as_f64();
-                let converted = raw.map(|v| ach_nat_to_ach50(v, NATURAL_TO_50PA_EXPONENT));
-                return Ok((converted, raw));
+                let raw = al.text_as_f64()?;
+                let converted = ach_nat_to_ach50(raw, NATURAL_TO_50PA_EXPONENT);
+                return Ok((Some(converted), Some(raw)));
             }
             // Known HPXML units="" values that are not CFM50/CFM/CFMnatural.
             if matches!(unit_str, "ach50" | "ach" | "achnatural") {
@@ -4271,11 +4299,17 @@ fn parse_air_leakage_ach50(details: &XmlNode) -> Result<(Option<f64>, Option<f64
             .map(|n| normalize_ascii(n.text.trim()));
         if let Some(unit_str) = unit.as_deref() {
             if unit_str == "ach" {
-                let value = bal.child(&AIR_LEAKAGE).and_then(XmlNode::text_as_f64);
+                let value = bal
+                    .child(&AIR_LEAKAGE)
+                    .map(XmlNode::text_as_f64)
+                    .transpose()?;
                 return Ok((value, None));
             }
             if unit_str == "achnatural" {
-                let raw = bal.child(&AIR_LEAKAGE).and_then(XmlNode::text_as_f64);
+                let raw = bal
+                    .child(&AIR_LEAKAGE)
+                    .map(XmlNode::text_as_f64)
+                    .transpose()?;
                 let converted = raw.map(|v| ach_nat_to_ach50(v, NATURAL_TO_50PA_EXPONENT));
                 return Ok((converted, raw));
             }
@@ -4292,7 +4326,10 @@ fn parse_air_leakage_ach50(details: &XmlNode) -> Result<(Option<f64>, Option<f64
             ));
         }
         // Absent UnitofMeasure — HPXML convention: bare BuildingAirLeakage value is ACH.
-        let value = bal.child(&AIR_LEAKAGE).and_then(XmlNode::text_as_f64);
+        let value = bal
+            .child(&AIR_LEAKAGE)
+            .map(XmlNode::text_as_f64)
+            .transpose()?;
         return Ok((value, None));
     }
     // HPXML 4.x: <AirLeakage units="ACH50"> directly under AirInfiltrationMeasurement,
@@ -4305,13 +4342,12 @@ fn parse_air_leakage_ach50(details: &XmlNode) -> Result<(Option<f64>, Option<f64
             .map(|s| normalize_ascii(s));
         if let Some(unit_str) = unit_attr.as_deref() {
             if matches!(unit_str, "ach50" | "ach") {
-                let value = al.text_as_f64();
-                return Ok((value, None));
+                return Ok((Some(al.text_as_f64()?), None));
             }
             if unit_str == "achnatural" {
-                let raw = al.text_as_f64();
-                let converted = raw.map(|v| ach_nat_to_ach50(v, NATURAL_TO_50PA_EXPONENT));
-                return Ok((converted, raw));
+                let raw = al.text_as_f64()?;
+                let converted = ach_nat_to_ach50(raw, NATURAL_TO_50PA_EXPONENT);
+                return Ok((Some(converted), Some(raw)));
             }
             // Known HPXML units="" values that are not ACH50/ACH/ACHnatural.
             if matches!(unit_str, "cfm50" | "cfm" | "cfmnatural") {
@@ -4326,7 +4362,7 @@ fn parse_air_leakage_ach50(details: &XmlNode) -> Result<(Option<f64>, Option<f64
             ));
         }
         // No units attribute — bare value (HPXML convention: ACH50 when HousePressure=50).
-        return Ok((al.text_as_f64(), None));
+        return Ok((Some(al.text_as_f64()?), None));
     }
     Ok((None, None))
 }
@@ -6838,6 +6874,59 @@ mod tests {
         );
     }
 
+    /// A present but empty, non-numeric, or non-finite numeric window leaf
+    /// fails the parse with a `Parse` naming the element and its raw text,
+    /// rather than silently defaulting or reading as absent. Absent leaves
+    /// keep their defaults (covered by the shading and operable tests above).
+    #[test]
+    fn malformed_window_numeric_leaves_fail_closed() {
+        for (label, window_xml, element, raw) in [
+            (
+                "SHGC",
+                r#"<Window><SystemIdentifier id="W1"/><Area>10</Area><SHGC>abc</SHGC></Window>"#,
+                "SHGC",
+                "abc",
+            ),
+            (
+                "FractionOperable",
+                r#"<Window><SystemIdentifier id="W1"/><Area>10</Area><SHGC>0.4</SHGC><FractionOperable>nan</FractionOperable></Window>"#,
+                "FractionOperable",
+                "nan",
+            ),
+            (
+                "InteriorShading/SummerShadingCoefficient",
+                r#"<Window><SystemIdentifier id="W1"/><Area>10</Area><SHGC>0.4</SHGC><InteriorShading><SystemIdentifier id="S1"/><SummerShadingCoefficient></SummerShadingCoefficient></InteriorShading></Window>"#,
+                "SummerShadingCoefficient",
+                "",
+            ),
+            (
+                "ExteriorShading/WinterShadingCoefficient",
+                r#"<Window><SystemIdentifier id="W1"/><Area>10</Area><SHGC>0.4</SHGC><ExteriorShading><SystemIdentifier id="E1"/><WinterShadingCoefficient>inf</WinterShadingCoefficient></ExteriorShading></Window>"#,
+                "WinterShadingCoefficient",
+                "inf",
+            ),
+        ] {
+            let xml = xml_with_window(window_xml);
+            let err = parse_building(&xml)
+                .expect_err("a malformed numeric window leaf must fail the parse");
+            let message = err.to_string();
+            assert!(
+                message.contains(element) && message.contains(raw),
+                "{label}: the error must name the element and raw text {raw:?}, got: {message}"
+            );
+        }
+
+        let xml = xml_with_skylight(
+            r#"<Skylight><SystemIdentifier id="SK1"/><Area>5</Area><SHGC>oops</SHGC></Skylight>"#,
+        );
+        let err = parse_building(&xml).expect_err("a malformed skylight SHGC must fail the parse");
+        let message = err.to_string();
+        assert!(
+            message.contains("SHGC") && message.contains("oops"),
+            "the skylight error must name the element and raw text, got: {message}"
+        );
+    }
+
     #[test]
     fn window_winter_shading_coefficient_parsed() {
         let building = parse_building(SAMPLE_XML).expect("parse should succeed");
@@ -7911,6 +8000,60 @@ mod tests {
                 .is_none(),
             "an absent element must yield None"
         );
+    }
+
+    #[test]
+    fn ventilation_rate_requires_text_or_a_nested_value() {
+        let empty =
+            parse_xml_document(r#"<Attic><VentilationRate UnitofMeasure="ACHnatural"/></Attic>"#)
+                .expect("the empty ventilation-rate XML must parse");
+        let err = super::parse_ventilation_rate(&empty)
+            .expect_err("an empty attribute-form ventilation rate must fail closed");
+        assert!(
+            matches!(err, HpxmlError::Parse(_)) && err.to_string().contains("VentilationRate"),
+            "the error must name the empty numeric element, got: {err}"
+        );
+
+        let nested = parse_xml_document(
+            r#"<Attic><VentilationRate><Value>0.5</Value><UnitofMeasure>ACHnatural</UnitofMeasure></VentilationRate></Attic>"#,
+        )
+        .expect("the nested ventilation-rate XML must parse");
+        assert_eq!(
+            super::parse_ventilation_rate(&nested).expect("a nested value remains valid"),
+            (Some(0.5), None)
+        );
+    }
+
+    #[test]
+    fn parse_value_with_units_rejects_bad_numeric_text_for_every_kind() {
+        let kinds = [
+            ("raw", super::ValueKind::Raw),
+            ("area", super::ValueKind::Area),
+            ("U-value", super::ValueKind::UValue),
+            ("R-value", super::ValueKind::RValue),
+            ("conductivity", super::ValueKind::Conductivity),
+            ("length", super::ValueKind::Length),
+            ("density", super::ValueKind::Density),
+            ("specific heat", super::ValueKind::SpecificHeat),
+            ("temperature", super::ValueKind::Temperature),
+            ("volume", super::ValueKind::Volume),
+            ("power", super::ValueKind::Power),
+        ];
+        for text in ["", "not-a-number", "NaN", "inf"] {
+            let root = parse_xml_document(&format!("<Value>{text}</Value>"))
+                .expect("the document must parse");
+            for (label, kind) in kinds {
+                let err = super::parse_value_with_units(Some(&root), kind)
+                    .expect_err("a present but unusable numeric leaf must fail closed");
+                let message = err.to_string();
+                assert!(
+                    matches!(err, HpxmlError::Parse(_))
+                        && message.contains("Value")
+                        && message.contains(&format!("'{text}'")),
+                    "{label} with text {text:?}: got {message}"
+                );
+            }
+        }
     }
 
     #[test]

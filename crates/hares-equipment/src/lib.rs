@@ -102,9 +102,9 @@ pub enum ActorSeed {
 pub use battery::{BatteryConfig, BatteryLutType, OcvTable, UNegTable};
 pub use config::{
     ConfigPayload, EquipmentConfig, EquipmentTypedConfig, RejectUnknownKeys,
-    SetpointReconciliation, TypedPayloadError, constructor_equipment_id, equipment_id_from_config,
-    normalize_enum_text, resolve_zip, typed_payload_reads, validate_typed_payload,
-    validate_typed_payload_detailed,
+    SetpointReconciliation, TypedPayloadError, constructor_equipment_id, constructor_zone_id,
+    equipment_id_from_config, normalize_enum_text, parse_zone_id_key, resolve_zip,
+    typed_payload_reads, validate_typed_payload, validate_typed_payload_detailed,
 };
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547Overrides, Der1547Settings, Der1547State,

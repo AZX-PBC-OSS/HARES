@@ -20,14 +20,15 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
+    core_config::require_typed_with_source_context,
     helpers::{
         apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
         apply_simple_mode_override_in_control, outage_forces_off, register_ebm_telemetry_keys,
         served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry, zone_id_from_config,
+        update_heating_control, write_ebm_telemetry,
     },
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 /// Default gas furnace AFUE. DOE 10 CFR Part 430, federal minimum.
 const DEFAULT_GAS_AFUE: f64 = 0.8;
@@ -126,7 +127,7 @@ struct FurnaceState {
 impl ElectricFurnace {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,
@@ -202,7 +203,8 @@ impl Equipment for ElectricFurnace {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed = config.require_typed::<ElectricFurnaceConfig>("Electric Furnace")?;
+        let typed =
+            require_typed_with_source_context::<ElectricFurnaceConfig>(config, "Electric Furnace")?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.fan_zip =
@@ -213,6 +215,7 @@ impl Equipment for ElectricFurnace {
         self.fan_power_w = typed
             .fan_power_w
             .unwrap_or_else(|| self.hvac.fan_power_w(airflow_m3_s));
+        typed.ducts.validate("Electric Furnace")?;
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
         if self.eir <= 0.0 || !self.eir.is_finite() {
@@ -624,7 +627,7 @@ impl Equipment for ElectricFurnace {
 impl GasFurnace {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,
@@ -705,7 +708,7 @@ impl Equipment for GasFurnace {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed = config.require_typed::<GasFurnaceConfig>("Gas Furnace")?;
+        let typed = require_typed_with_source_context::<GasFurnaceConfig>(config, "Gas Furnace")?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         typed.validate()?;
@@ -1483,6 +1486,46 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A malformed `setpoint.heating_setpoint_source` fails each furnace init
+    /// through the contextual source parser, naming the equipment, key,
+    /// received value, and serde error, rather than the generic whole-config
+    /// deserialization error the typed boundary would raise first.
+    #[test]
+    fn furnace_inits_reject_a_malformed_setpoint_source_with_their_config_context() {
+        macro_rules! assert_malformed_source {
+            ($label:literal, $config:expr, $new:expr) => {{
+                let mut cfg = $config;
+                if let crate::ConfigPayload::Typed { data, .. } = &mut cfg.payload {
+                    data["setpoint"] = serde_json::json!({
+                        "heating_setpoint_source": {
+                            "kind": "daily_profile",
+                            "weekday": vec![20.0; 24],
+                            "weekend": vec![20.0; 24],
+                            "typo_field": 1,
+                        }
+                    });
+                }
+                let mut eq = $new(cfg.clone());
+                let err = eq
+                    .init(&cfg, &env(20.0))
+                    .expect_err("a malformed setpoint source must fail init");
+                let message = err.to_string();
+                assert!(
+                    message.contains(concat!($label, ": heating_setpoint_source")),
+                    "the error names the equipment and config key: {message}"
+                );
+                assert!(
+                    message.contains("\"weekday\"")
+                        && message.contains("typo_field")
+                        && message.contains("unknown field"),
+                    "the error carries the received value and serde failure: {message}"
+                );
+            }};
+        }
+        assert_malformed_source!("GF", gf_config(10_000.0, 0.8), GasFurnace::new);
+        assert_malformed_source!("EF", ef_config(10_000.0, 1.0), ElectricFurnace::new);
     }
 
     /// Run one minute-long step of a gas furnace configured with the given

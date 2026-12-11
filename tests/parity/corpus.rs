@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const REQUIRED_FILES: [&str; 5] = [
     "building.xml",
@@ -123,4 +123,74 @@ pub fn discover_fixtures() -> io::Result<Vec<DiscoveredFixture>> {
     });
 
     Ok(fixtures)
+}
+
+/// Fail closed when the corpus discovery yields nothing to validate: an
+/// empty complete set is a broken corpus or a wrong fixture root, and a
+/// quiet pass there would green-light every later assertion for free.
+/// Non-corpus directories beside real fixtures (a smoke case, a cache
+/// directory) are ordinary incomplete entries and do not trip this.
+pub fn ensure_non_empty_corpus(
+    complete: &[ParityFixture],
+    incomplete: &[IncompleteFixture],
+    root: &Path,
+) -> Result<(), String> {
+    if complete.is_empty() {
+        return Err(format!(
+            "no complete parity fixtures found under {}: \
+             {} incomplete entr{} present; set HARES_PARITY_FIXTURE_ROOT \
+             or populate the corpus",
+            root.display(),
+            incomplete.len(),
+            if incomplete.len() == 1 { "y" } else { "ies" },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hermetic_root() -> PathBuf {
+        PathBuf::from("/hermetic/parity-corpus")
+    }
+
+    #[test]
+    fn empty_corpus_is_rejected_naming_root_and_incomplete_count() {
+        let incomplete = IncompleteFixture {
+            id: "smoke".to_string(),
+            root: hermetic_root().join("smoke"),
+            missing_files: vec!["building.xml".to_string()],
+        };
+        let err = ensure_non_empty_corpus(&[], &[incomplete], &hermetic_root())
+            .expect_err("an empty complete corpus must fail");
+        assert!(
+            err.contains(hermetic_root().to_string_lossy().as_ref()),
+            "the error names the fixture root: {err}"
+        );
+        assert!(
+            err.contains("1 incomplete entry"),
+            "the error names the incomplete count: {err}"
+        );
+    }
+
+    #[test]
+    fn complete_fixtures_pass_the_guard_despite_incomplete_entries() {
+        let complete = ParityFixture {
+            id: "real".to_string(),
+            building_xml: hermetic_root().join("real/building.xml"),
+            schedule_csv: hermetic_root().join("real/schedule.csv"),
+            weather_ochre_hold: hermetic_root().join("real/weather_ochre_hold_900s.epw"),
+            reference_output_parquet: hermetic_root().join("real/reference_output.parquet"),
+            config_toml: hermetic_root().join("real/config.toml"),
+        };
+        let incomplete = IncompleteFixture {
+            id: "__pycache__".to_string(),
+            root: hermetic_root().join("__pycache__"),
+            missing_files: REQUIRED_FILES.map(String::from).to_vec(),
+        };
+        ensure_non_empty_corpus(&[complete], &[incomplete], &hermetic_root())
+            .expect("a non-empty complete corpus with incomplete entries passes");
+    }
 }

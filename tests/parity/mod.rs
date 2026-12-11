@@ -8,7 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arrow::array::{Array, Float64Array};
-use corpus::{DiscoveredFixture, ParityFixture, discover_fixtures};
+use corpus::{
+    DiscoveredFixture, ParityFixture, discover_fixtures, ensure_non_empty_corpus,
+    parity_fixture_root,
+};
 use hares_core::{DwellingConfig, SimulationEngine};
 use hares_input::{SimulationConfig, parse_hpxml, resolve_equipment};
 use hares_input::{defaults::DefaultsStore, hpxml::ZoneType};
@@ -208,9 +211,8 @@ fn parity_outputs_against_reference_corpus() {
         );
     }
 
-    if complete.is_empty() {
-        eprintln!("[parity] no complete fixtures found under parity corpus; nothing to validate");
-        return;
+    if let Err(message) = ensure_non_empty_corpus(&complete, &incomplete, &parity_fixture_root()) {
+        panic!("{message}");
     }
 
     let mut failures = Vec::new();
@@ -1230,11 +1232,14 @@ fn parity_property_alignment_from_hpxml() -> Result<(), Box<dyn std::error::Erro
 
     let mut failures = Vec::new();
 
+    let mut evaluated = 0usize;
+
     for fixture in fixtures {
         let Some((fixture_id, building_xml, config_toml)) = fixture_property_inputs(&fixture)
         else {
             continue;
         };
+        evaluated += 1;
 
         let config_contents = match fs::read_to_string(&config_toml) {
             Ok(contents) => contents,
@@ -1341,6 +1346,12 @@ fn parity_property_alignment_from_hpxml() -> Result<(), Box<dyn std::error::Erro
         }
     }
 
+    assert!(
+        evaluated > 0,
+        "no parity fixtures evaluated under {}: the corpus is missing or \
+         HARES_PARITY_FIXTURE_ROOT is wrong",
+        parity_fixture_root().display()
+    );
     assert!(
         failures.is_empty(),
         "property parity violations:\n{}",

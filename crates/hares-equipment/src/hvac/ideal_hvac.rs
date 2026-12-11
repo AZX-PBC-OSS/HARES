@@ -28,11 +28,9 @@ use super::{
         build_setpoint_source, extract_numeric, extract_text, load_bounds_pair,
         parse_biquadratic_list, validate_load_fraction,
     },
-    helpers::{
-        register_ebm_telemetry_keys, resolve_served_zone, served_zone_ports, zone_id_from_config,
-    },
+    helpers::{register_ebm_telemetry_keys, resolve_served_zone, served_zone_ports},
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 /// Biquadratic curve pair (capacity + EIR) with shared input bounds.
 /// Encapsulates the temperature-correction curves used by the non-ideal
@@ -165,7 +163,7 @@ struct IdealHvacState {
 impl IdealHvac {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,
@@ -397,6 +395,8 @@ impl Equipment for IdealHvac {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        let heating_source = build_setpoint_source(config, "heating")?;
+        let cooling_source = build_setpoint_source(config, "cooling")?;
         let typed = config.require_typed::<IdealHvacConfig>("Ideal HVAC")?;
         if let Some(v) = typed.heating_capacity_w {
             self.rated_capacity_w = v.max(0.0);
@@ -427,17 +427,11 @@ impl Equipment for IdealHvac {
                 IdealCapacityModeConfig::Auto => IdealCapacityMode::Auto,
             };
         }
-        if let Some(source) = &typed.setpoint.heating_setpoint_source {
-            self.thermostat_fsm.heating_setpoint_source = Some(source.clone().into_runtime(
-                &config.bldg_id.to_string(),
-                &format!("{}:heating_setpoint_source", config.name),
-            ));
+        if let Some(source) = heating_source {
+            self.thermostat_fsm.heating_setpoint_source = Some(source);
         }
-        if let Some(source) = &typed.setpoint.cooling_setpoint_source {
-            self.thermostat_fsm.cooling_setpoint_source = Some(source.clone().into_runtime(
-                &config.bldg_id.to_string(),
-                &format!("{}:cooling_setpoint_source", config.name),
-            ));
+        if let Some(source) = cooling_source {
+            self.thermostat_fsm.cooling_setpoint_source = Some(source);
         }
         // The unit serves both modes with ONE load-fraction control; the
         // config's two fraction fields are its channels, the heating field
@@ -548,17 +542,6 @@ impl Equipment for IdealHvac {
                 }
             };
         }
-        if self.thermostat_fsm.heating_setpoint_source.is_none()
-            && let Some(source) = build_setpoint_source(config, "heating")
-        {
-            self.thermostat_fsm.heating_setpoint_source = Some(source);
-        }
-        if self.thermostat_fsm.cooling_setpoint_source.is_none()
-            && let Some(source) = build_setpoint_source(config, "cooling")
-        {
-            self.thermostat_fsm.cooling_setpoint_source = Some(source);
-        }
-
         // Load biquadratic curves from raw config extras (overrides typed config
         // if both are present). Parse errors propagate via ? matching hvac_core.rs:415-422
         // which uses .transpose()? to propagate parse errors rather than silently swallowing.
@@ -2197,6 +2180,38 @@ mod tests {
         assert!(
             err.to_string().contains("68") && err.to_string().contains("plausible"),
             "the error names the value and the band: {err}"
+        );
+    }
+
+    /// A malformed `setpoint.heating_setpoint_source` payload fails init at the
+    /// typed-config boundary rather than silently falling back to none.
+    #[test]
+    fn init_rejects_malformed_typed_setpoint_source() {
+        let mut cfg = config("IH");
+        if let crate::ConfigPayload::Typed { data, .. } = &mut cfg.payload {
+            data["setpoint"] = serde_json::json!({
+                "heating_setpoint_source": {
+                    "kind": "daily_profile",
+                    "weekday": vec![20.0; 24],
+                    "weekend": vec![20.0; 24],
+                    "typo_field": 1,
+                }
+            });
+        }
+        let mut eq = IdealHvac::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(20.0, 60, 0))
+            .expect_err("a malformed setpoint source must fail init");
+        let message = err.to_string();
+        assert!(
+            message.contains("IH: heating_setpoint_source"),
+            "the error names the equipment and config key: {message}"
+        );
+        assert!(
+            message.contains("\"weekday\"")
+                && message.contains("typo_field")
+                && message.contains("unknown field"),
+            "the error carries the received value and serde failure: {message}"
         );
     }
 

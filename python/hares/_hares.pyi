@@ -649,18 +649,28 @@ class BmsMode:
         charge_threshold_percentile: float = 25.0,
         discharge_threshold_percentile: float = 75.0,
         solar_only_charging: bool = False,
-    ) -> BmsMode: ...
+        price_deadband: float = 0.0,
+        min_duration_steps: int | None = None,
+    ) -> BmsMode:
+        """Price percentiles use the published ``[0, 100]`` scale (as
+        ``numpy.percentile``); the extension converts them to the internal
+        ``[0, 1]`` fraction once at the boundary. ``charge_threshold_percentile``
+        must not exceed ``discharge_threshold_percentile``."""
+        ...
     @staticmethod
     def backup_reserve(
         target_soc: float = 0.8,
         charge_from_grid: bool = True,
         charge_rate_fraction: float = 1.0,
+        soc_deadband: float = 0.0,
     ) -> BmsMode: ...
     @staticmethod
     def demand_response(
         base_mode: BmsMode,
         dr_discharge_rate: float = 1.0,
         min_soc_during_dr: float = 0.1,
+        dr_deactivation_multiplier: float = 0.0,
+        min_duration_steps: int | None = None,
     ) -> BmsMode: ...
     @staticmethod
     def scheduled(windows: list[BmsScheduleWindow]) -> BmsMode: ...
@@ -670,6 +680,8 @@ class BmsMode:
         trigger: str = "manual",
         base_mode: BmsMode | None = None,
         wind_speed_threshold_m_s: float = 25.0,
+        wind_speed_deactivation_threshold_m_s: float = 0.0,
+        min_duration_steps: int | None = None,
     ) -> BmsMode: ...
     @staticmethod
     def manual() -> BmsMode: ...

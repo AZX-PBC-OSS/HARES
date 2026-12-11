@@ -1481,6 +1481,46 @@ fn validate_hour(name: &str, value: f64) -> PyResult<()> {
     Ok(())
 }
 
+/// Scale a stored `[0.0, 1.0]` fraction back onto the published `[0.0, 100.0]`
+/// percentile scale for display. The `/ 100.0` conversion can leave a trailing
+/// ULP (`7.0` reads back as `7.000000000000001`), so round past any meaningful
+/// percentile precision before formatting.
+fn percentile_for_display(fraction: f64) -> f64 {
+    (fraction * 100.0 * 1e12).round() / 1e12
+}
+
+/// The published Python percentile scale is `[0.0, 100.0]`; the Rust mode
+/// stores a fraction. Validate on the published scale so the message names the
+/// range the caller actually used.
+fn validate_percentile(name: &str, value: f64) -> PyResult<()> {
+    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "{name} must be in [0.0, 100.0], got {value}"
+        )));
+    }
+    Ok(())
+}
+
+/// Extract through a signed type wide enough for every `usize`, so negative
+/// Python integers become the same `ValueError` as other invalid durations
+/// instead of PyO3's unsigned-conversion `OverflowError`.
+fn parse_min_duration_steps(value: Option<i128>) -> PyResult<Option<usize>> {
+    value
+        .map(|steps| {
+            if steps < 0 {
+                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "min_duration_steps must be > 0 when set, got {steps}; use None to disable"
+                )));
+            }
+            usize::try_from(steps).map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "min_duration_steps is too large, got {steps}"
+                ))
+            })
+        })
+        .transpose()
+}
+
 #[pyclass(name = "PlugInPolicy", from_py_object)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct PyPlugInPolicy {
@@ -2532,6 +2572,19 @@ pub struct PyBmsMode {
     pub inner: RustBmsMode,
 }
 
+impl PyBmsMode {
+    /// Reject a domain-invalid mode through `BmsMode::validate()` before it can
+    /// cross back to Python. Every fallible factory routes through here, so
+    /// Python cannot hold a mode with an invalid deadband, duration, threshold
+    /// or nested base mode.
+    fn validated(inner: RustBmsMode) -> PyResult<Self> {
+        inner
+            .validate()
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        Ok(Self { inner })
+    }
+}
+
 #[pymethods]
 impl PyBmsMode {
     #[staticmethod]
@@ -2548,20 +2601,11 @@ impl PyBmsMode {
             "BatteryConfig.bms_mode.SelfConsumption",
             unexpected,
         )?;
-        validate_soc("min_soc", min_soc)?;
-        validate_soc("max_soc", max_soc)?;
-        if min_soc > max_soc {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "min_soc must be <= max_soc",
-            ));
-        }
-        Ok(Self {
-            inner: RustBmsMode::SelfConsumption {
-                min_soc,
-                max_soc,
-                solar_only_charging,
-                surplus_deadband_w,
-            },
+        Self::validated(RustBmsMode::SelfConsumption {
+            min_soc,
+            max_soc,
+            solar_only_charging,
+            surplus_deadband_w,
         })
     }
 
@@ -2580,32 +2624,27 @@ impl PyBmsMode {
         discharge_threshold_percentile: f64,
         solar_only_charging: bool,
         price_deadband: f64,
-        min_duration_steps: Option<usize>,
+        min_duration_steps: Option<i128>,
     ) -> PyResult<Self> {
-        validate_soc("reserve_soc", reserve_soc)?;
-        if !charge_threshold_percentile.is_finite()
-            || !(0.0..=100.0).contains(&charge_threshold_percentile)
-        {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "charge_threshold_percentile must be in [0, 100], got {charge_threshold_percentile}"
-            )));
+        validate_percentile("charge_threshold_percentile", charge_threshold_percentile)?;
+        validate_percentile(
+            "discharge_threshold_percentile",
+            discharge_threshold_percentile,
+        )?;
+        if charge_threshold_percentile > discharge_threshold_percentile {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "charge_threshold_percentile must be <= discharge_threshold_percentile",
+            ));
         }
-        if !discharge_threshold_percentile.is_finite()
-            || !(0.0..=100.0).contains(&discharge_threshold_percentile)
-        {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "discharge_threshold_percentile must be in [0, 100], got {discharge_threshold_percentile}"
-            )));
-        }
-        Ok(Self {
-            inner: RustBmsMode::TimeOfUseOptimization {
-                reserve_soc,
-                charge_threshold_percentile,
-                discharge_threshold_percentile,
-                solar_only_charging,
-                price_deadband,
-                min_duration_steps,
-            },
+        Self::validated(RustBmsMode::TimeOfUseOptimization {
+            reserve_soc,
+            // The published Python scale is [0, 100]; the Rust mode stores a
+            // fraction, so convert exactly once at this boundary.
+            charge_threshold_percentile: charge_threshold_percentile / 100.0,
+            discharge_threshold_percentile: discharge_threshold_percentile / 100.0,
+            solar_only_charging,
+            price_deadband,
+            min_duration_steps: parse_min_duration_steps(min_duration_steps)?,
         })
     }
 
@@ -2617,15 +2656,11 @@ impl PyBmsMode {
         charge_rate_fraction: f64,
         soc_deadband: f64,
     ) -> PyResult<Self> {
-        validate_soc("target_soc", target_soc)?;
-        validate_soc("charge_rate_fraction", charge_rate_fraction)?;
-        Ok(Self {
-            inner: RustBmsMode::BackupReserve {
-                target_soc,
-                charge_from_grid,
-                charge_rate_fraction,
-                soc_deadband,
-            },
+        Self::validated(RustBmsMode::BackupReserve {
+            target_soc,
+            charge_from_grid,
+            charge_rate_fraction,
+            soc_deadband,
         })
     }
 
@@ -2636,18 +2671,14 @@ impl PyBmsMode {
         dr_discharge_rate: f64,
         min_soc_during_dr: f64,
         dr_deactivation_multiplier: f64,
-        min_duration_steps: Option<usize>,
+        min_duration_steps: Option<i128>,
     ) -> PyResult<Self> {
-        validate_soc("dr_discharge_rate", dr_discharge_rate)?;
-        validate_soc("min_soc_during_dr", min_soc_during_dr)?;
-        Ok(Self {
-            inner: RustBmsMode::DemandResponse {
-                base_mode: Box::new(base_mode.inner),
-                dr_discharge_rate,
-                min_soc_during_dr,
-                dr_deactivation_multiplier,
-                min_duration_steps,
-            },
+        Self::validated(RustBmsMode::DemandResponse {
+            base_mode: Box::new(base_mode.inner),
+            dr_discharge_rate,
+            min_soc_during_dr,
+            dr_deactivation_multiplier,
+            min_duration_steps: parse_min_duration_steps(min_duration_steps)?,
         })
     }
 
@@ -2658,10 +2689,8 @@ impl PyBmsMode {
                 "scheduled windows must not be empty",
             ));
         }
-        Ok(Self {
-            inner: RustBmsMode::Scheduled {
-                windows: windows.into_iter().map(|w| w.inner).collect(),
-            },
+        Self::validated(RustBmsMode::Scheduled {
+            windows: windows.into_iter().map(|w| w.inner).collect(),
         })
     }
 
@@ -2673,9 +2702,8 @@ impl PyBmsMode {
         base_mode: Option<PyBmsMode>,
         wind_speed_threshold_m_s: f64,
         wind_speed_deactivation_threshold_m_s: f64,
-        min_duration_steps: Option<usize>,
+        min_duration_steps: Option<i128>,
     ) -> PyResult<Self> {
-        validate_soc("target_soc", target_soc)?;
         let trigger = match trigger {
             "manual" => RustStormWatchTrigger::ManualEnable,
             "weather_signal" => RustStormWatchTrigger::WeatherSignal {
@@ -2691,13 +2719,11 @@ impl PyBmsMode {
         let base = base_mode.unwrap_or(PyBmsMode {
             inner: RustBmsMode::Manual,
         });
-        Ok(Self {
-            inner: RustBmsMode::StormWatch {
-                target_soc,
-                trigger,
-                base_mode: Box::new(base.inner),
-                min_duration_steps,
-            },
+        Self::validated(RustBmsMode::StormWatch {
+            target_soc,
+            trigger,
+            base_mode: Box::new(base.inner),
+            min_duration_steps: parse_min_duration_steps(min_duration_steps)?,
         })
     }
 
@@ -2739,7 +2765,9 @@ impl PyBmsMode {
                     "False"
                 };
                 format!(
-                    "BmsMode.time_of_use_optimization(reserve_soc={reserve_soc}, charge_threshold_percentile={charge_threshold_percentile}, discharge_threshold_percentile={discharge_threshold_percentile}, solar_only_charging={sc}, price_deadband={price_deadband})"
+                    "BmsMode.time_of_use_optimization(reserve_soc={reserve_soc}, charge_threshold_percentile={}, discharge_threshold_percentile={}, solar_only_charging={sc}, price_deadband={price_deadband})",
+                    percentile_for_display(*charge_threshold_percentile),
+                    percentile_for_display(*discharge_threshold_percentile),
                 )
             }
             RustBmsMode::BackupReserve {
@@ -2827,5 +2855,173 @@ impl PyExtrapolationStrategy {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::prelude::*;
+
+    use super::PyBmsMode;
+    use hares_types::BmsMode as RustBmsMode;
+
+    /// The published Python percentile scale is `[0, 100]`; the Rust mode
+    /// stores a fraction, so a factory converts exactly once. The defaults
+    /// (`25.0`, `75.0`) must land as `0.25`/`0.75`, the converted mode must
+    /// pass `validate()`, and `__repr__` must report the published scale.
+    #[test]
+    fn py_enums_tou_percentiles_convert_to_fractions_once() {
+        Python::attach(|_py| {
+            let mode = PyBmsMode::time_of_use_optimization(0.2, 25.0, 75.0, false, 0.0, None)
+                .expect("the defaults build");
+            let RustBmsMode::TimeOfUseOptimization {
+                charge_threshold_percentile,
+                discharge_threshold_percentile,
+                ..
+            } = &mode.inner
+            else {
+                panic!("expected TimeOfUseOptimization, got {:?}", mode.inner);
+            };
+            assert_eq!(*charge_threshold_percentile, 0.25);
+            assert_eq!(*discharge_threshold_percentile, 0.75);
+            mode.inner
+                .validate()
+                .expect("the converted percentiles validate");
+            let repr = mode.__repr__();
+            assert!(
+                repr.contains("charge_threshold_percentile=25")
+                    && repr.contains("discharge_threshold_percentile=75"),
+                "repr reports the published [0, 100] scale, got: {repr}"
+            );
+
+            // `7.0 / 100.0 * 100.0` is not exactly `7.0`; the repr must not
+            // surface the binary round-trip noise.
+            let noisy = PyBmsMode::time_of_use_optimization(0.2, 7.0, 93.0, false, 0.0, None)
+                .expect("the noisy percentiles build");
+            let noisy_repr = noisy.__repr__();
+            assert!(
+                noisy_repr.contains("charge_threshold_percentile=7,")
+                    && noisy_repr.contains("discharge_threshold_percentile=93,"),
+                "repr drops the conversion's trailing ULP, got: {noisy_repr}"
+            );
+
+            let boundaries = PyBmsMode::time_of_use_optimization(0.0, 0.0, 100.0, false, 0.0, None)
+                .expect("the boundaries build");
+            let RustBmsMode::TimeOfUseOptimization {
+                charge_threshold_percentile,
+                discharge_threshold_percentile,
+                ..
+            } = &boundaries.inner
+            else {
+                panic!("expected TimeOfUseOptimization, got {:?}", boundaries.inner);
+            };
+            assert_eq!(*charge_threshold_percentile, 0.0);
+            assert_eq!(*discharge_threshold_percentile, 1.0);
+        });
+    }
+
+    /// A percentile outside the published `[0, 100]` scale, or one that
+    /// inverts the charge/discharge pair, is a `ValueError` before any mode is
+    /// built.
+    #[test]
+    fn py_enums_tou_rejects_out_of_range_and_inverted_percentiles() {
+        Python::attach(|_py| {
+            let out_of_range: [(&str, f64); 4] = [
+                ("below zero", -1.0),
+                ("above one hundred", 101.0),
+                ("NaN", f64::NAN),
+                ("infinity", f64::INFINITY),
+            ];
+            for (label, percentile) in out_of_range {
+                let err =
+                    PyBmsMode::time_of_use_optimization(0.2, percentile, 75.0, false, 0.0, None)
+                        .expect_err(label);
+                assert!(
+                    err.to_string().contains("charge_threshold_percentile"),
+                    "{label}: the error names the field, got: {err}"
+                );
+            }
+
+            let err = PyBmsMode::time_of_use_optimization(0.2, 80.0, 20.0, false, 0.0, None)
+                .expect_err("an inverted pair is an error");
+            assert!(
+                err.to_string().contains("charge_threshold_percentile")
+                    && err.to_string().contains("discharge_threshold_percentile"),
+                "the error names the inverted pair, got: {err}"
+            );
+        });
+    }
+
+    /// A labelled invalid-mode case: the expected error substring and a
+    /// builder that must reject it.
+    type InvalidFactoryCase = (&'static str, &'static str, fn() -> PyResult<PyBmsMode>);
+
+    /// Every fallible factory validates the whole mode through
+    /// `BmsMode::validate()`, so the sibling deadbands, durations and
+    /// thresholds Python used to pass through unchecked are now rejected.
+    #[test]
+    fn py_enums_factories_reject_domain_invalid_fields() {
+        Python::attach(|_py| {
+            let cases: [InvalidFactoryCase; 6] = [
+                (
+                    "self_consumption surplus_deadband_w",
+                    "surplus_deadband_w",
+                    || PyBmsMode::self_consumption(0.1, 1.0, false, -1.0, None),
+                ),
+                (
+                    "self_consumption inverted soc",
+                    "min_soc must be <= max_soc",
+                    || PyBmsMode::self_consumption(0.9, 0.1, false, 0.0, None),
+                ),
+                (
+                    "time_of_use_optimization min_duration_steps",
+                    "min_duration_steps",
+                    || PyBmsMode::time_of_use_optimization(0.2, 25.0, 75.0, false, 0.0, Some(0)),
+                ),
+                ("backup_reserve soc_deadband", "soc_deadband", || {
+                    PyBmsMode::backup_reserve(0.8, true, 1.0, -1.0)
+                }),
+                (
+                    "demand_response dr_deactivation_multiplier",
+                    "dr_deactivation_multiplier",
+                    || PyBmsMode::demand_response(PyBmsMode::manual(), 1.0, 0.1, -1.0, None),
+                ),
+                (
+                    "storm_watch wind_speed_threshold_m_s",
+                    "wind_speed_threshold_m_s",
+                    || PyBmsMode::storm_watch(1.0, "weather_signal", None, -1.0, 0.0, None),
+                ),
+            ];
+            for (label, expected, build) in cases {
+                let err = build().expect_err(label);
+                assert!(
+                    err.to_string().contains(expected),
+                    "{label}: the error names {expected}, got: {err}"
+                );
+            }
+        });
+    }
+
+    /// A nested base mode built without validation is rejected by the outer
+    /// factory, so the recursion through `BmsMode::validate()` is the backstop
+    /// even for a mode Rust constructed directly.
+    #[test]
+    fn py_enums_nested_base_mode_is_validated() {
+        Python::attach(|_py| {
+            let invalid_base = PyBmsMode {
+                inner: RustBmsMode::SelfConsumption {
+                    min_soc: 2.0,
+                    max_soc: 3.0,
+                    solar_only_charging: false,
+                    surplus_deadband_w: 0.0,
+                },
+            };
+            let err = PyBmsMode::demand_response(invalid_base, 1.0, 0.1, 0.0, None)
+                .expect_err("the invalid base mode is rejected");
+            assert!(
+                err.to_string().contains("min_soc"),
+                "the error names the invalid base field, got: {err}"
+            );
+        });
     }
 }

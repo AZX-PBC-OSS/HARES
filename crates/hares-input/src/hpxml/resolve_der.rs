@@ -29,7 +29,7 @@ fn pv_array_azimuth_deg(
     pv_id: &str,
     warnings: &mut Vec<Warning>,
 ) -> std::result::Result<f64, HpxmlError> {
-    if let Some(azimuth_deg) = child_f64(pv, &ARRAY_AZIMUTH) {
+    if let Some(azimuth_deg) = child_f64(pv, &ARRAY_AZIMUTH)? {
         return Ok(azimuth_deg);
     }
     let Some(orientation) = child_text(pv, &ARRAY_ORIENTATION) else {
@@ -83,12 +83,12 @@ pub(super) fn resolve_pv(
         let Some(id) = element_id(inverter) else {
             continue;
         };
-        if let Some(eff) = child_f64(inverter, &INVERTER_EFFICIENCY) {
+        if let Some(eff) = child_f64(inverter, &INVERTER_EFFICIENCY)? {
             inverter_eff_by_id.insert(id.clone(), eff);
         }
         // The inverter's MaxPowerOutput enters in W, stored in W: no
         // conversion on either side.
-        if let Some(max_power_w) = child_f64(inverter, &MAX_POWER_OUTPUT) {
+        if let Some(max_power_w) = child_f64(inverter, &MAX_POWER_OUTPUT)? {
             inverter_cap_w_by_id.insert(id, max_power_w);
         }
     }
@@ -117,8 +117,7 @@ pub(super) fn resolve_pv(
 
         // The array's MaxPowerOutput enters in W and is stored in W: no
         // conversion on either side.
-        let capacity_w = child_f64(pv, &MAX_POWER_OUTPUT)
-            .ok_or_else(|| HpxmlError::MissingField {
+        let capacity_w = child_f64(pv, &MAX_POWER_OUTPUT)?.ok_or_else(|| HpxmlError::MissingField {
                 path: "PVSystem/MaxPowerOutput",
                 system_kind: "PV",
                 system_id: pv_id.clone(),
@@ -126,7 +125,7 @@ pub(super) fn resolve_pv(
                     "DC nameplate power (W) is required to size the array; no silent default permitted",
             })?;
 
-        let tilt_deg = child_f64(pv, &ARRAY_TILT).ok_or_else(|| HpxmlError::MissingField {
+        let tilt_deg = child_f64(pv, &ARRAY_TILT)?.ok_or_else(|| HpxmlError::MissingField {
             path: "PVSystem/ArrayTilt",
             system_kind: "PV",
             system_id: pv_id.clone(),
@@ -144,7 +143,7 @@ pub(super) fn resolve_pv(
             module_type: child_text(pv, &MODULE_TYPE),
             noct_c: None,
             array_type: None,
-            system_losses_fraction: child_f64(pv, &SYSTEM_LOSSES_FRACTION),
+            system_losses_fraction: child_f64(pv, &SYSTEM_LOSSES_FRACTION)?,
             inverter_efficiency: inverter_eff,
             inverter_capacity_w,
             power_factor: None,
@@ -184,8 +183,7 @@ pub(super) fn resolve_batteries(
             .unwrap_or_else(|| "unknown".to_string());
         // RatedPowerOutput enters in W, stored in W: no conversion on
         // either side.
-        let rated_power_w = child_f64(battery, &RATED_POWER_OUTPUT)
-            .ok_or_else(|| HpxmlError::MissingField {
+        let rated_power_w = child_f64(battery, &RATED_POWER_OUTPUT)?.ok_or_else(|| HpxmlError::MissingField {
                 path: "Battery/RatedPowerOutput",
                 system_kind: "Battery",
                 system_id: battery_id.clone(),
@@ -232,7 +230,7 @@ pub(super) fn resolve_batteries(
             min_charge_temp_c: None,
             cell_thermal_mass_j_per_k: None,
             cell_ua_w_per_k: None,
-            inverter_efficiency: child_f64(battery, &ROUND_TRIP_EFFICIENCY).map(f64::sqrt),
+            inverter_efficiency: child_f64(battery, &ROUND_TRIP_EFFICIENCY)?.map(f64::sqrt),
             charge_efficiency: None,
             discharge_efficiency: None,
             bms_mode: None,
@@ -787,8 +785,8 @@ pub(super) fn resolve_generators(
         let gen_id_opt = element_id(generator);
         let generator_id = gen_id_opt.clone().unwrap_or_else(|| "unknown".to_string());
         let fuel = parse_fuel(child_text(generator, &FUEL_TYPE).as_deref())?;
-        let annual_output_kwh = child_f64(generator, &ANNUAL_OUTPUTK_WH);
-        let annual_consumption_kbtu = child_f64(generator, &ANNUAL_CONSUMPTIONK_BTU);
+        let annual_output_kwh = child_f64(generator, &ANNUAL_OUTPUTK_WH)?;
+        let annual_consumption_kbtu = child_f64(generator, &ANNUAL_CONSUMPTIONK_BTU)?;
         let eta_electric = if let (Some(out_kwh), Some(cons_kbtu)) =
             (annual_output_kwh, annual_consumption_kbtu)
         {
@@ -804,7 +802,7 @@ pub(super) fn resolve_generators(
 
         // ElectricalPowerOutput enters in kW (the document's declared
         // unit) and is converted once, with uom, where it is read.
-        let rated_power_w = child_f64(generator, &ELECTRICAL_POWER_OUTPUT)
+        let rated_power_w = child_f64(generator, &ELECTRICAL_POWER_OUTPUT)?
             .map(|kw| {
                 uom::si::f64::Power::new::<uom::si::power::kilowatt>(kw)
                     .get::<uom::si::power::watt>()
@@ -909,6 +907,35 @@ mod tests {
             (cfg.max_charge_w - 5000.0).abs() < 1e-9,
             "RatedPowerOutput=5000 W must parse as max_charge_w=5000 W, got {}",
             cfg.max_charge_w
+        );
+    }
+
+    /// A malformed generator annual value fails the resolve with a `Parse`
+    /// naming the element and raw text, rather than reading as absent and
+    /// silently dropping the generator's efficiency.
+    #[test]
+    fn generator_malformed_annual_value_fails_closed() {
+        let xml = r#"
+            <HPXML><Building><BuildingDetails><Systems><extension><Generators>
+              <Generator>
+                <SystemIdentifier id="gen1"/>
+                <FuelType>natural gas</FuelType>
+                <AnnualOutputkWh>abc</AnnualOutputkWh>
+                <ElectricalPowerOutput>5000</ElectricalPowerOutput>
+              </Generator>
+            </Generators></extension></Systems></BuildingDetails></Building></HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        let err = resolve_generators(details, &DefaultsStore::empty(), &mut specs)
+            .expect_err("a malformed annual generator value must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("AnnualOutputkWh") && message.contains("abc"),
+            "the error must name the element and raw text, got: {message}"
         );
     }
 

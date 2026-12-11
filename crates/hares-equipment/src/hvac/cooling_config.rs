@@ -275,6 +275,7 @@ impl CentralAirConditionerConfig {
             }
         }
         super::core_config::validate_plf_cd("CentralAirConditionerConfig", self.plf_cd)?;
+        self.duct.validate("CentralAirConditionerConfig")?;
         if let Some(v) = self.airflow_m3_s_per_w
             && v <= 0.0
         {

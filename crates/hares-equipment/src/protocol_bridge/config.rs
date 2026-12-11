@@ -16,7 +16,7 @@ use crate::config::EquipmentTypedConfig;
 
 /// Declares a handler that the bridge should instantiate at init time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HandlerConfig {
     /// JSON payload handler. Accepts protocol ID `protocol_id` and parses
     /// UTF-8 JSON payloads of the form
@@ -106,5 +106,30 @@ impl hares_types::DescribeFields for ProtocolBridgeConfig {
                 },
             ),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HandlerConfig;
+
+    /// The internally tagged handler config rejects an unexpected key on its
+    /// struct variant while the valid payload round-trips.
+    #[test]
+    fn handler_config_rejects_unknown_fields() {
+        let valid = serde_json::json!({"type": "json", "protocol_id": 17});
+        let parsed: HandlerConfig =
+            serde_json::from_value(valid.clone()).expect("valid handler config parses");
+        assert_eq!(parsed, HandlerConfig::Json { protocol_id: 17 });
+        assert_eq!(
+            serde_json::to_value(&parsed).expect("serializes"),
+            valid,
+            "the valid payload round-trips"
+        );
+
+        let unknown = serde_json::json!({"type": "json", "protocol_id": 17, "typo": 1});
+        let err = serde_json::from_value::<HandlerConfig>(unknown)
+            .expect_err("an unknown field must be rejected");
+        assert!(err.to_string().contains("typo"), "got: {err}");
     }
 }

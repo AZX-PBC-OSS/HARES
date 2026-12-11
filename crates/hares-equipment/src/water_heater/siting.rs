@@ -7,6 +7,7 @@ use hares_types::{
 };
 
 use crate::EquipmentConfig;
+use crate::config::constructor_zone_id;
 use crate::hvac::helpers::zone_id_from_config;
 
 /// A resolved water heater placement.
@@ -26,7 +27,7 @@ pub(crate) struct Siting(Option<Placement>);
 impl Siting {
     /// The placement a constructor can already see: an explicit zone_id.
     pub(crate) fn from_constructor_config(config: &EquipmentConfig) -> Self {
-        Self(zone_id_from_config(config).map(Placement::Zone))
+        Self(constructor_zone_id(config).map(Placement::Zone))
     }
 
     /// Resolve the placement at `init`: the config's zone_id, else the zone
@@ -40,7 +41,7 @@ impl Siting {
         location: Option<&str>,
     ) -> crate::Result<()> {
         let name = config.name.as_str();
-        let zone = zone_id_from_config(config).or(self.zone());
+        let zone = zone_id_from_config(config)?.or(self.zone());
         let placement = match (zone, location) {
             (Some(zone), _) => Placement::Zone(zone),
             (None, Some(location)) => AmbientLocation::from_location(location)

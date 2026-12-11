@@ -13,6 +13,66 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: post-autosize HVAC and water-heater typed-config rebuilds validate
+  the original `zone_id` before converting it to `u16`. An out-of-range value
+  no longer wraps to a different valid zone, and a wrong type no longer reads
+  as an absent zone. Typed initialization and override merging accept an
+  integral JSON float such as `1.0` as the same zone as integer `1`, matching
+  the shared zone parser instead of rejecting it at the concrete serde schema.
+
+- Changed: `BmsMode.time_of_use_optimization` applies its
+  `charge_threshold_percentile` and `discharge_threshold_percentile` on the
+  published `[0, 100]` scale instead of passing them unconverted into the
+  Rust field's `[0, 1]` fraction: both percentiles previously selected the
+  day's maximum price at the published `25.0`/`75.0` defaults, so the charge
+  and discharge thresholds coincided. The Python defaults (`25.0`, `75.0`),
+  the `[0, 100]` scale and the `__repr__` read-back are unchanged. Every
+  fallible `BmsMode` factory now validates the whole mode (finite `[0, 1]`
+  SoC fractions, non-negative deadbands, positive `min_duration_steps`,
+  finite non-negative storm wind thresholds and nested base modes) and raises
+  `ValueError` for an invalid value, and `time_of_use_optimization` rejects a
+  charge percentile above the discharge percentile. `python/hares/_hares.pyi`
+  gains the previously missing
+  `price_deadband`, `min_duration_steps`, `soc_deadband`,
+  `dr_deactivation_multiplier` and `wind_speed_deactivation_threshold_m_s`
+  parameters.
+
+- Changed: equipment zone-id parsing fails closed across typed `zone_id` and
+  nested `duct.duct_zone_id`/`ducts.duct_zone_id` fields as well as raw
+  `zone_id`, `duct_zone_id` and `basement_zone_id` keys. A present but
+  malformed zone id (zero, negative, fractional, out of range, non-finite, or
+  a wrong type such as a string, boolean or array) now raises an equipment
+  error naming the key, received value and equipment instead of reading as
+  absent and falling back to the conditioned zone; an absent key or an
+  explicit `null` keeps the existing fallback, and a valid `1..=65535` zone
+  id resolves unchanged (including routing typed AC and heat-pump-heater duct
+  losses to the configured nested `duct.duct_zone_id`).
+
+- Changed: HPXML numeric parsing and the post-autosize typed-config rebuild
+  fail closed. A present but empty, non-numeric or non-finite numeric HPXML
+  element now raises a parse error naming the element and raw text, with
+  parent and system context for child-element reads, instead of silently
+  reading as absent and applying a default across the envelope, load, DER,
+  pool, HVAC and water-heater
+  resolvers; an absent element keeps its existing default. The autosize
+  rebuild helpers reject a malformed `number_of_speeds`,
+  `{prefix}_setpoint_source` or `fuel_type` parameter with an error naming
+  the equipment, key, received value and cause, while an absent or explicit
+  `null` keeps the documented default; the serde `FuelType::WoodPellet`
+  round-trip spellings (`woodpellet`, `wood_pellet`, `wood pellet`) resolve
+  to wood pellet.
+
+- Changed: configuration deserialization fails closed at the parse boundary.
+  The internally tagged `ScheduleSourceConfig`, `HandlerConfig`, `ConfigPayload`
+  and `SetpointSource` enums now reject an unrecognised key instead of
+  silently dropping it. `DistributionKind` validates its parameters (finite,
+  positive, ordered) when it is parsed and again before each stochastic draw,
+  so a NaN, infinity, non-positive `lambda`, negative `std_dev` or inverted
+  range cannot reach sampling. A malformed `{prefix}_setpoint_source` payload
+  fails HVAC initialisation naming the equipment, key, received value and
+  serde error instead of silently falling back to no schedule; an absent key
+  or an explicit `null` still means no source.
+
 - Added: the optional keyword-only `PV(iam=..., inverter_model=...,
   export_limit_w=..., bifacial=...)` options with the matching read-only
   `PV.iam`, `PV.inverter_model`, `PV.export_limit_w` and `PV.bifacial`

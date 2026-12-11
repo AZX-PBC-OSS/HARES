@@ -15,8 +15,8 @@ use super::data_patches::HpxmlDataPatches;
 use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
 use super::xml_helpers::{
-    child_bool, child_f64, child_temperature_c, child_text, descendants_named, element_id,
-    parse_usage_multiplier,
+    child_bool, child_f64, child_f64_in_system, child_temperature_c, child_text, descendants_named,
+    element_id, parse_usage_multiplier,
 };
 use hares_physics::units as conv;
 
@@ -198,8 +198,8 @@ pub(super) fn resolve_water_heaters(
         let wh_type = child_text(wh, &WATER_HEATER_TYPE).unwrap_or_default();
         let fuel = parse_water_heater_fuel(wh, &wh_type)?;
         let name = canonical_water_heater_name(&wh_type, fuel)?;
-        let setpoint_c = child_temperature_c(wh);
-        let performance_adjustment = child_f64(wh, &PERFORMANCE_ADJUSTMENT);
+        let setpoint_c = child_temperature_c(wh)?;
+        let performance_adjustment = child_f64(wh, &PERFORMANCE_ADJUSTMENT)?;
         let location = match child_text(wh, &LOCATION) {
             Some(location) => location,
             None => {
@@ -223,12 +223,12 @@ pub(super) fn resolve_water_heaters(
         let zone_id = zone_id_for_location(building, &location);
         let zone_name = Some(location.clone());
 
-        let energy_factor = child_f64(wh, &ENERGY_FACTOR);
-        let uniform_energy_factor = child_f64(wh, &UNIFORM_ENERGY_FACTOR);
-        let tank_volume_rated_gal = child_f64(wh, &TANK_VOLUME);
-        let first_hour_rating_gal = child_f64(wh, &FIRST_HOUR_RATING);
+        let energy_factor = child_f64(wh, &ENERGY_FACTOR)?;
+        let uniform_energy_factor = child_f64(wh, &UNIFORM_ENERGY_FACTOR)?;
+        let tank_volume_rated_gal = child_f64(wh, &TANK_VOLUME)?;
+        let first_hour_rating_gal = child_f64(wh, &FIRST_HOUR_RATING)?;
         let heating_capacity = parse_power_reading(wh.child(&HEATING_CAPACITY))?;
-        let recovery_efficiency = child_f64(wh, &RECOVERY_EFFICIENCY);
+        let recovery_efficiency = child_f64(wh, &RECOVERY_EFFICIENCY)?;
 
         let volume_correction = if fuel == FuelType::Electric {
             0.9
@@ -240,15 +240,18 @@ pub(super) fn resolve_water_heaters(
         // Tank height is optional in HPXML; propagate None so the equipment
         // model falls back to its documented stratified-tank geometry defaults
         // rather than having the IO layer silently substitute 4 ft here.
-        let tank_height_m = child_f64(wh, &TANK_HEIGHT).map(conv::length_ft_to_m);
+        let tank_height_m = child_f64(wh, &TANK_HEIGHT)?.map(conv::length_ft_to_m);
         let first_hour_rating_m3 = first_hour_rating_gal.map(conv::volume_gal_to_m3);
         let heating_capacity_btu_hr = heating_capacity.map(|reading| reading.btu_per_hour);
         let heating_capacity_w = heating_capacity.map(|reading| reading.watts);
 
         // HPXML JacketRValue is in hr·ft²·°F/Btu; convert to SI m²·K/W.
+        let wh_id = element_id(wh);
         let jacket_r_value_m2_k_w = wh
             .path(&[&WATER_HEATER_INSULATION, &JACKET])
-            .and_then(|j| child_f64(j, &JACKET_R_VALUE))
+            .map(|j| child_f64_in_system(j, &JACKET_R_VALUE, wh_id.as_deref()))
+            .transpose()?
+            .flatten()
             .map(conv::r_value_ip_to_si);
 
         // RelatedHVACSystem cross-reference for combi boiler / indirect tank.
@@ -291,7 +294,7 @@ pub(super) fn resolve_water_heaters(
         let mut spec = match name.as_str() {
             "Gas Water Heater" => {
                 let conversion_efficiency = ua_result.map(|r| r.conversion_efficiency);
-                let gas_flue_loss_fraction = child_f64(wh, &FLUE_LOSS_FRACTION)
+                let gas_flue_loss_fraction = child_f64(wh, &FLUE_LOSS_FRACTION)?
                     .or_else(|| conversion_efficiency.map(|_| 0.0));
                 // Draft-inducer / power-vent blower wattage. The HPXML schema
                 // has no standard WaterHeatingSystem element for water-heater
@@ -303,7 +306,9 @@ pub(super) fn resolve_water_heaters(
                 // unchanged.
                 let fan_power_w = wh
                     .path(&[&EXTENSION])
-                    .and_then(|ext| child_power_w(ext, &FAN_POWER_WATTS));
+                    .map(|ext| child_power_w(ext, &FAN_POWER_WATTS, wh_id.as_deref()))
+                    .transpose()?
+                    .flatten();
                 let cfg = GasWaterHeaterConfig {
                     equipment_id: None,
                     zone_id,
@@ -325,7 +330,7 @@ pub(super) fn resolve_water_heaters(
                     draw_flow_rate_source: None,
                     mains_temp_c_source: None,
                     appliance_draw_flow_rate_source: None,
-                    pilot_power_w: child_pilot_power_w(wh),
+                    pilot_power_w: child_pilot_power_w(wh)?,
                     flue_loss_fraction: gas_flue_loss_fraction,
                     skin_loss_fraction: None,
                     ignition_type: child_text(wh, &IGNITION_TYPE),
@@ -386,7 +391,7 @@ pub(super) fn resolve_water_heaters(
                 // UEF-only inputs (no EF) use 0.94 default per RESNET 301;
                 // EF-sourced inputs use the legacy 0.92 default.
                 let default_perf_adj = if energy_factor.is_none() { 0.94 } else { 0.92 };
-                let perf_adj = child_f64(wh, &PERFORMANCE_ADJUSTMENT).unwrap_or(default_perf_adj);
+                let perf_adj = child_f64(wh, &PERFORMANCE_ADJUSTMENT)?.unwrap_or(default_perf_adj);
                 // Each efficiency field is written as its own HPXML
                 // element declares, and a declared element is never
                 // dropped: the two fields are the two test procedures'
@@ -540,7 +545,7 @@ pub(super) fn resolve_water_heaters(
         // file without it has a single system serving everything, so the
         // absent value reads as 1.0. A share of zero draws nothing, the
         // same skip `if gpd_frac > 0` runs.
-        let fraction_dhw_load_served = match child_f64(wh, &FRACTION_DHW_LOAD_SERVED) {
+        let fraction_dhw_load_served = match child_f64(wh, &FRACTION_DHW_LOAD_SERVED)? {
             // A negative share is a validation error, not a value the
             // clamp silently turns into a zero-draw system: the schematron
             // bounds the element and a mistyped negative would otherwise
@@ -587,7 +592,11 @@ pub(super) fn resolve_water_heaters(
                 // Parse factor from extension if present.
                 if let Some(factor) = wh
                     .path(&[&EXTENSION])
-                    .and_then(|ext| child_f64(ext, &WATER_HEATER_AUTOSIZING_FACTOR))
+                    .map(|ext| {
+                        child_f64_in_system(ext, &WATER_HEATER_AUTOSIZING_FACTOR, wh_id.as_deref())
+                    })
+                    .transpose()?
+                    .flatten()
                 {
                     spec.parameters
                         .insert("autosize_water_heater_factor".to_string(), json!(factor));
@@ -686,7 +695,8 @@ fn parse_avg_water_draw_and_bedrooms(
             &BUILDING_CONSTRUCTION,
             &NUMBEROF_BEDROOMS,
         ])
-        .and_then(|n| parse_trimmed_f64(&n.text))
+        .map(XmlNode::text_as_f64)
+        .transpose()?
     {
         Some(v) => v,
         None => resolve_bedroom_count(None, data_patches)?,
@@ -696,7 +706,8 @@ fn parse_avg_water_draw_and_bedrooms(
     // the shared adjustment the appliance energies also apply.
     let n_occupants = details
         .path(&[&BUILDING_SUMMARY, &BUILDING_OCCUPANCY, &NUMBEROF_RESIDENTS])
-        .and_then(|n| parse_trimmed_f64(&n.text));
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     let house_type = details
         .path(&[
             &BUILDING_SUMMARY,
@@ -778,7 +789,8 @@ pub fn extract_bedroom_count(
             &BUILDING_CONSTRUCTION,
             &NUMBEROF_BEDROOMS,
         ])
-        .and_then(|n| parse_trimmed_f64(&n.text));
+        .map(XmlNode::text_as_f64)
+        .transpose()?;
     raw.or_else(|| data_patches.and_then(|p| p.number_of_bedrooms))
         .ok_or_else(|| super::HpxmlError::MissingField {
             path: "BuildingSummary/BuildingConstruction/NumberofBedrooms",
@@ -926,7 +938,7 @@ fn parse_distribution_system(
         // Default piping length: OCHRE formula using floor area and floors.
         // 2 * sqrt(floor_area_ft2 / floors) + 10 * floors + 5 * has_unfinished_basement
         // We use a bedroom-count proxy when floor area data is not available.
-        let default_piping_length_m = derive_default_piping_length_m(details, n_bedrooms);
+        let default_piping_length_m = derive_default_piping_length_m(details, n_bedrooms)?;
         // HPXML PipingLength is in feet.
         let piping_length_m = optional_non_negative_child_f64(
             standard,
@@ -967,23 +979,27 @@ fn parse_distribution_system(
 ///
 /// Falls back to a bedroom-count proxy (25 + 5 * n_bedrooms ft ≈ 7.6 + 1.5 * n_bedrooms m)
 /// when floor area data is unavailable.
-fn derive_default_piping_length_m(details: &XmlNode, n_bedrooms: f64) -> f64 {
+fn derive_default_piping_length_m(
+    details: &XmlNode,
+    n_bedrooms: f64,
+) -> Result<f64, super::HpxmlError> {
     let floor_area_m2 = details
         .path(&[
             &BUILDING_SUMMARY,
             &BUILDING_CONSTRUCTION,
             &CONDITIONED_FLOOR_AREA,
         ])
-        .and_then(|n| {
-            let val = parse_trimmed_f64(&n.text)?;
+        .map(|n| -> Result<f64, super::HpxmlError> {
+            let val = n.text_as_f64()?;
             // HPXML ConditionedFloorArea may carry a `units` attribute; default is ft2.
             let units = n.attrs.get("units").map(String::as_str).unwrap_or("ft2");
-            if units.eq_ignore_ascii_case("m2") {
-                Some(val)
+            Ok(if units.eq_ignore_ascii_case("m2") {
+                val
             } else {
-                Some(conv::area_ft2_to_m2(val))
-            }
-        });
+                conv::area_ft2_to_m2(val)
+            })
+        })
+        .transpose()?;
 
     let n_floors = details
         .path(&[
@@ -998,7 +1014,8 @@ fn derive_default_piping_length_m(details: &XmlNode, n_bedrooms: f64) -> f64 {
                 &NUMBEROF_CONDITIONED_FLOORS_ABOVE_GRADE,
             ])
         })
-        .and_then(|n| parse_trimmed_f64(&n.text))
+        .map(XmlNode::text_as_f64)
+        .transpose()?
         .unwrap_or(1.0)
         .max(1.0);
 
@@ -1013,10 +1030,10 @@ fn derive_default_piping_length_m(details: &XmlNode, n_bedrooms: f64) -> f64 {
         let default_ft = 2.0 * ft_per_floor.sqrt()
             + 10.0 * n_floors
             + if has_unfinished_bsmt { 5.0 } else { 0.0 };
-        conv::length_ft_to_m(default_ft)
+        Ok(conv::length_ft_to_m(default_ft))
     } else {
         // Bedroom-count proxy when floor area is absent.
-        conv::length_ft_to_m(25.0 + 5.0 * n_bedrooms)
+        Ok(conv::length_ft_to_m(25.0 + 5.0 * n_bedrooms))
     }
 }
 
@@ -1097,16 +1114,24 @@ fn canonical_water_heater_name(
 /// `*Watts` carry watts by definition, so `W` is the default when no `units`
 /// attribute is present; an explicit `kW` is converted. Unrecognized units
 /// are rejected (with a warning) rather than guessed.
-fn child_power_w(node: &XmlNode, element: &'static super::elements::HpxmlElement) -> Option<f64> {
-    let el = node.child(element)?;
-    let value = hares_types::parse_trimmed_f64(&el.text)?;
+fn child_power_w(
+    node: &XmlNode,
+    element: &'static super::elements::HpxmlElement,
+    system_id: Option<&str>,
+) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(el) = node.child(element) else {
+        return Ok(None);
+    };
+    let value = hares_types::parse_trimmed_f64(&el.text).ok_or_else(|| {
+        super::xml_helpers::malformed_child_numeric_in_system(node, el, system_id)
+    })?;
     let units = el.attrs.get("units").map(String::as_str).unwrap_or("W");
     match units.to_ascii_lowercase().as_str() {
-        "w" | "watts" => Some(value),
-        "kw" => Some(
+        "w" | "watts" => Ok(Some(value)),
+        "kw" => Ok(Some(
             uom::si::f64::Power::new::<uom::si::power::kilowatt>(value)
                 .get::<uom::si::power::watt>(),
-        ),
+        )),
         other => {
             tracing::warn!(
                 units = other,
@@ -1114,7 +1139,7 @@ fn child_power_w(node: &XmlNode, element: &'static super::elements::HpxmlElement
                 field = element.name,
                 "unrecognized power unit; accepted: W, kW — ignoring value"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -1128,13 +1153,16 @@ fn child_power_w(node: &XmlNode, element: &'static super::elements::HpxmlElement
 /// vendors/OCHRE/ochre/utils/hpxml.py:845) — so `Btuh` is the default when no
 /// `units` attribute is present. An explicit `W` is accepted as-is.
 /// Unrecognized units are rejected (with a warning) rather than guessed.
-fn child_pilot_power_w(node: &XmlNode) -> Option<f64> {
-    let el = node.child(&PILOT_POWER)?;
-    let value = hares_types::parse_trimmed_f64(&el.text)?;
+fn child_pilot_power_w(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(el) = node.child(&PILOT_POWER) else {
+        return Ok(None);
+    };
+    let value = hares_types::parse_trimmed_f64(&el.text)
+        .ok_or_else(|| super::xml_helpers::malformed_child_numeric(node, el))?;
     let units = el.attrs.get("units").map(String::as_str).unwrap_or("Btuh");
     match units.to_ascii_lowercase().as_str() {
-        "btuh" | "btu/h" | "btu/hr" => Some(conv::power_btu_h_to_w(value)),
-        "w" | "watts" => Some(value),
+        "btuh" | "btu/h" | "btu/hr" => Ok(Some(conv::power_btu_h_to_w(value))),
+        "w" | "watts" => Ok(Some(value)),
         other => {
             tracing::warn!(
                 units = other,
@@ -1142,7 +1170,7 @@ fn child_pilot_power_w(node: &XmlNode) -> Option<f64> {
                 field = "PilotPower",
                 "unrecognized power unit; accepted: Btuh, W — ignoring value"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -1152,25 +1180,39 @@ fn param_f64(params: &Map<String, Value>, key: &str) -> Option<f64> {
 }
 
 fn param_u16(params: &Map<String, Value>, key: &str) -> Option<u16> {
-    params.get(key).and_then(Value::as_u64).map(|v| v as u16)
+    params.get(key).and_then(Value::as_f64).and_then(|v| {
+        (v.is_finite() && v.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&v))
+            .then_some(v as u16)
+    })
 }
 
 fn param_str(params: &Map<String, Value>, key: &str) -> Option<String> {
     params.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn param_fuel(params: &Map<String, Value>) -> FuelType {
-    param_str(params, "fuel_type")
-        .and_then(|s| match s.to_lowercase().as_str() {
-            "gas" | "natural gas" => Some(FuelType::Gas),
-            "propane" => Some(FuelType::Propane),
-            "oil" | "fuel oil" => Some(FuelType::Oil),
-            "wood" => Some(FuelType::Wood),
-            "coal" => Some(FuelType::Coal),
-            "woodpellet" | "wood pellet" => Some(FuelType::WoodPellet),
-            _ => None,
-        })
-        .unwrap_or(FuelType::Gas)
+/// The water heater's fuel from its rebuild parameters.
+///
+/// An absent or JSON-null parameter is the `Gas` default. A present value
+/// must be a string naming a supported fuel; a non-string or an unrecognized
+/// fuel is a parse error naming the equipment, key, received value, and the
+/// underlying fuel-parser failure.
+fn param_fuel(name: &str, params: &Map<String, Value>) -> Result<FuelType, super::HpxmlError> {
+    let Some(value) = params.get("fuel_type") else {
+        return Ok(FuelType::Gas);
+    };
+    if value.is_null() {
+        return Ok(FuelType::Gas);
+    }
+    let raw = value.as_str().ok_or_else(|| {
+        super::xml_helpers::malformed_rebuild_param(
+            name,
+            "fuel_type",
+            value,
+            "expected a string fuel name",
+        )
+    })?;
+    super::xml_helpers::parse_fuel(Some(raw))
+        .map_err(|err| super::xml_helpers::malformed_rebuild_param(name, "fuel_type", value, err))
 }
 
 /// Build a `GasWaterHeaterConfig` typed config.
@@ -1186,7 +1228,7 @@ fn try_build_gas_wh_config(
         equipment_id: None,
         zone_id: param_u16(params, "zone_id"),
         loop_id: param_u16(params, "loop_id"),
-        fuel_type: param_fuel(params),
+        fuel_type: param_fuel(name, params)?,
         tank_volume_m3: param_f64(params, "tank_volume_m3"),
         tank_height_m: param_f64(params, "tank_height_m"),
         energy_factor: param_f64(params, "energy_factor"),
@@ -1350,7 +1392,7 @@ fn try_build_tankless_wh_config(
         equipment_id: None,
         zone_id: param_u16(params, "zone_id"),
         loop_id: param_u16(params, "loop_id"),
-        fuel_type: param_fuel(params),
+        fuel_type: param_fuel(name, params)?,
         energy_factor: param_f64(params, "energy_factor"),
         uniform_energy_factor: param_f64(params, "uniform_energy_factor"),
         heating_capacity_w: param_f64(params, "heating_capacity_w"),
@@ -1432,6 +1474,7 @@ pub fn rebuild_wh_typed_config(
     name: &str,
     params: &Map<String, Value>,
 ) -> Result<EquipmentConfig, super::HpxmlError> {
+    super::xml_helpers::validate_rebuild_zone_id(name, params)?;
     match name {
         "Gas Water Heater" => try_build_gas_wh_config(name, params),
         "Electric Resistance Water Heater" => try_build_elec_res_wh_config(name, params),
@@ -1657,6 +1700,108 @@ mod tests {
             err.to_string().contains("Not A Water Heater"),
             "the error names the water heater, got: {err}"
         );
+    }
+
+    /// The autosize rebuild reads `fuel_type` fail-closed: absent and
+    /// JSON-null default to gas, a supported string (including the serde
+    /// wood-pellet spellings) resolves, and a non-string or unrecognized
+    /// fuel is a `Parse` naming the equipment, key, received value, and
+    /// underlying cause.
+    #[test]
+    fn wh_rebuild_reads_fuel_type_fail_closed() {
+        // Absent and JSON-null default to Gas.
+        for absent in [None, Some(Value::Null)] {
+            let mut params = Map::new();
+            if let Some(v) = absent {
+                params.insert("fuel_type".to_string(), v);
+            }
+            let cfg = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .expect("an absent fuel_type rebuilds");
+            let typed = cfg.typed::<GasWaterHeaterConfig>().expect("gas wh config");
+            assert_eq!(typed.fuel_type, FuelType::Gas);
+        }
+
+        // Supported strings, including the wood-pellet round-trip spellings.
+        for (raw, want) in [
+            ("gas", FuelType::Gas),
+            ("natural gas", FuelType::Gas),
+            ("propane", FuelType::Propane),
+            ("electricity", FuelType::Electric),
+            ("woodpellet", FuelType::WoodPellet),
+            ("wood_pellet", FuelType::WoodPellet),
+            ("wood pellet", FuelType::WoodPellet),
+        ] {
+            let mut params = Map::new();
+            params.insert("fuel_type".to_string(), json!(raw));
+            let cfg = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .unwrap_or_else(|e| panic!("fuel_type {raw} rebuilds: {e}"));
+            let typed = cfg.typed::<GasWaterHeaterConfig>().expect("gas wh config");
+            assert_eq!(typed.fuel_type, want, "fuel_type {raw}");
+        }
+
+        // Malformed values fail with a Parse naming equipment, key, and value.
+        for bad in [json!("district heating"), json!(3), json!(true)] {
+            let mut params = Map::new();
+            params.insert("fuel_type".to_string(), bad.clone());
+            let err = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .expect_err("a malformed fuel_type must fail the rebuild");
+            let message = err.to_string();
+            assert!(
+                matches!(&err, super::super::HpxmlError::Parse(_))
+                    && message.contains("Gas Water Heater")
+                    && message.contains("fuel_type")
+                    && message.contains(&bad.to_string()),
+                "bad fuel_type {bad}: got {message}"
+            );
+        }
+    }
+
+    /// The rebuild validates the original zone parameter before a typed `u16`
+    /// conversion can truncate it or a wrong type can read as an absent zone.
+    #[test]
+    fn wh_rebuild_rejects_malformed_zone_id_params() {
+        for bad in [
+            json!(70_000),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("bad"),
+            json!(true),
+            json!([1]),
+            json!({"zone": 1}),
+        ] {
+            let mut params = Map::new();
+            params.insert("zone_id".to_string(), bad.clone());
+
+            let err = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .expect_err("a malformed zone id must fail the rebuild");
+            let message = err.to_string();
+            assert!(
+                matches!(&err, super::super::HpxmlError::Parse(_))
+                    && message.contains("Gas Water Heater")
+                    && message.contains("zone_id")
+                    && message.contains(&bad.to_string()),
+                "bad zone_id {bad}: got {message}"
+            );
+        }
+
+        for (zone, expected) in [
+            (json!(1), Some(1)),
+            (json!(1.0), Some(1)),
+            (json!(65_535), Some(65_535)),
+            (json!(65_535.0), Some(65_535)),
+            (Value::Null, None),
+        ] {
+            let mut params = Map::new();
+            params.insert("zone_id".to_string(), zone.clone());
+
+            let rebuilt = rebuild_wh_typed_config("Gas Water Heater", &params)
+                .expect("a valid or null zone id rebuilds");
+            let cfg = rebuilt
+                .typed::<GasWaterHeaterConfig>()
+                .expect("gas wh config");
+            assert_eq!(cfg.zone_id, expected, "zone_id {zone}");
+        }
     }
 
     /// The post-autosize rebuild leaves the resistance water heater's
@@ -2397,6 +2542,35 @@ mod tests {
         );
     }
 
+    /// A malformed `NumberofBedrooms` fails `extract_bedroom_count` with a
+    /// `Parse` naming the element and raw text, rather than reading as absent
+    /// and falling back to data patches or a missing-field error.
+    #[test]
+    fn malformed_bedroom_count_fails_closed() {
+        let xml = r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>three</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+        "#;
+        let root = parse_xml_document(xml).expect("xml must parse");
+        let building = building_for_test(&root);
+        let err = extract_bedroom_count(&building, None)
+            .expect_err("a malformed NumberofBedrooms must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("NumberofBedrooms") && message.contains("three"),
+            "the error must name the element and raw text, got: {message}"
+        );
+    }
+
     #[test]
     fn hpxml_bedrooms_take_priority_over_data_patches() {
         let xml = r#"
@@ -3010,6 +3184,65 @@ mod tests {
             cfg.fan_power_w.is_none(),
             "absent extension/FanPowerWatts must yield None (0 W, atmospheric vent)"
         );
+    }
+
+    #[test]
+    fn malformed_pilot_and_fan_power_fail_closed() {
+        let resolve = |xml: &str| {
+            let root = parse_xml_document(xml).expect("the water-heater XML must parse");
+            let building = building_for_test(&root);
+            let mut specs = Vec::new();
+            resolve_water_heaters(
+                &building,
+                building.climate_zone_iecc.as_deref(),
+                &DefaultsStore::empty(),
+                &mut specs,
+                None,
+                &mut Vec::new(),
+            )
+        };
+        for text in ["", "not-a-number", "NaN", "inf"] {
+            let pilot_xml =
+                gas_wh_xml_with_pilot_power(&format!("<PilotPower>{text}</PilotPower>"));
+            let err = resolve(&pilot_xml).expect_err("a malformed pilot power must fail closed");
+            let message = err.to_string();
+            assert!(
+                matches!(err, super::super::HpxmlError::Parse(_))
+                    && message.contains("PilotPower")
+                    && message.contains("wh1")
+                    && message.contains(&format!("'{text}'")),
+                "pilot power {text:?}: got {message}"
+            );
+
+            let fan_xml = gas_wh_xml_with_extension(&format!(
+                "<extension><FanPowerWatts>{text}</FanPowerWatts></extension>"
+            ));
+            let err = resolve(&fan_xml).expect_err("a malformed fan power must fail closed");
+            let message = err.to_string();
+            assert!(
+                matches!(err, super::super::HpxmlError::Parse(_))
+                    && message.contains("extension")
+                    && message.contains("FanPowerWatts")
+                    && message.contains("wh1")
+                    && message.contains(&format!("'{text}'")),
+                "fan power {text:?}: must report enclosing system wh1, got {message}"
+            );
+
+            let jacket_xml = gas_wh_xml_with_extension(&format!(
+                "<WaterHeaterInsulation><Jacket><JacketRValue>{text}</JacketRValue></Jacket></WaterHeaterInsulation>"
+            ));
+            let err =
+                resolve(&jacket_xml).expect_err("a malformed jacket R-value must fail closed");
+            let message = err.to_string();
+            assert!(
+                matches!(err, super::super::HpxmlError::Parse(_))
+                    && message.contains("Jacket")
+                    && message.contains("JacketRValue")
+                    && message.contains("wh1")
+                    && message.contains(&format!("'{text}'")),
+                "jacket R-value {text:?}: must report enclosing system wh1, got {message}"
+            );
+        }
     }
 
     #[test]

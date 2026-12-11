@@ -5,7 +5,7 @@ use hares_types::{HaresError, ScheduleSource, ScheduleSourceConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::EquipmentConfig;
-use crate::config::ConfigPayload;
+use crate::config::{ConfigPayload, EquipmentTypedConfig};
 
 use super::hvac_core::{DEFAULT_BIQUADRATIC_COEFFS, HvacEquipmentType};
 use super::speed_control::SpeedControlMode;
@@ -140,6 +140,20 @@ pub struct DuctConfig {
     pub duct_zone_type: Option<String>,
 }
 
+impl DuctConfig {
+    /// Reject a zero `duct_zone_id` (zones are 1-indexed).
+    pub fn validate(&self, config_name: &str) -> crate::Result<()> {
+        if self.duct_zone_id == Some(0) {
+            return Err(HaresError::Equipment(format!(
+                "invalid duct_zone_id value '0' for equipment '{config_name}': zone ids must be \
+                 a finite integer in 1..={} (zones are 1-indexed)",
+                u16::MAX
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Read a typed JSON field value, or `None` for a raw payload or an absent
 /// key. Shared by the curve-set loader and the numeric/text extractors.
 pub(super) fn typed_value<'a>(
@@ -156,15 +170,30 @@ pub(super) fn typed_value<'a>(
     }
 }
 
-fn extract_schedule_source(config: &EquipmentConfig, key: &str) -> Option<ScheduleSource> {
-    typed_value(config, key)
-        .and_then(|value| serde_json::from_value::<ScheduleSourceConfig>(value.clone()).ok())
-        .map(|source| {
-            source.into_runtime(
-                &config.bldg_id.to_string(),
-                &format!("{}:{key}", config.name),
-            )
-        })
+/// Resolve the `{key}` schedule source from typed config. An absent key or an
+/// explicit `null` is `Ok(None)`; a present payload that is not a valid
+/// [`ScheduleSourceConfig`] fails naming the equipment, key, received value and
+/// the serde error, so a malformed schedule cannot silently fall back to none.
+fn extract_schedule_source(
+    config: &EquipmentConfig,
+    key: &str,
+) -> crate::Result<Option<ScheduleSource>> {
+    let Some(value) = typed_value(config, key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let source = serde_json::from_value::<ScheduleSourceConfig>(value.clone()).map_err(|err| {
+        HaresError::Equipment(format!(
+            "{}: {key} is not a valid schedule source ({value}): {err}",
+            config.name
+        ))
+    })?;
+    Ok(Some(source.into_runtime(
+        &config.bldg_id.to_string(),
+        &format!("{}:{key}", config.name),
+    )))
 }
 
 #[cfg(not(test))]
@@ -290,23 +319,43 @@ pub(super) fn extract_bool(config: &EquipmentConfig, key: &str) -> Option<bool> 
 /// Build a `ScheduleSource` from typed config params for the given prefix ("heating" or "cooling").
 ///
 /// Runtime direction is typed-only: callers should populate `{prefix}_setpoint_source`
-/// with a serialized `ScheduleSourceConfig`.
-#[cfg(not(test))]
+/// with a serialized `ScheduleSourceConfig`. An absent key or an explicit `null`
+/// is `Ok(None)`; a present payload that is not a valid source is an error.
 pub(super) fn build_setpoint_source(
     config: &EquipmentConfig,
     prefix: &str,
-) -> Option<ScheduleSource> {
+) -> crate::Result<Option<ScheduleSource>> {
     let source_key = format!("{prefix}_setpoint_source");
     extract_schedule_source(config, &source_key)
 }
 
-#[cfg(test)]
-pub(super) fn build_setpoint_source(
+/// Extract both setpoint sources, surfacing a malformed one through
+/// [`build_setpoint_source`]'s contextual error. Absent keys and explicit
+/// nulls stay `Ok(())`.
+fn validate_setpoint_sources(config: &EquipmentConfig) -> crate::Result<()> {
+    build_setpoint_source(config, "heating")?;
+    build_setpoint_source(config, "cooling")?;
+    Ok(())
+}
+
+/// Deserialize a built-in HVAC typed config, surfacing a malformed
+/// `{prefix}_setpoint_source` through the contextual source parser.
+///
+/// A malformed nested source fails the whole-config deserialization with a
+/// generic unknown-field error; when the typed parse fails, this re-runs the
+/// source extraction so its contextual error wins. A typed failure unrelated
+/// to the source keeps its own error, and valid configs pay no extra parse.
+pub(super) fn require_typed_with_source_context<T: EquipmentTypedConfig>(
     config: &EquipmentConfig,
-    prefix: &str,
-) -> Option<ScheduleSource> {
-    let source_key = format!("{prefix}_setpoint_source");
-    extract_schedule_source(config, &source_key)
+    label: &str,
+) -> crate::Result<T> {
+    match config.require_typed::<T>(label) {
+        Ok(typed) => Ok(typed),
+        Err(typed_err) => {
+            validate_setpoint_sources(config)?;
+            Err(typed_err)
+        }
+    }
 }
 
 /// Read a bounds pair from `min_key`/`max_key`, falling back to `default`

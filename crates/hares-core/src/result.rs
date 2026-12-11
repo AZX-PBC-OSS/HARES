@@ -10,8 +10,8 @@ use arrow::record_batch::RecordBatch;
 use hares_input::Frequency;
 use hares_output::metrics::{
     EfficiencyMetrics, EnvelopeComponentLoadsKwh, FullSimulationMetrics, GasEnergyMetrics,
-    GridInteractionMetrics, PeakPowerKw, Reliability, RollingPeakKw, SimulationCoverage,
-    SimulationMetrics, TotalEnergyKwh,
+    GridInteractionMetrics, PeakPowerKw, Reliability, SimulationCoverage, SimulationMetrics,
+    TotalEnergyKwh,
 };
 use hares_types::{HaresError, Warning, ZoneId};
 
@@ -93,45 +93,6 @@ impl From<FullSimulationMetrics> for RunMetrics {
 }
 
 impl RunMetrics {
-    /// The zeroed set: the metrics a run with reports but nothing recorded
-    /// reports, matching the pre-result surface's zeroed shape. A computed
-    /// result is never these unless the run's numbers are genuinely zero.
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            total_energy_kwh: TotalEnergyKwh {
-                net_energy_kwh: 0.0,
-                gross_consumption_kwh: 0.0,
-                gross_pv_generation_kwh: 0.0,
-                per_end_use: std::collections::BTreeMap::new(),
-                duration_hours: 0.0,
-            },
-            peak_power_kw: PeakPowerKw {
-                per_end_use: std::collections::BTreeMap::new(),
-                rolling: RollingPeakKw {
-                    peak_15min_kw: 0.0,
-                    peak_30min_kw: 0.0,
-                    peak_60min_kw: 0.0,
-                },
-            },
-            comfort_hours: None,
-            unmet_load_hours: None,
-            renewable_energy_fraction: None,
-            grid_interaction_metrics: GridInteractionMetrics {
-                peak_import_kw: 0.0,
-                peak_export_kw: 0.0,
-            },
-            envelope_loads_kwh: None,
-            efficiency: EfficiencyMetrics::default(),
-            rows_with_partial_setpoint_data_fraction: None,
-            simulation_duration_hours: 0.0,
-            coverage: SimulationCoverage::PartialYear,
-            nan_step_count: 0,
-            metrics_reliability: Reliability::Reliable,
-            gas_energy: None,
-        }
-    }
-
     /// Combined total energy: electric kWh + gas kWh equivalent.
     #[must_use]
     pub fn combined_total_energy_kwh(&self) -> f64 {

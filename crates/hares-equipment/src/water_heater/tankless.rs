@@ -108,10 +108,13 @@ impl TanklessWH {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
         let siting = Siting::from_constructor_config(&config);
-        let typed = config
-            .require_typed::<TanklessWaterHeaterConfig>("Tankless Water Heater")
-            .expect("Tankless Water Heater requires typed FuelType");
-        let fuel_type = typed.fuel_type;
+        // Construction is infallible: a malformed payload gets placeholder
+        // metadata here and is rejected with its full context by init.
+        let (fuel_type, zone_type) = config
+            .typed::<TanklessWaterHeaterConfig>()
+            .map_or((FuelType::Gas, None), |typed| {
+                (typed.fuel_type, typed.zone_type)
+            });
 
         let ports = build_ports(fuel_type);
 
@@ -132,7 +135,7 @@ impl TanklessWH {
                     | ControlCapabilities::DEMAND_RESPONSE,
                 core_capabilities: core_capabilities_for_fuel(fuel_type),
                 telemetry_fields: telemetry_fields(),
-                zone_type: typed.zone_type.clone(),
+                zone_type,
             },
             ports,
             telemetry: default_telemetry(),

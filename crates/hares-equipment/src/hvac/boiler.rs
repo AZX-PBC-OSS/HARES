@@ -21,15 +21,15 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
+    core_config::require_typed_with_source_context,
     helpers::{
         apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
         apply_simple_mode_override_in_control, lookup_zone, loop_id_from_config, outage_forces_off,
         register_ebm_telemetry_keys, require_loop_id, served_zone_ports, step_equivalent_battery,
         unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
-        zone_id_from_config,
     },
 };
-use crate::config::constructor_equipment_id;
+use crate::config::{constructor_equipment_id, constructor_zone_id};
 
 use hares_physics::constants::cp_j_kg_k;
 
@@ -227,7 +227,7 @@ struct BoilerState {
 impl ElectricBoiler {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let loop_id = loop_id_from_config(&config, &["loop_id", "hydronic_loop_id"]);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
@@ -312,7 +312,8 @@ impl Equipment for ElectricBoiler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed = config.require_typed::<ElectricBoilerConfig>("Electric Boiler")?;
+        let typed =
+            require_typed_with_source_context::<ElectricBoilerConfig>(config, "Electric Boiler")?;
         self.loop_id = Some(require_loop_id(
             typed.loop_id,
             "Electric Boiler",
@@ -767,7 +768,7 @@ impl Equipment for ElectricBoiler {
 impl GasBoiler {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
-        let zone = zone_id_from_config(&config);
+        let zone = constructor_zone_id(&config);
         let loop_id = loop_id_from_config(&config, &["loop_id", "hydronic_loop_id"]);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
@@ -893,7 +894,7 @@ impl Equipment for GasBoiler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed = config.require_typed::<GasBoilerConfig>("Gas Boiler")?;
+        let typed = require_typed_with_source_context::<GasBoilerConfig>(config, "Gas Boiler")?;
         self.loop_id = Some(require_loop_id(typed.loop_id, "Gas Boiler", &config.name)?);
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
@@ -1734,6 +1735,46 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// A malformed `setpoint.heating_setpoint_source` fails each boiler init
+    /// through the contextual source parser, naming the equipment, key,
+    /// received value, and serde error, rather than the generic whole-config
+    /// deserialization error the typed boundary would raise first.
+    #[test]
+    fn boilers_init_reject_a_malformed_setpoint_source_with_their_config_context() {
+        macro_rules! assert_malformed_source {
+            ($label:literal, $config:expr, $new:expr) => {{
+                let mut cfg = $config;
+                if let crate::ConfigPayload::Typed { data, .. } = &mut cfg.payload {
+                    data["setpoint"] = serde_json::json!({
+                        "heating_setpoint_source": {
+                            "kind": "daily_profile",
+                            "weekday": vec![20.0; 24],
+                            "weekend": vec![20.0; 24],
+                            "typo_field": 1,
+                        }
+                    });
+                }
+                let mut eq = $new(cfg.clone());
+                let err = eq
+                    .init(&cfg, &env(18.0))
+                    .expect_err("a malformed setpoint source must fail init");
+                let message = err.to_string();
+                assert!(
+                    message.contains(concat!($label, ": heating_setpoint_source")),
+                    "the error names the equipment and config key: {message}"
+                );
+                assert!(
+                    message.contains("\"weekday\"")
+                        && message.contains("typo_field")
+                        && message.contains("unknown field"),
+                    "the error carries the received value and serde failure: {message}"
+                );
+            }};
+        }
+        assert_malformed_source!("EB", eb_config(5_000.0, 1.0), ElectricBoiler::new);
+        assert_malformed_source!("GB", gb_config(5_000.0, 0.9), GasBoiler::new);
     }
 
     /// Boilers are heating-side equipment, so their construction classifies

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use hares_physics::units as conv;
 use hares_types::FuelType;
@@ -22,7 +22,11 @@ pub(crate) fn parse_fuel(raw: Option<&str>) -> Result<FuelType, super::HpxmlErro
         "oil" | "fuel oil" | "fuel_oil" | "fuel oil 1" | "fuel oil 2" | "fuel oil 4"
         | "fuel oil 5/6" | "kerosene" | "diesel" => Ok(FuelType::Oil),
         "wood" => Ok(FuelType::Wood),
-        "wood pellets" | "wood_pellets" => Ok(FuelType::WoodPellet),
+        // `woodpellet`, `wood_pellet` and `wood pellet` round-trip serde's
+        // `FuelType::WoodPellet` spelling (normalized to lowercase).
+        "wood pellets" | "wood_pellets" | "woodpellet" | "wood_pellet" | "wood pellet" => {
+            Ok(FuelType::WoodPellet)
+        }
         "coal" | "anthracite coal" | "anthracite_coal" | "bituminous coal" | "bituminous_coal"
         | "coke" => Ok(FuelType::Coal),
         "none" => Ok(FuelType::None),
@@ -30,6 +34,41 @@ pub(crate) fn parse_fuel(raw: Option<&str>) -> Result<FuelType, super::HpxmlErro
             format!("unsupported FuelType '{other}'").into(),
         )),
     }
+}
+
+/// The `Parse` error a malformed autosize rebuild parameter produces: it
+/// names the equipment, the exact parameter key, the received JSON value,
+/// and why the value is unusable.
+pub(crate) fn malformed_rebuild_param(
+    equipment: &str,
+    key: &str,
+    value: &Value,
+    detail: impl std::fmt::Display,
+) -> super::HpxmlError {
+    super::HpxmlError::Parse(
+        format!("equipment '{equipment}' parameter '{key}' has malformed value {value}: {detail}")
+            .into(),
+    )
+}
+
+/// Validate a rebuild's original zone parameter before the typed builders'
+/// `u16` conversions can truncate it or read a wrong type as absent.
+pub(crate) fn validate_rebuild_zone_id(
+    name: &str,
+    params: &Map<String, Value>,
+) -> Result<(), super::HpxmlError> {
+    let config = hares_equipment::EquipmentConfig::with_payload(
+        name.to_string(),
+        name.to_string(),
+        hares_equipment::ConfigPayload::Typed {
+            type_name: name.to_string(),
+            version: 1,
+            data: Value::Object(params.clone()),
+        },
+    );
+    hares_equipment::parse_zone_id_key(&config, hares_equipment::config::KEY_ZONE_ID)
+        .map(|_| ())
+        .map_err(|err| super::HpxmlError::Parse(err.to_string().into()))
 }
 
 pub(crate) fn element_id(node: &XmlNode) -> Option<String> {
@@ -127,18 +166,79 @@ pub(crate) fn parse_usage_multiplier(
         })
 }
 
+/// The `Parse` error a present child numeric element with unusable text
+/// produces: it names the parent element, the child element, the enclosing
+/// system id (falling back to `element_id(parent)` and then `"unknown"`), and
+/// the raw text received.
+pub(crate) fn malformed_child_numeric_in_system(
+    parent: &XmlNode,
+    child: &XmlNode,
+    system_id: Option<&str>,
+) -> super::HpxmlError {
+    let resolved = system_id
+        .map(str::to_string)
+        .or_else(|| element_id(parent))
+        .unwrap_or_else(|| "unknown".to_string());
+    super::HpxmlError::Parse(
+        format!(
+            "{} element '{}' on system '{}' has malformed, empty, or non-finite numeric \
+             text '{}'",
+            parent.name,
+            child.name,
+            resolved,
+            child.text.trim()
+        )
+        .into(),
+    )
+}
+
+/// The `Parse` error a present child numeric element with unusable text
+/// produces when the immediate parent carries the `<SystemIdentifier>`.
+pub(crate) fn malformed_child_numeric(parent: &XmlNode, child: &XmlNode) -> super::HpxmlError {
+    malformed_child_numeric_in_system(parent, child, None)
+}
+
+/// The child `element`'s finite `f64`, `Ok(None)` only when it is absent,
+/// carrying an explicit enclosing `system_id` for nested wrapper nodes such
+/// as `<Load>`, `<extension>`, or `<Jacket>` that do not own a
+/// `<SystemIdentifier>`.
+///
+/// A present but empty, malformed, or non-finite value is an error naming
+/// the parent element, child element, system id, and raw text, so a corrupt
+/// numeric leaf never reads as absent.
+pub(crate) fn child_f64_in_system(
+    node: &XmlNode,
+    element: &'static super::elements::HpxmlElement,
+    system_id: Option<&str>,
+) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(child) = node.child(element) else {
+        return Ok(None);
+    };
+    parse_trimmed_f64(&child.text)
+        .map(Some)
+        .ok_or_else(|| malformed_child_numeric_in_system(node, child, system_id))
+}
+
+/// The child `element`'s finite `f64`, `Ok(None)` only when it is absent.
+///
+/// A present but empty, malformed, or non-finite value is an error naming
+/// the parent element, child element, system id, and raw text, so a corrupt
+/// numeric leaf never reads as absent.
 pub(crate) fn child_f64(
     node: &XmlNode,
     element: &'static super::elements::HpxmlElement,
-) -> Option<f64> {
-    node.child(element).and_then(|n| parse_trimmed_f64(&n.text))
+) -> Result<Option<f64>, super::HpxmlError> {
+    child_f64_in_system(node, element, None)
 }
 
-pub(crate) fn child_temperature_c(node: &XmlNode) -> Option<f64> {
-    let temp = node
+pub(crate) fn child_temperature_c(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(temp) = node
         .child(&HOT_WATER_TEMPERATURE)
-        .or_else(|| node.child(&TEMPERATURE))?;
-    let value = parse_trimmed_f64(&temp.text)?;
+        .or_else(|| node.child(&TEMPERATURE))
+    else {
+        return Ok(None);
+    };
+    let value = parse_trimmed_f64(&temp.text).ok_or_else(|| malformed_child_numeric(node, temp))?;
     let units = temp
         .attrs
         .get("units")
@@ -146,9 +246,9 @@ pub(crate) fn child_temperature_c(node: &XmlNode) -> Option<f64> {
         .unwrap_or("F")
         .to_ascii_lowercase();
     if units == "f" || units == "degf" || units == "fahrenheit" {
-        Some(conv::temperature_f_to_c(value))
+        Ok(Some(conv::temperature_f_to_c(value)))
     } else if units == "c" || units == "degc" || units == "celsius" {
-        Some(value)
+        Ok(Some(value))
     } else {
         tracing::warn!(
             unit = %units,
@@ -156,7 +256,7 @@ pub(crate) fn child_temperature_c(node: &XmlNode) -> Option<f64> {
             "unrecognized temperature unit in child_temperature_c; HPXML spec units \
              are F, C, degF, degC, Fahrenheit, Celsius — ignoring value"
         );
-        None
+        Ok(None)
     }
 }
 
@@ -316,13 +416,21 @@ fn annual_energy_carrier(units: &str) -> Option<AnnualEnergyCarrier> {
 
 /// Read an annual `<Load>`'s value and declared `Units` (lowercased),
 /// defaulting an absent `Units` to `default_units`.
-fn read_annual_load(node: &XmlNode, default_units: &str) -> Option<(f64, String)> {
-    let load = node.child(&LOAD)?;
-    let value = child_f64(load, &VALUE)?;
+fn read_annual_load(
+    node: &XmlNode,
+    default_units: &str,
+) -> Result<Option<(f64, String)>, super::HpxmlError> {
+    let Some(load) = node.child(&LOAD) else {
+        return Ok(None);
+    };
+    let system_id = element_id(node);
+    let Some(value) = child_f64_in_system(load, &VALUE, system_id.as_deref())? else {
+        return Ok(None);
+    };
     let units = child_text(load, &UNITS)
         .unwrap_or_else(|| default_units.to_string())
         .to_ascii_lowercase();
-    Some((value, units))
+    Ok(Some((value, units)))
 }
 
 /// Convert an annual value in one of the electric carrier's units
@@ -356,10 +464,12 @@ fn fuel_annual_j(value: f64, units: &str) -> f64 {
 /// may declare either carrier) use [`child_annual_energy_with_carrier`]
 /// instead, so a valid fuel load does not warn here before its fuel parse
 /// succeeds.
-pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Option<f64> {
-    let (value, units) = read_annual_load(node, "kwh/year")?;
+pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError> {
+    let Some((value, units)) = read_annual_load(node, "kwh/year")? else {
+        return Ok(None);
+    };
     match annual_energy_carrier(&units) {
-        Some(AnnualEnergyCarrier::Electric) => Some(electric_annual_j(value, &units)),
+        Some(AnnualEnergyCarrier::Electric) => Ok(Some(electric_annual_j(value, &units))),
         // A recognized fuel unit belongs to the fuel parser, and an unknown
         // unit is unrecognized; a single-carrier caller needs to hear both.
         Some(AnnualEnergyCarrier::Fuel) | None => {
@@ -369,7 +479,7 @@ pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Option<f64> {
                 "Unrecognized load energy unit from PlugLoadUnits/PoolHeaterUnits; \
                  cannot convert to joules per year. Accepted: kWh/year, W."
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -380,10 +490,12 @@ pub(crate) fn child_annual_energy_j(node: &XmlNode) -> Option<f64> {
 /// A unit this parser does not own, including the electric parser's, warns
 /// and yields `None`. Dual-energy callers use
 /// [`child_annual_energy_with_carrier`] instead.
-pub(crate) fn child_annual_fuel_energy_j(node: &XmlNode) -> Option<f64> {
-    let (value, units) = read_annual_load(node, "therm/year")?;
+pub(crate) fn child_annual_fuel_energy_j(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError> {
+    let Some((value, units)) = read_annual_load(node, "therm/year")? else {
+        return Ok(None);
+    };
     match annual_energy_carrier(&units) {
-        Some(AnnualEnergyCarrier::Fuel) => Some(fuel_annual_j(value, &units)),
+        Some(AnnualEnergyCarrier::Fuel) => Ok(Some(fuel_annual_j(value, &units))),
         // A recognized electric unit belongs to the electric parser, and an
         // unknown unit is unrecognized; a single-carrier caller needs to
         // hear both.
@@ -394,7 +506,7 @@ pub(crate) fn child_annual_fuel_energy_j(node: &XmlNode) -> Option<f64> {
                 "Unrecognized load energy unit from PoolHeaterUnits; \
                  cannot convert to joules per year. Accepted: therm/year, Btuh."
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -409,16 +521,19 @@ pub(crate) fn child_annual_fuel_energy_j(node: &XmlNode) -> Option<f64> {
 /// and yields `None`.
 pub(crate) fn child_annual_energy_with_carrier(
     node: &XmlNode,
-) -> Option<(AnnualEnergyCarrier, f64)> {
-    let (value, units) = read_annual_load(node, "kwh/year")?;
+) -> Result<Option<(AnnualEnergyCarrier, f64)>, super::HpxmlError> {
+    let Some((value, units)) = read_annual_load(node, "kwh/year")? else {
+        return Ok(None);
+    };
     match annual_energy_carrier(&units) {
-        Some(AnnualEnergyCarrier::Electric) => Some((
+        Some(AnnualEnergyCarrier::Electric) => Ok(Some((
             AnnualEnergyCarrier::Electric,
             electric_annual_j(value, &units),
-        )),
-        Some(AnnualEnergyCarrier::Fuel) => {
-            Some((AnnualEnergyCarrier::Fuel, fuel_annual_j(value, &units)))
-        }
+        ))),
+        Some(AnnualEnergyCarrier::Fuel) => Ok(Some((
+            AnnualEnergyCarrier::Fuel,
+            fuel_annual_j(value, &units),
+        ))),
         None => {
             tracing::warn!(
                 units,
@@ -426,7 +541,7 @@ pub(crate) fn child_annual_energy_with_carrier(
                 "Unrecognized annual load energy unit; cannot convert to joules per year. \
                  Accepted: kWh/year, W, therm/year, Btuh."
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -547,23 +662,23 @@ pub(crate) fn parse_setpoint_from_control(
     }
 
     // Fallback: single constant value from <SetpointTemp{hvac_type}Season>
-    let Some(setpoint_f) = control
-        .child(constant)
-        .and_then(|node| parse_trimmed_f64(&node.text))
-    else {
+    let Some(setpoint_f) = child_f64(control, constant)? else {
         return Ok(None);
     };
     let mut setpoints = vec![conv::temperature_f_to_c(setpoint_f); 24];
     let _ = (setback, hours);
-    if let Some(setback_f) = child_f64(control, setback) {
-        let hours_per_week = child_f64(control, hours).ok_or_else(|| {
+    if let Some(setback_f) = child_f64(control, setback)? {
+        let hours_per_week = child_f64(control, hours)?.ok_or_else(|| {
             super::HpxmlError::Parse(
                 format!("HVACControl has {} but no {}", setback.name, hours.name).into(),
             )
         })?;
+        let control_id = element_id(control);
         let start_hour = control
             .child(&EXTENSION)
-            .and_then(|ext| child_f64(ext, start_hour_element))
+            .map(|ext| child_f64_in_system(ext, start_hour_element, control_id.as_deref()))
+            .transpose()?
+            .flatten()
             .map_or(default_start_hour, |hour| hour as usize);
         let setback_c = conv::temperature_f_to_c(setback_f);
         // Ruby's Integer() truncates the daily hours.
@@ -689,13 +804,14 @@ pub(crate) fn parse_schedule_extension_params(
         }
     }
 
-    if let Some(frac) = child_f64(ext, &FRAC_SENSIBLE) {
+    let enclosing_id = element_id(node);
+    if let Some(frac) = child_f64_in_system(ext, &FRAC_SENSIBLE, enclosing_id.as_deref())? {
         out.push(("sensible_gain_fraction".to_string(), json!(frac)));
     }
-    if let Some(frac) = child_f64(ext, &FRAC_LATENT) {
+    if let Some(frac) = child_f64_in_system(ext, &FRAC_LATENT, enclosing_id.as_deref())? {
         out.push(("latent_gain_fraction".to_string(), json!(frac)));
     }
-    if let Some(frac) = child_f64(ext, &FRAC_RADIANT) {
+    if let Some(frac) = child_f64_in_system(ext, &FRAC_RADIANT, enclosing_id.as_deref())? {
         out.push(("radiative_gain_fraction".to_string(), json!(frac)));
     }
 
@@ -703,12 +819,12 @@ pub(crate) fn parse_schedule_extension_params(
     // EventBasedLoad::init() reads these keys directly from the config;
     // synthetic TOML fixtures set them via `<extension>` children so
     // they flow through the HPXML resolver into the EquipmentConfig.
+    // Numeric keys fail closed on malformed text; the two event-source keys
+    // carry a string token and are read as text.
     for (element, config_key) in &[
         (&ACTIVE_POWER_W, "active_power_w"),
         (&ACTIVE_DURATION_S, "active_duration_s"),
         (&COOLDOWN_DURATION_S, "cooldown_duration_s"),
-        (&EVENT_WINDOW_SOURCE, "event_window_source"),
-        (&EVENT_PROBABILITY_SOURCE, "event_probability_source"),
         (&EVENT_PROBABILITY_CONSTANT, "event_probability_constant"),
         (&EVENT_WINDOW_SCHEDULE_COL, "event_window_schedule_col"),
         (
@@ -718,9 +834,15 @@ pub(crate) fn parse_schedule_extension_params(
         (&SENSIBLE_GAIN_FRACTION, "sensible_gain_fraction"),
         (&LATENT_GAIN_FRACTION, "latent_gain_fraction"),
     ] {
-        if let Some(val) = child_f64(ext, element) {
+        if let Some(val) = child_f64_in_system(ext, element, enclosing_id.as_deref())? {
             out.push((config_key.to_string(), json!(val)));
-        } else if let Some(val) = child_text(ext, element) {
+        }
+    }
+    for (element, config_key) in &[
+        (&EVENT_WINDOW_SOURCE, "event_window_source"),
+        (&EVENT_PROBABILITY_SOURCE, "event_probability_source"),
+    ] {
+        if let Some(val) = child_text(ext, element) {
             out.push((config_key.to_string(), json!(val)));
         }
     }
@@ -785,27 +907,27 @@ mod tests {
     #[test]
     fn child_temperature_c_fahrenheit() {
         let node = temp_node("Parent", "212", Some("F"));
-        let c = child_temperature_c(&node).unwrap();
+        let c = child_temperature_c(&node).unwrap().unwrap();
         assert!((c - 100.0).abs() < 0.1);
     }
 
     #[test]
     fn child_temperature_c_celsius() {
         let node = temp_node("Parent", "25", Some("C"));
-        let c = child_temperature_c(&node).unwrap();
+        let c = child_temperature_c(&node).unwrap().unwrap();
         assert!((c - 25.0).abs() < 1e-12);
     }
 
     #[test]
     fn child_temperature_c_unrecognized_unit_returns_none() {
         let node = temp_node("Parent", "300", Some("kelvin"));
-        assert!(child_temperature_c(&node).is_none());
+        assert!(child_temperature_c(&node).unwrap().is_none());
     }
 
     #[test]
     fn child_temperature_c_no_units_assumes_fahrenheit() {
         let node = temp_node("Parent", "212", None);
-        let c = child_temperature_c(&node).unwrap();
+        let c = child_temperature_c(&node).unwrap().unwrap();
         assert!((c - 100.0).abs() < 0.1);
     }
 
@@ -840,34 +962,67 @@ mod tests {
     }
 
     #[test]
+    fn malformed_numeric_text_propagates_through_unit_aware_helpers() {
+        for text in ["", "not-a-number", "NaN", "inf"] {
+            let temperature = temp_node("WaterHeatingSystem", text, Some("F"));
+            let err = child_temperature_c(&temperature)
+                .expect_err("a malformed temperature must fail closed");
+            assert!(
+                matches!(err, super::super::HpxmlError::Parse(_)),
+                "temperature {text:?}: {err}"
+            );
+
+            let root = crate::hpxml::building::parse_xml_document(&format!(
+                "<Parent><Load><Value>{text}</Value><Units>kWh/year</Units></Load></Parent>"
+            ))
+            .expect("the annual-load XML must parse");
+            for result in [
+                child_annual_energy_j(&root).map(|value| value.map(|_| ())),
+                child_annual_fuel_energy_j(&root).map(|value| value.map(|_| ())),
+                child_annual_energy_with_carrier(&root).map(|value| value.map(|_| ())),
+            ] {
+                let err = result.expect_err("a malformed annual value must fail closed");
+                let message = err.to_string();
+                assert!(
+                    matches!(err, super::super::HpxmlError::Parse(_))
+                        && message.contains("Load")
+                        && message.contains("Value")
+                        && message.contains(&format!("'{text}'")),
+                    "annual value {text:?}: got {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn child_annual_energy_j_parses_kwh_year() {
         let node = load_node(2700.0, Some("kWh/year"));
-        assert!((child_annual_energy_j(&node).unwrap() - 2700.0 * 3.6e6).abs() < 1e-3);
+        assert!((child_annual_energy_j(&node).unwrap().unwrap() - 2700.0 * 3.6e6).abs() < 1e-3);
     }
 
     #[test]
     fn child_annual_energy_j_converts_watts() {
         // 1000 W * 8760 h * 3600 s = 3.1536e10 J/year
         let node = load_node(1000.0, Some("W"));
-        assert!((child_annual_energy_j(&node).unwrap() - 3.1536e10).abs() < 1e4);
+        assert!((child_annual_energy_j(&node).unwrap().unwrap() - 3.1536e10).abs() < 1e4);
     }
 
     #[test]
     fn child_annual_energy_j_defaults_to_kwh_year_when_units_absent() {
         let node = load_node(500.0, None);
-        assert!((child_annual_energy_j(&node).unwrap() - 500.0 * 3.6e6).abs() < 1e-3);
+        assert!((child_annual_energy_j(&node).unwrap().unwrap() - 500.0 * 3.6e6).abs() < 1e-3);
     }
 
     #[test]
     fn child_annual_energy_j_rejects_unrecognized_unit() {
         let node = load_node(100.0, Some("gigajoules"));
-        assert!(child_annual_energy_j(&node).is_none());
+        assert!(child_annual_energy_j(&node).unwrap().is_none());
     }
 
     #[test]
     fn child_annual_fuel_energy_j_parses_therm_year() {
         let node = load_node(500.0, Some("therm/year"));
-        let got = child_annual_fuel_energy_j(&node).unwrap();
+        let got = child_annual_fuel_energy_j(&node).unwrap().unwrap();
         let want = uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(500.0)
             .get::<uom::si::energy::joule>();
         assert!((got - want).abs() < 1e-6);
@@ -878,7 +1033,7 @@ mod tests {
         // 100000 Btuh over the year = 8760 therms/year, through the parent
         // factors.
         let node = load_node(100_000.0, Some("Btuh"));
-        let got = child_annual_fuel_energy_j(&node).unwrap();
+        let got = child_annual_fuel_energy_j(&node).unwrap().unwrap();
         let want = uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(8760.0)
             .get::<uom::si::energy::joule>();
         assert!((got - want).abs() < want * 1e-6);
@@ -887,7 +1042,7 @@ mod tests {
     #[test]
     fn child_annual_fuel_energy_j_rejects_unrecognized_unit() {
         let node = load_node(100.0, Some("MW"));
-        assert!(child_annual_fuel_energy_j(&node).is_none());
+        assert!(child_annual_fuel_energy_j(&node).unwrap().is_none());
     }
 
     #[test]
@@ -896,36 +1051,36 @@ mod tests {
         // callers use child_annual_energy_j→Electric,
         // child_annual_fuel_energy_j→Gas for fuel type detection.
         let node = load_node(100.0, Some("therm/year"));
-        assert!(child_annual_energy_j(&node).is_none());
+        assert!(child_annual_energy_j(&node).unwrap().is_none());
     }
 
     #[test]
     fn child_annual_energy_with_carrier_routes_each_declared_unit() {
         let kwh = load_node(100.0, Some("kWh/year"));
-        let (carrier, j) = child_annual_energy_with_carrier(&kwh).unwrap();
+        let (carrier, j) = child_annual_energy_with_carrier(&kwh).unwrap().unwrap();
         assert_eq!(carrier, AnnualEnergyCarrier::Electric);
         assert!((j - 100.0 * 3.6e6).abs() < 1e-3);
 
         let watts = load_node(1000.0, Some("W"));
-        let (carrier, j) = child_annual_energy_with_carrier(&watts).unwrap();
+        let (carrier, j) = child_annual_energy_with_carrier(&watts).unwrap().unwrap();
         assert_eq!(carrier, AnnualEnergyCarrier::Electric);
         assert!((j - conv::power_watt_to_j_per_year(1000.0)).abs() < 1e-3);
 
         let therms = load_node(500.0, Some("therm/year"));
-        let (carrier, j) = child_annual_energy_with_carrier(&therms).unwrap();
+        let (carrier, j) = child_annual_energy_with_carrier(&therms).unwrap().unwrap();
         assert_eq!(carrier, AnnualEnergyCarrier::Fuel);
         let want = uom::si::f64::Energy::new::<hares_types::si_units::energy::therm>(500.0)
             .get::<uom::si::energy::joule>();
         assert!((j - want).abs() < 1e-6);
 
         let btuh = load_node(100_000.0, Some("Btuh"));
-        let (carrier, j) = child_annual_energy_with_carrier(&btuh).unwrap();
+        let (carrier, j) = child_annual_energy_with_carrier(&btuh).unwrap().unwrap();
         assert_eq!(carrier, AnnualEnergyCarrier::Fuel);
         assert!((j - conv::power_btuh_to_j_per_year(100_000.0)).abs() < 1e-3);
 
         // An absent `Units` is electric, the electric parser's default.
         let absent = load_node(500.0, None);
-        let (carrier, j) = child_annual_energy_with_carrier(&absent).unwrap();
+        let (carrier, j) = child_annual_energy_with_carrier(&absent).unwrap().unwrap();
         assert_eq!(carrier, AnnualEnergyCarrier::Electric);
         assert!((j - 500.0 * 3.6e6).abs() < 1e-3);
     }
@@ -933,22 +1088,22 @@ mod tests {
     #[test]
     fn child_annual_energy_with_carrier_rejects_unknown_unit() {
         let node = load_node(100.0, Some("gigajoules"));
-        assert!(child_annual_energy_with_carrier(&node).is_none());
+        assert!(child_annual_energy_with_carrier(&node).unwrap().is_none());
     }
 
     #[test]
     fn empty_annual_load_units_are_not_absent_units() {
         let node = load_node(100.0, Some(""));
         assert!(
-            child_annual_energy_j(&node).is_none(),
+            child_annual_energy_j(&node).unwrap().is_none(),
             "an empty electric unit is unrecognized, not the absent-unit default"
         );
         assert!(
-            child_annual_fuel_energy_j(&node).is_none(),
+            child_annual_fuel_energy_j(&node).unwrap().is_none(),
             "an empty fuel unit is unrecognized, not the absent-unit default"
         );
         assert!(
-            child_annual_energy_with_carrier(&node).is_none(),
+            child_annual_energy_with_carrier(&node).unwrap().is_none(),
             "an empty declared unit must not select a carrier"
         );
     }
@@ -959,7 +1114,7 @@ mod tests {
         // callers use child_annual_energy_j→Electric,
         // child_annual_fuel_energy_j→Gas for fuel type detection.
         let node = load_node(2930.0, Some("kWh"));
-        assert!(child_annual_fuel_energy_j(&node).is_none());
+        assert!(child_annual_fuel_energy_j(&node).unwrap().is_none());
     }
 
     // --- child_energy_j tests ---
@@ -1265,5 +1420,112 @@ mod tests {
             "\"none\" is a valid HPXML fuel type and must map to FuelType::None"
         );
         assert_eq!(result.unwrap(), FuelType::None);
+    }
+
+    /// `child_f64` reads a finite value as `Ok(Some)`, an absent element as
+    /// `Ok(None)`, and a present but empty, malformed, or non-finite element
+    /// as a `Parse` naming the parent element, the child element, the system
+    /// id, and the raw text.
+    #[test]
+    fn child_f64_reads_valid_absent_and_malformed_leaves() {
+        let parent_with_id = |children: Vec<XmlNode>| XmlNode {
+            name: "HeatPump".to_string(),
+            attrs: HashMap::new(),
+            text: String::new(),
+            children,
+        };
+        let system_id = || XmlNode {
+            name: "SystemIdentifier".to_string(),
+            attrs: HashMap::from([("id".to_string(), "HP1".to_string())]),
+            text: String::new(),
+            children: vec![],
+        };
+        let numeric_child = |text: &str| XmlNode {
+            name: "HeatingCapacity".to_string(),
+            attrs: HashMap::new(),
+            text: text.to_string(),
+            children: vec![],
+        };
+
+        // Absent element: `Ok(None)`, never an error.
+        let absent = parent_with_id(vec![system_id()]);
+        assert_eq!(child_f64(&absent, &HEATING_CAPACITY).unwrap(), None);
+
+        // Valid element: `Ok(Some)`.
+        let valid = parent_with_id(vec![system_id(), numeric_child(" 12500 ")]);
+        assert_eq!(
+            child_f64(&valid, &HEATING_CAPACITY).unwrap(),
+            Some(12_500.0)
+        );
+
+        for text in ["", "abc", "NaN", "inf", "-inf"] {
+            let parent = parent_with_id(vec![system_id(), numeric_child(text)]);
+            let err = child_f64(&parent, &HEATING_CAPACITY)
+                .expect_err("a present but unusable numeric leaf must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains("HeatPump")
+                    && message.contains("HeatingCapacity")
+                    && message.contains("HP1")
+                    && message.contains(&format!("'{text}'")),
+                "the error must name the parent, child, system id, and raw text {text:?}, \
+                 got: {message}"
+            );
+        }
+    }
+
+    /// The event-based passthrough reads string event-source keys as text and
+    /// numeric event keys as finite numbers; a malformed numeric key fails
+    /// closed instead of silently becoming a string.
+    #[test]
+    fn schedule_extension_event_keys_split_string_from_numeric() {
+        let xml = r#"<node><extension>
+            <event_window_source>constant</event_window_source>
+            <event_probability_source>column</event_probability_source>
+            <event_probability_constant>0.3</event_probability_constant>
+            <active_power_w>1500</active_power_w>
+        </extension></node>"#;
+        let root = crate::hpxml::building::parse_xml_document(xml).expect("parse test XML");
+        let params = parse_schedule_extension_params(&root, "", "EventBasedLoad")
+            .expect("valid event extension params read");
+        let value = |key: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(value("event_window_source"), Some(json!("constant")));
+        assert_eq!(value("event_probability_source"), Some(json!("column")));
+        assert_eq!(
+            value("event_probability_constant").and_then(|v| v.as_f64()),
+            Some(0.3)
+        );
+        assert_eq!(
+            value("active_power_w").and_then(|v| v.as_f64()),
+            Some(1500.0)
+        );
+
+        let xml =
+            r#"<node><extension><active_power_w>not-a-number</active_power_w></extension></node>"#;
+        let root = crate::hpxml::building::parse_xml_document(xml).expect("parse test XML");
+        let err = parse_schedule_extension_params(&root, "", "EventBasedLoad")
+            .expect_err("a malformed numeric event key must fail closed");
+        assert!(
+            err.to_string().contains("active_power_w"),
+            "the error names the numeric key, got: {err}"
+        );
+    }
+
+    /// The three serde `FuelType::WoodPellet` round-trip spellings
+    /// (normalized to lowercase) resolve to the wood-pellet fuel.
+    #[test]
+    fn parse_fuel_round_trips_wood_pellet_spellings() {
+        for spelling in ["woodpellet", "wood_pellet", "wood pellet", "WoodPellet"] {
+            assert_eq!(
+                parse_fuel(Some(spelling)).unwrap(),
+                FuelType::WoodPellet,
+                "{spelling}"
+            );
+        }
     }
 }

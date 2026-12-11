@@ -164,7 +164,7 @@ Stateful pseudo-random draws (ChaCha8). Determinism depends on seed + call order
 
 ```rust
 ScheduleSource::Stochastic {
-    kind: DistributionKind,  // Gaussian | Uniform | LogNormal | Exponential
+    kind: DistributionKind,  // Gaussian | Uniform | LogNormal | Exponential | Poisson | Bernoulli
     seed: [u8; 32],
     draw_count: u64,
     rng: ChaCha8Rng,

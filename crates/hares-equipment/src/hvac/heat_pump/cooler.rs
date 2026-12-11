@@ -16,6 +16,7 @@ use crate::{Equipment, EquipmentConfig};
 
 use super::super::ac_config::{CentralAirConditionerConfig, HeatPumpCoolerConfig};
 use super::super::air_conditioner::AirConditioner;
+use super::super::core_config::require_typed_with_source_context;
 use super::super::heating_config::HvacSetpointConfig;
 use super::super::helpers::resolve_served_zone;
 use crate::config::constructor_equipment_id;
@@ -227,7 +228,8 @@ impl Equipment for HpCooler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed_hp_cfg = config.require_typed::<HeatPumpCoolerConfig>("Heat Pump Cooler")?;
+        let typed_hp_cfg =
+            require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "Heat Pump Cooler")?;
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
         let mapped = Self::typed_hp_to_central_ac_config(config, &typed_hp_cfg)?;
@@ -543,7 +545,8 @@ impl Equipment for GshpCooler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed_hp_cfg = config.require_typed::<HeatPumpCoolerConfig>("GSHP Cooler")?;
+        let typed_hp_cfg =
+            require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "GSHP Cooler")?;
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
         let mapped = Self::typed_gshp_to_central_ac_config(config, &typed_hp_cfg)?;
@@ -992,7 +995,8 @@ impl Equipment for WshpCooler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed_hp_cfg = config.require_typed::<HeatPumpCoolerConfig>("WSHP Cooler")?;
+        let typed_hp_cfg =
+            require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "WSHP Cooler")?;
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
         let mapped = Self::typed_wshp_to_central_ac_config(config, &typed_hp_cfg)?;
@@ -1475,6 +1479,50 @@ mod tests {
         assert_capacity_control!(HpCooler::mshp_cooler(cfg.clone()), "MSHP");
         assert_capacity_control!(GshpCooler::new(cfg.clone()), "GSHP");
         assert_capacity_control!(WshpCooler::new(cfg.clone()), "WSHP");
+    }
+
+    /// A malformed `setpoint.heating_setpoint_source` fails each heat-pump
+    /// cooler wrapper through the contextual source parser before the typed
+    /// config is mapped to the inner air conditioner, naming the equipment,
+    /// key, received value, and serde error.
+    #[test]
+    fn cooler_wrappers_reject_a_malformed_setpoint_source_with_their_config_context() {
+        let mut cfg = base_config();
+        if let ConfigPayload::Typed { data, .. } = &mut cfg.payload {
+            data["setpoint"] = serde_json::json!({
+                "heating_setpoint_source": {
+                    "kind": "daily_profile",
+                    "weekday": vec![20.0; 24],
+                    "weekend": vec![20.0; 24],
+                    "typo_field": 1,
+                }
+            });
+        }
+        let env = cooling_env(21.0, 35.0);
+        macro_rules! assert_malformed_source {
+            ($class:literal, $equipment:expr) => {{
+                let mut eq = $equipment;
+                let err = eq
+                    .init(&cfg, &env)
+                    .expect_err("a malformed setpoint source must fail init");
+                let message = err.to_string();
+                assert!(
+                    message.contains("HP Cooler: heating_setpoint_source"),
+                    "{} names the equipment and config key: {message}",
+                    $class
+                );
+                assert!(
+                    message.contains("\"weekday\"")
+                        && message.contains("typo_field")
+                        && message.contains("unknown field"),
+                    "{} carries the received value and serde failure: {message}",
+                    $class
+                );
+            }};
+        }
+        assert_malformed_source!("ASHP", HpCooler::ashp_cooler(cfg.clone()));
+        assert_malformed_source!("GSHP", GshpCooler::new(cfg.clone()));
+        assert_malformed_source!("WSHP", WshpCooler::new(cfg.clone()));
     }
 
     /// An explicit mini-split cooling ladder, rather than the generated

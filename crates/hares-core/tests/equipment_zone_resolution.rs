@@ -13,13 +13,19 @@ use std::path::PathBuf;
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 use hares_equipment::{
-    ConfigPayload, DHW_DEMAND_LOOP, ElectricResistanceWaterHeaterConfig, Equipment,
-    EquipmentConfig, EquipmentRegistry,
+    CentralAirConditionerConfig, ConfigPayload, DHW_DEMAND_LOOP, ElectricBaseboardConfig,
+    ElectricFurnaceConfig, ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig,
+    EquipmentRegistry, EquipmentTypedConfig, GasFurnaceConfig, HeatPumpCoolerConfig,
+    HeatPumpHeaterConfig,
 };
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_types::{EndUse, EnvironmentState, LoopId, PortType};
+
+#[path = "../../../tests/support/tracing_capture.rs"]
+mod tracing_capture;
+use tracing_capture::WarningCapture;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -164,6 +170,474 @@ fn water_heater_without_zone_or_location_fails_init() {
         err.to_string().contains("Unplaced WH"),
         "the error must name the water heater, got: {err}"
     );
+}
+
+/// A malformed `zone_id` fails equipment `init` naming the key, the received
+/// value, and the equipment on both payload kinds, instead of reading as
+/// absent and falling back to the conditioned zone.
+#[test]
+fn malformed_zone_id_fails_equipment_init_on_both_payload_kinds() {
+    let env = Dwelling::from_config(bldg0000007_config())
+        .expect("dwelling builds")
+        .latest_env()
+        .clone();
+    let registry = EquipmentRegistry::new();
+
+    let raw_cases: &[(&str, hares_equipment::config::ConfigValue, &str)] = &[
+        (
+            "zero",
+            hares_equipment::config::ConfigValue::Float(0.0),
+            "0",
+        ),
+        (
+            "negative",
+            hares_equipment::config::ConfigValue::Float(-1.0),
+            "-1",
+        ),
+        (
+            "fractional",
+            hares_equipment::config::ConfigValue::Float(1.5),
+            "1.5",
+        ),
+        (
+            "beyond u16",
+            hares_equipment::config::ConfigValue::Float(70_000.0),
+            "70000",
+        ),
+        (
+            "NaN",
+            hares_equipment::config::ConfigValue::Float(f64::NAN),
+            "NaN",
+        ),
+        (
+            "infinite",
+            hares_equipment::config::ConfigValue::Float(f64::INFINITY),
+            "inf",
+        ),
+        (
+            "text",
+            hares_equipment::config::ConfigValue::Text("bad".to_string()),
+            "Text(\"bad\")",
+        ),
+        (
+            "bool",
+            hares_equipment::config::ConfigValue::Bool(true),
+            "Bool(true)",
+        ),
+        (
+            "array",
+            hares_equipment::config::ConfigValue::FloatArray(vec![1.0]),
+            "FloatArray([1.0])",
+        ),
+    ];
+    for (label, value, received) in raw_cases {
+        let name = format!("Raw AC {label}");
+        let raw = EquipmentConfig::raw(
+            name.clone(),
+            "Air Conditioner".to_string(),
+            std::collections::HashMap::from([("zone_id".to_string(), value.clone())]),
+        );
+        let mut eq = registry
+            .create("Air Conditioner", raw.clone())
+            .expect("the raw AC constructs");
+        let err = eq
+            .init(&raw, &env)
+            .expect_err("a raw malformed zone_id must fail init");
+        let message = err.to_string();
+        assert!(
+            message.contains("zone_id")
+                && message.contains(&name)
+                && message.contains(&format!("'{received}'")),
+            "raw {label}: the error must name the key, value, and equipment, got: {message}"
+        );
+    }
+
+    let typed_cases: &[(&str, serde_json::Value)] = &[
+        ("zero", serde_json::json!(0)),
+        ("negative", serde_json::json!(-1)),
+        ("fractional", serde_json::json!(1.5)),
+        ("beyond u16", serde_json::json!(70_000)),
+        ("string", serde_json::json!("bad")),
+        ("bool", serde_json::json!(true)),
+        ("array", serde_json::json!([1])),
+        ("object", serde_json::json!({ "zone": 1 })),
+    ];
+    for (label, zone) in typed_cases {
+        let name = format!("Typed AC {label}");
+        let cfg = EquipmentConfig::with_payload(
+            name.clone(),
+            "Air Conditioner".to_string(),
+            ConfigPayload::Typed {
+                type_name: CentralAirConditionerConfig::equipment_type_name().to_string(),
+                version: 1,
+                data: serde_json::json!({ "zone_id": zone.clone() }),
+            },
+        );
+        let mut eq = registry
+            .create("Air Conditioner", cfg.clone())
+            .expect("the typed AC constructs");
+        let err = eq
+            .init(&cfg, &env)
+            .expect_err("typed malformed zone_id must fail init");
+        let message = err.to_string();
+        assert!(
+            message.contains("zone_id")
+                && message.contains(&name)
+                && message.contains(&format!("'{zone}'")),
+            "typed {label}: the error must name the key, value, and equipment, got: {message}"
+        );
+    }
+}
+
+/// Typed equipment that deserializes its config before resolving its served
+/// zone must still report the malformed zone with the instance's context.
+#[test]
+fn malformed_typed_zone_id_keeps_context_through_heating_equipment_init() {
+    let env = Dwelling::from_config(bldg0000007_config())
+        .expect("dwelling builds")
+        .latest_env()
+        .clone();
+    let mut cfg = EquipmentConfig::from_typed(
+        "Bedroom Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            zone_id: Some(1),
+            capacity_w: 1_500.0,
+            eir: 1.0,
+            ..ElectricBaseboardConfig::default()
+        },
+    )
+    .expect("the base typed config is valid");
+    let ConfigPayload::Typed { data, .. } = &mut cfg.payload else {
+        unreachable!("from_typed creates a typed payload")
+    };
+    data["zone_id"] = serde_json::json!("bad");
+
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Baseboard", cfg.clone())
+        .expect("the infallible constructor accepts the config");
+    let err = equipment
+        .init(&cfg, &env)
+        .expect_err("a malformed typed zone_id must fail init");
+    let message = err.to_string();
+    assert!(
+        message.contains("zone_id")
+            && message.contains("Bedroom Baseboard")
+            && message.contains("'\"bad\"'"),
+        "the error must name the key, received value, and equipment instance, got: {message}"
+    );
+}
+
+/// An integral JSON float is the same zone number as its integer spelling,
+/// through the concrete typed schema as well as the shared zone parser.
+#[test]
+fn integral_float_typed_zone_id_is_accepted_through_equipment_init() {
+    let env = Dwelling::from_config(bldg0000007_config())
+        .expect("dwelling builds")
+        .latest_env()
+        .clone();
+    let mut cfg = EquipmentConfig::from_typed(
+        "Bedroom Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            zone_id: Some(1),
+            capacity_w: 1_500.0,
+            eir: 1.0,
+            ..ElectricBaseboardConfig::default()
+        },
+    )
+    .expect("the base typed config is valid");
+    let ConfigPayload::Typed { data, .. } = &mut cfg.payload else {
+        unreachable!("from_typed creates a typed payload")
+    };
+    data["zone_id"] = serde_json::json!(1.0);
+
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Baseboard", cfg.clone())
+        .expect("the infallible constructor accepts the config");
+    equipment
+        .init(&cfg, &env)
+        .expect("an integral JSON float zone remains valid through typed initialization");
+}
+
+/// Real infallible constructors across HVAC, ventilation, and water heating
+/// warn when they leave a malformed zone unresolved, and init then rejects it.
+#[test]
+fn equipment_constructors_warn_on_malformed_zone_ids_before_init_rejects() {
+    let env = Dwelling::from_config(bldg0000007_config())
+        .expect("dwelling builds")
+        .latest_env()
+        .clone();
+    let registry = EquipmentRegistry::new();
+    let subscriber = WarningCapture::new("malformed zone_id");
+    let _guard = tracing::subscriber::set_default(subscriber.clone());
+    let config = |class: &str, zone: Option<hares_equipment::config::ConfigValue>| {
+        let data = zone
+            .into_iter()
+            .map(|zone| ("zone_id".to_string(), zone))
+            .collect();
+        EquipmentConfig::raw(class.to_string(), class.to_string(), data)
+    };
+    let warning_count = || subscriber.count();
+
+    for (class, zone) in [
+        ("Electric Baseboard", None),
+        (
+            "HRV",
+            Some(hares_equipment::config::ConfigValue::Float(1.0)),
+        ),
+    ] {
+        registry
+            .create(class, config(class, zone))
+            .expect("absent and valid zones construct without an error");
+    }
+    assert_eq!(
+        warning_count(),
+        0,
+        "absent and valid zones need no constructor warning"
+    );
+
+    for class in [
+        "Electric Baseboard",
+        "HRV",
+        "Electric Resistance Water Heater",
+        "Tankless Water Heater",
+    ] {
+        let cfg = config(
+            class,
+            Some(hares_equipment::config::ConfigValue::Text(
+                "bad".to_string(),
+            )),
+        );
+        let before = warning_count();
+        let mut equipment = registry
+            .create(class, cfg.clone())
+            .expect("the infallible constructor accepts a malformed zone");
+        assert_eq!(
+            warning_count(),
+            before + 1,
+            "{class}: its constructor must report the unresolved malformed zone"
+        );
+        let err = equipment
+            .init(&cfg, &env)
+            .expect_err("subsequent init must reject the malformed zone");
+        let message = err.to_string();
+        assert!(
+            message.contains("zone_id")
+                && message.contains(class)
+                && message.contains("'Text(\"bad\")'"),
+            "{class}: init must name the key, value, and equipment, got: {message}"
+        );
+    }
+
+    let class = "Tankless Water Heater";
+    let cfg = EquipmentConfig::with_payload(
+        class.to_string(),
+        class.to_string(),
+        ConfigPayload::Typed {
+            type_name: class.to_string(),
+            version: 1,
+            data: serde_json::json!({ "fuel_type": "Gas", "zone_id": "bad" }),
+        },
+    );
+    let before = warning_count();
+    let mut equipment = registry
+        .create(class, cfg.clone())
+        .expect("the tankless constructor accepts a malformed zone without panicking");
+    assert_eq!(
+        warning_count(),
+        before + 1,
+        "the tankless constructor must report the unresolved malformed zone"
+    );
+    let err = equipment
+        .init(&cfg, &env)
+        .expect_err("subsequent tankless init must reject the malformed zone");
+    let message = err.to_string();
+    assert!(
+        message.contains("zone_id") && message.contains(class) && message.contains("'\"bad\"'"),
+        "tankless init must name the key, value, and equipment, got: {message}"
+    );
+}
+
+/// Malformed raw `duct_zone_id`/`basement_zone_id` keys and malformed nested
+/// typed `duct.duct_zone_id`/`ducts.duct_zone_id` fields fail equipment `init`
+/// naming the key, received value, and equipment, while schema-valid nested
+/// typed duct zones (integer and integral float) route duct thermal losses to
+/// the configured duct zone.
+#[test]
+fn malformed_duct_and_basement_zone_ids_fail_equipment_init() {
+    let env = Dwelling::from_config(bldg0000007_config())
+        .expect("dwelling builds")
+        .latest_env()
+        .clone();
+    let registry = EquipmentRegistry::new();
+
+    for (key, name) in [
+        ("duct_zone_id", "Duct AC"),
+        ("basement_zone_id", "Basement AC"),
+    ] {
+        let cfg = EquipmentConfig::raw(
+            name.to_string(),
+            "Air Conditioner".to_string(),
+            std::collections::HashMap::from([
+                (
+                    "zone_id".to_string(),
+                    hares_equipment::config::ConfigValue::Float(1.0),
+                ),
+                (
+                    key.to_string(),
+                    hares_equipment::config::ConfigValue::Float(0.0),
+                ),
+            ]),
+        );
+        let mut eq = registry
+            .create("Air Conditioner", cfg.clone())
+            .expect("the AC constructs");
+        let err = eq
+            .init(&cfg, &env)
+            .expect_err("a malformed raw zone id key must fail init");
+        let message = err.to_string();
+        assert!(
+            message.contains(key) && message.contains(name) && message.contains("'0'"),
+            "{key}: the error must name the key, value, and equipment, got: {message}"
+        );
+    }
+
+    let typed_cases: Vec<(&str, &str, &str, serde_json::Value)> = vec![
+        (
+            "Air Conditioner",
+            CentralAirConditionerConfig::equipment_type_name(),
+            "duct",
+            serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 10000.0,
+                "eir": 0.25,
+                "setpoint": {},
+                "duct": { "dse_cool": 0.85 }
+            }),
+        ),
+        (
+            "ASHP Heater",
+            HeatPumpHeaterConfig::equipment_type_name(),
+            "duct",
+            serde_json::json!({
+                "zone_id": 1,
+                "heating_capacity_w": 10000.0,
+                "heating_eir": 0.35,
+                "backup_capacity_w": 5000.0,
+                "setpoint": {},
+                "duct": { "dse_heat": 0.85 }
+            }),
+        ),
+        (
+            "ASHP Cooler",
+            HeatPumpCoolerConfig::equipment_type_name(),
+            "duct",
+            serde_json::json!({
+                "zone_id": 1,
+                "cooling_capacity_w": 10000.0,
+                "cooling_eir": 0.28,
+                "setpoint": {},
+                "duct": { "dse_cool": 0.85 }
+            }),
+        ),
+        (
+            "Gas Furnace",
+            GasFurnaceConfig::equipment_type_name(),
+            "ducts",
+            serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 12000.0,
+                "afue": 0.85,
+                "setpoint": {},
+                "ducts": { "dse_heat": 0.85 }
+            }),
+        ),
+        (
+            "Electric Furnace",
+            ElectricFurnaceConfig::equipment_type_name(),
+            "ducts",
+            serde_json::json!({
+                "zone_id": 1,
+                "capacity_w": 12000.0,
+                "eir": 1.0,
+                "setpoint": {},
+                "ducts": { "dse_heat": 0.85 }
+            }),
+        ),
+    ];
+
+    for (class, type_name, container, base) in &typed_cases {
+        // Schema-valid nested duct_zone_id (integer and integral float) must
+        // route duct losses to zone 2, evidenced by a zone-2 thermal port.
+        for valid_zone in [serde_json::json!(2), serde_json::json!(2.0)] {
+            let mut data = base.clone();
+            data[container]["duct_zone_id"] = valid_zone.clone();
+            let cfg = EquipmentConfig::with_payload(
+                format!("Valid {class}"),
+                (*class).to_string(),
+                ConfigPayload::Typed {
+                    type_name: (*type_name).to_string(),
+                    version: 1,
+                    data,
+                },
+            );
+            let mut eq = registry
+                .create(class, cfg.clone())
+                .unwrap_or_else(|err| panic!("{class} constructs: {err}"));
+            eq.init(&cfg, &env).unwrap_or_else(|err| {
+                panic!("{class} with nested duct_zone_id={valid_zone} inits: {err}")
+            });
+            let has_zone_2_thermal_port = eq.ports().iter().any(|port| {
+                port.port_type == PortType::Thermal && port.zone == Some(hares_types::ZoneId(2))
+            });
+            assert!(
+                has_zone_2_thermal_port,
+                "{class} with nested {container}.duct_zone_id={valid_zone} must route duct \
+                 losses to zone 2; ports: {:?}",
+                eq.ports()
+            );
+        }
+
+        // Malformed or zero nested duct_zone_id must fail closed.
+        for value in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(70_000),
+            serde_json::json!("bad"),
+            serde_json::json!(true),
+            serde_json::json!([1]),
+            serde_json::json!({ "zone": 1 }),
+        ] {
+            let name = format!("Typed {class}");
+            let mut data = base.clone();
+            data[container]["duct_zone_id"] = value.clone();
+            let cfg = EquipmentConfig::with_payload(
+                name.clone(),
+                (*class).to_string(),
+                ConfigPayload::Typed {
+                    type_name: (*type_name).to_string(),
+                    version: 1,
+                    data,
+                },
+            );
+            let mut eq = registry
+                .create(class, cfg.clone())
+                .expect("typed equipment constructs");
+            let err = eq
+                .init(&cfg, &env)
+                .expect_err("a malformed nested duct_zone_id must fail init");
+            let message = err.to_string();
+            assert!(
+                message.contains("duct_zone_id")
+                    && message.contains(&name)
+                    && message.contains(&format!("'{value}'")),
+                "{class} {container}.duct_zone_id={value}: the error must name the key, value, \
+                 and equipment, got: {message}"
+            );
+        }
+    }
 }
 
 /// OS-HPXML samples covering every HPXML-reachable HVAC and water heater

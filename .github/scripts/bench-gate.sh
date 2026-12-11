@@ -370,11 +370,20 @@ cmd_build_binaries() {
         fi
     done
 
+    # On x86_64, stabilize function, loop, and branch alignment to 64-byte
+    # cache/op-cache lines symmetrically across both base and head binaries so
+    # unrelated code-size shifts do not move tight microbenchmark loops across
+    # 64-byte L1I/op-cache or 32-byte DSB/JCC-erratum boundaries.
+    local bench_rustflags="${RUSTFLAGS:-}"
+    if [ "$(uname -m)" = "x86_64" ]; then
+        bench_rustflags="${bench_rustflags:+$bench_rustflags }-C llvm-args=--align-all-functions=6 -C llvm-args=--align-loops=64 -C llvm-args=--x86-align-branch-boundary=32 -C llvm-args=--x86-align-branch=fused+jcc+jmp"
+    fi
+
     # Fast path: one parallel workspace build. cargo benches every target
     # in one invocation, so LLVM codegen and the link steps run across the
     # machine's cores instead of once per target serially.
     local manifest copied=0
-    if manifest="$(cargo bench --workspace --no-run --message-format=json --locked)"; then
+    if manifest="$(RUSTFLAGS="$bench_rustflags" cargo bench --workspace --no-run --message-format=json --locked)"; then
         if ! copied="$(copy_bench_binaries "$manifest" "$out" "${BENCH_TARGETS[@]}")"; then
             return 1
         fi
@@ -386,7 +395,7 @@ cmd_build_binaries() {
         # reported unpaired.
         local target_copied
         for target in "${BENCH_TARGETS[@]}"; do
-            if ! manifest="$(cargo bench --no-run --message-format=json --bench "$target" --locked)"; then
+            if ! manifest="$(RUSTFLAGS="$bench_rustflags" cargo bench --no-run --message-format=json --bench "$target" --locked)"; then
                 echo "::warning::bench target '$target' does not build here: its benchmarks are unpaired" >&2
                 continue
             fi
