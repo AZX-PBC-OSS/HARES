@@ -9,8 +9,8 @@ use hares_types::{
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentHealthCounts, EquipmentId, ExecutionStage, FluidDomainPayload, FluidNodeId, FluidType,
     FuelPower, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, ThermalCategory,
-    Warning,
+    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,10 +23,11 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     helpers::{
-        apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
-        apply_simple_mode_override_in_control, lookup_zone, loop_id_from_config, outage_forces_off,
-        register_ebm_telemetry_keys, require_loop_id, served_zone_ports, step_equivalent_battery,
-        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
+        HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
+        apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control, lookup_zone,
+        loop_id_from_config, outage_forces_off, register_ebm_telemetry_keys, require_loop_id,
+        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
+        update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -140,6 +141,7 @@ pub struct ElectricBoiler {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    telemetry_caches: BoilerTelemetryCaches,
 }
 
 pub struct GasBoiler {
@@ -189,6 +191,7 @@ pub struct GasBoiler {
     /// evaluates the row's real polynomial at the bus voltage through the
     /// recorded deep-sag form; Q comes from ZipLoad::reactive_var.
     zip: hares_physics::zip::ResolvedZip,
+    telemetry_caches: BoilerTelemetryCaches,
 }
 
 /// Version 3: the fluid domain's first-publish marker is persisted (the
@@ -222,6 +225,30 @@ struct BoilerState {
     /// The fluid domain has published a payload this run (bounds the
     /// absent-payload escape across a checkpoint resume).
     fluid_payload_seen: bool,
+}
+
+/// Slot caches for the boiler hot-loop telemetry writes and the shared HVAC
+/// helper channels, so a steady-state step resolves each dense slot without
+/// hashing its key. A schema change (re-init or restore) refreshes a cache in
+/// place. Electric and gas boilers share the struct: each instance owns its
+/// own caches.
+#[derive(Debug, Default)]
+struct BoilerTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    pump_power_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    thermal_output_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    jacket_loss_w: TelemetrySlotCache,
+    eir: TelemetrySlotCache,
+    runtime_fraction: TelemetrySlotCache,
+    part_load_ratio: TelemetrySlotCache,
+    boiler_cp_used_j_kg_k: TelemetrySlotCache,
+    supply_temp_c: TelemetrySlotCache,
+    return_temp_c: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
+    heating_setpoint_c: TelemetrySlotCache,
+    helpers: HvacHelperTelemetryCaches,
 }
 
 impl ElectricBoiler {
@@ -279,6 +306,7 @@ impl ElectricBoiler {
             ),
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
             last_nominal_draw_w: None,
+            telemetry_caches: BoilerTelemetryCaches::default(),
         }
     }
 }
@@ -547,30 +575,73 @@ impl Equipment for ElectricBoiler {
             self.run_time_s += dt.as_secs_f64();
         }
 
-        self.telemetry.set(tk::ELECTRIC_KW, electric_w);
-        self.telemetry.set(tk::PUMP_POWER_KW, pump_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pump_power_kw,
+            tk::PUMP_POWER_KW,
+            pump_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
         // The runtime fraction and the part-load ratio coincide for a
         // resistance element (EnergyPlus HeatingCoils.cc:1873: `ElecUseLoad
         // *= PartLoadRatio`).
-        self.telemetry.set(tk::RUNTIME_FRACTION, duty);
-        self.telemetry.set(tk::PART_LOAD_RATIO, duty);
-        self.telemetry.set(tk::BOILER_CP_USED_J_KG_K, cp_used);
-        self.telemetry.set(tk::SUPPLY_TEMP_C, supply_temp_c);
-        self.telemetry.set(tk::RETURN_TEMP_C, return_temp_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            duty,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            duty,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.boiler_cp_used_j_kg_k,
+            tk::BOILER_CP_USED_J_KG_K,
+            cp_used,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_temp_c,
+            tk::SUPPLY_TEMP_C,
+            supply_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.return_temp_c,
+            tk::RETURN_TEMP_C,
+            return_temp_c,
+        );
         let has_nonzero_flow = electric_w > 0.0 || thermal_output_w != 0.0;
         self.operating_mode = self
             .operating_mode
             .resolve_idle(has_nonzero_flow, Some(thermal_output_w));
-        self.telemetry
-            .set(tk::OPERATING_MODE, self.operating_mode.as_code());
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.operating_mode.as_code(),
+        );
         let sp = self.hvac.effective_setpoints();
         // Heating-only equipment: setpoint_c is always the heating setpoint (per
         // validate_core_contract requirement that HAS_SETPOINT => setpoint_c is Some).
         let active_setpoint_c = sp.heating_c;
-        write_ebm_telemetry(ebm_window, thermal_output_w, &mut self.telemetry)?;
+        write_ebm_telemetry(
+            ebm_window,
+            thermal_output_w,
+            &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
+        )?;
         // The base commits only after the step's fallible work: a failed
         // step leaves the checkpointed state unchanged.
         self.last_nominal_draw_w = last_nominal_draw_w;
@@ -591,8 +662,11 @@ impl Equipment for ElectricBoiler {
             },
             performance: CorePerformance::default(),
         };
-        self.telemetry
-            .set(tk::HEATING_SETPOINT_C, active_setpoint_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            active_setpoint_c,
+        );
 
         Ok(())
     }
@@ -841,6 +915,7 @@ impl GasBoiler {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            telemetry_caches: BoilerTelemetryCaches::default(),
         }
     }
 
@@ -1137,32 +1212,80 @@ impl Equipment for GasBoiler {
             self.run_time_s += dt.as_secs_f64();
         }
 
-        self.telemetry.set(tk::ELECTRIC_KW, electric_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.jacket_loss_w,
+            tk::JACKET_LOSS_W,
+            jacket_loss_w,
+        );
         self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_input_w);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
-        self.telemetry.set(tk::JACKET_LOSS_W, jacket_loss_w);
-        self.telemetry.set(tk::EIR, eir);
+            .set_existing_cached(&mut self.telemetry_caches.eir, tk::EIR, eir);
         // The runtime fraction and the part-load ratio coincide for a fuel
         // boiler: it delivers `plr` of rated for the whole step and burns for
         // that fraction (EnergyPlus HeatingCoils.cc:1873).
-        self.telemetry.set(tk::RUNTIME_FRACTION, plr);
-        self.telemetry.set(tk::PART_LOAD_RATIO, plr);
-        self.telemetry.set(tk::BOILER_CP_USED_J_KG_K, cp_used);
-        self.telemetry.set(tk::SUPPLY_TEMP_C, supply_temp_c);
-        self.telemetry.set(tk::RETURN_TEMP_C, return_temp_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            plr,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            plr,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.boiler_cp_used_j_kg_k,
+            tk::BOILER_CP_USED_J_KG_K,
+            cp_used,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_temp_c,
+            tk::SUPPLY_TEMP_C,
+            supply_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.return_temp_c,
+            tk::RETURN_TEMP_C,
+            return_temp_c,
+        );
         let has_nonzero_flow = electric_w > 0.0 || fuel_input_w > 0.0 || thermal_output_w != 0.0;
         self.operating_mode = self
             .operating_mode
             .resolve_idle(has_nonzero_flow, Some(thermal_output_w));
-        self.telemetry
-            .set(tk::OPERATING_MODE, self.operating_mode.as_code());
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.operating_mode.as_code(),
+        );
         let sp = self.hvac.effective_setpoints();
         // Heating-only equipment: setpoint_c is always the heating setpoint (per
         // validate_core_contract requirement that HAS_SETPOINT => setpoint_c is Some).
         let active_setpoint_c = sp.heating_c;
-        write_ebm_telemetry(ebm_window, thermal_output_w, &mut self.telemetry)?;
+        write_ebm_telemetry(
+            ebm_window,
+            thermal_output_w,
+            &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
+        )?;
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_w.max(0.0))),
@@ -1183,8 +1306,11 @@ impl Equipment for GasBoiler {
             },
             performance: CorePerformance::default(),
         };
-        self.telemetry
-            .set(tk::HEATING_SETPOINT_C, active_setpoint_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            active_setpoint_c,
+        );
 
         Ok(())
     }

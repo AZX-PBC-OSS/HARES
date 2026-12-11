@@ -11,7 +11,7 @@ use hares_types::{
     CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts,
     EquipmentId, ExecutionStage, FuelType, HaresError, IdealCapacityMode, OperatingMode,
     PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField,
-    ThermalCategory, ThermostatBandClass, Warning, ZoneId,
+    TelemetrySlotCache, ThermalCategory, ThermostatBandClass, Warning, ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +140,33 @@ pub struct IdealHvac {
     /// is exactly 1 at every voltage). Wired uniformly with the rest of the
     /// fleet so the cross-equipment consistency check stays uniform.
     zip: hares_physics::zip::ResolvedZip,
+    telemetry_caches: IdealHvacTelemetryCaches,
+}
+
+/// Slot caches for [`IdealHvac`]'s hot-loop telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct IdealHvacTelemetryCaches {
+    thermal_output_w: TelemetrySlotCache,
+    coil_sensible_cooling_w: TelemetrySlotCache,
+    fan_heat_w: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
+    ideal_capacity_w: TelemetrySlotCache,
+    ideal_capacity_degraded: TelemetrySlotCache,
+    current_target_c: TelemetrySlotCache,
+    fan_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    heating_setpoint_c: TelemetrySlotCache,
+    cooling_setpoint_c: TelemetrySlotCache,
+    schedule_heating_setpoint_c: TelemetrySlotCache,
+    schedule_cooling_setpoint_c: TelemetrySlotCache,
+    runtime_heating_setpoint_c: TelemetrySlotCache,
+    runtime_cooling_setpoint_c: TelemetrySlotCache,
+    hvac_heating_capacity_w: TelemetrySlotCache,
+    hvac_cooling_capacity_w: TelemetrySlotCache,
+    cap_ratio: TelemetrySlotCache,
+    eir_ratio: TelemetrySlotCache,
 }
 
 /// Serializable snapshot of [`IdealHvac`] mutable fields.
@@ -218,6 +245,7 @@ impl IdealHvac {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            telemetry_caches: IdealHvacTelemetryCaches::default(),
         }
     }
 
@@ -919,23 +947,45 @@ impl Equipment for IdealHvac {
             _ => OperatingMode::Standby,
         };
 
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, capacity_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            capacity_w,
+        );
         // COIL_SENSIBLE_COOLING_W is a positive magnitude (same convention as
         // AirConditioner) so cross-equipment diagnostics can sum without sign
         // correction. THERMAL_OUTPUT_W carries the signed value for callers that
         // need sign-aware net output.
         if capacity_w < 0.0 {
-            self.telemetry
-                .set(tk::COIL_SENSIBLE_COOLING_W, (capacity_w * self.shr).abs());
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.coil_sensible_cooling_w,
+                tk::COIL_SENSIBLE_COOLING_W,
+                (capacity_w * self.shr).abs(),
+            );
         } else {
-            self.telemetry.set(tk::COIL_SENSIBLE_COOLING_W, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.coil_sensible_cooling_w,
+                tk::COIL_SENSIBLE_COOLING_W,
+                0.0,
+            );
         }
-        self.telemetry.set(tk::FAN_HEAT_W, fan_power_w);
-        self.telemetry
-            .set(tk::OPERATING_MODE, operating_mode.as_code());
-        self.telemetry
-            .set(tk::IDEAL_CAPACITY_W, self.ideal_capacity_w);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_heat_w,
+            tk::FAN_HEAT_W,
+            fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            operating_mode.as_code(),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ideal_capacity_w,
+            tk::IDEAL_CAPACITY_W,
+            self.ideal_capacity_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ideal_capacity_degraded,
             tk::IDEAL_CAPACITY_DEGRADED,
             if self.ideal_capacity_degraded {
                 1.0
@@ -943,34 +993,75 @@ impl Equipment for IdealHvac {
                 0.0
             },
         );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.current_target_c,
+            tk::CURRENT_TARGET_C,
+            self.current_target_c,
+        );
         self.telemetry
-            .set(tk::CURRENT_TARGET_C, self.current_target_c);
-        self.telemetry.set(tk::FAN_KW, fan_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
+            .set_existing_cached(&mut self.telemetry_caches.fan_kw, tk::FAN_KW, fan_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
         let sp = self.thermostat_fsm.effective_setpoints();
-        self.telemetry.set(tk::HEATING_SETPOINT_C, sp.heating_c);
-        self.telemetry.set(tk::COOLING_SETPOINT_C, sp.cooling_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            sp.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cooling_setpoint_c,
+            tk::COOLING_SETPOINT_C,
+            sp.cooling_c,
+        );
         let schedule_stage = self
             .thermostat_fsm
             .static_setpoints
             .with_schedule_override(self.thermostat_fsm.schedule_setpoints);
-        self.telemetry
-            .set(tk::SCHEDULE_HEATING_SETPOINT_C, schedule_stage.heating_c);
-        self.telemetry
-            .set(tk::SCHEDULE_COOLING_SETPOINT_C, schedule_stage.cooling_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_heating_setpoint_c,
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            schedule_stage.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_cooling_setpoint_c,
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            schedule_stage.cooling_c,
+        );
         if let Some(ref rt) = self.thermostat_fsm.runtime_setpoints {
-            self.telemetry
-                .set(tk::RUNTIME_HEATING_SETPOINT_C, rt.heating_c.unwrap_or(0.0));
-            self.telemetry
-                .set(tk::RUNTIME_COOLING_SETPOINT_C, rt.cooling_c.unwrap_or(0.0));
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_heating_setpoint_c,
+                tk::RUNTIME_HEATING_SETPOINT_C,
+                rt.heating_c.unwrap_or(0.0),
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_cooling_setpoint_c,
+                tk::RUNTIME_COOLING_SETPOINT_C,
+                rt.cooling_c.unwrap_or(0.0),
+            );
         }
-        self.telemetry
-            .set(tk::HVAC_HEATING_CAPACITY_W, self.rated_capacity_w);
-        self.telemetry
-            .set(tk::HVAC_COOLING_CAPACITY_W, self.cooling_capacity_w);
-        self.telemetry.set(tk::CAP_RATIO, cap_ratio);
-        self.telemetry.set(tk::EIR_RATIO, eir_ratio);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.hvac_heating_capacity_w,
+            tk::HVAC_HEATING_CAPACITY_W,
+            self.rated_capacity_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.hvac_cooling_capacity_w,
+            tk::HVAC_COOLING_CAPACITY_W,
+            self.cooling_capacity_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cap_ratio,
+            tk::CAP_RATIO,
+            cap_ratio,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.eir_ratio,
+            tk::EIR_RATIO,
+            eir_ratio,
+        );
         // Ideal HVAC tracks a single active target temperature; always populate
         // setpoint_c from current_target_c (HAS_SETPOINT requires Some per contract).
         let active_setpoint_c = self.current_target_c;

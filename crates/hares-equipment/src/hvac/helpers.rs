@@ -10,7 +10,7 @@
 use hares_types::normalize_ascii;
 use hares_types::{
     ControlSignal, EnvironmentState, FuelType, HaresError, LoopId, OperatingMode, PortDeclaration,
-    Telemetry, ZoneId,
+    Telemetry, TelemetrySlotCache, ZoneId,
 };
 
 use crate::{ConfigPayload, EquipmentConfig};
@@ -604,6 +604,21 @@ fn parse_ashrae152_zone_type(s: &str) -> Option<hares_physics::ashrae152::Ashrae
 
 // ── Equivalent Battery Model telemetry helpers ───────────────────────────
 
+/// Slot caches for the shared HVAC helper writers' telemetry channels, so a
+/// steady-state step writes each dense slot without hashing its key. A schema
+/// change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+pub(crate) struct HvacHelperTelemetryCaches {
+    ebm_efficiency: TelemetrySlotCache,
+    ebm_baseline_power_kw: TelemetrySlotCache,
+    ebm_energy_kwh: TelemetrySlotCache,
+    ebm_min_energy_kwh: TelemetrySlotCache,
+    ebm_max_energy_kwh: TelemetrySlotCache,
+    ebm_max_power_kw: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    high_side_curve_clamped_speed_frac: TelemetrySlotCache,
+}
+
 /// Register EBM telemetry keys on an equipment's telemetry map.
 ///
 /// Call once during equipment init. Pre-registers all six EBM keys with 0.0
@@ -624,11 +639,12 @@ pub fn register_ebm_telemetry_keys(telemetry: &mut Telemetry) {
 /// last. The clamp is a configuration smell (the bracket has no high side) and
 /// is never silent. `direction` names the load direction in the warning.
 ///
-/// `telemetry` is read only under the `observe` feature, so a build without it
-/// carries the parameter unused.
+/// `telemetry` and `caches` are read only under the `observe` feature, so a
+/// build without it carries the parameters unused.
 #[cfg_attr(not(feature = "observe"), allow(unused_variables))]
 pub fn publish_high_side_curve_clamp(
     telemetry: &mut Telemetry,
+    caches: &mut HvacHelperTelemetryCaches,
     direction: &str,
     high_side_clamped: bool,
     speed_index: usize,
@@ -647,7 +663,8 @@ pub fn publish_high_side_curve_clamp(
     );
     #[cfg(feature = "observe")]
     {
-        telemetry.set(
+        telemetry.set_existing_cached(
+            &mut caches.high_side_curve_clamped_speed_frac,
             hares_types::telemetry_keys::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
             speed_frac,
         );
@@ -698,6 +715,7 @@ pub(crate) fn write_ebm_telemetry(
     window: Option<EquivalentBatteryWindow>,
     capacity_ideal_w: f64,
     telemetry: &mut Telemetry,
+    caches: &mut HvacHelperTelemetryCaches,
 ) -> crate::Result<()> {
     use hares_types::telemetry_keys as tk;
 
@@ -705,12 +723,36 @@ pub(crate) fn write_ebm_telemetry(
         return Ok(());
     };
     let ebm = window.with_load(capacity_ideal_w)?;
-    telemetry.set(tk::EBM_EFFICIENCY, ebm.efficiency);
-    telemetry.set(tk::EBM_BASELINE_POWER_KW, ebm.baseline_power_w);
-    telemetry.set(tk::EBM_ENERGY_KWH, ebm.energy_j.unwrap_or(0.0));
-    telemetry.set(tk::EBM_MIN_ENERGY_KWH, ebm.min_energy_j);
-    telemetry.set(tk::EBM_MAX_ENERGY_KWH, ebm.max_energy_j.unwrap_or(0.0));
-    telemetry.set(tk::EBM_MAX_POWER_KW, ebm.max_power_w.unwrap_or(0.0));
+    telemetry.set_existing_cached(
+        &mut caches.ebm_efficiency,
+        tk::EBM_EFFICIENCY,
+        ebm.efficiency,
+    );
+    telemetry.set_existing_cached(
+        &mut caches.ebm_baseline_power_kw,
+        tk::EBM_BASELINE_POWER_KW,
+        ebm.baseline_power_w,
+    );
+    telemetry.set_existing_cached(
+        &mut caches.ebm_energy_kwh,
+        tk::EBM_ENERGY_KWH,
+        ebm.energy_j.unwrap_or(0.0),
+    );
+    telemetry.set_existing_cached(
+        &mut caches.ebm_min_energy_kwh,
+        tk::EBM_MIN_ENERGY_KWH,
+        ebm.min_energy_j,
+    );
+    telemetry.set_existing_cached(
+        &mut caches.ebm_max_energy_kwh,
+        tk::EBM_MAX_ENERGY_KWH,
+        ebm.max_energy_j.unwrap_or(0.0),
+    );
+    telemetry.set_existing_cached(
+        &mut caches.ebm_max_power_kw,
+        tk::EBM_MAX_POWER_KW,
+        ebm.max_power_w.unwrap_or(0.0),
+    );
     Ok(())
 }
 
@@ -726,9 +768,9 @@ mod tests {
     use crate::config::{ConfigPayload, ConfigValue};
 
     use super::{
-        DuctDseContext, apply_simple_mode_override_and_dr, cycling_load_fraction,
-        loop_id_from_config, netted_cycling_duty, parse_fuel_type, parse_zone_id_key,
-        register_ebm_telemetry_keys, resolve_duct_dse, step_equivalent_battery,
+        DuctDseContext, HvacHelperTelemetryCaches, apply_simple_mode_override_and_dr,
+        cycling_load_fraction, loop_id_from_config, netted_cycling_duty, parse_fuel_type,
+        parse_zone_id_key, register_ebm_telemetry_keys, resolve_duct_dse, step_equivalent_battery,
         write_ebm_telemetry, zone_id_from_config,
     };
     use hares_types::{ControlSignal, OperatingMode};
@@ -1092,7 +1134,13 @@ mod tests {
 
         let env = crate::hvac::thermostat::tests::env_with_zone_temp(18.0);
         let window = step_equivalent_battery(&hvac, &env).unwrap();
-        write_ebm_telemetry(window, 3000.0, &mut telemetry).unwrap();
+        write_ebm_telemetry(
+            window,
+            3000.0,
+            &mut telemetry,
+            &mut HvacHelperTelemetryCaches::default(),
+        )
+        .unwrap();
 
         let efficiency = telemetry.get(tk::EBM_EFFICIENCY).unwrap();
         let baseline = telemetry.get(tk::EBM_BASELINE_POWER_KW).unwrap();
@@ -1124,7 +1172,13 @@ mod tests {
         let env = crate::hvac::thermostat::tests::env_with_zone_temp(20.0);
         let window = step_equivalent_battery(&hvac, &env).unwrap();
         assert!(window.is_none());
-        write_ebm_telemetry(window, 5000.0, &mut telemetry).unwrap();
+        write_ebm_telemetry(
+            window,
+            5000.0,
+            &mut telemetry,
+            &mut HvacHelperTelemetryCaches::default(),
+        )
+        .unwrap();
 
         let baseline = telemetry.get(tk::EBM_BASELINE_POWER_KW).unwrap();
         assert_eq!(
