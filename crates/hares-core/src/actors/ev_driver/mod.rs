@@ -69,7 +69,7 @@ use rand::RngExt;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
-use crate::{Actor, ActorTarget};
+use crate::{Actor, ActorEquipment, ActorTarget};
 
 use self::composer::{ChargingComposer, ComposerCarriedState};
 use self::departure::DepartureDeadline;
@@ -458,10 +458,11 @@ pub struct EvDriverActor {
     away_charge_fraction: f64,
     away_charge_power_w: f64,
     /// The target EV's nameplate pack-preconditioning capability, attached
-    /// from its `ActorSeed::Ev` on assembly (and rebuilt on tariff
-    /// rebuilds). Immutable nameplate data, never checkpointed: a restore
-    /// keeps the actor built for the live equipment. `None` leaves the
-    /// cold-charge estimate on its instantaneous bound.
+    /// from its `ActorSeed::Ev` on assembly and refreshed via
+    /// `Actor::resolve_equipment` on roster or charging-curve LUT changes.
+    /// Immutable nameplate data, never checkpointed: a restore keeps the
+    /// actor built for the live equipment. `None` (including LUT-equipped
+    /// EVs) leaves the cold-charge estimate on its instantaneous bound.
     pack_preconditioning: Option<PackPreconditioning>,
 
     // Composer for per-step charging decisions
@@ -1479,12 +1480,14 @@ impl EvDriverActor {
                 Some("needed_charge_hours estimate is not a valid number".to_string());
             return;
         };
-        // +∞ (charging physically impossible right now — observed derate 0,
-        // preconditioning in progress) cannot cross the telemetry channel's
-        // finiteness contract; publish the ambient-curve fallback for the
-        // same gap, the same encoding `Composer::refresh_needed_charge_hours`
-        // uses. The override's own decision logic compares the true estimate
-        // directly and treats ∞ as maximum urgency.
+        // `+inf` from the instantaneous fallback (unmet preconditioning
+        // precondition, heaterless or LUT-equipped pack, unplugged, or
+        // de-energized bus at zero observed derate) cannot cross the
+        // telemetry channel's finiteness contract; publish the ambient-curve
+        // fallback for the same gap, the same encoding
+        // `Composer::refresh_needed_charge_hours` uses. The override's own
+        // decision logic compares the true estimate directly and treats
+        // `+inf` as maximum urgency.
         let hours = if hours.is_finite() {
             hours
         } else {
@@ -1651,6 +1654,14 @@ impl Actor for EvDriverActor {
                 None
             }
         };
+    }
+
+    fn resolve_equipment(&mut self, equipment: &[ActorEquipment<'_>]) {
+        let target_name = self.target_name();
+        self.pack_preconditioning = equipment
+            .iter()
+            .find(|eq| eq.descriptor.name == target_name)
+            .and_then(|eq| eq.pack_preconditioning);
     }
 
     fn decide(&mut self, env: &EnvironmentState, out: &mut Vec<DispatchRequest>) {

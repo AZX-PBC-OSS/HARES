@@ -2258,23 +2258,31 @@ impl Equipment for Ev {
             capacity_j: self.battery_capacity_j_rated,
             max_charge_w: self.home_evse_rating_w(),
             fuel_economy_j_per_m: self.fuel_economy_j_per_m,
-            pack_preconditioning: Some(crate::PackPreconditioning {
-                heater_power_w: self.heater_power_w,
-                pack_thermal_mass_j_per_k: self.thermal_mass_j_per_k,
-                pack_ua_w_per_k: self.ua_w_per_k,
-                heater_threshold_c: self.heater_threshold_c,
-                // The derate the pack reaches once warmed to the heater
-                // threshold: the hold-temperature charge capability the
-                // driver's preconditioning estimate holds at. Zero when
-                // the threshold sits at or below the plating cutoff, so
-                // the estimate correctly falls back instead of promising
-                // a charge the pack could never accept.
-                charge_derate_at_threshold: crate::linear_temp_derate(
-                    self.heater_threshold_c,
-                    self.min_charge_temp_c,
-                    self.full_power_temp_c,
-                ),
-                charging_efficiency: self.charging_efficiency,
+            // A charging-curve LUT bypasses the linear BMS temperature ramp
+            // in `compute_charging_power_w`, so `charge_derate_at_threshold`
+            // from that ramp does not describe the LUT's hold-temperature
+            // acceptance rate. Omit the linear-ramp preconditioning shortcut
+            // when a LUT is active so the driver stays on the conservative
+            // instantaneous fallback instead of under-predicting charge time.
+            pack_preconditioning: self.charging_curve_lut.is_none().then(|| {
+                crate::PackPreconditioning {
+                    heater_power_w: self.heater_power_w,
+                    pack_thermal_mass_j_per_k: self.thermal_mass_j_per_k,
+                    pack_ua_w_per_k: self.ua_w_per_k,
+                    heater_threshold_c: self.heater_threshold_c,
+                    // The derate the pack reaches once warmed to the heater
+                    // threshold: the hold-temperature charge capability the
+                    // driver's preconditioning estimate holds at. Zero when
+                    // the threshold sits at or below the plating cutoff, so
+                    // the estimate correctly falls back instead of promising
+                    // a charge the pack could never accept.
+                    charge_derate_at_threshold: crate::linear_temp_derate(
+                        self.heater_threshold_c,
+                        self.min_charge_temp_c,
+                        self.full_power_temp_c,
+                    ),
+                    charging_efficiency: self.charging_efficiency,
+                }
             }),
         })
     }

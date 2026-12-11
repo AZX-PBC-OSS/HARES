@@ -20,17 +20,20 @@ pub struct DecisionContext<'a> {
     /// (`CHARGE_DERATE` telemetry, [0..1]) when the equipment is
     /// observable; `None` when no equipment telemetry is live (the
     /// ambient-curve fallback applies). This is the equipment's physical
-    /// state, not a driver belief: `0.0` means charging is impossible
-    /// right now (pack at/below the plating cutoff, preconditioning in
-    /// progress), which the needed-hours estimate must read as infinite —
-    /// never as "slower": an estimate keyed only on an ambient
-    /// driving-range curve caps at ~2× while the equipment correctly zeroes
-    /// charge power below the cutoff, so the estimate would climb nightly
-    /// while nothing charged.
+    /// state, not a driver belief: `0.0` means the pack cannot accept
+    /// charge right now (at or below the plating cutoff). On a connected,
+    /// energized home session with a usable `pack_preconditioning`
+    /// capability, `needed_charge_hours_to_target` bounds the session by
+    /// the finite supply-aware preheat plus hold-charge time. On the
+    /// instantaneous fallback (unmet precondition, heaterless or
+    /// LUT-equipped pack, unplugged, or de-energized bus), `0.0` returns
+    /// `+inf` rather than falling back to the ambient driving-range curve.
     pub observed_charge_derate: Option<f64>,
     /// The target EV's nameplate pack-preconditioning capability when the
-    /// equipment publishes one. `None` leaves the estimate on its
-    /// instantaneous bound (the `1/derate` behavior for a derated pack).
+    /// equipment publishes one (omitted for LUT-equipped EVs whose charging
+    /// curve bypasses the linear temperature ramp). `None` leaves the
+    /// estimate on its instantaneous bound (the `1/derate` behavior for a
+    /// derated pack, and `+inf` at zero derate).
     pub pack_preconditioning: Option<PackPreconditioning>,
     /// The target EV's observed pack temperature (`BATTERY_TEMP_C`
     /// telemetry), `None` when the equipment telemetry is not live. The

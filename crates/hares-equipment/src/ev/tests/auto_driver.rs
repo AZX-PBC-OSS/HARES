@@ -1753,3 +1753,54 @@ fn actor_seed_threshold_below_the_cutoff_yields_a_zero_threshold_derate() {
         other => panic!("expected a pack-preconditioning capability, got {other:?}"),
     }
 }
+
+/// When a charging-curve LUT is attached, `compute_charging_power_w` bypasses
+/// the linear BMS temperature ramp, so `actor_seed()` must omit the
+/// linear-ramp `PackPreconditioning` shortcut. Clearing the LUT restores it.
+#[test]
+fn actor_seed_omits_pack_preconditioning_when_charging_curve_lut_is_active() {
+    let config = ev_config(base_raw());
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+
+    assert!(
+        matches!(
+            ev.actor_seed(),
+            Some(crate::ActorSeed::Ev {
+                pack_preconditioning: Some(_),
+                ..
+            })
+        ),
+        "precondition: an EV without a LUT publishes PackPreconditioning"
+    );
+
+    let lut = crate::ndinterp::RegularGridInterpolator::new(
+        vec![vec![0.0, 1.0], vec![-20.0, 25.0], vec![0.5], vec![1.0]],
+        vec![0.1f32, 0.1, 0.1, 0.1],
+        crate::ndinterp::ExtrapolationStrategy::Clamp,
+    )
+    .unwrap();
+    ev.set_charging_curve_lut(Some(lut)).unwrap();
+    assert!(
+        matches!(
+            ev.actor_seed(),
+            Some(crate::ActorSeed::Ev {
+                pack_preconditioning: None,
+                ..
+            })
+        ),
+        "a LUT-equipped EV must omit linear-ramp PackPreconditioning"
+    );
+
+    ev.set_charging_curve_lut(None).unwrap();
+    assert!(
+        matches!(
+            ev.actor_seed(),
+            Some(crate::ActorSeed::Ev {
+                pack_preconditioning: Some(_),
+                ..
+            })
+        ),
+        "clearing the LUT must restore PackPreconditioning"
+    );
+}

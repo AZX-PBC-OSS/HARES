@@ -598,6 +598,13 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
         .map(|eq| crate::ActorEquipment {
             descriptor: eq.descriptor(),
             thermostat_axes: eq.thermostat_axes(),
+            pack_preconditioning: match eq.actor_seed() {
+                Some(hares_equipment::ActorSeed::Ev {
+                    pack_preconditioning,
+                    ..
+                }) => pack_preconditioning,
+                _ => None,
+            },
         })
         .collect()
 }
@@ -3897,6 +3904,17 @@ impl Dwelling {
         &self.resolved
     }
 
+    /// Re-resolve actor equipment metadata after an in-place equipment
+    /// capability change (such as attaching or clearing a charging-curve LUT).
+    fn refresh_actor_equipment(&mut self) {
+        let equipment_refs: Vec<&dyn Equipment> =
+            self.equipment.iter().map(AsRef::as_ref).collect();
+        let equipment = actor_equipment(&equipment_refs);
+        for actor in &mut self.actors {
+            actor.resolve_equipment(&equipment);
+        }
+    }
+
     /// Set a LUT on a battery equipment by name.
     ///
     /// For `BatteryLutType::ChargingCurve`, pass a pre-built `RegularGridInterpolator`.
@@ -3908,37 +3926,43 @@ impl Dwelling {
         lut_type: BatteryLutType,
         lut: BatteryLutData,
     ) -> Result<()> {
-        let eq = self
-            .equipment
-            .iter_mut()
-            .find(|e| e.descriptor().name == name)
-            .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
+        let is_charging_curve = matches!(lut_type, BatteryLutType::ChargingCurve);
+        let result = {
+            let eq = self
+                .equipment
+                .iter_mut()
+                .find(|e| e.descriptor().name == name)
+                .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
 
-        let result = match (lut_type, lut) {
-            (BatteryLutType::ChargingCurve, BatteryLutData::ChargingCurve(interp)) => {
-                eq.unmark_initialized();
-                let result = eq.set_charging_curve_lut(Some(*interp));
-                eq.mark_initialized();
-                result
+            match (lut_type, lut) {
+                (BatteryLutType::ChargingCurve, BatteryLutData::ChargingCurve(interp)) => {
+                    eq.unmark_initialized();
+                    let result = eq.set_charging_curve_lut(Some(*interp));
+                    eq.mark_initialized();
+                    result
+                }
+                (BatteryLutType::Ocv, BatteryLutData::Ocv(table)) => {
+                    eq.unmark_initialized();
+                    let result = eq.set_ocv_table(table);
+                    eq.mark_initialized();
+                    result
+                }
+                (BatteryLutType::UNeg, BatteryLutData::UNeg(table)) => {
+                    eq.unmark_initialized();
+                    let result = eq.set_u_neg_table(table);
+                    eq.mark_initialized();
+                    result
+                }
+                _ => Err(HaresError::Equipment(format!(
+                    "mismatched lut_type and data for equipment '{}'",
+                    name
+                ))),
             }
-            (BatteryLutType::Ocv, BatteryLutData::Ocv(table)) => {
-                eq.unmark_initialized();
-                let result = eq.set_ocv_table(table);
-                eq.mark_initialized();
-                result
-            }
-            (BatteryLutType::UNeg, BatteryLutData::UNeg(table)) => {
-                eq.unmark_initialized();
-                let result = eq.set_u_neg_table(table);
-                eq.mark_initialized();
-                result
-            }
-            _ => Err(HaresError::Equipment(format!(
-                "mismatched lut_type and data for equipment '{}'",
-                name
-            ))),
         };
         if result.is_ok() {
+            if is_charging_curve {
+                self.refresh_actor_equipment();
+            }
             self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         }
         result
@@ -3946,23 +3970,29 @@ impl Dwelling {
 
     /// Clear / reset a LUT on a battery equipment by name.
     pub fn clear_battery_lut(&mut self, name: &str, lut_type: BatteryLutType) -> Result<()> {
-        let eq = self
-            .equipment
-            .iter_mut()
-            .find(|e| e.descriptor().name == name)
-            .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
+        let is_charging_curve = matches!(lut_type, BatteryLutType::ChargingCurve);
+        let result = {
+            let eq = self
+                .equipment
+                .iter_mut()
+                .find(|e| e.descriptor().name == name)
+                .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
 
-        let result = match lut_type {
-            BatteryLutType::ChargingCurve => {
-                eq.unmark_initialized();
-                let result = eq.set_charging_curve_lut(None);
-                eq.mark_initialized();
-                result
+            match lut_type {
+                BatteryLutType::ChargingCurve => {
+                    eq.unmark_initialized();
+                    let result = eq.set_charging_curve_lut(None);
+                    eq.mark_initialized();
+                    result
+                }
+                BatteryLutType::Ocv => eq.reset_ocv_table(),
+                BatteryLutType::UNeg => eq.reset_u_neg_table(),
             }
-            BatteryLutType::Ocv => eq.reset_ocv_table(),
-            BatteryLutType::UNeg => eq.reset_u_neg_table(),
         };
         if result.is_ok() {
+            if is_charging_curve {
+                self.refresh_actor_equipment();
+            }
             self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         }
         result
@@ -3974,16 +4004,20 @@ impl Dwelling {
         name: &str,
         lut: RegularGridInterpolator,
     ) -> Result<()> {
-        let eq = self
-            .equipment
-            .iter_mut()
-            .find(|e| e.descriptor().name == name)
-            .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
+        let result = {
+            let eq = self
+                .equipment
+                .iter_mut()
+                .find(|e| e.descriptor().name == name)
+                .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
 
-        eq.unmark_initialized();
-        let result = eq.set_charging_curve_lut(Some(lut));
-        eq.mark_initialized();
+            eq.unmark_initialized();
+            let result = eq.set_charging_curve_lut(Some(lut));
+            eq.mark_initialized();
+            result
+        };
         if result.is_ok() {
+            self.refresh_actor_equipment();
             self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         }
         result
@@ -3991,16 +4025,20 @@ impl Dwelling {
 
     /// Clear the charging curve LUT on an EV equipment by name.
     pub fn clear_ev_charging_curve_lut(&mut self, name: &str) -> Result<()> {
-        let eq = self
-            .equipment
-            .iter_mut()
-            .find(|e| e.descriptor().name == name)
-            .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
+        let result = {
+            let eq = self
+                .equipment
+                .iter_mut()
+                .find(|e| e.descriptor().name == name)
+                .ok_or_else(|| HaresError::Equipment(format!("equipment '{}' not found", name)))?;
 
-        eq.unmark_initialized();
-        let result = eq.set_charging_curve_lut(None);
-        eq.mark_initialized();
+            eq.unmark_initialized();
+            let result = eq.set_charging_curve_lut(None);
+            eq.mark_initialized();
+            result
+        };
         if result.is_ok() {
+            self.refresh_actor_equipment();
             self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         }
         result
@@ -11408,6 +11446,212 @@ occupancy = 1.0
             with.to_bits(),
             "the rebuilt driver must retain the live equipment's capability"
         );
+    }
+
+    /// Cold, connected, energized home environment for verifying whether an
+    /// EV driver uses the bounded supply-aware preconditioning estimate or
+    /// falls back to the instantaneous `1/derate` bound. A small positive
+    /// derate (0.001) makes the instantaneous bound exceed 5000 h while the
+    /// supply-aware preconditioning estimate stays under 24 h.
+    fn cold_derated_ev_env(ev_name: &str, ev_id: EquipmentId, derate: f64) -> EnvironmentState {
+        let mut env = crate::actor::testing::TestEnvBuilder::new()
+            .outdoor_temp(-20.0)
+            .build();
+        let mut telemetry = hares_types::Telemetry::new();
+        telemetry.insert(hares_types::telemetry_keys::CHARGE_DERATE, derate);
+        telemetry.insert(hares_types::telemetry_keys::BATTERY_TEMP_C, -20.0);
+        telemetry.insert(hares_types::telemetry_keys::CONNECTION_STATE, 0.0);
+        env.equipment_telemetry
+            .insert(ev_name.to_string(), telemetry);
+        env.equipment_core.insert(
+            ev_id,
+            CoreOutput {
+                state: hares_types::CoreState {
+                    soc: Some(hares_types::Soc::try_from(0.2).expect("valid test soc")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        env
+    }
+
+    fn decide_needed_charge_hours(
+        dwelling: &mut Dwelling,
+        actor_name: &str,
+        env: &EnvironmentState,
+    ) -> f64 {
+        let actor = dwelling
+            .actors
+            .iter_mut()
+            .find(|a| a.name() == actor_name)
+            .unwrap_or_else(|| panic!("actor '{actor_name}' not found"));
+        let mut out = Vec::new();
+        actor.decide(env, &mut out);
+        actor
+            .telemetry()
+            .expect("driver telemetry")
+            .get("needed_charge_hours")
+            .expect("needed_charge_hours key")
+    }
+
+    /// An `"EvDriver"` created through `ActorRegistry` and registered via
+    /// `Dwelling::add_actor_by_name` receives the target EV's
+    /// `PackPreconditioning` capability when `resolve_equipment` runs, so it
+    /// computes the bounded supply-aware cold-charge hours instead of
+    /// blowing up on the instantaneous `1/derate` fallback.
+    #[test]
+    fn registry_ev_driver_receives_pack_preconditioning_through_resolve_equipment() {
+        let (_dir, toml_path) = temp_toml("registry_ev_driver_preconditioning");
+        write_minimal_toml(&toml_path);
+        let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+        add_driven_ev(&mut dwelling, "EV1");
+
+        let registry = crate::ActorRegistry::new();
+        let config = crate::ActorConfig::new("RegistryDriver", "EvDriver")
+            .with_param("target", ConfigValue::Text("EV1".into()))
+            .with_param("seed", ConfigValue::Float(7.0));
+        dwelling
+            .add_actor_by_name(&registry, config)
+            .expect("register EvDriver via ActorRegistry");
+
+        let ev_id = dwelling.equipment_id_by_name["EV1"];
+        let env = cold_derated_ev_env("EV1", ev_id, 0.001);
+        let registry_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
+        assert!(
+            registry_hours.is_finite() && registry_hours > 0.0 && registry_hours < 24.0,
+            "registry-constructed EvDriver must compute bounded supply-aware preconditioning \
+             hours (< 24 h), not the 1/derate blow-up; got {registry_hours}"
+        );
+    }
+
+    /// A LUT-equipped EV bypasses the linear BMS temperature ramp, so its
+    /// drivers must NOT use the linear-ramp `PackPreconditioning` shortcut
+    /// (which would under-predict charge time when the LUT caps power below
+    /// the linear threshold ramp). Covers both construction-time LUTs and
+    /// runtime `set_*_lut` / `clear_*_lut` mutations.
+    #[test]
+    fn lut_equipped_ev_disables_preconditioning_shortcut_and_clear_restores_it() {
+        let low_cap_lut = || {
+            RegularGridInterpolator::new(
+                vec![vec![0.0, 1.0], vec![-20.0, 25.0], vec![0.5], vec![1.0]],
+                vec![0.1f32, 0.1, 0.1, 0.1],
+                hares_equipment::ndinterp::ExtrapolationStrategy::Clamp,
+            )
+            .expect("build low-cap charging curve LUT")
+        };
+
+        let (_dir, toml_path) = temp_toml("lut_ev_preconditioning");
+        write_minimal_toml(&toml_path);
+        let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+
+        // (a) Construction-time LUT-equipped EV.
+        let mut ev_lut = driven_ev("EV_LUT", &dwelling.latest_env);
+        ev_lut
+            .set_charging_curve_lut(Some(low_cap_lut()))
+            .expect("attach LUT before registration");
+        dwelling.add_equipment(ev_lut).expect("add LUT-equipped EV");
+
+        let registry = crate::ActorRegistry::new();
+        dwelling
+            .add_actor_by_name(
+                &registry,
+                crate::ActorConfig::new("LutRegistryDriver", "EvDriver")
+                    .with_param("target", ConfigValue::Text("EV_LUT".into()))
+                    .with_param("seed", ConfigValue::Float(11.0)),
+            )
+            .expect("register EvDriver for LUT-equipped EV");
+
+        let lut_id = dwelling.equipment_id_by_name["EV_LUT"];
+        let lut_env = cold_derated_ev_env("EV_LUT", lut_id, 0.001);
+        for actor_name in ["EvDriver:EV_LUT", "LutRegistryDriver"] {
+            let hours = decide_needed_charge_hours(&mut dwelling, actor_name, &lut_env);
+            assert!(
+                hours > 5000.0,
+                "{actor_name}: construction-time LUT must disable the linear-ramp \
+                 preconditioning shortcut and stay on the conservative instantaneous bound \
+                 (> 5000 h at derate=0.001), got {hours}"
+            );
+        }
+
+        // (b) Runtime LUT injection and clearing on a non-LUT EV.
+        add_driven_ev(&mut dwelling, "EV_DYN");
+        dwelling
+            .add_actor_by_name(
+                &registry,
+                crate::ActorConfig::new("DynRegistryDriver", "EvDriver")
+                    .with_param("target", ConfigValue::Text("EV_DYN".into()))
+                    .with_param("seed", ConfigValue::Float(13.0)),
+            )
+            .expect("register EvDriver for dynamic EV");
+
+        let dyn_id = dwelling.equipment_id_by_name["EV_DYN"];
+        let dyn_env = cold_derated_ev_env("EV_DYN", dyn_id, 0.001);
+
+        // Initially no LUT: both built-in and registry drivers use bounded preconditioning.
+        for actor_name in ["EvDriver:EV_DYN", "DynRegistryDriver"] {
+            let hours = decide_needed_charge_hours(&mut dwelling, actor_name, &dyn_env);
+            assert!(
+                hours < 24.0,
+                "{actor_name}: non-LUT EV must use bounded preconditioning (< 24 h), got {hours}"
+            );
+        }
+
+        // Inject via set_ev_charging_curve_lut -> disables shortcut.
+        dwelling
+            .set_ev_charging_curve_lut("EV_DYN", low_cap_lut())
+            .expect("set_ev_charging_curve_lut");
+        for actor_name in ["EvDriver:EV_DYN", "DynRegistryDriver"] {
+            let hours = decide_needed_charge_hours(&mut dwelling, actor_name, &dyn_env);
+            assert!(
+                hours > 5000.0,
+                "{actor_name}: set_ev_charging_curve_lut must disable preconditioning shortcut, \
+                 got {hours}"
+            );
+        }
+
+        // Clear via clear_ev_charging_curve_lut -> restores shortcut.
+        dwelling
+            .clear_ev_charging_curve_lut("EV_DYN")
+            .expect("clear_ev_charging_curve_lut");
+        for actor_name in ["EvDriver:EV_DYN", "DynRegistryDriver"] {
+            let hours = decide_needed_charge_hours(&mut dwelling, actor_name, &dyn_env);
+            assert!(
+                hours < 24.0,
+                "{actor_name}: clear_ev_charging_curve_lut must restore bounded preconditioning, \
+                 got {hours}"
+            );
+        }
+
+        // Inject via set_battery_lut(ChargingCurve) -> disables shortcut.
+        dwelling
+            .set_battery_lut(
+                "EV_DYN",
+                BatteryLutType::ChargingCurve,
+                BatteryLutData::ChargingCurve(Box::new(low_cap_lut())),
+            )
+            .expect("set_battery_lut(ChargingCurve)");
+        for actor_name in ["EvDriver:EV_DYN", "DynRegistryDriver"] {
+            let hours = decide_needed_charge_hours(&mut dwelling, actor_name, &dyn_env);
+            assert!(
+                hours > 5000.0,
+                "{actor_name}: set_battery_lut(ChargingCurve) must disable preconditioning \
+                 shortcut, got {hours}"
+            );
+        }
+
+        // Clear via clear_battery_lut(ChargingCurve) -> restores shortcut.
+        dwelling
+            .clear_battery_lut("EV_DYN", BatteryLutType::ChargingCurve)
+            .expect("clear_battery_lut(ChargingCurve)");
+        for actor_name in ["EvDriver:EV_DYN", "DynRegistryDriver"] {
+            let hours = decide_needed_charge_hours(&mut dwelling, actor_name, &dyn_env);
+            assert!(
+                hours < 24.0,
+                "{actor_name}: clear_battery_lut(ChargingCurve) must restore bounded \
+                 preconditioning, got {hours}"
+            );
+        }
     }
 
     #[test]
