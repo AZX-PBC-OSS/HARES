@@ -815,55 +815,12 @@ impl HeatPumpHeaterCore {
         let cfg = config.require_typed::<HeatPumpHeaterConfig>("Heat Pump Heater")?;
         cfg.validate()?;
 
-        // Build BoreholeConfig from typed config for GSHP variants, falling back
-        // to documented defaults for any fields left at None.
+        // The GSHP's ground model takes the borehole geometry the typed
+        // config declares; the shared mapping also feeds its validation.
         if matches!(self.variant, HeaterVariant::Gshp) {
-            let bh_dfl = hares_physics::borehole::BoreholeConfig::default();
-            let bh_cfg = hares_physics::borehole::BoreholeConfig {
-                borehole_depth_m: cfg
-                    .common
-                    .borehole_depth_m
-                    .unwrap_or(bh_dfl.borehole_depth_m),
-                borehole_radius_m: cfg
-                    .common
-                    .borehole_radius_m
-                    .unwrap_or(bh_dfl.borehole_radius_m),
-                shank_spacing_m: cfg
-                    .common
-                    .borehole_shank_spacing_m
-                    .unwrap_or(bh_dfl.shank_spacing_m),
-                number_of_boreholes: cfg
-                    .common
-                    .number_of_boreholes
-                    .unwrap_or(bh_dfl.number_of_boreholes),
-                soil_conductivity_w_per_m_k: cfg
-                    .common
-                    .borehole_soil_conductivity_w_per_m_k
-                    .unwrap_or(bh_dfl.soil_conductivity_w_per_m_k),
-                soil_diffusivity_m2_per_day: cfg
-                    .common
-                    .borehole_soil_diffusivity_m2_per_day
-                    .unwrap_or(bh_dfl.soil_diffusivity_m2_per_day),
-                grout_conductivity_w_per_m_k: cfg
-                    .common
-                    .borehole_grout_conductivity_w_per_m_k
-                    .unwrap_or(bh_dfl.grout_conductivity_w_per_m_k),
-                pipe_outer_radius_m: cfg
-                    .common
-                    .borehole_pipe_outer_radius_m
-                    .unwrap_or(bh_dfl.pipe_outer_radius_m),
-                pipe_inner_radius_m: cfg
-                    .common
-                    .borehole_pipe_inner_radius_m
-                    .unwrap_or(bh_dfl.pipe_inner_radius_m),
-                pipe_conductivity_w_per_m_k: cfg
-                    .common
-                    .borehole_pipe_conductivity_w_per_m_k
-                    .unwrap_or(bh_dfl.pipe_conductivity_w_per_m_k),
-            };
             self.source_temp = SourceTemperature::BoreholeGFunction {
                 model: std::sync::Arc::new(hares_physics::borehole::BoreholeGFunctionModel::new(
-                    bh_cfg,
+                    cfg.common.borehole_config(),
                 )),
             };
         }
@@ -1575,9 +1532,10 @@ impl HeatPumpHeaterCore {
 
         // Record borehole heat exchange for transient ground model.
         // Heating mode: heat is extracted FROM the ground (negative Q in
-        // Eskilson's convention). Q_ground = -(thermal_output - compressor_power).
-        // Note: thermal_output_w and compressor_w are both in W.
-        let borehole_heat_w = -(step.thermal_output_w - (step.compressor_w));
+        // Eskilson's convention). Only the heat-pump coil draws from the
+        // ground; fan waste heat and backup resistance heat are indoor-side
+        // gains and must not increase the recorded extraction.
+        let borehole_heat_w = -(step.hp_capacity_w - step.compressor_w);
         self.source_temp
             .record_source_heat_rate(borehole_heat_w, dt_s);
 
@@ -9944,6 +9902,146 @@ mod tests {
             ewt_deep > ewt_default,
             "deeper borehole (120 m) should yield higher entering water temperature \
              in heating mode than default (60 m); got deep={ewt_deep:.3}, default={ewt_default:.3}"
+        );
+    }
+
+    /// Real GSHP heating wiring: stepping a production-constructed
+    /// `GshpHeater` under a heating call must route the step's heat
+    /// extraction through `SourceTemperature::BoreholeGFunction` so that
+    /// subsequent entering water temperatures fall, and stay finite, across
+    /// enough steps to exercise `AggregatedLoadHistory` coalescing.
+    #[test]
+    fn gshp_heater_step_records_extraction_that_cools_entering_water() {
+        let mut typed = gshp_typed_config();
+        // Component telemetry is scaled by the served-space fraction, but the
+        // borehole needs the unit's gross compressor draw.
+        typed.common.fraction_heating_load_served = Some(0.5);
+        // Four boreholes keep the per-borehole extraction rate moderate, so
+        // the unit keeps running across all steps instead of collapsing its
+        // output against an oversized single-borehole temperature swing.
+        typed.common.number_of_boreholes = Some(4);
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_wiring".to_string(),
+            "GSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let e = env(18.0, -5.0, 0.002);
+        let mut eq = GshpHeater::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        assert_eq!(eq.core.hvac.config.space_fraction, 0.5);
+        let reference = hares_physics::borehole::BoreholeGFunctionModel::new(
+            hares_physics::borehole::BoreholeConfig {
+                number_of_boreholes: 4,
+                ..Default::default()
+            },
+        );
+
+        // With no recorded history the entering water temperature is the
+        // undisturbed far-field ground temperature.
+        let ewt_baseline = eq.core.source_temp.compute(&e);
+        assert!(ewt_baseline.is_finite());
+
+        eq.update_control(&e);
+        assert_eq!(eq.core.operating_mode, OperatingMode::HeatingHP);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        // More steps than the history's MAX_BLOCKS_PER_LEVEL (8), so the
+        // recorded load is exercised through block coalescing, not just the
+        // verbatim level-0 blocks.
+        for step_number in 1..=10 {
+            eq.step(&e, Duration::from_secs(900), &mut ports).unwrap();
+            assert!(
+                eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0) > 0.0,
+                "GSHP heater must deliver heat on step {step_number}; without a \
+                 heating call the borehole would never see a load"
+            );
+            let ewt = eq.core.source_temp.compute(&e);
+            let tel = eq.telemetry();
+            let expected_heat_w = -(tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0)
+                - tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0) / 0.5);
+            reference.record_heat_rate(expected_heat_w, 900.0);
+            let expected_ewt = reference.compute_entering_water_temp(&e);
+            assert!(
+                (ewt - expected_ewt).abs() < 1e-9,
+                "step {step_number} must record only heat-pump coil extraction: got \
+                 {ewt:.12} degrees C, energy-balance reference {expected_ewt:.12}"
+            );
+            assert!(
+                ewt.is_finite(),
+                "entering water temperature must stay finite after step {step_number}"
+            );
+            assert!(
+                ewt < ewt_baseline,
+                "entering water temperature must sit below the undisturbed far-field \
+                 baseline ({ewt_baseline:.3} degrees C) after step {step_number} records heat \
+                 extraction; got {ewt:.3}"
+            );
+            // A ground loop circulates (possibly glycol-treated) water: below
+            // about -40 C it freezes and above 100 C it boils, so a heat rate
+            // grossly overstated against the model's own load pushes the
+            // computed entering water temperature past one of these bounds.
+            assert!(
+                (-40.0..=100.0).contains(&ewt),
+                "entering water temperature {ewt:.3} degrees C after step {step_number} is outside \
+                 the physical range of a ground-loop fluid"
+            );
+        }
+    }
+
+    /// Backup resistance heat is delivered indoors and must not add to the
+    /// ground-loop extraction recorded during combined heat-pump operation.
+    #[test]
+    fn gshp_heater_combined_mode_excludes_backup_heat_from_ground_extraction() {
+        let mut typed = gshp_typed_config();
+        typed.common.backup_capacity_w = Some(4_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.number_of_boreholes = Some(4);
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_combined".to_string(),
+            "GSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let e = env(18.0, -5.0, 0.002);
+        let mut eq = GshpHeater::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHPAndER,
+        })
+        .unwrap();
+        eq.update_control(&e);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&e, Duration::from_secs(900), &mut ports).unwrap();
+
+        let tel = eq.telemetry();
+        let hp_capacity_w = tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let compressor_w = tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0);
+        assert!(hp_capacity_w > 0.0 && compressor_w > 0.0);
+        assert!(
+            tel.get(tk::ER_CAPACITY_W).unwrap_or(0.0) > 0.0,
+            "the combined-mode fixture must actually run backup resistance heat"
+        );
+
+        let reference = hares_physics::borehole::BoreholeGFunctionModel::new(
+            hares_physics::borehole::BoreholeConfig {
+                number_of_boreholes: 4,
+                ..Default::default()
+            },
+        );
+        reference.record_heat_rate(-(hp_capacity_w - compressor_w), 900.0);
+        let expected_ewt = reference.compute_entering_water_temp(&e);
+        let actual_ewt = eq.core.source_temp.compute(&e);
+        assert!(
+            (actual_ewt - expected_ewt).abs() < 1e-9,
+            "backup heat must not change ground extraction: actual {actual_ewt:.12} \
+             degrees C, heat-pump-only reference {expected_ewt:.12}"
         );
     }
 

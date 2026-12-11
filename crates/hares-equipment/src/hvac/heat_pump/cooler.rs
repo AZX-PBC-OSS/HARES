@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use hares_physics::constants::KW_TO_W;
 use hares_physics::ground::SourceTemperature;
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, EndUse, EnvironmentState,
@@ -578,55 +577,12 @@ impl Equipment for GshpCooler {
             .pump_system_head_loss_m
             .unwrap_or(self.pump_system_head_loss_m);
 
-        // Build BoreholeConfig from typed config, falling back to documented
-        // defaults for any fields left at None. This replaces the default
-        // BoreholeGFunctionModel constructed in new().
-        let bh_dfl = hares_physics::borehole::BoreholeConfig::default();
-        let bh_cfg = hares_physics::borehole::BoreholeConfig {
-            borehole_depth_m: typed_hp_cfg
-                .common
-                .borehole_depth_m
-                .unwrap_or(bh_dfl.borehole_depth_m),
-            borehole_radius_m: typed_hp_cfg
-                .common
-                .borehole_radius_m
-                .unwrap_or(bh_dfl.borehole_radius_m),
-            shank_spacing_m: typed_hp_cfg
-                .common
-                .borehole_shank_spacing_m
-                .unwrap_or(bh_dfl.shank_spacing_m),
-            number_of_boreholes: typed_hp_cfg
-                .common
-                .number_of_boreholes
-                .unwrap_or(bh_dfl.number_of_boreholes),
-            soil_conductivity_w_per_m_k: typed_hp_cfg
-                .common
-                .borehole_soil_conductivity_w_per_m_k
-                .unwrap_or(bh_dfl.soil_conductivity_w_per_m_k),
-            soil_diffusivity_m2_per_day: typed_hp_cfg
-                .common
-                .borehole_soil_diffusivity_m2_per_day
-                .unwrap_or(bh_dfl.soil_diffusivity_m2_per_day),
-            grout_conductivity_w_per_m_k: typed_hp_cfg
-                .common
-                .borehole_grout_conductivity_w_per_m_k
-                .unwrap_or(bh_dfl.grout_conductivity_w_per_m_k),
-            pipe_outer_radius_m: typed_hp_cfg
-                .common
-                .borehole_pipe_outer_radius_m
-                .unwrap_or(bh_dfl.pipe_outer_radius_m),
-            pipe_inner_radius_m: typed_hp_cfg
-                .common
-                .borehole_pipe_inner_radius_m
-                .unwrap_or(bh_dfl.pipe_inner_radius_m),
-            pipe_conductivity_w_per_m_k: typed_hp_cfg
-                .common
-                .borehole_pipe_conductivity_w_per_m_k
-                .unwrap_or(bh_dfl.pipe_conductivity_w_per_m_k),
-        };
+        // The ground model takes the borehole geometry the typed config
+        // declares; the shared mapping also feeds its validation. This
+        // replaces the default BoreholeGFunctionModel constructed in new().
         self.inner.core.source_temp = SourceTemperature::BoreholeGFunction {
             model: std::sync::Arc::new(hares_physics::borehole::BoreholeGFunctionModel::new(
-                bh_cfg,
+                typed_hp_cfg.common.borehole_config(),
             )),
         };
 
@@ -657,10 +613,11 @@ impl Equipment for GshpCooler {
         let tel = self.inner.telemetry();
         let coil_sens_w = tel.get(tk::COIL_SENSIBLE_COOLING_W).unwrap_or(0.0);
         let coil_lat_w = tel.get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
-        // Gross compressor power (pre-space_fraction) to match the gross coil
-        // values above; COMPRESSOR_KW telemetry is scaled by space_fraction.
+        // Gross compressor power in W (pre-`space_fraction`) to match the
+        // gross coil values above; COMPRESSOR_KW telemetry is scaled by
+        // space_fraction.
         let compressor_w = self.inner.core.last_compressor_w;
-        let borehole_heat_w = coil_sens_w + coil_lat_w + compressor_w * KW_TO_W;
+        let borehole_heat_w = coil_sens_w + coil_lat_w + compressor_w;
         self.inner
             .core
             .source_temp
@@ -2460,6 +2417,112 @@ mod tests {
             "deeper borehole (120 m) should yield lower entering water temperature \
              in cooling mode than default (60 m); got deep={ewt_deep:.3}, default={ewt_default:.3}"
         );
+    }
+
+    /// Real GSHP cooling wiring: stepping a production-constructed `GshpCooler`
+    /// under a cooling call must route the step's heat rejection through
+    /// `SourceTemperature::BoreholeGFunction` so that subsequent entering
+    /// water temperatures rise, and stay finite, across enough steps to
+    /// exercise `AggregatedLoadHistory` coalescing.
+    #[test]
+    fn gshp_cooler_step_records_rejection_that_warms_entering_water() {
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_wiring".to_string(),
+            "GSHP Cooler".to_string(),
+            crate::HeatPumpCoolerConfig {
+                common: crate::HeatPumpCommonConfig {
+                    plf_cd: None,
+                    speed_control_mode: None,
+                    zone_id: Some(1),
+                    cooling_capacity_w: Some(8_000.0),
+                    cooling_eir: Some(0.33),
+                    // Component telemetry is scaled by the served-space
+                    // fraction, but the borehole needs the unit's gross draw.
+                    fraction_cooling_load_served: Some(0.5),
+                    // Four boreholes keep the per-borehole rejection rate
+                    // moderate, so the unit keeps running across all steps
+                    // instead of collapsing its output against an oversized
+                    // single-borehole temperature swing.
+                    number_of_boreholes: Some(4),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Zone well above the default cooling setpoint so the thermostat
+        // issues a cooling call. Off-nominal voltage and partial space service
+        // check that the ground load uses the compressor's actual gross power,
+        // not its reference-voltage draw or its scaled telemetry value.
+        let mut env = cooling_env(28.0, 35.0);
+        env.grid.voltage_pu = 0.9;
+        let mut eq = GshpCooler::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        assert_eq!(eq.inner.core.hvac.config.space_fraction, 0.5);
+        let reference = hares_physics::borehole::BoreholeGFunctionModel::new(
+            hares_physics::borehole::BoreholeConfig {
+                number_of_boreholes: 4,
+                ..Default::default()
+            },
+        );
+
+        // With no recorded history the entering water temperature is the
+        // undisturbed far-field ground temperature.
+        let ewt_baseline = eq.inner.core.source_temp.compute(&env);
+        assert!(ewt_baseline.is_finite());
+
+        eq.update_control(&env);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![hares_types::HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        // More steps than the history's MAX_BLOCKS_PER_LEVEL (8), so the
+        // recorded load is exercised through block coalescing, not just the
+        // verbatim level-0 blocks.
+        for step_number in 1..=10 {
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            let tel = eq.telemetry();
+            let coil_sens_w = tel.get(tk::COIL_SENSIBLE_COOLING_W).unwrap_or(0.0);
+            let coil_lat_w = tel.get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
+            let compressor_w = tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0);
+            // Telemetry is rewritten every step, so this proves the unit ran
+            // on THIS step; the port accumulators only ever grow.
+            assert!(
+                coil_sens_w > 0.0,
+                "GSHP cooler must reject coil heat on step {step_number}; without a \
+                 cooling call the borehole would never see a load"
+            );
+            let ewt = eq.inner.core.source_temp.compute(&env);
+            let expected_heat_w = coil_sens_w + coil_lat_w + compressor_w / 0.5;
+            reference.record_heat_rate(expected_heat_w, 900.0);
+            let expected_ewt = reference.compute_entering_water_temp(&env);
+            assert!(
+                (ewt - expected_ewt).abs() < 1e-9,
+                "step {step_number} must record coil heat plus actual compressor power: \
+                 got {ewt:.12} degrees C, energy-balance reference {expected_ewt:.12}"
+            );
+            assert!(
+                ewt.is_finite(),
+                "entering water temperature must stay finite after step {step_number}"
+            );
+            assert!(
+                ewt > ewt_baseline,
+                "entering water temperature must sit above the undisturbed far-field \
+                 baseline ({ewt_baseline:.3} degrees C) after step {step_number} records heat \
+                 rejection; got {ewt:.3}"
+            );
+            // A ground loop circulates water: above 100 C it boils, so a heat
+            // rate grossly overstated against the model's own load pushes the
+            // computed entering water temperature past this bound.
+            assert!(
+                ewt < 100.0,
+                "entering water temperature {ewt:.3} degrees C after step {step_number} exceeds \
+                 the boiling point of water; the recorded heat rejection is not \
+                 physically consistent"
+            );
+        }
     }
 
     /// D2ACooler (ASHP/air-air cooler) must apply ThermalSetpointDelta by
