@@ -111,8 +111,9 @@ pub enum HvacEquipmentType {
     /// Water-source heat pump heating coil. Source-side temperature is entering water from a
     /// water loop (boiler/condenser loop) or groundwater/surface water. No defrost.
     /// Supply air temp follows ASHP HP-only profile: the water-to-air coil produces similar
-    /// discharge temperatures to air-source DX regardless of source medium. ASHRAE HoF 2021
-    /// Ch. 34 (Geothermal Energy): water-to-air heat pumps typically deliver 32-49°C supply air.
+    /// discharge temperatures to air-source DX regardless of source medium. 2020 ASHRAE
+    /// Handbook, HVAC Systems and Equipment, Ch. 48 (Unitary Air Conditioners and Heat Pumps):
+    /// unitary heat pumps typically deliver 32-38 °C supply air.
     WshpHeatPumpHeating,
     /// Water-source heat pump cooling coil. Source-side temperature is entering water from a
     /// water loop or groundwater. No crankcase heater (compressor is indoors). Uses central-cooling
@@ -266,10 +267,11 @@ impl HvacEquipmentType {
             Self::AshpHeatPumpAux => 40.6,
             Self::MiniSplitHeat => 43.3,
             Self::AcCooler | Self::AshpHeatPumpCooling | Self::MiniSplitCool => 40.6,
-            // GSHP supply air temp follows ASHP HP-only profile: the water-to-air coil
-            // produces similar discharge temperatures to air-source DX regardless of
-            // source medium. ASHRAE HoF 2021 Ch. 34 (Geothermal Energy): water-to-air
-            // heat pumps typically deliver 32–49 °C supply air.
+            // GSHP/WSHP supply air temp follows ASHP HP-only profile: the water-to-air
+            // coil produces similar discharge temperatures to air-source DX regardless of
+            // source medium. 2020 ASHRAE Handbook, HVAC Systems and Equipment, Ch. 48
+            // (Unitary Air Conditioners and Heat Pumps): unitary heat pumps typically
+            // deliver 32-38 °C supply air.
             Self::GshpHeatPumpHeating | Self::WshpHeatPumpHeating => {
                 32.2 + 0.15 * (outdoor_temp_c - 8.3)
             }

@@ -415,12 +415,13 @@ fn grout_resistance_per_unit_length(config: &BoreholeConfig) -> f64 {
 /// the x ≤ 1 branch of [`exp_int_e1`].
 ///
 /// `k · k!` is exactly representable in f64 for `k ≤ 17` (`17 · 17!` ≈
-/// 6.05e15 < 2⁵³), so those entries are the correctly rounded quotients.
-/// For `k ≥ 18` the product exceeds 2⁵³, but `x^k ≤ 1` bounds those terms
-/// by `w_k ≤ 1/(18 · 18!) ≈ 8.7e-18 < 1e-16`. The convergence test ends no
-/// later than `k = 18`, and the late weights' representation error is many orders of
-/// magnitude below the accumulated result's f64 resolution, so no returned
-/// value changes.
+/// 6.05e15 < 2⁵³), so those entries are the correctly rounded reciprocals;
+/// for `k ≥ 18` the product exceeds 2⁵³, while `x^k ≤ 1` bounds those terms
+/// by `w_k ≤ 1/(18 · 18!) ≈ 8.7e-18 < 1e-16` and the convergence test exits
+/// no later than `k = 18`. Multiplying `(-x)^k` by a pre-rounded reciprocal
+/// `1 / (k · k!)` rather than dividing `(-x)^k / (k · k!)` introduces at
+/// most 1-2 ULP of rounding difference (near machine precision, well within
+/// the `4 * f64::EPSILON` series oracle tolerance).
 const E1_SERIES_WEIGHTS: [f64; 20] = {
     let mut weights = [0.0_f64; 20];
     let mut factorial = 1.0_f64;
@@ -460,11 +461,11 @@ fn exp_int_e1(x: f64) -> f64 {
         // Reference: Abramowitz & Stegun 1964, Eq. 5.1.11
         //
         // Each term is `(-x)^k · E1_SERIES_WEIGHTS[k-1]` with the weight
-        // 1/(k · k!) tabulated instead of recomputed: the term recurrence
-        // then carries one multiply per step rather than a multiply and a
-        // division on the serial dependency chain, which is the whole cost
-        // of this branch for the O(log N) per-step aggregated-history walk
-        // (each block evaluates E₁ once).
+        // 1/(k · k!) tabulated instead of recomputed: this eliminates the
+        // loop-carried factorial recurrence and per-term division inside
+        // the series loop (`libm::log(x)` remains part of the branch cost)
+        // for the O(log N) per-step aggregated-history walk (each block
+        // evaluates E₁ once).
         let mut e1 = -EULER_GAMMA - libm::log(x);
         let mut x_pow = 1.0_f64; // (-x)^k
 
@@ -878,8 +879,9 @@ mod tests {
 
     /// `g_function(tau, r_b / H)` matches the infinite line source solution
     /// `0.5 * E_1(9 * (r_b / H)^2 / (4 * tau))` across three aspect ratios and
-    /// five decades of Eskilson dimensionless time `tau = 9 * alpha * t / H^2`.
-    /// Reference values computed independently with mpmath at 80 decimal digits.
+    /// eight decades of Eskilson dimensionless time (tau from 1e-6 to 1e2)
+    /// `tau = 9 * alpha * t / H^2`. Reference values computed independently
+    /// with mpmath at 80 decimal digits.
     #[test]
     fn g_function_matches_infinite_line_source_time_conversion() {
         const CASES: &[(f64, f64, f64)] = &[
