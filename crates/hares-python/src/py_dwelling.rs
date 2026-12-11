@@ -670,9 +670,10 @@ fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
         initial_connection_state: ev
             .initial_connection_state
             .map(|state| EvConnectionState::from(state).to_string()),
-        // `PyEv.driver_mode` is wired through in a later change; a Python-built
-        // EV keeps the default `Auto` for now.
-        driver_mode: None,
+        // The Python `EvDriverMode` crosses the boundary here: `Manual`
+        // reaches `EvConfig`, so the assembled EV registers no built-in
+        // `EvDriver:<name>` actor.
+        driver_mode: ev.driver_mode.map(Into::into),
         power_factor: ev.power_factor,
         charger_capacity_va: ev.charger_capacity_va,
         cc_cv_transition_soc: None,
@@ -1833,9 +1834,11 @@ impl PyDwelling {
         Ok(())
     }
 
-    /// Add an EV with the driver actor that simulates its use. The driver
-    /// joins with the EV; drivers and battery managers already attached to
-    /// other equipment keep their state.
+    /// Add an EV. An `Auto` EV joins with the driver actor that simulates
+    /// its use, so drivers and battery managers already attached to other
+    /// equipment keep their state. An EV built with `driver_mode=EvDriverMode.Manual`
+    /// joins actorless, leaving every control signal to the caller; pair it
+    /// with `add_actor_by_name` when an external `EvDriver` should own it.
     pub fn add_ev(&mut self, ev: &PyEv) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
         let eq = self.prepare_ev(ev, &dwelling)?;
@@ -1843,6 +1846,12 @@ impl PyDwelling {
         Ok(())
     }
 
+    /// Add a catalog EV with the archetype `EvDriver` attached explicitly:
+    /// the driver actor is built from the vehicle spec and archetype preset
+    /// and registered under the canonical `EvDriver:<name>` name, so it takes
+    /// the place of the driver an `Auto` EV's actor seed would otherwise
+    /// build. Use it when the caller wants the built-in use simulation with
+    /// an explicit seed and archetype instead of the dwelling's default.
     pub fn add_ev_with_driver(
         &mut self,
         vehicle_id: PyVehicleId,
@@ -1866,6 +1875,7 @@ impl PyDwelling {
             spec,
             preset,
             Some(max_power_w),
+            None,
         ))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
 
@@ -5009,17 +5019,8 @@ mod tests {
             spec,
             preset,
             Some(max_power_w),
+            Some(crate::py_enums::PyEvDriverMode::Manual),
         ))
-        .expect("EV config");
-        let mut typed = config
-            .typed::<hares_equipment::EvConfig>()
-            .expect("typed EV config");
-        typed.driver_mode = Some(hares_types::EvDriverMode::Manual);
-        let config = hares_equipment::EquipmentConfig::from_typed(
-            config.name.clone(),
-            config.ochre_class.clone(),
-            typed,
-        )
         .expect("Manual EV config");
         let env = pv_env(30.0, 180.0);
         let registry = EquipmentRegistry::new();

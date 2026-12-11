@@ -1,11 +1,71 @@
 """Tests for the EV vehicle catalog."""
 
+import inspect
+
 import pytest
 from conftest import make_dwelling
 
-from hares import EV, ChargingLevel, EvArchetypeId, VehicleId
+import hares
+from hares import EV, ChargingLevel, EvArchetypeId, EvDriverMode, VehicleId
 
 VEHICLE_IDS = EV.vehicle_catalog()
+
+# The 13 catalog shorthands, paired with their names for test ids. Storing the
+# callables keeps the shorthand set type-checked rather than reached through
+# stringly-typed attribute lookup.
+CATALOG_SHORTHANDS = [
+    ("tesla_model_y_lr", EV.tesla_model_y_lr),
+    ("tesla_model_y_sr", EV.tesla_model_y_sr),
+    ("tesla_model_3_lr", EV.tesla_model_3_lr),
+    ("chevy_bolt_ev", EV.chevy_bolt_ev),
+    ("chevy_bolt_euv", EV.chevy_bolt_euv),
+    ("ford_mache_sr", EV.ford_mache_sr),
+    ("ford_mache_er", EV.ford_mache_er),
+    ("ford_lightning_er", EV.ford_lightning_er),
+    ("hyundai_ioniq5_lr", EV.hyundai_ioniq5_lr),
+    ("nissan_leaf30", EV.nissan_leaf30),
+    ("jeep_4xe", EV.jeep_4xe),
+    ("toyota_rav4_prime", EV.toyota_rav4_prime),
+    ("chevy_volt_gen1", EV.chevy_volt_gen1),
+]
+
+
+def _construct(mode: EvDriverMode | None) -> EV:
+    return EV("DriverMode EV", capacity_j=216000000, driver_mode=mode)
+
+
+def _from_vehicle(mode: EvDriverMode | None) -> EV:
+    return EV.from_vehicle(VehicleId.tesla_model_y_lr(), driver_mode=mode)
+
+
+def _from_vehicle_with_archetype(mode: EvDriverMode | None) -> EV:
+    return EV.from_vehicle_with_archetype(
+        VehicleId.tesla_model_y_lr(),
+        EvArchetypeId.daily_commuter_l2(),
+        driver_mode=mode,
+    )
+
+
+def _by_vehicle_id(mode: EvDriverMode | None) -> EV:
+    return EV.by_vehicle_id("tesla_model_y_lr", driver_mode=mode)
+
+
+# Every public EV construction path, so `driver_mode` acceptance and
+# preservation is proven across the constructor, the three catalog lookups and
+# all 13 shorthands rather than a representative sample.
+DRIVER_MODE_FACTORIES = [
+    pytest.param(_construct, id="constructor"),
+    pytest.param(_from_vehicle, id="from-vehicle"),
+    pytest.param(_from_vehicle_with_archetype, id="from-vehicle-with-archetype"),
+    pytest.param(_by_vehicle_id, id="by-vehicle-id"),
+    *[
+        pytest.param(
+            lambda mode, factory=factory: factory(driver_mode=mode),
+            id=f"shorthand-{name}",
+        )
+        for name, factory in CATALOG_SHORTHANDS
+    ],
+]
 
 
 class TestVehicleId:
@@ -45,21 +105,7 @@ class TestEvCatalogFactories:
             EV.by_vehicle_id("nonexistent_vehicle")
 
     def test_all_shorthands(self):
-        shorthands = [
-            EV.tesla_model_y_lr,
-            EV.tesla_model_y_sr,
-            EV.tesla_model_3_lr,
-            EV.chevy_bolt_ev,
-            EV.chevy_bolt_euv,
-            EV.ford_mache_sr,
-            EV.ford_mache_er,
-            EV.ford_lightning_er,
-            EV.hyundai_ioniq5_lr,
-            EV.nissan_leaf30,
-            EV.jeep_4xe,
-            EV.toyota_rav4_prime,
-            EV.chevy_volt_gen1,
-        ]
+        shorthands = [factory for _, factory in CATALOG_SHORTHANDS]
         assert len(shorthands) == 13
         for factory in shorthands:
             ev = factory()
@@ -133,3 +179,117 @@ class TestEvCatalogPhysicsPreservation:
 
         prov = next(p for p in result.provenance.equipment if p.name == ev_name)
         assert prov.ocv_source is not None and "LFP" in prov.ocv_source
+
+
+class TestEvDriverMode:
+    """The `EvDriverMode` enum's public contract."""
+
+    def test_is_exported_from_the_package(self):
+        assert hares.EvDriverMode is EvDriverMode
+        assert "EvDriverMode" in hares.__all__
+
+    def test_static_constructors_match_the_variants(self):
+        assert EvDriverMode.auto() == EvDriverMode.Auto
+        assert EvDriverMode.manual() == EvDriverMode.Manual
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("auto", EvDriverMode.Auto),
+            ("AUTO", EvDriverMode.Auto),
+            ("Auto", EvDriverMode.Auto),
+            ("manual", EvDriverMode.Manual),
+            ("MANUAL", EvDriverMode.Manual),
+            ("Manual", EvDriverMode.Manual),
+        ],
+    )
+    def test_from_str_parses_case_insensitively(self, name, expected):
+        assert EvDriverMode.from_str(name) == expected
+
+    @pytest.mark.parametrize("name", ["automatic", "on", "manual_driver", ""])
+    def test_from_str_rejects_unknown_names(self, name):
+        with pytest.raises(ValueError):
+            EvDriverMode.from_str(name)
+
+    def test_repr_and_str_name_the_variant(self):
+        assert repr(EvDriverMode.Auto) == "EvDriverMode.Auto"
+        assert repr(EvDriverMode.Manual) == "EvDriverMode.Manual"
+        assert str(EvDriverMode.Auto) == "Auto"
+        assert str(EvDriverMode.Manual) == "Manual"
+
+    def test_equality_and_hashing_are_variant_based(self):
+        assert EvDriverMode.Auto == EvDriverMode.auto()
+        assert EvDriverMode.Manual == EvDriverMode.manual()
+        assert EvDriverMode.Auto != EvDriverMode.Manual
+        assert hash(EvDriverMode.Manual) == hash(EvDriverMode.manual())
+        assert len({EvDriverMode.Auto, EvDriverMode.auto()}) == 1
+        assert len({EvDriverMode.Auto, EvDriverMode.Manual}) == 2
+
+
+class TestEvDriverModeFactories:
+    """Every `EV` construction path accepts and preserves `driver_mode`."""
+
+    def test_driver_mode_is_keyword_only_and_defaults_to_none_on_every_constructor(self):
+        factories = [
+            EV,
+            EV.from_vehicle,
+            EV.from_vehicle_with_archetype,
+            EV.by_vehicle_id,
+            *(factory for _, factory in CATALOG_SHORTHANDS),
+        ]
+        for factory in factories:
+            parameter = inspect.signature(factory).parameters["driver_mode"]
+            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+            assert parameter.default is None
+
+    @pytest.mark.parametrize("factory", DRIVER_MODE_FACTORIES)
+    def test_preserves_explicit_none(self, factory):
+        assert factory(None).driver_mode is None
+
+    @pytest.mark.parametrize("factory", DRIVER_MODE_FACTORIES)
+    def test_preserves_manual(self, factory):
+        assert factory(EvDriverMode.Manual).driver_mode == EvDriverMode.Manual
+
+    @pytest.mark.parametrize("factory", DRIVER_MODE_FACTORIES)
+    def test_preserves_auto(self, factory):
+        assert factory(EvDriverMode.Auto).driver_mode == EvDriverMode.Auto
+
+    def test_driver_mode_is_read_only(self):
+        ev = _construct(EvDriverMode.Manual)
+        with pytest.raises(AttributeError):
+            ev.driver_mode = EvDriverMode.Auto  # pyright: ignore[reportAttributeAccessIssue]  # verify read-only runtime contract
+
+
+class TestEvDriverModeRegistration:
+    """`driver_mode` reaches the dwelling and gates the built-in driver."""
+
+    def test_manual_ev_registers_no_built_in_driver(self):
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        ev = EV(
+            "EV1",
+            capacity_j=216000000,
+            max_charging_power_w=7200,
+            initial_soc=0.3,
+            driver_mode=EvDriverMode.Manual,
+        )
+        dw.add_ev(ev)
+        dw.step()
+        assert f"EvDriver:{ev.name}" not in dw.telemetry().actors()
+
+    @pytest.mark.parametrize(
+        "driver_mode_kwargs",
+        [{}, {"driver_mode": EvDriverMode.Auto}],
+        ids=["omitted", "explicit-auto"],
+    )
+    def test_auto_ev_registers_the_built_in_driver(self, driver_mode_kwargs):
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        ev = EV(
+            "EV1",
+            capacity_j=216000000,
+            max_charging_power_w=7200,
+            initial_soc=0.3,
+            **driver_mode_kwargs,
+        )
+        dw.add_ev(ev)
+        dw.step()
+        assert f"EvDriver:{ev.name}" in dw.telemetry().actors()

@@ -18,10 +18,11 @@ use hares_types::{
     ControlCapabilities as RustControlCapabilities, DayFilter,
     DepartureConstraint as RustDepartureConstraint, DutyCycleComponent as RustDutyCycleComponent,
     EndUse as RustEndUse, EvConnectionState as RustEvConnectionState,
-    ExecutionStage as RustExecutionStage, FluidType as RustFluidType, FuelType as RustFuelType,
-    GridExportRule as RustGridExportRule, IdealCapacityMode as RustIdealCapacityMode,
-    InverterPriority as RustInverterPriority, PlugInPolicy as RustPlugInPolicy,
-    StormWatchTrigger as RustStormWatchTrigger, VehicleType as RustVehicleType,
+    EvDriverMode as RustEvDriverMode, ExecutionStage as RustExecutionStage,
+    FluidType as RustFluidType, FuelType as RustFuelType, GridExportRule as RustGridExportRule,
+    IdealCapacityMode as RustIdealCapacityMode, InverterPriority as RustInverterPriority,
+    PlugInPolicy as RustPlugInPolicy, StormWatchTrigger as RustStormWatchTrigger,
+    VehicleType as RustVehicleType,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -609,6 +610,63 @@ impl From<PyIdealCapacityMode> for RustIdealCapacityMode {
             PyIdealCapacityMode::Auto => RustIdealCapacityMode::Auto,
             PyIdealCapacityMode::On => RustIdealCapacityMode::On,
             PyIdealCapacityMode::Off => RustIdealCapacityMode::Off,
+        }
+    }
+}
+
+/// Whether an EV auto-registers its built-in `EvDriver:<name>` actor.
+///
+/// `Auto` (the default) attaches the vehicle-use simulation; `Manual`
+/// leaves the EV actorless so the caller owns every control signal.
+#[pyclass(name = "EvDriverMode", eq, hash, frozen, from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PyEvDriverMode {
+    Auto,
+    Manual,
+}
+
+#[pymethods]
+impl PyEvDriverMode {
+    #[staticmethod]
+    fn auto() -> Self {
+        PyEvDriverMode::Auto
+    }
+
+    #[staticmethod]
+    fn manual() -> Self {
+        PyEvDriverMode::Manual
+    }
+
+    #[staticmethod]
+    fn from_str(name: &str) -> PyResult<Self> {
+        name.parse::<RustEvDriverMode>()
+            .map(PyEvDriverMode::from)
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("EvDriverMode.{:?}", self)
+    }
+
+    fn __str__(&self) -> String {
+        RustEvDriverMode::from(*self).to_string()
+    }
+}
+
+impl From<RustEvDriverMode> for PyEvDriverMode {
+    fn from(mode: RustEvDriverMode) -> Self {
+        match mode {
+            RustEvDriverMode::Auto => Self::Auto,
+            RustEvDriverMode::Manual => Self::Manual,
+        }
+    }
+}
+
+impl From<PyEvDriverMode> for RustEvDriverMode {
+    fn from(mode: PyEvDriverMode) -> Self {
+        match mode {
+            PyEvDriverMode::Auto => RustEvDriverMode::Auto,
+            PyEvDriverMode::Manual => RustEvDriverMode::Manual,
         }
     }
 }
