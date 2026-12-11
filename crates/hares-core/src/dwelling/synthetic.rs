@@ -1248,6 +1248,7 @@ pub(crate) fn build_synthetic_building(
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 }
             })
             .collect()
@@ -1325,6 +1326,7 @@ pub(crate) fn build_synthetic_building(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         };
 
         let make_horizontal =
@@ -1352,6 +1354,7 @@ pub(crate) fn build_synthetic_building(
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             };
 
         vec![
@@ -1381,6 +1384,8 @@ pub(crate) fn build_synthetic_building(
             exterior_shading_summer: 1.0,
             exterior_shading_winter: 1.0,
             attached_to_wall_id: wc.attached_to_wall_id.clone(),
+            // Synthetic windows declare no overhang, so no aperture height.
+            height_m: None,
         })
         .collect();
 
@@ -1412,6 +1417,7 @@ pub(crate) fn build_synthetic_building(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         });
     }
 
@@ -1439,6 +1445,16 @@ pub(crate) fn build_synthetic_building(
                 );
                 wall.area_m2 = 0.0;
             }
+        }
+    }
+
+    // The deduction's gross-area record on each host wall: the subsurface
+    // area the windows took, capped at the wall's declared area the same
+    // way the HPXML path caps it (a clamped net of 0.0 keeps the recovered
+    // gross `area_m2 + subsurface_area_m2` at the wall's declared area).
+    for (wall_id, original_area_m2) in &wall_original_area {
+        if let Some(wall) = boundaries.iter_mut().find(|b| b.id == *wall_id) {
+            wall.subsurface_area_m2 = original_area_m2 - wall.area_m2;
         }
     }
 
@@ -3989,6 +4005,73 @@ attached_to_wall_id = "wall-1"
         );
     }
 
+    /// The deduction records the subsurface area on the host wall, so the
+    /// gross exterior wall area recovers as `area_m2 +
+    /// subsurface_area_m2` (the same identity the HPXML path keeps).
+    #[test]
+    fn window_deduction_records_host_wall_subsurface_area() {
+        let toml_for = |wall_area: f64| {
+            format!(
+                r#"
+building_id = 1
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[[boundaries]]
+id = "wall-1"
+boundary_type = "Wall"
+area_m2 = {wall_area}
+interior_zone = "Conditioned"
+exterior_zone = "Outdoor"
+[[boundaries.material_layers]]
+thickness_m = 0.01
+conductivity_w_m_k = 0.1
+density_kg_m3 = 500.0
+specific_heat_j_kg_k = 900.0
+[[boundaries]]
+id = "floor-1"
+boundary_type = "Floor"
+area_m2 = 10.0
+interior_zone = "Conditioned"
+exterior_zone = "Ground"
+[[boundaries.material_layers]]
+thickness_m = 0.01
+conductivity_w_m_k = 0.1
+density_kg_m3 = 500.0
+specific_heat_j_kg_k = 900.0
+[[windows]]
+id = "win-1"
+area_m2 = 2.0
+u_factor_w_m2_k = 3.0
+shgc = 0.7
+attached_to_wall_id = "wall-1"
+"#
+            )
+        };
+
+        // The normal case: the subsurface record is the window's area and
+        // the identity recovers the 10.0 m² gross.
+        let config: SyntheticTomlConfig = toml::from_str(&toml_for(10.0)).expect("parse");
+        let building =
+            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "wall-1")
+            .expect("host wall exists");
+        assert!((wall.subsurface_area_m2 - 2.0).abs() < 1e-9);
+        assert!((wall.area_m2 + wall.subsurface_area_m2 - 10.0).abs() < 1e-9);
+    }
+
     /// BESTEST 600 south wall (9.6 m²) has two 6.0 m² windows (12 m² total).
     /// The south wall opaque area must be clamped to 0.0 when window area
     /// exceeds wall area, rather than going negative.
@@ -4120,6 +4203,15 @@ attached_to_wall_id = "south-wall"
             south_wall.area_m2 == 0.0,
             "South wall area with two 6.0 m² windows should be clamped to 0.0, got {}",
             south_wall.area_m2
+        );
+        assert!(
+            (south_wall.subsurface_area_m2 - 9.6).abs() < 1e-9,
+            "the clamped wall must cap its subsurface record at the declared gross area, got {}",
+            south_wall.subsurface_area_m2
+        );
+        assert!(
+            (south_wall.area_m2 + south_wall.subsurface_area_m2 - 9.6).abs() < 1e-9,
+            "net plus subsurface area must recover the declared 9.6 m² gross wall area"
         );
 
         // Verify that total envelope area is no longer overestimated.

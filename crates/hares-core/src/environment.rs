@@ -3435,6 +3435,7 @@ mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 },
                 Boundary {
                     id: "north-wall".to_string(),
@@ -3460,6 +3461,7 @@ mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    subsurface_area_m2: 0.0,
                 },
             ],
             windows: Vec::<Window>::new(),
@@ -6557,6 +6559,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             });
             b
         };
@@ -6634,6 +6637,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             });
             b
         };
@@ -6687,6 +6691,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             });
             b
         };
@@ -6742,6 +6747,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             });
             b
         };

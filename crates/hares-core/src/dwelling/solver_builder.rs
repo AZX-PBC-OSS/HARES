@@ -2629,6 +2629,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         }
     }
 
@@ -2681,6 +2682,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         };
         assert_eq!(
             interior_solar_absorptance(&boundary),
@@ -2717,6 +2719,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         };
         assert_eq!(
             interior_solar_absorptance(&boundary),
@@ -2781,6 +2784,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         };
         assert_eq!(
             exterior_emissivity(&window),
@@ -2816,6 +2820,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             },
             Boundary {
                 id: "wall-south".to_string(),
@@ -2841,6 +2846,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             },
             Boundary {
                 id: "wall-east-unknown".to_string(),
@@ -2866,6 +2872,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             },
             Boundary {
                 id: "wall-garage".to_string(),
@@ -2891,6 +2898,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             },
         ];
         let windows = vec![
@@ -2907,6 +2915,7 @@ mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: Some("wall-north".to_string()),
+                height_m: None,
             },
             // South window: 1 m², 100% operable → 1.0 m² operable at 180°
             Window {
@@ -2921,6 +2930,7 @@ mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: Some("wall-south".to_string()),
+                height_m: None,
             },
             // East window: 3 m², 50% operable → 1.5 m² operable, azimuth=None
             Window {
@@ -2935,6 +2945,7 @@ mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: Some("wall-east-unknown".to_string()),
+                height_m: None,
             },
             // Fixed window: 5 m², 0% operable → excluded from operable area
             Window {
@@ -2949,6 +2960,7 @@ mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: Some("wall-north".to_string()),
+                height_m: None,
             },
             // Garage window: should be excluded (not conditioned zone)
             Window {
@@ -2963,6 +2975,7 @@ mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: Some("wall-garage".to_string()),
+                height_m: None,
             },
         ];
 
@@ -3013,6 +3026,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         }];
         let windows = vec![Window {
             id: "w".to_string(),
@@ -3026,6 +3040,7 @@ mod tests {
             exterior_shading_summer: 1.0,
             exterior_shading_winter: 1.0,
             attached_to_wall_id: Some("wall".to_string()),
+            height_m: None,
         }];
 
         let (total_area, azimuth) = compute_opening_azimuth_and_area(&windows, &boundaries, 180.0);
@@ -3066,6 +3081,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            subsurface_area_m2: 0.0,
         }];
         let windows = Vec::<Window>::new();
 
@@ -3671,6 +3687,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![],
             skylights: vec![],
@@ -3894,6 +3911,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![],
             skylights: vec![],
@@ -4145,6 +4163,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![],
             skylights: vec![],
@@ -4458,6 +4477,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![],
             skylights: vec![Window {
@@ -4472,6 +4492,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             infiltration_ach50: None,
             infiltration_cfm50: None,
@@ -4762,6 +4783,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: window_id.to_string(),
@@ -4775,6 +4797,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             skylights: vec![],
             infiltration_ach50: None,
@@ -5044,6 +5067,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: window_id.to_string(),
@@ -5057,6 +5081,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             skylights: vec![],
             infiltration_ach50: None,
@@ -5316,6 +5341,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
                 id: window_id.to_string(),
@@ -5329,6 +5355,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
+                height_m: None,
             }],
             skylights: vec![],
             infiltration_ach50: None,
