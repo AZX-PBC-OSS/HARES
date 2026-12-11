@@ -36,7 +36,7 @@ ELECTRIC_BACKUP_SAMPLE = str(SAMPLES / "base-hvac-air-to-air-heat-pump-1-speed.x
 START = "2023-01-15T10:00:00-07:00"
 
 
-def make_sample_dwelling(hpxml: str, **kw):
+def make_sample_dwelling(hpxml: str, start: str = START, **kw):
     dw = Dwelling.from_hpxml(
         hpxml,
         None,
@@ -44,7 +44,7 @@ def make_sample_dwelling(hpxml: str, **kw):
         defaults=str(HARES_DEFAULTS),
         bldg_id=1,
         config=SimulationConfig(
-            start_time=START,
+            start_time=start,
             duration=timedelta(hours=24),
             time_res=900,
         ),
@@ -81,6 +81,51 @@ class TestHeatPumpBackupFuelOverride:
                 ELECTRIC_BACKUP_SAMPLE,
                 overrides={"ASHP Heater": {"backup_fuell": 1.0}},
             )
+
+
+class TestPvOpticsOverrides:
+    """The typed override channel reaches the PV optics, part-load inverter,
+    export cap and bifacial model on the assembled dwelling."""
+
+    HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml")
+
+    def test_active_optics_override_drives_every_assembled_array(self):
+        dw = make_sample_dwelling(
+            self.HPXML,
+            start="2023-06-01T12:00:00-07:00",
+            overrides={
+                "PV": {
+                    "iam": {"model": "martin_ruiz"},
+                    "bifacial": {
+                        "model": "opposite_surface",
+                        "bifaciality_factor": 0.8,
+                    },
+                    "inverter_efficiency": None,
+                    "inverter_model": {
+                        "model": "sandia",
+                        "p_dc0_w": 4200.0,
+                        "p_s0_w": 50.0,
+                        "c0_per_w": -2e-6,
+                    },
+                    "inverter_capacity_w": 4000.0,
+                    "export_limit_w": 1000.0,
+                }
+            },
+        )
+        for _ in range(4):
+            dw.step()
+
+        arrays = [
+            eq for eq in dw.equipment() if eq.descriptor.name.startswith("PV")
+        ]
+        assert arrays, "the sample dwelling carries its PV arrays"
+        for array in arrays:
+            telemetry = array.telemetry()
+            # The device export cap binds through real assembly.
+            assert telemetry["ac_power_kw"] == pytest.approx(1000.0)
+            assert 0.0 < telemetry["iam_factor"] < 1.0
+            assert telemetry["rear_irradiance_w_m2"] > 0.0
+            assert 0.0 < telemetry["inverter_efficiency"] <= 1.0
 
 
 class TestKnownFieldOverrides:

@@ -10,14 +10,17 @@ The PV model supports multi-array systems with per-surface irradiance tracking, 
 
 ```mermaid
 graph TD
-    WX["Weather<br/>(T_amb, wind, GHI/DNI/DHI, rainfall)"] --> SOIL["Soiling Model<br/>(Kimber)"]
-    SOIL -->|"soiling_ratio"| POA["POA Irradiance<br/>(beam + diffuse + reflected) × soiling"]
-    POA --> CELL["Cell Temperature<br/>(SAM-NOCT + wind correction)"]
+    WX["Weather<br/>(T_amb, wind, GHI/DNI/DHI, rainfall)"] --> SOIL["Soiling Model<br/>(Kimber, front only)"]
+    SOIL -->|"soiling_ratio"| POA["POA Irradiance<br/>(beam + diffuse + reflected)"]
+    POA --> IAM["Incidence-Angle Modifier<br/>(per array)"]
+    IAM --> BIF["Bifacial Coupling<br/>G_elec = G_front + bf × G_rear"]
+    BIF --> CELL["Cell Temperature<br/>(SAM-NOCT on G_thermal)"]
     CELL --> DC["DC Power<br/>(SAM LUT or PVWatts)"]
     DC --> LOSS["System Losses<br/>(14% default)"]
-    LOSS --> INV["Inverter<br/>(efficiency + clipping)"]
-    INV --> CURT["Curtailment<br/>(% + absolute limit)"]
-    CURT --> Q["Reactive Power<br/>(Q setpoint or static PF)"]
+    LOSS --> INV["Inverter<br/>(scalar or part-load model + clipping)"]
+    INV --> CURT["Curtailment<br/>(% + power_limit_w + export_limit_w)"]
+    CURT --> DER["IEEE 1547<br/>(trip + frequency droop)"]
+    DER --> Q["Reactive Power<br/>(Q setpoint or static PF)"]
     Q --> PRIO["Inverter Priority<br/>(Watt/Var/Cpf)"]
     PRIO --> PORT["Electrical Port<br/>(negative = generation)"]
 ```
@@ -43,6 +46,16 @@ deserialization error (there is no `array_count` / `array_0_*` dialect).
   fields are ignored in favour of the per-array specs.
 - The optional `shading` block configures typed shading at the system level;
   each `PvArraySpec` may override it (see [Shading](#shading)).
+- The optional `iam` and `bifacial` blocks configure the optical
+  incidence-angle modifier and the rear-irradiance model at the system level;
+  each `PvArraySpec` may override either one, and a per-array `model: "none"`
+  opts that array out of the system-level fallback (see
+  [Optical Incidence-Angle Modifier](#optical-incidence-angle-modifier-iam) and
+  [Bifacial Rear Irradiance](#bifacial-rear-irradiance)).
+- The optional `inverter_model` and `export_limit_w` fields configure the
+  aggregate part-load conversion and the device-terminal AC export ceiling
+  (see [Part-Load Inverter Model](#part-load-inverter-model) and
+  [Device Export Cap](#device-export-cap)).
 - Each array's (tilt, azimuth) quantized to a `surface_id` for irradiance lookup
 - Module types: Standard (gamma=-0.0047/C), Premium (-0.0035), ThinFilm (-0.0020)
 
@@ -178,6 +191,141 @@ is reported as the capacity-weighted `shading_factor` telemetry (see
 [Telemetry](#telemetry)). Unshaded arrays keep the pre-shading expression
 bitwise identical.
 
+## Optical Incidence-Angle Modifier (IAM)
+
+**Source**: `crates/hares-equipment/src/pv/iam.rs`
+
+An `iam` block scales the beam, sky-diffuse and ground-reflected irradiance a
+module's cover reflects away at oblique incidence. The block is internally
+tagged by `model` and validated at the boundary (a `ValueError` from `PV(...)`
+in Python, an equipment error from a typed config); an unknown key or an
+out-of-range value fails there rather than at simulation time.
+
+| `model` | Fields | Effect |
+|---------|--------|--------|
+| `none` | none | No modifier. Identical to omitting `iam`. |
+| `martin_ruiz` | optional `a_r` (default 0.16, c-Si glass) | Martin & Ruiz (2001/2013) closed-form beam, diffuse and ground fit, with a singularity-safe Taylor expansion near `beta = 0` and `beta = pi`. |
+| `physical` | optional `n` (1.526), `k_per_m` (4.0), `thickness_m` (0.002) | De Soto, Klein & Beckman (2006) unpolarized Fresnel plus Beer-Lambert transmittance, paired with the Brandemuehl & Beckman (1980) effective diffuse and ground incidence angles. |
+| `tabulated` | `points` (strictly ascending `(aoi_deg, iam)` pairs in `[0, 90]` / `[0, 1]`, at least two) | Linear interpolation of a measured beam curve; the diffuse and ground components use the same Brandemuehl & Beckman effective angles. |
+
+The model is precomputed once at `init_typed`; `PV::step` evaluates it with no
+heap allocation. A downward-facing rear plane (`tilt_deg > 90`) evaluates the
+diffuse and ground effective angles at the supplementary tilt with the sky and
+ground roles swapped. When any array carries an active modifier, the
+capacity-weighted `iam_factor` telemetry is published; without one the channel
+is not declared. A system-level `iam` applies to every array that does not
+carry its own; a per-array `model: "none"` opts a single array out.
+
+## Part-Load Inverter Model
+
+**Source**: `crates/hares-equipment/src/pv/inverter.rs`
+
+Without an `inverter_model`, each array's DC output is multiplied by the
+scalar `inverter_efficiency` (default 0.96), and the resulting AC outputs are
+summed, preserving the legacy per-array arithmetic. An `inverter_model`
+replaces that scalar with a part-load curve resolved once at `init_typed`
+against `inverter_capacity_w`, which is the single source of the rated AC
+power `P_ac0`.
+
+| `model` | Fields | Effect |
+|---------|--------|--------|
+| `sandia` | `p_dc0_w`, `p_s0_w`, optional `c0_per_w` (default 0.0) | Nominal-voltage Sandia Inverter Performance Model (King et al. 2007, SAND2007-5036). `P_ac0` comes from `inverter_capacity_w`. |
+| `tabulated` | `points` (ascending `(load_fraction, efficiency)` pairs ending at 1.0), optional `p_s0_w` (0.0), optional `p_dc_rated_w` (derived from `P_ac0 / eta(1.0)`) | Piecewise-linear efficiency keyed on the normalized DC load `P_dc / P_dc_rated`. |
+
+An `inverter_model` requires `inverter_capacity_w` and is mutually exclusive
+with `inverter_efficiency`; a curve that is not strictly increasing or that
+violates the first law (`eta <= 1`) is rejected at the boundary. The model
+converts the summed array DC once, so unequal-capacity arrays share one
+conversion. `INVERTER_EFFICIENCY` then reports the realised ratio
+`final_p_w / total_dc_power_w` (or `0.0` when the DC input is zero) instead of
+the scalar constant. `dc_from_ac` is the exact analytical inverse used when a
+`der_1547` frequency droop curtails the AC reference.
+
+### Night tare
+
+The model's self-consumption onset `P_s0` is where the AC output first rises
+above zero. HARES clamps AC to `0.0 W` (and reactive power to `0.0 var`) for
+`P_dc <= P_s0`, matching NREL PVWatts (`cmod_pvwattsv7.cpp`), rather than
+modelling the inverter's night-time tare draw. The PV electrical summary
+requires non-negative generation, so a tare draw would be an unsupported
+negative generation; the rationale is recorded in
+[PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md).
+
+## Device Export Cap
+
+`export_limit_w` is a device-terminal AC export ceiling, distinct from the
+site-level export limit. The active electrical pipeline (taken when
+`inverter_model` or `export_limit_w` is set) runs in this order:
+
+1. Sum the arrays' DC output and convert once through the part-load model, or
+   clip the scalar aggregate at `inverter_capacity_w` when only the export cap
+   is set. This books `inverter_clipping_kw`.
+2. Apply the operator `curtailment_fraction`.
+3. Apply `min(power_limit_w, export_limit_w)` and book the reduction as
+   `curtailment_kw`.
+4. Gate the dead bus (anti-islanding).
+5. Run the `der_1547` trip and frequency-droop layer, using the hardware
+   rating `inverter_capacity_w` as `p_max_w` even when
+   `export_limit_w == 0.0`, and backing the DC operating point out through the
+   active model's exact `dc_from_ac` on droop.
+6. Compute reactive power, then apply the inverter priority limits.
+
+When the inverter is online, the curtailment fraction is zero and no droop is
+active, energy is conserved exactly:
+`pre_clip_ac_w == final_p_w + inverter_clipping_w + curtailment_w`. The legacy
+path (neither `inverter_model` nor `export_limit_w`) is unchanged, preserving
+bitwise parity.
+
+## Bifacial Rear Irradiance
+
+**Source**: `crates/hares-equipment/src/pv/bifacial.rs`, `crates/hares-equipment/src/pv/shading.rs`
+
+A `bifacial` block adds a rear plane of array. The electrical and thermal
+planes couple it differently, matching IEC TS 60904-1-2 and SAM PVWatts:
+
+- `G_elec = G_front_eff + bifaciality_factor × G_rear_eff` drives the DC power
+  and the `irradiance_w_m2` telemetry.
+- `G_thermal = G_front_eff + G_rear_eff` (unweighted absorption) drives the
+  NOCT cell temperature.
+
+Soiling applies to the front only; the rear is reduced by rear shading, then
+the rear incidence-angle modifier, then `rear_obstruction_factor`, once.
+
+| `model` | Fields | Effect |
+|---------|--------|--------|
+| `none` | none | Monofacial. Identical to omitting `bifacial`. |
+| `opposite_surface` | `bifaciality_factor` in `(0, 1]`, optional `rear_obstruction_factor` (1.0) | Reads the registered opposite-facing Perez surface at `(tilt = 180 - front_tilt, azimuth = (az + 180) mod 360)`. |
+| `ground_view_factor` | `bifaciality_factor`, `ground_clearance_m`, optional `module_length_m` (1.7), optional `ground_albedo`, optional `rear_obstruction_factor` | Single-row 2D Hottel crossed-string configuration-factor model. |
+
+`opposite_surface` registers a second irradiance surface for the array, so
+`PvConfig::irradiance_orientations` emits the front orientation followed by the
+rear orientation and `array_orientations` stays front-only and 1:1 with
+`array_specs`. A dynamic `add_pv` or `replace_equipment` preflights and
+initializes both surfaces through the same path, and the roster reconciliation
+garbage-collects the rear surface on removal.
+
+### GroundViewFactor scope
+
+`ground_view_factor` is a **single-row isotropic-ground configuration-factor
+model**. It computes closed-form crossed-string view factors from the rear
+surface to the unshaded ground beyond the row's footprint and to the module's
+own shaded footprint, plus the rear sky diffuse and any rear direct beam when
+the sun is behind the front plane. It has **no inter-row shading, no row pitch
+and no ground-cover-ratio term**: it models one row in isolation. At zero
+clearance the rear ground view is the strip beyond the module's upper edge
+(`sin(beta) / 2` of the rear hemisphere) plus the diffuse sky reflected from
+the module's own shaded footprint; an unbounded clearance tends to
+`albedo × GHI × (1 + cos beta) / 2`. It reads horizontal weather and registers
+no extra Perez surface.
+
+### SAM LUT and mounting exclusions
+
+An active `iam`, `inverter_model` or `bifacial` model cannot be combined with
+`sam_lut_path`: the SAM lookup table already embeds its own optical and
+inverter conversion. An active `bifacial` model is also rejected on an
+`ArrayType::InsulatedBack` array, which has no rear aperture. Both rules fail
+closed at config validation and again at init.
+
 ## Inverter Priority Modes
 
 The constructed default is **Watt** priority: real power is never curtailed
@@ -221,7 +369,9 @@ request unchanged), the modes disagree:
 | `PowerFactorSetpoint` | Computes Q from P: `Q = P * tan(acos(pf))` |
 | `InverterPriorityMode` | Switches between Watt/Var/Cpf |
 
-Order of application: sum arrays -> curtailment % -> absolute limit -> reactive power -> inverter limits
+Order of application: sum arrays -> AC conversion -> curtailment % ->
+absolute/device export limit -> dead-bus and IEEE 1547 -> reactive power ->
+inverter limits (including any remaining hardware clipping)
 
 ## Reactive Power
 
@@ -260,10 +410,13 @@ PV supports full reactive control with unified sign convention per [power-factor
 | `reactive_power_kvar` | Signed bus reactive power (positive = absorbing, negative = supplying). Same value on port, CoreOutput, and telemetry |
 | `cell_temp_c` | Capacity-weighted mean cell temperature |
 | `irradiance_w_m2` | Capacity-weighted mean POA irradiance |
-| `curtailment_kw` | Power curtailed by PowerLimit |
+| `curtailment_kw` | Power removed by the absolute `power_limit_w` or device `export_limit_w` |
 | `inverter_clipping_kw` | Power lost to inverter AC capacity |
 | `soiling_ratio` | Kimber model output (1.0 = clean) |
 | `shading_factor` | Capacity-weighted mean of the per-array POA-weighted effective shading fraction (1.0 = unshaded) |
+| `inverter_efficiency` | The realised AC/DC ratio (`final_p_w / total_dc_power_w`) when a part-load model is active; otherwise the scalar `inverter_efficiency` |
+| `iam_factor` | Internal, declared only when an array has an active IAM model: capacity-weighted post-IAM front POA over pre-IAM shaded front POA (1.0 when the denominator is zero) |
+| `rear_irradiance_w_m2` | Internal, declared only when an array has an active bifacial model: capacity-weighted effective rear POA after rear shading, IAM and `rear_obstruction_factor`, before the bifaciality factor |
 
 ## Python Sizing
 

@@ -715,6 +715,203 @@ class TestSolarOverride:
 
 
 # ---------------------------------------------------------------------------
+# Active PV optics, part-load inverter, export cap and bifacial rear
+# ---------------------------------------------------------------------------
+
+
+class TestPvActiveOptics:
+    """The active PV optics, part-load inverter, export cap and bifacial rear
+    irradiance reach the step pipeline through the Python `add_pv` path."""
+
+    @staticmethod
+    def _telemetry(dw, name):
+        for equipment in dw.equipment():
+            if equipment.name == name:
+                return equipment.telemetry()
+        raise AssertionError(f"{name} not found in {dw.equipment_names()}")
+
+    @staticmethod
+    def _override(dw, per_surface):
+        import numpy as np
+
+        data = {}
+        for sid in dw.surface_ids():
+            direct, diffuse, reflected, aoi = per_surface.get(
+                int(sid), (0.0, 0.0, 0.0, 0.0)
+            )
+            data[int(sid)] = {
+                "direct": np.array([direct]),
+                "diffuse": np.array([diffuse]),
+                "reflected": np.array([reflected]),
+                "aoi": np.array([aoi]),
+            }
+        return data
+
+    def test_opposite_surface_registers_the_rear_plane_and_publishes_it(self):
+        from hares import PV
+
+        dw = _init_dwelling(duration_s=3600, time_res_s=3600)
+        envelope = set(dw.surface_ids())
+        dw.add_pv(PV("PV Mono", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        front = next(iter(set(dw.surface_ids()) - envelope))
+        dw.add_pv(
+            PV(
+                "PV Bifacial",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+            )
+        )
+        rear = next(iter(set(dw.surface_ids()) - envelope - {front}))
+
+        dw.set_solar_override(
+            self._override(
+                dw,
+                {front: (600.0, 100.0, 50.0, 0.0), rear: (200.0, 40.0, 10.0, 0.0)},
+            )
+        )
+        dw.step()
+
+        mono = self._telemetry(dw, "PV Mono")
+        bifacial = self._telemetry(dw, "PV Bifacial")
+        # The monofacial array reads the front plane only.
+        assert mono["irradiance_w_m2"] == pytest.approx(750.0)
+        assert "rear_irradiance_w_m2" not in mono
+        # The bifacial rear plane is the registered opposite surface, and the
+        # electrical plane couples it through the bifaciality factor.
+        assert bifacial["rear_irradiance_w_m2"] == pytest.approx(250.0)
+        assert bifacial["irradiance_w_m2"] == pytest.approx(950.0)
+
+    def test_incidence_angle_modifier_attenuates_and_publishes_iam_factor(self):
+        from hares import PV
+
+        dw = _init_dwelling(duration_s=3600, time_res_s=3600)
+        envelope = set(dw.surface_ids())
+        dw.add_pv(PV("PV Plain", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        dw.add_pv(
+            PV(
+                "PV Iam",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                iam={"model": "martin_ruiz"},
+            )
+        )
+        front = next(iter(set(dw.surface_ids()) - envelope))
+        dw.set_solar_override(self._override(dw, {front: (800.0, 100.0, 20.0, 1.0)}))
+        dw.step()
+
+        plain = self._telemetry(dw, "PV Plain")
+        iam = self._telemetry(dw, "PV Iam")
+        assert plain["irradiance_w_m2"] == pytest.approx(920.0)
+        assert "iam_factor" not in plain
+        assert 0.0 < iam["iam_factor"] < 1.0
+        assert iam["irradiance_w_m2"] == pytest.approx(920.0 * iam["iam_factor"])
+        assert iam["ac_power_kw"] < plain["ac_power_kw"]
+
+    def test_ground_view_factor_harvests_rear_irradiance_from_the_weather(self):
+        from hares import PV
+
+        dw = _init_dwelling(
+            duration_s=3600, time_res_s=3600, start_time="2019-07-15T12:00:00"
+        )
+        envelope = set(dw.surface_ids())
+        dw.add_pv(
+            PV(
+                "PV Ground",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                bifacial={
+                    "model": "ground_view_factor",
+                    "bifaciality_factor": 0.8,
+                    "ground_clearance_m": 1.0,
+                },
+            )
+        )
+        # GroundViewFactor reads horizontal weather, so it registers no extra
+        # Perez surface.
+        assert len(set(dw.surface_ids()) - envelope) == 1
+        dw.step()
+
+        ground = self._telemetry(dw, "PV Ground")
+        assert ground["rear_irradiance_w_m2"] > 0.0
+        assert ground["irradiance_w_m2"] > 0.0
+
+    def test_part_load_inverter_reports_the_realised_efficiency(self):
+        from hares import PV
+
+        dw = _init_dwelling(duration_s=3600, time_res_s=3600)
+        envelope = set(dw.surface_ids())
+        dw.add_pv(
+            PV(
+                "PV Part Load",
+                capacity_w=6000,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_capacity_w=4000.0,
+                inverter_model={
+                    "model": "sandia",
+                    "p_dc0_w": 4200.0,
+                    "p_s0_w": 50.0,
+                    "c0_per_w": -2e-6,
+                },
+            )
+        )
+        front = next(iter(set(dw.surface_ids()) - envelope))
+        dw.set_solar_override(self._override(dw, {front: (1000.0, 0.0, 0.0, 0.0)}))
+        dw.step()
+
+        part_load = self._telemetry(dw, "PV Part Load")
+        assert part_load["ac_power_kw"] == pytest.approx(4000.0)
+        assert part_load["inverter_clipping_kw"] > 0.0
+        assert part_load["inverter_efficiency"] == pytest.approx(
+            part_load["ac_power_kw"] / part_load["dc_power_kw"]
+        )
+        assert part_load["inverter_efficiency"] < 0.96
+
+    @pytest.mark.parametrize(
+        "inverter_capacity_w",
+        [4000.0, None],
+        ids=["explicit-hardware-rating", "default-hardware-rating"],
+    )
+    def test_export_cap_binds_and_energy_is_conserved(self, inverter_capacity_w):
+        from hares import PV
+
+        dw = _init_dwelling(duration_s=3600, time_res_s=3600)
+        envelope = set(dw.surface_ids())
+        dw.add_pv(
+            PV(
+                "PV Capped",
+                capacity_w=6000,
+                tilt=30.0,
+                azimuth=180.0,
+                inverter_capacity_w=inverter_capacity_w,
+                export_limit_w=1000.0,
+            )
+        )
+        front = next(iter(set(dw.surface_ids()) - envelope))
+        dw.set_solar_override(self._override(dw, {front: (1000.0, 0.0, 0.0, 0.0)}))
+        dw.step()
+
+        capped = self._telemetry(dw, "PV Capped")
+        assert capped["ac_power_kw"] == pytest.approx(1000.0)
+        assert capped["curtailment_kw"] > 0.0
+        if inverter_capacity_w is None:
+            assert capped["inverter_clipping_kw"] == pytest.approx(0.0)
+        else:
+            assert capped["inverter_clipping_kw"] > 0.0
+        # pre-clip AC = final AC + hardware clipping + device/power curtailment
+        assert (
+            capped["ac_power_kw"]
+            + capped["inverter_clipping_kw"]
+            + capped["curtailment_kw"]
+            == pytest.approx(capped["dc_power_kw"] * capped["inverter_efficiency"])
+        )
+
+
+# ---------------------------------------------------------------------------
 # Battery LUT injection
 # ---------------------------------------------------------------------------
 

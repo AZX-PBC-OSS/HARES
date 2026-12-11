@@ -1360,3 +1360,116 @@ class TestPvShadingComposition:
                 azimuth=180.0,
                 shading={"model": "horizon", "points": [(180.0, object())]},
             )
+
+
+class TestPvOpticsLifecycle:
+    """A dynamic bifacial PV registers its opposite-facing rear Perez surface
+    through `prepare_pv`, and every roster mutation reclaims or restores it."""
+
+    @staticmethod
+    def _added_surfaces(dw, envelope):
+        return set(dw.surface_ids()) - envelope
+
+    def test_add_bifacial_pv_registers_front_and_rear_surfaces(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_pv(
+            PV(
+                "Bifacial",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+            )
+        )
+        assert len(self._added_surfaces(dw, envelope)) == 2
+
+    def test_removing_bifacial_pv_releases_its_rear_surface(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_pv(
+            PV(
+                "Bifacial",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+            )
+        )
+        dw.remove_equipment("Bifacial")
+        assert self._added_surfaces(dw, envelope) == set()
+
+    def test_replacing_monofacial_pv_with_bifacial_registers_the_rear_surface(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_pv(PV("Panel", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        front = self._added_surfaces(dw, envelope)
+        assert len(front) == 1
+
+        dw.replace_equipment(
+            "Panel",
+            PV(
+                "Panel",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+            ),
+        )
+        assert len(self._added_surfaces(dw, envelope)) == 2
+        assert front <= self._added_surfaces(dw, envelope)
+
+    def test_bifacial_replacement_requires_the_rear_surface_without_mutating(self):
+        from hares import PV
+        from hares._hares import HaresConfigError
+
+        dw = _make_dwelling()
+        dw.add_pv(PV("Panel", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        surfaces = dw.surface_ids()
+        dw.set_solar_override(_zero_solar_override(surfaces))
+
+        with pytest.raises(HaresConfigError, match="PV surface"):
+            dw.replace_equipment(
+                "Panel",
+                PV(
+                    "Panel",
+                    capacity_w=5000,
+                    tilt=30.0,
+                    azimuth=180.0,
+                    bifacial={"model": "opposite_surface", "bifaciality_factor": 0.8},
+                ),
+            )
+
+        assert dw.surface_ids() == surfaces
+        dw.step()
+        panel = next(eq for eq in dw.equipment() if eq.name == "Panel")
+        assert "rear_irradiance_w_m2" not in panel.telemetry()
+
+    def test_replacing_pv_with_iam_optics_publishes_iam_factor(self):
+        from hares import PV
+
+        dw = _make_dwelling()
+        dw.add_pv(PV("Panel", capacity_w=5000, tilt=30.0, azimuth=180.0))
+        dw.replace_equipment(
+            "Panel",
+            PV(
+                "Panel",
+                capacity_w=5000,
+                tilt=30.0,
+                azimuth=180.0,
+                iam={"model": "martin_ruiz"},
+            ),
+        )
+        dw.step()
+
+        for equipment in dw.equipment():
+            if equipment.name == "Panel":
+                assert "iam_factor" in equipment.telemetry()
+                return
+        pytest.fail("Panel not found in equipment list")

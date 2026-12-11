@@ -943,6 +943,29 @@ golden fixture's numbers move (the attachment and coverage values are
 bitwise those the previous bag-key plumbing computed; the entry that
 introduced the typed-config read recorded the proof in the measurement
 log).
+## The part-load inverter omits night tare so PV generation stays non-negative
+
+The part-load inverter models (the nominal-voltage Sandia model and the
+tabulated efficiency curve) have a self-consumption onset `P_s0` below
+which a physical inverter draws a small night-time tare. HARES does not
+model that draw: it clamps the AC output to `0.0 W`
+(`ElectricPower::Generation(0.0)`, `Q = 0.0`) whenever `P_dc <= P_s0`,
+matching NREL PVWatts (`cmod_pvwattsv7.cpp`, which zeroes AC at and below
+the tare). The clamp exists because the PV electrical summary and the
+run metrics both assume a PV end-use column that is never positive. The
+step pipeline checks the observation once, where it is built: a negative
+PV observation (PV equipment drawing power) is an
+`electrical_summary_pv_observation` invariant violation
+(`crates/hares-core/src/dwelling/step_pipeline.rs`, the check on `-pv_w`),
+and the metrics calculator reads the PV column as generation only when it
+is negative (`crates/hares-output/src/metrics.rs`, the `pv_gen_w` read
+filtering `*pv < 0.0`). A night-tare draw would be a positive PV column:
+it would trip the invariant and, if it reached the metrics, be silently
+dropped from gross generation while inflating the load behind the meter.
+Clamping at the source keeps the non-negative-generation contract true for
+every consumer. The clamp suppresses reactive delivery too, including an
+explicit reactive command, while the DC-side observation the array
+already produced is retained.
 ## Unavailable periods apply to the end uses their table rows name
 
 OpenStudio-HPXML's unavailable periods
