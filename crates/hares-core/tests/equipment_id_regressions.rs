@@ -38,6 +38,7 @@ use hares_core::actors::{BatteryManagementActor, BmsParams};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig, SimulationEngine};
 use hares_equipment::config::ConfigValue;
 use hares_equipment::{Equipment, EquipmentConfig, EquipmentRegistry};
+use hares_types::telemetry_keys as tk;
 use hares_types::{
     BmsMode, ControlCapabilities, CoreCapabilities, CoreOutput, ElectricPower, EndUse,
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, GridExportRule,
@@ -2521,6 +2522,101 @@ fn ev_capacity_check_fails_loudly_when_ev_telemetry_keys_are_absent() {
     );
 }
 
+/// The tank-node temperature invariant reads every water-heating
+/// equipment's `tank_node_<i>_c` telemetry through roster-owned slot
+/// caches aligned to the equipment vector. A mid-run add must rebuild
+/// those caches in step with the roster, extending the scan to the new
+/// entry; a cache vector left at its assembly length would truncate the
+/// zip and silently stop checking the added equipment, letting a broken
+/// water heater pass invariants unobserved.
+#[test]
+fn tank_node_invariant_reads_follow_a_mid_run_equipment_add() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), true, None);
+    dwelling
+        .step()
+        .expect("a water-heating-free step must pass invariants");
+
+    // A water heater whose first node is above the 100 °C tank bound is
+    // caught only if the invariant scan reaches the added equipment.
+    let mut heater =
+        IdentityProbeEquipment::new("MidrunTank", 0).with_end_use(EndUse::WATER_HEATING);
+    heater.telemetry.insert("tank_node_0_c", 150.0);
+    dwelling
+        .add_equipment(Box::new(heater))
+        .expect("heater must register");
+    let err = dwelling
+        .step()
+        .expect_err("an out-of-bounds tank node must fail the step");
+    assert!(
+        err.to_string().contains("tank_temperature_bounds"),
+        "the failure must name the tank temperature check, got: {err}"
+    );
+}
+
+/// The static EV capacity gate reads its four keys through roster-owned
+/// slot caches aligned to the equipment vector. Adding, removing, and
+/// replacing EV equipment mid-run must rebuild those caches so the gate
+/// always reads the live equipment's map: a valid EV passes, removal drops
+/// it, and a replacement with absent keys fails loudly instead of reusing
+/// the departed equipment's cached slots.
+#[test]
+fn ev_capacity_gate_follows_mid_run_roster_changes() {
+    let (mut config, _fixture) = fixture_dwelling_config(&fixture_dir(), true, None);
+    config.settings.sim_config.duration = Duration::hours(2);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    dwelling.step().expect("first step passes invariants");
+
+    let derate = hares_equipment::battery::CapacityDerateModel::default().evaluate(25.0);
+    let valid_ev = |name: &str| {
+        let mut ev = IdentityProbeEquipment::new(name, 0)
+            .with_end_use(EndUse::EV)
+            .with_published_soc(0.5);
+        // usable = rated × (1 − fade) × derate(25 °C): the gate's exact
+        // pass condition.
+        ev.telemetry.insert(tk::CAPACITY_KWH, 60.0 * derate);
+        ev.telemetry.insert(tk::CAPACITY_KWH_RATED, 60.0);
+        ev.telemetry.insert(tk::CAPACITY_FADE_PCT, 0.0);
+        ev.telemetry.insert(tk::BATTERY_TEMP_C, 25.0);
+        ev
+    };
+
+    dwelling
+        .add_equipment(Box::new(valid_ev("MidrunEv")))
+        .expect("valid EV must register");
+    dwelling
+        .step()
+        .expect("the valid EV's static keys must pass the gate");
+
+    dwelling
+        .remove_equipment("MidrunEv")
+        .expect("removal must succeed");
+    dwelling
+        .step()
+        .expect("after removal the gate passes on the remaining EV");
+
+    dwelling
+        .add_equipment(Box::new(valid_ev("MidrunEv")))
+        .expect("valid EV must re-register");
+    dwelling
+        .step()
+        .expect("the re-added EV's static keys must populate its read caches");
+    // Replacing it with one whose static keys are absent must re-run the
+    // gate on the replacement's map, not the departed equipment's slots.
+    let replacement = IdentityProbeEquipment::new("MidrunEv", 0)
+        .with_end_use(EndUse::EV)
+        .with_published_soc(0.5);
+    dwelling
+        .replace_equipment("MidrunEv", Box::new(replacement))
+        .expect("replace must succeed");
+    let err = dwelling
+        .step()
+        .expect_err("the replacement's absent static keys must fail the step");
+    assert!(
+        err.to_string().contains("ev_capacity_degraded"),
+        "the failure must name the capacity check, got: {err}"
+    );
+}
+
 /// The same monitor-blindness class, one gate up in the same invariant
 /// loop: an EV-end-use equipment whose internal SOC is outside `[0, 1]`
 /// reaches the dwelling as an absent core-output SOC (the `Soc`
@@ -2537,25 +2633,25 @@ fn ev_capacity_check_fails_loudly_when_ev_telemetry_keys_are_absent() {
 #[test]
 fn ev_soc_check_fails_loudly_when_core_output_soc_is_absent() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
-    let mut probe = IdentityProbeEquipment::new("ProbeEvAbsentSoc", 0).with_end_use(EndUse::EV);
+    let mut ev = IdentityProbeEquipment::new("EvAbsentSoc", 0).with_end_use(EndUse::EV);
     // Consistent values — usable = rated × (1 − fade) × derate(25 °C), the
     // exact pass condition of `check_ev_capacity_degraded` — so the
     // adjacent gate stays green and the only behavior under test is the
     // `soc_bounds` loud failure on the absent SOC.
     let derate = hares_equipment::battery::CapacityDerateModel::default().evaluate(25.0);
-    probe.telemetry.insert("capacity_j", 60.0 * derate);
-    probe.telemetry.insert("capacity_j_rated", 60.0);
-    probe.telemetry.insert("capacity_fade_pct", 0.0);
-    probe.telemetry.insert("battery_temp_c", 25.0);
+    ev.telemetry.insert(tk::CAPACITY_KWH, 60.0 * derate);
+    ev.telemetry.insert(tk::CAPACITY_KWH_RATED, 60.0);
+    ev.telemetry.insert(tk::CAPACITY_FADE_PCT, 0.0);
+    ev.telemetry.insert(tk::BATTERY_TEMP_C, 25.0);
     dwelling
-        .add_equipment(Box::new(probe))
-        .expect("probe must register");
+        .add_equipment(Box::new(ev))
+        .expect("EV must register");
     let err = dwelling
         .step()
         .expect_err("absent core-output SOC must fail the step loudly");
     let msg = err.to_string();
     assert!(
-        msg.contains("soc_bounds") && msg.contains("ProbeEvAbsentSoc"),
+        msg.contains("soc_bounds") && msg.contains("EvAbsentSoc"),
         "the failure must name the check and the equipment, got: {msg}"
     );
 }

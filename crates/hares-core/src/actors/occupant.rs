@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_types::{
     ControlCapabilities, ControlSignal, EndUse, EnvironmentState, EvConnectionState, HaresError,
-    OperatingMode, Telemetry, TelemetryField,
+    OperatingMode, Telemetry, TelemetryField, TelemetrySlotCache,
 };
 
 use crate::{Actor, ActorTarget};
@@ -150,6 +150,20 @@ pub struct Occupant {
     presence_change_count: f64,
     /// Actor telemetry: observable decision state for diagnostics.
     telemetry: Telemetry,
+    /// Per-channel slot caches for the hot-loop telemetry writes, so a
+    /// steady-state `decide` resolves each dense slot without hashing its key.
+    telemetry_cache: OccupantTelemetryCache,
+}
+
+/// Per-channel slot caches for [`Occupant`]'s hot-loop telemetry writes; a
+/// schema-generation mismatch refreshes a cache in place.
+#[derive(Debug, Default)]
+struct OccupantTelemetryCache {
+    away: TelemetrySlotCache,
+    transition: TelemetrySlotCache,
+    signals_count: TelemetrySlotCache,
+    current_step: TelemetrySlotCache,
+    presence_changes: TelemetrySlotCache,
 }
 
 impl Occupant {
@@ -190,6 +204,7 @@ impl Occupant {
             targets: Vec::new(),
             presence_change_count: 0.0,
             telemetry,
+            telemetry_cache: OccupantTelemetryCache::default(),
         }
     }
 
@@ -529,17 +544,34 @@ impl Actor for Occupant {
         let dispatched = out.len() - before;
 
         // Populate telemetry channels for structured observability.
-        self.telemetry
-            .set("away", presence_as_f64(current_presence));
-        self.telemetry
-            .set("transition", if is_transition { 1.0 } else { 0.0 });
-        self.telemetry.set("signals_count", dispatched as f64);
-        self.telemetry.set("current_step", self.current_step as f64);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.away,
+            "away",
+            presence_as_f64(current_presence),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.transition,
+            "transition",
+            if is_transition { 1.0 } else { 0.0 },
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.signals_count,
+            "signals_count",
+            dispatched as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.current_step,
+            "current_step",
+            self.current_step as f64,
+        );
         if is_transition {
             self.presence_change_count += 1.0;
         }
-        self.telemetry
-            .set("presence_changes", self.presence_change_count);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.presence_changes,
+            "presence_changes",
+            self.presence_change_count,
+        );
 
         if dispatched > 0 || is_transition {
             tracing::debug!(

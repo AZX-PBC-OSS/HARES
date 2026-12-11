@@ -26,8 +26,8 @@ use hares_output::{
 use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
     AmbientLocation, CoreOutput, CustomAccumulator, EndUse, EquipmentId, FluidType, HaresError,
-    HumidityAccumulator, LoopId, PortDeclaration, PortSlots, ThermalAccumulator, Warning, ZoneId,
-    telemetry_keys as tk,
+    HumidityAccumulator, LoopId, PortDeclaration, PortSlots, TelemetrySlotCache,
+    ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
 };
 
 use crate::Actor;
@@ -55,6 +55,57 @@ pub(super) fn is_live_telemetry_name(
     name: &str,
 ) -> bool {
     name == tk::HUMIDITY_SOLVER_TELEMETRY_KEY || live_names.contains_key(name)
+}
+
+/// The slot caches [`Dwelling::check_step_invariants`] reads one live
+/// equipment's invariant telemetry through, so a steady-state step resolves
+/// each dense slot without hashing its key. One entry per live equipment in
+/// equipment-vector order, rebuilt with the roster: a cache minted against a
+/// departed equipment's map never answers for its replacement, and the scan
+/// never silently truncates as the roster grows.
+pub(super) struct EquipmentInvariantCaches {
+    /// One cache per `tank_node_<i>_c` key, parallel to the dwelling's fixed
+    /// tank-node key list; empty for non-water-heating equipment.
+    pub(super) tank_node_temps: Vec<TelemetrySlotCache>,
+    /// The four static EV capacity/degradation keys; unused for non-EV
+    /// equipment.
+    pub(super) ev_capacity: EvCapacityCaches,
+}
+
+/// The four static EV keys [`Dwelling::check_step_invariants`] reads through
+/// slot caches.
+#[derive(Default)]
+pub(super) struct EvCapacityCaches {
+    pub(super) capacity_kwh: TelemetrySlotCache,
+    pub(super) capacity_kwh_rated: TelemetrySlotCache,
+    pub(super) capacity_fade_pct: TelemetrySlotCache,
+    pub(super) battery_temp_c: TelemetrySlotCache,
+}
+
+/// Builds the invariant-read caches for `equipment`, one entry per equipment
+/// in equipment-vector order: the order [`Dwelling::check_step_invariants`]
+/// scans, so the zip between the two never truncates a live equipment's
+/// reads. Tank-node caches are sized to the dwelling's fixed tank-node key
+/// list and allocated only for water heating; EV caches are always present
+/// but read only for EV equipment.
+pub(super) fn build_invariant_read_caches(
+    equipment: &[&dyn Equipment],
+    tank_node_key_count: usize,
+) -> Vec<EquipmentInvariantCaches> {
+    equipment
+        .iter()
+        .map(|eq| {
+            let tank_node_temps = if eq.descriptor().end_use == EndUse::WATER_HEATING {
+                vec![TelemetrySlotCache::default(); tank_node_key_count]
+            } else {
+                Vec::new()
+            };
+            EquipmentInvariantCaches {
+                tank_node_temps,
+                ev_capacity: EvCapacityCaches::default(),
+            }
+        })
+        .collect()
 }
 
 /// The values the per-step path reads that derive from the equipment and
@@ -96,6 +147,9 @@ pub(super) struct RosterCaches {
     /// the model can produce, declared once, typed. Readable from build on,
     /// before the first step.
     pub(super) catalogue: Arc<Catalogue>,
+    /// The invariant-read slot caches, one per live equipment in
+    /// equipment-vector order (see [`EquipmentInvariantCaches`]).
+    pub(super) invariant_reads: Vec<EquipmentInvariantCaches>,
 }
 
 impl Default for RosterCaches {
@@ -110,6 +164,7 @@ impl Default for RosterCaches {
             expected_columns: std::collections::HashSet::new(),
             recording: RecordingLayer::default(),
             catalogue: Arc::new(Catalogue::default()),
+            invariant_reads: Vec::new(),
         }
     }
 }
@@ -181,6 +236,9 @@ struct RosterPlan {
     output: OutputCachesPlan,
     /// The catalogue built from the prospective roster's declarations.
     catalogue: Arc<Catalogue>,
+    /// The invariant-read slot caches for the prospective roster, one per
+    /// equipment in the plan's `equipment` order.
+    invariant_reads: Vec<EquipmentInvariantCaches>,
 }
 
 /// The actor roster a roster change commits: which live actors stay (by
@@ -1536,6 +1594,10 @@ impl Dwelling {
             .map(|(id, eq)| (id, eq.core_output().clone()))
             .collect();
 
+        // The invariant-read caches are aligned to the equipment-vector order
+        // `check_step_invariants` scans, not to the stage-rank execution order.
+        let invariant_reads = build_invariant_read_caches(equipment, self.tank_node_keys.len());
+
         Ok(RosterPlan {
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
@@ -1548,6 +1610,7 @@ impl Dwelling {
             zones,
             output,
             catalogue,
+            invariant_reads,
         })
     }
 
@@ -1848,6 +1911,7 @@ impl Dwelling {
             .collect();
         self.step_failed = vec![false; plan.equipment_ids.len()];
         self.roster.equipment_ids = plan.equipment_ids;
+        self.roster.invariant_reads = plan.invariant_reads;
         // The environment snapshot follows the roster at once: removed
         // equipment leaves it, and joining equipment is seeded with its own
         // current core output (identical to what the end-of-step snapshot

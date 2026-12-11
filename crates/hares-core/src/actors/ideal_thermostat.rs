@@ -25,7 +25,7 @@ use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_equipment::hvac::ThermalSetpoints;
 use hares_types::{
     ControlCapabilities, ControlSignal, EnvironmentState, EquipmentId, HaresError, Telemetry,
-    TelemetryField,
+    TelemetryField, TelemetrySlotCache,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +115,16 @@ impl OverrideState {
     }
 }
 
+/// Per-channel slot caches for [`IdealThermostat`]'s hot-loop telemetry
+/// writes; a schema-generation mismatch refreshes a cache in place.
+#[derive(Debug, Default)]
+struct IdealThermostatTelemetryCache {
+    heating_setpoint_c: TelemetrySlotCache,
+    cooling_setpoint_c: TelemetrySlotCache,
+    deadband_c: TelemetrySlotCache,
+    setpoint_inversion_rejected: TelemetrySlotCache,
+}
+
 /// Actor that pushes external thermostat setpoint overrides to equipment.
 ///
 /// This actor models user-driven thermostat changes (hold mode, away mode,
@@ -145,6 +155,9 @@ pub struct IdealThermostat {
     unit: ActorTarget,
     /// Actor telemetry: observable decision state for diagnostics.
     telemetry: Telemetry,
+    /// Per-channel slot caches for the hot-loop telemetry writes, so a
+    /// steady-state `decide` resolves each dense slot without hashing its key.
+    telemetry_cache: IdealThermostatTelemetryCache,
     /// Equipment hysteresis/deadband half-width (°C), used by `decide()` to
     /// validate setpoint ordering via `ThermalSetpoints::validate_for_deadband`.
     /// Defaults to 1.0 °C (matches `ThermostatConfig::default()`).
@@ -196,6 +209,7 @@ impl IdealThermostat {
             },
             override_state: OverrideState::default(),
             telemetry,
+            telemetry_cache: IdealThermostatTelemetryCache::default(),
             hysteresis_c: 1.0,
             override_violation: None,
             missing_target: None,
@@ -348,18 +362,27 @@ impl Actor for IdealThermostat {
         // state is tracked by Option<f64> fields on OverrideState. Telemetry
         // is a display layer; consumers needing to distinguish "0.0°C
         // override" from "no override" should read override_state() directly.
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.heating_setpoint_c,
             "heating_setpoint_c",
             self.override_state.heating_setpoint_c.unwrap_or(0.0),
         );
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.cooling_setpoint_c,
             "cooling_setpoint_c",
             self.override_state.cooling_setpoint_c.unwrap_or(0.0),
         );
-        self.telemetry
-            .set("deadband_c", self.override_state.deadband_c.unwrap_or(0.0));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.deadband_c,
+            "deadband_c",
+            self.override_state.deadband_c.unwrap_or(0.0),
+        );
         // Reset inversion flag each step; set to 1.0 only when rejected below.
-        self.telemetry.set("setpoint_inversion_rejected", 0.0);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.setpoint_inversion_rejected,
+            "setpoint_inversion_rejected",
+            0.0,
+        );
 
         if !self.override_state.is_active() {
             return;
@@ -383,7 +406,11 @@ impl Actor for IdealThermostat {
                 // with a typed error) and the emission is rejected with the
                 // `setpoint_inversion_rejected` telemetry flag so the
                 // rejection is auditable.
-                self.telemetry.set("setpoint_inversion_rejected", 1.0);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_cache.setpoint_inversion_rejected,
+                    "setpoint_inversion_rejected",
+                    1.0,
+                );
                 self.override_violation = Some(format!(
                     "setpoint deadband violation in IdealThermostat '{}': \
                      heating={heat}°C, cooling={cool}°C, gap={gap:.2}°C < required {required:.2}°C",

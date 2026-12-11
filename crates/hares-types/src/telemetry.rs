@@ -112,11 +112,13 @@ pub struct TelemetrySlot {
 ///
 /// A producer or consumer holds one cache per key it reads or writes
 /// repeatedly and refreshes it through [`TelemetrySlotCache::get`],
-/// [`Telemetry::set_cached`] or [`Telemetry::try_set_cached`]. The cache
-/// records both a hit (the dense index) and a miss (`None`), so a
-/// permanently absent key costs one hash and then nothing, and a schema
-/// change (lazy registration, `unregister`, `load_state`) invalidates it by
-/// the generation mismatch alone. `schema_id == 0` is the uninitialised
+/// [`Telemetry::set_cached`], [`Telemetry::set_existing_cached`] or
+/// [`Telemetry::try_set_cached`]. The cache
+/// records both a hit (the dense index) and a miss (`None`), so a cached
+/// read of a permanently absent key costs one hash and then nothing. Write
+/// fallbacks follow each method's contract. A schema change (lazy
+/// registration, `unregister`, `load_state`) invalidates the cache by the
+/// generation mismatch alone. `schema_id == 0` is the uninitialised
 /// sentinel (no live schema ever carries it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TelemetrySlotCache {
@@ -501,6 +503,39 @@ impl Telemetry {
         self.set_or_register(key, value);
         cache.schema_id = self.schema.id;
         cache.slot = self.schema.slot(key);
+    }
+
+    /// Updates `key` through a reusable per-key cache with [`Self::set`]'s
+    /// exact fallback semantics: the key must already be registered, and a
+    /// cached miss latches the unknown key without registering it.
+    ///
+    /// On a generation match and a finite value the cached dense index makes
+    /// the write a bounds-checked store with no key hashing; a stale
+    /// generation re-resolves the key against the current schema, and a
+    /// cached miss or a non-finite value routes through [`Self::set`] (never
+    /// [`Self::set_or_register`]), so `unknown_key_latch`, `non_finite_latch`,
+    /// sealed-map rejection and `unregister` invalidation behave exactly as a
+    /// keyed `set` does. Unlike [`Self::set_cached`], an absent key is never
+    /// registered: a producer that owns a fixed channel set and must not grow
+    /// the schema uses this instead.
+    #[inline]
+    pub fn set_existing_cached(&mut self, cache: &mut TelemetrySlotCache, key: &str, value: f64) {
+        if cache.schema_id != self.schema.id {
+            cache.schema_id = self.schema.id;
+            cache.slot = self.schema.slot(key);
+        }
+        if let Some(index) = cache.slot {
+            let slot = TelemetrySlot {
+                schema_id: cache.schema_id,
+                index,
+            };
+            if self.set_slot(slot, value) {
+                return;
+            }
+        }
+        // A cached miss, a stale slot, or a non-finite value: the keyed path
+        // latches and logs exactly as `set` always did, and never registers.
+        self.set(key, value);
     }
 
     /// Writes `value` through a cache without a key, returning `true` when
@@ -1418,6 +1453,103 @@ mod tests {
         // The declared key still takes its cached fast path.
         telemetry.set_cached(&mut cache, "declared", 2.0);
         assert_eq!(telemetry.get("declared"), Some(2.0));
+    }
+
+    #[test]
+    fn set_existing_cached_writes_registered_keys_and_refreshes_stale_generations() {
+        let mut telemetry = Telemetry::new();
+        telemetry.insert("power", 1.0);
+        let mut cache = TelemetrySlotCache::default();
+
+        // The first write resolves the cache; the second takes the cached slot.
+        telemetry.set_existing_cached(&mut cache, "power", 2.0);
+        assert_eq!(telemetry.get("power"), Some(2.0));
+        telemetry.set_existing_cached(&mut cache, "power", 3.0);
+        assert_eq!(telemetry.get("power"), Some(3.0));
+
+        // A structural insert invalidates the generation: the write refreshes
+        // and lands on the same key, never a shifted one.
+        telemetry.insert("other", 0.0);
+        telemetry.set_existing_cached(&mut cache, "power", 4.0);
+        assert_eq!(telemetry.get("power"), Some(4.0));
+        assert_eq!(telemetry.get("other"), Some(0.0));
+
+        // A successful unregister is structural too: the already-resolved
+        // cache must refresh, then latch the withdrawn key as unknown rather
+        // than writing the tail key that shifted into its old slot.
+        telemetry.insert("tail", 6.0);
+        let mut other_cache = TelemetrySlotCache::default();
+        telemetry.set_existing_cached(&mut other_cache, "other", 1.0);
+        telemetry.unregister("other");
+        telemetry.set_existing_cached(&mut other_cache, "other", 5.0);
+        assert_eq!(telemetry.get("other"), None);
+        assert!(!telemetry.contains_key("other"));
+        assert_eq!(telemetry.get("tail"), Some(6.0));
+        assert_eq!(telemetry.unknown_key_latch(), Some("other"));
+    }
+
+    #[test]
+    fn set_existing_cached_latches_unknown_keys_without_registering() {
+        let mut telemetry = Telemetry::new();
+        telemetry.insert("declared", 1.0);
+        let mut cache = TelemetrySlotCache::default();
+
+        telemetry.set_existing_cached(&mut cache, "absent", 9.0);
+        assert!(!telemetry.contains_key("absent"));
+        assert_eq!(telemetry.get("absent"), None);
+        assert_eq!(telemetry.unknown_key_latch(), Some("absent"));
+
+        // The same on a sealed declaration map: an undeclared key latches and
+        // is never registered, while a declared key keeps its cached path.
+        let fields = vec![TelemetryField::power_kw("declared", "declared")];
+        let mut sealed = Telemetry::from_fields(&fields);
+        let mut sealed_cache = TelemetrySlotCache::default();
+        sealed.set_existing_cached(&mut sealed_cache, "undeclared", 9.0);
+        assert!(!sealed.contains_key("undeclared"));
+        assert_eq!(sealed.unknown_key_latch(), Some("undeclared"));
+        let mut declared_cache = TelemetrySlotCache::default();
+        sealed.set_existing_cached(&mut declared_cache, "declared", 2.0);
+        assert_eq!(sealed.get("declared"), Some(2.0));
+    }
+
+    #[test]
+    fn set_existing_cached_latches_non_finite_without_overwriting() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut telemetry = Telemetry::new();
+            telemetry.insert("power", 1.0);
+            let mut cache = TelemetrySlotCache::default();
+            telemetry.set_existing_cached(&mut cache, "power", 2.0);
+
+            telemetry.set_existing_cached(&mut cache, "power", bad);
+            assert_eq!(
+                telemetry.get("power"),
+                Some(2.0),
+                "a rejected non-finite write must leave the stored value untouched"
+            );
+            let latch = telemetry
+                .non_finite_latch()
+                .expect("each rejected non-finite write must latch independently");
+            assert_eq!(latch.0, "power");
+            assert_eq!(latch.1.to_bits(), bad.to_bits());
+        }
+    }
+
+    #[test]
+    fn set_existing_cached_repopulates_a_withdrawn_slot() {
+        let mut telemetry = Telemetry::new();
+        telemetry.insert("power", 1.0);
+        let mut cache = TelemetrySlotCache::default();
+        telemetry.set_existing_cached(&mut cache, "power", 2.0);
+
+        telemetry.remove("power");
+        assert_eq!(telemetry.get("power"), None);
+
+        // `remove` is not structural: the cached slot still points at the key,
+        // so the next write takes the value back without latching.
+        telemetry.set_existing_cached(&mut cache, "power", 7.0);
+        assert_eq!(telemetry.get("power"), Some(7.0));
+        assert_eq!(telemetry.unknown_key_latch(), None);
+        assert_eq!(telemetry.non_finite_latch(), None);
     }
 
     #[test]
