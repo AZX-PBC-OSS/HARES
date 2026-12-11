@@ -656,7 +656,21 @@ impl Dwelling {
     /// state" convention, valid only for an actor whose own `save_state` is
     /// empty: for a stateful actor it can only be truncation or corruption,
     /// and loading it would silently discard the decision state.
+    ///
+    /// The actor-count check is symmetric and up front: the checkpoint must
+    /// carry exactly one state per live actor before any blob is matched, so
+    /// a roster change in either direction (a `Manual` EV's checkpoint into
+    /// an `Auto` dwelling, or an `Auto` EV's checkpoint into a `Manual`
+    /// dwelling) fails closed instead of matching a subset and silently
+    /// dropping the unmatched state.
     fn matched_actor_blobs<'cp>(&self, cp: &'cp DwellingCheckpoint) -> Result<Vec<&'cp [u8]>> {
+        if cp.actor_states.len() != self.actors.len() {
+            return Err(HaresError::Io(format!(
+                "checkpoint actor count mismatch: checkpoint has {} actor states, dwelling has {} actors",
+                cp.actor_states.len(),
+                self.actors.len()
+            )));
+        }
         let by_name: HashMap<&str, &ActorStateCheckpoint> = cp
             .actor_states
             .iter()
@@ -665,7 +679,11 @@ impl Dwelling {
         let mut blobs = Vec::with_capacity(self.actors.len());
         for actor in &self.actors {
             let Some(state) = by_name.get(actor.name()) else {
-                continue;
+                return Err(HaresError::Io(format!(
+                    "checkpoint missing actor state for '{}': the dwelling and the \
+                     checkpoint were built from different actor rosters",
+                    actor.name()
+                )));
             };
             let expected = actor.checkpoint_version();
             if state.schema_version != expected {
@@ -694,13 +712,6 @@ impl Dwelling {
                 }
             }
             blobs.push(state.blob.as_slice());
-        }
-        if blobs.len() != self.actors.len() {
-            return Err(HaresError::Io(format!(
-                "checkpoint actor count mismatch: checkpoint has {} actor states, dwelling has {} actors",
-                blobs.len(),
-                self.actors.len()
-            )));
         }
         Ok(blobs)
     }

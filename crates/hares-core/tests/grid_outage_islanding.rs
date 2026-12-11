@@ -28,8 +28,8 @@ use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig, EvConfig};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
-    ChargingStrategy, ControlSignal, DRLevel, EndUse, EnvironmentState, PlugInPolicy,
-    ScheduleSource, TelemetryField, Warning,
+    ChargingStrategy, ControlSignal, DRLevel, EndUse, EvDriverMode, PlugInPolicy, ScheduleSource,
+    Warning,
 };
 use rand::SeedableRng;
 
@@ -41,38 +41,6 @@ const FLAT_TARIFF: &str = include_str!("../../../tests/fixtures/golden/flat_tari
 const EV_CAPACITY_J: f64 = 8.0 * 3.6e6;
 /// The test battery pack (the shared battery helper's capacity).
 const BATTERY_CAPACITY_J: f64 = 10.0 * 3.6e6;
-
-/// A supplied no-op driver: it holds the `EvDriver:<equipment>` name so the
-/// built-in driver seed builds nothing, and dispatches nothing: the
-/// manual-control configuration an externally latched setpoint needs to
-/// survive. (The auto-registered driver re-asserts a standing SOCTarget
-/// every plugged-in step at the Schedule tier, and the EV's SOCTarget arm
-/// clears a latched PowerSetpoint, so an external setpoint cannot coexist
-/// with the driver's own vote; the tier fight is resolved by
-/// configuration, never by signal priority.)
-struct SilentEvDriver {
-    name: String,
-}
-
-impl SilentEvDriver {
-    fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-        }
-    }
-}
-
-impl Actor for SilentEvDriver {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn output_variables(&self) -> &[TelemetryField] {
-        &[]
-    }
-
-    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<hares_control::DispatchRequest>) {}
-}
 
 /// The driver the V2G scenario runs with: its own export vote is the
 /// negative setpoint (price above the threshold, pack above the strategy
@@ -211,6 +179,7 @@ fn add_ev(
     initial_soc: f64,
     v2l: bool,
     v2g: bool,
+    driver_mode: EvDriverMode,
     actors: Vec<Box<dyn Actor>>,
 ) {
     let cfg = EvConfig {
@@ -246,7 +215,7 @@ fn add_ev(
         plug_in_policy: None,
         power_limit_w: None,
         initial_connection_state: None,
-        driver_mode: None,
+        driver_mode: Some(driver_mode),
         power_factor: None,
         charger_capacity_va: None,
         cc_cv_transition_soc: None,
@@ -689,9 +658,9 @@ fn islanded_unserved_load_warns_once_in_watts() {
 /// An EV parked at its V2L reserve with an externally latched export
 /// setpoint cannot hold the bus: the commanded discharge delivers zero
 /// watts (the floor curtails it), so the island source is phantom and the
-/// bus stays dead. The silent driver holds the `EvDriver:EV` name so the
-/// auto-registered driver builds nothing and the external setpoint
-/// survives (the driver's standing SOCTarget would clear it).
+/// bus stays dead. The EV runs `Manual` so no built-in driver builds and
+/// the external setpoint survives (the driver's standing SOCTarget would
+/// clear it).
 #[test]
 fn ev_at_discharge_floor_with_latched_export_does_not_hold_bus() {
     let mut dwelling = build_dwelling_with_base_load("ev-floor");
@@ -700,7 +669,8 @@ fn ev_at_discharge_floor_with_latched_export_does_not_hold_bus() {
         0.2,
         true,
         false,
-        vec![Box::new(SilentEvDriver::new("EvDriver:EV"))],
+        EvDriverMode::Manual,
+        Vec::new(),
     );
 
     // Latch the V2L export command; the pack sits exactly at its reserve.
@@ -749,7 +719,8 @@ fn dr_shed_ev_does_not_island() {
         0.5,
         false,
         true,
-        vec![Box::new(SilentEvDriver::new("EvDriver:EV"))],
+        EvDriverMode::Manual,
+        Vec::new(),
     );
 
     dwelling.apply_control(
@@ -799,6 +770,7 @@ fn island_follows_ev_delivery_and_collapses_when_it_stops() {
         0.45,
         false,
         true,
+        EvDriverMode::Auto,
         vec![Box::new(v2g_driver())],
     );
 
@@ -866,7 +838,14 @@ fn island_follows_ev_delivery_and_collapses_when_it_stops() {
 fn islanded_pack_energy_is_bounded_by_island_sources() {
     let mut dwelling = build_dwelling_with_base_load_for("ev-charge-clamp", 3600);
     add_battery(&mut dwelling, 1.0);
-    add_ev(&mut dwelling, 0.3, false, false, Vec::new());
+    add_ev(
+        &mut dwelling,
+        0.3,
+        false,
+        false,
+        EvDriverMode::Auto,
+        Vec::new(),
+    );
 
     dwelling.step().expect("nominal step");
     dwelling

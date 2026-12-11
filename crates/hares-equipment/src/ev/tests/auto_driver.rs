@@ -499,7 +499,7 @@ fn actor_seed_returns_ev_seed_for_every_charging_strategy() {
 
 /// An omitted `driver_mode` and an explicit `"Auto"` are the same
 /// configuration: both attach the built-in driver, and for every
-/// `ChargingStrategy` variant the two produce byte-identical seeds. This
+/// `ChargingStrategy` variant the two produce identical seeds. This
 /// pins the backward-compatibility contract that an omitted field resolves
 /// to `Auto` without changing the existing `ActorSeed::Ev`.
 #[test]

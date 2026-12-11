@@ -13,13 +13,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hares_core::actor::Actor;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_equipment::der1547::{Der1547Settings, GridCode};
 use hares_equipment::ev::Ev;
 use hares_equipment::{Equipment, EquipmentConfig, EvConfig};
 use hares_input::{DefaultsSource, GridServiceConfig, InputSource, WeatherInput};
-use hares_types::{ControlSignal, EnvironmentState, PortSlots, TelemetryField};
+use hares_types::{ControlSignal, EvDriverMode, PortSlots};
 use serde_json::json;
 
 fn repo_root() -> PathBuf {
@@ -110,9 +109,9 @@ fn fifty_hz_der() -> serde_json::Value {
 }
 
 /// A V2G-capable EV whose IEEE 1547 layer is `der_1547` (`None` leaves the
-/// layer unconfigured). The pack starts well above its reserve so the export
-/// leg can run.
-fn v2g_ev_config(der_1547: Option<Der1547Settings>) -> EquipmentConfig {
+/// layer unconfigured) and whose driver mode is `driver_mode`. The pack
+/// starts well above its reserve so the export leg can run.
+fn v2g_ev_config(der_1547: Option<Der1547Settings>, driver_mode: EvDriverMode) -> EquipmentConfig {
     let cfg = EvConfig {
         equipment_id: None,
         capacity_j: 8.0 * 3.6e6,
@@ -146,7 +145,7 @@ fn v2g_ev_config(der_1547: Option<Der1547Settings>) -> EquipmentConfig {
         plug_in_policy: None,
         power_limit_w: None,
         initial_connection_state: None,
-        driver_mode: None,
+        driver_mode: Some(driver_mode),
         power_factor: None,
         charger_capacity_va: None,
         cc_cv_transition_soc: None,
@@ -181,25 +180,6 @@ fn dwelling_init_error(config: DwellingConfig, message: &str) -> String {
         Ok(_) => panic!("{message}"),
         Err(err) => err.to_string(),
     }
-}
-
-/// A supplied no-op driver holds the built-in EV driver's name without
-/// issuing its standing charge target, leaving the external export setpoint
-/// in force through the dwelling's dispatch passes.
-struct ManualEvDriver {
-    name: String,
-}
-
-impl Actor for ManualEvDriver {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn output_variables(&self) -> &[TelemetryField] {
-        &[]
-    }
-
-    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<hares_control::DispatchRequest>) {}
 }
 
 fn pv_telemetry(dwelling: &Dwelling) -> &hares_types::Telemetry {
@@ -562,9 +542,12 @@ fn configured_as_nzs_grid_code_reports_stage_one_and_governs_the_ev_storage() {
     // inverter: the profile attaches and governs it at nominal.
     let mut env = dwelling.latest_env().clone();
     env.grid.frequency_hz = 50.0;
-    let ev_config = v2g_ev_config(Some(Der1547Settings::from_grid_code(
-        GridCode::AsNzs4777_2RegionA,
-    )));
+    let ev_config = v2g_ev_config(
+        Some(Der1547Settings::from_grid_code(
+            GridCode::AsNzs4777_2RegionA,
+        )),
+        EvDriverMode::Auto,
+    );
     let mut ev = Ev::new(ev_config.clone());
     ev.init(&ev_config, &env)
         .expect("the EV's energy-storage profile attaches");
@@ -640,7 +623,7 @@ fn an_unconfigured_v2g_ev_watches_the_fifty_hz_band() {
     dwelling.step().expect("the first step");
     let env = dwelling.latest_env().clone();
 
-    let ev_config = v2g_ev_config(None);
+    let ev_config = v2g_ev_config(None, EvDriverMode::Auto);
     let mut ev = Ev::new(ev_config.clone());
     ev.init(&ev_config, &env).expect("init the unconfigured EV");
 
@@ -684,9 +667,10 @@ fn a_configured_fifty_hz_ev_rides_droops_trips_and_reconnects() {
     dwelling.step().expect("the first step");
     let env = dwelling.latest_env().clone();
 
-    let ev_config = v2g_ev_config(Some(
-        serde_json::from_value(fifty_hz_der()).expect("the 50 Hz profile parses"),
-    ));
+    let ev_config = v2g_ev_config(
+        Some(serde_json::from_value(fifty_hz_der()).expect("the 50 Hz profile parses")),
+        EvDriverMode::Auto,
+    );
     let mut ev = Ev::new(ev_config.clone());
     ev.init(&ev_config, &env)
         .expect("a 50 Hz EV profile attaches to a 50 Hz service");
@@ -755,20 +739,16 @@ fn a_configured_fifty_hz_ev_rides_and_droops_through_dwelling_dispatch() {
         json!({"Battery": {"bms_mode": "\"Manual\""}}),
     );
     let mut dwelling = Dwelling::from_config(config).expect("construction");
-    let ev_config = v2g_ev_config(Some(
-        serde_json::from_value(fifty_hz_der()).expect("the 50 Hz profile parses"),
-    ));
+    let ev_config = v2g_ev_config(
+        Some(serde_json::from_value(fifty_hz_der()).expect("the 50 Hz profile parses")),
+        EvDriverMode::Manual,
+    );
     let mut ev = Ev::new(ev_config.clone());
     ev.init(&ev_config, dwelling.latest_env())
         .expect("the 50 Hz EV attaches to the 50 Hz dwelling");
     dwelling
-        .add_equipment_with_actors(
-            Box::new(ev),
-            vec![Box::new(ManualEvDriver {
-                name: "EvDriver:EV #1".to_string(),
-            })],
-        )
-        .expect("the EV and its manual driver join the dwelling roster");
+        .add_equipment(Box::new(ev))
+        .expect("the manual EV joins the dwelling roster without a built-in driver");
 
     dwelling.step().expect("the nominal step");
     let ev = equipment_telemetry(&dwelling, "EV #1");
@@ -866,9 +846,10 @@ fn a_der_profile_nominal_must_match_the_service_for_every_class() {
     dwelling.step().expect("the first step");
     let env = dwelling.latest_env().clone();
 
-    let sixty_ev = v2g_ev_config(Some(
-        serde_json::from_value(json!({"category": "II"})).expect("the 60 Hz profile parses"),
-    ));
+    let sixty_ev = v2g_ev_config(
+        Some(serde_json::from_value(json!({"category": "II"})).expect("the 60 Hz profile parses")),
+        EvDriverMode::Auto,
+    );
     let mut ev = Ev::new(sixty_ev.clone());
     let err = ev
         .init(&sixty_ev, &env)
@@ -879,9 +860,10 @@ fn a_der_profile_nominal_must_match_the_service_for_every_class() {
     );
 
     // The control: the matching 50 Hz profile attaches cleanly.
-    let fifty_ev = v2g_ev_config(Some(
-        serde_json::from_value(fifty_hz_der()).expect("the 50 Hz profile parses"),
-    ));
+    let fifty_ev = v2g_ev_config(
+        Some(serde_json::from_value(fifty_hz_der()).expect("the 50 Hz profile parses")),
+        EvDriverMode::Auto,
+    );
     let mut ev = Ev::new(fifty_ev.clone());
     ev.init(&fifty_ev, &env)
         .expect("a 50 Hz EV profile attaches to a 50 Hz service");
