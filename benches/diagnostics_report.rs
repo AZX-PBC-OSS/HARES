@@ -7,13 +7,13 @@
 //!
 //! - Once per arm, untimed: `DwellingBlueprint::from_config` parses the
 //!   HPXML, weather, schedule, and defaults.
-//! - Per iteration, in the untimed `iter_batched` setup:
+//! - Per iteration, in the untimed `iter_batched_ref` setup:
 //!   `blueprint.build()` assembles the dwelling (the fixture disables
 //!   warm-up, so the build is assembly alone).
 //! - Timed: `engine.run_dwelling`, the 1,440 one-minute steps, the
 //!   diagnostics report's per-step recording and write, and the run's
-//!   finalisation. The timed closure returns the result's `Arc<RunResult>`,
-//!   so its drop lands outside the measured region.
+//!   finalisation. `iter_batched_ref` drops both the result's
+//!   `Arc<RunResult>` and the dwelling after the measured region.
 //!
 //! The without side pays nothing for the diagnostics (no schema columns,
 //! no per-step capture, no post-hoc accumulator); the with side's delta
@@ -44,11 +44,11 @@ fn bench_diagnostics_report(c: &mut Criterion) {
             .expect("diagnostics benchmark blueprint");
         let sim_config = blueprint.settings().sim_config.clone();
         group.bench_function(format!("simulate/{label}"), |b| {
-            b.iter_batched(
+            b.iter_batched_ref(
                 || blueprint.build().expect("diagnostics benchmark dwelling"),
-                |mut dwelling| {
+                |dwelling| {
                     engine
-                        .run_dwelling(&mut dwelling, &sim_config)
+                        .run_dwelling(dwelling, &sim_config)
                         .expect("diagnostics benchmark run")
                 },
                 BatchSize::PerIteration,
