@@ -1939,7 +1939,12 @@ mod tests {
         let mut eq = GasWH::new(cfg.clone());
         eq.init(&cfg, &e).unwrap();
 
-        eq.tank.node_temps_mut().fill(61.0);
+        // Keep the burner node cold enough to sustain an active heating call
+        // while another node exceeds the limit. The any-node cutout, not the
+        // thermostat's own satisfied setpoint, must end that call.
+        eq.tank.node_temps_mut().fill(40.0);
+        eq.tank.node_temps_mut()[0] = 61.0;
+        eq.burner_on = true;
         let mut p = ports();
         eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
 
@@ -2995,6 +3000,47 @@ mod tests {
             0.0,
             "an unconfigured unit must inject no pilot heat into the tank"
         );
+    }
+
+    /// Non-gas storage heaters share this equipment class but must not
+    /// acquire a gas pilot merely because no ignition input was configured.
+    #[test]
+    fn unconfigured_non_gas_storage_heaters_burn_no_pilot() {
+        for fuel_type in [
+            hares_types::FuelType::Oil,
+            hares_types::FuelType::Coal,
+            hares_types::FuelType::Wood,
+            hares_types::FuelType::WoodPellet,
+        ] {
+            let mut typed: crate::GasWaterHeaterConfig = config().typed().unwrap();
+            typed.fuel_type = fuel_type;
+            typed.pilot_power_w = None;
+            typed.initial_tank_temp_c = typed.setpoint_c;
+            let cfg = EquipmentConfig::from_typed(
+                "GWH".to_string(),
+                "Gas Water Heater".to_string(),
+                typed,
+            )
+            .unwrap();
+            let e = env(21.0);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+            assert_eq!(eq.pilot_power_w, 0.0, "{fuel_type:?}");
+            assert_eq!(p.fuel.get(fuel_type), 0.0, "{fuel_type:?}");
+            assert_eq!(
+                eq.core_output()
+                    .flows
+                    .fuel_w
+                    .expect("fuel output")
+                    .consumption_w,
+                0.0,
+                "{fuel_type:?}"
+            );
+        }
     }
 
     #[test]

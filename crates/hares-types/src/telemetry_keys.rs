@@ -851,7 +851,7 @@ pub const PILOT_HEAT_TO_WATER_W: &str = "pilot_heat_to_water_w";
 /// scope: internal
 pub const PILOT_HEAT_TO_AMBIENT_W: &str = "pilot_heat_to_ambient_w";
 
-/// Pilot combustion heat that leaves through the central flue [W]: the share
+/// Pilot combustion heat that leaves through the central flue (W): the share
 /// of the standing pilot's thermal power not captured by the tank. Distinct
 /// from [`FLUE_LOSS_W`], which is the main burner's flue loss only.
 ///
