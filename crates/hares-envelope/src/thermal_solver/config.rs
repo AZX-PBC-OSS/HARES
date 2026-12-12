@@ -1504,6 +1504,14 @@ mod tests {
             .validate(7)
             .expect_err("a non-finite SHGC must fail");
         assert!(err.to_string().contains("7"), "names the surface: {err}");
+
+        // Infinite equal optics pass the ordering check, but their derived
+        // absorptance is NaN and must still fail closed.
+        let err = window_props(f64::INFINITY, f64::INFINITY)
+            .validate(7)
+            .expect_err("a non-finite derived absorptance must fail");
+        assert!(err.contains("summer"), "names the season: {err}");
+        assert!(err.contains("absorptance"), "names the optics: {err}");
     }
 
     /// `radiation_frac` is the inward-flowing fraction `N_i`. A zero, negative,
@@ -1564,6 +1572,19 @@ mod tests {
         // This fixture also has normal-incidence `τ + α_sol > 1`, proving the
         // bound is checked on the diffuse-weighted sum only.
         assert!(transmittance + (shgc - transmittance) / boundary_n_i > 1.0);
+
+        // The tolerance admits roundoff at the physical boundary, but not a
+        // materially over-limit construction.
+        win.radiation_frac = (shgc - transmittance) / (1.0 + 0.5e-12 - transmittance * g);
+        assert!(
+            win.validate(3).is_ok(),
+            "roundoff inside the 1e-12 tolerance must be accepted"
+        );
+        win.radiation_frac = (shgc - transmittance) / (1.0 + 2.0e-12 - transmittance * g);
+        assert!(
+            win.validate(3).is_err(),
+            "an excess beyond the 1e-12 tolerance must be rejected"
+        );
 
         win.radiation_frac = boundary_n_i * 0.9;
         let err = win

@@ -20164,10 +20164,12 @@ latent_gain_fraction = 0.08
         );
     }
 
-    /// The load test's candidate is the heavyweight conditioned 900: on
-    /// day 3 the temperature residuals pass (0.30/0.34) while the daily
-    /// peak heating still changes 11.6 percent, so the default loads
-    /// tolerance runs one more day than the loose 0.5.
+    /// The load test's candidate is the heavyweight conditioned 900. The
+    /// temperature tolerance is loosened to 0.5 so the day-3 temperature
+    /// residuals (0.408/0.000) pass and the load rule alone is measured: the
+    /// day-3 peak heating still changes 13.9 percent, so the default loads
+    /// tolerance runs one more day than the loose 0.5. At the default 0.4 the
+    /// day-3 temperature residual alone already demands that extra day.
     #[test]
     fn warmup_load_criterion_extends_warmup() {
         let bestest_days = |loads_tolerance: f64| {
@@ -20184,7 +20186,9 @@ latent_gain_fraction = 0.08
                 )
                 .replace(
                     "master_seed = 0",
-                    &format!("master_seed = 0\nwarmup = {{ loads_tolerance = {loads_tolerance} }}"),
+                    &format!(
+                        "master_seed = 0\nwarmup = {{ temperature_tolerance_c = 0.5, loads_tolerance = {loads_tolerance} }}"
+                    ),
                 );
             let dir = tempfile::tempdir().expect("temp dir");
             let path = dir.path().join("900.toml");
@@ -20200,7 +20204,7 @@ latent_gain_fraction = 0.08
         let days_loose_loads = bestest_days(0.5);
         assert_eq!(
             days_default_loads, 4,
-            "the default loads tolerance rejects the day-3 peak-heating change 0.116"
+            "the default loads tolerance rejects the day-3 peak-heating change 0.139"
         );
         assert_eq!(
             days_loose_loads, 3,

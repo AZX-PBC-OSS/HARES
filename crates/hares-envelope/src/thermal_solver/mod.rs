@@ -7429,7 +7429,7 @@ mod tests {
     /// must produce a larger delta than July, and the ratio must match the
     /// SHGC ratio exactly (0.46/0.35 ≈ 1.314).
     #[test]
-    fn winter_shading_uses_winter_transmittance() {
+    fn winter_shading_uses_winter_shgc() {
         let zone_temp = 20.0_f64;
         let outdoor_temp = zone_temp; // no conduction load, isolate solar effect
 
