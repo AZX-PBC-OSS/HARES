@@ -8768,8 +8768,9 @@ mod tests {
         );
     }
 
-    /// The withheld-TARP-correction counter counts the T-0034 limitation's
-    /// reach when the per-step correction is armed. The armed solver
+    /// The withheld-TARP-correction counter counts the documented
+    /// withheld-correction limitation's reach when the per-step correction
+    /// is armed. The armed solver
     /// (PerStepTarp, one interior-convection injection, vertical wall,
     /// static film 1/3.076) runs one step at two states:
     ///
@@ -8805,7 +8806,7 @@ mod tests {
         assert_eq!(
             solver.component_gains().tarp_negative_delta_skips,
             1,
-            "the withheld correction at ΔT = 1 K is the T-0034 limitation's \
+            "the withheld correction at ΔT = 1 K is the documented limitation's \
              one counted skip"
         );
 
