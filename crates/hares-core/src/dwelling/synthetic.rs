@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hares_input::{
-    Building, ColumnAggregation, ScheduleTimeSeries, ScheduleTimestampOrigin, SimulationConfig,
-    WeatherMeta, WeatherTimeSeries,
+    Building, ColumnAggregation, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    SimulationConfig, WeatherMeta, WeatherTimeSeries,
 };
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
@@ -2254,7 +2254,10 @@ pub(crate) fn build_synthetic_schedule(
         schedule: ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names,
-            columns: columns.into_iter().map(Arc::new).collect(),
+            columns: columns
+                .into_iter()
+                .map(ScheduleColumn::from_values)
+                .collect(),
             column_index,
             source_step_secs: step_secs,
             column_aggregations,
@@ -3344,7 +3347,7 @@ flow_schedule_m3_s = {schedule}
         let columns = &result.schedule.columns;
         let expanded = &columns[col];
         assert_eq!(expanded.len(), 24);
-        for (hour, &value) in expanded.iter().enumerate() {
+        for (hour, value) in expanded.iter().enumerate() {
             let expected = if (7..=17).contains(&hour) {
                 0.0
             } else if hour < 7 {

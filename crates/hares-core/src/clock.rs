@@ -218,6 +218,17 @@ impl SimClock {
     }
 }
 
+/// The Feb 29 midnight of `year` at `offset`, when that year has one and
+/// the offset resolves it unambiguously. The single date-construction the
+/// skip helpers share.
+fn feb29_midnight(offset: FixedOffset, year: i32) -> Option<DateTime<FixedOffset>> {
+    use chrono::TimeZone;
+    let feb29 = chrono::NaiveDate::from_ymd_opt(year, 2, 29)?;
+    offset
+        .from_local_datetime(&feb29.and_hms_opt(0, 0, 0).expect("midnight"))
+        .single()
+}
+
 /// The skipped Feb 29 days (their count) from the run's start up to and
 /// including the linear position `linear`: every Feb 29 midnight in
 /// `[start, linear]`. The step whose linear time lands on a skipped day's
@@ -226,17 +237,10 @@ pub(crate) fn skipped_feb29_days_from_start(
     start: DateTime<FixedOffset>,
     linear: DateTime<FixedOffset>,
 ) -> u32 {
-    use chrono::TimeZone;
     let offset = *start.offset();
     let mut count = 0u32;
     for year in start.year()..=linear.year() {
-        let Some(feb29) = chrono::NaiveDate::from_ymd_opt(year, 2, 29) else {
-            continue;
-        };
-        let Some(day_start) = offset
-            .from_local_datetime(&feb29.and_hms_opt(0, 0, 0).expect("midnight"))
-            .single()
-        else {
+        let Some(day_start) = feb29_midnight(offset, year) else {
             continue;
         };
         if day_start >= start && day_start <= linear {
@@ -244,6 +248,28 @@ pub(crate) fn skipped_feb29_days_from_start(
         }
     }
     count
+}
+
+/// The Feb 29 midnights in `[start, end]`, chronological, at the run's
+/// fixed offset. A caller that maps many linear positions to the run's
+/// calendar precomputes this once and advances a monotonic counter over
+/// it, reproducing [`skipped_feb29_days_from_start`] without rescanning
+/// the year range every step.
+pub(crate) fn feb29_midnights(
+    start: DateTime<FixedOffset>,
+    end: DateTime<FixedOffset>,
+) -> Vec<DateTime<FixedOffset>> {
+    let offset = *start.offset();
+    let mut midnights = Vec::new();
+    for year in start.year()..=end.year() {
+        let Some(day_start) = feb29_midnight(offset, year) else {
+            continue;
+        };
+        if day_start >= start && day_start <= end {
+            midnights.push(day_start);
+        }
+    }
+    midnights
 }
 
 /// The seconds of skipped Feb 29 days inside the run's calendar interval
@@ -390,5 +416,34 @@ mod tests {
             clock.mapped_end_for_steps(clock.total_steps()),
             DateTime::parse_from_rfc3339("2024-03-02T00:00:00-07:00").expect("parse")
         );
+    }
+
+    /// The precomputed Feb 29 midnight list is chronological and its prefix
+    /// count at any position equals the scalar skip count, so a monotonic
+    /// counter over it reproduces `skipped_feb29_days_from_start` exactly.
+    #[test]
+    fn feb29_midnights_prefix_counts_match_the_scalar_skip_count() {
+        let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("parse");
+        let end = DateTime::parse_from_rfc3339("2029-01-01T00:00:00-07:00").expect("parse");
+        let midnights = feb29_midnights(start, end);
+        assert_eq!(
+            midnights,
+            vec![
+                DateTime::parse_from_rfc3339("2024-02-29T00:00:00-07:00").expect("parse"),
+                DateTime::parse_from_rfc3339("2028-02-29T00:00:00-07:00").expect("parse"),
+            ],
+            "the list holds every Feb 29 in the interval, chronological"
+        );
+        for instant in [start, midnights[0], midnights[1], end] {
+            let prefix = midnights
+                .iter()
+                .filter(|midnight| **midnight <= instant)
+                .count();
+            assert_eq!(
+                prefix,
+                skipped_feb29_days_from_start(start, instant) as usize,
+                "prefix count at {instant} must match the scalar count"
+            );
+        }
     }
 }

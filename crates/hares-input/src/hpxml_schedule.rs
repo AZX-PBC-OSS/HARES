@@ -147,7 +147,7 @@ pub fn generate_default_schedule(
         generated.iter().map(|(_, _, agg)| *agg).collect();
     let columns: Vec<ScheduleColumn> = generated
         .into_iter()
-        .map(|(_, values, _)| Arc::new(values))
+        .map(|(_, values, _)| ScheduleColumn::from_values(values))
         .collect();
 
     let column_index: HashMap<String, usize> = column_names

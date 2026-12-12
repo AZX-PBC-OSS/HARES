@@ -92,10 +92,13 @@ pub fn parse_tmy3_str(contents: &str) -> Result<WeatherTimeSeries, WeatherError>
     let mut wind_dir_deg = Vec::with_capacity(n);
     // (year, month, day, hour_1_to_24) -- EPW end-of-interval convention.
     let mut timestamps: Vec<(i32, u32, u32, u32)> = Vec::with_capacity(n);
+    // One scratch buffer reused for every row's fields.
+    let mut fields: Vec<&str> = Vec::new();
 
     for (data_idx, line) in data_lines.iter().enumerate() {
         let row = data_idx + 3; // 1-based, accounting for 2 header lines
-        let fields: Vec<&str> = line.split(',').collect();
+        fields.clear();
+        fields.extend(line.split(','));
 
         let (year, month, day, hour) = parse_datetime(&fields, &col_map, row)?;
 
@@ -346,11 +349,14 @@ fn parse_datetime(
         .trim();
 
     // Parse MM/DD/YYYY.
-    let date = NaiveDate::parse_from_str(date_str, "%m/%d/%Y").map_err(|_| {
-        WeatherError::Parse(format!(
-            "row {row}: invalid date `{date_str}`; expected MM/DD/YYYY"
-        ))
-    })?;
+    let date = match parse_canonical_date(date_str) {
+        Some(date) => date,
+        None => NaiveDate::parse_from_str(date_str, "%m/%d/%Y").map_err(|_| {
+            WeatherError::Parse(format!(
+                "row {row}: invalid date `{date_str}`; expected MM/DD/YYYY"
+            ))
+        })?,
+    };
 
     // Parse HH:MM -- TMY3 uses 01:00–24:00 (end-of-interval convention).
     let (hh, mm) = parse_hhmm(time_str, row)?;
@@ -364,19 +370,31 @@ fn parse_datetime(
 }
 
 fn parse_hhmm(s: &str, row: usize) -> Result<(u32, u32), WeatherError> {
-    let parts: Vec<&str> = s.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return Err(WeatherError::Parse(format!(
-            "row {row}: invalid time `{s}`; expected HH:MM"
-        )));
-    }
-    let hh = parts[0]
+    let (hh, mm) = s.split_once(':').ok_or_else(|| {
+        WeatherError::Parse(format!("row {row}: invalid time `{s}`; expected HH:MM"))
+    })?;
+    let hh = hh
         .parse::<u32>()
         .map_err(|_| WeatherError::Parse(format!("row {row}: invalid hour in time `{s}`")))?;
-    let mm = parts[1]
+    let mm = mm
         .parse::<u32>()
         .map_err(|_| WeatherError::Parse(format!("row {row}: invalid minute in time `{s}`")))?;
     Ok((hh, mm))
+}
+
+/// Parse a canonical fixed-width `MM/DD/YYYY` date without chrono's format
+/// machinery. Returns `None` for any non-canonical shape or a date the
+/// calendar does not have, so the caller falls back to `parse_from_str`
+/// and its error.
+fn parse_canonical_date(raw: &str) -> Option<NaiveDate> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[2] != b'/' || bytes[5] != b'/' {
+        return None;
+    }
+    let month = crate::weather::parse_ascii_digits(&bytes[0..2])?;
+    let day = crate::weather::parse_ascii_digits(&bytes[3..5])?;
+    let year = crate::weather::parse_ascii_digits(&bytes[6..10])?;
+    NaiveDate::from_ymd_opt(year as i32, month, day)
 }
 
 fn parse_meta_f64(raw: &str, name: &str) -> Result<f64, WeatherError> {
@@ -656,6 +674,49 @@ mod tests {
             (routed - direct).abs() < 1e-12,
             "compute_sky_temp_c(0.0, db, dp, 0.0) must equal \
              clark_allen_sky_temp_c(db, dp): routed={routed}, direct={direct}"
+        );
+    }
+
+    /// The fixed-width date fast path agrees with chrono's
+    /// `parse_from_str` on canonical dates and defers every non-canonical
+    /// shape to it, so the accepted inputs and errors stay identical.
+    #[test]
+    fn canonical_date_fast_path_matches_parse_from_str() {
+        for raw in ["01/02/2021", "12/31/1999", "02/29/2020"] {
+            assert_eq!(
+                parse_canonical_date(raw),
+                chrono::NaiveDate::parse_from_str(raw, "%m/%d/%Y").ok(),
+                "the fast path agrees with parse_from_str for {raw}"
+            );
+            assert!(parse_canonical_date(raw).is_some(), "{raw} is canonical");
+        }
+        for raw in [
+            "1/2/2021",
+            "2021-01-02",
+            "01/02/21",
+            "02/30/2021",
+            "13/01/2021",
+        ] {
+            assert_eq!(
+                parse_canonical_date(raw),
+                None,
+                "{raw} is not canonical and falls back"
+            );
+        }
+
+        // The caller really falls back: chrono accepts this non-canonical
+        // date, and the parsed record keeps its calendar fields.
+        let raw = "1/1/2021";
+        NaiveDate::parse_from_str(raw, "%m/%d/%Y").expect("chrono accepts the fallback input");
+        let csv = make_tmy3_csv(false).replacen("01/01/2021,01:00", "1/1/2021,01:00", 1);
+        let parsed = parse_tmy3_str(&csv).expect("the parser uses chrono's fallback");
+        assert_eq!(
+            (
+                parsed.stamps[0].year,
+                parsed.stamps[0].month,
+                parsed.stamps[0].day
+            ),
+            (2021, 1, 1)
         );
     }
 }

@@ -6,7 +6,9 @@ use hares_core::{EnvironmentManager, SimClock};
 use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
 use hares_input::schedule::ColumnAggregation;
-use hares_input::{ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries};
+use hares_input::{
+    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries,
+};
 
 fn offset_east(seconds: i32) -> FixedOffset {
     FixedOffset::east_opt(seconds).expect("valid offset")
@@ -124,7 +126,7 @@ fn hourly_schedule(start: DateTime<FixedOffset>) -> ScheduleTimeSeries {
     ScheduleTimeSeries {
         timestamps: std::sync::Arc::new(timestamps),
         column_names: vec!["occupancy".to_string()],
-        columns: vec![std::sync::Arc::new(values)],
+        columns: vec![ScheduleColumn::from_values(values)],
         column_index: index,
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],

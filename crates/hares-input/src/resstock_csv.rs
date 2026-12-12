@@ -28,7 +28,7 @@
 
 use std::path::Path;
 
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 
 use hares_physics::constants::{ISA_LAPSE_COEFFICIENT, ISA_PRESSURE_EXPONENT};
 
@@ -123,22 +123,36 @@ pub fn parse_resstock_csv_str(
     // Constant pressure from elevation.
     let pressure_kpa = isa_pressure_kpa(elevation_m);
 
-    // First pass: parse all data rows.
-    struct RawRow {
-        year: i32,
-        month: u32,
-        day: u32,
-        hour: u32,
-        dry_bulb_c: f64,
-        rh_pct: f64,
-        wind_speed_m_s: f64,
-        wind_dir_deg: f64,
-        ghi_w_m2: f64,
-        dni_w_m2: f64,
-        dhi_w_m2: f64,
-    }
+    // The maximum column index the parser reads, checked once.
+    let max_idx = *[
+        col_indices.date_time,
+        col_indices.dry_bulb,
+        col_indices.rh,
+        col_indices.wind_speed,
+        col_indices.wind_dir,
+        col_indices.ghi,
+        col_indices.dni,
+        col_indices.dhi,
+    ]
+    .iter()
+    .max()
+    .expect("non-empty array");
 
-    let mut raw_rows: Vec<RawRow> = Vec::new();
+    // The columns are pushed directly, one pre-sized vector per field: no
+    // intermediate row struct and no transpose pass. The data rows are the
+    // non-empty lines past the header.
+    let data_rows = lines.clone().filter(|line| !line.trim().is_empty()).count();
+    let mut dry_bulb_c: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut rel_humidity_pct: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut wind_speed_m_s: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut wind_dir_deg: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut ghi_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut dni_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut dhi_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut record_stamps: Vec<crate::weather::RecordStamp> = Vec::with_capacity(data_rows);
+    let mut first_year: Option<i32> = None;
+    // One scratch buffer reused for every row's fields.
+    let mut fields: Vec<&str> = Vec::new();
 
     for (line_idx, line) in lines.enumerate() {
         let line = line.trim();
@@ -147,21 +161,8 @@ pub fn parse_resstock_csv_str(
         }
 
         let row_num = line_idx + 2; // 1-indexed, header is row 1
-        let fields: Vec<&str> = line.split(',').collect();
-
-        let max_idx = *[
-            col_indices.date_time,
-            col_indices.dry_bulb,
-            col_indices.rh,
-            col_indices.wind_speed,
-            col_indices.wind_dir,
-            col_indices.ghi,
-            col_indices.dni,
-            col_indices.dhi,
-        ]
-        .iter()
-        .max()
-        .expect("non-empty array");
+        fields.clear();
+        fields.extend(line.split(','));
 
         if fields.len() <= max_idx {
             return Err(WeatherError::Parse(format!(
@@ -173,11 +174,14 @@ pub fn parse_resstock_csv_str(
 
         // Parse datetime to extract month/day/hour.
         let dt_str = fields[col_indices.date_time].trim();
-        let dt = NaiveDateTime::parse_from_str(dt_str, "%Y-%m-%d %H:%M:%S").map_err(|e| {
-            WeatherError::Parse(format!(
-                "row {row_num}: failed to parse date_time `{dt_str}`: {e}"
-            ))
-        })?;
+        let dt = match parse_canonical_datetime(dt_str) {
+            Some(dt) => dt,
+            None => NaiveDateTime::parse_from_str(dt_str, "%Y-%m-%d %H:%M:%S").map_err(|e| {
+                WeatherError::Parse(format!(
+                    "row {row_num}: failed to parse date_time `{dt_str}`: {e}"
+                ))
+            })?,
+        };
 
         // ResStock uses end-of-interval timestamps (01:00 = hour 1).
         // EPW convention: hour 1..=24. ResStock 00:00 → hour 24 of prev day.
@@ -188,97 +192,90 @@ pub fn parse_resstock_csv_str(
         } else {
             (dt.year(), dt.month(), dt.day(), hour_0based)
         };
+        first_year.get_or_insert(dt.year());
 
-        let dry_bulb_c = parse_field(fields[col_indices.dry_bulb], row_num, "dry_bulb")?;
-        if !(-60.0..=55.0).contains(&dry_bulb_c) {
+        let dry_bulb_value = parse_field(fields[col_indices.dry_bulb], row_num, "dry_bulb")?;
+        if !(-60.0..=55.0).contains(&dry_bulb_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: dry bulb out of range [-60, 55] °C: {dry_bulb_c}"
+                "row {row_num}: dry bulb out of range [-60, 55] °C: {dry_bulb_value}"
             )));
         }
 
-        let rh_pct = parse_field(fields[col_indices.rh], row_num, "relative_humidity")?;
-        if !(0.0..=100.0).contains(&rh_pct) {
+        let rh_value = parse_field(fields[col_indices.rh], row_num, "relative_humidity")?;
+        if !(0.0..=100.0).contains(&rh_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: relative humidity out of range [0, 100] %: {rh_pct}"
+                "row {row_num}: relative humidity out of range [0, 100] %: {rh_value}"
             )));
         }
 
-        let wind_speed_m_s = parse_field(fields[col_indices.wind_speed], row_num, "wind_speed")?;
-        if !(0.0..=60.0).contains(&wind_speed_m_s) {
+        let wind_speed_value = parse_field(fields[col_indices.wind_speed], row_num, "wind_speed")?;
+        if !(0.0..=60.0).contains(&wind_speed_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: wind speed out of range [0, 60] m/s: {wind_speed_m_s}"
+                "row {row_num}: wind speed out of range [0, 60] m/s: {wind_speed_value}"
             )));
         }
 
-        let wind_dir_deg = parse_field(fields[col_indices.wind_dir], row_num, "wind_direction")?;
-        if !(0.0..=360.0).contains(&wind_dir_deg) {
+        let wind_dir_value = parse_field(fields[col_indices.wind_dir], row_num, "wind_direction")?;
+        if !(0.0..=360.0).contains(&wind_dir_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: wind direction out of range [0, 360] deg: {wind_dir_deg}"
+                "row {row_num}: wind direction out of range [0, 360] deg: {wind_dir_value}"
             )));
         }
 
-        let ghi_w_m2 = parse_field(fields[col_indices.ghi], row_num, "ghi")?;
+        let ghi_value = parse_field(fields[col_indices.ghi], row_num, "ghi")?;
         // Upper bound 1500 W/m² — solar constant is 1361 W/m²;
         // cloud enhancement can briefly boost surface GHI to ~1400–1600 W/m²
         // at high-elevation sites. 1500 W/m² is the bound shared by EPW, TMY3,
         // and PSM3 parsers.
-        if !(0.0..=1500.0).contains(&ghi_w_m2) {
+        if !(0.0..=1500.0).contains(&ghi_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: GHI out of range [0, 1500] W/m^2: {ghi_w_m2}"
+                "row {row_num}: GHI out of range [0, 1500] W/m^2: {ghi_value}"
             )));
         }
 
-        let dni_w_m2 = parse_field(fields[col_indices.dni], row_num, "dni")?;
-        if !(0.0..=1100.0).contains(&dni_w_m2) {
+        let dni_value = parse_field(fields[col_indices.dni], row_num, "dni")?;
+        if !(0.0..=1100.0).contains(&dni_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: DNI out of range [0, 1100] W/m^2: {dni_w_m2}"
+                "row {row_num}: DNI out of range [0, 1100] W/m^2: {dni_value}"
             )));
         }
 
-        let dhi_w_m2 = parse_field(fields[col_indices.dhi], row_num, "dhi")?;
-        if !(0.0..=800.0).contains(&dhi_w_m2) {
+        let dhi_value = parse_field(fields[col_indices.dhi], row_num, "dhi")?;
+        if !(0.0..=800.0).contains(&dhi_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row_num}: DHI out of range [0, 800] W/m^2: {dhi_w_m2}"
+                "row {row_num}: DHI out of range [0, 800] W/m^2: {dhi_value}"
             )));
         }
 
-        raw_rows.push(RawRow {
+        dry_bulb_c.push(dry_bulb_value);
+        rel_humidity_pct.push(rh_value);
+        wind_speed_m_s.push(wind_speed_value);
+        wind_dir_deg.push(wind_dir_value);
+        ghi_w_m2.push(ghi_value);
+        dni_w_m2.push(dni_value);
+        dhi_w_m2.push(dhi_value);
+        record_stamps.push(crate::weather::RecordStamp {
             year,
-            month,
-            day,
-            hour,
-            dry_bulb_c,
-            rh_pct,
-            wind_speed_m_s,
-            wind_dir_deg,
-            ghi_w_m2,
-            dni_w_m2,
-            dhi_w_m2,
+            month: month as u8,
+            day: day as u8,
+            hour: hour as u8,
+            minute: 0,
         });
     }
 
-    if raw_rows.is_empty() {
+    if dry_bulb_c.is_empty() {
         return Err(WeatherError::Parse(
             "ResStock CSV contains no data rows".to_string(),
         ));
     }
 
     // Determine if this is a leap year from the first timestamp's year.
-    let first_dt_str = contents
-        .lines()
-        .nth(1)
-        .and_then(|line| line.split(',').next())
-        .unwrap_or("");
-    let is_leap_year = NaiveDateTime::parse_from_str(first_dt_str.trim(), "%Y-%m-%d %H:%M:%S")
-        .map(|dt| {
-            let y = dt.year();
-            y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
-        })
-        .unwrap_or(false);
+    let is_leap_year =
+        first_year.is_some_and(|year| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
 
-    // Auto-detect timestep from first two rows using leap-year-aware year length.
-    let source_step_secs = if raw_rows.len() >= 2 {
-        let n = raw_rows.len() as u64;
+    // Auto-detect timestep from the record count using leap-year-aware year length.
+    let source_step_secs = if dry_bulb_c.len() >= 2 {
+        let n = dry_bulb_c.len() as u64;
         let total_seconds_in_year = (if is_leap_year { 8_784_u64 } else { 8_760_u64 }) * 3_600_u64;
         if total_seconds_in_year.is_multiple_of(n) {
             (total_seconds_in_year / n) as u32
@@ -290,64 +287,39 @@ pub fn parse_resstock_csv_str(
     };
 
     // Compute monthly dry-bulb averages for ground temperature.
-    let dry_bulb_all: Vec<f64> = raw_rows.iter().map(|r| r.dry_bulb_c).collect();
     let records_per_hour = (3600.0 / source_step_secs as f64).round() as usize;
-    let monthly_avg = monthly_average_dry_bulb(&dry_bulb_all, is_leap_year, records_per_hour)
+    let monthly_avg = monthly_average_dry_bulb(&dry_bulb_c, is_leap_year, records_per_hour)
         .unwrap_or_else(|| {
-            let annual_avg = dry_bulb_all.iter().sum::<f64>() / dry_bulb_all.len() as f64;
+            let annual_avg = dry_bulb_c.iter().sum::<f64>() / dry_bulb_c.len() as f64;
             [annual_avg; 12]
         });
     let monthly_ground_temps = doe2_ground_temp_from_monthly_avg(&monthly_avg);
 
-    // Build output vectors.
-    let n = raw_rows.len();
-    let mut dry_bulb_c = Vec::with_capacity(n);
+    // The derived fields, computed once per row over the parsed columns.
+    let n = dry_bulb_c.len();
     let mut dew_point_c = Vec::with_capacity(n);
-    let mut rel_humidity_pct = Vec::with_capacity(n);
-    let mut pressure_kpa_vec = Vec::with_capacity(n);
-    let mut ghi_w_m2 = Vec::with_capacity(n);
-    let mut dni_w_m2 = Vec::with_capacity(n);
-    let mut dhi_w_m2 = Vec::with_capacity(n);
-    let mut wind_speed_m_s = Vec::with_capacity(n);
-    let mut wind_dir_deg = Vec::with_capacity(n);
-    let mut opaque_sky_cover = Vec::with_capacity(n);
-    let mut horizontal_infrared_w_m2 = Vec::with_capacity(n);
     let mut sky_temp_c = Vec::with_capacity(n);
     let mut ground_temp_c = Vec::with_capacity(n);
-    let mut liquid_precip_m = Vec::with_capacity(n);
-
-    for row in &raw_rows {
-        let t_dp = magnus_dew_point_c(row.dry_bulb_c, row.rh_pct);
+    for (i, stamp) in record_stamps.iter().enumerate() {
+        let t_dp = magnus_dew_point_c(dry_bulb_c[i], rel_humidity_pct[i]);
         let t_sky = compute_sky_temp_c(
             0.0,
-            row.dry_bulb_c,
+            dry_bulb_c[i],
             t_dp,
-            row.rh_pct,
+            rel_humidity_pct[i],
             0.0,
             SkyTempModel::default(),
         );
         let t_ground = interpolate_ground_temp_c(
             &monthly_ground_temps,
-            row.month,
-            row.day,
-            row.hour,
+            u32::from(stamp.month),
+            u32::from(stamp.day),
+            u32::from(stamp.hour),
             is_leap_year,
         )?;
-
-        dry_bulb_c.push(row.dry_bulb_c);
         dew_point_c.push(t_dp);
-        rel_humidity_pct.push(row.rh_pct);
-        pressure_kpa_vec.push(pressure_kpa);
-        ghi_w_m2.push(row.ghi_w_m2);
-        dni_w_m2.push(row.dni_w_m2);
-        dhi_w_m2.push(row.dhi_w_m2);
-        wind_speed_m_s.push(row.wind_speed_m_s);
-        wind_dir_deg.push(row.wind_dir_deg);
-        opaque_sky_cover.push(0.0);
-        horizontal_infrared_w_m2.push(0.0);
         sky_temp_c.push(t_sky);
         ground_temp_c.push(t_ground);
-        liquid_precip_m.push(0.0);
     }
 
     let meta = WeatherMeta {
@@ -374,32 +346,47 @@ pub fn parse_resstock_csv_str(
     Ok(WeatherTimeSeries {
         meta,
         design_conditions: None,
-        stamps: raw_rows
-            .iter()
-            .map(|row| crate::weather::RecordStamp {
-                year: row.year,
-                month: row.month as u8,
-                day: row.day as u8,
-                hour: row.hour as u8,
-                minute: 0,
-            })
-            .collect(),
+        stamps: record_stamps,
         dry_bulb_c,
         dew_point_c,
         rel_humidity_pct,
-        pressure_kpa: pressure_kpa_vec,
+        pressure_kpa: vec![pressure_kpa; n],
         ghi_w_m2,
         dni_w_m2,
         dhi_w_m2,
         wind_speed_m_s,
         wind_dir_deg,
-        opaque_sky_cover,
-        horizontal_infrared_w_m2,
+        opaque_sky_cover: vec![0.0; n],
+        horizontal_infrared_w_m2: vec![0.0; n],
         sky_temp_c,
         ground_temp_c,
-        liquid_precip_m,
+        liquid_precip_m: vec![0.0; n],
         surface_albedo: None,
     })
+}
+
+/// Parse a canonical fixed-width `YYYY-MM-DD HH:MM:SS` timestamp without
+/// chrono's format machinery. Returns `None` for any non-canonical shape
+/// or a date or time the calendar does not have, so the caller falls back
+/// to `parse_from_str` and its error.
+fn parse_canonical_datetime(raw: &str) -> Option<NaiveDateTime> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = crate::weather::parse_ascii_digits(&bytes[0..4])?;
+    let month = crate::weather::parse_ascii_digits(&bytes[5..7])?;
+    let day = crate::weather::parse_ascii_digits(&bytes[8..10])?;
+    let hour = crate::weather::parse_ascii_digits(&bytes[11..13])?;
+    let minute = crate::weather::parse_ascii_digits(&bytes[14..16])?;
+    let second = crate::weather::parse_ascii_digits(&bytes[17..19])?;
+    NaiveDate::from_ymd_opt(year as i32, month, day)?.and_hms_opt(hour, minute, second)
 }
 
 /// Column index mapping for ResStock CSV headers.
@@ -979,5 +966,70 @@ Diffuse Horizontal Radiation [W/m2]
         let result = parse_resstock_csv_str(csv, 0.0, 39.7, -105.0, -7.0)
             .expect("GHI = 0.0 should be valid (inclusive lower bound)");
         assert_eq!(result.ghi_w_m2[0], 0.0);
+    }
+
+    /// The fixed-width datetime fast path agrees with chrono's
+    /// `parse_from_str` on canonical timestamps and defers every
+    /// non-canonical shape to it, so the accepted inputs and errors stay
+    /// identical.
+    #[test]
+    fn canonical_datetime_fast_path_matches_parse_from_str() {
+        for raw in [
+            "2021-01-02 03:04:05",
+            "1999-12-31 23:59:59",
+            "2020-02-29 00:00:00",
+        ] {
+            assert_eq!(
+                parse_canonical_datetime(raw),
+                chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").ok(),
+                "the fast path agrees with parse_from_str for {raw}"
+            );
+            assert!(
+                parse_canonical_datetime(raw).is_some(),
+                "{raw} is canonical"
+            );
+        }
+        for raw in [
+            "2021-1-2 03:04:05",
+            "2021-01-02T03:04:05",
+            "2021-02-30 00:00:00",
+            "2021-01-02 24:00:00",
+        ] {
+            assert_eq!(
+                parse_canonical_datetime(raw),
+                None,
+                "{raw} is not canonical and falls back"
+            );
+        }
+
+        // The caller really falls back: chrono accepts this non-canonical
+        // timestamp, and the parsed record keeps its calendar fields.
+        let accepted = "2005-1-1 01:00:00";
+        NaiveDateTime::parse_from_str(accepted, "%Y-%m-%d %H:%M:%S")
+            .expect("chrono accepts the fallback input");
+        let csv = build_test_csv(2).replacen("2005-01-01 01:00:00", accepted, 1);
+        let parsed = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+            .expect("the parser uses chrono's fallback");
+        assert_eq!(
+            (
+                parsed.stamps[0].year,
+                parsed.stamps[0].month,
+                parsed.stamps[0].day
+            ),
+            (2005, 1, 1)
+        );
+
+        // An invalid date defers to chrono too, preserving its cause in
+        // the parser's established row error verbatim.
+        let rejected = "2005-02-30 00:00:00";
+        let cause = NaiveDateTime::parse_from_str(rejected, "%Y-%m-%d %H:%M:%S")
+            .expect_err("the calendar rejects February 30");
+        let csv = build_test_csv(2).replacen("2005-01-01 01:00:00", rejected, 1);
+        let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+            .expect_err("the parser preserves the fallback error");
+        assert_eq!(
+            err.to_string(),
+            format!("parse error: row 2: failed to parse date_time `{rejected}`: {cause}")
+        );
     }
 }

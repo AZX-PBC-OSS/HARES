@@ -103,10 +103,7 @@ fn design_level_ignores_flagged_steps() {
         .iter()
         .position(|name| name.starts_with("power_schedule_w_"))
         .expect("the derived power column exists");
-    let max_w = schedule.columns[col_idx]
-        .iter()
-        .copied()
-        .fold(f64::MIN, f64::max);
+    let max_w = schedule.columns[col_idx].iter().fold(f64::MIN, f64::max);
     assert!(
         (max_w - design_w).abs() < 1e-7,
         "the design level must come from the unzeroed column's mean: got \
@@ -117,7 +114,7 @@ fn design_level_ignores_flagged_steps() {
     // days, the half-open hours covering Jul 1 entirely: 182 days.
     let zeroed_cells = schedule.columns[col_idx]
         .iter()
-        .filter(|v| **v == 0.0)
+        .filter(|v| *v == 0.0)
         .count();
     assert_eq!(
         zeroed_cells, 4368,
@@ -317,23 +314,23 @@ fn a_period_zeroes_only_its_own_rows() {
     let occupants = schedule.column_index["occupants"];
     let heating = schedule.column_index["space_heating"];
     assert!(
-        schedule.columns[occupants].iter().all(|v| *v == 1.0),
+        schedule.columns[occupants].iter().all(|v| v == 1.0),
         "a No Space Heating period must not zero the occupants column"
     );
     assert!(
         schedule.columns[heating]
             .iter()
             .take(4344)
-            .all(|v| *v == 0.0),
+            .all(|v| v == 0.0),
         "the period zeroes the space_heating column on its flagged steps"
     );
 }
 
 /// The pre-period snapshot shares the schedule's columns by pointer and
-/// only a column a period zeroes detaches: an untouched column stays
-/// `Arc::ptr_eq` with the snapshot, the schedule and a sibling clone, while
-/// a zeroed column's snapshot keeps the original pre-zeroed bits and the
-/// live column is a distinct allocation. The timestamps are shared
+/// only a column a period zeroes detaches: an untouched column keeps
+/// sharing its storage with the snapshot, the schedule and a sibling clone,
+/// while a zeroed column's snapshot keeps the original pre-zeroed bits and
+/// the live column is a distinct allocation. The timestamps are shared
 /// throughout.
 #[test]
 fn periods_detach_only_the_columns_they_zero() {
@@ -369,24 +366,24 @@ fn periods_detach_only_the_columns_they_zero() {
     // The untouched column keeps one allocation across the schedule, the
     // snapshot and the sibling.
     assert!(
-        Arc::ptr_eq(&schedule.columns[occupants], &pre_period[occupants]),
+        schedule.columns[occupants].shares_storage_with(&pre_period[occupants]),
         "an untouched column stays shared with the pre-period snapshot"
     );
     assert!(
-        Arc::ptr_eq(&schedule.columns[occupants], &sibling.columns[occupants]),
+        schedule.columns[occupants].shares_storage_with(&sibling.columns[occupants]),
         "an untouched column stays shared with a sibling clone"
     );
     // The zeroed column detached from both, and both keep the original
     // pre-zeroed bits.
     assert!(
-        !Arc::ptr_eq(&schedule.columns[heating], &pre_period[heating]),
+        !schedule.columns[heating].shares_storage_with(&pre_period[heating]),
         "a zeroed column detaches from the pre-period snapshot"
     );
     assert!(
-        !Arc::ptr_eq(&schedule.columns[heating], &sibling.columns[heating]),
+        !schedule.columns[heating].shares_storage_with(&sibling.columns[heating]),
         "a zeroed column detaches from a sibling clone"
     );
-    let preserves_bits = |actual: &[f64]| {
+    let preserves_bits = |actual: &hares_input::ScheduleColumn| {
         actual.len() == original.len()
             && actual
                 .iter()
@@ -405,7 +402,74 @@ fn periods_detach_only_the_columns_they_zero() {
         schedule.columns[heating]
             .iter()
             .take(4344)
-            .all(|v| *v == 0.0),
+            .all(|v| v == 0.0),
         "the live column carries the zeroed steps"
+    );
+}
+
+/// The flag-column check accepts a schedule that carries none of the four
+/// flag columns, and validates a wrapping-year period's column exactly as
+/// it validates an in-year one: the period's day ordinals and its year-end
+/// wrap resolve once, so the flagged rows are the year's tail and head.
+#[test]
+fn schedule_flag_columns_accept_absent_and_wrapping_periods() {
+    // A wrapping-year period (Dec 20 to Jan 10) flags the year's tail and
+    // head; a present `Vacancy` column matching the flags passes.
+    let wrap = UnavailablePeriod {
+        kind: UnavailableKind::Vacancy,
+        begin_month: 12,
+        begin_day: 20,
+        begin_hour: 0,
+        end_month: 1,
+        end_day: 10,
+        end_hour: 24,
+        natural_ventilation: hares_input::NaturalVentilation::RegularSchedule,
+    };
+    // None of the four flag columns: a real period still needs no
+    // per-row flag-column validation.
+    let without_flags = synthetic_annual_schedule(&[("occupants", 1.0)]);
+    hares_input::check_schedule_flag_columns(&without_flags, &[wrap])
+        .expect("a schedule with no flag columns accepts the period");
+
+    let mut schedule = synthetic_annual_schedule(&[("occupants", 1.0), ("Vacancy", 0.0)]);
+    let flags = hares_input::unavailable_period_flags(&schedule, &[wrap]);
+    let flagged: Vec<usize> = flags
+        .iter()
+        .enumerate()
+        .filter(|(_, flag)| flag.vacancy)
+        .map(|(row, _)| row)
+        .collect();
+    // Dec 20 through Dec 31 (12 days) plus Jan 1 through Jan 10 (10 days).
+    assert_eq!(
+        flagged.len(),
+        22 * 24,
+        "the wrapping period flags the year's tail and head only"
+    );
+    assert!(
+        flagged.iter().any(|&row| row < 24 * 10),
+        "the year's head is flagged"
+    );
+    assert!(
+        flagged.iter().any(|&row| row >= 8760 - 24 * 12),
+        "the year's tail is flagged"
+    );
+    assert!(!flags[24 * 180].vacancy, "midsummer is not flagged");
+
+    let idx = schedule.column_index["Vacancy"];
+    for (row, flag) in flags.iter().enumerate() {
+        schedule.column_mut(idx).expect("the column")[row] = if flag.vacancy { 1.0 } else { 0.0 };
+    }
+    hares_input::check_schedule_flag_columns(&schedule, &[wrap])
+        .expect("the matching wrapping-period column passes");
+
+    // A single disagreeing row fails naming the column and the row.
+    schedule.column_mut(idx).expect("the column")[0] = 0.0;
+    let err = hares_input::check_schedule_flag_columns(&schedule, &[wrap])
+        .expect_err("a disagreeing wrapping-period column fails");
+    let msg = err.to_string();
+    assert!(msg.contains("Vacancy"), "the error names the column: {msg}");
+    assert!(
+        msg.contains("row 0"),
+        "the error names the first row: {msg}"
     );
 }

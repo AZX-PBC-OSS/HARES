@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::TimeZone;
+use hares_input::ScheduleColumn;
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_input::parse_hpxml;
@@ -427,11 +428,11 @@ fn appliance_hot_water_draw_rides_the_schedule_columns_with_the_peak_flow_rule()
     let derived = &schedule.columns[col_idx];
     assert_eq!(derived.len(), hwcw.len());
     for i in 0..derived.len() {
-        let expected = hwcw[i] * washer_peak_kg_s + hwdw[i] * dw_peak_kg_s;
+        let expected = hwcw.get(i) * washer_peak_kg_s + hwdw.get(i) * dw_peak_kg_s;
         assert!(
-            (derived[i] - expected).abs() <= 1e-12 + 1e-9 * expected.abs(),
+            (derived.get(i) - expected).abs() <= 1e-12 + 1e-9 * expected.abs(),
             "appliance draw column row {i}: got {}, expected the peak flow times the column fractions {expected}",
-            derived[i]
+            derived.get(i)
         );
     }
 }
@@ -558,12 +559,12 @@ fn combi_boiler_indirect_tank_receives_the_appliance_draw() {
     let derived = &schedule.columns[col_idx];
     assert_eq!(derived.len(), hwcw.len());
     for i in 0..derived.len() {
-        let expected = hwcw[i] * washer_peak_kg_s + hwdw[i] * dw_peak_kg_s;
+        let expected = hwcw.get(i) * washer_peak_kg_s + hwdw.get(i) * dw_peak_kg_s;
         assert!(
-            (derived[i] - expected).abs() <= 1e-12 + 1e-9 * expected.abs(),
+            (derived.get(i) - expected).abs() <= 1e-12 + 1e-9 * expected.abs(),
             "the indirect tank's appliance draw column row {i}: got {}, \
              expected the peak flow times the column fractions {expected}",
-            derived[i]
+            derived.get(i)
         );
     }
 }
@@ -629,7 +630,7 @@ fn generated_schedule_produces_appliance_hot_water_columns_for_a_home_without_a_
     let hwcw_idx = schedule.column_index["hot_water_clothes_washer"];
     let hwdw_idx = schedule.column_index["hot_water_dishwasher"];
     assert!(
-        schedule.columns[col_idx].iter().any(|v| *v > 0.0),
+        schedule.columns[col_idx].iter().any(|v| v > 0.0),
         "the generated appliance draw column must carry the appliance draw"
     );
     assert_eq!(
@@ -685,7 +686,7 @@ fn vacant_home_generated_appliance_hot_water_columns_are_zero() {
     ] {
         let idx = schedule.column_index[column];
         assert!(
-            schedule.columns[idx].iter().all(|v| *v == 0.0),
+            schedule.columns[idx].iter().all(|v| v == 0.0),
             "the vacancy period must zero {column} on every step"
         );
     }
@@ -697,7 +698,7 @@ fn vacant_home_generated_appliance_hot_water_columns_are_zero() {
         .expect("the home has a water heater");
     let col_idx = appliance_draw_source_col(wh);
     assert!(
-        schedule.columns[col_idx].iter().all(|v| *v == 0.0),
+        schedule.columns[col_idx].iter().all(|v| v == 0.0),
         "an all-year vacancy draws no appliance hot water"
     );
 }
@@ -707,7 +708,7 @@ fn without_a_period_the_hot_water_columns_keep_their_values() {
     let mut schedule = synthetic_schedule_8760_rows();
     hares_input::apply_unavailable_periods(&mut schedule, &[]).expect("no periods is a no-op");
     let idx = schedule.column_index["hot_water_clothes_washer"];
-    assert!(schedule.columns[idx].iter().all(|v| *v == 0.5));
+    assert!(schedule.columns[idx].iter().all(|v| v == 0.5));
 }
 
 #[test]
@@ -737,7 +738,7 @@ fn unavailable_period_zeroes_the_paired_hot_water_columns() {
     ] {
         let idx = schedule.column_index[column];
         assert!(
-            schedule.columns[idx].iter().all(|v| *v == 0.0),
+            schedule.columns[idx].iter().all(|v| v == 0.0),
             "vacancy must zero {column}"
         );
     }
@@ -770,15 +771,15 @@ fn period_flags_are_half_open_and_wrap_the_year_end() {
     hares_input::apply_unavailable_periods(&mut schedule, &periods).expect("periods apply");
     let idx = schedule.column_index["clothes_washer"];
     let column = &schedule.columns[idx];
-    assert!(column.iter().all(|v| *v == 0.5 || *v == 0.0));
+    assert!(column.iter().all(|v| v == 0.5 || v == 0.0));
     // Hourly rows: 12/31 12:00 to 1/1 12:00 is 24 flagged rows.
-    assert_eq!(column.iter().filter(|v| **v == 0.0).count(), 24);
+    assert_eq!(column.iter().filter(|v| *v == 0.0).count(), 24);
     // The wrapped window: rows 8748 to 8759 (12/31 12:00 to 23:00) and rows
     // 0 to 11 (1/1 00:00 to 11:00).
     for (i, v) in column.iter().enumerate() {
         let in_window = (8748..8760).contains(&i) || i < 12;
         assert_eq!(
-            *v == 0.0,
+            v == 0.0,
             in_window,
             "row {i} flagged state must match the half-open wrapped window"
         );
@@ -809,7 +810,7 @@ fn leap_year_schedule_flags_mar_1_and_dec_31_on_their_own_days() {
     let mut schedule = hares_input::ScheduleTimeSeries {
         timestamps: Arc::new(timestamps),
         column_names: vec!["hot_water_fixtures".to_string()],
-        columns: vec![Arc::new(vec![0.5; n])],
+        columns: vec![ScheduleColumn::from_values(vec![0.5; n])],
         column_index: std::iter::once(("hot_water_fixtures".to_string(), 0)).collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::ColumnAggregation::Mean],
@@ -842,7 +843,7 @@ fn leap_year_schedule_flags_mar_1_and_dec_31_on_their_own_days() {
 
     let column = &schedule.columns[0];
     for (slot, &(month, day)) in days.iter().enumerate() {
-        let day_rows = &column[slot * 24..(slot + 1) * 24];
+        let day_rows: Vec<f64> = column.iter().skip(slot * 24).take(24).collect();
         let zeroed = day_rows.iter().all(|v| *v == 0.0);
         match (month, day) {
             // The period's own days zero exactly.
@@ -949,7 +950,11 @@ fn half_year_vacancy_removes_volume_instead_of_redistributing_it() {
             .iter()
             .position(|name| name.starts_with(prefix))
             .unwrap_or_else(|| panic!("a {prefix} column exists"));
-        let rows = &schedule.columns[col_idx][day * 24..(day + 1) * 24];
+        let rows: Vec<f64> = schedule.columns[col_idx]
+            .iter()
+            .skip(day * 24)
+            .take(24)
+            .collect();
         rows.iter().sum::<f64>() * 3600.0
     };
 
@@ -1070,8 +1075,10 @@ fn multi_water_heater_homes_apportion_the_wet_appliance_draw() {
             .iter()
             .position(|name| name.starts_with(&col_prefix))
             .unwrap_or_else(|| panic!("the schedule has a {col_prefix} column"));
-        let day_kg = schedule.columns[col_idx][day * 24..(day + 1) * 24]
+        let day_kg = schedule.columns[col_idx]
             .iter()
+            .skip(day * 24)
+            .take(24)
             .sum::<f64>()
             * 3600.0;
         let setpoint_c = spec_f64(wh, "setpoint_c");

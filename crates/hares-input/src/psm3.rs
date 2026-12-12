@@ -196,10 +196,13 @@ pub(crate) fn parse_psm3_str(contents: &str) -> Result<WeatherTimeSeries, Weathe
     };
     let mut horizontal_infrared_w_m2 = Vec::with_capacity(n);
     let mut timestamps: Vec<(i32, u32, u32, u32, u32)> = Vec::with_capacity(n); // (year, month, day, hour, minute)
+    // One scratch buffer reused for every row's fields.
+    let mut fields: Vec<&str> = Vec::new();
 
     for (data_idx, line) in data_lines.iter().enumerate() {
         let row = data_idx + 1;
-        let fields: Vec<&str> = line.split(',').collect();
+        fields.clear();
+        fields.extend(line.split(','));
 
         let db = parse_data_f64(&fields, col_map.temperature, row, "Temperature")?;
         if !(-60.0..=55.0).contains(&db) {

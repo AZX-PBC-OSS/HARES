@@ -149,19 +149,44 @@ fn day_ordinal(month: u32, day: u32) -> Option<u32> {
     chrono::NaiveDate::from_ymd_opt(2007, month, day).map(|d| d.ordinal())
 }
 
-/// Whether the (day-of-year, hour) falls in the period's half-open interval,
-/// with an end before the begin wrapping through the year end.
-fn flagged_at(period: &UnavailablePeriod, day_ordinal_of_row: u32, hour: u32) -> bool {
-    let begin = day_ordinal(period.begin_month, period.begin_day).expect("validated month and day");
-    let end = day_ordinal(period.end_month, period.end_day).expect("validated month and day");
-    let after_begin =
-        day_ordinal_of_row > begin || (day_ordinal_of_row == begin && hour >= period.begin_hour);
-    let before_end =
-        day_ordinal_of_row < end || (day_ordinal_of_row == end && hour < period.end_hour);
-    if end >= begin {
-        after_begin && before_end
-    } else {
-        after_begin || before_end
+/// A period's day ordinals and hours with the year-end wrap resolved
+/// once: the per-row test is then arithmetic on precomputed bounds, not
+/// a `NaiveDate` lookup per row.
+struct PeriodBounds {
+    begin: u32,
+    end: u32,
+    begin_hour: u32,
+    end_hour: u32,
+    wraps: bool,
+}
+
+impl PeriodBounds {
+    fn of(period: &UnavailablePeriod) -> Self {
+        let begin =
+            day_ordinal(period.begin_month, period.begin_day).expect("validated month and day");
+        let end = day_ordinal(period.end_month, period.end_day).expect("validated month and day");
+        Self {
+            begin,
+            end,
+            begin_hour: period.begin_hour,
+            end_hour: period.end_hour,
+            wraps: end < begin,
+        }
+    }
+
+    /// Whether the (day-of-year, hour) falls in the period's half-open
+    /// interval, with an end before the begin wrapping through the year
+    /// end.
+    fn contains(&self, day_ordinal_of_row: u32, hour: u32) -> bool {
+        let after_begin = day_ordinal_of_row > self.begin
+            || (day_ordinal_of_row == self.begin && hour >= self.begin_hour);
+        let before_end = day_ordinal_of_row < self.end
+            || (day_ordinal_of_row == self.end && hour < self.end_hour);
+        if self.wraps {
+            after_begin || before_end
+        } else {
+            after_begin && before_end
+        }
     }
 }
 
@@ -178,10 +203,11 @@ fn flagged_rows(
     let mut flags: Vec<UnavailablePeriodState> =
         vec![UnavailablePeriodState::default(); schedule.len()];
     for period in periods {
+        let bounds = PeriodBounds::of(period);
         for (i, timestamp) in schedule.timestamps.iter().enumerate() {
             let ordinal = hares_types::schedule_day_ordinal(timestamp);
             let hour = timestamp.hour();
-            if !flagged_at(period, ordinal, hour) {
+            if !bounds.contains(ordinal, hour) {
                 continue;
             }
             let flag = &mut flags[i];
@@ -265,7 +291,9 @@ pub fn check_schedule_flag_columns(
     schedule: &ScheduleTimeSeries,
     periods: &[UnavailablePeriod],
 ) -> Result<(), HaresError> {
-    let flags = flagged_rows(schedule, periods);
+    // Which of the four flag columns the schedule carries, in the kind's
+    // own order. A schedule with none needs no per-row flags computed.
+    let mut checked: Vec<(String, usize, UnavailableKind)> = Vec::new();
     for column in UnavailableKind::all() {
         // The file's header spelling normalizes to the kind's name
         // ("Vacancy" and "vacancy" alike): the same lowercase-and-
@@ -274,15 +302,21 @@ pub fn check_schedule_flag_columns(
             .column_name()
             .to_ascii_lowercase()
             .replace([' ', '-'], "_");
-        let Some(key) = schedule
+        if let Some(key) = schedule
             .column_index
             .keys()
             .find(|name| name.to_ascii_lowercase().replace([' ', '-'], "_") == wanted)
             .cloned()
-        else {
-            continue;
-        };
-        let idx = schedule.column_index[&key];
+        {
+            let idx = schedule.column_index[&key];
+            checked.push((key, idx, column));
+        }
+    }
+    if checked.is_empty() {
+        return Ok(());
+    }
+    let flags = flagged_rows(schedule, periods);
+    for (key, idx, column) in checked {
         for (row, value) in schedule.columns[idx].iter().enumerate() {
             let expected = match column {
                 UnavailableKind::Vacancy => flags[row].vacancy,
@@ -298,7 +332,7 @@ pub fn check_schedule_flag_columns(
                         column = %key,
                         kind = column.column_name(),
                         row,
-                        value = *other,
+                        value = other,
                         verdict = "differs",
                         "schedule flag column checked against the \
                          unavailable periods"

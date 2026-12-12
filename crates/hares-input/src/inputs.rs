@@ -39,17 +39,6 @@ fn input_record(source: &InputSource) -> Result<InputRecord, HaresError> {
     })
 }
 
-/// The weather input's record, like [`input_record`].
-fn weather_record(source: &WeatherInput) -> Result<InputRecord, HaresError> {
-    match source {
-        WeatherInput::Path(path) => input_record(&InputSource::Path(path.clone())),
-        WeatherInput::Text { content, .. } => input_record(&InputSource::Text(Arc::clone(content))),
-        WeatherInput::Bytes { content, .. } => {
-            input_record(&InputSource::Bytes(Arc::clone(content)))
-        }
-    }
-}
-
 // ── Sources ─────────────────────────────────────────────────────────────────
 
 /// Where one input document comes from: a path, in-memory UTF-8 text, or
@@ -358,6 +347,11 @@ pub struct ParsedWeather {
     resampled: Mutex<VecDeque<(ResampleKey, Arc<WeatherTimeSeries>)>>,
     forcing: ForcingCache,
     source: WeatherInput,
+    /// The weather input's record (the bytes read and their SHA-256) and
+    /// the resolved format, computed once from the parse's own read. A
+    /// handle built from an already-parsed series carries none, because
+    /// no file was read to build it.
+    provenance: Option<(InputRecord, WeatherFormat)>,
 }
 
 /// The resample cache's key: the step, the first-hour interpolation, the
@@ -381,17 +375,52 @@ impl ParsedWeather {
     ///
     /// [`HaresError`] when the input cannot be read or parsed.
     pub fn parse(source: &WeatherInput) -> Result<Self, HaresError> {
-        let series = match source {
-            WeatherInput::Path(path) => crate::parse_weather(path)
-                .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?,
-            WeatherInput::Text { content, format } => parse_weather_str(content, *format)
-                .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?,
+        // The bytes are read once and both parsed and digested from
+        // memory: the same read feeds the series and the provenance, so a
+        // later records build re-reads nothing.
+        let (series, provenance) = match source {
+            WeatherInput::Path(path) => {
+                crate::weather::weather_extension(path)
+                    .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+                let text = std::fs::read_to_string(path).map_err(|source| {
+                    HaresError::Io(format!(
+                        "weather parse failed: {}",
+                        crate::weather::WeatherError::Io {
+                            path: path.display().to_string(),
+                            source,
+                        }
+                    ))
+                })?;
+                let format = crate::weather::detect_weather_format_from_str(path, &text)
+                    .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+                let series = parse_weather_str(&text, format)
+                    .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+                let record = InputRecord {
+                    source: InputRecordSource::Path(path.clone()),
+                    sha256: sha2::Sha256::digest(text.as_bytes()).into(),
+                };
+                (series, Some((record, format)))
+            }
+            WeatherInput::Text { content, format } => {
+                let series = parse_weather_str(content, *format)
+                    .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+                let record = InputRecord {
+                    source: InputRecordSource::Text(Arc::clone(content)),
+                    sha256: sha2::Sha256::digest(content.as_bytes()).into(),
+                };
+                (series, Some((record, *format)))
+            }
             WeatherInput::Bytes { content, format } => {
                 let text = String::from_utf8(content.to_vec()).map_err(|err| {
                     HaresError::Io(format!("the weather input is not valid UTF-8: {err}"))
                 })?;
-                parse_weather_str(&text, *format)
-                    .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?
+                let series = parse_weather_str(&text, *format)
+                    .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+                let record = InputRecord {
+                    source: InputRecordSource::Bytes(Arc::clone(content)),
+                    sha256: sha2::Sha256::digest(content).into(),
+                };
+                (series, Some((record, *format)))
             }
         };
         Ok(Self {
@@ -399,6 +428,7 @@ impl ParsedWeather {
             resampled: Mutex::new(VecDeque::new()),
             forcing: ForcingCache::default(),
             source: source.clone(),
+            provenance,
         })
     }
 
@@ -411,7 +441,17 @@ impl ParsedWeather {
             resampled: Mutex::new(VecDeque::new()),
             forcing: ForcingCache::default(),
             source: WeatherInput::Path(PathBuf::new()),
+            provenance: None,
         }
+    }
+
+    /// The input record (the bytes read and their SHA-256) and resolved
+    /// format of the parse's own read, `None` for a handle built from an
+    /// already-parsed series. `ParsedInputs::build_records` records from
+    /// this rather than re-reading the file and re-sniffing its header.
+    #[must_use]
+    pub(crate) fn provenance(&self) -> Option<&(InputRecord, WeatherFormat)> {
+        self.provenance.as_ref()
     }
 
     /// The parsed series at the file's own step, shared by reference.
@@ -451,11 +491,22 @@ impl ParsedWeather {
         }
         drop(cached);
 
-        let series = Arc::new(
+        let series = if self.series.meta.source_step_secs == step_secs {
+            // A request at the file's own step is the file's series: run the
+            // same fail-closed validation the full resample runs, then share
+            // the allocation instead of deep-cloning the series. The cache
+            // avoids rebuilding actual-year addressing on repeated requests.
             self.series
-                .resample(step_secs, first_hour, start, weather_year)
-                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
-        );
+                .resample_precheck(step_secs, weather_year)
+                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?;
+            Arc::clone(&self.series)
+        } else {
+            Arc::new(
+                self.series
+                    .resample(step_secs, first_hour, start, weather_year)
+                    .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
+            )
+        };
         let mut cached = self.resampled.lock().expect("resample cache");
         // A concurrent caller may have published the same key while this
         // resample ran. Keep one LRU entry per key in either case.
@@ -1699,13 +1750,15 @@ impl ParsedInputs {
     /// digest.
     fn build_records(inputs: &ParsedInputs) -> Result<crate::input::InputRecords, HaresError> {
         let hpxml = input_record(inputs.hpxml.record())?;
-        let weather_source = inputs.weather.record();
-        let weather = weather_record(weather_source)?;
-        let weather_format = match weather_source {
-            WeatherInput::Path(path) => crate::weather::detect_weather_format(path)
-                .map_err(|err| HaresError::Io(err.to_string()))?,
-            WeatherInput::Text { format, .. } | WeatherInput::Bytes { format, .. } => *format,
-        };
+        // The weather handle carries the parse's own read and resolved
+        // format, so no second filesystem read and no header re-sniff.
+        let (weather, weather_format) = inputs.weather.provenance().cloned().ok_or_else(|| {
+            HaresError::Io(
+                "the weather handle carries no input record: it was built from an \
+                 already-parsed series, not a parsed weather input"
+                    .to_string(),
+            )
+        })?;
         let schedule = match inputs.schedule.record() {
             Some(source) => Some(input_record(source)?),
             None => None,
@@ -2417,7 +2470,7 @@ mod tests {
             .expect("the start parses");
             weather
                 .resampled(
-                    3600,
+                    900,
                     crate::weather::FirstHour::Hour24,
                     start,
                     crate::weather::WeatherYear::Typical,
@@ -2460,6 +2513,143 @@ mod tests {
         assert!(
             retained.iter().all(|series| series.strong_count() == 0),
             "dropping the weather handle releases every cached series"
+        );
+    }
+
+    /// A request at the file's own step shares the source series by
+    /// pointer instead of deep-cloning it, and an invalid request fails
+    /// closed with the same error the full resample gives.
+    #[test]
+    fn resampled_same_step_shares_the_source_series_and_fails_closed() {
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        ))
+        .expect("the weather parses");
+        let start = NaiveDateTime::parse_from_str("2023-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("the start parses");
+        let first_hour = crate::weather::FirstHour::Hour24;
+        let typical = crate::weather::WeatherYear::Typical;
+
+        // The file's own step: the handle's series, not a clone.
+        let same_step = weather
+            .resampled(3600, first_hour, start, typical)
+            .expect("the same-step request resamples");
+        assert!(
+            Arc::ptr_eq(&weather.series(), &same_step),
+            "a request at the file's own step shares the source series"
+        );
+
+        // A zero step fails closed with the full resample's own error.
+        let direct = weather
+            .series()
+            .resample(0, first_hour, start, typical)
+            .expect_err("a zero step is an error");
+        let via_handle = weather
+            .resampled(0, first_hour, start, typical)
+            .expect_err("a zero step is an error");
+        assert!(
+            direct.to_string().contains("target_step_secs must be > 0")
+                && via_handle
+                    .to_string()
+                    .contains("target_step_secs must be > 0"),
+            "the handle's error carries the resample's own cause: {via_handle}"
+        );
+
+        // An actual-year request over a series with no dated records fails
+        // closed on the same-step fast path too: a resampled series carries
+        // no stamps.
+        let resampled = weather
+            .resampled(900, first_hour, start, typical)
+            .expect("the weather resamples");
+        let no_stamps = ParsedWeather::from_series((*resampled).clone());
+        assert!(
+            no_stamps.series().stamps.is_empty(),
+            "a resampled series carries no stamps"
+        );
+        let err = no_stamps
+            .resampled(900, first_hour, start, crate::weather::WeatherYear::Actual)
+            .expect_err("an actual-year run over a series with no records is an error");
+        assert!(
+            err.to_string().contains("dated records"),
+            "the error names the missing dated records: {err}"
+        );
+    }
+
+    /// Path parsing retains the public parser's extension validation and
+    /// error precedence: an unsupported path is rejected before any read.
+    #[test]
+    fn weather_parse_validates_the_extension_before_reading() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("missing.json");
+        let expected = crate::parse_weather(&path)
+            .expect_err("the public parser rejects the extension")
+            .to_string();
+        let err = ParsedWeather::parse(&WeatherInput::Path(path))
+            .expect_err("the handle parser rejects the same extension")
+            .to_string();
+        assert_eq!(err, format!("io error: weather parse failed: {expected}"));
+    }
+
+    /// The weather parse records its own read: after the file is deleted,
+    /// `compute_records` still records the weather's digest and format,
+    /// because the handle carries them from the parse rather than
+    /// re-reading the file or re-sniffing its header.
+    #[test]
+    fn compute_records_uses_the_weather_parse_read() {
+        use sha2::Digest;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let weather_path = dir.path().join("weather.csv");
+        let bytes = std::fs::read(
+            repo_root().join("tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"),
+        )
+        .expect("the fixture reads");
+        std::fs::write(&weather_path, &bytes).expect("the copy writes");
+
+        let weather = Arc::new(
+            ParsedWeather::parse(&WeatherInput::Path(weather_path.clone()))
+                .expect("the weather parses"),
+        );
+        // The file is gone: only the parse's cached read can record it now.
+        std::fs::remove_file(&weather_path).expect("the weather copy is removed");
+
+        let hpxml = Arc::new(
+            ParsedHpxml::parse(&InputSource::Path(
+                repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml"),
+            ))
+            .expect("the hpxml parses"),
+        );
+        let schedule = Arc::new(
+            ParsedSchedule::parse(
+                &InputSource::Path(
+                    repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/schedule.csv"),
+                ),
+                Some(weather.meta()),
+            )
+            .expect("the schedule parses"),
+        );
+        let defaults = Arc::new(
+            ParsedDefaults::parse(&DefaultsSource::directory(
+                repo_root().join("python/hares/defaults"),
+            ))
+            .expect("the defaults parse"),
+        );
+        let mut inputs = ParsedInputs::from_handles(hpxml, Some(schedule), weather, defaults, None)
+            .expect("the handles assemble");
+        inputs
+            .compute_records()
+            .expect("the records compute without the weather file");
+
+        let records = inputs.records().expect("the records are recorded");
+        let expected: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        assert_eq!(
+            records.weather.sha256, expected,
+            "the weather digest is the parse's own read"
+        );
+        assert_eq!(
+            records.weather_format,
+            WeatherFormat::ResStockCsv,
+            "the CSV format is the parse's own header detection"
         );
     }
 

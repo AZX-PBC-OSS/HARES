@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::Path;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::NaiveDate;
 
 use hares_physics::constants::{
     CELSIUS_TO_KELVIN as KELVIN_OFFSET_C, HOURS_PER_YEAR, STEFAN_BOLTZMANN,
@@ -69,26 +69,6 @@ pub struct DesignConditions {
     /// 0.4% cooling design dry-bulb temperature [°C] from ASHRAE Cooling
     /// section, or maximum of extreme highs from the Extremes fallback.
     pub cooling_design_db_c: f64,
-}
-
-/// One parsed EPW weather row.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EpwRecord {
-    pub dry_bulb_c: f64,
-    pub dew_point_c: f64,
-    pub rel_humidity_pct: f64,
-    pub pressure_kpa: f64,
-    pub ghi_w_m2: f64,
-    pub dni_w_m2: f64,
-    pub dhi_w_m2: f64,
-    pub wind_speed_m_s: f64,
-    pub wind_dir_deg: f64,
-    pub opaque_sky_cover: f64,
-    pub horizontal_infrared_w_m2: f64,
-    pub sky_temp_c: f64,
-    pub ground_temp_c: f64,
-    /// Liquid precipitation depth (m). Zero when EPW field 33 is absent or invalid.
-    pub liquid_precip_m: f64,
 }
 
 /// Parse an EPW file into an hourly weather time series.
@@ -208,14 +188,33 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
     meta.data_period = data_period;
     let epw_ground_temps = parse_ground_temperatures(ground_temp_line);
 
-    let mut records = Vec::new();
-    let mut record_stamps = Vec::new();
+    // The columns are pushed directly, one pre-sized vector per field: no
+    // intermediate record struct and no transpose pass. The data rows are
+    // the non-empty lines the header reads left.
+    let data_rows = lines.clone().filter(|line| !line.trim().is_empty()).count();
+    let mut dry_bulb_c: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut dew_point_c: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut rel_humidity_pct: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut pressure_kpa: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut ghi_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut dni_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut dhi_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut wind_speed_m_s: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut wind_dir_deg: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut opaque_sky_cover: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut horizontal_infrared_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut sky_temp_c: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut liquid_precip_m: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut record_stamps: Vec<RecordStamp> = Vec::with_capacity(data_rows);
     let mut precip_field_absent = false;
     let mut precip_sentinel_seen = false;
+    // One scratch buffer reused for every row's fields.
+    let mut fields: Vec<&str> = Vec::new();
 
     for (data_index, line) in lines.filter(|l| !l.trim().is_empty()).enumerate() {
         let row = data_index + 1;
-        let fields: Vec<&str> = line.split(',').collect();
+        fields.clear();
+        fields.extend(line.split(','));
         if fields.len() < EPW_RECORD_MIN_FIELDS {
             return Err(WeatherError::Parse(format!(
                 "row {row}: expected at least {EPW_RECORD_MIN_FIELDS} fields, got {}",
@@ -249,67 +248,67 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
             )));
         }
 
-        let dry_bulb_c = parse_f64(fields[IDX_DRY_BULB_C], row, "dry_bulb_c")?;
-        if !(-60.0..=55.0).contains(&dry_bulb_c) {
+        let dry_bulb_value = parse_f64(fields[IDX_DRY_BULB_C], row, "dry_bulb_c")?;
+        if !(-60.0..=55.0).contains(&dry_bulb_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row}: dry bulb out of range [-60, 55] C: {dry_bulb_c}"
+                "row {row}: dry bulb out of range [-60, 55] C: {dry_bulb_value}"
             )));
         }
 
-        let dew_point_c = parse_f64(fields[IDX_DEW_POINT_C], row, "dew_point_c")?;
-        if dew_point_c > dry_bulb_c {
+        let dew_point_value = parse_f64(fields[IDX_DEW_POINT_C], row, "dew_point_c")?;
+        if dew_point_value > dry_bulb_value {
             return Err(WeatherError::Validation(format!(
-                "row {row}: dew point ({dew_point_c}) exceeds dry bulb ({dry_bulb_c})"
+                "row {row}: dew point ({dew_point_value}) exceeds dry bulb ({dry_bulb_value})"
             )));
         }
 
-        let rel_humidity_pct = parse_f64(fields[IDX_REL_HUMIDITY_PCT], row, "rel_humidity_pct")?;
+        let rel_humidity_value = parse_f64(fields[IDX_REL_HUMIDITY_PCT], row, "rel_humidity_pct")?;
 
-        let pressure_kpa = parse_f64(fields[IDX_PRESSURE_PA], row, "pressure_pa")? / 1000.0;
-        if !(60.0..=110.0).contains(&pressure_kpa) {
+        let pressure_value = parse_f64(fields[IDX_PRESSURE_PA], row, "pressure_pa")? / 1000.0;
+        if !(60.0..=110.0).contains(&pressure_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row}: pressure out of range [60, 110] kPa: {pressure_kpa}"
+                "row {row}: pressure out of range [60, 110] kPa: {pressure_value}"
             )));
         }
 
-        let ghi_w_m2 = parse_f64(fields[IDX_GHI_W_M2], row, "ghi_w_m2")?;
-        if !(0.0..=1500.0).contains(&ghi_w_m2) {
+        let ghi_value = parse_f64(fields[IDX_GHI_W_M2], row, "ghi_w_m2")?;
+        if !(0.0..=1500.0).contains(&ghi_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row}: GHI out of range [0, 1500] W/m^2: {ghi_w_m2}"
+                "row {row}: GHI out of range [0, 1500] W/m^2: {ghi_value}"
             )));
         }
 
-        let dni_w_m2 = parse_f64(fields[IDX_DNI_W_M2], row, "dni_w_m2")?;
-        let dhi_w_m2 = parse_f64(fields[IDX_DHI_W_M2], row, "dhi_w_m2")?;
+        let dni_value = parse_f64(fields[IDX_DNI_W_M2], row, "dni_w_m2")?;
+        let dhi_value = parse_f64(fields[IDX_DHI_W_M2], row, "dhi_w_m2")?;
 
-        let wind_dir_deg = parse_f64(fields[IDX_WIND_DIR_DEG], row, "wind_dir_deg")?;
-        let wind_speed_m_s = parse_f64(fields[IDX_WIND_SPEED_M_S], row, "wind_speed_m_s")?;
-        if !(0.0..=60.0).contains(&wind_speed_m_s) {
+        let wind_dir_value = parse_f64(fields[IDX_WIND_DIR_DEG], row, "wind_dir_deg")?;
+        let wind_speed_value = parse_f64(fields[IDX_WIND_SPEED_M_S], row, "wind_speed_m_s")?;
+        if !(0.0..=60.0).contains(&wind_speed_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row}: wind speed out of range [0, 60] m/s: {wind_speed_m_s}"
+                "row {row}: wind speed out of range [0, 60] m/s: {wind_speed_value}"
             )));
         }
 
-        let opaque_sky_cover = parse_f64(fields[IDX_OPAQUE_SKY_COVER], row, "opaque_sky_cover")?;
+        let opaque_cover_value = parse_f64(fields[IDX_OPAQUE_SKY_COVER], row, "opaque_sky_cover")?;
 
-        let horizontal_infrared_w_m2 =
+        let horizontal_infrared_value =
             parse_f64(fields[IDX_HORIZONTAL_INFRARED], row, "horizontal_infrared")?;
-        if !(0.0..=700.0).contains(&horizontal_infrared_w_m2) {
+        if !(0.0..=700.0).contains(&horizontal_infrared_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row}: horizontal infrared out of range [0, 700] W/m²: {horizontal_infrared_w_m2}"
+                "row {row}: horizontal infrared out of range [0, 700] W/m²: {horizontal_infrared_value}"
             )));
         }
 
-        let sky_temp_c = compute_sky_temp_c(
-            horizontal_infrared_w_m2,
-            dry_bulb_c,
-            dew_point_c,
-            rel_humidity_pct,
-            opaque_sky_cover,
+        let sky_temp_value = compute_sky_temp_c(
+            horizontal_infrared_value,
+            dry_bulb_value,
+            dew_point_value,
+            rel_humidity_value,
+            opaque_cover_value,
             SkyTempModel::default(),
         );
 
-        let liquid_precip_m = if fields.len() > IDX_LIQUID_PRECIP_DEPTH_MM {
+        let precip_value = if fields.len() > IDX_LIQUID_PRECIP_DEPTH_MM {
             let raw_field = fields[IDX_LIQUID_PRECIP_DEPTH_MM];
             match parse_f64(raw_field, row, "liquid_precip_mm") {
                 Ok(value) if value >= 900.0 => {
@@ -334,22 +333,19 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
             0.0
         };
 
-        records.push(EpwRecord {
-            dry_bulb_c,
-            dew_point_c,
-            rel_humidity_pct,
-            pressure_kpa,
-            ghi_w_m2,
-            dni_w_m2,
-            dhi_w_m2,
-            wind_speed_m_s,
-            wind_dir_deg,
-            opaque_sky_cover,
-            horizontal_infrared_w_m2,
-            sky_temp_c,
-            ground_temp_c: f64::NAN,
-            liquid_precip_m,
-        });
+        dry_bulb_c.push(dry_bulb_value);
+        dew_point_c.push(dew_point_value);
+        rel_humidity_pct.push(rel_humidity_value);
+        pressure_kpa.push(pressure_value);
+        ghi_w_m2.push(ghi_value);
+        dni_w_m2.push(dni_value);
+        dhi_w_m2.push(dhi_value);
+        wind_speed_m_s.push(wind_speed_value);
+        wind_dir_deg.push(wind_dir_value);
+        opaque_sky_cover.push(opaque_cover_value);
+        horizontal_infrared_w_m2.push(horizontal_infrared_value);
+        sky_temp_c.push(sky_temp_value);
+        liquid_precip_m.push(precip_value);
         record_stamps.push(RecordStamp {
             year,
             month: u8::try_from(month).unwrap_or(u8::MAX),
@@ -397,8 +393,9 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
     };
     let count_matches =
         |count: usize, expected: Option<usize>| expected.is_some_and(|expected| count == expected);
-    if !count_matches(records.len(), expected_standard)
-        && !count_matches(records.len(), expected_leap)
+    let record_count = dry_bulb_c.len();
+    if !count_matches(record_count, expected_standard)
+        && !count_matches(record_count, expected_leap)
     {
         let expected = |expected: Option<usize>| match expected {
             Some(count) => count.to_string(),
@@ -412,15 +409,15 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
             expected(expected_standard),
             expected(expected_leap),
             data_period,
-            records.len()
+            record_count
         )));
     }
-    let is_leap_year = count_matches(records.len(), expected_leap);
+    let is_leap_year = count_matches(record_count, expected_leap);
 
     // EnergyPlus WeatherManager.cc:2816-2827: if WFAllowsLeapYears is false,
     // Feb 29 data is discarded and February is treated as a 28-day month.
     if is_leap_year && !wf_allows_leap_years {
-        let Some(expected_standard_count) = expected_standard else {
+        if expected_standard.is_none() {
             return Err(WeatherError::Validation(format!(
                 "EPW file declares Leap Year Observed = No but its data period {} \
                  cannot exist without the leap day its record count carries",
@@ -431,26 +428,34 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
             "EPW header declares Leap Year Observed = No, but file contains {} rows. Discarding Feb 29 data.",
             EXPECTED_RECORDS_LEAP * records_per_hour as usize
         );
-        // Retain only records that are NOT Feb 29.
-        let mut retained = Vec::with_capacity(expected_standard_count);
-        let mut retained_stamps = Vec::with_capacity(expected_standard_count);
-        for (rec, stamp) in records.into_iter().zip(record_stamps) {
-            if !stamp.is_feb29() {
-                retained.push(rec);
-                retained_stamps.push(stamp);
-            }
-        }
-        records = retained;
-        record_stamps = retained_stamps;
+        // Retain only the rows that are NOT Feb 29, column by column.
+        let keep: Vec<bool> = record_stamps
+            .iter()
+            .map(|stamp| !stamp.is_feb29())
+            .collect();
+        retain_rows(&mut dry_bulb_c, &keep);
+        retain_rows(&mut dew_point_c, &keep);
+        retain_rows(&mut rel_humidity_pct, &keep);
+        retain_rows(&mut pressure_kpa, &keep);
+        retain_rows(&mut ghi_w_m2, &keep);
+        retain_rows(&mut dni_w_m2, &keep);
+        retain_rows(&mut dhi_w_m2, &keep);
+        retain_rows(&mut wind_speed_m_s, &keep);
+        retain_rows(&mut wind_dir_deg, &keep);
+        retain_rows(&mut opaque_sky_cover, &keep);
+        retain_rows(&mut horizontal_infrared_w_m2, &keep);
+        retain_rows(&mut sky_temp_c, &keep);
+        retain_rows(&mut liquid_precip_m, &keep);
+        retain_rows(&mut record_stamps, &keep);
     }
 
-    let is_leap_year = count_matches(records.len(), expected_leap);
+    let is_leap_year = count_matches(dry_bulb_c.len(), expected_leap);
 
     // A leap-year file that claims leap observation must actually carry a
     // Feb 29 record; an 8784-record file without leap observation cannot
     // exist because the strip loop above removed Feb 29 when the header
     // said No.
-    if count_matches(records.len(), expected_leap) && wf_allows_leap_years {
+    if count_matches(dry_bulb_c.len(), expected_leap) && wf_allows_leap_years {
         let has_feb29 = record_stamps.iter().any(RecordStamp::is_feb29);
         if !has_feb29 {
             return Err(WeatherError::Validation(
@@ -472,15 +477,15 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
     let monthly_ground_temps = match epw_ground_temps {
         Some(gt) => gt,
         None => {
-            let mut hourly_dry_bulb: Vec<f64> = Vec::with_capacity(records.len());
+            let mut hourly_dry_bulb: Vec<f64> = Vec::with_capacity(dry_bulb_c.len());
             let mut previous: Option<RecordStamp> = None;
-            for (record, stamp) in records.iter().zip(&record_stamps) {
+            for (dry_bulb, stamp) in dry_bulb_c.iter().zip(&record_stamps) {
                 let key = (stamp.date(), stamp.hour);
                 if previous
                     .as_ref()
                     .is_none_or(|prev| (prev.date(), prev.hour) != key)
                 {
-                    hourly_dry_bulb.push(record.dry_bulb_c);
+                    hourly_dry_bulb.push(*dry_bulb);
                     previous = Some(*stamp);
                 }
             }
@@ -488,19 +493,37 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
         }
     };
 
-    for (record, stamp) in records.iter_mut().zip(&record_stamps) {
-        record.ground_temp_c = interpolate_ground_temp_c(
+    let mut ground_temp_c = Vec::with_capacity(record_stamps.len());
+    for stamp in &record_stamps {
+        ground_temp_c.push(interpolate_ground_temp_c(
             &monthly_ground_temps,
             u32::from(stamp.month),
             u32::from(stamp.day),
             u32::from(stamp.hour),
             is_leap_year,
-        )?;
+        )?);
     }
 
-    let mut series = records_to_series(meta, design_conditions, &records);
-    series.stamps = record_stamps;
-    Ok(series)
+    Ok(WeatherTimeSeries {
+        meta,
+        design_conditions,
+        stamps: record_stamps,
+        dry_bulb_c,
+        dew_point_c,
+        rel_humidity_pct,
+        pressure_kpa,
+        ghi_w_m2,
+        dni_w_m2,
+        dhi_w_m2,
+        wind_speed_m_s,
+        wind_dir_deg,
+        opaque_sky_cover,
+        horizontal_infrared_w_m2,
+        sky_temp_c,
+        ground_temp_c,
+        liquid_precip_m,
+        surface_albedo: None,
+    })
 }
 
 fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
@@ -1123,6 +1146,32 @@ fn magnus_saturation_pressure_hpa(t_c: f64) -> f64 {
     6.1078 * libm::exp(17.27 * t_c / (t_c + 237.3))
 }
 
+/// Days before the first of each month (0-based) in a non-leap year: the
+/// day-of-year of `(month, day)` is the month's offset plus `day`.
+const MONTH_START_DAY_NON_LEAP: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+/// The leap-year twin of [`MONTH_START_DAY_NON_LEAP`].
+const MONTH_START_DAY_LEAP: [u32; 12] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
+/// The number of days each month has, non-leap.
+const MONTH_LENGTH_NON_LEAP: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+/// The leap-year twin of [`MONTH_LENGTH_NON_LEAP`].
+const MONTH_LENGTH_LEAP: [u32; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+/// Derive the mid-month (day 15) anchor day-of-year for each month from its
+/// 0-based month-start offset table so the two tables cannot drift.
+const fn mid_month_anchors(month_starts: &[u32; 12]) -> [f64; 12] {
+    let mut anchors = [0.0; 12];
+    let mut i = 0;
+    while i < 12 {
+        anchors[i] = (month_starts[i] + 15) as f64;
+        i += 1;
+    }
+    anchors
+}
+
+/// The mid-month (day 15) anchor day-of-year for each month, non-leap.
+const MID_MONTH_ANCHOR_NON_LEAP: [f64; 12] = mid_month_anchors(&MONTH_START_DAY_NON_LEAP);
+/// The leap-year twin of [`MID_MONTH_ANCHOR_NON_LEAP`].
+const MID_MONTH_ANCHOR_LEAP: [f64; 12] = mid_month_anchors(&MONTH_START_DAY_LEAP);
+
 pub(crate) fn interpolate_ground_temp_c(
     monthly_ground_temps: &[f64; 12],
     month: u32,
@@ -1138,10 +1187,11 @@ pub(crate) fn interpolate_ground_temp_c(
     let hour_fraction = (f64::from(hour) - 0.5) / 24.0;
     let x = timestamp_day + hour_fraction;
 
-    let mut anchors = [0.0_f64; 12];
-    for m in 1..=12 {
-        anchors[(m - 1) as usize] = f64::from(day_of_year(m, 15, is_leap_year)?);
-    }
+    let anchors = if is_leap_year {
+        MID_MONTH_ANCHOR_LEAP
+    } else {
+        MID_MONTH_ANCHOR_NON_LEAP
+    };
 
     if x < anchors[0] {
         return Ok(linear_interp(
@@ -1187,14 +1237,25 @@ fn linear_interp(x0: f64, x1: f64, y0: f64, y1: f64, x: f64) -> f64 {
     y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 }
 
+/// The day-of-year (1-based) of a calendar date on the leap or non-leap
+/// calendar, from const month tables rather than a `NaiveDate` per call.
+/// The error is identical to a rejected `NaiveDate::from_ymd_opt`: the
+/// date does not exist on the selected calendar.
 pub(crate) fn day_of_year(month: u32, day: u32, is_leap_year: bool) -> Result<u32, WeatherError> {
-    let reference_year = if is_leap_year { 2020 } else { 2021 };
-    let date = NaiveDate::from_ymd_opt(reference_year, month, day).ok_or_else(|| {
-        WeatherError::Validation(format!(
+    let month_index = month.checked_sub(1).filter(|m| *m < 12);
+    let (offsets, lengths) = if is_leap_year {
+        (&MONTH_START_DAY_LEAP, &MONTH_LENGTH_LEAP)
+    } else {
+        (&MONTH_START_DAY_NON_LEAP, &MONTH_LENGTH_NON_LEAP)
+    };
+    match month_index {
+        Some(index) if day >= 1 && day <= lengths[index as usize] => {
+            Ok(offsets[index as usize] + day)
+        }
+        _ => Err(WeatherError::Validation(format!(
             "invalid calendar date for interpolation: month={month}, day={day}"
-        ))
-    })?;
-    Ok(date.ordinal())
+        ))),
+    }
 }
 
 fn parse_i32(raw: &str, row: usize, name: &str) -> Result<i32, WeatherError> {
@@ -1242,64 +1303,17 @@ fn parse_u32_field(raw: &str, name: &str) -> Result<u32, WeatherError> {
     })
 }
 
-fn records_to_series(
-    meta: WeatherMeta,
-    design_conditions: Option<DesignConditions>,
-    records: &[EpwRecord],
-) -> WeatherTimeSeries {
-    let len = records.len();
-    let mut dry_bulb_c = Vec::with_capacity(len);
-    let mut dew_point_c = Vec::with_capacity(len);
-    let mut rel_humidity_pct = Vec::with_capacity(len);
-    let mut pressure_kpa = Vec::with_capacity(len);
-    let mut ghi_w_m2 = Vec::with_capacity(len);
-    let mut dni_w_m2 = Vec::with_capacity(len);
-    let mut dhi_w_m2 = Vec::with_capacity(len);
-    let mut wind_speed_m_s = Vec::with_capacity(len);
-    let mut wind_dir_deg = Vec::with_capacity(len);
-    let mut opaque_sky_cover = Vec::with_capacity(len);
-    let mut horizontal_infrared_w_m2 = Vec::with_capacity(len);
-    let mut sky_temp_c = Vec::with_capacity(len);
-    let mut ground_temp_c = Vec::with_capacity(len);
-    let mut liquid_precip_m = Vec::with_capacity(len);
-
-    for record in records {
-        dry_bulb_c.push(record.dry_bulb_c);
-        dew_point_c.push(record.dew_point_c);
-        rel_humidity_pct.push(record.rel_humidity_pct);
-        pressure_kpa.push(record.pressure_kpa);
-        ghi_w_m2.push(record.ghi_w_m2);
-        dni_w_m2.push(record.dni_w_m2);
-        dhi_w_m2.push(record.dhi_w_m2);
-        wind_speed_m_s.push(record.wind_speed_m_s);
-        wind_dir_deg.push(record.wind_dir_deg);
-        opaque_sky_cover.push(record.opaque_sky_cover);
-        horizontal_infrared_w_m2.push(record.horizontal_infrared_w_m2);
-        sky_temp_c.push(record.sky_temp_c);
-        ground_temp_c.push(record.ground_temp_c);
-        liquid_precip_m.push(record.liquid_precip_m);
-    }
-
-    WeatherTimeSeries {
-        meta,
-        design_conditions,
-        stamps: Vec::new(),
-        dry_bulb_c,
-        dew_point_c,
-        rel_humidity_pct,
-        pressure_kpa,
-        ghi_w_m2,
-        dni_w_m2,
-        dhi_w_m2,
-        wind_speed_m_s,
-        wind_dir_deg,
-        opaque_sky_cover,
-        horizontal_infrared_w_m2,
-        sky_temp_c,
-        ground_temp_c,
-        liquid_precip_m,
-        surface_albedo: None,
-    }
+/// Keeps only the rows `keep` marks true, in order: the leap-year
+/// stripping applied column by column (the columns are parallel arrays
+/// of equal length).
+fn retain_rows<T>(column: &mut Vec<T>, keep: &[bool]) {
+    debug_assert_eq!(column.len(), keep.len());
+    let mut index = 0;
+    column.retain(|_| {
+        let keep_row = keep[index];
+        index += 1;
+        keep_row
+    });
 }
 
 /// Parse the EPW design-conditions header (line 2) to extract outdoor
@@ -2851,10 +2865,31 @@ mod tests {
     #[test]
     fn parse_epw_strips_feb29_when_header_says_no_and_8784_rows() {
         // 8784 rows + "No" header → Feb 29 data discarded, resulting in 8760 rows.
+        // Every Feb 29 row carries distinctive values in every source
+        // column so a misaligned strip fails here, not just the count.
         let epw = build_synthetic_epw_with_holidays(
             8784,
             "HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0",
-            |_, _| {},
+            |_, fields| {
+                if fields[1] == "2" && fields[2] == "29" {
+                    for (index, value) in [
+                        (6, "40.0"),
+                        (7, "5.0"),
+                        (8, "60.0"),
+                        (9, "100000.0"),
+                        (12, "301.0"),
+                        (13, "101.0"),
+                        (14, "201.0"),
+                        (15, "51.0"),
+                        (20, "181.0"),
+                        (21, "4.5"),
+                        (23, "5.0"),
+                        (33, "1.0"),
+                    ] {
+                        fields[index] = value.to_string();
+                    }
+                }
+            },
         );
         let parsed = parse_epw_str(&epw).expect("8784+No EPW should parse");
         assert_eq!(
@@ -2863,6 +2898,38 @@ mod tests {
             "Feb 29 stripped: expected 8760 rows, got {}",
             parsed.len()
         );
+        let expected_sky =
+            compute_sky_temp_c(300.0, 20.0, 10.0, 50.0, 4.0, SkyTempModel::default());
+        for (name, column, expected) in [
+            ("dry bulb", &parsed.dry_bulb_c, 20.0),
+            ("dew point", &parsed.dew_point_c, 10.0),
+            ("relative humidity", &parsed.rel_humidity_pct, 50.0),
+            ("pressure", &parsed.pressure_kpa, 101.325),
+            ("GHI", &parsed.ghi_w_m2, 100.0),
+            ("DNI", &parsed.dni_w_m2, 200.0),
+            ("DHI", &parsed.dhi_w_m2, 50.0),
+            ("wind speed", &parsed.wind_speed_m_s, 3.5),
+            ("wind direction", &parsed.wind_dir_deg, 180.0),
+            ("opaque sky cover", &parsed.opaque_sky_cover, 4.0),
+            (
+                "horizontal infrared",
+                &parsed.horizontal_infrared_w_m2,
+                300.0,
+            ),
+            ("sky temperature", &parsed.sky_temp_c, expected_sky),
+            ("ground temperature", &parsed.ground_temp_c, 20.0),
+            ("liquid precipitation", &parsed.liquid_precip_m, 0.0),
+        ] {
+            assert_eq!(column.len(), 8760, "{name} stays aligned with the rows");
+            assert!(
+                column
+                    .iter()
+                    .all(|value| value.to_bits() == expected.to_bits()),
+                "{name} keeps no Feb 29 row's distinctive value"
+            );
+        }
+        assert_eq!(parsed.stamps.len(), 8760);
+        assert!(!parsed.stamps.iter().any(|stamp| stamp.is_feb29()));
         assert!(
             !parsed.meta.wf_allows_leap_years,
             "meta should report leap years not allowed"
@@ -3009,5 +3076,61 @@ mod tests {
             parse_design_conditions("DESIGN CONDITIONS,0").is_none(),
             "design conditions with 0 count yields None"
         );
+    }
+
+    /// The const month tables reproduce chrono's own day-of-year on both
+    /// calendars, and an invalid (month, day) fails exactly as the
+    /// `NaiveDate` lookup did.
+    #[test]
+    fn month_table_day_of_year_matches_chrono() {
+        use chrono::Datelike;
+
+        for is_leap in [false, true] {
+            let reference = if is_leap { 2020 } else { 2021 };
+            let lengths = if is_leap {
+                [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            } else {
+                [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            };
+            for month in 1..=12u32 {
+                let length = lengths[(month - 1) as usize];
+                for day in 1..=length {
+                    let expected = chrono::NaiveDate::from_ymd_opt(reference, month, day)
+                        .expect("a real date")
+                        .ordinal();
+                    assert_eq!(
+                        super::day_of_year(month, day, is_leap).expect("a valid date"),
+                        expected,
+                        "{month}/{day} leap={is_leap}"
+                    );
+                }
+                let invalid = length + 1;
+                let err = super::day_of_year(month, invalid, is_leap)
+                    .expect_err("the day past the month's length is invalid");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "validation error: invalid calendar date for interpolation: \
+                         month={month}, day={invalid}"
+                    )
+                );
+
+                let anchors = if is_leap {
+                    &super::MID_MONTH_ANCHOR_LEAP
+                } else {
+                    &super::MID_MONTH_ANCHOR_NON_LEAP
+                };
+                let expected_mid = f64::from(
+                    chrono::NaiveDate::from_ymd_opt(reference, month, 15)
+                        .expect("day 15 exists in every month")
+                        .ordinal(),
+                );
+                assert_eq!(
+                    anchors[(month - 1) as usize].to_bits(),
+                    expected_mid.to_bits(),
+                    "mid-month anchor for month={month} leap={is_leap}"
+                );
+            }
+        }
     }
 }

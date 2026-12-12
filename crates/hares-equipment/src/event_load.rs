@@ -18,7 +18,7 @@ use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::config::constructor_equipment_id;
+use crate::config::{ConfigValue, constructor_equipment_id};
 use crate::gain_fractions::{GainFractions, accumulate_zone_gain};
 use crate::hvac::helpers::parse_fuel_type;
 use crate::load_zone::resolve_load_zone;
@@ -47,6 +47,8 @@ const KEY_EVENT_PROBABILITY_SCHEDULE_COL: &str = "event_probability_schedule_col
 const KEY_EVENT_PROBABILITY_CONSTANT: &str = "event_probability_constant";
 
 const KEY_EVENT_POWER_W_SERIES: &str = "event_power_w_series";
+const KEY_EVENT_POWER_EVENTS: &str = "event_power_events";
+const KEY_EVENT_SCHEDULE_LEN: &str = "event_schedule_len";
 const KEY_FUEL_TYPE: &str = "fuel_type";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +84,67 @@ fn extract_events_from_w_series(w_series: &[f64]) -> Vec<ExtractedEvent> {
         }
     }
     events
+}
+
+/// The compact flat `[start_step, end_step, power_w, ...]` triples of the
+/// contiguous runs where each row's `value * max_w > 0.0`, at `factor`
+/// steps per source row.
+///
+/// Bitwise-identical to `extract_events_from_w_series` over the series
+/// that repeats each row's `value * max_w` `factor` times in order,
+/// without materializing that expanded series: each source row's scaled
+/// value accumulates `factor` times in order, exactly as the expanded
+/// series' scan would, so a non-power-of-two `factor` (3, 5, 15) keeps the
+/// expanded scan's rounding rather than folding the repeat into one
+/// multiplication.
+///
+/// Returns `None` when `fraction_series.len() * factor` overflows `usize`;
+/// the schedule resolver checks the same product with `checked_mul` and
+/// fails closed before emitting the triples.
+#[must_use]
+pub fn extract_event_power_triples<I>(
+    fraction_series: I,
+    max_w: f64,
+    factor: usize,
+) -> Option<Vec<f64>>
+where
+    I: ExactSizeIterator<Item = f64>,
+{
+    debug_assert!(factor >= 1, "the rows' expansion is at least 1");
+    fraction_series.len().checked_mul(factor)?;
+    let mut triples = Vec::new();
+    let mut rows = fraction_series.peekable();
+    let mut row = 0usize;
+    while let Some(&value) = rows.peek() {
+        let scaled = value * max_w;
+        // The legacy scan's predicate is `> 0.0`, so a NaN row is a
+        // separator there too; the explicit NaN arm keeps that, where
+        // a bare `scaled <= 0.0` would wrongly continue the run on NaN.
+        if scaled.is_nan() || scaled <= 0.0 {
+            rows.next();
+            row += 1;
+            continue;
+        }
+        let start_row = row;
+        let mut sum = 0.0;
+        while let Some(&value) = rows.peek() {
+            let scaled = value * max_w;
+            if scaled.is_nan() || scaled <= 0.0 {
+                break;
+            }
+            rows.next();
+            for _ in 0..factor {
+                sum += scaled;
+            }
+            row += 1;
+        }
+        let start_step = start_row * factor;
+        let end_step = row * factor;
+        triples.push(start_step as f64);
+        triples.push(end_step as f64);
+        triples.push(sum / (end_step - start_step) as f64);
+    }
+    Some(triples)
 }
 
 /// Deterministic replay of the events extracted from a schedule W series,
@@ -122,18 +185,133 @@ impl PartialEq for EventReplay {
 }
 
 impl EventReplay {
-    fn from_config(config: &EquipmentConfig) -> Self {
-        config
-            .get_f64_array(KEY_EVENT_POWER_W_SERIES)
-            // The series enters in W (SI); the replay holds W (SI).
-            .map(|w_series| Self {
-                events: extract_events_from_w_series(w_series),
-                schedule_len: w_series.len(),
-                current: None,
-                cursor: 0,
-                last_row: None,
-            })
-            .unwrap_or_default()
+    /// Build the replay from `event_power_w_series` when present, else from
+    /// the compact event triples when both compact keys are present.
+    ///
+    /// Checking `event_power_w_series` first preserves caller overrides: the
+    /// schedule resolver injects the compact pair (`event_power_events`,
+    /// `event_schedule_len`), and an explicit `event_power_w_series` override
+    /// lands alongside those keys in the merged config and must win. A present
+    /// `event_power_w_series` with the wrong type fails closed rather than
+    /// falling back to the compact pair.
+    ///
+    /// When `event_power_w_series` is absent, the compact keys enter
+    /// fail-closed: a half-present pair, a non-multiple-of-three length, a
+    /// wrongly typed or non-finite value, a non-integral or out-of-range step
+    /// index, an empty or reversed interval, unsorted or overlapping
+    /// intervals, or an interval past `event_schedule_len` is an error naming
+    /// the equipment and compact key. A config with neither the legacy series
+    /// nor either compact key has no replay (`is_active` false), as before.
+    fn from_config(config: &EquipmentConfig) -> crate::Result<Self> {
+        if let Some(legacy) = config.raw_value(KEY_EVENT_POWER_W_SERIES, ParamKind::NumberList) {
+            return match legacy {
+                ConfigValue::FloatArray(w_series) => Ok(Self::from_w_series(w_series)),
+                _ => Err(HaresError::Equipment(format!(
+                    "equipment '{}' has invalid type for '{}': must be a number list",
+                    config.name, KEY_EVENT_POWER_W_SERIES
+                ))),
+            };
+        }
+        let events = config.raw_value(KEY_EVENT_POWER_EVENTS, ParamKind::NumberList);
+        let schedule_len = config.raw_value(KEY_EVENT_SCHEDULE_LEN, ParamKind::Number);
+        match (events, schedule_len) {
+            (Some(ConfigValue::FloatArray(triples)), Some(ConfigValue::Float(schedule_len))) => {
+                Self::from_compact(config, triples, *schedule_len)
+            }
+            (None, None) => Ok(Self::default()),
+            (Some(_), None) => Err(HaresError::Equipment(format!(
+                "equipment '{}' carries '{}' without '{}': the compact event keys \
+                 are both or neither",
+                config.name, KEY_EVENT_POWER_EVENTS, KEY_EVENT_SCHEDULE_LEN
+            ))),
+            (None, Some(_)) => Err(HaresError::Equipment(format!(
+                "equipment '{}' carries '{}' without '{}': the compact event keys \
+                 are both or neither",
+                config.name, KEY_EVENT_SCHEDULE_LEN, KEY_EVENT_POWER_EVENTS
+            ))),
+            (Some(_), Some(_)) => Err(HaresError::Equipment(format!(
+                "equipment '{}' has invalid compact key types: '{}' must be a number list \
+                 and '{}' must be a number",
+                config.name, KEY_EVENT_POWER_EVENTS, KEY_EVENT_SCHEDULE_LEN
+            ))),
+        }
+    }
+
+    /// The legacy replay: the config's W series, which enters in W (SI) and
+    /// the replay holds in W (SI), scanned into events.
+    fn from_w_series(w_series: &[f64]) -> Self {
+        Self {
+            events: extract_events_from_w_series(w_series),
+            schedule_len: w_series.len(),
+            current: None,
+            cursor: 0,
+            last_row: None,
+        }
+    }
+
+    fn from_compact(
+        config: &EquipmentConfig,
+        triples: &[f64],
+        schedule_len_raw: f64,
+    ) -> crate::Result<Self> {
+        let equipment = config.name.as_str();
+        let schedule_len = parse_step_index(schedule_len_raw, KEY_EVENT_SCHEDULE_LEN, equipment)?;
+        if !triples.len().is_multiple_of(3) {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{equipment}' has {} compact event values in '{}', not a \
+                 multiple of three",
+                triples.len(),
+                KEY_EVENT_POWER_EVENTS
+            )));
+        }
+        let mut events: Vec<ExtractedEvent> = Vec::with_capacity(triples.len() / 3);
+        for triple in triples.as_chunks::<3>().0 {
+            let start_step = parse_step_index(triple[0], KEY_EVENT_POWER_EVENTS, equipment)?;
+            let end_step = parse_step_index(triple[1], KEY_EVENT_POWER_EVENTS, equipment)?;
+            let power_w = triple[2];
+            if !power_w.is_finite() {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{equipment}' has a non-finite event power in '{}': \
+                     {power_w}",
+                    KEY_EVENT_POWER_EVENTS
+                )));
+            }
+            if start_step >= end_step {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{equipment}' has an empty or reversed event interval \
+                     [{start_step}, {end_step}) in '{}'",
+                    KEY_EVENT_POWER_EVENTS
+                )));
+            }
+            if let Some(previous) = events.last()
+                && previous.end_step > start_step
+            {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{equipment}' has unsorted or overlapping event intervals \
+                     in '{}': [.., {}) then [{start_step}, ..)",
+                    KEY_EVENT_POWER_EVENTS, previous.end_step
+                )));
+            }
+            if end_step > schedule_len {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{equipment}' has an event ending at {end_step}, past the \
+                     {schedule_len}-step '{}' in '{}'",
+                    KEY_EVENT_SCHEDULE_LEN, KEY_EVENT_POWER_EVENTS
+                )));
+            }
+            events.push(ExtractedEvent {
+                start_step,
+                end_step,
+                power_w,
+            });
+        }
+        Ok(Self {
+            events,
+            schedule_len,
+            current: None,
+            cursor: 0,
+            last_row: None,
+        })
     }
 
     fn is_active(&self) -> bool {
@@ -199,6 +377,22 @@ impl EventReplay {
     ) -> Option<crate::ExpectedMeanPower> {
         expected_event_mean_power_w(&self.events, self.schedule_len, month_multipliers)
     }
+}
+
+/// The step index `raw` names, or an error naming the equipment and the key
+/// when `raw` is not a finite, non-negative, exactly-representable integer
+/// (a fractional, negative, non-finite or out-of-range value).
+fn parse_step_index(raw: f64, key: &str, equipment: &str) -> crate::Result<usize> {
+    // On 64-bit, `usize::MAX as f64` rounds up to 2^64, so the round-trip
+    // alone would accept that first out-of-range value and saturate the cast.
+    let first_past_usize = usize::MAX as f64 + 1.0;
+    if !raw.is_finite() || raw < 0.0 || raw >= first_past_usize || (raw as usize) as f64 != raw {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{equipment}' has an invalid step index in '{key}': {raw} is \
+             not a finite, non-negative, exactly-representable integer"
+        )));
+    }
+    Ok(raw as usize)
 }
 
 /// Expected mean power [W] of a deterministic event-replay load: total
@@ -268,6 +462,8 @@ pub(crate) const EVENT_PARAMS: &[RawParam] = &[
     RawParam::key(KEY_EVENT_PROBABILITY_CONSTANT, ParamKind::Number),
     RawParam::key(KEY_FUEL_TYPE, ParamKind::Text),
     RawParam::key(KEY_EVENT_POWER_W_SERIES, ParamKind::NumberList),
+    RawParam::key(KEY_EVENT_POWER_EVENTS, ParamKind::NumberList),
+    RawParam::key(KEY_EVENT_SCHEDULE_LEN, ParamKind::Number),
 ];
 
 const fn phase_param(suffix: &'static str, kind: ParamKind) -> RawParam {
@@ -900,7 +1096,7 @@ impl Equipment for EventBasedLoad {
             0,
         ));
 
-        self.replay = EventReplay::from_config(config);
+        self.replay = EventReplay::from_config(config)?;
         Ok(())
     }
 
@@ -1557,7 +1753,7 @@ impl Equipment for WetAppliance {
             0,
         ));
 
-        self.replay = EventReplay::from_config(config);
+        self.replay = EventReplay::from_config(config)?;
         Ok(())
     }
 
@@ -3901,6 +4097,72 @@ mod tests {
         assert!((events[0].power_w - 3.0).abs() < 1e-12);
     }
 
+    /// The legacy extraction's compact triples: expand `fraction_series *
+    /// max_w` to `factor` steps per row and scan it with the real
+    /// `extract_events_from_w_series`, then flatten the events.
+    fn legacy_compact_triples(fraction_series: &[f64], max_w: f64, factor: usize) -> Vec<f64> {
+        let w_series: Vec<f64> = fraction_series
+            .iter()
+            .flat_map(|f| std::iter::repeat_n(f * max_w, factor))
+            .collect();
+        super::extract_events_from_w_series(&w_series)
+            .into_iter()
+            .flat_map(|event| {
+                [
+                    event.start_step as f64,
+                    event.end_step as f64,
+                    event.power_w,
+                ]
+            })
+            .collect()
+    }
+
+    /// The compact extraction is bitwise-identical to the legacy expanded
+    /// scan for every factor the upsampler produces, including the
+    /// non-power-of-two factors (3, 5, 15) whose repeated addition must not
+    /// fold into a multiplication, and the edge shapes (`-0.0`, all-zero,
+    /// adjacent runs, zero gaps, trailing zeros, negatives, and NaN rows,
+    /// which the legacy `> 0.0` predicate treats as separators).
+    #[test]
+    fn compact_event_triples_match_the_expanded_extraction_bitwise() {
+        let series: [&[f64]; 8] = [
+            &[0.0, 1.0, 2.0, 0.0],
+            &[-0.0, 1.0, -0.0, 2.0, 0.0],
+            &[1.0, 1.0, 0.0, 2.0, 2.0],
+            &[0.0, 0.0, 0.0],
+            &[3.0, 3.0, 3.0],
+            &[-1.0, 1.0, 0.5],
+            &[1.0, 0.0, 0.0],
+            &[1.0, f64::NAN, 1.0, 0.0],
+        ];
+        for fraction_series in series {
+            for &max_w in &[1234.5, 0.1, 1.0, 1e9, f64::NAN] {
+                for &factor in &[1usize, 3, 5, 15, 60] {
+                    let compact = super::extract_event_power_triples(
+                        fraction_series.iter().copied(),
+                        max_w,
+                        factor,
+                    )
+                    .expect("a test series does not overflow the step count");
+                    let legacy = legacy_compact_triples(fraction_series, max_w, factor);
+                    assert_eq!(
+                        compact.len(),
+                        legacy.len(),
+                        "{fraction_series:?} x {max_w} at {factor}: triple count"
+                    );
+                    for (index, (actual, expected)) in compact.iter().zip(&legacy).enumerate() {
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{fraction_series:?} x {max_w} at {factor}: value {index} \
+                             ({actual} vs {expected})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Deterministic replay: EventBasedLoad driven by event_power_w_series emits
     /// power only during the steps that correspond to the non-zero regions, using
     /// the averaged power for that region.
@@ -4048,6 +4310,58 @@ mod tests {
         env
     }
 
+    /// A compact config whose deterministic replay carries `series` at one
+    /// step per row.
+    fn compact_series_config(name: &str, class_name: &str, series: &[f64]) -> EquipmentConfig {
+        let mut compact = event_config(name, class_name);
+        compact.test_extras_mut().insert(
+            super::KEY_EVENT_POWER_EVENTS.to_string(),
+            crate::config::ConfigValue::FloatArray(
+                super::extract_event_power_triples(series.iter().copied(), 1.0, 1)
+                    .expect("a test series does not overflow the step count"),
+            ),
+        );
+        compact.test_extras_mut().insert(
+            super::KEY_EVENT_SCHEDULE_LEN.to_string(),
+            crate::config::ConfigValue::Float(series.len() as f64),
+        );
+        compact
+    }
+
+    /// The legacy and compact configs whose deterministic replay carries
+    /// `series` at one step per row: the same events through the two
+    /// accepted shapes.
+    fn legacy_and_compact_series_configs(
+        name: &str,
+        class_name: &str,
+        series: &[f64],
+    ) -> [(&'static str, EquipmentConfig); 2] {
+        let mut legacy = event_config(name, class_name);
+        legacy.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::FloatArray(series.to_vec()),
+        );
+        [
+            ("legacy", legacy),
+            ("compact", compact_series_config(name, class_name, series)),
+        ]
+    }
+
+    /// A compact config from explicit triples and schedule length, for the
+    /// fail-closed shape cases.
+    fn compact_config(name: &str, triples: Vec<f64>, schedule_len: f64) -> EquipmentConfig {
+        let mut cfg = event_config(name, "EventBasedLoad");
+        cfg.test_extras_mut().insert(
+            super::KEY_EVENT_POWER_EVENTS.to_string(),
+            crate::config::ConfigValue::FloatArray(triples),
+        );
+        cfg.test_extras_mut().insert(
+            super::KEY_EVENT_SCHEDULE_LEN.to_string(),
+            crate::config::ConfigValue::Float(schedule_len),
+        );
+        cfg
+    }
+
     /// Steps `cursor_replay` and `exact_replay` (whose `last_row` is
     /// cleared before every locate, forcing the exact-partition-point
     /// fallback) at `rows`, asserting both land on the same event.
@@ -4149,103 +4463,319 @@ mod tests {
         let series = [0.0, 1000.0, 1000.0, 0.0, 2000.0, 0.0];
         let env = base_env();
 
-        let mut event_cfg = event_config("replay_reset_event", "EventBasedLoad");
-        event_cfg.test_extras_mut().insert(
-            KEY_EVENT_POWER_W_SERIES.to_string(),
-            crate::config::ConfigValue::FloatArray(series.to_vec()),
-        );
-        let mut load = EventBasedLoad::new(event_cfg.clone());
-        load.init(&event_cfg, &env).unwrap();
-        let mut slots = PortSlots::from_declarations(load.ports());
-        for row in 0..=4 {
-            load.step(&env_at_row(row), Duration::from_secs(60), &mut slots)
-                .unwrap();
+        for (shape, event_cfg) in
+            legacy_and_compact_series_configs("replay_reset_event", "EventBasedLoad", &series)
+        {
+            let mut load = EventBasedLoad::new(event_cfg.clone());
+            load.init(&event_cfg, &env).unwrap();
+            let mut slots = PortSlots::from_declarations(load.ports());
+            for row in 0..=4 {
+                load.step(&env_at_row(row), Duration::from_secs(60), &mut slots)
+                    .unwrap();
+            }
+            assert!(load.replay.current.is_some(), "{shape}");
+            assert!(load.replay.cursor > 0, "{shape}");
+            assert_eq!(load.replay.last_row, Some(4), "{shape}");
+            load.reset_stochastic_state();
+            assert_eq!(load.replay.current, None, "{shape}");
+            assert_eq!(load.replay.cursor, 0, "{shape}");
+            assert_eq!(load.replay.last_row, None, "{shape}");
         }
-        assert!(load.replay.current.is_some());
-        assert!(load.replay.cursor > 0);
-        assert_eq!(load.replay.last_row, Some(4));
-        load.reset_stochastic_state();
-        assert_eq!(load.replay.current, None);
-        assert_eq!(load.replay.cursor, 0);
-        assert_eq!(load.replay.last_row, None);
 
-        let mut wet_cfg = event_config("replay_reset_wet", "Dishwasher");
-        wet_cfg.test_extras_mut().insert(
-            KEY_EVENT_POWER_W_SERIES.to_string(),
-            crate::config::ConfigValue::FloatArray(series.to_vec()),
-        );
-        let mut wet = WetAppliance::new(wet_cfg.clone(), "Dishwasher");
-        wet.init(&wet_cfg, &env).unwrap();
-        let mut wet_slots = PortSlots::from_declarations(wet.ports());
-        for row in 0..=4 {
-            wet.step(&env_at_row(row), Duration::from_secs(60), &mut wet_slots)
-                .unwrap();
+        for (shape, wet_cfg) in
+            legacy_and_compact_series_configs("replay_reset_wet", "Dishwasher", &series)
+        {
+            let mut wet = WetAppliance::new(wet_cfg.clone(), "Dishwasher");
+            wet.init(&wet_cfg, &env).unwrap();
+            let mut wet_slots = PortSlots::from_declarations(wet.ports());
+            for row in 0..=4 {
+                wet.step(&env_at_row(row), Duration::from_secs(60), &mut wet_slots)
+                    .unwrap();
+            }
+            assert!(wet.replay.current.is_some(), "{shape}");
+            assert!(wet.replay.cursor > 0, "{shape}");
+            assert_eq!(wet.replay.last_row, Some(4), "{shape}");
+            wet.reset_stochastic_state();
+            assert_eq!(wet.replay.current, None, "{shape}");
+            assert_eq!(wet.replay.cursor, 0, "{shape}");
+            assert_eq!(wet.replay.last_row, None, "{shape}");
         }
-        assert!(wet.replay.current.is_some());
-        assert!(wet.replay.cursor > 0);
-        assert_eq!(wet.replay.last_row, Some(4));
-        wet.reset_stochastic_state();
-        assert_eq!(wet.replay.current, None);
-        assert_eq!(wet.replay.cursor, 0);
-        assert_eq!(wet.replay.last_row, None);
     }
 
     #[test]
     fn replay_after_checkpoint_restore_matches_the_uninterrupted_run() {
         let series = [0.0, 1000.0, 1000.0, 0.0, 2000.0, 0.0, 3000.0, 3000.0, 0.0];
-        let mut config = event_config("replay_restore", "EventBasedLoad");
+        for (shape, config) in
+            legacy_and_compact_series_configs("replay_restore", "EventBasedLoad", &series)
+        {
+            let env = base_env();
+            let mut original = EventBasedLoad::new(config.clone());
+            original.init(&config, &env).unwrap();
+
+            // Advance the source replay before checkpointing. The restored
+            // instance rebuilds its replay from config with no traversal
+            // history.
+            for row in 0..=2 {
+                let mut slots = PortSlots::from_declarations(original.ports());
+                original
+                    .step(&env_at_row(row), Duration::from_secs(60), &mut slots)
+                    .unwrap();
+            }
+            let checkpoint = original.save_state().unwrap();
+            let mut restored = EventBasedLoad::new(config.clone());
+            restored.init(&config, &env).unwrap();
+            restored.load_state(&checkpoint).unwrap();
+
+            // Continue forward through gaps, then seek backward and wrap.
+            // Both instances must produce the series' power, not merely
+            // agree with each other on a shared mistake.
+            for (row, expected_w) in [
+                (3, 0.0),
+                (4, 2000.0),
+                (5, 0.0),
+                (2, 1000.0),
+                (6, 3000.0),
+                (7, 3000.0),
+                (8, 0.0),
+                (0, 0.0),
+            ] {
+                let env = env_at_row(row);
+                let mut original_slots = PortSlots::from_declarations(original.ports());
+                let mut restored_slots = PortSlots::from_declarations(restored.ports());
+                original
+                    .step(&env, Duration::from_secs(60), &mut original_slots)
+                    .unwrap();
+                restored
+                    .step(&env, Duration::from_secs(60), &mut restored_slots)
+                    .unwrap();
+                assert_eq!(
+                    original_slots.electrical.load_power_w, expected_w,
+                    "{shape} row {row}"
+                );
+                assert_eq!(
+                    restored_slots.electrical.load_power_w, expected_w,
+                    "{shape} restored row {row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_loaded_replay_cursor_tracks_the_exact_search() {
+        let series = [0.0, 1000.0, 1000.0, 0.0, 0.0, 2000.0, 2000.0, 2000.0, 0.0];
+        let config = compact_series_config("compact_cursor", "EventBasedLoad", &series);
+        let mut cursor_replay = EventReplay::from_config(&config).expect("compact replay");
+        let mut exact_replay = EventReplay::from_config(&config).expect("compact replay");
+        let rows: Vec<usize> = (0..series.len()).collect();
+        assert_locate_agrees_with_the_exact_search(&mut cursor_replay, &mut exact_replay, &rows);
+    }
+
+    #[test]
+    fn compact_event_replay_matches_the_legacy_w_series_replay() {
+        let fraction_series = [0.0, 1.0, 0.5, 0.0, 2.0, 2.0, 0.0];
+        let max_w = 4321.0;
+        for factor in [1usize, 3, 5, 15, 60] {
+            let w_series: Vec<f64> = fraction_series
+                .iter()
+                .flat_map(|f| std::iter::repeat_n(f * max_w, factor))
+                .collect();
+            let mut compact_cfg = event_config("compact_parity", "EventBasedLoad");
+            compact_cfg.test_extras_mut().insert(
+                super::KEY_EVENT_POWER_EVENTS.to_string(),
+                crate::config::ConfigValue::FloatArray(
+                    super::extract_event_power_triples(
+                        fraction_series.iter().copied(),
+                        max_w,
+                        factor,
+                    )
+                    .expect("a test series does not overflow the step count"),
+                ),
+            );
+            compact_cfg.test_extras_mut().insert(
+                super::KEY_EVENT_SCHEDULE_LEN.to_string(),
+                crate::config::ConfigValue::Float((fraction_series.len() * factor) as f64),
+            );
+            let mut legacy_cfg = event_config("legacy_parity", "EventBasedLoad");
+            legacy_cfg.test_extras_mut().insert(
+                KEY_EVENT_POWER_W_SERIES.to_string(),
+                crate::config::ConfigValue::FloatArray(w_series),
+            );
+
+            let compact = EventReplay::from_config(&compact_cfg).expect("compact replay");
+            let legacy = EventReplay::from_config(&legacy_cfg).expect("legacy replay");
+            assert_eq!(compact.events, legacy.events, "factor {factor}");
+            assert_eq!(compact.schedule_len, legacy.schedule_len, "factor {factor}");
+        }
+    }
+
+    #[test]
+    fn malformed_compact_event_keys_are_rejected() {
+        let cases: [(&str, Vec<f64>, f64); 19] = [
+            ("odd triple count", vec![0.0, 1.0], 4.0),
+            ("nan power", vec![0.0, 1.0, f64::NAN], 4.0),
+            ("infinite power", vec![0.0, 1.0, f64::INFINITY], 4.0),
+            ("fractional start", vec![0.5, 1.0, 1.0], 4.0),
+            ("negative start", vec![-1.0, 1.0, 1.0], 4.0),
+            ("nan start", vec![f64::NAN, 1.0, 1.0], 4.0),
+            ("infinite start", vec![f64::INFINITY, 1.0, 1.0], 4.0),
+            ("out-of-range start", vec![1e300, 1e301, 1.0], 1e301),
+            ("fractional end", vec![0.0, 1.5, 1.0], 4.0),
+            ("empty interval", vec![1.0, 1.0, 1.0], 4.0),
+            ("reversed interval", vec![2.0, 1.0, 1.0], 4.0),
+            (
+                "unsorted intervals",
+                vec![2.0, 3.0, 1.0, 1.0, 2.0, 1.0],
+                4.0,
+            ),
+            (
+                "overlapping intervals",
+                vec![0.0, 2.0, 1.0, 1.0, 3.0, 1.0],
+                4.0,
+            ),
+            ("end past schedule length", vec![0.0, 5.0, 1.0], 4.0),
+            ("fractional schedule length", vec![0.0, 1.0, 1.0], 4.5),
+            ("negative schedule length", vec![0.0, 1.0, 1.0], -1.0),
+            ("nan schedule length", vec![0.0, 1.0, 1.0], f64::NAN),
+            (
+                "infinite schedule length",
+                vec![0.0, 1.0, 1.0],
+                f64::INFINITY,
+            ),
+            (
+                "first schedule length past usize",
+                Vec::new(),
+                2.0_f64.powi(usize::BITS as i32),
+            ),
+        ];
+        for (name, triples, schedule_len) in cases {
+            let config = compact_config("malformed", triples, schedule_len);
+            let err = EventReplay::from_config(&config)
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be rejected"));
+            assert!(
+                !err.to_string().is_empty(),
+                "{name} must name the offending value"
+            );
+        }
+    }
+
+    #[test]
+    fn half_present_compact_event_keys_are_rejected() {
+        let mut only_events = event_config("only_events", "EventBasedLoad");
+        only_events.test_extras_mut().insert(
+            super::KEY_EVENT_POWER_EVENTS.to_string(),
+            crate::config::ConfigValue::FloatArray(vec![0.0, 1.0, 1.0]),
+        );
+        EventReplay::from_config(&only_events)
+            .expect_err("event_power_events without event_schedule_len");
+
+        let mut only_len = event_config("only_len", "EventBasedLoad");
+        only_len.test_extras_mut().insert(
+            super::KEY_EVENT_SCHEDULE_LEN.to_string(),
+            crate::config::ConfigValue::Float(4.0),
+        );
+        EventReplay::from_config(&only_len)
+            .expect_err("event_schedule_len without event_power_events");
+    }
+
+    #[test]
+    fn wrongly_typed_compact_event_keys_are_rejected() {
+        let text = || crate::config::ConfigValue::Text("not numeric".to_string());
+        let cases = [
+            (Some(text()), None),
+            (None, Some(text())),
+            (Some(text()), Some(text())),
+        ];
+        for (events, schedule_len) in cases {
+            let mut config = event_config("wrong_compact_type", "EventBasedLoad");
+            if let Some(value) = events {
+                config
+                    .test_extras_mut()
+                    .insert(super::KEY_EVENT_POWER_EVENTS.to_string(), value);
+            }
+            if let Some(value) = schedule_len {
+                config
+                    .test_extras_mut()
+                    .insert(super::KEY_EVENT_SCHEDULE_LEN.to_string(), value);
+            }
+            assert!(
+                EventReplay::from_config(&config).is_err(),
+                "a present compact key with the wrong type must not read as absent"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_event_power_w_series_takes_precedence_over_compact_keys() {
+        let mut config = compact_config("legacy_precedence", vec![0.0, 1.0, 250.0], 2.0);
         config.test_extras_mut().insert(
             KEY_EVENT_POWER_W_SERIES.to_string(),
-            crate::config::ConfigValue::FloatArray(series.to_vec()),
+            crate::config::ConfigValue::FloatArray(vec![900.0, 900.0]),
         );
-        let env = base_env();
-        let mut original = EventBasedLoad::new(config.clone());
-        original.init(&config, &env).unwrap();
 
-        // Advance the source replay before checkpointing. The restored
-        // instance rebuilds its replay from config with no traversal history.
-        for row in 0..=2 {
-            let mut slots = PortSlots::from_declarations(original.ports());
-            original
-                .step(&env_at_row(row), Duration::from_secs(60), &mut slots)
-                .unwrap();
-        }
-        let checkpoint = original.save_state().unwrap();
-        let mut restored = EventBasedLoad::new(config.clone());
-        restored.init(&config, &env).unwrap();
-        restored.load_state(&checkpoint).unwrap();
+        let mut load = EventBasedLoad::new(config.clone());
+        load.init(&config, &base_env())
+            .expect("legacy override config init");
+        let mut ports = PortSlots::from_declarations(load.ports());
+        load.step(&env_at_row(0), Duration::from_secs(60), &mut ports)
+            .expect("legacy event step 0");
+        assert_eq!(ports.electrical.load_power_w, 900.0);
 
-        // Continue forward through gaps, then seek backward and wrap. Both
-        // instances must produce the series' power, not merely agree with
-        // each other on a shared mistake.
-        for (row, expected_w) in [
-            (3, 0.0),
-            (4, 2000.0),
-            (5, 0.0),
-            (2, 1000.0),
-            (6, 3000.0),
-            (7, 3000.0),
-            (8, 0.0),
-            (0, 0.0),
-        ] {
-            let env = env_at_row(row);
-            let mut original_slots = PortSlots::from_declarations(original.ports());
-            let mut restored_slots = PortSlots::from_declarations(restored.ports());
-            original
-                .step(&env, Duration::from_secs(60), &mut original_slots)
-                .unwrap();
-            restored
-                .step(&env, Duration::from_secs(60), &mut restored_slots)
-                .unwrap();
-            assert_eq!(
-                original_slots.electrical.load_power_w, expected_w,
-                "row {row}"
-            );
-            assert_eq!(
-                restored_slots.electrical.load_power_w, expected_w,
-                "restored row {row}"
+        ports.zero();
+        load.step(&env_at_row(1), Duration::from_secs(60), &mut ports)
+            .expect("legacy event step 1");
+        assert_eq!(ports.electrical.load_power_w, 900.0);
+    }
+
+    #[test]
+    fn wrongly_typed_legacy_event_series_fails_closed_without_compact_fallback() {
+        let mut config = compact_config("wrong_legacy_type", vec![0.0, 1.0, 250.0], 2.0);
+        config.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::Text("not a list".to_string()),
+        );
+        let err = EventReplay::from_config(&config)
+            .expect_err("a wrongly typed event_power_w_series must fail closed");
+        assert!(
+            err.to_string().contains(KEY_EVENT_POWER_W_SERIES),
+            "error must name the invalid key: {err}"
+        );
+    }
+
+    #[test]
+    fn malformed_compact_events_fail_both_equipment_init_paths() {
+        let event = compact_config("malformed_event_init", vec![0.0, 1.0], 4.0);
+        let mut wet = wet_config("malformed_wet_init", "Dishwasher", 1.0);
+        wet.test_extras_mut().insert(
+            super::KEY_EVENT_POWER_EVENTS.to_string(),
+            crate::config::ConfigValue::FloatArray(vec![0.0, 1.0]),
+        );
+        wet.test_extras_mut().insert(
+            super::KEY_EVENT_SCHEDULE_LEN.to_string(),
+            crate::config::ConfigValue::Float(4.0),
+        );
+
+        for config in [event, wet] {
+            let class = config.ochre_class.clone();
+            let mut equipment = EquipmentRegistry::new()
+                .create(&class, config.clone())
+                .expect("registered event equipment");
+            let err = equipment
+                .init(&config, &base_env())
+                .expect_err("malformed compact events must fail init");
+            assert!(
+                err.to_string().contains(super::KEY_EVENT_POWER_EVENTS),
+                "{class}: the error names the malformed key: {err}"
             );
         }
+    }
+
+    #[test]
+    fn empty_compact_event_triples_load_an_inactive_replay() {
+        let config = compact_config("empty", Vec::new(), 4.0);
+        let replay = EventReplay::from_config(&config).expect("empty triples load");
+        assert!(!replay.is_active());
+        assert_eq!(replay.schedule_len, 4);
     }
 
     // -------------------------------------------------------------------------

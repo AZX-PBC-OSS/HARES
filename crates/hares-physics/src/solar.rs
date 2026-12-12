@@ -82,6 +82,31 @@ pub struct SolarPosition {
     pub azimuth_deg: f64,
 }
 
+/// The site-invariant solar geometry: the latitude's sine and cosine and
+/// the longitude's minute offset. These do not change from step to step,
+/// so a caller evaluating many steps for one site builds this once and
+/// passes it to [`solar_position_precomputed`]. [`solar_position`] builds
+/// it per call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarSiteGeometry {
+    sin_lat: f64,
+    cos_lat: f64,
+    lon_offset_min: f64,
+}
+
+impl SolarSiteGeometry {
+    /// The site-invariant geometry for a latitude and longitude in degrees.
+    #[must_use]
+    pub fn new(latitude_deg: f64, longitude_deg: f64) -> Self {
+        let lat_rad = latitude_deg.to_radians();
+        Self {
+            sin_lat: libm::sin(lat_rad),
+            cos_lat: libm::cos(lat_rad),
+            lon_offset_min: MINUTES_PER_DEGREE_LONGITUDE * longitude_deg,
+        }
+    }
+}
+
 /// Solar position from local timestamp and site coordinates using a Spencer-style declination/EOT model.
 ///
 /// Converts to UTC internally -- solar geometry requires true UTC.
@@ -94,8 +119,31 @@ pub fn solar_position(
     local_datetime: DateTime<FixedOffset>,
     day_of_year: u32,
 ) -> SolarPosition {
+    solar_position_precomputed(
+        &SolarSiteGeometry::new(latitude_deg, longitude_deg),
+        local_datetime,
+        day_of_year,
+    )
+}
+
+/// Solar position from a precomputed site geometry and local timestamp,
+/// using the same Spencer-style declination/EOT model as
+/// [`solar_position`].
+///
+/// The site terms come from `geometry`, and the common trig subexpressions
+/// `cos(gamma)`, `sin(gamma)`, `cos(2*gamma)`, `sin(2*gamma)` and
+/// `cos(hour_angle)` are bound once. Every `libm` call and arithmetic
+/// operation stays in [`solar_position`]'s order, so the two agree bit for
+/// bit.
+///
+/// `day_of_year` follows [`solar_position`]'s contract.
+#[must_use]
+pub fn solar_position_precomputed(
+    geometry: &SolarSiteGeometry,
+    local_datetime: DateTime<FixedOffset>,
+    day_of_year: u32,
+) -> SolarPosition {
     let utc_datetime = local_datetime.to_utc();
-    let lat_rad = latitude_deg.to_radians();
     let day = f64::from(day_of_year);
     let hour = utc_datetime.hour() as f64;
     let minute = utc_datetime.minute() as f64;
@@ -106,21 +154,22 @@ pub fn solar_position(
         * (day - 1.0 + (minutes_utc - SOLAR_NOON_MINUTES) / MINUTES_PER_DAY);
 
     // Spencer (1971) Fourier series for declination and equation of time.
-    let decl_rad = 0.006_918 - 0.399_912 * libm::cos(gamma) + 0.070_257 * libm::sin(gamma)
-        - 0.006_758 * libm::cos(2.0 * gamma)
-        + 0.000_907 * libm::sin(2.0 * gamma)
+    // The shared harmonics are bound once and reused, without changing the
+    // evaluation order.
+    let cos_g = libm::cos(gamma);
+    let sin_g = libm::sin(gamma);
+    let cos_2g = libm::cos(2.0 * gamma);
+    let sin_2g = libm::sin(2.0 * gamma);
+
+    let decl_rad = 0.006_918 - 0.399_912 * cos_g + 0.070_257 * sin_g - 0.006_758 * cos_2g
+        + 0.000_907 * sin_2g
         - 0.002_697 * libm::cos(3.0 * gamma)
         + 0.001_48 * libm::sin(3.0 * gamma);
 
     let eq_time_min = EOT_SCALE_FACTOR
-        * (EOT_C0
-            + EOT_C1 * libm::cos(gamma)
-            + EOT_C2 * libm::sin(gamma)
-            + EOT_C3 * libm::cos(2.0 * gamma)
-            + EOT_C4 * libm::sin(2.0 * gamma));
+        * (EOT_C0 + EOT_C1 * cos_g + EOT_C2 * sin_g + EOT_C3 * cos_2g + EOT_C4 * sin_2g);
 
-    let true_solar_time_min =
-        minutes_utc + eq_time_min + MINUTES_PER_DEGREE_LONGITUDE * longitude_deg;
+    let true_solar_time_min = minutes_utc + eq_time_min + geometry.lon_offset_min;
     let mut hour_angle_deg =
         true_solar_time_min * DEGREES_PER_MINUTE_SOLAR_TIME - DEGREES_HALF_CIRCLE;
     if hour_angle_deg < -DEGREES_HALF_CIRCLE {
@@ -130,15 +179,15 @@ pub fn solar_position(
     }
     let hour_angle_rad = hour_angle_deg.to_radians();
 
-    let cos_zenith = (libm::sin(lat_rad) * libm::sin(decl_rad)
-        + libm::cos(lat_rad) * libm::cos(decl_rad) * libm::cos(hour_angle_rad))
-    .clamp(-1.0, 1.0);
+    let cos_ha = libm::cos(hour_angle_rad);
+    let cos_zenith = (geometry.sin_lat * libm::sin(decl_rad)
+        + geometry.cos_lat * libm::cos(decl_rad) * cos_ha)
+        .clamp(-1.0, 1.0);
     let zenith_rad = libm::acos(cos_zenith);
     let altitude_deg = 90.0 - zenith_rad.to_degrees();
 
     let numerator = libm::sin(hour_angle_rad);
-    let denominator =
-        libm::cos(hour_angle_rad) * libm::sin(lat_rad) - libm::tan(decl_rad) * libm::cos(lat_rad);
+    let denominator = cos_ha * geometry.sin_lat - libm::tan(decl_rad) * geometry.cos_lat;
     // South-referenced azimuth; shift to north-referenced then normalise to [0, 2π).
     let azimuth_rad = (libm::atan2(numerator, denominator) + std::f64::consts::PI)
         .rem_euclid(std::f64::consts::TAU);
@@ -3667,5 +3716,137 @@ mod tests {
             seen, [true; 8],
             "differential matrix must exercise every Perez epsilon bin"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Precomputed site geometry: differential oracle
+    //
+    // `solar_position_precomputed` must reproduce the scalar
+    // `solar_position` body bit for bit. The oracle below is that body
+    // verbatim, recomputing every site and harmonic term per call with no
+    // hoisting, so any drift shows as a `.to_bits()` difference.
+    // -----------------------------------------------------------------------
+
+    /// The pre-hoist scalar implementation of [`solar_position`], kept as
+    /// the differential oracle.
+    fn legacy_solar_position(
+        latitude_deg: f64,
+        longitude_deg: f64,
+        local_datetime: DateTime<FixedOffset>,
+        day_of_year: u32,
+    ) -> SolarPosition {
+        let utc_datetime = local_datetime.to_utc();
+        let lat_rad = latitude_deg.to_radians();
+        let day = f64::from(day_of_year);
+        let hour = utc_datetime.hour() as f64;
+        let minute = utc_datetime.minute() as f64;
+        let second = utc_datetime.second() as f64;
+
+        let minutes_utc = hour * MINUTES_PER_HOUR + minute + second / MINUTES_PER_HOUR;
+        let gamma = 2.0 * std::f64::consts::PI / DAYS_PER_YEAR
+            * (day - 1.0 + (minutes_utc - SOLAR_NOON_MINUTES) / MINUTES_PER_DAY);
+
+        let decl_rad = 0.006_918 - 0.399_912 * libm::cos(gamma) + 0.070_257 * libm::sin(gamma)
+            - 0.006_758 * libm::cos(2.0 * gamma)
+            + 0.000_907 * libm::sin(2.0 * gamma)
+            - 0.002_697 * libm::cos(3.0 * gamma)
+            + 0.001_48 * libm::sin(3.0 * gamma);
+
+        let eq_time_min = EOT_SCALE_FACTOR
+            * (EOT_C0
+                + EOT_C1 * libm::cos(gamma)
+                + EOT_C2 * libm::sin(gamma)
+                + EOT_C3 * libm::cos(2.0 * gamma)
+                + EOT_C4 * libm::sin(2.0 * gamma));
+
+        let true_solar_time_min =
+            minutes_utc + eq_time_min + MINUTES_PER_DEGREE_LONGITUDE * longitude_deg;
+        let mut hour_angle_deg =
+            true_solar_time_min * DEGREES_PER_MINUTE_SOLAR_TIME - DEGREES_HALF_CIRCLE;
+        if hour_angle_deg < -DEGREES_HALF_CIRCLE {
+            hour_angle_deg += DEGREES_FULL_CIRCLE;
+        } else if hour_angle_deg > DEGREES_HALF_CIRCLE {
+            hour_angle_deg -= DEGREES_FULL_CIRCLE;
+        }
+        let hour_angle_rad = hour_angle_deg.to_radians();
+
+        let cos_zenith = (libm::sin(lat_rad) * libm::sin(decl_rad)
+            + libm::cos(lat_rad) * libm::cos(decl_rad) * libm::cos(hour_angle_rad))
+        .clamp(-1.0, 1.0);
+        let zenith_rad = libm::acos(cos_zenith);
+        let altitude_deg = 90.0 - zenith_rad.to_degrees();
+
+        let numerator = libm::sin(hour_angle_rad);
+        let denominator = libm::cos(hour_angle_rad) * libm::sin(lat_rad)
+            - libm::tan(decl_rad) * libm::cos(lat_rad);
+        let azimuth_rad = (libm::atan2(numerator, denominator) + std::f64::consts::PI)
+            .rem_euclid(std::f64::consts::TAU);
+        let azimuth_deg = azimuth_rad.to_degrees();
+
+        SolarPosition {
+            altitude_deg,
+            azimuth_deg,
+        }
+    }
+
+    /// The precomputed path and the thin [`solar_position`] wrapper must
+    /// both reproduce the scalar oracle on bits across latitudes,
+    /// longitudes, day ordinals, hours, and site UTC offsets.
+    #[test]
+    fn precomputed_solar_position_matches_the_scalar_path_bit_for_bit() {
+        let sites = [
+            (0.0, 0.0),
+            (39.742_476, -105.178_6),
+            (-33.868_8, 151.209_3),
+            (64.146_6, -21.942_6),
+            (89.9, 179.9),
+            (-89.9, -179.9),
+        ];
+        let offsets = [-8 * 3600, 0, 5 * 3600 + 1800, 13 * 3600];
+        for &(latitude, longitude) in &sites {
+            let geometry = SolarSiteGeometry::new(latitude, longitude);
+            for day_of_year in [1u32, 46, 79, 172, 266, 355, 366] {
+                for hour in [0u32, 3, 6, 9, 12, 15, 18, 21, 23] {
+                    for minute in [0u32, 17, 43] {
+                        for offset_secs in offsets {
+                            let dt = FixedOffset::east_opt(offset_secs)
+                                .expect("offset")
+                                .with_ymd_and_hms(2024, 6, 1, hour, minute, 7)
+                                .single()
+                                .expect("timestamp");
+                            let expected =
+                                legacy_solar_position(latitude, longitude, dt, day_of_year);
+                            let label = format!(
+                                "({latitude},{longitude}) day {day_of_year} {hour}:{minute}, \
+                                 offset {offset_secs}"
+                            );
+                            let precomputed =
+                                solar_position_precomputed(&geometry, dt, day_of_year);
+                            assert_eq!(
+                                precomputed.altitude_deg.to_bits(),
+                                expected.altitude_deg.to_bits(),
+                                "precomputed altitude: {label}"
+                            );
+                            assert_eq!(
+                                precomputed.azimuth_deg.to_bits(),
+                                expected.azimuth_deg.to_bits(),
+                                "precomputed azimuth: {label}"
+                            );
+                            let wrapper = solar_position(latitude, longitude, dt, day_of_year);
+                            assert_eq!(
+                                wrapper.altitude_deg.to_bits(),
+                                expected.altitude_deg.to_bits(),
+                                "wrapper altitude: {label}"
+                            );
+                            assert_eq!(
+                                wrapper.azimuth_deg.to_bits(),
+                                expected.azimuth_deg.to_bits(),
+                                "wrapper azimuth: {label}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
