@@ -339,7 +339,7 @@ impl GasWH {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
-            fixture_delivery_temp_c: 40.6,
+            fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             hot_draw_temp_c: None,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
@@ -499,7 +499,9 @@ impl GasWH {
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
-        self.fixture_delivery_temp_c = c.fixture_delivery_temp_c.unwrap_or(40.6);
+        self.fixture_delivery_temp_c = c
+            .fixture_delivery_temp_c
+            .unwrap_or(super::DEFAULT_FIXTURE_DELIVERY_TEMP_C);
         self.hot_draw_temp_c = c.hot_draw_temp_c;
 
         self.flue_loss_fraction = c.flue_loss_fraction.unwrap_or(DEFAULT_FLUE_LOSS_FRACTION);

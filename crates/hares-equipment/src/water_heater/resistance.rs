@@ -295,7 +295,7 @@ impl ResistanceWH {
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             target_setpoint_c: DEFAULT_SETPOINT_C,
             setpoint_ramp_rate_c_per_s: None,
-            fixture_delivery_temp_c: 40.6,
+            fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             hot_draw_temp_c: None,
             dr_setpoint_offset_c: 0.0,
             dr_load_fraction: 1.0,
@@ -464,7 +464,9 @@ impl ResistanceWH {
             c.max_setpoint_ramp_rate_c_per_min.map(|rate| rate / 60.0);
         self.target_setpoint_c = self.setpoint_c;
 
-        self.fixture_delivery_temp_c = c.fixture_delivery_temp_c.unwrap_or(40.6);
+        self.fixture_delivery_temp_c = c
+            .fixture_delivery_temp_c
+            .unwrap_or(super::DEFAULT_FIXTURE_DELIVERY_TEMP_C);
         self.hot_draw_temp_c = c.hot_draw_temp_c;
 
         self.dr_setpoint_offset_c = 0.0;

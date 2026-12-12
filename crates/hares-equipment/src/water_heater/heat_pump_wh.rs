@@ -361,7 +361,7 @@ impl HeatPumpWH {
             cop_curve_is_normalized: true,
             rated_cop: DEFAULT_RATED_COP,
             tempering_valve_setpoint_c: None,
-            fixture_delivery_temp_c: 40.6,
+            fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             capacity_curve: BiquadraticCurve {
                 coeffs: DEFAULT_CAPACITY_CURVE,
                 x1_bounds: DEFAULT_ZONE_TEMP_BOUNDS_C,
@@ -557,7 +557,9 @@ impl HeatPumpWH {
         }
 
         self.tempering_valve_setpoint_c = c.tempering_valve_setpoint_c.filter(|&t| t > 0.0);
-        self.fixture_delivery_temp_c = c.fixture_delivery_temp_c.unwrap_or(40.6);
+        self.fixture_delivery_temp_c = c
+            .fixture_delivery_temp_c
+            .unwrap_or(super::DEFAULT_FIXTURE_DELIVERY_TEMP_C);
         self.capacity_curve = BiquadraticCurve {
             coeffs: c
                 .capacity_biquadratic_coeffs
