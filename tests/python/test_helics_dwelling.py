@@ -631,6 +631,22 @@ def test_helics_dwelling_constructor_failure_releases_federate(
     assert fake_helics.log.count(("disconnect",)) == 1
 
 
+def test_helics_dwelling_constructor_releases_federate_when_timing_read_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the timing read still releases the federate already created."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+
+    class _InterruptedTimestepsDwelling(_FakeDwelling):
+        def timesteps(self) -> Iterator[datetime]:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        module.HELICSDwelling(_InterruptedTimestepsDwelling(fake_helics.log), fed_name="house_1")
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+
+
 def test_helics_dwelling_constructor_releases_federate_when_flag_setup_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

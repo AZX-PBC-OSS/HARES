@@ -224,7 +224,7 @@ class HELICSDwelling(HELICSOrchestrator):
         )
         try:
             self._start_time, self._period_s = self._peek_timing(dwelling)
-        except Exception as failure:
+        except BaseException as failure:
             # Reading the dwelling's timing can fail on a malformed or empty
             # dwelling; release the federate super() created before propagating.
             self._disconnect_after_constructor_failure(failure)

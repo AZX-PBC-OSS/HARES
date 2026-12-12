@@ -78,7 +78,10 @@ dev:
 	uv sync --locked --all-extras --all-groups --reinstall-package hares-py
 
 # The local lint gate: version sync, the workspace lint policy, the domain
-# guards, formatting, clippy, warning-free rustdoc, and pyright.
+# guards, formatting, clippy, warning-free rustdoc, ruff, and pyright. The
+# verifytypes run keeps the exported package's type completeness at 100%:
+# PYTHONPATH=python lets it resolve python/hares/py.typed from the source
+# tree, so the check needs no installed package.
 lint: check-version check-workspace-lints check-numeric-changes check-no-magic-config check-si-guard check-ocv check-ashrae-reference
 	cargo fmt --check --all
 	cargo fmt --check --manifest-path tools/panic_hook_gate/Cargo.toml
@@ -87,6 +90,7 @@ lint: check-version check-workspace-lints check-numeric-changes check-no-magic-c
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 	uv run --no-sync ruff check .
 	uv run --no-sync pyright
+	PYTHONPATH=python uv run --no-sync pyright --verifytypes hares --ignoreexternal
 
 test: test-rust test-py
 

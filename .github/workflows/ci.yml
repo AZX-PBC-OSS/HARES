@@ -439,6 +439,12 @@ jobs:
       # Ruff shares this job's uv environment; it gates alongside pyright.
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync pyright
+      # Locks the exported package at 100% type completeness. PYTHONPATH=python
+      # lets --verifytypes resolve python/hares/py.typed from the source tree:
+      # without it, --no-install-project leaves no installed package and the
+      # check fails with "No py.typed file found".
+      - name: Verify exported package types
+        run: PYTHONPATH=python uv run --no-sync pyright --verifytypes hares --ignoreexternal
 
   ochre-python-test:
     name: "pytest OCHRE comparison (Python ${{ matrix.python-version }})"
