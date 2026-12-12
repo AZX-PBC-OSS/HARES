@@ -40,11 +40,11 @@ use std::time::Duration;
 
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FuelType, HaresError, InverterPriority, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache, Warning,
-    telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentId, ExecutionStage, FuelType, HaresError, InverterPriority, OperatingMode,
+    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
+    Warning, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1106,6 +1106,31 @@ impl Equipment for PV {
             );
         }
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the array generates for the energized
+        // fraction only.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        // The dead portion extracts none of the AC potential, including the
+        // potential that ordinary curtailment or inverter clipping would have
+        // removed while energized. Book that whole portion as curtailment.
+        let transfer_curtailment_w =
+            availability.unserved(final_p_w + curtailment_w + inverter_clipping_w);
+        // A dead bus keeps the legacy curtailment accounts; on a partial
+        // transfer step the ordinary limits and the transfer remainder are
+        // distinct contributions to the same step-average loss.
+        let curtailment_w = if availability.fraction() == 0.0 {
+            curtailment_w
+        } else {
+            availability.served(curtailment_w)
+        };
+        let inverter_clipping_w = if availability.fraction() == 0.0 {
+            inverter_clipping_w
+        } else {
+            availability.served(inverter_clipping_w)
+        };
+        let total_dc_power_w = availability.served(total_dc_power_w);
+        let final_p_w = availability.served(final_p_w);
+        let final_q_var = availability.served(final_q_var);
         // Port push: active power is negated (generation subtracts from the
         // load accumulator), but reactive power is pushed signed and
         // **un-negated** so the port reactive delta equals CoreOutput and
@@ -1168,7 +1193,7 @@ impl Equipment for PV {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.curtailment_kw,
             tk::CURTAILMENT_KW,
-            curtailment_w,
+            curtailment_w + transfer_curtailment_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.inverter_clipping_kw,

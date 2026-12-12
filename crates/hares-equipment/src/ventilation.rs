@@ -19,11 +19,11 @@ use hares_physics::constants::{
 };
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache, ZoneId,
-    demand_response_command,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
+    PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField,
+    TelemetrySlotCache, ZoneId, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -907,7 +907,8 @@ impl Equipment for Ventilation {
         }
 
         let schedule_frac = self.schedule_source.value_at(env)?.clamp(0.0, 1.0);
-        let effective_flow_rate_m3_s = self.flow_rate_m3_s * schedule_frac;
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let effective_flow_rate_m3_s = availability.served(self.flow_rate_m3_s * schedule_frac);
         // The step's forced flow the dwelling propagates to the envelope:
         // one value governs the fan energy, the reported flow and the
         // ventilation load.
@@ -1073,20 +1074,29 @@ impl Equipment for Ventilation {
         // Fan electrical power [kW]
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the fan motor's draw evaluates the unit row at
-        // the ACTUAL bus voltage. The airflow is the fan model's own
-        // physics (the envelope solver's ventilation exchange is unchanged).
+        // the ACTUAL bus voltage. The step-average airflow follows the same
+        // energized fraction as the fan's electrical service.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_w = effective_fan_power_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let reactive_power_var =
             self.zip
                 .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: serve the energized fraction and book the
+        // remainder as switchover energy.
+        let switchover_unserved_w = availability.unserved(fan_w);
+        let effective_supply_fan_power_w = availability.served(effective_supply_fan_power_w);
+        let effective_exhaust_fan_power_w = availability.served(effective_exhaust_fan_power_w);
+        let effective_fan_power_w = availability.served(effective_fan_power_w);
+        let fan_w = availability.served(fan_w);
+        let reactive_power_var = availability.served(reactive_power_var);
 
         // Write ports
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: fan_w,
             reactive_power_var,
             bus_id: self.electrical_bus_id(),
-            switchover_unserved_w: 0.0,
+            switchover_unserved_w,
         })?;
 
         // Ventilation thermal load is handled by the envelope solver's
@@ -1767,6 +1777,55 @@ mod tests {
             expected.to_bits(),
             "the fan at 0.5 pu must draw the row's evaluated response \
              ({expected} W), got {p_half} W (the pinned constant-power draw)"
+        );
+    }
+
+    #[test]
+    fn partial_bus_availability_scales_flow_and_recovery_with_fan_power() {
+        let cfg = erv_config();
+        let run = |state: &EnvironmentState| {
+            let mut unit = Ventilation::new(cfg.clone());
+            unit.init(&cfg, state).expect("init");
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            unit.step(state, Duration::from_secs(300), &mut ports)
+                .expect("step");
+            (unit, ports)
+        };
+
+        let full = run(&env(0.0, 20.0));
+        let mut transfer_env = env(0.0, 20.0);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        let full_flow = full.0.effective_ventilation_flow_m3_s().unwrap();
+        let partial_flow = partial.0.effective_ventilation_flow_m3_s().unwrap();
+        assert!(full_flow > 0.0);
+        assert!((partial_flow - full_flow * 0.5).abs() < 1e-12);
+        for key in [
+            tk::FAN_POWER_W,
+            tk::VENT_SUPPLY_FAN_POWER_W,
+            tk::VENT_EXHAUST_FAN_POWER_W,
+            tk::SENSIBLE_RECOVERY_W,
+            tk::LATENT_RECOVERY_W,
+        ] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+        assert!(
+            (partial.1.electrical.switchover_unserved_w
+                - (full.1.electrical.load_power_w - partial.1.electrical.load_power_w))
+                .abs()
+                < 1e-9
         );
     }
 

@@ -24,8 +24,8 @@ use hares_equipment::{
     GeneratorEfficiencyCurvePoint, PvConfig,
 };
 use hares_types::{
-    ControlSignal, EnvironmentState, FuelType, GridState, PortSlots, SurfaceIrradiance,
-    WeatherState, ZoneId, ZoneState,
+    ControlSignal, EnvironmentState, FuelType, GridState, IslandTransfer, PortSlots,
+    SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
 };
 
 // ---------------------------------------------------------------------------
@@ -145,6 +145,7 @@ fn battery_cfg(capacity_energy_j: f64, initial_soc: f64, inverter_eta: f64) -> E
             pass_through_limit_w: None,
             bypass_efficiency: None,
             bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         },
     )
     .unwrap()

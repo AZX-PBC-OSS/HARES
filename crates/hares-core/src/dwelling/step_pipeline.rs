@@ -437,7 +437,9 @@ impl StepPipeline {
         // state, beside the step's own utility voltage. The two lagged terms
         // give an outage's first step the dead bus and formation the step
         // after; the step's own voltage collapses a formed island on the
-        // restoration step itself.
+        // restoration step itself. A source that declares an immediate
+        // transfer skips the lag: it energizes its backed buses for
+        // `1 - switchover_ms / dt` of the outage's first step instead.
         //
         // Each bus's backing source is frozen in the roster topology, so a
         // sub-bus backed by its own source islands only that component while
@@ -446,14 +448,38 @@ impl StepPipeline {
         // the main bus rather than forming its own island.
         let utility_out = d.latest_env.grid.voltage_pu == 0.0;
         let island_formed = prior_step_outage && utility_out;
-        let main_live = island_formed
-            && d.roster
-                .bus_topology
-                .main_sources()
-                .iter()
-                .any(|&idx| d.equipment[idx].island_source_available());
+        let transfer_step = utility_out && !prior_step_outage;
+        let dt_ms = d.latest_env.time_step_secs() * 1000.0;
+
+        // The main bus: islanded on formation, or energized for the transfer
+        // fraction on the outage's first step when an available main source
+        // transfers immediately. The most energized available source wins.
+        let mut main_energized = false;
+        let mut main_fraction: f64 = 0.0;
+        for &idx in d.roster.bus_topology.main_sources() {
+            if !d.equipment[idx].island_source_available() {
+                continue;
+            }
+            if island_formed {
+                main_energized = true;
+                main_fraction = 1.0;
+                break;
+            }
+            if transfer_step {
+                let transfer = d.equipment[idx].island_transfer();
+                if transfer.is_immediate() {
+                    main_energized = true;
+                    main_fraction =
+                        main_fraction.max(transfer.first_step_energized_fraction(dt_ms)?);
+                }
+            }
+        }
+        if utility_out {
+            d.latest_env.grid.main_energized_fraction =
+                if main_energized { main_fraction } else { 0.0 };
+        }
         d.latest_env.grid.island_bus_voltage_pu =
-            main_live.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU);
+            main_energized.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU);
         d.latest_env.grid.sub_buses.clear();
         if d.roster.bus_topology.has_sub_buses() {
             // Top-down so a bypass UPS's input bus is resolved before the
@@ -469,12 +495,44 @@ impl StepPipeline {
                 // isolated bus reads its own island voltage.
                 let input = d.roster.bus_topology.bypass_input(bus);
                 let input_live = input.is_some_and(|b| d.latest_env.grid.bus_energized(b));
-                let source_live = d
-                    .roster
-                    .bus_topology
-                    .backing_source(bus)
-                    .is_some_and(|idx| d.equipment[idx].island_source_available());
-                let energized = island_formed && (input_live || source_live);
+                let input_fraction =
+                    input.map_or(0.0, |b| d.latest_env.grid.bus_energized_fraction(b));
+                let source = d.roster.bus_topology.backing_source(bus);
+                let source_live =
+                    source.is_some_and(|idx| d.equipment[idx].island_source_available());
+                // The backing source's first-step transfer fraction, when it
+                // transfers immediately and is available this step.
+                let source_fraction = match source {
+                    Some(idx) if source_live => {
+                        let transfer = d.equipment[idx].island_transfer();
+                        transfer
+                            .is_immediate()
+                            .then(|| transfer.first_step_energized_fraction(dt_ms))
+                            .transpose()?
+                    }
+                    _ => None,
+                };
+                let (energized, fraction) = if island_formed {
+                    let energized = input_live || source_live;
+                    let fraction = if !energized {
+                        0.0
+                    } else if input_live {
+                        input_fraction
+                    } else {
+                        1.0
+                    };
+                    (energized, fraction)
+                } else if transfer_step {
+                    if input_live {
+                        (true, input_fraction)
+                    } else if let Some(fraction) = source_fraction {
+                        (true, fraction)
+                    } else {
+                        (false, 0.0)
+                    }
+                } else {
+                    (false, 1.0)
+                };
                 // A bypass bus is isolated whenever its input is dead (the
                 // switch opens); a plain bus follows the frozen component
                 // rule. An isolated bus reads its own island voltage.
@@ -489,7 +547,7 @@ impl StepPipeline {
                     .push(hares_types::SubBusGridState {
                         bus_id: bus,
                         island_bus_voltage_pu: energized.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU),
-                        energized_fraction: 1.0,
+                        energized_fraction: fraction,
                         isolated_from_main: isolated,
                     });
             }
@@ -1619,13 +1677,13 @@ impl StepPipeline {
                 continue;
             }
             d.equipment[idx].prepare_site_pv(&d.latest_env, self.dt)?;
-            let availability = d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0);
+            let availability = Self::prepared_pv_availability_for_step(d, idx);
             if is_pv {
                 v_ac += availability;
                 d.site_pv_indices.push(idx);
                 d.site_pv_availabilities_w.push(availability);
             } else {
-                v_dc += d.equipment[idx].prepared_pv_harvest_ac_w().unwrap_or(0.0);
+                v_dc += Self::prepared_pv_harvest_ac_for_step(d, idx);
             }
         }
         Ok(v_ac + v_dc)
@@ -1639,7 +1697,7 @@ impl StepPipeline {
         let prepared_ac_pv_w = d.site_pv_availabilities_w.iter().sum::<f64>();
         let prepared_dc_pv_w: f64 = (0..d.equipment.len())
             .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
-            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .map(|idx| Self::prepared_shared_dc_pv_for_step(d, idx))
             .sum();
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
@@ -1742,6 +1800,33 @@ impl StepPipeline {
             .expect("roster topology contains every equipment electrical bus")
     }
 
+    fn equipment_bus_availability(d: &Dwelling, idx: usize) -> hares_types::BusAvailability {
+        let bus = d
+            .roster
+            .bus_topology
+            .output_bus(idx)
+            .unwrap_or_else(|| d.equipment[idx].electrical_bus_id());
+        hares_types::BusAvailability::of(&d.latest_env.grid, bus)
+    }
+
+    /// Prepared PV is stored at full-step capability so source headroom can
+    /// be resolved once. Dispatch, BMS, and export budgeting read the same
+    /// capability at this step's actual bus availability.
+    fn prepared_pv_availability_for_step(d: &Dwelling, idx: usize) -> f64 {
+        Self::equipment_bus_availability(d, idx)
+            .served(d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0))
+    }
+
+    fn prepared_shared_dc_pv_for_step(d: &Dwelling, idx: usize) -> f64 {
+        Self::equipment_bus_availability(d, idx)
+            .served(d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+    }
+
+    fn prepared_pv_harvest_ac_for_step(d: &Dwelling, idx: usize) -> f64 {
+        Self::equipment_bus_availability(d, idx)
+            .served(d.equipment[idx].prepared_pv_harvest_ac_w().unwrap_or(0.0))
+    }
+
     /// The current net of one live island component. Dead buses contribute
     /// nothing, so one component cannot serve or absorb another's load.
     fn island_component_net_w(d: &Dwelling, component: u16) -> f64 {
@@ -1787,7 +1872,10 @@ impl StepPipeline {
             .iter()
             .copied()
             .filter(|&other| Self::equipment_island_component(d, other) == component)
-            .filter_map(|other| d.equipment[other].available_island_discharge_w(dt))
+            .filter_map(|other| {
+                let capability_w = d.equipment[other].available_island_discharge_w(dt)?;
+                Some(Self::equipment_bus_availability(d, other).served(capability_w))
+            })
             .sum()
     }
 
@@ -1816,7 +1904,7 @@ impl StepPipeline {
                 d.equipment[idx].has_integrated_dc_pv()
                     && Self::equipment_island_component(d, idx) == component
             })
-            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .map(|idx| Self::prepared_shared_dc_pv_for_step(d, idx))
             .sum()
     }
 
@@ -1846,11 +1934,11 @@ impl StepPipeline {
         let v_ac_rem = d.site_pv_availabilities_w.iter().sum::<f64>();
         let mut v_dc_rem: f64 = (0..d.equipment.len())
             .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
-            .map(|idx| d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0))
+            .map(|idx| Self::prepared_pv_availability_for_step(d, idx))
             .sum();
         let mut v_dc_shared_rem: f64 = (0..d.equipment.len())
             .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
-            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .map(|idx| Self::prepared_shared_dc_pv_for_step(d, idx))
             .sum();
         let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
         let mut pv_room = (e_w - v_ac_rem).max(0.0);
@@ -1882,12 +1970,12 @@ impl StepPipeline {
             // already in the port net, while their DC-to-pack transfer is not
             // available to this device and is not subtracted again.
             let v_dc_this = if hybrid {
-                d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0)
+                Self::prepared_pv_availability_for_step(d, idx)
             } else {
                 0.0
             };
             let v_dc_shared_this = if hybrid {
-                d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0)
+                Self::prepared_shared_dc_pv_for_step(d, idx)
             } else {
                 0.0
             };

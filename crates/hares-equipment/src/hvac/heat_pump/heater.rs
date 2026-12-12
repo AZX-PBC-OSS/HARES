@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetrySlotCache,
-    ThermalCategory, Warning, demand_response_command,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType,
+    HaresError, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
+    TelemetrySlotCache, ThermalCategory, Warning, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1587,6 +1587,27 @@ impl HeatPumpHeaterCore {
         }
 
         let step = self.compute_step(env, dt_s, inlet_wb_c, discrete_cycle)?;
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the compressor, fans, pump, backup heat,
+        // and delivered heat run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let sf = self.hvac.config.space_fraction;
+        let full_scaled_electric_w = step.electric_w * sf;
+        let switchover_unserved_w = availability.unserved(full_scaled_electric_w);
+        let mut step = step;
+        step.electric_w = availability.served(step.electric_w);
+        step.thermal_output_w = availability.served(step.thermal_output_w);
+        step.latent_gain_w = availability.served(step.latent_gain_w);
+        step.fuel_w = availability.served(step.fuel_w);
+        step.compressor_w = availability.served(step.compressor_w);
+        step.fan_w = availability.served(step.fan_w);
+        step.pump_w = availability.served(step.pump_w);
+        step.backup_er_w = availability.served(step.backup_er_w);
+        step.pan_heater_w = availability.served(step.pan_heater_w);
+        step.hp_capacity_w = availability.served(step.hp_capacity_w);
+        step.er_capacity_w = availability.served(step.er_capacity_w);
+        step.defrost_extra_power_w = availability.served(step.defrost_extra_power_w);
+        step.defrost_q_w = availability.served(step.defrost_q_w);
 
         if step.thermal_output_w > 0.0 {
             let sensible_gain_w = step.thermal_output_w - step.latent_gain_w;
@@ -1597,8 +1618,7 @@ impl HeatPumpHeaterCore {
                 ThermalCategory::HvacHeating,
             )?;
         }
-        let sf = self.hvac.config.space_fraction;
-        let scaled_electric_w = step.electric_w * sf;
+        let scaled_electric_w = availability.served(full_scaled_electric_w);
         // Rule R1: Q from the already-computed real power, per component
         // (see `hvac::reactive`): compressor at the unit ZIP (pf 0.84),
         // blower/outdoor fan at pf 0.87, loop pump at pf 0.84. The ER
@@ -1623,7 +1643,7 @@ impl HeatPumpHeaterCore {
                 active_power_w: (scaled_electric_w),
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
         let scaled_fuel_w = step.fuel_w * self.hvac.config.space_fraction;
@@ -6566,6 +6586,51 @@ mod tests {
             OperatingMode::HeatingER,
             "with default lockouts and OAT=-20C, HP should be locked out and ER should heat"
         );
+    }
+
+    #[test]
+    fn partial_bus_availability_closes_the_space_fraction_scaled_electrical_split() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.fraction_heating_load_served = Some(0.5);
+            typed.common.duct.dse_heat = Some(0.8);
+        });
+        let run = |state: &EnvironmentState| {
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            eq.update_control(state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(state, Duration::from_secs(60), &mut ports).unwrap();
+            (eq, ports)
+        };
+
+        let full = run(&env(18.0, 5.0, 0.003));
+        let mut transfer_env = env(18.0, 5.0, 0.003);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        let full_load = full.1.electrical.load_power_w;
+        let partial_load = partial.1.electrical.load_power_w;
+        assert!(full_load > 0.0);
+        assert!((partial_load - full_load * 0.5).abs() < 1e-9 * full_load);
+        assert!(
+            (partial.1.electrical.switchover_unserved_w - (full_load - partial_load)).abs()
+                < 1e-9 * full_load,
+            "served and unserved power must use the same space fraction"
+        );
+        for key in [tk::HP_CAPACITY_W, tk::DUCT_LOSS_W] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
     }
 
     #[test]

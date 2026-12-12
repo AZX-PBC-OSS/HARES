@@ -8,11 +8,11 @@ use chrono::Datelike;
 use hares_physics::constants::SECONDS_PER_HOUR;
 use hares_types::rng::RngStream;
 use hares_types::{
-    BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
-    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache,
-    Warning, ZoneId, telemetry_keys as tk,
+    BoundaryPolicy, BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities,
+    CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
+    TelemetryField, TelemetrySlotCache, Warning, ZoneId, telemetry_keys as tk,
 };
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -805,6 +805,7 @@ impl EventBasedLoad {
         voltage_pu: f64,
         bus_energized: bool,
         powered_fraction: f64,
+        availability: BusAvailability,
     ) -> std::result::Result<(), HaresError> {
         let active_now = self.phase == EventPhase::Active && bus_energized;
         // PowerSetpoint overrides the configured active_power_w for this step,
@@ -843,6 +844,14 @@ impl EventBasedLoad {
             (0.0, 0.0)
         };
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: serve the energized fraction and book the
+        // remainder as switchover energy.
+        let switchover_unserved_w = availability.unserved(electric_power_w);
+        let electric_power_w = availability.served(electric_power_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let fuel_consumption_w = availability.served(fuel_consumption_w);
+
         // Thermal gains come from all input energy regardless of fuel type.
         // Use the same W value sent to the electrical port to avoid a redundant
         // kW→W conversion at the electrical↔thermal boundary.
@@ -855,7 +864,7 @@ impl EventBasedLoad {
                 active_power_w,
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 
@@ -1172,6 +1181,7 @@ impl Equipment for EventBasedLoad {
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
             bus_energized,
             powered_fraction,
+            BusAvailability::of(&env.grid, self.electrical_bus_id()),
         )?;
 
         if !self.replay.is_active() {
@@ -1491,6 +1501,7 @@ impl WetAppliance {
         voltage_pu: f64,
         bus_energized: bool,
         phase_power_w: f64,
+        availability: BusAvailability,
     ) -> std::result::Result<(), HaresError> {
         let active_power_w = if self.active && bus_energized {
             // A replayed event draws its own power; a stochastic cycle draws
@@ -1522,6 +1533,11 @@ impl WetAppliance {
             (0.0, 0.0)
         };
 
+        let switchover_unserved_w = availability.unserved(electric_power_w);
+        let electric_power_w = availability.served(electric_power_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let fuel_consumption_w = availability.served(fuel_consumption_w);
+
         let active_power_w = electric_power_w;
         let gain_source_w = active_power_w + fuel_consumption_w;
         let gain = self.gains.of(gain_source_w);
@@ -1531,7 +1547,7 @@ impl WetAppliance {
                 active_power_w,
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 
@@ -1819,6 +1835,7 @@ impl Equipment for WetAppliance {
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
             bus_energized,
             phase_power_w,
+            BusAvailability::of(&env.grid, self.electrical_bus_id()),
         )?;
         if !self.replay.is_active() {
             self.advance_cycle(dt_s);

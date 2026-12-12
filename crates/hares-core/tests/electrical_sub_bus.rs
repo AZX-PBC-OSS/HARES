@@ -19,7 +19,8 @@ use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
-use hares_types::{BusId, ControlSignal, EndUse};
+use hares_types::telemetry_keys as tk;
+use hares_types::{BusId, ControlSignal, EndUse, IslandTransfer};
 
 fn write_minimal_toml(path: &Path) {
     let content = r#"building_id = 9411
@@ -92,7 +93,34 @@ fn add_battery(
     initial_soc: f64,
     bms_mode: Option<&str>,
 ) {
-    let cfg = battery_config(backed_buses, max_discharge_w, initial_soc, bms_mode);
+    add_battery_with_island_transfer(
+        dwelling,
+        name,
+        bus,
+        backed_buses,
+        max_discharge_w,
+        initial_soc,
+        bms_mode,
+        IslandTransfer::StepLag,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test helper exposes each independent battery placement and transfer input"
+)]
+fn add_battery_with_island_transfer(
+    dwelling: &mut Dwelling,
+    name: &str,
+    bus: BusId,
+    backed_buses: Option<Vec<BusId>>,
+    max_discharge_w: f64,
+    initial_soc: f64,
+    bms_mode: Option<&str>,
+    island_transfer: IslandTransfer,
+) {
+    let mut cfg = battery_config(backed_buses, max_discharge_w, initial_soc, bms_mode);
+    cfg.island_transfer = island_transfer;
     let mut config =
         EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
     config.electrical_bus_id = bus;
@@ -115,10 +143,37 @@ fn add_bypass_battery(
     pass_through_limit_w: Option<f64>,
     bypass_charge_limit_w: Option<f64>,
 ) {
+    add_bypass_battery_with_island_transfer(
+        dwelling,
+        name,
+        bus,
+        backed_buses,
+        initial_soc,
+        pass_through_limit_w,
+        bypass_charge_limit_w,
+        IslandTransfer::StepLag,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the test helper exposes each independent bypass placement and transfer input"
+)]
+fn add_bypass_battery_with_island_transfer(
+    dwelling: &mut Dwelling,
+    name: &str,
+    bus: BusId,
+    backed_buses: Vec<BusId>,
+    initial_soc: f64,
+    pass_through_limit_w: Option<f64>,
+    bypass_charge_limit_w: Option<f64>,
+    island_transfer: IslandTransfer,
+) {
     let mut cfg = battery_config(Some(backed_buses), 5000.0, initial_soc, None);
     cfg.bypass_mode = true;
     cfg.pass_through_limit_w = pass_through_limit_w;
     cfg.bypass_charge_limit_w = bypass_charge_limit_w;
+    cfg.island_transfer = island_transfer;
     let mut config =
         EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
     config.electrical_bus_id = bus;
@@ -211,7 +266,24 @@ fn add_main_pv(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
 
 /// A real DC-coupled hybrid on MAIN with a declared PV array.
 fn add_main_hybrid(dwelling: &mut Dwelling, name: &str, capacity_w: f64, inverter_ac_limit_w: f64) {
+    add_main_hybrid_with_island_transfer(
+        dwelling,
+        name,
+        capacity_w,
+        inverter_ac_limit_w,
+        IslandTransfer::StepLag,
+    );
+}
+
+fn add_main_hybrid_with_island_transfer(
+    dwelling: &mut Dwelling,
+    name: &str,
+    capacity_w: f64,
+    inverter_ac_limit_w: f64,
+    island_transfer: IslandTransfer,
+) {
     let mut cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.95, None);
+    cfg.island_transfer = island_transfer;
     cfg.dc_pv = Some(
         serde_json::from_value(serde_json::json!({
             "capacity_w": capacity_w,
@@ -246,6 +318,59 @@ fn add_main_hybrid(dwelling: &mut Dwelling, name: &str, capacity_w: f64, inverte
     dwelling
         .add_equipment(Box::new(hybrid))
         .expect("add hybrid");
+}
+
+/// An inline bypass hybrid UPS on `input_bus` backing `backed_buses`, with
+/// a declared DC-coupled PV array and an immediate island transfer.
+fn add_bypass_hybrid(
+    dwelling: &mut Dwelling,
+    name: &str,
+    input_bus: BusId,
+    backed_buses: Vec<BusId>,
+    capacity_w: f64,
+    inverter_ac_limit_w: f64,
+    island_transfer: IslandTransfer,
+) {
+    let mut cfg = battery_config(Some(backed_buses), 5000.0, 0.5, None);
+    cfg.bypass_mode = true;
+    cfg.standby_power_w = Some(0.0);
+    cfg.island_transfer = island_transfer;
+    cfg.dc_pv = Some(
+        serde_json::from_value(serde_json::json!({
+            "capacity_w": capacity_w,
+            "tilt_deg": 30.0,
+            "azimuth_deg": 180.0
+        }))
+        .expect("DC PV config"),
+    );
+    cfg.inverter_ac_limit_w = Some(inverter_ac_limit_w);
+    let orientations = cfg
+        .dc_pv
+        .as_ref()
+        .expect("hybrid array")
+        .as_harvest_spec()
+        .irradiance_orientations(name)
+        .expect("hybrid orientations");
+    let mut config =
+        EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = input_bus;
+    let mut env = dwelling.latest_env().clone();
+    for orientation in orientations {
+        env.weather
+            .solar_irradiance
+            .push(hares_types::SurfaceIrradiance {
+                surface_id: orientation.surface_id,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            });
+    }
+    let mut hybrid = Battery::new(config.clone());
+    hybrid.init(&config, &env).expect("init bypass hybrid");
+    dwelling
+        .add_equipment(Box::new(hybrid))
+        .expect("add bypass hybrid");
 }
 
 /// Give every registered envelope and equipment surface a 1000 W/m2 direct
@@ -322,6 +447,7 @@ fn battery_config(
         pass_through_limit_w: None,
         bypass_efficiency: None,
         bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     }
 }
 
@@ -1588,6 +1714,67 @@ fn bypass_discharge_command_fails_the_dwelling_step() {
     );
 }
 
+#[test]
+fn immediate_bypass_overload_fails_closed_against_the_scaled_rating() {
+    let mut dwelling = empty_dwelling("immediate-bypass-overload");
+    add_load(&mut dwelling, "SubLoad", 1000.0, BusId(1));
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.9,
+        None,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    add_bypass_battery_with_island_transfer(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        Some(1000.0),
+        Some(0.0),
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    dwelling
+        .step()
+        .expect("the utility-up load is at the rating");
+    let soc_before = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UPS SOC");
+    dwelling.apply_control(
+        "SubLoad",
+        ControlSignal::PowerSetpoint {
+            active_power_w: 1500.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+    dwelling.set_grid_voltage(0.0).expect("outage");
+
+    let err = dwelling
+        .step()
+        .expect_err("750 W served exceeds the 500 W transfer-step rating");
+    assert!(
+        matches!(err, hares_types::HaresError::InvariantViolation { .. })
+            && err.to_string().contains("pass_through_limit"),
+        "expected the pass-through invariant, got {err:?}"
+    );
+    let soc_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UPS SOC");
+    assert_eq!(soc_after, soc_before, "the overload must not commit SOC");
+}
+
 /// While a whole-home source holds the input island live, the downstream UPS
 /// may recharge through bypass. The upstream source sees and serves that
 /// recharge in the same step rather than treating the pre-source net as a
@@ -1689,6 +1876,85 @@ fn bypass_recharge_yields_to_bounded_upstream_headroom() {
         "the bounded recharge must not shed island load, got {} W unserved",
         telem.island_unserved_w
     );
+}
+
+#[test]
+fn immediate_hybrid_upstream_uses_scaled_solar_for_bypass_recharge() {
+    let mut dwelling = empty_dwelling("immediate-hybrid-upstream-recharge");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_main_hybrid_with_island_transfer(
+        &mut dwelling,
+        "WholeHomeHybrid",
+        1000.0,
+        1500.0,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    add_inline_recharge_ups(&mut dwelling);
+    set_full_sun(&mut dwelling);
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the half-energized transfer step");
+
+    assert_inline_input_power_and_balance(&dwelling, 100.0);
+}
+
+#[test]
+fn immediate_upstream_island_bounds_bypass_recharge_by_scaled_headroom() {
+    let mut dwelling = empty_dwelling("immediate-upstream-recharge-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        1500.0,
+        0.9,
+        None,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    add_inline_recharge_ups(&mut dwelling);
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the half-energized transfer step");
+
+    // The source offers 750 W, the house draws 650 W, and the UPS's own
+    // recharge ceiling is 500 W. Only 100 W of headroom remains.
+    assert_inline_input_power_and_balance(&dwelling, 100.0);
+}
+
+#[test]
+fn immediate_upstream_island_scales_the_bypass_recharge_cap() {
+    let mut dwelling = empty_dwelling("immediate-upstream-recharge-cap");
+    add_load(&mut dwelling, "SubLoad", 100.0, BusId(1));
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.9,
+        None,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.4,
+        None,
+        Some(100.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the half-energized transfer step");
+
+    assert_inline_input_power_and_balance(&dwelling, 50.0);
 }
 
 /// Upstream headroom must cover the UPS's input-side auxiliaries and bypass
@@ -1951,6 +2217,11 @@ fn bypass_ups_soc_exhaustion_drops_the_backed_bus_cleanly() {
         "the dropped bus is de-energized"
     );
     assert_eq!(
+        dwelling.latest_env().grid.bus_energized_fraction(BusId(1)),
+        0.0,
+        "a dead bus has no energized portion of the step"
+    );
+    assert_eq!(
         delivered_load_w(&dwelling, "SubLoad"),
         0.0,
         "the dropped bus force-offs its load"
@@ -2003,5 +2274,240 @@ fn dead_sub_bus_source_does_not_couple_to_a_live_main_bus() {
         delivered_load_w(&dwelling, "SubLoad"),
         0.0,
         "the dead sub-bus force-offs its load"
+    );
+}
+
+/// On an immediate-transfer step a bypass UPS's AC auxiliaries run for the
+/// bus's energized fraction, and its discharge target covers that same draw.
+#[test]
+fn immediate_transfer_scales_ups_auxiliaries_without_island_imbalance() {
+    let mut dwelling = empty_dwelling("ups-standby-transfer");
+    add_load(&mut dwelling, "CriticalLoad", 1000.0, BusId(1));
+
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.5, None);
+    cfg.bypass_mode = true;
+    cfg.standby_power_w = Some(100.0);
+    cfg.initial_cell_temp_c = Some(20.0);
+    cfg.heater_power_w = Some(200.0);
+    cfg.heater_threshold_c = Some(30.0);
+    cfg.island_transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut config =
+        EquipmentConfig::from_typed("Ups".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId::MAIN;
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass UPS");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add bypass UPS");
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the outage's transfer step");
+
+    let standby = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Ups")
+        .and_then(|eq| eq.telemetry().get(tk::STANDBY_POWER_W))
+        .expect("the UPS publishes its standby draw");
+    let fraction = 1.0 - 20.0 / 60_000.0;
+    let expected = 100.0 * fraction;
+    assert!(
+        (standby - expected).abs() < 1e-6,
+        "the standby draw should scale to {expected} W, got {standby} W"
+    );
+    let heater = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Ups")
+        .and_then(|eq| eq.telemetry().get(tk::HEATER_POWER_W))
+        .expect("the UPS publishes its cell heater draw");
+    assert!(
+        (heater - 200.0 * fraction).abs() < 1e-6,
+        "the heater draw should scale to {} W, got {heater} W",
+        200.0 * fraction
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1e-9 && telem.island_excess_w.abs() < 1e-9,
+        "the UPS must cover exactly its scaled auxiliaries: unserved {} W, excess {} W",
+        telem.island_unserved_w,
+        telem.island_excess_w
+    );
+}
+
+/// A bypass UPS with an `Immediate` transfer and DC-coupled PV islands its
+/// backed bus on the outage's first step: the downstream load is served for
+/// the transfer fraction and its shortfall is the switchover-unserved
+/// energy, while the DC harvest scales by the same fraction and any
+/// unextracted harvest is curtailed rather than booked as unserved.
+#[test]
+fn immediate_bypass_hybrid_scales_its_harvest_and_never_books_it_as_unserved() {
+    let mut dwelling = empty_dwelling("bypass-immediate-hybrid");
+    add_load(&mut dwelling, "CriticalLoad", 1000.0, BusId(1));
+    add_bypass_hybrid(
+        &mut dwelling,
+        "Ups",
+        BusId::MAIN,
+        vec![BusId(1)],
+        4000.0,
+        5000.0,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+    );
+    set_full_sun(&mut dwelling);
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the outage's transfer step");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    // The load's shortfall is `1000 W * (20 / 60000) * 60 s = 20 J`; the
+    // 4 kW DC harvest is a source, never unserved load.
+    assert!(
+        (telem.switchover_unserved_energy_j - 20.0).abs() < 1e-9,
+        "the transfer books the load's shortfall, got {} J",
+        telem.switchover_unserved_energy_j
+    );
+    let backed_bus = telem
+        .bus_telemetry
+        .iter()
+        .find(|bus| bus.bus_id == BusId(1))
+        .expect("the backed bus has telemetry");
+    assert!(
+        (backed_bus.switchover_unserved_energy_j - 20.0).abs() < 1e-9,
+        "the backed bus owns the transfer shortfall, got {} J",
+        backed_bus.switchover_unserved_energy_j
+    );
+    assert!(
+        telem.island_unserved_w.abs() < 1e-9,
+        "the UPS serves its backed load, got {} W unserved",
+        telem.island_unserved_w
+    );
+    let fraction = 1.0 - 20.0 / 60_000.0;
+    let served_load = delivered_load_w(&dwelling, "CriticalLoad");
+    assert!(
+        (served_load - 1000.0 * fraction).abs() < 1e-9,
+        "the transfer step serves the energized fraction, got {served_load} W"
+    );
+
+    let ups = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Ups")
+        .expect("the hybrid UPS is registered");
+    let extracted_dc_w = ups.telemetry().get(tk::DC_AVAILABLE_KW).unwrap();
+    let full_harvest_w = extracted_dc_w / fraction;
+    let transfer_curtailment_w = full_harvest_w - extracted_dc_w;
+    let curtailment_w = ups.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+    assert!(extracted_dc_w > 0.0, "fixture: the array must harvest");
+    assert!(
+        (curtailment_w - transfer_curtailment_w).abs() < 1e-6,
+        "the unextracted transfer-step harvest must be curtailed: expected \
+         {transfer_curtailment_w} W, got {curtailment_w} W"
+    );
+}
+
+#[test]
+fn immediate_transfer_scales_the_hybrid_shared_inverter_limit() {
+    let mut dwelling = empty_dwelling("immediate-hybrid-inverter-limit");
+    add_load(&mut dwelling, "CriticalLoad", 2000.0, BusId(1));
+    add_bypass_hybrid(
+        &mut dwelling,
+        "Ups",
+        BusId::MAIN,
+        vec![BusId(1)],
+        4000.0,
+        1000.0,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    set_full_sun(&mut dwelling);
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the half-energized transfer step");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 1e-9,
+        "the 1 kW shared inverter delivers only 500 W during transfer, got {} W unserved",
+        telem.island_unserved_w
+    );
+    assert!(
+        (telem.switchover_unserved_energy_j - 60_000.0).abs() < 1e-6,
+        "the de-energized half of the load is transfer-unserved, got {} J",
+        telem.switchover_unserved_energy_j
+    );
+}
+
+#[test]
+fn immediate_transfer_scales_the_hybrid_operator_power_limit() {
+    let mut dwelling = empty_dwelling("immediate-hybrid-operator-limit");
+    add_load(&mut dwelling, "CriticalLoad", 2000.0, BusId(1));
+    add_bypass_hybrid(
+        &mut dwelling,
+        "Ups",
+        BusId::MAIN,
+        vec![BusId(1)],
+        4000.0,
+        5000.0,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+    );
+    dwelling.step().expect("nominal step");
+    dwelling.apply_control(
+        "Ups",
+        ControlSignal::PowerLimit {
+            max_power_w: 1000.0,
+            ramp_rate_w_per_s: None,
+        },
+    );
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the half-energized transfer step");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 1e-9,
+        "the 1 kW operator limit permits only 500 W during transfer, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
+#[test]
+fn step_lag_outage_curtails_the_unextracted_hybrid_harvest() {
+    let mut dwelling = empty_dwelling("step-lag-hybrid-curtailment");
+    add_load(&mut dwelling, "CriticalLoad", 1000.0, BusId(1));
+    add_bypass_hybrid(
+        &mut dwelling,
+        "Ups",
+        BusId::MAIN,
+        vec![BusId(1)],
+        4000.0,
+        5000.0,
+        IslandTransfer::StepLag,
+    );
+    set_full_sun(&mut dwelling);
+
+    dwelling.step().expect("nominal step");
+    let full_harvest_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Ups")
+        .and_then(|eq| eq.telemetry().get(tk::DC_AVAILABLE_KW))
+        .expect("the hybrid publishes its DC harvest");
+    assert!(full_harvest_w > 0.0, "fixture: the array must harvest");
+
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the dead-bus outage step");
+    let ups = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Ups")
+        .expect("the hybrid UPS is registered");
+    assert_eq!(ups.telemetry().get(tk::DC_AVAILABLE_KW), Some(0.0));
+    let curtailment_w = ups.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+    assert!(
+        (curtailment_w - full_harvest_w).abs() < 1e-6,
+        "a dead inverter must curtail the full harvest: expected {full_harvest_w} W, \
+         got {curtailment_w} W"
     );
 }

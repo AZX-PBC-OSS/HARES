@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use hares_types::FuelType;
+use hares_types::{FuelType, IslandTransfer};
 
 use crate::config::{ConfigValue, RejectUnknownKeys};
 
@@ -536,6 +536,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 pass_through_limit_w: None,
                 bypass_efficiency: None,
                 bypass_charge_limit_w: None,
+                island_transfer: IslandTransfer::StepLag,
             },
         ),
         "PV" => typed_alias_config(

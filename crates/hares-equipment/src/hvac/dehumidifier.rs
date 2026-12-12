@@ -7,10 +7,11 @@ use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::biquadratic::cubic;
 use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, ZoneId,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory,
+    ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -837,6 +838,17 @@ impl Equipment for Dehumidifier {
         // load.
         let last_nominal_draw_w =
             (snapshot.nominal_electric_w > 0.0).then_some(snapshot.nominal_electric_w);
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the compressor and the moisture it
+        // removes run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let mut snapshot = snapshot;
+        let switchover_unserved_w = availability.unserved(snapshot.electric_power_w);
+        snapshot.electric_power_w = availability.served(snapshot.electric_power_w);
+        snapshot.sensible_gain_w = availability.served(snapshot.sensible_gain_w);
+        snapshot.latent_removal_w = availability.served(snapshot.latent_removal_w);
+        snapshot.water_removal_l_day = availability.served(snapshot.water_removal_l_day);
+        snapshot.parasitic_electric_w = availability.served(snapshot.parasitic_electric_w);
         self.check_part_load_bounds(snapshot.plf, snapshot.rtf)?;
         #[cfg(feature = "observe")]
         {
@@ -883,7 +895,7 @@ impl Equipment for Dehumidifier {
                 active_power_w: snapshot.electric_power_w,
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
         if snapshot.sensible_gain_w != 0.0 || snapshot.latent_removal_w != 0.0 {
@@ -1464,6 +1476,32 @@ mod tests {
     }
 
     #[test]
+    fn partial_bus_availability_scales_off_cycle_parasitic_draw() {
+        let cfg = config_with_parasitic(Some(5.0));
+        let run = |state: &EnvironmentState| {
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            let mut slots = ports();
+            eq.step(state, Duration::from_secs(60), &mut slots).unwrap();
+            (eq, slots)
+        };
+
+        let full = run(&env(0.40));
+        let mut transfer_env = env(0.40);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        approx_eq(partial.1.electrical.load_power_w, 2.5);
+        approx_eq(partial.1.thermal[0].sensible_gain_w, 2.5);
+        approx_eq(
+            partial.0.telemetry().get(tk::PARASITIC_ELECTRIC_W).unwrap(),
+            full.0.telemetry().get(tk::PARASITIC_ELECTRIC_W).unwrap() * 0.5,
+        );
+    }
+
+    #[test]
     fn deadband_turns_on_and_off_with_hold_behavior() {
         let cfg = config();
         let mut eq = Dehumidifier::new(cfg.clone());
@@ -1500,6 +1538,39 @@ mod tests {
         approx_eq(electric_power_w, expected_electric_w);
         let expected_latent_w = (rated_l_day / SECONDS_PER_DAY) * LATENT_HEAT_VAPORISATION_0C_J_KG;
         approx_eq(latent_removal_w, expected_latent_w);
+    }
+
+    #[test]
+    fn partial_bus_availability_scales_moisture_removal_with_electric_input() {
+        let cfg = config();
+        let run = |state: &EnvironmentState| {
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            eq.update_control(state);
+            let mut slots = ports();
+            eq.step(state, Duration::from_secs(60), &mut slots).unwrap();
+            (eq, slots)
+        };
+
+        let full = run(&env(0.60));
+        let mut transfer_env = env(0.60);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        let full_water = full.0.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
+        let partial_water = partial.0.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
+        assert!(full_water > 0.0);
+        approx_eq(partial_water, full_water * 0.5);
+        approx_eq(
+            partial.1.humidity[0].moisture_mass_flow_kg_s,
+            full.1.humidity[0].moisture_mass_flow_kg_s * 0.5,
+        );
+        approx_eq(
+            partial.1.electrical.load_power_w,
+            full.1.electrical.load_power_w * 0.5,
+        );
     }
 
     #[test]

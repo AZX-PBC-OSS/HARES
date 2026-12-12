@@ -25,8 +25,8 @@ use hares_equipment::{
     TanklessWaterHeaterConfig,
 };
 use hares_types::{
-    ControlSignal, EnvironmentState, FuelType, GridState, PortSlots, SurfaceIrradiance,
-    ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+    ControlSignal, EnvironmentState, FuelType, GridState, IslandTransfer, PortSlots,
+    SurfaceIrradiance, ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
@@ -607,6 +607,7 @@ fn oracle_battery_self_discharge_24h() {
             pass_through_limit_w: None,
             bypass_efficiency: None,
             bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         },
     )
     .unwrap();

@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, Warning, ZoneId,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType,
+    HaresError, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, Warning, ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -386,6 +386,17 @@ impl Equipment for ElectricFurnace {
         let total_sensible_w = gross_capacity_w + fan_heat_w;
         let dse = self.hvac.effective_duct_dse();
         let thermal_output_w = total_sensible_w * dse;
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the element and blower draw and deliver
+        // heat for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(electric_w);
+        let gross_capacity_w = availability.served(gross_capacity_w);
+        let fan_w = availability.served(fan_w);
+        let electric_w = availability.served(electric_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let total_sensible_w = availability.served(total_sensible_w);
+        let thermal_output_w = availability.served(thermal_output_w);
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if electric_w > 0.0 {
@@ -393,7 +404,7 @@ impl Equipment for ElectricFurnace {
                 active_power_w: (electric_w),
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
         if total_sensible_w > 0.0 {
@@ -953,6 +964,14 @@ impl Equipment for GasFurnace {
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let fan_w = (self.fan_power_w * duty) * sf * fan_multiplier;
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step. The burner controls and blower are
+        // electric, so fuel, delivered heat, and fan power all run for that
+        // fraction, matching the dead-bus force-off contract.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(fan_w);
+        let fan_w = availability.served(fan_w);
+        let gross_capacity_w = availability.served(gross_capacity_w);
         let fuel_input_w = if gross_capacity_w > 0.0 {
             gross_capacity_w / self.fuel_efficiency
         } else {
@@ -980,7 +999,7 @@ impl Equipment for GasFurnace {
                 active_power_w: (fan_w),
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
         if total_sensible_w > 0.0 {
@@ -1915,6 +1934,124 @@ mod tests {
         eq.step(&state, Duration::from_secs(60), &mut ports)
             .unwrap();
         assert!(ports.thermal[0].sensible_gain_w > 0.0);
+    }
+
+    #[test]
+    fn partial_bus_availability_scales_electric_furnace_component_outputs() {
+        let cfg = EquipmentConfig::from_typed(
+            "EF".to_string(),
+            "Electric Furnace".to_string(),
+            ElectricFurnaceConfig {
+                eir: 1.0,
+                capacity_w: 10_000.0,
+                fan_power_w: Some(200.0),
+                ducts: DuctConfig {
+                    dse_heat: Some(0.8),
+                    ..DuctConfig::default()
+                },
+                zone_id: Some(1),
+                ..ElectricFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let run = |state: &EnvironmentState| {
+            let mut eq = ElectricFurnace::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            eq.update_control(state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(state, Duration::from_secs(60), &mut ports).unwrap();
+            (eq, ports)
+        };
+
+        let full = run(&env(18.0));
+        let mut transfer_env = env(18.0);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        for key in [tk::FAN_KW, tk::MAIN_POWER_KW, tk::DUCT_LOSS_W] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+        assert!(
+            (partial.1.electrical.switchover_unserved_w
+                - (full.1.electrical.load_power_w - partial.1.electrical.load_power_w))
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn partial_bus_availability_scales_gas_furnace_fuel_and_heat() {
+        let cfg = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w: 10_000.0,
+                fan_power_w: Some(200.0),
+                zone_id: Some(1),
+                ducts: DuctConfig {
+                    dse_heat: Some(0.8),
+                    ..DuctConfig::default()
+                },
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let run = |state: &EnvironmentState| {
+            let mut eq = GasFurnace::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            eq.update_control(state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(state, Duration::from_secs(60), &mut ports).unwrap();
+            (eq, ports)
+        };
+
+        let full = run(&env(18.0));
+        let mut transfer_env = env(18.0);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        for key in [
+            tk::FUEL_INPUT_W,
+            tk::THERMAL_OUTPUT_W,
+            tk::MAIN_POWER_KW,
+            tk::DUCT_LOSS_W,
+            tk::FAN_KW,
+        ] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+        assert!(
+            (partial.1.fuel.get(hares_types::FuelType::Gas)
+                - full.1.fuel.get(hares_types::FuelType::Gas) * 0.5)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (partial.1.thermal[0].sensible_gain_w - full.1.thermal[0].sensible_gain_w * 0.5).abs()
+                < 1e-9
+        );
     }
 
     #[test]

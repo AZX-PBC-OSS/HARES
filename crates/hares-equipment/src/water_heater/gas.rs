@@ -7,12 +7,12 @@ use chrono::Timelike;
 use hares_physics::constants::{UEF_TO_EF_GAS_INTERCEPT, UEF_TO_EF_GAS_SLOPE};
 use hares_physics::water_density_kg_m3;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection,
-    LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
-    ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory,
-    demand_response_command, telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType,
+    HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration,
+    PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -891,12 +891,20 @@ impl Equipment for GasWH {
         let fan_reactive_var =
             self.zip
                 .reactive_var_cached(&self.zip_pf_cache, fan_electric_w, bus_voltage_pu);
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the draft fan draws for the energized
+        // fraction only. The gas-side heat is not electric-dependent and is
+        // unaffected.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(fan_electric_w);
+        let fan_electric_w = availability.served(fan_electric_w);
+        let fan_reactive_var = availability.served(fan_reactive_var);
         if fan_electric_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: fan_electric_w,
                 reactive_power_var: fan_reactive_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 

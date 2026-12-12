@@ -578,6 +578,16 @@ pub trait Equipment: Send + Sync {
         false
     }
 
+    /// How this source transfers onto an island when the utility drops.
+    /// Read by the coordinated pipeline to resolve the outage's first step:
+    /// an `Immediate` source energizes its backed buses for
+    /// `1 - switchover_ms / dt` of that step. The default is
+    /// [`hares_types::IslandTransfer::StepLag`] (the documented one-step
+    /// lag); overridden by `Battery` (its `island_transfer` config).
+    fn island_transfer(&self) -> hares_types::IslandTransfer {
+        hares_types::IslandTransfer::StepLag
+    }
+
     /// Returns an actor seed if this equipment wants a built-in actor
     /// auto-registered during dwelling initialization.
     fn actor_seed(&self) -> Option<ActorSeed> {

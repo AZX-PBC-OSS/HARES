@@ -71,6 +71,105 @@ fn l2_constant_power_and_linear_taper() {
 }
 
 #[test]
+fn partial_bus_availability_scales_ev_charge_heater_and_soc_together() {
+    let mut raw = base_raw();
+    raw.insert(KEY_BATTERY_TEMP_C.to_string(), 20.0.into());
+    raw.insert(KEY_HEATER_POWER_W.to_string(), 1000.0.into());
+    raw.insert(KEY_HEATER_THRESHOLD_C.to_string(), 30.0.into());
+    raw.insert(KEY_CHARGER_CAPACITY_VA.to_string(), 6000.0.into());
+    let config = ev_config(raw);
+    let run = |state: &EnvironmentState| {
+        let mut ev = Ev::new(config.clone());
+        ev.init(&config, state).unwrap();
+        ev.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 5000.0,
+            reactive_power_var: Some(4000.0),
+            min_soc: None,
+            max_soc: None,
+        })
+        .unwrap();
+        ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+            local_net_w: Some(-20_000.0),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut ports = PortSlots::default();
+        ev.step(state, Duration::minutes(1), &mut ports).unwrap();
+        (ev, ports)
+    };
+
+    let full = run(&sample_env());
+    let mut transfer_env = sample_env();
+    transfer_env.grid.voltage_pu = 0.0;
+    transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+    transfer_env.grid.main_energized_fraction = 0.5;
+    let partial = run(&transfer_env);
+
+    let full_power = full.1.electrical.load_power_w;
+    let partial_power = partial.1.electrical.load_power_w;
+    assert!(full_power > 0.0);
+    assert!((partial_power - full_power * 0.5).abs() < 1e-9);
+    let full_soc_gain = full.0.soc - 0.2;
+    let partial_soc_gain = partial.0.soc - 0.2;
+    assert!(full_soc_gain > 0.0);
+    assert!(
+        (partial_soc_gain - full_soc_gain * 0.5).abs() < 1e-12,
+        "SOC gain must follow the same fraction as port energy: full {full_soc_gain}, partial {partial_soc_gain}"
+    );
+    let full_heater = full.0.heater_draw_w;
+    let partial_heater = partial.0.heater_draw_w;
+    assert!(full_heater > 0.0);
+    assert!((partial_heater - full_heater * 0.5).abs() < 1e-9);
+    let full_q = full.1.electrical.reactive_power_var;
+    assert!(full_q > 0.0);
+    assert!(
+        (partial.1.electrical.reactive_power_var - full_q * 0.5).abs() < 1e-9,
+        "reactive delivery and the kVA ceiling must scale with active service"
+    );
+    assert!(
+        (partial.1.electrical.switchover_unserved_w - (full_power - partial_power)).abs() < 1e-9
+    );
+}
+
+#[test]
+fn partial_bus_availability_applies_the_island_surplus_cap_once() {
+    let config = ev_config(base_raw());
+    let mut ev = Ev::new(config.clone());
+    let mut transfer_env = sample_env();
+    transfer_env.grid.voltage_pu = 0.0;
+    transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+    transfer_env.grid.main_energized_fraction = 0.5;
+    ev.init(&config, &transfer_env).unwrap();
+    ev.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 5000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .unwrap();
+    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        local_net_w: Some(-1000.0),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut ports = PortSlots::default();
+    ev.step(&transfer_env, Duration::minutes(1), &mut ports)
+        .unwrap();
+
+    assert!(
+        (ports.electrical.load_power_w - 1000.0).abs() < 1e-9,
+        "the half-step command is 2500 W and the scaled surplus is 1000 W; \
+         the binding cap must deliver 1000 W, got {} W",
+        ports.electrical.load_power_w
+    );
+    assert!(
+        (ports.electrical.switchover_unserved_w - 1000.0).abs() < 1e-9,
+        "the capped full-step demand is 2000 W, so half is transfer-unserved"
+    );
+}
+
+#[test]
 fn negative_power_setpoint_rejected_without_v2l_or_v2g() {
     let config = ev_config(base_raw());
     let mut ev = Ev::new(config.clone());

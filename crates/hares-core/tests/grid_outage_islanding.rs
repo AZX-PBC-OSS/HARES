@@ -28,8 +28,8 @@ use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig, EvConfig};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
-    ChargingStrategy, ControlSignal, DRLevel, EndUse, EvDriverMode, PlugInPolicy, ScheduleSource,
-    Warning,
+    ChargingStrategy, ControlSignal, DRLevel, EndUse, EvDriverMode, IslandTransfer, PlugInPolicy,
+    ScheduleSource, Warning,
 };
 use rand::SeedableRng;
 
@@ -258,13 +258,74 @@ fn add_battery(dwelling: &mut Dwelling, initial_soc: f64) {
 }
 
 /// A test battery whose hardware discharge limit is `max_discharge_kw` kW
-/// (the config field's own unit is W).
+/// (the config field's own unit is W) and that forms its island with the
+/// documented one-step lag.
 fn add_battery_with_discharge_limit(
     dwelling: &mut Dwelling,
     initial_soc: f64,
     max_discharge_kw: f64,
 ) {
-    let cfg = BatteryConfig {
+    add_battery_with_transfer(
+        dwelling,
+        initial_soc,
+        max_discharge_kw,
+        IslandTransfer::StepLag,
+        None,
+    );
+}
+
+/// A test battery with an explicit island transfer policy and standby draw
+/// (`None` keeps the equipment default).
+fn add_battery_with_transfer(
+    dwelling: &mut Dwelling,
+    initial_soc: f64,
+    max_discharge_kw: f64,
+    island_transfer: IslandTransfer,
+    standby_power_w: Option<f64>,
+) {
+    try_add_battery_with_transfer(
+        dwelling,
+        initial_soc,
+        max_discharge_kw,
+        island_transfer,
+        standby_power_w,
+    )
+    .expect("add_equipment must succeed");
+}
+
+/// Builds and registers a battery with an explicit island transfer policy,
+/// returning the assembly error so a caller can assert a fail-closed
+/// rejection.
+fn try_add_battery_with_transfer(
+    dwelling: &mut Dwelling,
+    initial_soc: f64,
+    max_discharge_kw: f64,
+    island_transfer: IslandTransfer,
+    standby_power_w: Option<f64>,
+) -> Result<(), hares_types::HaresError> {
+    let cfg = test_battery_config(
+        initial_soc,
+        max_discharge_kw,
+        island_transfer,
+        standby_power_w,
+    );
+    let config =
+        EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), cfg).unwrap();
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    dwelling.add_equipment(Box::new(bat))
+}
+
+/// The test battery config: a 10 kWh pack with the given discharge limit,
+/// transfer policy, and standby draw.
+fn test_battery_config(
+    initial_soc: f64,
+    max_discharge_kw: f64,
+    island_transfer: IslandTransfer,
+    standby_power_w: Option<f64>,
+) -> BatteryConfig {
+    BatteryConfig {
         backed_buses: None,
         equipment_id: None,
         zone_id: None,
@@ -278,7 +339,7 @@ fn add_battery_with_discharge_limit(
         cell_resistance_ohm: None,
         pack_voltage_v: None,
         chemistry: None,
-        standby_power_w: None,
+        standby_power_w,
         self_discharge_pct_per_day: None,
         min_soc: Some(0.1),
         max_soc: None,
@@ -310,15 +371,8 @@ fn add_battery_with_discharge_limit(
         pass_through_limit_w: None,
         bypass_efficiency: None,
         bypass_charge_limit_w: None,
-    };
-    let config =
-        EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), cfg).unwrap();
-    let env = dwelling.latest_env().clone();
-    let mut bat = Battery::new(config.clone());
-    bat.init(&config, &env).expect("init Battery");
-    dwelling
-        .add_equipment(Box::new(bat))
-        .expect("add_equipment must succeed");
+        island_transfer,
+    }
 }
 
 /// Utility outage without any backup source: the bus is dead and the
@@ -955,6 +1009,171 @@ fn island_forms_one_step_after_the_outage() {
         "the islanded home runs its loads, got {} W",
         summary.base_load_w
     );
+}
+
+/// An `Immediate` island transfer skips the one-step lag: on the outage's
+/// first step the backed buses are energized for the fraction of the step
+/// after the declared switchover delay, so a 1500 W load draws
+/// `1500 * (1 - 20/60000) = 1499.5 W` and the 0.5 W shortfall is booked as
+/// 30 J of switchover-unserved energy. The next step serves the load in
+/// full with no switchover energy. IEC 62040-3:2021 Cl. 5.3.4.4.
+#[test]
+fn immediate_transfer_energizes_on_the_outage_step() {
+    let mut dwelling = build_dwelling_with_base_load("immediate-transfer");
+    add_battery_with_transfer(
+        &mut dwelling,
+        0.6,
+        5.0,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+        Some(0.0),
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+
+    // The outage's first step: the island forms immediately, energized for
+    // all but the 20 ms switchover.
+    dwelling.step().expect("the outage's transfer step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    let summary = dwelling
+        .save_checkpoint()
+        .expect("checkpoint")
+        .prior_electrical_summary;
+    assert!(
+        (summary.base_load_w - 1499.5).abs() < 1e-9,
+        "the transfer step serves 1499.5 W, got {} W",
+        summary.base_load_w
+    );
+    assert!(
+        (telem.switchover_unserved_energy_j - 30.0).abs() < 1e-9,
+        "the transfer step books 30 J, got {} J",
+        telem.switchover_unserved_energy_j
+    );
+    assert_eq!(telem.island_unserved_w, 0.0);
+    assert!(
+        dwelling.latest_env().grid.islanded(),
+        "an immediate transfer forms the island on the outage's first step"
+    );
+
+    // The next step: the island is fully formed and serves the whole load.
+    dwelling.step().expect("the island's formation step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    let summary = dwelling
+        .save_checkpoint()
+        .expect("checkpoint")
+        .prior_electrical_summary;
+    assert!(
+        (summary.base_load_w - 1500.0).abs() < 1e-9,
+        "the formed island serves the whole load, got {} W",
+        summary.base_load_w
+    );
+    assert_eq!(
+        telem.switchover_unserved_energy_j, 0.0,
+        "a fully energized island step books no switchover energy"
+    );
+}
+
+#[test]
+fn immediate_transfer_scales_the_battery_discharge_limit_for_one_step() {
+    let mut dwelling = build_dwelling_with_base_load("immediate-discharge-limit");
+    add_battery_with_transfer(
+        &mut dwelling,
+        0.6,
+        1.0,
+        IslandTransfer::immediate(30_000.0).expect("valid transfer"),
+        Some(0.0),
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("the half-energized transfer step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    let summary = dwelling
+        .save_checkpoint()
+        .expect("checkpoint")
+        .prior_electrical_summary;
+    assert!(
+        (summary.base_load_w - 750.0).abs() < 1e-9,
+        "the load runs for half the step, got {} W",
+        summary.base_load_w
+    );
+    assert!(
+        (telem.island_unserved_w - 250.0).abs() < 1e-9,
+        "the 1 kW inverter supplies only 500 W during the transfer, got {} W unserved",
+        telem.island_unserved_w
+    );
+    assert!(
+        (telem.switchover_unserved_energy_j - 45_000.0).abs() < 1e-6,
+        "the other half of the load is transfer-unserved, got {} J",
+        telem.switchover_unserved_energy_j
+    );
+
+    dwelling.step().expect("the fully formed island step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 1e-9,
+        "the full 1 kW limit returns on the next step, got {} W unserved",
+        telem.island_unserved_w
+    );
+    assert_eq!(telem.switchover_unserved_energy_j, 0.0);
+}
+
+/// A zero-delay `Immediate` transfer serves the whole outage step: the
+/// energized fraction is exactly 1.0, so no energy is switchover-unserved
+/// and the load runs in full.
+#[test]
+fn zero_switchover_serves_the_full_outage_step() {
+    let mut dwelling = build_dwelling_with_base_load("zero-switchover");
+    add_battery_with_transfer(
+        &mut dwelling,
+        0.6,
+        5.0,
+        IslandTransfer::immediate(0.0).expect("a zero delay is valid"),
+        Some(0.0),
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("the outage's transfer step");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    let summary = dwelling
+        .save_checkpoint()
+        .expect("checkpoint")
+        .prior_electrical_summary;
+    assert!(
+        (summary.base_load_w - 1500.0).abs() < 1e-9,
+        "a zero-delay transfer serves the whole load, got {} W",
+        summary.base_load_w
+    );
+    assert_eq!(telem.switchover_unserved_energy_j, 0.0);
+    assert_eq!(telem.island_unserved_w, 0.0);
+}
+
+/// An `Immediate` transfer whose declared switchover delay does not fit in
+/// one timestep fails closed at dwelling assembly, naming `switchover_ms`
+/// and `dt_ms` and advising `StepLag` or a larger timestep. A delay equal
+/// to the timestep leaves no energized fraction and is rejected the same
+/// way.
+#[test]
+fn immediate_transfer_that_does_not_fit_the_timestep_is_rejected() {
+    let mut dwelling = build_dwelling_with_base_load("transfer-too-long");
+    let err = try_add_battery_with_transfer(
+        &mut dwelling,
+        0.6,
+        5.0,
+        IslandTransfer::immediate(60_000.0).expect("a finite, non-negative delay"),
+        None,
+    )
+    .expect_err("a full-step switchover must be rejected");
+    let text = err.to_string();
+    assert!(text.contains("switchover_ms"), "{text}");
+    assert!(text.contains("dt_ms"), "{text}");
+    assert!(text.contains("StepLag"), "{text}");
 }
 
 /// A full DR shed of the battery does not collapse a formed island: the

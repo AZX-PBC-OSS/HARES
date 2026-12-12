@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, Warning,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
+    TelemetrySlotCache, ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -265,6 +265,14 @@ impl Equipment for ElectricBaseboard {
             electric_w,
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the element draws and delivers heat for
+        // the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(electric_w);
+        let electric_w = availability.served(electric_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let thermal_output_w = availability.served(thermal_output_w);
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if thermal_output_w > 0.0 {
@@ -272,7 +280,7 @@ impl Equipment for ElectricBaseboard {
                 active_power_w: (electric_w),
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
             self.hvac.write_zone_thermal_contributions(
                 ports,

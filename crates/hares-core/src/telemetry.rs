@@ -20,6 +20,11 @@ pub struct BusTelemetry {
     pub energized: bool,
     /// Whether the utility is out and this bus is held by an island source.
     pub islanded: bool,
+    /// The switchover-unserved energy (J) on this bus this step: active
+    /// energy its loads could not consume because an immediate island
+    /// transfer energized the bus for only part of the step, at the bus's
+    /// ZIP scale. Zero on every step but a transfer transition.
+    pub switchover_unserved_energy_j: f64,
 }
 
 /// Dense telemetry snapshot for one dwelling timestep.
@@ -66,6 +71,11 @@ pub struct DwellingTelemetry {
     /// Per-bus electrical telemetry, main bus first then each sub-bus. Empty
     /// on a single-bus dwelling, so a legacy caller sees no new surface.
     pub bus_telemetry: Vec<BusTelemetry>,
+    /// The switchover-unserved energy (J) across every bus this step: active
+    /// energy loads could not consume because an immediate island transfer
+    /// energized their bus for only part of the step. Zero on every step but
+    /// a transfer transition, so legacy runs report zero.
+    pub switchover_unserved_energy_j: f64,
     /// The declared nominal grid service frequency (Hz): the service's own
     /// frequency, invariant under runtime disturbances (distinct from
     /// [`DwellingTelemetry::grid_frequency_hz`]).
@@ -256,6 +266,7 @@ mod tests {
             bus_voltage_pu: 1.0,
             grid_frequency_hz: 60.0,
             bus_telemetry: Vec::new(),
+            switchover_unserved_energy_j: 0.0,
             nominal_frequency_hz: 60.0,
             island_unserved_w: 0.0,
             island_excess_w: 0.0,

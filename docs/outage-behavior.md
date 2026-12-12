@@ -95,6 +95,79 @@ dead bus so any un-gated (leaked) load stays fully visible at the meter
 instead of being ZIP-attenuated — the electrical-balance invariant and the
 no-outage regression gate then catch it.
 
+## Island transfer and the switchover step
+
+A backup source declares how it transfers onto its island through
+`IslandTransfer` on `BatteryConfig`:
+
+- `IslandTransfer::StepLag` (the default) is the documented one-step lag
+  above: the outage's first step is a dead-bus step and the island forms on
+  the step after.
+- `IslandTransfer::Immediate { switchover_ms }` forms the island on the
+  outage's first step, after the declared transfer delay. IEC 62040-3:2021
+  Cl. 5.3.4.4 / 5.3.2 make the switchover time a manufacturer-declared
+  value (the UPS output class's maximum interruption), never inferred from
+  the input-dependency class, so HARES requires it to be declared. The
+  declared delay must be a finite, non-negative number of milliseconds that
+  completes within one timestep (`switchover_ms < dt_ms`); a delay that does
+  not fit is rejected fail-closed at dwelling assembly, advising `StepLag`
+  or a larger timestep.
+
+On the transfer step the backed buses are energized for the fraction
+`f = 1 - switchover_ms / dt_ms` of the step. Equipment on those buses
+serves `f` of its full-step electrical power, reactive power, and
+electric-dependent heat and fuel. Gas water-heating heat and fuel, which
+do not depend on electrical supply in the model, are unchanged. The
+electrical shortfall is
+booked as switchover-unserved energy (`switchover_unserved_energy_j` on
+`DwellingTelemetry`, per-bus on `bus_telemetry`), never as the island's
+`island_unserved_w`. The split is computed cancellation-free
+(`served = full * f`, `unserved = full - served`), and the electrical solver
+applies each bus's ZIP scale once to both parts, so the served and unserved
+energies close the First Law exactly
+(`served_J + unserved_J = z * D_raw * dt`). `switchover_ms = 0.0` serves the
+full step. A `StepLag` source keeps the legacy path bit-for-bit.
+
+Only `Battery` declares a transfer policy: a generator and a V2G vehicle
+stay main-bus, step-lag sources.
+
+## Electrical sub-buses and inline UPS bypass
+
+A dwelling's electrical system is the main utility bus (`BusId::MAIN`) plus
+any non-main sub-buses named by equipment declarations. Equipment carries
+its `electrical_bus_id`; a backed sub-bus is energized by its own source
+while the main bus is dead, and a whole-home (`backed_buses: None`) source
+energizes every declared bus together. The island imbalance is summed per
+connected component, so a dead bus never contaminates a live sub-bus and
+disjoint islands never cancel.
+
+An inline UPS with `bypass_mode: true` passes its downstream load through
+while its AC input bus is live (utility or an upstream island), drawing no
+pack energy, and islands its backed buses on input loss. While utility is
+up, a bypass UPS's downstream loads appear in `grid_interchange_w` and
+`total_power_w` with `BYPASS_ACTIVE == 1.0` and `PASS_THROUGH_POWER_KW`
+matching the downstream load; on input loss the switch opens and the UPS
+islands its backed bus on stored energy. The declared `pass_through_limit_w`
+is a continuous active-power rating checked against the adjusted gross
+downstream load before storage commits; a breach fails closed with a typed
+invariant error and no SOC mutation (IEC 62040-3:2021 Cl. 5.3.2(j)/(k),
+6.4.2.9.1, 6.4.2.10.4; the input-side standby and conversion loss is
+excluded per Cl. 5.2.2(f)). An optional `bypass_efficiency` books the
+input-side loss; `None` models an ideal switch and warns at init.
+`bypass_charge_limit_w` caps or disables utility AC recharge. A sub-bus's
+backing source, its pass-through coupling, and the island components are
+frozen in the dwelling's bus topology at roster assembly, which fails
+closed on a shape the model cannot represent (a non-main generator, V2G EV,
+or standalone PV; two sources on one sub-bus; a topology cycle).
+
+## Utility restoration
+
+Utility restoration reconnects on the restoration step itself: the step's
+own voltage collapses a formed island, so the buses follow the utility
+again without a lag (the documented coarse-step choice; IEC 62040-3:2021
+Cl. 6.4.2.10.3 and IEEE Std 1547-2018 Cl. 8.2.6). The island-formation lag
+applies only to the outage's leading edge.
+
 ## Per-family behaviour
 
 During a **dead-bus outage** (utility out, no island source; the outage's
@@ -170,8 +243,10 @@ operation (the bus is at nominal voltage).
 ## Observability
 
 - Rust: `EnvironmentState::grid` — `voltage_pu` (utility), `bus_voltage_pu(bus_id)`,
-  `islanded()`; `DwellingTelemetry` — `island_unserved_w`,
-  `island_excess_w`.
+  `bus_energized_fraction(bus_id)`, `islanded()`; `DwellingTelemetry`:
+  `island_unserved_w`, `island_excess_w`, `switchover_unserved_energy_j`,
+  and `bus_telemetry` (per-bus voltage, energization, island state, and
+  switchover-unserved energy; empty on a single-bus dwelling).
 - Python (`Dwelling.get_env_dict()`): `grid_voltage_pu`, `grid_bus_voltage_pu`,
   `grid_islanded`, `island_unserved_w`, `island_excess_w`. The same two
   island fields are also getters on the `Telemetry` object.

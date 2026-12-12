@@ -4260,6 +4260,7 @@ impl Dwelling {
             || self.roster.has_dc_coupled_pv
             || self.roster.has_sub_buses
             || self.roster.has_bypass_battery
+            || self.roster.has_immediate_transfer
     }
 
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -4712,6 +4713,9 @@ impl Dwelling {
                     voltage_pu: self.latest_env.grid.bus_voltage_pu(bus),
                     energized: self.latest_env.grid.bus_energized(bus),
                     islanded: self.latest_env.grid.bus_islanded(bus),
+                    switchover_unserved_energy_j: self
+                        .electrical_solver
+                        .bus_switchover_unserved_energy_j(bus),
                 })
                 .collect()
         } else {
@@ -4765,6 +4769,7 @@ impl Dwelling {
                 .bus_voltage_pu(hares_types::BusId::MAIN),
             grid_frequency_hz: self.latest_env.grid.frequency_hz,
             bus_telemetry,
+            switchover_unserved_energy_j: self.electrical_solver.switchover_unserved_energy_j(),
             nominal_frequency_hz: self.latest_env.grid.nominal_frequency_hz,
             island_unserved_w: self.island_unserved_w,
             island_excess_w: self.island_excess_w,

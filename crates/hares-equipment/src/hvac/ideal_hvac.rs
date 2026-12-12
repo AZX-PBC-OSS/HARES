@@ -7,11 +7,11 @@ use chrono::{DateTime, FixedOffset};
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts,
-    EquipmentId, ExecutionStage, FuelType, HaresError, IdealCapacityMode, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, ThermostatBandClass, Warning, ZoneId,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError, IdealCapacityMode,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, ThermostatBandClass, Warning, ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -891,6 +891,16 @@ impl Equipment for IdealHvac {
         } else {
             0.0
         };
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the delivered capacity and the fan draw
+        // run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let fan_multiplier = self
+            .zip
+            .deep_sag_real_multiplier(env.grid.bus_voltage_pu(self.electrical_bus_id()));
+        let switchover_unserved_w = availability.unserved(fan_power_w * fan_multiplier);
+        let capacity_w = availability.served(capacity_w);
+        let fan_power_w = availability.served(fan_power_w);
 
         if capacity_w.abs() > 0.0 || fan_power_w > 0.0 {
             let (sensible_w, latent_w, category) = if capacity_w > 0.0 {
@@ -942,7 +952,7 @@ impl Equipment for IdealHvac {
                 active_power_w: (fan_w),
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 

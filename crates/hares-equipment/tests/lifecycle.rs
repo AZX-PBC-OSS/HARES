@@ -39,8 +39,8 @@ use hares_equipment::{
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
     BusId, ControlSignal, CoreCapabilities, CoreOutput, EnvironmentState, EquipmentDescriptor,
-    FuelType, OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes, ThermostatAxis,
-    ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
+    FuelType, IslandTransfer, OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes,
+    ThermostatAxis, ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
 };
 
 use common::{default_env, env_with_zone_temp};
@@ -406,6 +406,7 @@ fn lifecycle_battery() {
             pass_through_limit_w: None,
             bypass_efficiency: None,
             bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         },
     );
 
@@ -1168,6 +1169,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 pass_through_limit_w: None,
                 bypass_efficiency: None,
                 bypass_charge_limit_w: None,
+                island_transfer: IslandTransfer::StepLag,
             },
         ),
         "PV" => typed_alias_config(

@@ -24,11 +24,11 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection,
-    LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, ZoneId, telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError,
+    HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+    Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, ZoneId, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1681,6 +1681,36 @@ impl Equipment for Generator {
                 }
             };
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the genset runs, generates, and burns
+        // fuel for the energized fraction only. A StepLag source keeps its
+        // legacy ungated generation on a fully dead bus.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let served = |full| {
+            if availability.fraction() == 0.0 {
+                full
+            } else {
+                availability.served(full)
+            }
+        };
+        let output_w = served(output_w);
+        let parasitic_w = served(parasitic_w);
+        let net_output_w = served(net_output_w);
+        let fuel_w = served(fuel_w);
+        let idle_fuel_w = served(idle_fuel_w);
+        let load_fuel_w = served(load_fuel_w);
+        let dc_w = served(dc_w);
+        let inverter_loss_w = served(inverter_loss_w);
+        let stack_cooling_w = served(stack_cooling_w);
+        let q_thermal_available_w = served(q_thermal_available_w);
+        let q_thermal_effective_w = served(q_thermal_effective_w);
+        let q_flue_eff_w = served(q_flue_eff_w);
+        let q_jacket_eff_w = served(q_jacket_eff_w);
+        let q_lube_eff_w = served(q_lube_eff_w);
+        let q_exhaust_eff_w = served(q_exhaust_eff_w);
+        let zone_jacket_loss_w = served(zone_jacket_loss_w);
+        let zone_internal_gain_w = served(zone_internal_gain_w);
+
         // Write electrical port (negative = generation).
         // Net output after deducting parasitic auxiliary loads. Generator reactive
         // power is held at zero. Detailed synchronous genset excitation / power-factor
@@ -1804,7 +1834,7 @@ impl Equipment for Generator {
             }
         }
 
-        let mode = if output_w > IDLE_W_THRESHOLD {
+        let mode = if is_running {
             OperatingMode::Standby
         } else {
             OperatingMode::Off
@@ -3778,6 +3808,76 @@ mod tests {
     // =======================================================================
 
     #[test]
+    fn partial_bus_availability_scales_generator_flows_and_component_telemetry() {
+        let cfg = gen_config(&[
+            (KEY_ETA_THERMAL, ConfigValue::Float(0.4)),
+            (KEY_LOOP_ID, ConfigValue::Float(1.0)),
+            (KEY_FLOW_RATE_KG_S, ConfigValue::Float(1.0)),
+            (KEY_SUPPLY_TEMP_C, ConfigValue::Float(80.0)),
+            (KEY_RETURN_TEMP_C, ConfigValue::Float(20.0)),
+            (KEY_PARASITIC_FRACTION, ConfigValue::Float(0.05)),
+            (KEY_ZONE_ID, ConfigValue::Float(1.0)),
+        ]);
+        let run = |state: &EnvironmentState| {
+            let mut generator = Generator::new(cfg.clone(), GeneratorKind::GasGenerator);
+            generator.init(&cfg, state).unwrap();
+            generator
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 5000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .unwrap();
+            let mut ports = ports_for(&generator);
+            generator
+                .step(state, Duration::from_secs(1), &mut ports)
+                .unwrap();
+            (generator, ports)
+        };
+
+        let full = run(&base_env());
+        let mut transfer_env = base_env();
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        for key in [
+            tk::ELECTRIC_OUTPUT_KW,
+            tk::PARASITIC_KW,
+            tk::FUEL_INPUT_W,
+            tk::FUEL_IDLE_W,
+            tk::FUEL_LOAD_W,
+            tk::THERMAL_AVAILABLE_W,
+            tk::THERMAL_OUTPUT_W,
+            tk::FLUE_LOSS_W,
+            tk::JACKET_WATER_W,
+            tk::LUBE_OIL_W,
+            tk::EXHAUST_WATER_W,
+        ] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+        assert!(
+            (partial.1.fluid[0].total_thermal_power_w
+                - full.1.fluid[0].total_thermal_power_w * 0.5)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (partial.1.electrical.generation_power_w - full.1.electrical.generation_power_w * 0.5)
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
     fn parasitic_fraction_deducts_from_net_output() {
         // At 5% parasitic_fraction and 10 kW gross output, net electrical
         // should be 9.5 kW (electrical port receives -9.5 kW).
@@ -5187,6 +5287,46 @@ mod tests {
         assert!(
             !generator.island_source_available(),
             "disabled generator cannot island the home"
+        );
+    }
+
+    #[test]
+    fn step_lag_dead_bus_keeps_the_legacy_generator_run() {
+        let config = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let run = |state: &EnvironmentState| {
+            let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+            generator.init(&config, state).unwrap();
+            generator
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 5000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .unwrap();
+            let mut ports = ports_for(&generator);
+            generator
+                .step(state, Duration::from_secs(1), &mut ports)
+                .unwrap();
+            (generator, ports)
+        };
+
+        let full = run(&base_env());
+        let mut dead_env = base_env();
+        dead_env.grid.voltage_pu = 0.0;
+        dead_env.grid.island_bus_voltage_pu = None;
+        dead_env.grid.main_energized_fraction = 0.0;
+        let dead = run(&dead_env);
+
+        assert!(full.1.electrical.generation_power_w < 0.0);
+        assert_eq!(
+            dead.1.electrical.generation_power_w, full.1.electrical.generation_power_w,
+            "a source's StepLag dead-bus step must retain its legacy generation"
+        );
+        assert_eq!(
+            dead.0.telemetry().get(tk::FUEL_INPUT_W),
+            full.0.telemetry().get(tk::FUEL_INPUT_W),
+            "the legacy dead-bus generator run burns the same fuel"
         );
     }
 

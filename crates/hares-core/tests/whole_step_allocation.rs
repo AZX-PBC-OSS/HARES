@@ -96,6 +96,7 @@ use hares_input::{
     DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, SimulationConfig,
     WeatherInput,
 };
+use hares_types::IslandTransfer;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use std::path::PathBuf;
 
@@ -708,6 +709,15 @@ fn the_coordinated_site_step_allocates_nothing_in_steady_state() {
 /// inline battery an inline bypass UPS (input on MAIN) so the pass-through
 /// path runs too.
 fn multi_bus_dwelling(tag: &str, bypass: bool) -> Dwelling {
+    multi_bus_dwelling_with_transfer(tag, bypass, IslandTransfer::StepLag)
+}
+
+/// [`multi_bus_dwelling`] with an explicit island transfer policy.
+fn multi_bus_dwelling_with_transfer(
+    tag: &str,
+    bypass: bool,
+    island_transfer: IslandTransfer,
+) -> Dwelling {
     use hares_equipment::battery::Battery;
     use hares_equipment::config::ConfigValue;
     use hares_equipment::scheduled_load::ScheduledLoad;
@@ -815,6 +825,7 @@ occupancy = 0.0
         pass_through_limit_w: None,
         bypass_efficiency: bypass.then_some(1.0),
         bypass_charge_limit_w: bypass.then_some(0.0),
+        island_transfer,
     };
     let mut config =
         EquipmentConfig::from_typed("SubBattery".to_string(), "Battery".to_string(), cfg).unwrap();
@@ -844,6 +855,35 @@ fn the_multi_bus_step_allocates_nothing_in_steady_state() {
         "the multi-bus step allocated {} times over the 96 steps after the \
          warm-in: the sub-bus grid state, the component solve, and the \
          bottom-up storage order must all be pre-allocated",
+        after - before,
+    );
+}
+
+/// An `Immediate` island transfer's transition step is likewise
+/// allocation-free in steady state: the transfer-fraction resolution, the
+/// per-bus energization pass, and the switchover-unserved booking all run
+/// over pre-allocated state.
+#[test]
+fn the_immediate_transfer_step_allocates_nothing_in_steady_state() {
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut dwelling = multi_bus_dwelling_with_transfer("immediate-alloc", false, transfer);
+    let mut step_result = StepResult::default();
+
+    step_n(&mut dwelling, &mut step_result, 5, "immediate warm-in");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    // The transfer step itself, then the formed-island steps.
+    step_n(&mut dwelling, &mut step_result, 97, "immediate asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the immediate-transfer path allocated {} times over the transfer and 96 \
+         formed-island steps: the transfer-fraction resolution and the \
+         switchover-unserved booking must be pre-allocated",
         after - before,
     );
 }

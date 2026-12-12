@@ -34,6 +34,54 @@ fn v2l_allows_negative_power_when_enabled_and_soc_above_reserve() {
 }
 
 #[test]
+fn partial_bus_availability_scales_v2l_export_and_soc_together() {
+    let mut raw = base_raw();
+    raw.insert(KEY_V2L_ENABLED.to_string(), true.into());
+    raw.insert(KEY_V2L_SOC_RESERVE.to_string(), 0.1.into());
+    raw.insert(KEY_V2L_MAX_DISCHARGE_W.to_string(), 2000.0.into());
+    raw.insert(KEY_INITIAL_SOC.to_string(), 0.8.into());
+    let config = ev_config(raw);
+    let run = |state: &EnvironmentState| {
+        let mut ev = Ev::new(config.clone());
+        ev.init(&config, state).unwrap();
+        ev.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -2000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .unwrap();
+        let mut ports = PortSlots::default();
+        ev.step(state, Duration::minutes(1), &mut ports).unwrap();
+        (ev, ports)
+    };
+
+    let full = run(&sample_env());
+    let mut transfer_env = sample_env();
+    transfer_env.grid.voltage_pu = 0.0;
+    transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+    transfer_env.grid.main_energized_fraction = 0.5;
+    let partial = run(&transfer_env);
+
+    let full_export = -full.1.electrical.generation_power_w;
+    let partial_export = -partial.1.electrical.generation_power_w;
+    assert!(full_export > 0.0);
+    assert!((partial_export - full_export * 0.5).abs() < 1e-9);
+    let full_soc_drop = 0.8 - full.0.soc;
+    let partial_soc_drop = 0.8 - partial.0.soc;
+    assert!(full_soc_drop > 0.0);
+    assert!(
+        (partial_soc_drop - full_soc_drop * 0.5).abs() < 1e-12,
+        "SOC drop must follow the same fraction as export energy: full {full_soc_drop}, partial {partial_soc_drop}"
+    );
+    assert!(
+        (partial.0.v2l_power_w - full.0.v2l_power_w * 0.5).abs() < 1e-9,
+        "published V2L delivery must match the port"
+    );
+    assert_eq!(partial.1.electrical.switchover_unserved_w, 0.0);
+}
+
+#[test]
 fn v2l_respects_soc_reserve_floor() {
     let mut raw = base_raw();
     raw.insert(KEY_V2L_ENABLED.to_string(), true.into());

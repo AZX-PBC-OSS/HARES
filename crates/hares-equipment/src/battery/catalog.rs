@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use hares_types::BatteryChemistry;
+use hares_types::{BatteryChemistry, IslandTransfer};
 use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
 use tracing;
@@ -255,6 +255,7 @@ impl BatterySpec {
                 pass_through_limit_w: None,
                 bypass_efficiency: None,
                 bypass_charge_limit_w: None,
+                island_transfer: IslandTransfer::StepLag,
             },
         )
     }
@@ -793,6 +794,7 @@ mod tests {
             pass_through_limit_w: None,
             bypass_efficiency: None,
             bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         };
         // n_series derived: round(50.4 / 3.2) = round(15.75) = 16
         // Verify through init: create battery, init, check n_series
@@ -1488,6 +1490,7 @@ mod tests {
                     pass_through_limit_w: None,
                     bypass_efficiency: None,
                     bypass_charge_limit_w: None,
+                    island_transfer: IslandTransfer::StepLag,
                 },
             )
             .unwrap()

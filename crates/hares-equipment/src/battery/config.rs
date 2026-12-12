@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use hares_types::{BmsMode, BusId, GridExportRule, HaresError};
+use hares_types::{BmsMode, BusId, GridExportRule, HaresError, IslandTransfer};
 
 use crate::config::EquipmentTypedConfig;
 use crate::pv::config::{DcPvConfig, PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN};
@@ -154,6 +154,15 @@ pub struct BatteryConfig {
     /// AC leg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_charge_limit_w: Option<f64>,
+
+    /// How the inverter transfers onto an island when the utility drops:
+    /// [`IslandTransfer::StepLag`] (the default, the documented one-step
+    /// lag) or [`IslandTransfer::Immediate`], which forms the island on the
+    /// outage's first step after the declared `switchover_ms` delay. The
+    /// declared delay must complete within one timestep; the fit is checked
+    /// fail-closed at dwelling assembly, where the timestep is known.
+    #[serde(default)]
+    pub island_transfer: IslandTransfer,
 
     // Actor-level dwell: minimum steps a mode/action must persist before it can change.
     // Defaults to 0 (no dwell enforcement) for backward compatibility.
@@ -467,6 +476,7 @@ impl BatteryConfig {
                 "battery bypass_charge_limit_w must be finite and >= 0, got {limit_w}"
             )));
         }
+        self.island_transfer.validate()?;
         if self.bypass_mode && self.grid_forming == Some(false) {
             return Err(HaresError::Equipment(
                 "battery grid_forming must not be false with bypass_mode: a bypass \
@@ -823,6 +833,17 @@ impl hares_types::DescribeFields for BatteryConfig {
                 },
             ),
             (
+                "island_transfer",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "how the inverter transfers onto an island: StepLag (the \
+                         default one-step lag) or Immediate with a declared \
+                         switchover_ms that must complete within one timestep",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "grid_forming",
                 hares_types::FieldMeta {
                     description: Some("whether the unit is grid-forming"),
@@ -897,6 +918,11 @@ impl hares_types::DescribeFields for BatteryConfig {
             "grid_export_rule",
             hares_types::ValueType::String,
         );
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "island_transfer",
+            hares_types::ValueType::StringOrObject,
+        );
         schemas
     }
 }
@@ -923,6 +949,7 @@ mod tests {
             pass_through_limit_w: None,
             bypass_efficiency: None,
             bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
             der_1547: None,
             equipment_id: None,
             zone_id: None,

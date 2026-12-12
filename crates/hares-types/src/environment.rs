@@ -620,6 +620,64 @@ impl GridState {
     }
 }
 
+/// The fraction of a step a bus is energized, with the cancellation-free
+/// served/unserved split of a full-step power draw.
+///
+/// An `Immediate` island transfer energizes its backed buses for
+/// `1 - switchover_ms / dt` of the outage's first step, so equipment on
+/// those buses serves only that fraction. The unserved remainder is booked
+/// as switchover energy, never as a dead bus's island imbalance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BusAvailability {
+    fraction: f64,
+}
+
+impl BusAvailability {
+    /// The availability of `bus_id` in `grid`: its energized fraction for
+    /// this step.
+    #[inline]
+    #[must_use]
+    pub fn of(grid: &GridState, bus_id: BusId) -> Self {
+        Self {
+            fraction: grid.bus_energized_fraction(bus_id),
+        }
+    }
+
+    /// The energized fraction of the step (`1.0` on a normal step).
+    #[inline]
+    #[must_use]
+    pub fn fraction(self) -> f64 {
+        self.fraction
+    }
+
+    /// The served portion of a full-step quantity: `full * f`, or exactly
+    /// `full` when the bus is fully energized (the 0-ULP legacy path).
+    #[inline]
+    #[must_use]
+    pub fn served(self, full: f64) -> f64 {
+        if self.fraction == 1.0 {
+            full
+        } else {
+            full * self.fraction
+        }
+    }
+
+    /// The unserved portion of a full-step quantity: `full - served`,
+    /// computed without the `1.0 - f` mantissa cancellation. Exactly `0.0`
+    /// when the bus is fully energized, and also `0.0` on a dead bus
+    /// (where the unserved load is the island imbalance, not a mid-step
+    /// transfer loss).
+    #[inline]
+    #[must_use]
+    pub fn unserved(self, full: f64) -> f64 {
+        if self.fraction == 1.0 || self.fraction == 0.0 {
+            0.0
+        } else {
+            full - full * self.fraction
+        }
+    }
+}
+
 /// The four OpenStudio-HPXML unavailable-period types
 /// (`HPXMLtoOpenStudio/resources/data/unavailable_periods.csv`, v1.12.0:
 /// the CSV's period columns, each a `ColumnName` an HPXML period names).

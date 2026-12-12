@@ -155,6 +155,10 @@ pub(super) struct RosterCaches {
     /// Whether the live roster carries an inline bypass UPS. Read by the
     /// step dispatcher's coordinated-pipeline trigger.
     pub(super) has_bypass_battery: bool,
+    /// Whether the live roster carries a source that transfers onto an
+    /// island within the outage step. Read by the step dispatcher's
+    /// coordinated-pipeline trigger.
+    pub(super) has_immediate_transfer: bool,
     /// The roster-frozen electrical bus topology: which buses exist, which
     /// equipment backs each during an outage, the island components, and the
     /// bottom-up storage order. Rebuilt on every roster change; read on the
@@ -179,6 +183,7 @@ impl Default for RosterCaches {
             invariant_reads: Vec::new(),
             has_dc_coupled_pv: false,
             has_bypass_battery: false,
+            has_immediate_transfer: false,
             bus_topology: BusTopology::default(),
             has_sub_buses: false,
         }
@@ -259,6 +264,9 @@ struct RosterPlan {
     has_dc_coupled_pv: bool,
     /// Whether the prospective roster carries an inline bypass UPS.
     has_bypass_battery: bool,
+    /// Whether the prospective roster carries a source that transfers onto
+    /// an island within the outage step.
+    has_immediate_transfer: bool,
     /// The prospective roster's electrical bus topology.
     bus_topology: BusTopology,
     /// The structured warnings an empty backed sub-bus raises this change.
@@ -1632,6 +1640,19 @@ impl Dwelling {
         // `check_step_invariants` scans, not to the stage-rank execution order.
         let invariant_reads = build_invariant_read_caches(equipment, self.tank_node_keys.len());
 
+        // An immediate island transfer must complete within one timestep:
+        // the declared switchover delay is checked against the run's
+        // timestep here, before the change commits, so a rejected transfer
+        // leaves the dwelling exactly as it was.
+        let dt_ms = self.sim_config.time_res.num_milliseconds() as f64;
+        for eq in equipment {
+            eq.island_transfer()
+                .first_step_energized_fraction(dt_ms)
+                .map_err(|err| {
+                    HaresError::Equipment(format!("equipment '{}': {err}", eq.descriptor().name))
+                })?;
+        }
+
         // The roster-frozen bus topology: every fallible placement rule is
         // decided here, before the change commits, so a rejected topology
         // leaves the dwelling exactly as it was.
@@ -1651,6 +1672,9 @@ impl Dwelling {
             invariant_reads,
             has_dc_coupled_pv: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
             has_bypass_battery: equipment.iter().any(|eq| eq.bypass_mode()),
+            has_immediate_transfer: equipment
+                .iter()
+                .any(|eq| eq.island_transfer().is_immediate()),
             bus_topology: topology.topology,
             empty_backed_bus_warnings: topology.empty_backed_bus_warnings,
             warned_empty_backed_buses: topology.warned_empty_backed_buses,
@@ -1935,6 +1959,7 @@ impl Dwelling {
         self.roster.catalogue = plan.catalogue;
         self.roster.has_dc_coupled_pv = plan.has_dc_coupled_pv;
         self.roster.has_bypass_battery = plan.has_bypass_battery;
+        self.roster.has_immediate_transfer = plan.has_immediate_transfer;
         self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
         self.roster.bus_topology = plan.bus_topology;
         self.warned_empty_backed_buses = plan.warned_empty_backed_buses;

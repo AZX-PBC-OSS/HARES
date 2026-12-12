@@ -86,6 +86,9 @@ pub struct ElectricalSolver {
     config: ElectricalSolverConfig,
     net_active_w: f64,
     net_reactive_var: f64,
+    switchover_unserved_energy_j: f64,
+    main_switchover_unserved_energy_j: f64,
+    sub_bus_switchover_unserved_energy_j: Vec<(BusId, f64)>,
 }
 
 impl ElectricalSolver {
@@ -99,6 +102,9 @@ impl ElectricalSolver {
             config,
             net_active_w: 0.0,
             net_reactive_var: 0.0,
+            switchover_unserved_energy_j: 0.0,
+            main_switchover_unserved_energy_j: 0.0,
+            sub_bus_switchover_unserved_energy_j: Vec::new(),
         })
     }
 
@@ -120,12 +126,38 @@ impl ElectricalSolver {
         self.net_reactive_var
     }
 
+    /// The most recent step's switchover-unserved energy (J): the active
+    /// energy loads could not consume because an immediate island transfer
+    /// energized their bus for only part of the step, at the bus's ZIP
+    /// scale. Zero on every step but a transfer transition.
+    ///
+    /// Value becomes stale after the next `resolve()` call and is not
+    /// synchronization-safe with concurrent mutation.
+    #[must_use]
+    pub fn switchover_unserved_energy_j(&self) -> f64 {
+        self.switchover_unserved_energy_j
+    }
+
     /// Restores the last solve's nets from a checkpoint: the between-steps
     /// reads (the observation's power fields, the telemetry's totals)
     /// continue the saved run's instead of the rebuild's warm-up's.
     pub fn restore_net(&mut self, net_active_w: f64, net_reactive_var: f64) {
         self.net_active_w = net_active_w;
         self.net_reactive_var = net_reactive_var;
+    }
+
+    /// The switchover-unserved energy one bus contributed to the most
+    /// recent solve (J). The result is retained here because callers read
+    /// telemetry after the step's port accumulators have been cleared.
+    #[must_use]
+    pub fn bus_switchover_unserved_energy_j(&self, bus_id: BusId) -> f64 {
+        if bus_id == BusId::MAIN {
+            return self.main_switchover_unserved_energy_j;
+        }
+        self.sub_bus_switchover_unserved_energy_j
+            .iter()
+            .find_map(|&(id, energy_j)| (id == bus_id).then_some(energy_j))
+            .unwrap_or(0.0)
     }
 
     /// Returns the ZIP load scale factor for the given per-unit voltage.
@@ -204,10 +236,11 @@ impl DomainSolver for ElectricalSolver {
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
-        _dt: Duration,
+        dt: Duration,
         out: &mut DomainUpdate,
     ) -> std::result::Result<(), HaresError> {
         let load_scale = self.effective_load_scale(&env.grid);
+        let dt_s = dt.as_secs_f64();
 
         // The main bus is the single-bus fast path: with no sub-buses the
         // result is bit-identical to the pre-sub-bus solver (one multiply,
@@ -215,16 +248,33 @@ impl DomainSolver for ElectricalSolver {
         let mut p_load_adj = ports.electrical.load_power_w * load_scale;
         let mut p_gen = ports.electrical.generation_power_w;
         let mut p_reactive = ports.electrical.reactive_power_var;
+        self.main_switchover_unserved_energy_j = if ports.electrical.switchover_unserved_w == 0.0 {
+            0.0
+        } else {
+            ports.electrical.switchover_unserved_w * load_scale * dt_s
+        };
+        let mut unserved_j = self.main_switchover_unserved_energy_j;
+        self.sub_bus_switchover_unserved_energy_j.clear();
         if !ports.electrical_sub_buses.is_empty() {
             for sub in &ports.electrical_sub_buses {
                 let acc = &sub.electrical;
-                p_load_adj += acc.load_power_w * self.bus_load_scale(&env.grid, sub.bus_id);
+                let bus_scale = self.bus_load_scale(&env.grid, sub.bus_id);
+                p_load_adj += acc.load_power_w * bus_scale;
                 p_gen += acc.generation_power_w;
                 p_reactive += acc.reactive_power_var;
+                let bus_unserved_j = if acc.switchover_unserved_w == 0.0 {
+                    0.0
+                } else {
+                    acc.switchover_unserved_w * bus_scale * dt_s
+                };
+                self.sub_bus_switchover_unserved_energy_j
+                    .push((sub.bus_id, bus_unserved_j));
+                unserved_j += bus_unserved_j;
             }
         }
         self.net_active_w = p_load_adj + p_gen;
         self.net_reactive_var = p_reactive;
+        self.switchover_unserved_energy_j = unserved_j;
 
         out.domain_id = ELECTRICAL;
         out.zone_temperatures_c.clear();
@@ -848,6 +898,62 @@ mod tests {
             solver.net_active_w()
         );
         assert_eq!(solver.net_reactive_var(), 24.0);
+    }
+
+    #[test]
+    fn switchover_unserved_energy_closes_the_first_law_at_a_non_unity_zip_scale() {
+        // A transfer step reports the raw served load and the raw unserved
+        // sideband; the solver applies the bus's ZIP scale once to each, so
+        // the served and unserved energies sum to `z * D_raw * dt`.
+        let zip = SolverZipCoefficients::new(0.2, 0.2, 0.6).unwrap();
+        let mut solver = ElectricalSolver::new(ElectricalSolverConfig {
+            zip,
+            nominal_voltage_pu: 1.0,
+        })
+        .unwrap();
+        let env = env_with_voltage(0.95);
+        let d_raw_w = 1500.0;
+        let served_raw_w = 1499.5;
+        let unserved_raw_w = d_raw_w - served_raw_w;
+        let mut ports = PortSlots::default();
+        ports
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: served_raw_w,
+                reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: unserved_raw_w,
+            })
+            .unwrap();
+        let dt_s = 60.0;
+        let _ = solver
+            .resolve_new(&ports, &env, Duration::from_secs(60))
+            .unwrap();
+        let scale = solver.zip_load_scale(0.95);
+        let served_j = solver.net_active_w() * dt_s;
+        let unserved_j = solver.switchover_unserved_energy_j();
+        assert!(
+            (served_j + unserved_j - d_raw_w * scale * dt_s).abs() < 1e-9,
+            "served {served_j} J + unserved {unserved_j} J must equal z * D_raw * dt"
+        );
+    }
+
+    #[test]
+    fn switchover_unserved_energy_is_zero_on_an_ordinary_step() {
+        let mut solver = ElectricalSolver::new(ElectricalSolverConfig::default()).unwrap();
+        let env = env_with_voltage(1.0);
+        let mut ports = PortSlots::default();
+        ports
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 1500.0,
+                reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
+            })
+            .unwrap();
+        let _ = solver
+            .resolve_new(&ports, &env, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(solver.switchover_unserved_energy_j(), 0.0);
     }
 
     #[test]

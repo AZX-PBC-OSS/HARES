@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use hares_physics::ground::SourceTemperature;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
 };
 
 use crate::{Equipment, EquipmentConfig};
@@ -700,6 +700,12 @@ impl Equipment for GshpCooler {
         // The inner AirConditioner already pushed the compressor/fan/crankcase
         // reactive and reported it in its CoreOutput; the pump contribution is
         // added on top so the port and CoreOutput stay consistent.
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the ground-loop pump draws for the
+        // energized fraction only. The inner unit books its own share.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(pump_w);
+        let pump_w = availability.served(pump_w);
         let pump_q = self.pump_zip.reactive_var_cached(
             &self.pump_zip_pf_cache,
             pump_w,
@@ -710,7 +716,7 @@ impl Equipment for GshpCooler {
                 active_power_w: (pump_w),
                 reactive_power_var: pump_q,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 
@@ -1135,6 +1141,12 @@ impl Equipment for WshpCooler {
         // Per-component reactive (see `hvac::reactive`): the water-loop pump
         // is a circulation pump motor (pf 0.84), not a cooling compressor.
         // See GshpCooler::step for the full rationale.
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the water-loop pump draws for the
+        // energized fraction only. The inner unit books its own share.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(pump_w);
+        let pump_w = availability.served(pump_w);
         let pump_q = self.pump_zip.reactive_var_cached(
             &self.pump_zip_pf_cache,
             pump_w,
@@ -1145,7 +1157,7 @@ impl Equipment for WshpCooler {
                 active_power_w: (pump_w),
                 reactive_power_var: pump_q,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 

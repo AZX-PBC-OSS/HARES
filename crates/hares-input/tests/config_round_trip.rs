@@ -19,8 +19,8 @@ use hares_equipment::{
     PvConfig, PvIamConfig, PvInverterModelConfig, PvShadingConfig, VentilationConfig,
 };
 use hares_types::{
-    BoundaryPolicy, EnvironmentState, EvDriverMode, FuelType, GridState, ScheduleSourceConfig,
-    SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
+    BoundaryPolicy, EnvironmentState, EvDriverMode, FuelType, GridState, IslandTransfer,
+    ScheduleSourceConfig, SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
 };
 
 fn sample_duct_config() -> DuctConfig {
@@ -524,6 +524,7 @@ fn sample_battery_config() -> BatteryConfig {
         pass_through_limit_w: None,
         bypass_efficiency: None,
         bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     }
 }
 

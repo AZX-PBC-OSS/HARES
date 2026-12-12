@@ -284,6 +284,13 @@ home bus at nominal and serves the loads
 empty/cold/disconnected) charging, standby electronics, the cell heater, and
 vars are all gated.
 
+The declared `island_transfer` controls how the inverter transfers onto the
+island: `StepLag` (the default) keeps the documented one-step formation lag,
+while `Immediate { switchover_ms }` forms the island on the outage's first
+step after the declared delay, energizing the backed buses for
+`1 - switchover_ms / dt` of that step. The delay must be finite, non-negative,
+and complete within one timestep, checked fail-closed at dwelling assembly.
+
 While **islanded** (utility out, bus energized) charging is clamped to the
 visible on-site generation surplus: there is no grid to import from, so an
 explicit `PowerSetpoint` charge command beyond the PV/generator surplus is

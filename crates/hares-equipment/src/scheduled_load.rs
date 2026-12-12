@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use chrono::Datelike;
 use hares_types::{
-    BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
-    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache,
-    telemetry_keys as tk,
+    BoundaryPolicy, BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities,
+    CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
+    TelemetryField, TelemetrySlotCache, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -618,12 +618,22 @@ impl Equipment for ScheduledLoad {
             );
         }
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: serve the energized fraction and book the
+        // remainder as switchover energy (the dead-bus branch above already
+        // handled `f == 0`).
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(electric_power_w);
+        let electric_power_w = availability.served(electric_power_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let gas_consumption_w = availability.served(gas_consumption_w);
+
         if electric_power_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
-                active_power_w: (electric_power_w),
+                active_power_w: electric_power_w,
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
             self.last_non_zero_power_w = electric_power_w;
         } else {

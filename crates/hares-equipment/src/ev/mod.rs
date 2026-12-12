@@ -7,12 +7,12 @@ use chrono::{DateTime, FixedOffset, Timelike};
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
-    BatteryChemistry, ChargingLevel, ChargingPriority, ChargingStrategy, ControlCapabilities,
-    ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance, CoreState, DRLevel,
-    ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, EvConnectionState,
-    EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode, PlugInPolicy,
-    PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetrySlotCache, Warning,
-    demand_response_command,
+    BatteryChemistry, BusAvailability, ChargingLevel, ChargingPriority, ChargingStrategy,
+    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
+    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
+    EvConnectionState, EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode,
+    PlugInPolicy, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetrySlotCache,
+    Warning, demand_response_command,
 };
 
 use crate::battery::ocv::{OcvTable, UNegTable};
@@ -2451,6 +2451,9 @@ impl Equipment for Ev {
             power.heater_draw_w = 0.0;
         }
 
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let mut full_charge_leg_ac_w = power.charge_leg_ac_w;
+
         // Islanded charge clamp: no phantom island import during an outage.
         // While the utility is out and the bus is energized (an island a
         // battery, a generator or this EV's own discharge holds), there is
@@ -2469,11 +2472,32 @@ impl Equipment for Ev {
             && env.grid.bus_energized(self.electrical_bus_id())
         {
             let visible_surplus_w = (-local_net_w).max(0.0);
-            power.charge_leg_ac_w = power.charge_leg_ac_w.min(visible_surplus_w);
+            // The coordinator's local net already carries scaled loads and
+            // prepared PV. Compare the full-step command with the equivalent
+            // full-step surplus, then scale the capped command exactly once.
+            // Keeping the capped full-step value also gives the unserved
+            // split the same demand the port and pack actually serve.
+            let full_surplus_w = visible_surplus_w / availability.fraction();
+            full_charge_leg_ac_w = full_charge_leg_ac_w.min(full_surplus_w);
+            power.charge_leg_ac_w = availability.served(full_charge_leg_ac_w);
         }
 
         match self.connection_state {
             EvConnectionState::HomePluggedIn => {
+                let full_export_ac_w = power.export_ac_w;
+                let full_active_power_w = if power.is_discharge {
+                    full_export_ac_w
+                } else {
+                    full_charge_leg_ac_w + power.heater_draw_w / self.charging_efficiency.max(0.01)
+                };
+                let switchover_unserved_w = availability.unserved(full_active_power_w.max(0.0));
+                if env.grid.bus_energized(self.electrical_bus_id()) {
+                    // The pack, heater, and port all consume or deliver the
+                    // same step-average energy. The charge leg's islanded
+                    // clamp already capped and scaled it; scale the other legs here.
+                    power.heater_draw_w = availability.served(power.heater_draw_w);
+                    power.export_ac_w = availability.served(power.export_ac_w);
+                }
                 self.v2l_active = power.is_discharge;
                 self.v2l_power_w = if power.is_discharge {
                     -power.export_ac_w
@@ -2486,16 +2510,15 @@ impl Equipment for Ev {
                 // the heater (the BMS raise), export when discharging. The
                 // pack-side heater is not an AC-side load, so it adds no
                 // port power of its own.
-                let inverter_leg_w = if power.is_discharge {
-                    power.export_ac_w
+                let full_inverter_leg_w = if power.is_discharge {
+                    full_export_ac_w
                 } else {
-                    power.charge_leg_ac_w
+                    full_charge_leg_ac_w
                 };
-                self.active_power_w = if power.is_discharge {
-                    power.export_ac_w
+                self.active_power_w = if env.grid.bus_energized(self.electrical_bus_id()) {
+                    availability.served(full_active_power_w)
                 } else {
-                    power.charge_leg_ac_w
-                        + (power.heater_draw_w) / self.charging_efficiency.max(0.01)
+                    full_active_power_w
                 };
 
                 self.away_charge_actual_w = 0.0;
@@ -2511,19 +2534,24 @@ impl Equipment for Ev {
                 // standby and cell-heater loads on top). A de-energized bus
                 // produces no vars either — a commanded q-setpoint cannot
                 // be served by a dead EVSE.
-                let q_var =
+                let mut q_var =
                     if power.is_discharge || env.grid.bus_energized(self.electrical_bus_id()) {
-                        self.compute_reactive_var(inverter_leg_w)
+                        self.compute_reactive_var(full_inverter_leg_w)
                     } else {
                         0.0
                     };
+                if env.grid.bus_energized(self.electrical_bus_id()) {
+                    q_var = availability.served(q_var);
+                }
+                // A V2G discharge export is a source, never switchover-
+                // unserved load. A dead bus keeps the legacy source command.
                 self.reactive_power_var = q_var;
 
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: (self.active_power_w),
                     reactive_power_var: q_var,
                     bus_id: self.electrical_bus_id(),
-                    switchover_unserved_w: 0.0,
+                    switchover_unserved_w,
                 })?;
             }
             EvConnectionState::AwayPluggedIn => {

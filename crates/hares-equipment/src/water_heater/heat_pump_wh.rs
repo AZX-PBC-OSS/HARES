@@ -7,12 +7,12 @@ use chrono::Timelike;
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::water_density_kg_m3;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, DutyCycleComponent, ElectricPower, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelType, HaresError,
-    HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
-    ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, demand_response_command, telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, DutyCycleComponent, ElectricPower, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType,
+    FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField,
+    TelemetrySlotCache, ThermalCategory, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1090,6 +1090,14 @@ impl Equipment for HeatPumpWH {
         } else {
             0.0
         };
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the compressor, backup element, fan, and
+        // the heat they deliver to the tank run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let mut switchover_unserved_w =
+            availability.unserved(compressor_power_w) + availability.unserved(backup_power_w);
+        let compressor_power_w = availability.served(compressor_power_w);
+        let backup_power_w = availability.served(backup_power_w);
 
         // OCHRE WaterHeater.py:660-664: delivered heat from HP and ER.
         // HP delivers capacity_actual_w * duty to tank; electrical draw is compressor_power_w.
@@ -1175,6 +1183,8 @@ impl Equipment for HeatPumpWH {
         // response, the scaled sum over it.
         let nominal_component_w = compressor_nominal_w + backup_nominal_w + fan_parasitic_w;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
+        switchover_unserved_w += availability.unserved(fan_parasitic_w * motor_multiplier);
+        let fan_parasitic_w = availability.served(fan_parasitic_w);
         let electric_power_w =
             compressor_power_w + backup_power_w + fan_parasitic_w * motor_multiplier;
         // Q from the already-computed (voltage-scaled) real power.
@@ -1189,7 +1199,7 @@ impl Equipment for HeatPumpWH {
                 active_power_w: electric_power_w,
                 reactive_power_var,
                 bus_id: self.electrical_bus_id(),
-                switchover_unserved_w: 0.0,
+                switchover_unserved_w,
             })?;
         }
 

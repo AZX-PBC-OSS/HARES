@@ -138,6 +138,10 @@ macro_rules! delegate_equipment {
                 self.$inner.bypass_mode()
             }
 
+            fn island_transfer(&self) -> hares_types::IslandTransfer {
+                self.$inner.island_transfer()
+            }
+
             fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
                 self.$inner.resolved_zip()
             }

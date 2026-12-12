@@ -4,7 +4,7 @@ use chrono::{FixedOffset, TimeZone};
 use hares_equipment::{BatteryConfig, ConfigPayload, Equipment, EquipmentConfig, battery::Battery};
 use hares_types::{
     BmsMode, BusId, ControlSignal, EnvironmentState, GridExportRule, GridState, HaresError,
-    PortContribution, PortSlots, WeatherState, ZoneId, ZoneState,
+    IslandTransfer, PortContribution, PortSlots, WeatherState, ZoneId, ZoneState,
 };
 
 // ---------------------------------------------------------------------------
@@ -115,6 +115,7 @@ fn base_battery_config() -> BatteryConfig {
         pass_through_limit_w: None,
         bypass_efficiency: None,
         bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     }
 }
 

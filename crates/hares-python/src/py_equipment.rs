@@ -7,7 +7,8 @@ use hares_equipment::ndinterp::RegularGridInterpolator;
 use hares_equipment::{OcvTable, UNegTable};
 use hares_types::{
     CoreOutput as RustCoreOutput, ElectricPower, EquipmentDescriptor as RustEquipmentDescriptor,
-    FuelType, OperatingMode, Telemetry as RustTelemetry, TelemetryField as RustTelemetryField,
+    FuelType, IslandTransfer, OperatingMode, Telemetry as RustTelemetry,
+    TelemetryField as RustTelemetryField,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -333,6 +334,7 @@ impl PyBattery {
             pass_through_limit_w: None,
             bypass_efficiency: None,
             bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         }
     }
 
