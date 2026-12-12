@@ -424,6 +424,106 @@ fn io_injection_to_event_load_step_uses_wrap_semantics() {
     assert!(ports.electrical.load_power_w > 0.0);
 }
 
+/// The per-step power a compact `[start_step, end_step, power_w, ...]`
+/// triple list replays: each interval's steps carry its averaged power.
+fn power_from_triples(triples: &[f64], schedule_len: usize) -> Vec<f64> {
+    let mut power = vec![0.0; schedule_len];
+    for triple in triples.as_chunks::<3>().0 {
+        let start = triple[0] as usize;
+        let end = triple[1] as usize;
+        for slot in &mut power[start..end] {
+            *slot = triple[2];
+        }
+    }
+    power
+}
+
+/// The resolver emits the compact event triples in place of the expanded
+/// `event_power_w_series`, and the event load's replay consumes them to the
+/// interval power at every row. This is the producer-to-consumer wiring for
+/// the compact shape.
+#[test]
+fn io_injection_compact_event_triples_drive_the_event_replay() {
+    let fractions = [0.0, 1.0, 0.5, 0.0, 2.0, 2.0, 0.0];
+    let mut schedule = make_schedule(&[("dishwasher", &fractions)]);
+    let mut specs = vec![make_spec("Dishwasher", 400.0)];
+    inject_schedule_into_specs(
+        &mut specs,
+        &mut schedule,
+        None,
+        &DefaultsStore::empty(),
+        &mut Vec::new(),
+    )
+    .expect("inject_schedule_into_specs should succeed");
+
+    let spec = &specs[0];
+    assert!(
+        spec.parameters.contains_key("event_power_events"),
+        "the resolver must emit the compact event triples"
+    );
+    assert!(
+        !spec.parameters.contains_key("event_power_w_series"),
+        "the compact extraction replaces the expanded event_power_w_series"
+    );
+
+    // The peak the resolver derives: annual energy over the year's seconds,
+    // divided by the column mean fraction.
+    let annual_j = spec
+        .parameters
+        .get("annual_electric_j")
+        .and_then(Value::as_f64)
+        .expect("annual_electric_j");
+    let mean_fraction = fractions.iter().sum::<f64>() / fractions.len() as f64;
+    let max_w = (annual_j / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction;
+    let triples: Vec<f64> = spec
+        .parameters
+        .get("event_power_events")
+        .and_then(Value::as_array)
+        .expect("event_power_events must be an array")
+        .iter()
+        .map(|value| value.as_f64().expect("event power is numeric"))
+        .collect();
+    assert_eq!(
+        triples,
+        vec![1.0, 3.0, (max_w + 0.5 * max_w) / 2.0, 4.0, 6.0, 2.0 * max_w],
+        "the compact triples carry the runs' step bounds and averaged powers"
+    );
+    assert_eq!(
+        spec.parameters
+            .get("event_schedule_len")
+            .and_then(Value::as_f64),
+        Some(fractions.len() as f64),
+        "the compact schedule length is the source rows at one step per row"
+    );
+
+    let config = equipment_config_from_spec_with_extras(
+        spec,
+        &[
+            ("active_power_w", 1500.0.into()),
+            ("active_duration_s", 60.0.into()),
+        ],
+        &[],
+    )
+    .with_rng_stream(RngStream::event_load(dwelling_seed(0, 0), &spec.name));
+
+    let mut eq = WetAppliance::new(config.clone(), "Dishwasher");
+    let mut env = base_env(payload_for_row(&schedule, 0));
+    eq.init(&config, &env).expect("event load init should pass");
+
+    let expected = power_from_triples(&triples, fractions.len());
+    for (row, expected_w) in expected.iter().enumerate() {
+        env.schedule_row = Some(row);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(3600), &mut ports)
+            .expect("event load step should pass");
+        assert!(
+            (ports.electrical.load_power_w - expected_w).abs() < 1e-6,
+            "row {row}: the compact replay must publish {expected_w} W, got {} W",
+            ports.electrical.load_power_w
+        );
+    }
+}
+
 #[test]
 fn missing_column_index_errors_at_init_not_step() {
     let mut schedule = make_schedule(&[("lighting_interior", &[0.5, 0.5])]);

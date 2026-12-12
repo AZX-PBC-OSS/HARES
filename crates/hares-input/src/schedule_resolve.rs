@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
+use hares_equipment::event_load::extract_event_power_triples;
 use hares_equipment::{
     ConfigPayload, ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig,
     HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
@@ -2662,6 +2663,8 @@ fn inject_event_schedule(
         k == "event_window_schedule_col"
             || k == "event_window_source"
             || k == "event_power_w_series"
+            || k == "event_power_events"
+            || k == "event_schedule_len"
     }) {
         return Ok(());
     }
@@ -2681,6 +2684,15 @@ fn inject_event_schedule(
         // sequence the materialised rows carried, bitwise.
         debug_assert!(upsample_factor >= 1, "the rows' expansion is at least 1");
         let factor = upsample_factor as usize;
+        let expanded_len = fraction_series.len().checked_mul(factor).ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "equipment '{}' has a {}-row '{}' event schedule at {factor} steps per \
+                 row, whose expanded step count overflows",
+                spec.name,
+                fraction_series.len(),
+                mapping.csv_column
+            ))
+        })?;
 
         // Always inject the column index for the stochastic path.
         spec.parameters.insert(
@@ -2688,21 +2700,27 @@ fn inject_event_schedule(
             Value::from(col_idx as u64),
         );
 
-        // Compute the W time series from fractions × max_w for deterministic event extraction.
+        // Compute the column's mean fraction for the peak power: the same
+        // repeated-in-order sum the materialised rows carried, bitwise.
         let mean_fraction: f64 = fraction_series
             .iter()
             .flat_map(|f| std::iter::repeat_n(*f, factor))
             .sum::<f64>()
-            / (fraction_series.len() * factor) as f64;
+            / expanded_len as f64;
         if let Some(max_w) = determine_max_w(spec, mean_fraction) {
-            // The series values are fractions x the W maximum: W (SI).
-            let w_series: Vec<Value> = fraction_series
-                .iter()
-                .flat_map(|f| std::iter::repeat_n(f * max_w, factor))
-                .map(Value::from)
-                .collect();
-            spec.parameters
-                .insert("event_power_w_series".to_string(), Value::Array(w_series));
+            // The compact triples carry the event extraction directly: the
+            // step resolution `factor` never materializes as a per-step
+            // series. The values are fractions x the W maximum: W (SI).
+            let triples = extract_event_power_triples(fraction_series, max_w, factor)
+                .expect("the expanded step count was checked not to overflow above");
+            spec.parameters.insert(
+                "event_power_events".to_string(),
+                Value::Array(triples.into_iter().map(Value::from).collect()),
+            );
+            spec.parameters.insert(
+                "event_schedule_len".to_string(),
+                Value::from(expanded_len as u64),
+            );
         }
         Ok(())
     } else if schedule_len > 0 {
@@ -6670,23 +6688,38 @@ mod tests {
         assert_eq!(schedule_col, 0);
 
         assert!(
-            specs[0].parameters.contains_key("event_power_w_series"),
-            "non-zero annual energy should produce event_power_w_series"
+            specs[0].parameters.contains_key("event_power_events"),
+            "non-zero annual energy should produce event_power_events"
         );
-        let w_series: Vec<f64> = specs[0]
+        assert!(
+            !specs[0].parameters.contains_key("event_power_w_series"),
+            "the compact extraction replaces the expanded event_power_w_series"
+        );
+        let triples: Vec<f64> = specs[0]
             .parameters
-            .get("event_power_w_series")
+            .get("event_power_events")
             .and_then(Value::as_array)
-            .expect("event_power_w_series must be an array")
+            .expect("event_power_events must be an array")
             .iter()
             .map(|value| value.as_f64().expect("event power is numeric"))
             .collect();
         let mean_fraction = (0.0 + 1.0 + 0.5 + 0.0) / 4.0;
         let max_w = (100.0 * 3.6e6 / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction;
+        // The one positive run is source rows 1..3: steps [1, 3) at power
+        // (max_w + 0.5 * max_w) / 2.
         assert_eq!(
-            w_series,
-            vec![0.0, max_w, 0.5 * max_w, 0.0],
-            "each event fraction scales the peak derived from annual energy and the column mean"
+            triples,
+            vec![1.0, 3.0, (max_w + 0.5 * max_w) / 2.0],
+            "the compact triples carry the run's step bounds and averaged power"
+        );
+        let schedule_len = specs[0]
+            .parameters
+            .get("event_schedule_len")
+            .and_then(Value::as_f64)
+            .expect("event_schedule_len must be set");
+        assert_eq!(
+            schedule_len, 4.0,
+            "the compact schedule length is the source rows times the expansion"
         );
 
         let sensible = specs[0]
@@ -6720,6 +6753,34 @@ mod tests {
             (radiant - 0.6).abs() < 1e-12,
             "a declared microwave takes OS-HPXML's plug-load radiant split"
         );
+    }
+
+    #[test]
+    fn event_schedule_injection_skips_a_spec_that_already_carries_compact_keys() {
+        for (key, value) in [
+            ("event_power_events", Value::from(vec![1.0, 2.0, 5.0])),
+            ("event_schedule_len", Value::from(4.0)),
+        ] {
+            let mut schedule = make_beopt_schedule_with_microwave_column(&[0.0, 1.0, 0.5, 0.0]);
+            let mut spec = make_spec("Microwave", 100.0);
+            spec.parameters.insert(key.to_string(), value);
+            let original = spec.parameters.clone();
+            let mut specs = vec![spec];
+
+            inject_schedule_into_specs(
+                &mut specs,
+                &mut schedule,
+                None,
+                &DefaultsStore::empty(),
+                &mut Vec::new(),
+            )
+            .expect("inject_schedule_into_specs should succeed");
+
+            assert_eq!(
+                specs[0].parameters, original,
+                "{key}: the spec's own compact key must be preserved without injection"
+            );
+        }
     }
 
     /// The acceptance rule, OS-HPXML half: a `microwave` column on an
