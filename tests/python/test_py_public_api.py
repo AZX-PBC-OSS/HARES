@@ -74,7 +74,25 @@ class TestTypedHandles:
         assert_type(b.name, str)
         assert_type(b.capacity_j, float)
         assert_type(b.max_charge_w, float | None)
+        assert_type(b.electrical_bus_id, int | None)
+        assert_type(b.backed_buses, list[int] | None)
+        assert_type(b.bypass_mode, bool)
+        assert_type(b.pass_through_limit_w, float | None)
+        assert_type(b.bypass_efficiency, float | None)
+        assert_type(b.bypass_charge_limit_w, float | None)
+        assert_type(b.island_transfer, hares.IslandTransfer)
         assert b.name == "b" and b.capacity_j == 18000000
+        assert b.island_transfer == hares.IslandTransfer.step_lag()
+
+    def test_island_transfer_handle(self) -> None:
+        lag = hares.IslandTransfer.step_lag()
+        imm = hares.IslandTransfer.immediate(20.0)
+        assert_type(lag, hares.IslandTransfer)
+        assert_type(imm, hares.IslandTransfer)
+        assert_type(lag.switchover_ms, float | None)
+        assert_type(imm.is_immediate, bool)
+        assert lag.switchover_ms is None and lag.is_immediate is False
+        assert imm.switchover_ms == 20.0 and imm.is_immediate is True
 
     def test_control_signal_handle(self) -> None:
         sig = hares.ControlSignal.power_setpoint(active_power_w=3000.0)
