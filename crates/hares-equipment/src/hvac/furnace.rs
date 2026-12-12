@@ -382,7 +382,8 @@ impl Equipment for ElectricFurnace {
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
         let total_sensible_w = gross_capacity_w + fan_heat_w;
-        let thermal_output_w = total_sensible_w * self.hvac.config.duct_dse.clamp(0.0, 1.0);
+        let dse = self.hvac.effective_duct_dse();
+        let thermal_output_w = total_sensible_w * dse;
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if electric_w > 0.0 {
@@ -405,7 +406,7 @@ impl Equipment for ElectricFurnace {
         }
 
         // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
-        let duct_loss_w = gross_capacity_w * (1.0 - self.hvac.config.duct_dse.clamp(0.0, 1.0));
+        let duct_loss_w = gross_capacity_w * (1.0 - dse);
         // OCHRE HVAC.py:575: main_power = total_input - fan.
         // Electric furnace: main = heating elements = electric_w - fan_w.
         let main_power_w = (electric_w - fan_w).max(0.0);
@@ -958,7 +959,8 @@ impl Equipment for GasFurnace {
         let fan_heat_w = fan_w;
         let total_sensible_w = gross_capacity_w + fan_heat_w;
         // Telemetry reports delivered capacity (post-DSE) for the conditioned zone.
-        let thermal_output_w = total_sensible_w * self.hvac.config.duct_dse.clamp(0.0, 1.0);
+        let dse = self.hvac.effective_duct_dse();
+        let thermal_output_w = total_sensible_w * dse;
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if fuel_input_w > 0.0 {
@@ -987,7 +989,7 @@ impl Equipment for GasFurnace {
         }
 
         // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
-        let duct_loss_w = gross_capacity_w * (1.0 - self.hvac.config.duct_dse.clamp(0.0, 1.0));
+        let duct_loss_w = gross_capacity_w * (1.0 - dse);
         // OCHRE HVAC.py:575: main_power = total_input_w - fan_w.
         // Gas furnace: main = gas input converted to kW. Fan is separate (electric).
         // OCHRE uses gas_therms_per_hour / kwh_to_therms; HARES uses fuel_input_w / 1000.

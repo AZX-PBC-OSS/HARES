@@ -11,31 +11,40 @@ use tracing::warn;
 use super::hvac_core::HvacEquipment;
 
 impl HvacEquipment {
+    /// Effective duct distribution system efficiency (DSE) in `[0.0, 1.0]`.
+    ///
+    /// When `duct_zone_id` equals the served zone, duct losses stay inside the
+    /// conditioned space and loop back to the served zone, so effective DSE is
+    /// `1.0`. Otherwise returns `duct_dse.clamp(0.0, 1.0)`.
+    #[must_use]
+    pub fn effective_duct_dse(&self) -> f64 {
+        match (self.config.zone_id, self.config.duct_zone_id) {
+            (Some(served), Some(duct)) if served == duct => 1.0,
+            _ => self.config.duct_dse.clamp(0.0, 1.0),
+        }
+    }
+
     /// Compute `zone_heat_fractions` from `duct_dse` and `duct_zone_id`.
     ///
     /// Fractions are absolute multipliers on gross capacity:
-    ///   - conditioned zone: `duct_dse * (1 - basement_frac)`
-    ///   - basement zone (if any): `duct_dse * basement_frac`
-    ///   - duct zone (if any and different from conditioned): `1.0 - duct_dse`
+    ///   - conditioned zone: `effective_dse * (1 - basement_frac)`
+    ///   - basement zone (if any): `effective_dse * basement_frac`
+    ///   - duct zone (if any and different from conditioned): `1.0 - effective_dse`
     ///
     /// OCHRE HVAC.py lines 188-197.
     pub fn update_zone_heat_fractions(&mut self) -> crate::Result<()> {
         let served_zone = self.config.served_zone()?;
         // When ducts are located within the conditioned space, losses loop back to
-        // the same zone -- effectively DSE = 1.0. Route full gross capacity there.
-        let effective_dse = if self.config.duct_zone_id.is_some_and(|dz| dz == served_zone) {
-            if self.config.duct_dse < 1.0 {
-                warn!(
-                    duct_dse = self.config.duct_dse,
-                    zone_id = %served_zone,
-                    "duct_zone == conditioned_zone with DSE < 1.0; \
-                     treating as DSE=1.0 (losses stay in conditioned space)"
-                );
-            }
-            1.0
-        } else {
-            self.config.duct_dse.clamp(0.0, 1.0)
-        };
+        // the same zone (effectively DSE = 1.0). Route full gross capacity there.
+        if self.config.duct_zone_id == Some(served_zone) && self.config.duct_dse < 1.0 {
+            warn!(
+                duct_dse = self.config.duct_dse,
+                zone_id = %served_zone,
+                "duct_zone == conditioned_zone with DSE < 1.0; \
+                 treating as DSE=1.0 (losses stay in conditioned space)"
+            );
+        }
+        let effective_dse = self.effective_duct_dse();
         let basement_frac = self.config.basement_heat_frac.clamp(0.0, 1.0);
 
         let conditioned_frac = effective_dse * (1.0 - basement_frac);
@@ -121,7 +130,7 @@ impl HvacEquipment {
             if self.config.duct_zone_id.is_some_and(|dz| dz == zone)
                 && Some(zone) != self.config.zone_id
             {
-                let duct_fraction = 1.0 - self.config.duct_dse.clamp(0.0, 1.0);
+                let duct_fraction = 1.0 - self.effective_duct_dse();
                 let delivered_fraction = fraction - duct_fraction;
                 if delivered_fraction > 0.0 {
                     accumulate(zone, delivered_fraction, category)?;
@@ -134,9 +143,9 @@ impl HvacEquipment {
         Ok(())
     }
 
-    /// Apply duct distribution system efficiency (DSE) to a capacity value.
+    /// Apply effective duct distribution system efficiency (DSE) to a capacity value.
     pub fn apply_duct_dse(&self, capacity_w: f64) -> f64 {
-        capacity_w * self.config.duct_dse.clamp(0.0, 1.0)
+        capacity_w * self.effective_duct_dse()
     }
 
     /// Rebuild thermal port declarations to include all zones referenced by
@@ -299,6 +308,32 @@ mod tests {
             (frac - 1.0).abs() < 1e-9,
             "conditioned fraction must be 1.0 when ducts are within the conditioned space, got {frac}"
         );
+    }
+
+    /// `effective_duct_dse` and `apply_duct_dse` return unity when ducts sit in
+    /// the served zone and otherwise return `duct_dse.clamp(0.0, 1.0)`.
+    #[test]
+    fn effective_duct_dse_returns_one_for_same_zone_and_clamps_otherwise() {
+        let mut hvac = make_hvac();
+        hvac.config.duct_dse = 0.80;
+
+        hvac.config.duct_zone_id = None;
+        assert!((hvac.effective_duct_dse() - 0.80).abs() < 1e-12);
+        assert!((hvac.apply_duct_dse(10_000.0) - 8_000.0).abs() < 1e-9);
+
+        hvac.config.duct_zone_id = Some(ZoneId(3));
+        assert!((hvac.effective_duct_dse() - 0.80).abs() < 1e-12);
+        assert!((hvac.apply_duct_dse(10_000.0) - 8_000.0).abs() < 1e-9);
+
+        hvac.config.duct_zone_id = Some(ZoneId(1));
+        assert!((hvac.effective_duct_dse() - 1.0).abs() < 1e-12);
+        assert!((hvac.apply_duct_dse(10_000.0) - 10_000.0).abs() < 1e-9);
+
+        hvac.config.duct_zone_id = None;
+        hvac.config.duct_dse = 1.25;
+        assert!((hvac.effective_duct_dse() - 1.0).abs() < 1e-12);
+        hvac.config.duct_dse = -0.10;
+        assert!(hvac.effective_duct_dse().abs() < 1e-12);
     }
 
     /// write_zone_thermal_contributions with a positive sensible gain (heating).

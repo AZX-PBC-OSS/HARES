@@ -1417,6 +1417,14 @@ fn ductless_and_conditioned_duct_systems_deposit_no_duct_loss() {
     ] {
         let run = observe_duct_zone_run(bldg, weather, offset, month, 15, 24, None);
         assert!(
+            run.served_heating_w.iter().any(|w| *w > 1.0)
+                || run.served_cooling_w.iter().any(|w| *w < -1.0),
+            "{label}: HVAC must operate during the run so the zero-duct-loss assertion is not \
+             vacuous; heating={:?}, cooling={:?}",
+            run.served_heating_w,
+            run.served_cooling_w
+        );
+        assert!(
             run.duct_loss_w.iter().all(|w| *w == 0.0),
             "{label}: no unconditioned duct zone may receive DuctLoss, got {:?}",
             run.duct_loss_w
@@ -1424,6 +1432,193 @@ fn ductless_and_conditioned_duct_systems_deposit_no_duct_loss() {
         assert_eq!(
             run.envelope_duct_loss_kwh, 0.0,
             "{label}: the duct-loss metric must stay zero"
+        );
+    }
+}
+
+/// Active ducted HVAC units configured with `duct_zone_id == Some(served_zone)`
+/// and nominal DSE < 1.0 keep their duct losses inside the conditioned space
+/// (effective DSE = 1.0). Every ducted step implementation must route and meter
+/// full gross capacity so `Dwelling::step` passes per-equipment thermal
+/// consistency without `InvalidState` and reports zero external duct loss.
+#[test]
+fn same_zone_duct_configuration_delivers_full_gross_and_passes_step_validation() {
+    let run_with_override = |hpxml: PathBuf,
+                             schedule: Option<PathBuf>,
+                             weather: PathBuf,
+                             offset_hours: i32,
+                             month: u32,
+                             equipment_name: &str,
+                             overrides: serde_json::Value| {
+        let mut config = bldg0000007_config();
+        config.hpxml = InputSource::Path(hpxml);
+        config.schedule = schedule.map(InputSource::Path);
+        config.weather = WeatherInput::Path(weather);
+        config.settings.sim_config.start_time = FixedOffset::west_opt(offset_hours * 3600)
+            .expect("valid UTC offset")
+            .with_ymd_and_hms(2018, month, 15, 0, 0, 0)
+            .unwrap();
+        config.settings.sim_config.duration = Duration::hours(12);
+        config.settings.sim_config.time_res = Duration::minutes(60);
+        config.settings.overrides = Some(overrides);
+
+        let mut dwelling = Dwelling::from_config(config)
+            .unwrap_or_else(|err| panic!("{equipment_name}: dwelling builds: {err}"));
+        let mut served_w = Vec::with_capacity(12);
+        let mut meter_w = Vec::with_capacity(12);
+        let mut solver_duct_loss_w = Vec::with_capacity(12);
+        let mut equip_duct_loss_w = Vec::with_capacity(12);
+        for step in 0..12 {
+            dwelling.step().unwrap_or_else(|err| {
+                panic!("{equipment_name}: step {step} must pass validation: {err}")
+            });
+            let gains = dwelling.thermal_solver().component_gains();
+            let unit = dwelling
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == equipment_name)
+                .unwrap_or_else(|| panic!("{equipment_name}: present in dwelling"));
+            let is_cooling = unit.descriptor().end_use == EndUse::HVAC_COOLING;
+            served_w.push(if is_cooling {
+                gains.hvac_cooling_w
+            } else {
+                gains.hvac_heating_w
+            });
+            meter_w.push(
+                unit.core_output()
+                    .flows
+                    .thermal_output_w
+                    .unwrap_or_else(|| panic!("{equipment_name}: reports thermal_output_w")),
+            );
+            solver_duct_loss_w.push(gains.duct_loss_w);
+            equip_duct_loss_w.push(
+                unit.telemetry()
+                    .get(hares_types::telemetry_keys::DUCT_LOSS_W)
+                    .unwrap_or_else(|| panic!("{equipment_name}: reports DUCT_LOSS_W telemetry")),
+            );
+        }
+        (served_w, meter_w, solver_duct_loss_w, equip_duct_loss_w)
+    };
+
+    let bldg22 = project_root().join("tests/fixtures/resstock/2025.1/bldg0000022");
+    let bldg22_weather =
+        project_root().join("tests/fixtures/resstock/2025.1/weather/G2600350_2018.csv");
+    let bldg_ashp = project_root().join("tests/fixtures/resstock/2025.1/bldg0442669");
+    let bldg_ashp_weather =
+        project_root().join("tests/fixtures/resstock/2025.1/weather/G4100510_2018.csv");
+    let elec_furnace_dir = tempfile::tempdir().expect("temp dir");
+    let elec_furnace_hpxml = elec_furnace_dir.path().join("elec_furnace.xml");
+    let elec_furnace_xml = std::fs::read_to_string(
+        project_root()
+            .join("vendors/OCHRE/test/OS-HPXML Sample Files/base-hvac-furnace-elec-only.xml"),
+    )
+    .expect("sample HPXML readable")
+    .replace(
+        "<StateCode>CO</StateCode>",
+        "<StateCode>CO</StateCode><Latitude>39.7</Latitude><Longitude>-105.0</Longitude>",
+    );
+    std::fs::write(&elec_furnace_hpxml, elec_furnace_xml).expect("write temp HPXML");
+    let denver_weather = project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw");
+
+    let cases = [
+        (
+            "Gas Furnace",
+            bldg22.join("home.xml"),
+            Some(bldg22.join("in.schedules.csv")),
+            bldg22_weather.clone(),
+            -5,
+            1_u32,
+            "ducts",
+            "dse_heat",
+            false,
+        ),
+        (
+            "Air Conditioner",
+            bldg22.join("home.xml"),
+            Some(bldg22.join("in.schedules.csv")),
+            bldg22_weather,
+            -5,
+            7_u32,
+            "duct",
+            "dse_cool",
+            true,
+        ),
+        (
+            "ASHP Heater",
+            bldg_ashp.join("home.xml"),
+            Some(bldg_ashp.join("in.schedules.csv")),
+            bldg_ashp_weather,
+            -8,
+            1_u32,
+            "duct",
+            "dse_heat",
+            false,
+        ),
+        (
+            "Electric Furnace",
+            elec_furnace_hpxml,
+            None,
+            denver_weather,
+            -7,
+            1_u32,
+            "ducts",
+            "dse_heat",
+            false,
+        ),
+    ];
+
+    for (name, hpxml, schedule, weather, offset, month, container, dse_key, is_cooling) in cases {
+        let same_zone_override = serde_json::json!({
+            name: { container: { dse_key: 0.8, "duct_zone_id": 1 } }
+        });
+        let unity_dse_override = serde_json::json!({
+            name: { container: { dse_key: 1.0, "duct_zone_id": serde_json::Value::Null } }
+        });
+
+        let (served, meter, solver_duct, equip_duct) = run_with_override(
+            hpxml.clone(),
+            schedule.clone(),
+            weather.clone(),
+            offset,
+            month,
+            name,
+            same_zone_override,
+        );
+        let (baseline_served, baseline_meter, _, _) = run_with_override(
+            hpxml,
+            schedule,
+            weather,
+            offset,
+            month,
+            name,
+            unity_dse_override,
+        );
+
+        let active_steps = served
+            .iter()
+            .filter(|w| if is_cooling { **w < -1.0 } else { **w > 1.0 })
+            .count();
+        assert!(
+            active_steps > 0,
+            "{name}: unit must operate during the run; served={served:?}"
+        );
+        assert_eq!(
+            served, baseline_served,
+            "{name}: same-zone ducts with nominal DSE 0.8 must deposit full gross capacity \
+             identical to DSE 1.0"
+        );
+        assert_eq!(
+            meter, baseline_meter,
+            "{name}: same-zone ducts with nominal DSE 0.8 must meter full gross thermal_output_w \
+             identical to DSE 1.0"
+        );
+        assert!(
+            solver_duct.iter().all(|w| *w == 0.0),
+            "{name}: solver must record zero unconditioned DuctLoss, got {solver_duct:?}"
+        );
+        assert!(
+            equip_duct.iter().all(|w| *w == 0.0),
+            "{name}: equipment telemetry must record zero DUCT_LOSS_W, got {equip_duct:?}"
         );
     }
 }

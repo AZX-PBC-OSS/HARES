@@ -1659,7 +1659,7 @@ impl HeatPumpHeaterCore {
         self.defrost_time_fraction = step.defrost_time_fraction;
 
         // Telemetry reports delivered (post-DSE) thermal output for the conditioned zone.
-        let dse = self.hvac.config.duct_dse.clamp(0.0, 1.0);
+        let dse = self.hvac.effective_duct_dse();
         let delivered_thermal_w = step.thermal_output_w * dse;
         // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
         // Use hp_capacity_w + er_capacity_w (pure gross thermal capacity) without
