@@ -19,13 +19,13 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   C439 inversion of those ratings (with the fan power split evenly between
   the airstreams and the latent axis paired with the after-fan outlet
   station), replacing the legacy `TRE - SRE` subtraction that modelled zero
-  latent recovery for every ERV. The adjusted rating elements
+  latent recovery whenever `TRE <= SRE`. The adjusted rating elements
   `AdjustedSensibleRecoveryEfficiency` and `AdjustedTotalRecoveryEfficiency`
   are parsed, and the recovery ratings are validated fail-closed against
   the OpenStudio-HPXML per-metric rules: an HRV declares exactly one
   sensible rating and no total rating, an ERV exactly one of each, and a
-  fan without a heat-recovery core declares none. An omitted `<FanPower>`
-  defaults to the ANSI/RESNET 301 `1.0 W/CFM`. The
+  fan without a heat-recovery core declares none. On an HRV, ERV, or balanced
+  fan, an omitted `<FanPower>` defaults to the ANSI/RESNET 301 `1.0 W/CFM`. The
   `<FanType>balanced</FanType>` mapping now resolves to a dedicated
   balanced ventilation type with zero recovery, no bypass and no defrost
   instead of silently inheriting the HRV default's 70% recovery. Central fan

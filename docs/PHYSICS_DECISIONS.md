@@ -3014,9 +3014,9 @@ An HPXML whole-building `VentilationFan` declaring recovery ratings
 effectiveness from
 `hares_physics::ventilation::derive_hrv_erv_effectiveness`, not from the
 rated numbers read verbatim and not from the legacy
-`(TRE - SRE).max(0.0)` subtraction (identically zero for every real ERV,
-since a total enthalpy effectiveness is always below a sensible one when the
-airstreams differ in both temperature and humidity).
+`(TRE - SRE).max(0.0)` subtraction, which collapsed latent recovery to zero
+whenever `TRE <= SRE`, including the certified ERV rating rows used to
+validate this derivation.
 
 The rated metrics are apparent efficiencies measured with the fan's own
 power in the airstream, so the inversion (HVI Publication 920 / CAN-CSA

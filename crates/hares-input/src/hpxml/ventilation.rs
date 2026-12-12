@@ -327,10 +327,11 @@ fn resolve_recovery_effectiveness(
 
 /// Read a present recovery rating, rejecting malformed or non-finite text
 /// with an `InvalidField` naming the element and raw value, so an unusable
-/// rating never reads as absent. The underlying parse failure is carried in
+/// rating never reads as absent. Repeated elements also fail rather than
+/// silently selecting the first. The underlying parse failure is carried in
 /// the reason.
 fn read_rating(fan: &XmlNode, element: &'static HpxmlElement) -> Result<Option<f64>, HpxmlError> {
-    child_f64(fan, element).map_err(|err| HpxmlError::InvalidField {
+    let rating = child_f64(fan, element).map_err(|err| HpxmlError::InvalidField {
         path: element.name,
         system_kind: SYSTEM_KIND,
         system_id: element_id(fan).unwrap_or_else(|| "unknown".to_string()),
@@ -339,7 +340,21 @@ fn read_rating(fan: &XmlNode, element: &'static HpxmlElement) -> Result<Option<f
             .map(|child| child.text.trim().to_string())
             .unwrap_or_default(),
         reason: format!("a recovery efficiency must be a finite number: {err}").into(),
-    })
+    })?;
+    let occurrences = fan.children_named(element).count();
+    if occurrences > 1 {
+        return Err(HpxmlError::InvalidField {
+            path: element.name,
+            system_kind: SYSTEM_KIND,
+            system_id: element_id(fan).unwrap_or_else(|| "unknown".to_string()),
+            value_received: rating.map_or_else(String::new, |value| value.to_string()),
+            reason: format!(
+                "a recovery efficiency element must appear at most once; found {occurrences}"
+            )
+            .into(),
+        });
+    }
+    Ok(rating)
 }
 
 /// Reject a present recovery rating outside `(0.0, 1.0]`.
@@ -426,9 +441,8 @@ fn select_total(
     }
 }
 
-/// Emit structured warnings for a derived rating pair that is physically
-/// inconsistent: a latent effectiveness clamped up from a negative value, or
-/// a total rating below half its sensible rating.
+/// Emit structured warnings for a latent effectiveness clamped up from a
+/// negative value or an unusually low total-to-sensible rating ratio.
 fn emit_anomaly_warnings(
     derived: &DerivedRecoveryEffectiveness,
     sensible_value: f64,
@@ -463,8 +477,7 @@ fn emit_anomaly_warnings(
             "hpxml",
             format!(
                 "Ventilation fan '{system_id}' total recovery efficiency {total_value} is below \
-                 half its sensible recovery efficiency {sensible_value}; the rating pair is \
-                 physically inconsistent"
+                 half its sensible recovery efficiency {sensible_value}; verify the rating pair"
             ),
         ));
     }
@@ -691,6 +704,34 @@ mod tests {
             matches!(err, HpxmlError::InvalidField { path, .. } if path == "AdjustedSensibleRecoveryEfficiency"),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn repeated_recovery_rating_elements_are_rejected() {
+        for (fan_type, ratings, expected_path) in [
+            (
+                "heat recovery ventilator",
+                "<SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <SensibleRecoveryEfficiency>0.75</SensibleRecoveryEfficiency>",
+                "SensibleRecoveryEfficiency",
+            ),
+            (
+                "energy recovery ventilator",
+                "<SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.48</TotalRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.50</TotalRecoveryEfficiency>",
+                "TotalRecoveryEfficiency",
+            ),
+        ] {
+            let err = resolve_err(&format!(
+                "<FanType>{fan_type}</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>{ratings}"
+            ));
+            assert!(
+                matches!(err, HpxmlError::InvalidField { path, .. } if path == expected_path),
+                "{fan_type}: got {err:?}"
+            );
+        }
     }
 
     #[test]

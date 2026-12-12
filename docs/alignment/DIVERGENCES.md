@@ -2010,10 +2010,9 @@ the references' differing scopes.
   on the HVI-certified EV130 row (tracked upstream in
   OpenStudio-HPXML#1811). The pre-change HARES resolver was its own defect:
   it read `SRE`/`TRE` only and set the latent axis to
-  `(TRE - SRE).max(0.0)`, which is identically zero for every real ERV (a
-  total enthalpy effectiveness is always below a sensible one when the two
-  airstreams differ in both temperature and humidity), so every ERV
-  degraded into an HRV with zero latent recovery.
+  `(TRE - SRE).max(0.0)`, which collapsed latent recovery to zero whenever
+  `TRE <= SRE`. That includes the certified ERV rows used to validate this
+  derivation, whose latent recovery was therefore discarded.
 - **HARES behavior (since this change):** the rated metrics are apparent
   efficiencies measured with the fan's own power in the airstream, so HARES
   inverts them through the HVI Publication 920 / CAN-CSA C439 rating
@@ -2035,8 +2034,8 @@ the references' differing scopes.
   upstream reference (HVI Publication 920 / CAN-CSA C439) is the measurement
   standard the ratings themselves are certified under, and its inversion is
   what makes the rated numbers physically usable as core effectiveness. The
-  latent axis's pre-change subtraction was class (b): a HARES defect, and
-  the root cause of every HARES ERV modelling zero latent recovery.
+  latent axis's pre-change subtraction was class (b): a HARES defect that
+  discarded latent recovery whenever the declared TRE did not exceed SRE.
 - **Measured impact:** the inversion reproduces all 8 HVI-certified
   RenewAire lab rows across both rating forms (within 0.006 sensible and
   0.020 latent), with exact numeric oracles at `1e-12`; on a humid-climate
