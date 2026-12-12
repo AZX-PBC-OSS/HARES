@@ -313,9 +313,11 @@ struct BatteryCheckpoint {
     der1547_unconfigured_excursions: u32,
     der1547_unconfigured_warned: bool,
     der1547_unconfigured_in_excursion: bool,
-    /// v5: the DC-coupled PV soiling state. `None` for an AC-coupled
-    /// battery or one without the Kimber soiling model.
+    /// v5: the DC-coupled PV soiling state and pack-only charge-rate cap.
+    /// `dc_pv_soiling_state` is `None` for an AC-coupled battery or one
+    /// without the Kimber soiling model.
     dc_pv_soiling_state: Option<SoilingState>,
+    charge_power_limit_w: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -441,8 +443,19 @@ pub struct Battery {
     // Demand response state
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
-    /// External power limit from PowerLimit signal [W]. Applied as ceiling in clamp_power.
+    /// Operator AC-terminal power limit from `ControlSignal::PowerLimit` [W].
+    /// On AC-coupled batteries this caps charge/discharge in
+    /// `clamp_power_with_delivery_limits` and DER 1547 headroom; on DC-coupled
+    /// hybrids it caps the shared AC inverter terminals (`operator_power_limit_w`),
+    /// prepared PV availability, and DER 1547 headroom without throttling
+    /// internal DC/DC solar charging.
     external_power_limit_w: Option<f64>,
+    /// Pack-only charge-rate cap from `ControlSignal::ChargePowerLimit` [W]
+    /// (such as `BmsMode::BackupReserve`'s `charge_rate_fraction * max_charge_w`).
+    /// Caps pack charging in `clamp_power_with_delivery_limits` and AC-coupled
+    /// DER absorption headroom; never constrains discharge or hybrid PV
+    /// delivery and export.
+    charge_power_limit_w: Option<f64>,
 
     last_daily_update_day: i32,
 
@@ -636,6 +649,7 @@ impl Battery {
             dr_level: DRLevel::Normal,
             dr_duration_remaining_s: None,
             external_power_limit_w: None,
+            charge_power_limit_w: None,
             last_daily_update_day: 0,
             custom_ocv: false,
             custom_u_neg: false,
@@ -831,10 +845,14 @@ impl Battery {
         self.clamp_power_with_delivery_limits(power_w, dr_fraction, true)
     }
 
-    /// Clamp dispatch to hardware and operator limits, optionally excluding
-    /// the grid import/export caps. A hybrid excludes both here and applies
-    /// them only to the plan's actual grid-charge and battery-export legs, so
-    /// neither cap throttles DC solar charging or discharge serving local load.
+    /// Clamp dispatch to hardware and pack limits, optionally excluding AC
+    /// delivery limits (`import_limit_w`, `export_limit_w`, and operator
+    /// `external_power_limit_w`). A hybrid excludes AC delivery limits here
+    /// and applies them at the shared AC inverter terminals (grid charge,
+    /// PV/battery delivery and export, DER headroom), so neither grid caps nor
+    /// an operator AC `PowerLimit` artificially throttle internal DC/DC solar
+    /// charging, while `charge_power_limit_w` still caps pack charging on both
+    /// topologies.
     fn clamp_power_with_delivery_limits(
         &mut self,
         power_w: f64,
@@ -870,28 +888,29 @@ impl Battery {
                 hw_max *= lut.interpolate(&[self.soc, self.cell_temp_c, c_rate, soh])? as f64;
             }
             let limit = if cap_delivery_limits {
-                self.import_limit_w
+                let limit = self
+                    .import_limit_w
                     .map(|lim| hw_max.min(lim))
-                    .unwrap_or(hw_max)
+                    .unwrap_or(hw_max);
+                self.external_power_limit_w
+                    .map_or(limit, |pl| limit.min(pl))
             } else {
                 hw_max
             };
-            let limit = self
-                .external_power_limit_w
-                .map_or(limit, |pl| limit.min(pl));
+            let limit = self.charge_power_limit_w.map_or(limit, |cl| limit.min(cl));
             Ok(power_w.min(limit))
         } else {
             let hw_max = self.max_discharge_w * dr_fraction;
             let limit = if cap_delivery_limits {
-                self.export_limit_w
+                let limit = self
+                    .export_limit_w
                     .map(|lim| hw_max.min(lim))
-                    .unwrap_or(hw_max)
+                    .unwrap_or(hw_max);
+                self.external_power_limit_w
+                    .map_or(limit, |pl| limit.min(pl))
             } else {
                 hw_max
             };
-            let limit = self
-                .external_power_limit_w
-                .map_or(limit, |pl| limit.min(pl));
             Ok(power_w.max(-limit))
         }
     }
@@ -1359,6 +1378,7 @@ impl Battery {
         self.soc_target = None;
         self.soc_target_min = None;
         self.soc_target_max = None;
+        self.charge_power_limit_w = None;
         self.last_daily_update_day = Self::day_ordinal(env);
 
         self.telemetry = default_telemetry();
@@ -2580,6 +2600,9 @@ impl Equipment for Battery {
         let absorbable_w = self
             .external_power_limit_w
             .map_or(absorbable_w, |pl| absorbable_w.min(pl));
+        let absorbable_w = self
+            .charge_power_limit_w
+            .map_or(absorbable_w, |cl| absorbable_w.min(cl));
         // True when the layer's reference replaced the model's own output
         // on this step: the reference is a power command like any other,
         // so the pack's clamp governs the delivered power below.
@@ -2897,6 +2920,7 @@ impl Equipment for Battery {
                 der1547_unconfigured_warned: self.der1547_unconfigured_warned,
                 der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
                 dc_pv_soiling_state: self.harvest.soiling_state().cloned(),
+                charge_power_limit_w: self.charge_power_limit_w,
             },
             Self::checkpoint_version(),
             "Battery",
@@ -2932,6 +2956,7 @@ impl Equipment for Battery {
         self.dr_level = cp.dr_level;
         self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
         self.external_power_limit_w = cp.external_power_limit_w;
+        self.charge_power_limit_w = cp.charge_power_limit_w;
         self.q_setpoint_var = cp.q_setpoint_var;
         self.set_power_factor(cp.power_factor);
         // The grid-code layer's run state: restored into the live
@@ -3161,6 +3186,9 @@ impl Equipment for Battery {
             }
             ControlSignal::PowerLimit { max_power_w, .. } => {
                 self.external_power_limit_w = Some(*max_power_w);
+            }
+            ControlSignal::ChargePowerLimit { max_charge_w } => {
+                self.charge_power_limit_w = *max_charge_w;
             }
             ControlSignal::ReactiveSetpoint { var } => {
                 if !var.is_finite() {

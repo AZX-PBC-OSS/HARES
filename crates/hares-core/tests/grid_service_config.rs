@@ -2261,14 +2261,214 @@ fn solar_takes_priority_over_fossil_generator_under_site_export_limit() {
         "tight site export invariant violated: {} W",
         tight_res.net_electric_power_w
     );
+    let tight_pv_w: f64 = tight
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .map(|eq| {
+            eq.telemetry()
+                .get("ac_power_kw")
+                .expect("tight PV ac_power_kw")
+        })
+        .sum();
     let tight_gen_w = tight
         .equipment()
         .iter()
         .find(|eq| eq.descriptor().name == "Generator")
         .and_then(|eq| eq.telemetry().get("electric_output_kw"))
         .expect("tight generator output");
+    assert!(
+        (tight_res.net_electric_power_w + tight_limit_w).abs() < 1e-6,
+        "tight PV-only export should bind at the site export limit: {} W vs -{} W",
+        tight_res.net_electric_power_w,
+        tight_limit_w
+    );
+    assert!(
+        tight_pv_w >= tight_limit_w - 1e-6 && tight_pv_w < total_pv_ac_w,
+        "PV must fill the site budget plus local load rather than curtailing to zero: {tight_pv_w} W"
+    );
     assert_eq!(
         tight_gen_w, 0.0,
         "generator must receive 0 W when solar already fills the entire site budget"
+    );
+}
+
+/// A `BackupReserve` BMS charge-rate fraction caps only battery pack charging
+/// on a DC-coupled hybrid without restricting shared-inverter PV load service
+/// or export, while a genuine operator `PowerLimit` still constrains the
+/// shared AC inverter and books the excess to curtailment.
+#[test]
+fn backup_reserve_charge_cap_limits_hybrid_pack_without_curtailing_pv() {
+    use hares_types::{BmsMode, ControlSignal};
+
+    let max_charge_w = 5_000.0;
+    let charge_rate_fraction = 0.25;
+    let charge_cap_w = charge_rate_fraction * max_charge_w;
+    let charge_eff = 0.97;
+    let dc_dc_eff = 0.98;
+    let inv_eff = 0.97;
+    let mode = BmsMode::BackupReserve {
+        target_soc: 0.85,
+        charge_from_grid: true,
+        charge_rate_fraction,
+        soc_deadband: 0.0,
+    };
+    let overrides = serde_json::json!({
+        "Battery": {
+            "bms_mode": serde_json::to_value(&mode).expect("serialize BackupReserve"),
+            "max_charge_w": max_charge_w,
+            "max_discharge_w": 5_000.0,
+            "initial_soc": 0.4,
+            "min_soc": 0.15,
+            "max_soc": 0.95,
+            "initial_cell_temp_c": 25.0,
+            "standby_power_w": 0.0,
+            "inverter_efficiency": inv_eff,
+            "charge_efficiency": charge_eff,
+            "discharge_efficiency": inv_eff,
+            "dc_dc_efficiency": dc_dc_eff
+        }
+    });
+
+    // Unconstrained site export at summer midday with zero warmup so the pack
+    // starts at initial_soc = 0.4 (below target_soc = 0.85) and PV harvest
+    // exceeds the 1.25 kW pack charge cap, serving local load and exporting.
+    let root = repo_root();
+    let mut full_overrides = overrides;
+    full_overrides["Battery"]["dc_pv"] = serde_json::json!({
+        "capacity_w": 6_000.0,
+        "tilt_deg": 20.0,
+        "azimuth_deg": 180.0
+    });
+    full_overrides["Battery"]["inverter_ac_limit_w"] = serde_json::json!(5_000.0);
+    let mut sim = site_limit_sim_config(None, 1.0);
+    sim.warmup = hares_input::Warmup::Disabled;
+    sim.start_time =
+        chrono::DateTime::parse_from_rfc3339("2023-06-01T12:00:00-07:00").expect("start time");
+    sim.time_res = chrono::Duration::seconds(900);
+    let mut dwelling = Dwelling::from_config(hares_core::DwellingConfig {
+        hpxml: hares_input::InputSource::Path(
+            root.join("tests/fixtures/hpxml/ochre_samples/base-battery.xml"),
+        ),
+        schedule: Some(hares_input::InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: hares_input::WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: hares_core::DwellingSettings::new(sim, Some(full_overrides), 0, None),
+    })
+    .expect("the hybrid dwelling builds");
+
+    // Step 0 seeds equipment_core SOC; step 1 runs BackupReserve with the
+    // 0.25 charge-rate fraction active.
+    dwelling.step().expect("seed step");
+    dwelling.step().expect("backup reserve step");
+
+    assert_eq!(
+        dwelling.health().rejected_control_signals,
+        0,
+        "BackupReserve signals must apply cleanly without rejection"
+    );
+    let actor_tel = dwelling
+        .telemetry()
+        .expect("dwelling telemetry")
+        .actor_telemetry
+        .get("BatteryManagementActor:Battery")
+        .expect("BMS actor telemetry")
+        .clone();
+    assert_eq!(
+        actor_tel.get("bms_action").copied(),
+        Some(1.0),
+        "BMS must be in backup:charge action: {actor_tel:?}"
+    );
+
+    let bat = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("hybrid battery");
+    let dc_avail = bat
+        .telemetry()
+        .get("dc_available_kw")
+        .expect("dc_available");
+    let pv_to_load = bat.telemetry().get("pv_to_load_kw").expect("pv_to_load");
+    let pv_to_pack = bat
+        .telemetry()
+        .get("pv_to_battery_dc_kw")
+        .expect("pv_to_pack");
+    let pv_to_grid = bat.telemetry().get("pv_to_grid_kw").expect("pv_to_grid");
+    let curtail = bat.telemetry().get("curtailment_kw").expect("curtailment");
+    let active_w = bat.telemetry().get("active_power_kw").expect("active");
+
+    let expected_pack_dc_w = charge_cap_w * charge_eff / dc_dc_eff;
+    assert!(
+        dc_avail > expected_pack_dc_w + 2_000.0,
+        "fixture must deliver harvest well above the charge cap: {dc_avail} W vs {expected_pack_dc_w} W"
+    );
+    assert!(
+        (pv_to_pack - expected_pack_dc_w).abs() < 15.0,
+        "BackupReserve must cap pack charging near {expected_pack_dc_w} W DC, got {pv_to_pack} W DC \
+         (dc_avail={dc_avail}, pv_to_load={pv_to_load}, pv_to_grid={pv_to_grid}, active_w={active_w}, \
+         soc={:?}, grid_to_batt={:?}, cell_temp_c={:?})",
+        bat.telemetry().get("soc"),
+        bat.telemetry().get("grid_to_battery_kw"),
+        bat.telemetry().get("cell_temp_c"),
+    );
+    assert!(
+        pv_to_load > 0.0 && pv_to_grid > 0.0,
+        "integrated PV must still serve local load ({pv_to_load} W DC) and export ({pv_to_grid} W DC)"
+    );
+    assert!(
+        -active_w > charge_cap_w + 500.0,
+        "shared inverter AC injection ({} W) must exceed the {charge_cap_w} W pack charge cap",
+        -active_w
+    );
+    assert_eq!(
+        curtail, 0.0,
+        "BackupReserve charge-rate cap must not book integrated PV as operator curtailment"
+    );
+
+    // Now apply a genuine operator PowerLimit below the delivered AC output:
+    // the shared AC inverter must honor it and book the excess PV to curtailment.
+    let operator_limit_w = 1_000.0;
+    dwelling.apply_control(
+        "Battery",
+        ControlSignal::PowerLimit {
+            max_power_w: operator_limit_w,
+            ramp_rate_w_per_s: None,
+        },
+    );
+    dwelling.step().expect("operator power limit step");
+
+    let bat_limited = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("hybrid battery");
+    let limited_active_w = bat_limited
+        .telemetry()
+        .get("active_power_kw")
+        .expect("limited active");
+    let limited_curtail = bat_limited
+        .telemetry()
+        .get("curtailment_kw")
+        .expect("limited curtail");
+    let limited_pack_dc = bat_limited
+        .telemetry()
+        .get("pv_to_battery_dc_kw")
+        .expect("limited pack");
+    assert!(
+        (limited_active_w + operator_limit_w).abs() < 1e-6,
+        "operator PowerLimit must cap shared inverter AC output at {operator_limit_w} W, got {limited_active_w} W"
+    );
+    assert!(
+        limited_curtail > 0.0,
+        "operator PowerLimit must book blocked PV delivery to curtailment"
+    );
+    assert!(
+        (limited_pack_dc - expected_pack_dc_w).abs() < 15.0,
+        "pack charge cap ({expected_pack_dc_w} W DC) must remain orthogonal to operator AC PowerLimit, got {limited_pack_dc} W DC"
     );
 }

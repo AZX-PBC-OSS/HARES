@@ -610,8 +610,10 @@ impl PyBattery {
         Self::from_spec(BatteryProductId::LgResu10h.spec())
     }
 
-    /// The nested DC-coupled PV block as the dict it was built from, or
-    /// `None` when the battery is AC-coupled. A fresh copy each read.
+    /// The nested DC-coupled PV block as its canonical SI-normalized dict
+    /// (for example user-unit soiling keys normalized to `cleaning_threshold_m`
+    /// and seconds), or `None` when the battery is AC-coupled. A fresh copy
+    /// each read.
     #[getter]
     fn dc_pv(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         optional_config_to_py(py, self.dc_pv.as_ref(), "dc_pv")
@@ -737,8 +739,16 @@ impl PyBattery {
     }
 }
 
+const DEFAULT_SOILING_CLEANING_THRESHOLD_MM: f64 = 6.0;
+const DEFAULT_SOILING_LOSS_RATE_PER_DAY: f64 = 0.0015;
+const DEFAULT_SOILING_GRACE_PERIOD_DAYS: f64 = 14.0;
+const DEFAULT_SOILING_MAX_LOSS: f64 = 0.30;
+const DEFAULT_SOILING_INITIAL_LOSS: f64 = 0.0;
+const DEFAULT_SOILING_RAIN_ACCUM_HOURS: f64 = 24.0;
+
 #[pyclass(name = "PvSoilingConfig", from_py_object)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PyPvSoilingConfig {
     #[pyo3(get)]
     pub cleaning_threshold_mm: f64,
@@ -752,6 +762,19 @@ pub struct PyPvSoilingConfig {
     pub initial_loss: f64,
     #[pyo3(get)]
     pub rain_accum_hours: f64,
+}
+
+impl Default for PyPvSoilingConfig {
+    fn default() -> Self {
+        Self {
+            cleaning_threshold_mm: DEFAULT_SOILING_CLEANING_THRESHOLD_MM,
+            loss_rate_per_day: DEFAULT_SOILING_LOSS_RATE_PER_DAY,
+            grace_period_days: DEFAULT_SOILING_GRACE_PERIOD_DAYS,
+            max_loss: DEFAULT_SOILING_MAX_LOSS,
+            initial_loss: DEFAULT_SOILING_INITIAL_LOSS,
+            rain_accum_hours: DEFAULT_SOILING_RAIN_ACCUM_HOURS,
+        }
+    }
 }
 
 impl PyPvSoilingConfig {
@@ -768,39 +791,6 @@ impl PyPvSoilingConfig {
             initial_soiling: self.initial_loss,
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PySoilingDict {
-    #[serde(default = "default_soiling_cleaning_threshold_mm")]
-    cleaning_threshold_mm: f64,
-    #[serde(default = "default_soiling_loss_rate_per_day")]
-    loss_rate_per_day: f64,
-    #[serde(default = "default_soiling_grace_period_days")]
-    grace_period_days: f64,
-    #[serde(default = "default_soiling_max_loss")]
-    max_loss: f64,
-    #[serde(default)]
-    initial_loss: f64,
-    #[serde(default = "default_soiling_rain_accum_hours")]
-    rain_accum_hours: f64,
-}
-
-fn default_soiling_cleaning_threshold_mm() -> f64 {
-    6.0
-}
-fn default_soiling_loss_rate_per_day() -> f64 {
-    0.0015
-}
-fn default_soiling_grace_period_days() -> f64 {
-    14.0
-}
-fn default_soiling_max_loss() -> f64 {
-    0.30
-}
-fn default_soiling_rain_accum_hours() -> f64 {
-    24.0
 }
 
 const PY_SOILING_KEYS: &[&str] = &[
@@ -843,18 +833,9 @@ fn dc_pv_soiling_from_py(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
     if let serde_json::Value::Object(ref map) = value
         && map.keys().any(|k| PY_SOILING_KEYS.contains(&k.as_str()))
     {
-        let parsed: PySoilingDict =
+        let parsed: PyPvSoilingConfig =
             serde_json::from_value(value).map_err(crate::py_dwelling::to_py_err_display)?;
-        let soiling = PyPvSoilingConfig {
-            cleaning_threshold_mm: parsed.cleaning_threshold_mm,
-            loss_rate_per_day: parsed.loss_rate_per_day,
-            grace_period_days: parsed.grace_period_days,
-            max_loss: parsed.max_loss,
-            initial_loss: parsed.initial_loss,
-            rain_accum_hours: parsed.rain_accum_hours,
-        }
-        .to_soiling_config();
-        return soiling_to_json_value(&soiling);
+        return soiling_to_json_value(&parsed.to_soiling_config());
     }
     Ok(value)
 }
@@ -885,12 +866,12 @@ fn dc_pv_from_py(obj: &Bound<'_, PyAny>) -> PyResult<hares_equipment::pv::DcPvCo
 impl PyPvSoilingConfig {
     #[new]
     #[pyo3(signature = (
-        cleaning_threshold_mm=6.0,
-        loss_rate_per_day=0.0015,
-        grace_period_days=14.0,
-        max_loss=0.30,
-        initial_loss=0.0,
-        rain_accum_hours=24.0,
+        cleaning_threshold_mm=DEFAULT_SOILING_CLEANING_THRESHOLD_MM,
+        loss_rate_per_day=DEFAULT_SOILING_LOSS_RATE_PER_DAY,
+        grace_period_days=DEFAULT_SOILING_GRACE_PERIOD_DAYS,
+        max_loss=DEFAULT_SOILING_MAX_LOSS,
+        initial_loss=DEFAULT_SOILING_INITIAL_LOSS,
+        rain_accum_hours=DEFAULT_SOILING_RAIN_ACCUM_HOURS,
     ))]
     fn new(
         cleaning_threshold_mm: f64,

@@ -350,6 +350,30 @@ class TestBatteryInterface:
         assert soiling["rain_accum_period_s"] == pytest.approx(43_200.0)
         assert soiling["soiling_loss_rate_per_s"] == pytest.approx(0.002 / 86_400.0)
 
+        # Partial user-unit dict defaults must match PvSoilingConfig defaults identically.
+        partial_from_obj = hares.Battery(
+            name="b",
+            capacity_j=18_000_000,
+            dc_pv={
+                "capacity_w": 4_000.0,
+                "soiling": hares.PvSoilingConfig(cleaning_threshold_mm=8.0),
+            },
+            inverter_ac_limit_w=5_000.0,
+        )
+        partial_from_dict = hares.Battery(
+            name="b",
+            capacity_j=18_000_000,
+            dc_pv={
+                "capacity_w": 4_000.0,
+                "soiling": {"cleaning_threshold_mm": 8.0},
+            },
+            inverter_ac_limit_w=5_000.0,
+        )
+        assert partial_from_obj.dc_pv is not None
+        assert partial_from_dict.dc_pv is not None
+        assert partial_from_dict.dc_pv == partial_from_obj.dc_pv
+        assert partial_from_dict.dc_pv["soiling"]["cleaning_threshold_m"] == pytest.approx(0.008)
+
         with pytest.raises(ValueError, match="unknown field"):
             hares.Battery(
                 name="b",

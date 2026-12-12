@@ -223,10 +223,6 @@ impl BatteryManagementActor {
         // All BMS signals use `Schedule` tier: the BMS executes a pre-defined
         // battery management schedule (self-consumption, TOU optimisation,
         // backup reserve). It is not a user override or grid DR actor.
-        // This overrides the central `From<&ControlSignal> for PriorityTier`
-        // mapping where `PowerLimit` would map to `Grid` — the BMS's use of
-        // `PowerLimit` is a charge-rate cap within a scheduled mode, not a
-        // grid-imposed power constraint.
         out.push(DispatchRequest {
             target: self.battery.target.clone(),
             signal,
@@ -549,15 +545,14 @@ impl BatteryManagementActor {
                         ControlSignal::SOCTarget {
                             target_soc: *target_soc,
                             min_soc: None,
-                            max_soc: Some(*target_soc),
+                            max_soc: None,
                         },
                         out,
                     );
                     if *charge_rate_fraction < 1.0 {
                         self.emit(
-                            ControlSignal::PowerLimit {
-                                max_power_w: charge_rate_fraction * self.max_charge_w,
-                                ramp_rate_w_per_s: None,
+                            ControlSignal::ChargePowerLimit {
+                                max_charge_w: Some(charge_rate_fraction * self.max_charge_w),
                             },
                             out,
                         );
@@ -1607,19 +1602,15 @@ mod tests {
                 ..
             } => {
                 assert!((target_soc - 0.8).abs() < 1e-9);
-                assert_eq!(*max_soc, Some(0.8));
+                assert_eq!(*max_soc, None);
             }
             other => panic!("expected SOCTarget, got {other:?}"),
         }
         match &out[1].signal {
-            ControlSignal::PowerLimit {
-                max_power_w,
-                ramp_rate_w_per_s,
-            } => {
-                assert!((*max_power_w - 2500.0).abs() < 1e-9);
-                assert_eq!(*ramp_rate_w_per_s, None);
+            ControlSignal::ChargePowerLimit { max_charge_w } => {
+                assert!((max_charge_w.expect("charge cap") - 2500.0).abs() < 1e-9);
             }
-            other => panic!("expected PowerLimit, got {other:?}"),
+            other => panic!("expected ChargePowerLimit, got {other:?}"),
         }
     }
 

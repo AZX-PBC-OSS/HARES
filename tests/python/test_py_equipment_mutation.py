@@ -1109,32 +1109,17 @@ class TestBatteryConfigParams:
             f"Initial SOC should be ~0.8, got {tel['soc'][idx]}"
         )
 
-    def test_inverted_thermal_params_handled_gracefully(self):
-        """Inverted min_charge_temp_c > full_power_temp_c must not silently corrupt state.
-
-        The Rust equipment should either clamp, swap, or return an error. What it must
-        not do is proceed with undefined behaviour. We verify by confirming the
-        simulation either raises a clear exception or completes a step without producing
-        a NaN power value.
-        """
+    def test_inverted_thermal_params_rejected_at_construction(self):
+        """Inverted min_charge_temp_c > full_power_temp_c fails closed at construction."""
         from hares import Battery
 
-        dw = _make_dwelling()
-        try:
-            bat = Battery(
-                "TestBat", capacity_j=36000000, min_charge_temp_c=5.0, full_power_temp_c=0.0
+        with pytest.raises(ValueError, match="min_charge_temp_c"):
+            Battery(
+                "TestBat",
+                capacity_j=36000000,
+                min_charge_temp_c=5.0,
+                full_power_temp_c=0.0,
             )
-            dw.add_battery(bat)
-            result = dw.step()
-            assert "timestamp" in result
-            tel = dw.telemetry().equipment()
-            names = tel["names"]
-            powers = tel["power_w"]
-            idx = names.index("TestBat")
-            import math
-            assert not math.isnan(powers[idx]), "Battery power is NaN with inverted thermal params"
-        except (ValueError, RuntimeError):
-            pass  # explicit error from Rust is also acceptable
 
 
 class TestCheckpointRoundTrip:
@@ -1703,12 +1688,9 @@ class TestHybridBatteryLifecycle:
                 "runtime AC-to-hybrid replacement"
             )
 
-    def test_invalid_typed_bms_mode_fails_at_add_without_mutating(self):
-        dw = _make_dwelling()
-        names = dw.equipment_names()
+    def test_invalid_typed_bms_mode_fails_at_construction(self):
         with pytest.raises(ValueError, match="bms_mode"):
-            dw.add_battery(make_hybrid_battery(bms_mode={"NotAMode": {}}))
-        assert dw.equipment_names() == names
+            make_hybrid_battery(bms_mode={"NotAMode": {}})
 
     def test_hybrid_add_rejected_when_active_override_lacks_the_rear_surface(self):
         from hares._hares import HaresConfigError

@@ -734,6 +734,12 @@ impl PyControlSignal {
                     dict.set_item("ramp_rate_w_per_s", v)?;
                 }
             }
+            ControlSignal::ChargePowerLimit { max_charge_w } => {
+                dict.set_item("type", "ChargePowerLimit")?;
+                if let Some(v) = max_charge_w {
+                    dict.set_item("max_charge_w", v)?;
+                }
+            }
             ControlSignal::DutyCycle {
                 on_fraction,
                 period_s,

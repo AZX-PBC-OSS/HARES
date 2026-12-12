@@ -96,6 +96,13 @@ pub enum ControlSignal {
         max_power_w: f64,
         ramp_rate_w_per_s: Option<f64>,
     },
+    /// Pack-only charge-rate cap \[W\] for storage management schedules (for
+    /// example `BmsMode::BackupReserve`'s `charge_rate_fraction * max_charge_w`).
+    /// Caps battery pack charging without restricting discharge or a hybrid
+    /// battery's shared-inverter PV delivery and export. `None` clears the cap.
+    ChargePowerLimit {
+        max_charge_w: Option<f64>,
+    },
     SOCTarget {
         target_soc: f64,
         min_soc: Option<f64>,
@@ -459,6 +466,15 @@ impl ControlSignal {
                     )));
                 }
             }
+            Self::ChargePowerLimit { max_charge_w } => {
+                if let Some(w) = max_charge_w
+                    && (!w.is_finite() || *w < 0.0)
+                {
+                    return Err(HaresError::Control(format!(
+                        "ChargePowerLimit max_charge_w must be finite and >= 0, got {w}"
+                    )));
+                }
+            }
             Self::SOCTarget {
                 target_soc,
                 min_soc,
@@ -652,6 +668,7 @@ impl ControlSignal {
             Self::HumiditySetpoint { .. } => ControlCapabilities::HUMIDITY_SETPOINT,
             Self::PowerSetpoint { .. } => ControlCapabilities::POWER_SETPOINT,
             Self::PowerLimit { .. } => ControlCapabilities::POWER_LIMIT,
+            Self::ChargePowerLimit { .. } => ControlCapabilities::POWER_LIMIT,
             Self::SOCTarget { .. } => ControlCapabilities::SOC_TARGET,
             Self::ModeOverride { .. } => ControlCapabilities::MODE_OVERRIDE,
             Self::ModeOverrideRelease => ControlCapabilities::MODE_OVERRIDE,
@@ -735,6 +752,9 @@ mod tests {
                 max_power_w: 5.0,
                 ramp_rate_w_per_s: Some(0.2),
             },
+            ControlSignal::ChargePowerLimit {
+                max_charge_w: Some(2500.0),
+            },
             ControlSignal::SOCTarget {
                 target_soc: 0.7,
                 min_soc: Some(0.2),
@@ -799,7 +819,7 @@ mod tests {
         ];
         // The list is an enumeration witness: one entry per ControlSignal
         // variant, so a new variant cannot slip past the round-trip.
-        assert_eq!(signals.len(), 28, "one entry per ControlSignal variant");
+        assert_eq!(signals.len(), 29, "one entry per ControlSignal variant");
 
         for signal in signals {
             let json = serde_json::to_string(&signal).expect("serialize signal");
@@ -1241,6 +1261,26 @@ mod tests {
         assert_err(&ControlSignal::PowerLimit {
             max_power_w: f64::INFINITY,
             ramp_rate_w_per_s: Some(0.5),
+        });
+    }
+
+    #[test]
+    fn charge_power_limit_bounds() {
+        assert_ok(&ControlSignal::ChargePowerLimit {
+            max_charge_w: Some(2500.0),
+        });
+        assert_ok(&ControlSignal::ChargePowerLimit {
+            max_charge_w: Some(0.0),
+        });
+        assert_ok(&ControlSignal::ChargePowerLimit { max_charge_w: None });
+        assert_err(&ControlSignal::ChargePowerLimit {
+            max_charge_w: Some(-1.0),
+        });
+        assert_err(&ControlSignal::ChargePowerLimit {
+            max_charge_w: Some(f64::NAN),
+        });
+        assert_err(&ControlSignal::ChargePowerLimit {
+            max_charge_w: Some(f64::INFINITY),
         });
     }
 

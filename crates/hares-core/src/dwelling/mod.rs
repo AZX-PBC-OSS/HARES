@@ -1541,10 +1541,12 @@ pub struct Dwelling {
     stepped_stage_ranks: Vec<u8>,
     /// The coordinated site pipeline's per-step scratch: the roster indices
     /// and prepared AC availabilities of the standalone PV sources for the
-    /// step's proportional export allocation, and the site phase tag per
-    /// equipment step for the monotonic ordering check. Cleared and refilled
-    /// each coordinated step; never checkpointed and never read on the legacy
-    /// path.
+    /// step's proportional export allocation, the site phase tag per
+    /// equipment step for the monotonic ordering check, and the per-equipment
+    /// pre-actor storage-deferral snapshot (`site_deferred_storage`) used to
+    /// hold battery-capable devices out of Phase 2 until Phase 4. Cleared and
+    /// refilled each coordinated step; never checkpointed and never read on
+    /// the legacy path.
     site_pv_indices: Vec<usize>,
     site_pv_availabilities_w: Vec<f64>,
     site_execution_phases: Vec<u8>,
