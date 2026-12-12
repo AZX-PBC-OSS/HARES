@@ -17,6 +17,7 @@ pub mod pump;
 pub mod pv_sizing;
 pub mod solar;
 pub mod units;
+pub mod ventilation;
 pub mod water_mains;
 pub mod zip;
 

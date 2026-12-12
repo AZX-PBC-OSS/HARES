@@ -220,6 +220,19 @@ pub fn moist_air_enthalpy_typed(t_db: Temperature, w: f64) -> f64 {
     moist_air_enthalpy(temperature_to_celsius(t_db), w)
 }
 
+/// Humidity ratio [kg/kg dry-air] from dry-bulb [°C] and moist-air enthalpy
+/// [J/kg dry-air].
+///
+/// Exact inverse of [`moist_air_enthalpy`]: the psychrometric relation
+/// `h = c_p,da·T + W·(h_fg,0 + c_p,v·T)` solved for `W`. Unlike
+/// [`moist_air_enthalpy`], no humidity-ratio floor is applied, so an enthalpy
+/// implying a ratio below the floor (or below zero) inverts without clamping.
+#[must_use]
+pub fn humidity_ratio_from_enthalpy(temp_c: f64, enthalpy_j_per_kg: f64) -> f64 {
+    (enthalpy_j_per_kg / KJ_TO_J - CP_DRY_AIR_KJ_KG_K * temp_c)
+        / (LATENT_HEAT_VAPORISATION_KJ_KG + CP_WATER_VAPOUR_KJ_KG_K * temp_c)
+}
+
 /// Generic bisection root-finder.
 ///
 /// Finds `x` in `[lo, hi]` such that `f(x) ≈ 0`, converging when the bracket
@@ -547,6 +560,41 @@ mod tests {
         let h_hot_humid = moist_air_enthalpy(40.0, 0.03);
         assert!(h_hot_humid.is_finite());
         assert!(h_hot_humid > h_dry);
+    }
+
+    #[test]
+    fn humidity_ratio_from_enthalpy_inverts_moist_air_enthalpy() {
+        // Residential dry-bulb temperatures and humidity ratios well above the
+        // 1e-7 floor `moist_air_enthalpy` applies to the humidity ratio.
+        let temperatures_c = [-20.0, -10.0, 0.0, 10.0, 20.0, 25.0, 30.0, 40.0];
+        let humidity_ratios = [
+            0.000_5, 0.001, 0.002_8, 0.005, 0.009_2, 0.012, 0.017_8, 0.025,
+        ];
+        for t_c in temperatures_c {
+            for w in humidity_ratios {
+                let h = moist_air_enthalpy(t_c, w);
+                let w_back = humidity_ratio_from_enthalpy(t_c, h);
+                assert!(
+                    (w_back - w).abs() <= 1e-13,
+                    "round-trip at t={t_c}°C, w={w}: got {w_back}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn humidity_ratio_from_enthalpy_does_not_clamp_low_ratios() {
+        let dry_air_enthalpy = CP_DRY_AIR_KJ_KG_K * 20.0 * KJ_TO_J;
+        approx_eq(
+            humidity_ratio_from_enthalpy(20.0, dry_air_enthalpy),
+            0.0,
+            1e-15,
+        );
+        approx_eq(
+            humidity_ratio_from_enthalpy(0.0, -LATENT_HEAT_VAPORISATION_KJ_KG),
+            -0.001,
+            1e-15,
+        );
     }
 
     // --- Regression tests for previously fixed physics bugs ---
