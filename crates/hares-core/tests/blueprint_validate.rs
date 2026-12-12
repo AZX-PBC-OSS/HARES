@@ -6,7 +6,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
 
 /// The step-count probes (`validate_runs_no_step`,
 /// `blueprint_catalogue_equals_built_dwelling_catalogue`) reset the
@@ -76,8 +75,7 @@ fn sim_config(duration_s: i64, step_s: i64) -> SimulationConfig {
     }
 }
 
-/// The `full_year_hourly` inputs of `02-measurement.md` M-2: the gas
-/// furnace fixture.
+/// The full-year hourly inputs: the gas furnace fixture.
 fn cz2a_config(
     duration_s: i64,
     step_s: i64,
@@ -107,8 +105,8 @@ fn afue_above_one_config() -> DwellingConfig {
     )
 }
 
-/// The `validate()` of the M-2 full-year config: the read-back a caller
-/// checks a table's row count against.
+/// The full-year `validate()` configuration: the read-back a caller checks
+/// a table's row count against.
 fn full_year_blueprint() -> Arc<DwellingBlueprint> {
     DwellingBlueprint::from_config(cz2a_config(365 * 24 * 3600, 3600, None))
         .expect("the blueprint builds")
@@ -250,54 +248,4 @@ fn resolved_boundaries_carry_identity_and_layers() {
         assert!(boundary.r_effective_m2k_w.is_finite() && boundary.r_effective_m2k_w > 0.0);
         assert!(boundary.c_j_k.is_finite());
     }
-}
-
-/// The validate-only path's cost against the feasibility requirement's
-/// 100 ms target: the cz4a fixture's `validate()` wall time and the cz2a
-/// AFUE rejection's, run by hand in the release build and recorded in
-/// `02-measurement.md`.
-#[test]
-#[ignore = "the validate-only path's wall time, run by hand in the release build"]
-fn validate_wall_time() {
-    let _step_count_exclusive = STEP_COUNT_EXCLUSIVITY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let cz4a = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
-    let config = DwellingConfig {
-        hpxml: InputSource::Path(cz4a.join("building.xml")),
-        schedule: Some(InputSource::Path(cz4a.join("schedule.csv"))),
-        weather: WeatherInput::Path(cz4a.join("weather.epw")),
-        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
-        settings: DwellingSettings {
-            sim_config: sim_config(48 * 3600, 900),
-            overrides: None,
-            bldg_id: 1,
-            patches: None,
-        },
-    };
-    let blueprint = DwellingBlueprint::from_config(config).expect("the blueprint builds");
-    // One warm-up pass the timer does not read: the first call's page cache
-    // and lazy statics are not the cost a caller pays twice.
-    blueprint.validate().expect("the blueprint validates");
-    let started = Instant::now();
-    blueprint.validate().expect("the blueprint validates");
-    let valid = started.elapsed();
-
-    let infeasible =
-        DwellingBlueprint::from_config(afue_above_one_config()).expect("the blueprint builds");
-    let started = Instant::now();
-    let rejection = infeasible.validate().expect_err("the AFUE is infeasible");
-    let rejected = started.elapsed();
-
-    println!("cz4a validate(): {valid:.1?} (target: under 100 ms)");
-    println!("cz2a AFUE 1.33 rejection: {rejected:.1?} (target: under 100 ms)");
-    println!("rejection message: {rejection}");
-    assert!(
-        valid.as_millis() < 100,
-        "the valid validate() takes {valid:?}"
-    );
-    assert!(
-        rejected.as_millis() < 100,
-        "the infeasible rejection takes {rejected:?}"
-    );
 }

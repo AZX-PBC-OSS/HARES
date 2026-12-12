@@ -242,7 +242,7 @@ def run_ochre(
 
     # OCHRE's infiltration model converts with a unit name pint 0.25 removed
     # from the default registry; re-register it before any dwelling is built.
-    import ochre.utils.units  # noqa: E402
+    import ochre.utils.units
 
     register_removed_units(ochre.utils.units.ureg)
 

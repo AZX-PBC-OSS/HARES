@@ -303,7 +303,7 @@ class _RecordingDwelling:
         self.applied_controls: list[str] = []
         self.battery_power_trace_kw: list[float] = []
 
-    def timesteps(self):  # noqa: ANN201
+    def timesteps(self):
         return self._dwelling.timesteps()
 
     def step(self) -> StepResult:
@@ -316,7 +316,7 @@ class _RecordingDwelling:
             self.battery_power_trace_kw.append(float(power[index]))
         return result
 
-    def telemetry(self):  # noqa: ANN201
+    def telemetry(self):
         return self._dwelling.telemetry()
 
     def set_grid_voltage(self, voltage_pu: float) -> None:
@@ -341,7 +341,7 @@ class _FaultyDwelling:
         self._fail_step = fail_step
         self._step_count = 0
 
-    def timesteps(self):  # noqa: ANN201
+    def timesteps(self):
         return self._dwelling.timesteps()
 
     def step(self) -> StepResult:
@@ -350,7 +350,7 @@ class _FaultyDwelling:
             raise RuntimeError("synthetic dwelling step failure")
         return self._dwelling.step()
 
-    def telemetry(self):  # noqa: ANN201
+    def telemetry(self):
         return self._dwelling.telemetry()
 
     def set_grid_voltage(self, voltage_pu: float) -> None:

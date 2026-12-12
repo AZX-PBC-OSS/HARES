@@ -178,7 +178,7 @@ def _download_large_file(url: str, dest: Path) -> None:
             pass
 
         # Fallback to urllib
-        with urllib.request.urlopen(url, timeout=300) as resp:  # noqa: S310
+        with urllib.request.urlopen(url, timeout=300) as resp:
             with tmp.open("wb") as fh:
                 while chunk := resp.read(65536):
                     fh.write(chunk)

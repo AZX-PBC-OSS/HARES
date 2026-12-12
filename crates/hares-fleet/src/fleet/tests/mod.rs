@@ -1,0 +1,429 @@
+//! Shared fixtures and helpers for the fleet's unit tests, with the
+//! domain-grouped test submodules.
+
+use super::batch::*;
+use super::resstock::*;
+use super::steppable::*;
+use super::{FleetError, HomeStatus, SimError, cached_fleet_pool, home_status};
+
+use crate::fold::{
+    Alignment, FleetReport, FleetResult, HomeFoldAlignment, HomeFoldState, ReducerFeed,
+};
+use chrono::{DateTime, Duration, FixedOffset, TimeZone};
+use hares_core::dwelling::SiteOffsetResolution;
+use hares_core::{
+    Actor, Dwelling, DwellingConfig, DwellingSettings, Provenance, RunHealth, RunResult,
+    SimulationEngine, StepResult, WarmupOutcome,
+};
+use hares_input::{
+    DefaultsSource, InputSource, ResStockBuilding, ResStockVersion, SimulationConfig, WeatherInput,
+};
+use hares_output::reduce::PeriodCalendar;
+use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
+use hares_types::{ControlSignal, HaresError, PriceSignal};
+
+use hares_control::DispatchRequest;
+use hares_types::{
+    Aggregation, EnumLabels, EnvironmentState, Sampling, Telemetry, TelemetryField, Unit,
+    VariableKind,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration as StdDuration, Instant};
+
+use arrow::array::{
+    Array, ArrayRef, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::arrow_writer::ArrowWriter;
+use tempfile::tempdir;
+
+#[path = "../../../../../tests/support/fixture_start.rs"]
+mod fixture_start;
+
+#[path = "../../../../../tests/support/lut_gap_defaults.rs"]
+mod lut_gap_defaults;
+
+mod alignment;
+mod construction;
+mod folding;
+mod resstock;
+mod stepping;
+
+/// The parse-count probes (`*_parses_each_unique_input_once`) sample the
+/// process-global `parse_counts` and assert exact deltas: the samples
+/// assume no sibling construction parses inputs between them. nextest's
+/// process isolation gives each probe its own process, where the lock is
+/// uncontended; in-process runners (the coverage job's llvm-cov cargo
+/// test) execute the tests on shared threads, so every test here holds
+/// the lock for its whole body and the samples read the counters alone.
+static PARSE_COUNT_EXCLUSIVITY: Mutex<()> = Mutex::new(());
+
+/// A root no test creates and a non-root user cannot: every path under it
+/// is missing, and nothing can be written there.
+const MISSING_ROOT: &str = "/nonexistent-hares-fleet-test";
+
+fn write_temp_file(path: &Path, contents: &str) {
+    fs::write(path, contents).expect("failed to write temp file");
+}
+
+fn build_schedule_csv() -> String {
+    // The columns the base fixture's event equipment and wet appliances
+    // run on: a schedule file without an appliance's power column is a
+    // construction error, and the washer and dishwasher draw their hot
+    // water through their hot-water columns. No setpoint column: the
+    // base fixture's HPXML declares thermostat setpoints, and a
+    // schedule file that carries a setpoint column next to them is the
+    // overlap the setpoint rule warns (the OS-HPXML convention), which
+    // would degrade the home the fleet status counts.
+    [
+        "Time,occupants,clothes_washer,clothes_dryer,dishwasher,cooking_range,hot_water_clothes_washer,hot_water_dishwasher",
+        "2021-01-01T00:00:00-07:00,1.0,0.10,0.10,0.10,0.10,0.10,0.10",
+        "2021-01-01T00:15:00-07:00,1.0,0.20,0.20,0.20,0.20,0.20,0.20",
+        "2021-01-01T00:30:00-07:00,1.0,0.30,0.30,0.30,0.30,0.30,0.30",
+        "2021-01-01T00:45:00-07:00,1.0,0.40,0.40,0.40,0.40,0.40,0.40",
+    ]
+    .join("\n")
+}
+
+fn build_epw_8760() -> String {
+    use chrono::{Datelike, Duration, NaiveDate, Timelike};
+
+    let mut lines = vec![
+        "LOCATION,Test Site,CO,USA,TMY3,999999,39.74,-104.99,-7.0,1609.3".to_string(),
+        "DESIGN CONDITIONS,0".to_string(),
+        "GROUND TEMPERATURES,0".to_string(),
+        "TYPICAL/EXTREME PERIODS,0".to_string(),
+        "HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0".to_string(),
+        "COMMENTS 1,synthetic".to_string(),
+        "COMMENTS 2,synthetic".to_string(),
+        "DATA PERIODS,1,1,Data,Sunday, 1/ 1,12/31".to_string(),
+    ];
+
+    let start_date = NaiveDate::from_ymd_opt(2021, 1, 1).expect("valid date");
+    let start_time = start_date.and_hms_opt(0, 0, 0).expect("valid time");
+    for i in 0..8760 {
+        let timestamp = start_time + Duration::hours(i as i64);
+        let year = timestamp.year();
+        let month = timestamp.month();
+        let day = timestamp.day();
+        let hour = timestamp.hour() + 1;
+
+        let row = [
+            year.to_string(),
+            month.to_string(),
+            day.to_string(),
+            hour.to_string(),
+            "0".to_string(),
+            "A0A0A0A0*0*0*0*0*0*0*0*0*0*0".to_string(),
+            "20.0".to_string(),
+            "10.0".to_string(),
+            "50".to_string(),
+            "101325".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "300".to_string(),
+            "100".to_string(),
+            "200".to_string(),
+            "50".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "180".to_string(),
+            "3.5".to_string(),
+            "4".to_string(),
+            "4".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+        ];
+        lines.push(row.join(","));
+    }
+
+    lines.join("\n")
+}
+
+fn fixture_hpxml_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base.xml")
+}
+
+/// The repo's defaults directory with the two envelope construction-table
+/// gaps the corpus homes hit closed to the row the relaxed lookup selected
+/// before the table was typed (see `lut_gap_defaults`). These tests
+/// exercise the fleet's fold and status mechanics, not the construction
+/// table, so a mechanical home must not degrade on a construction warning.
+/// Equipment whose schedule source is missing (no schedule column, no
+/// HPXML fractions) resolves its default profile there instead of erring.
+fn repo_defaults_path() -> PathBuf {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+    lut_gap_defaults::closed_gap_defaults_path(&repo)
+}
+
+fn simulation_config(csv_path: PathBuf) -> SimulationConfig {
+    SimulationConfig {
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: fixture_start::fixture_start(),
+        duration: Duration::hours(1),
+        time_res: Duration::minutes(1),
+        reports: vec![hares_input::ReportSpec {
+            name: "frame".to_string(),
+            selection: hares_input::Selection::Verbosity(0),
+            frequency: hares_input::Frequency::default(),
+            destination: hares_input::Destination::Csv {
+                path: csv_path,
+                overwrite: false,
+            },
+        }],
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 128,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: hares_input::FirstHour::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    }
+}
+
+/// Configs whose inputs and outputs all live in `dir`.
+fn build_valid_configs(dir: &Path, count: usize) -> Vec<DwellingConfig> {
+    let schedule_path = dir.join("schedule.csv");
+    let weather_path = dir.join("weather.epw");
+    write_temp_file(&schedule_path, &build_schedule_csv());
+    write_temp_file(&weather_path, &build_epw_8760());
+
+    (0..count)
+        .map(|idx| DwellingConfig {
+            hpxml: InputSource::Path(fixture_hpxml_path()),
+            schedule: Some(InputSource::Path(schedule_path.clone())),
+            weather: WeatherInput::Path(weather_path.clone()),
+            defaults: DefaultsSource::directory(repo_defaults_path()),
+            settings: DwellingSettings::new(
+                simulation_config(dir.join(format!("output-{idx}.csv"))),
+                None,
+                idx as i64 + 1,
+                None,
+            ),
+        })
+        .collect()
+}
+
+fn build_missing_configs(count: usize) -> Vec<DwellingConfig> {
+    (0..count)
+        .map(|idx| DwellingConfig {
+            hpxml: InputSource::Path(Path::new(MISSING_ROOT).join("hpxml.xml")),
+            schedule: Some(InputSource::Path(
+                Path::new(MISSING_ROOT).join("schedule.csv"),
+            )),
+            weather: WeatherInput::Path(Path::new(MISSING_ROOT).join("weather.epw")),
+            defaults: DefaultsSource::directory(repo_defaults_path()),
+            settings: DwellingSettings::new(
+                simulation_config(Path::new(MISSING_ROOT).join(format!("output-{idx}.csv"))),
+                None,
+                idx as i64 + 1,
+                None,
+            ),
+        })
+        .collect()
+}
+
+/// The default fleet report for the unit tests: every variable the
+/// homes' tier 0 declares, folded to quarter hours.
+fn test_report() -> crate::fold::FleetReport {
+    crate::fold::FleetReport {
+        selection: hares_input::Selection::Verbosity(0),
+        frequency: hares_input::Frequency::Minutes(std::num::NonZeroU32::new(15).expect("15")),
+        health_policy: hares_input::HealthPolicy::default(),
+    }
+}
+
+// -------------------------------------------------------------------
+// FL-1's acceptance: the streaming ordered fold.
+// -------------------------------------------------------------------
+
+/// The repo root the fixture paths resolve from.
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn resstock_fixture(name: &str) -> PathBuf {
+    repo_root()
+        .join("tests/fixtures/resstock/2025.1")
+        .join(name)
+}
+
+fn resstock_fixtures_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/resstock")
+}
+
+fn write_resstock_parquet_v2025(path: &Path, bldg_id: i64) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("building_id", DataType::Int64, false),
+        Field::new("weight", DataType::Float64, false),
+        Field::new("upgrade_id", DataType::Int64, false),
+        Field::new("in.state", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![bldg_id])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![0])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["CO"])) as ArrayRef,
+        ],
+    )
+    .expect("batch");
+    let file = std::fs::File::create(path).expect("create parquet");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("writer");
+    writer.write(&batch).expect("write");
+    writer.close().expect("close");
+}
+
+/// One home of the same-offset golden fleet: three copies of the
+/// bldg0176227 building, one weather county each, all UTC-8, so the
+/// homes share one column set and differ in value. The weight rides
+/// `with_sample_weights` after construction. The building is the one the
+/// manifest carried before its corpus construction warning moved the
+/// manifest to a warning-free home; these tests use the closed-gap defaults
+/// overlay instead, so their assembled physics is unchanged.
+fn golden_fleet_config(bldg_id: i64, weather: &str) -> DwellingConfig {
+    DwellingConfig {
+        hpxml: InputSource::Path(resstock_fixture("bldg0176227/home.xml")),
+        schedule: Some(InputSource::Path(resstock_fixture(
+            "bldg0176227/in.schedules.csv",
+        ))),
+        weather: WeatherInput::Path(resstock_fixture("weather").join(weather)),
+        defaults: DefaultsSource::directory(repo_defaults_path()),
+        settings: DwellingSettings::new(
+            SimulationConfig {
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time: FixedOffset::east_opt(-8 * 3600)
+                    .expect("valid offset")
+                    .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
+                    .single()
+                    .expect("valid start"),
+                duration: Duration::days(2),
+                time_res: Duration::seconds(300),
+                reports: vec![hares_input::ReportSpec {
+                    name: "frame".to_string(),
+                    selection: hares_input::Selection::Verbosity(2),
+                    frequency: hares_input::Frequency::default(),
+                    destination: hares_input::Destination::Memory,
+                }],
+                diagnostics: false,
+                metrics: true,
+                output_chunk_size: 10_000,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: hares_input::FirstHour::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::default(),
+                strict_envelope_lut: false,
+            },
+            None,
+            bldg_id,
+            None,
+        ),
+    }
+}
+
+/// The golden fleet: the same-offset manifest's shape and weights.
+fn golden_fleet() -> Fleet {
+    Fleet::from_buildings(vec![
+        golden_fleet_config(1, "G0600770_2018.csv"),
+        golden_fleet_config(2, "G0600650_2018.csv"),
+        golden_fleet_config(3, "G0600790_2018.csv"),
+    ])
+    .expect("the golden homes carry no reserved report or shared destination")
+    .with_sample_weights(vec![1.0, 2.5, 0.5])
+    .expect("the manifest's weights are finite and non-negative")
+}
+
+fn minutes_15() -> FleetReport {
+    FleetReport {
+        selection: hares_input::Selection::Verbosity(2),
+        frequency: hares_input::Frequency::Minutes(std::num::NonZeroU32::new(15).expect("15")),
+        health_policy: hares_input::HealthPolicy::default(),
+    }
+}
+
+fn chunk(size: usize) -> NonZeroUsize {
+    NonZeroUsize::new(size).expect("nonzero chunk size")
+}
+
+/// Compares two record batches column by column, floats on bits.
+fn assert_batches_bitwise_equal(left: &RecordBatch, right: &RecordBatch, label: &str) {
+    assert_eq!(
+        left.num_columns(),
+        right.num_columns(),
+        "{label}: column count"
+    );
+    assert_eq!(left.num_rows(), right.num_rows(), "{label}: row count");
+    for (slot, (a, b)) in left.columns().iter().zip(right.columns()).enumerate() {
+        assert_eq!(
+            left.schema_ref().field(slot),
+            right.schema_ref().field(slot),
+            "{label}: column {slot} field"
+        );
+        assert_eq!(
+            a.to_data(),
+            b.to_data(),
+            "{label}: column {} ({}) differs",
+            left.schema_ref().field(slot).name(),
+            slot
+        );
+    }
+}
+
+/// The fleet aggregate's `Time` labels, in milliseconds: the column
+/// is a naive `Timestamp(Millisecond, None)` (B-12).
+fn time_labels_of(batch: &RecordBatch) -> Vec<i64> {
+    let values = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .expect("a Timestamp Time column");
+    (0..values.len()).map(|row| values.value(row)).collect()
+}
+
+/// The local wall clock a naive millisecond label denotes, as text
+/// for the label assertions.
+fn label_text(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .expect("a representable label")
+        .naive_utc()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
+}

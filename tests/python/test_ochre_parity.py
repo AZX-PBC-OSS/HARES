@@ -27,14 +27,14 @@ WEATHER = str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw")
 
 # Denver LST = UTC-7.  13:00 local = 20:00 UTC.
 # Both OCHRE and HARES take local standard time as the start time.
-START_LOCAL = dt.datetime(2019, 5, 5, 13, 0)  # noqa: DTZ001 (naive local for OCHRE)
+START_LOCAL = dt.datetime(2019, 5, 5, 13, 0)  # naive local for OCHRE
 # HARES takes an ISO string; EPW timezone offset (-7h) is applied internally.
 START_HARES = "2019-05-05T13:00:00"
 DURATION_H = 1
 TIME_RES_MIN = 1
 
 # The 24 h window the one-hour window hides gaps from (midnight local).
-START_LOCAL_24H = dt.datetime(2019, 5, 5, 0, 0)  # noqa: DTZ001
+START_LOCAL_24H = dt.datetime(2019, 5, 5, 0, 0)
 START_HARES_24H = "2019-05-05T00:00:00"
 DURATION_H_24 = 24
 

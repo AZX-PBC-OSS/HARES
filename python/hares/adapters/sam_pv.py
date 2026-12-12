@@ -31,6 +31,12 @@ from typing import Any, TypedDict
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from hares.adapters._artifact import (
+    cache_is_valid,
+    canonical_hash,
+    write_cache_hash,
+)
+
 try:
     import PySAM.Pvwattsv8 as _pvwatts
 except ImportError:
@@ -92,8 +98,7 @@ def _canonical_hash(
         "tilt": f"{tilt:.6f}",
         "weather_file_sha256": weather_sha,
     }
-    canonical = "".join(f"{k}={v};" for k, v in sorted(parts.items()))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    return canonical_hash(parts)
 
 
 def _parse_epw_header(weather_file: Path) -> dict[str, float]:
@@ -238,19 +243,6 @@ def _solar_position(
     return (zenith_deg, azimuth_deg)
 
 
-def _cache_valid(parquet_path: Path, expected_hash: str) -> bool:
-    hash_path = parquet_path.with_suffix(".hash")
-    if not parquet_path.exists() or not hash_path.exists():
-        return False
-    stored = hash_path.read_text().strip()
-    return stored == expected_hash
-
-
-def _write_cache(parquet_path: Path, content_hash: str) -> None:
-    hash_path = parquet_path.with_suffix(".hash")
-    hash_path.write_text(content_hash + "\n")
-
-
 @dataclass
 class PvLut:
     """PV power look-up table backed by an Arrow table."""
@@ -268,7 +260,7 @@ class PvLut:
         # Embed location and SAM configuration metadata as Parquet
         # file-level key-value metadata so the Rust consumer can
         # correct for SAM's internal inverter efficiency and system
-        # losses (T-0086).
+        # losses.
         kv_meta = {
             b"harvest_lut_latitude_deg": f"{self.latitude_deg:.6f}".encode(),
             b"harvest_lut_longitude_deg": f"{self.longitude_deg:.6f}".encode(),
@@ -281,7 +273,7 @@ class PvLut:
         table_with_meta = self.table.replace_schema_metadata(kv_meta)
         pq.write_table(table_with_meta, path)
         if "content_hash" in self.metadata:
-            _write_cache(path, self.metadata["content_hash"])
+            write_cache_hash(path, self.metadata["content_hash"])
 
 
 def _run_pvwatts(
@@ -646,7 +638,7 @@ def generate_pv_lut(
 
     if cache_dir is not None:
         cached_path = Path(cache_dir) / "pv_lut.parquet"
-        if _cache_valid(cached_path, content_hash):
+        if cache_is_valid(cached_path, content_hash):
             LOGGER.info("PV LUT cache hit: %s", cached_path)
             table = pq.read_table(cached_path)
             schema_meta = table.schema.metadata or {}

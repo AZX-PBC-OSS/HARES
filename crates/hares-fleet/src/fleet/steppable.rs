@@ -1,0 +1,632 @@
+//! The fleet's steppable runner: initialized dwellings advanced one
+//! timestep at a time, in parallel.
+
+use std::panic::{self, AssertUnwindSafe};
+
+use hares_core::{Dwelling, DwellingConfig, DwellingTelemetry, StepResult};
+use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
+use hares_types::{ControlSignal, PriceSignal};
+use rayon::ThreadPoolBuilder;
+use rayon::prelude::*;
+
+use super::batch::build_dwelling_isolated;
+use super::{DwellingBuildError, FleetError, Result, SimError};
+
+/// Fleet runner that owns initialized dwellings and advances one timestep at a time.
+pub struct SteppableFleet {
+    pub(super) dwellings: Vec<Dwelling>,
+    step_pool: Option<rayon::ThreadPool>,
+    time_res_s: f64,
+    total_steps: u64,
+    current_step: u64,
+}
+
+impl std::fmt::Debug for SteppableFleet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SteppableFleet")
+            .field("dwellings", &self.dwellings.len())
+            .field("step_pool", &self.step_pool.as_ref().map(|_| "..."))
+            .field("time_res_s", &self.time_res_s)
+            .field("total_steps", &self.total_steps)
+            .field("current_step", &self.current_step)
+            .finish()
+    }
+}
+
+impl SteppableFleet {
+    /// Builds and initializes a steppable fleet from dwelling configs.
+    ///
+    /// With more than one config and more than one worker, construction runs
+    /// on the step pool. Construction outcomes are partitioned in input order
+    /// before the serial timing-mismatch filter, so survivor and error order
+    /// match the serial build either way.
+    ///
+    /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
+    /// returns `Err`.
+    pub fn from_configs(
+        configs: Vec<DwellingConfig>,
+        n_threads: usize,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
+        if configs.is_empty() {
+            return Err(FleetError::EmptySteppableFleetConfig);
+        }
+
+        let step_pool = if n_threads > 0 {
+            Some(
+                ThreadPoolBuilder::new()
+                    .num_threads(n_threads)
+                    .build()
+                    .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let mut dwellings = Vec::with_capacity(configs.len());
+        let mut build_errors = Vec::new();
+
+        let _guard = PanicHookGuard::new();
+        #[cfg(debug_assertions)]
+        #[cfg(feature = "profiling")]
+        {
+            assert!(
+                panic_hook::is_installed(),
+                "custom panic hook must be installed before dwelling construction"
+            );
+        }
+
+        // The construction's shared parses: one parse per unique input
+        // across the whole steppable fleet.
+        let shared_parses = hares_input::ParsedInputsCache::new();
+
+        // Multi-home construction runs on the step pool; a single home or a
+        // single worker stays serial. `par_iter`'s indexed collect preserves
+        // input order, so the partition below rebuilds `dwellings` and
+        // `build_errors` in exactly the order the serial loop did.
+        let built: Vec<std::result::Result<Dwelling, DwellingBuildError>> =
+            if configs.len() > 1 && n_threads > 1 {
+                let pool = step_pool
+                    .as_ref()
+                    .expect("a step pool is built whenever n_threads > 1");
+                pool.install(|| {
+                    configs
+                        .par_iter()
+                        .map(|config| build_dwelling_isolated(config, &shared_parses))
+                        .collect()
+                })
+            } else {
+                configs
+                    .iter()
+                    .map(|config| build_dwelling_isolated(config, &shared_parses))
+                    .collect()
+            };
+
+        for build in built {
+            match build {
+                Ok(dwelling) => dwellings.push(dwelling),
+                Err(err) => build_errors.push(err),
+            }
+        }
+
+        if dwellings.is_empty() {
+            return Err(FleetError::AllSteppableDwellingsFailed {
+                count: build_errors.len(),
+                causes: build_errors
+                    .iter()
+                    .map(|e| format!("dwelling {}: {}", e.bldg_id, e.message))
+                    .collect(),
+            });
+        }
+
+        let first = &dwellings[0].clock;
+        let total_steps = first.total_steps();
+        let time_res_s = first.time_res.num_milliseconds() as f64 / 1000.0;
+
+        // Remove dwellings whose timing config doesn't match the first.
+        let mut i = 1;
+        while i < dwellings.len() {
+            let other_steps = dwellings[i].clock.total_steps();
+            let other_res = dwellings[i].clock.time_res.num_milliseconds() as f64 / 1000.0;
+            let steps_match = other_steps == total_steps;
+            let res_match = (other_res - time_res_s).abs() <= f64::EPSILON;
+            if !steps_match || !res_match {
+                let removed = dwellings.remove(i);
+                let reason = if !steps_match && !res_match {
+                    format!(
+                        "total_steps={other_steps} and time_res={other_res}s differ from dwelling 0 ({total_steps}, {time_res_s}s)",
+                    )
+                } else if !steps_match {
+                    format!(
+                        "total_steps={other_steps} differs from dwelling 0 total_steps={total_steps}",
+                    )
+                } else {
+                    format!("time_res={other_res}s differs from dwelling 0 time_res={time_res_s}s",)
+                };
+                build_errors.push(DwellingBuildError {
+                    bldg_id: removed.bldg_id,
+                    message: reason,
+                });
+            } else {
+                i += 1;
+            }
+        }
+
+        if dwellings.is_empty() {
+            return Err(FleetError::AllSteppableDwellingsFailed {
+                count: build_errors.len(),
+                causes: build_errors
+                    .iter()
+                    .map(|e| format!("dwelling {}: {}", e.bldg_id, e.message))
+                    .collect(),
+            });
+        }
+
+        Ok((
+            Self {
+                dwellings,
+                step_pool,
+                time_res_s,
+                total_steps,
+                current_step: 0,
+            },
+            build_errors,
+        ))
+    }
+
+    /// Advances all dwellings exactly one timestep in parallel.
+    ///
+    /// A step past the fleet's configured end is one fleet-level error,
+    /// [`FleetError::AlreadyFinished`] naming the finished step count: the
+    /// fleet finished, no home failed, and no per-home results are
+    /// returned.
+    ///
+    /// The per-dwelling results are built fresh per call (the by-value
+    /// form, unchanged for every external caller); a caller that steps in
+    /// a loop and holds its results buffer steps through the reused form
+    /// ([`Self::step_into`]) instead.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::AlreadyFinished`] when every configured step has
+    /// already run.
+    pub fn step(&mut self) -> Result<Vec<std::result::Result<StepResult, SimError>>> {
+        let mut results = Vec::new();
+        self.step_into(&mut results)?;
+        Ok(results)
+    }
+
+    /// The by-value [`Self::step`]'s body, writing the per-dwelling
+    /// results in place into `results`: the fleet's per-dwelling step
+    /// loop steps through the caller's reused results, so a caller that
+    /// holds the buffer across steps (the Python fleet binding) pays the
+    /// zone-temperature allocation once, at the first step, and the
+    /// loop's steady state allocates nothing for the results. `step()`
+    /// keeps its by-value signature for every external caller.
+    ///
+    /// The reuse cannot carry a stale result across a mid-episode
+    /// mutation: the fleet's roster is fixed at construction (no
+    /// add/remove/restore surface exists on this type), the mutations the
+    /// stepping path can hit mid-episode (`apply_control`,
+    /// `set_grid_voltage`, a dwelling's panic failure) never read a
+    /// slot's old content, and every slot is fully overwritten before any
+    /// read on the success path while a failed step leaves the slot
+    /// carrying the error instead.
+    ///
+    /// `results` is resized to the dwelling count: entries beyond the
+    /// count are dropped, missing entries are seeded fresh (their first
+    /// fill pays the buffer), and entries already in place are reused.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::AlreadyFinished`] when every configured step has
+    /// already run.
+    pub fn step_into(
+        &mut self,
+        results: &mut Vec<std::result::Result<StepResult, SimError>>,
+    ) -> Result<()> {
+        if self.is_finished() {
+            return Err(FleetError::AlreadyFinished {
+                total_steps: self.total_steps,
+            });
+        }
+
+        // The results' shape follows the fleet's fixed dwelling count:
+        // already-present entries keep their buffers (the reuse), the
+        // missing tail is seeded fresh.
+        if results.len() > self.dwellings.len() {
+            results.truncate(self.dwellings.len());
+        }
+        results.resize_with(self.dwellings.len(), || Ok(StepResult::default()));
+
+        // Invariant: no dwelling that was ALREADY failed before this step had
+        // step() called on it.  Capture pre-step failed state so that dwellings
+        // that become failed during this step (via a panic caught in
+        // step_dwellings_parallel) are not asserted — they were not failed when
+        // step() was called, and a Panic result is valid for them.
+        #[cfg(debug_assertions)]
+        let was_already_failed: Vec<bool> = self.dwellings.iter().map(|d| d.failed).collect();
+
+        if let Some(pool) = &self.step_pool {
+            pool.install(|| {
+                step_dwellings_parallel_into(&mut self.dwellings, results);
+            });
+        } else {
+            step_dwellings_parallel_into(&mut self.dwellings, results);
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            for (i, (dwelling, result)) in self.dwellings.iter().zip(results.iter()).enumerate() {
+                if was_already_failed[i] {
+                    assert!(
+                        matches!(result, Err(SimError::Skipped { .. })),
+                        "invariant violation: dwelling {} was already marked failed before step but result was {:?}",
+                        dwelling.bldg_id,
+                        result
+                    );
+                }
+            }
+        }
+
+        self.current_step = self.current_step.saturating_add(1);
+        Ok(())
+    }
+
+    /// Applies a grid voltage override to one dwelling.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and the length when the
+    /// index is out of range; the dwelling's own validation error when the
+    /// override is not exactly `0.0` or a finite value in `[0.5, 1.5]` pu.
+    pub fn set_grid_voltage(&mut self, dwelling_index: usize, voltage_pu: f64) -> Result<()> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get_mut(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        dwelling
+            .set_grid_voltage(voltage_pu)
+            .map_err(|err| FleetError::InvalidGridVoltage {
+                index: dwelling_index,
+                message: err.to_string(),
+            })
+    }
+
+    /// Applies a shared grid voltage override to all dwellings.
+    ///
+    /// # Errors
+    ///
+    /// The dwelling validation error of the first home the override fails
+    /// at (every home runs the same validation, so one name is enough).
+    pub fn set_grid_voltage_all(&mut self, voltage_pu: f64) -> Result<()> {
+        for index in 0..self.dwellings.len() {
+            self.set_grid_voltage(index, voltage_pu)?;
+        }
+        Ok(())
+    }
+
+    /// Applies a grid-frequency override to one dwelling.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and the length when the
+    /// index is out of range; the dwelling's own validation error when the
+    /// override is not a finite value in [40, 80] Hz.
+    pub fn set_frequency(&mut self, dwelling_index: usize, frequency_hz: f64) -> Result<()> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get_mut(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        dwelling
+            .set_frequency(frequency_hz)
+            .map_err(|err| FleetError::InvalidGridFrequency {
+                index: dwelling_index,
+                message: err.to_string(),
+            })
+    }
+
+    /// Applies a shared grid-frequency override to all dwellings.
+    ///
+    /// # Errors
+    ///
+    /// The dwelling validation error of the first home the override fails
+    /// at (every home runs the same validation, so one name is enough).
+    pub fn set_frequency_all(&mut self, frequency_hz: f64) -> Result<()> {
+        for index in 0..self.dwellings.len() {
+            self.set_frequency(index, frequency_hz)?;
+        }
+        Ok(())
+    }
+
+    /// Applies a price signal to every dwelling.
+    ///
+    /// The fleet's price boundary: every home receives the same signal,
+    /// applied through the dwelling's own `set_price_signal`, so the
+    /// fleet's price behavior is the dwelling federate's exactly (one
+    /// boundary behavior; see docs/cosim.md).
+    pub fn set_price_signal_all(&mut self, signal: PriceSignal) {
+        for dwelling in &mut self.dwellings {
+            dwelling.set_price_signal(signal.clone());
+        }
+    }
+
+    /// Applies a per-field price-signal update to every dwelling: a named
+    /// field (`Some`) overwrites the stored one, an absent field (`None`)
+    /// preserves it, each home through its own `update_price_signal`. The
+    /// HELICS price topics' form: a topic carries one field, and its
+    /// publication never clears the fields the other topics published.
+    pub fn update_price_signal_all(&mut self, signal: PriceSignal) {
+        for dwelling in &mut self.dwellings {
+            dwelling.update_price_signal(signal.clone());
+        }
+    }
+
+    /// Queues a control signal for one dwelling by equipment name.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and the length when the
+    /// index is out of range.
+    pub fn apply_control(
+        &mut self,
+        dwelling_index: usize,
+        name: &str,
+        signal: ControlSignal,
+    ) -> Result<()> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get_mut(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        dwelling.apply_control(name, signal);
+        Ok(())
+    }
+
+    /// Returns each equipment's descriptor for one dwelling, in
+    /// equipment order: the typed surface the per-DER folds group on.
+    /// The descriptor's `equipment_type` and `end_use` are the engine's
+    /// own kind of the equipment, never a name heuristic.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and the length when
+    /// the index is out of range.
+    pub fn equipment_descriptors(
+        &self,
+        dwelling_index: usize,
+    ) -> Result<Vec<hares_types::EquipmentDescriptor>> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        Ok(dwelling
+            .equipment()
+            .iter()
+            .map(|eq| eq.descriptor().clone())
+            .collect())
+    }
+
+    /// Returns telemetry for one dwelling.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and the length when the
+    /// index is out of range, and [`FleetError::Telemetry`] naming the
+    /// home and the cause when the snapshot cannot be built: some
+    /// snapshot-construction conditions are not step failures, so this is
+    /// the only place the error would surface.
+    pub fn telemetry(&self, dwelling_index: usize) -> Result<DwellingTelemetry> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        dwelling.telemetry().map_err(|err| FleetError::Telemetry {
+            bldg_id: dwelling.bldg_id,
+            source: Box::new(err),
+        })
+    }
+
+    /// Returns the building ids of every home, in entry order.
+    #[must_use]
+    pub fn bldg_ids(&self) -> Vec<i64> {
+        self.dwellings.iter().map(|d| d.bldg_id).collect()
+    }
+
+    /// Returns building id for one dwelling index.
+    #[must_use]
+    pub fn bldg_id(&self, dwelling_index: usize) -> Option<i64> {
+        self.dwellings.get(dwelling_index).map(|d| d.bldg_id)
+    }
+
+    /// Returns fleet dwelling count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.dwellings.len()
+    }
+
+    /// Returns true when the fleet has no dwellings.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dwellings.is_empty()
+    }
+
+    /// Returns true after all configured timesteps have been stepped.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.current_step >= self.total_steps
+    }
+
+    /// Returns timestep resolution in seconds.
+    #[must_use]
+    pub fn time_res_s(&self) -> f64 {
+        self.time_res_s
+    }
+
+    /// Returns total simulation timesteps.
+    #[must_use]
+    pub fn total_steps(&self) -> u64 {
+        self.total_steps
+    }
+
+    /// Returns current global step index (0-based).
+    #[must_use]
+    pub fn current_step(&self) -> u64 {
+        self.current_step
+    }
+}
+
+/// The test-only site accumulator for the fleet's per-dwelling step
+/// handoff: each per-dwelling closure brackets exactly the step call
+/// with `thread_allocations()` reads and adds the difference here, so
+/// the witness can attribute the handoff's allocations to the loop's
+/// own site (the counting allocator's counts are per thread, and the
+/// loop's closures may run on any worker).
+#[cfg(test)]
+static FLEET_STEP_HANDOFF_SITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stepping tests' exclusivity lock: the coverage build runs the
+/// suite in one process on many threads, and the handoff site's
+/// accumulator is process-global (the loop's closures run on any rayon
+/// worker, so it cannot be thread-local). Every test that steps a fleet
+/// holds this guard across its body, so the differential witness's
+/// windows count only their own fleet's steps.
+#[cfg(test)]
+pub(super) static FLEET_STEP_EXCLUSIVITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Resets the handoff site's accumulator. Test-only.
+#[cfg(test)]
+pub(super) fn reset_fleet_step_handoff_site() {
+    FLEET_STEP_HANDOFF_SITE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Reads the handoff site's accumulator. Test-only.
+#[cfg(test)]
+pub(super) fn fleet_step_handoff_site() -> u64 {
+    FLEET_STEP_HANDOFF_SITE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The fleet's per-dwelling step loop, writing each dwelling's step
+/// result in place into its slot of `results`: the slots are the
+/// caller's persistent per-dwelling results, so a caller that holds the
+/// buffer across steps (the Python fleet binding) pays the
+/// zone-temperature allocation once, at the first step, and the loop's
+/// steady state allocates nothing for the result. The by-value
+/// [`SteppableFleet::step`] hands the same loop a fresh buffer per call,
+/// so its per-call allocations are unchanged.
+///
+/// Every field of a slot's result is overwritten on the success path
+/// (the `run_timestep_into` contract), and a slot that does not step
+/// successfully carries the error instead, so no mutation point can
+/// leak a stale result: the slots are write-only within a step and
+/// re-derived before every read.
+fn step_dwellings_parallel_into(
+    dwellings: &mut [Dwelling],
+    results: &mut [std::result::Result<StepResult, SimError>],
+) {
+    debug_assert_eq!(dwellings.len(), results.len());
+    let _guard = PanicHookGuard::new();
+    #[cfg(debug_assertions)]
+    #[cfg(feature = "profiling")]
+    {
+        assert!(
+            panic_hook::is_installed(),
+            "custom panic hook must be installed before dwelling stepping"
+        );
+    }
+
+    dwellings
+        .par_iter_mut()
+        .zip(results.par_iter_mut())
+        .for_each(|(dwelling, slot)| {
+            if dwelling.failed {
+                *slot = Err(SimError::Skipped {
+                    bldg_id: dwelling.bldg_id,
+                    message: "dwelling permanently failed after prior panic".to_string(),
+                });
+                return;
+            }
+            #[cfg(test)]
+            let site_before = hares_types::alloc_count::thread_allocations();
+            let stepped = panic::catch_unwind(AssertUnwindSafe(|| {
+                // The step writes the slot's Ok variant in place: the
+                // reused result the loop steps through. A slot holding
+                // Err from an earlier failed step has no buffer to
+                // reuse; the slot is re-seeded fresh and the new
+                // buffer's first fill is that recovery's own cost.
+                match slot {
+                    Ok(step_result) => dwelling.step_into(step_result),
+                    Err(_) => {
+                        *slot = Ok(StepResult::default());
+                        match slot {
+                            Ok(step_result) => dwelling.step_into(step_result),
+                            Err(_) => unreachable!("the slot was just re-seeded as Ok"),
+                        }
+                    }
+                }
+            }));
+            #[cfg(test)]
+            if let (Some(before), Some(after)) =
+                (site_before, hares_types::alloc_count::thread_allocations())
+            {
+                FLEET_STEP_HANDOFF_SITE.fetch_add(
+                    after.wrapping_sub(before),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            match stepped {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    *slot = Err(SimError::Engine {
+                        bldg_id: dwelling.bldg_id,
+                        message: err.to_string(),
+                    });
+                }
+                Err(payload) => {
+                    dwelling.failed = true;
+                    let handler_result = panic::catch_unwind(AssertUnwindSafe(|| {
+                        Err::<(), SimError>(SimError::Panic {
+                            bldg_id: dwelling.bldg_id,
+                            message: panic_hook::panic_payload_to_string(payload),
+                        })
+                    }));
+                    let panic_result = match handler_result {
+                        Ok(result) => result,
+                        Err(_) => {
+                            record_double_panic_prevented();
+                            tracing::error!(
+                                bldg_id = dwelling.bldg_id,
+                                "CRITICAL: error handling panicked \
+                                 (double-panic prevented) in fleet::step_dwellings_parallel"
+                            );
+                            Err(SimError::Panic {
+                                bldg_id: dwelling.bldg_id,
+                                message: "panic handling failed (double-panic prevented)".into(),
+                            })
+                        }
+                    };
+                    if let Err(err) = panic_result {
+                        *slot = Err(err);
+                    }
+                }
+            }
+        });
+}

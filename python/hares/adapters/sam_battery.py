@@ -7,13 +7,19 @@ Output is a TOML parameter file consumed by the Rust battery model in
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import tomllib
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, TypedDict, cast
+
+from hares.adapters._artifact import (
+    cache_is_valid,
+    canonical_hash,
+    dumps_toml,
+    write_cache_hash,
+)
 
 try:
     import PySAM.BatteryStateful as _battery_sam
@@ -199,58 +205,7 @@ def _canonical_hash(
         "chemistry": chemistry,
         "source": source,
     }
-    canonical = "".join(f"{k}={v};" for k, v in sorted(parts.items()))
-    return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def _cache_valid(toml_path: Path, expected_hash: str) -> bool:
-    hash_path = toml_path.with_suffix(".hash")
-    if not toml_path.exists() or not hash_path.exists():
-        return False
-    stored = hash_path.read_text().strip()
-    return stored == expected_hash
-
-
-def _write_cache(toml_path: Path, content_hash: str) -> None:
-    hash_path = toml_path.with_suffix(".hash")
-    hash_path.write_text(content_hash + "\n")
-
-
-def _format_toml_value(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return f"{value}"
-    if isinstance(value, str):
-        return f'"{value}"'
-    if isinstance(value, list):
-        item_values = cast("list[object]", value)
-        items = ", ".join(_format_toml_value(v) for v in item_values)
-        return f"[{items}]"
-    return repr(value)
-
-
-def _dict_to_toml(data: dict[str, Any]) -> str:
-    lines: list[str] = []
-    scalars: dict[str, Any] = {}
-    tables: dict[str, dict[str, Any]] = {}
-    for key, value in data.items():
-        if isinstance(value, dict):
-            tables[key] = value
-        else:
-            scalars[key] = value
-
-    for k in sorted(scalars):
-        lines.append(f"{k} = {_format_toml_value(scalars[k])}")
-
-    for section in sorted(tables):
-        lines.append(f"\n[{section}]")
-        for k in sorted(tables[section]):
-            lines.append(f"{k} = {_format_toml_value(tables[section][k])}")
-
-    return "\n".join(lines) + "\n"
+    return canonical_hash(parts)
 
 
 @dataclass
@@ -264,9 +219,9 @@ class CellParams:
         """Write the parameters to a TOML file on disk."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_dict_to_toml(self.params))
+        path.write_text(dumps_toml(self.params))
         if "content_hash" in self.metadata:
-            _write_cache(path, self.metadata["content_hash"])
+            write_cache_hash(path, self.metadata["content_hash"])
 
 
 _CHEMISTRY_TO_SAM_DEFAULT: dict[str, str] = {
@@ -356,7 +311,7 @@ def extract_cell_params(
 
     if cache_dir is not None:
         cached_path = Path(cache_dir) / "cell_params.toml"
-        if _cache_valid(cached_path, content_hash):
+        if cache_is_valid(cached_path, content_hash):
             LOGGER.info("Battery params cache hit: %s", cached_path)
             raw = cached_path.read_text()
             return CellParams(

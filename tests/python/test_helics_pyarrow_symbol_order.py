@@ -33,7 +33,7 @@ print("write ok")
 def test_helics_wheel_reports_its_cxx_runtime():
     from pathlib import Path
 
-    import helics  # noqa: F401
+    import helics
 
     libzmq = next(
         p

@@ -1,6 +1,6 @@
 """Unit tests for timeout-aware HELICS federate lifecycle helpers.
 
-These tests use in-process fakes only — no HELICS networking — so they can
+These tests use in-process fakes only (no HELICS networking), so they can
 exercise the timeout/abort paths deterministically and quickly.
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 import gc
 import importlib.util
 import logging
-import time
 import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -84,7 +83,37 @@ class _BlockingOnlyFederate:
         return requested
 
 
-def test_enter_executing_mode_completes_via_async_api() -> None:
+class _FakeClock:
+    """Stands in for the ``time`` module of ``hares.helics.federate``.
+
+    ``monotonic()`` reads a simulated instant and ``sleep()`` advances it, so
+    ``_wait_async_operation`` exhausts its deadline in simulated time with no
+    real wall-clock delay. Install it only around async-polling calls:
+    ``wait_for_pending_aborts`` needs the real clock to bound a daemon
+    thread's ``join()``.
+    """
+
+    def __init__(self) -> None:
+        self._now = 0.0
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def sleep(self, seconds: float) -> None:
+        self._now += seconds
+
+
+@pytest.fixture
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """Run ``hares.helics.federate`` async polling on simulated time."""
+    from hares.helics import federate
+
+    clock = _FakeClock()
+    monkeypatch.setattr(federate, "time", clock)
+    return clock
+
+
+def test_enter_executing_mode_completes_via_async_api(fake_clock: _FakeClock) -> None:
     from hares.helics.federate import enter_executing_mode_with_timeout
 
     fed = _AsyncFakeFederate(completes_after=2)
@@ -94,32 +123,23 @@ def test_enter_executing_mode_completes_via_async_api() -> None:
     assert ("enter_executing_mode_complete",) in fed.calls
     assert ("enter_executing_mode",) not in fed.calls
     assert ("disconnect_async",) not in fed.calls
+    assert fake_clock.monotonic() > 0.0, "pending polls must use the simulated clock"
 
 
-def test_enter_executing_mode_times_out_and_aborts() -> None:
+def test_enter_executing_mode_times_out_and_aborts(fake_clock: _FakeClock) -> None:
     from hares.helics.federate import enter_executing_mode_with_timeout
 
     fed = _AsyncFakeFederate(completes_after=None)
-    start = time.monotonic()
     with pytest.raises(TimeoutError, match="did not enter executing mode within 0.2s"):
         enter_executing_mode_with_timeout(fed, timeout_s=0.2, fed_name="fed_b")
-    elapsed = time.monotonic() - start
 
-    # Load-insensitive wall-clock bound: the assertion's purpose is that
-    # the timeout path FIRES rather than blocks — which `pytest.raises`
-    # above already proves — not that it fires within a fixed wall-clock
-    # budget. Under the suite's default `-n auto` (one xdist worker per
-    # core, 28 here) GIL and scheduler contention can stretch a 0.2 s
-    # poll loop well past a tight budget, which made this test flake
-    # non-deterministically (different tests per run). The generous bound
-    # still catches a pathological slow-fire; a true hang is caught by
-    # this file's `pytest.mark.timeout(60, method="thread")`.
-    assert elapsed < 30.0, "timeout should fire rather than block"
+    # The poll loop ran until the simulated deadline rather than firing early.
+    assert fake_clock.monotonic() >= 0.2
     assert ("disconnect_async",) in fed.calls, "stuck federate must be aborted non-blockingly"
     assert ("enter_executing_mode_complete",) not in fed.calls
 
 
-def test_request_time_completes_via_async_api() -> None:
+def test_request_time_completes_via_async_api(fake_clock: _FakeClock) -> None:
     from hares.helics.federate import request_time_with_timeout
 
     fed = _AsyncFakeFederate(completes_after=1, granted=120.0)
@@ -129,15 +149,18 @@ def test_request_time_completes_via_async_api() -> None:
     assert ("request_time_async", 120.0) in fed.calls
     assert ("request_time_complete",) in fed.calls
     assert ("disconnect_async",) not in fed.calls
+    assert fake_clock.monotonic() > 0.0, "pending polls must use the simulated clock"
 
 
-def test_request_time_times_out_and_aborts() -> None:
+def test_request_time_times_out_and_aborts(fake_clock: _FakeClock) -> None:
     from hares.helics.federate import request_time_with_timeout
 
     fed = _AsyncFakeFederate(completes_after=None)
     with pytest.raises(TimeoutError, match="was not granted time 60.0s within 0.2s"):
         request_time_with_timeout(fed, 60.0, timeout_s=0.2, fed_name="fed_d")
 
+    # The poll loop ran until the simulated deadline rather than firing early.
+    assert fake_clock.monotonic() >= 0.2
     assert ("disconnect_async",) in fed.calls, "stuck federate must be aborted non-blockingly"
     assert ("request_time_complete",) not in fed.calls
 
