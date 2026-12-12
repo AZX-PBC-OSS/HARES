@@ -447,6 +447,18 @@ class HELICSFleet:
                 must be registered. After entering execution mode, any missing
                 required key is logged as an error.
         """
+        # Validate before touching any state or registering anything: a
+        # rejected re-registration must leave the prior registrations, their
+        # handles, and the configs exactly as they were.
+        if (
+            per_dwelling_voltage_topics is not None
+            and len(per_dwelling_voltage_topics) != self._n_dwellings
+        ):
+            raise ValueError(
+                f"per_dwelling_voltage_topics length ({len(per_dwelling_voltage_topics)}) "
+                f"must match fleet size ({self._n_dwellings})"
+            )
+
         configs: list[HELICSSubscriptionConfig] = []
 
         self._sub_voltage_dwelling = []
@@ -457,11 +469,6 @@ class HELICSFleet:
             self._sub_voltage_all = None
 
         if per_dwelling_voltage_topics is not None:
-            if len(per_dwelling_voltage_topics) != self._n_dwellings:
-                raise ValueError(
-                    f"per_dwelling_voltage_topics length ({len(per_dwelling_voltage_topics)}) "
-                    f"must match fleet size ({self._n_dwellings})"
-                )
             for key in per_dwelling_voltage_topics:
                 subscription = self._fed.register_subscription(key, "double")
                 self._sub_voltage_dwelling.append(subscription)
@@ -559,6 +566,12 @@ class HELICSFleet:
                 step_drift = abs(granted - exit_time_s)
                 self._time_drift_cumulative_s += step_drift
                 step_count += 1
+                if step_count % 1000 == 0:
+                    _LOG.info(
+                        "Time drift at step %d: %.9f seconds",
+                        step_count,
+                        self._time_drift_cumulative_s,
+                    )
                 if (
                     self._max_time_drift_tolerance_s is not None
                     and self._time_drift_cumulative_s > self._max_time_drift_tolerance_s
@@ -1033,6 +1046,11 @@ class HELICSFleet:
             3  # aggregate power + reactive + grid interchange
             + len(self._pub_dwelling_power)
             + len(self._pub_dwelling_reactive)
+            + len(self._pub_dwelling_interchange)
+            + len(self._pub_dwelling_islanded)
+            + len(self._pub_dwelling_bus_voltage)
+            + len(self._pub_dwelling_unserved)
+            + len(self._pub_dwelling_excess)
             + sum(len(pubs) for pubs in self._pub_dwelling_zone_temp)
             + sum(len(pubs) for pubs in self._pub_dwelling_equipment_power)
             + sum(len(pubs) for pubs in self._pub_dwelling_equipment_soc)
@@ -1229,6 +1247,9 @@ class HELICSFleet:
 
     @staticmethod
     def _is_int_like(value: Any) -> bool:
+        # bool is an int subclass, but True/False are not dwelling indices.
+        if isinstance(value, bool):
+            return False
         if isinstance(value, int):
             return value >= 0
         if not isinstance(value, str):
@@ -1240,6 +1261,9 @@ class HELICSFleet:
 
     @staticmethod
     def _is_negative_int_like(value: Any) -> bool:
+        # bool is an int subclass, but True/False are not dwelling indices.
+        if isinstance(value, bool):
+            return False
         if isinstance(value, int):
             return value < 0
         if not isinstance(value, str):

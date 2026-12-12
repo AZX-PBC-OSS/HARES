@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -590,6 +591,31 @@ def test_helics_fleet_negative_dwelling_index_payload_rejected(
     assert fleet.applied_controls == []
 
 
+def test_fleet_int_like_predicates_reject_bools(monkeypatch: pytest.MonkeyPatch):
+    """bool is an int subclass, but True/False are not dwelling-index keys:
+    both predicates must refuse them while the non-negative and negative
+    integer/string behaviour is preserved."""
+    module, _fake_helics = _import_fleet_module(monkeypatch)
+    is_int_like = module.HELICSFleet._is_int_like
+    is_negative_int_like = module.HELICSFleet._is_negative_int_like
+
+    assert is_int_like(True) is False
+    assert is_int_like(False) is False
+    assert is_negative_int_like(True) is False
+    assert is_negative_int_like(False) is False
+
+    assert is_int_like(0) is True
+    assert is_int_like(7) is True
+    assert is_int_like(-1) is False
+    assert is_int_like("3") is True
+    assert is_int_like("-1") is False
+    assert is_int_like("relay") is False
+    assert is_negative_int_like(-1) is True
+    assert is_negative_int_like("-2") is True
+    assert is_negative_int_like(4) is False
+    assert is_negative_int_like("relay") is False
+
+
 def test_helics_fleet_time_offset_property(monkeypatch: pytest.MonkeyPatch):
     module, fake_helics = _import_fleet_module(monkeypatch)
     fleet = _FakeFleet(fake_helics.log)
@@ -618,6 +644,57 @@ def test_helics_fleet_per_dwelling_voltage_topics_length_validated(
         orchestrator.register_subscriptions(
             per_dwelling_voltage_topics=["topic_0", "topic_1"],
         )
+
+
+def test_fleet_rejected_reregistration_preserves_prior_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected re-registration is atomic: the per-dwelling voltage topic
+    length is validated before any state mutation or HELICS registration
+    call, so the prior registrations survive the rejection untouched."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_subscriptions(
+        voltage_topic="grid/voltage",
+        per_dwelling_voltage_topics=[f"grid/voltage_{i}" for i in range(len(fleet))],
+        control_topic="grid/control",
+        price_topic="grid/price",
+        frequency_topic="grid/frequency",
+        required_keys={"grid/voltage", "grid/control", "grid/price", "grid/frequency"},
+    )
+
+    prior_sub_all = orchestrator._sub_voltage_all
+    prior_sub_dwelling = list(orchestrator._sub_voltage_dwelling)
+    prior_sub_control = orchestrator._sub_control
+    prior_sub_price = orchestrator._sub_price
+    prior_sub_export_price = orchestrator._sub_export_price
+    prior_sub_ghg_intensity = orchestrator._sub_ghg_intensity
+    prior_sub_frequency = orchestrator._sub_frequency
+    prior_configs = list(orchestrator._subscription_configs)
+    prior_required_keys = set(orchestrator._required_subscription_keys)
+    prior_registration_calls = [
+        entry for entry in fake_helics.log if entry[0] == "register_subscription"
+    ]
+
+    with pytest.raises(ValueError, match="must match fleet size"):
+        orchestrator.register_subscriptions(
+            voltage_topic="grid/voltage_replacement",
+            per_dwelling_voltage_topics=["grid/voltage_0"],
+        )
+
+    assert orchestrator._sub_voltage_all is prior_sub_all
+    assert orchestrator._sub_voltage_dwelling == prior_sub_dwelling
+    assert orchestrator._sub_control is prior_sub_control
+    assert orchestrator._sub_price is prior_sub_price
+    assert orchestrator._sub_export_price is prior_sub_export_price
+    assert orchestrator._sub_ghg_intensity is prior_sub_ghg_intensity
+    assert orchestrator._sub_frequency is prior_sub_frequency
+    assert orchestrator._subscription_configs == prior_configs
+    assert orchestrator._required_subscription_keys == prior_required_keys
+    assert [
+        entry for entry in fake_helics.log if entry[0] == "register_subscription"
+    ] == prior_registration_calls
 
 
 class _MultiGrantFederate(_FakeFederate):
@@ -1030,6 +1107,64 @@ def test_fleet_run_loop_raises_when_cumulative_drift_exceeds_tolerance(
     assert fleet._step_count == 0, "the guard fires before the first step applies"
 
 
+class _LongFakeFleet(_FakeFleet):
+    """A lightweight long-horizon fleet: one dwelling, one zone, one
+    equipment, and an arbitrary step count for the periodic drift log."""
+
+    def __init__(self, log: list[tuple[Any, ...]], total_steps: int) -> None:
+        super().__init__(log)
+        self._total_steps_override = total_steps
+
+    def __len__(self) -> int:
+        return 1
+
+    def total_steps(self) -> int:
+        return self._total_steps_override
+
+    def telemetry(self, dwelling_index: int) -> Any:
+        zone_dict = {"names": ["Zone_0"], "temperature_c": [22.0]}
+        equip_dict = {"names": ["Equip_0"], "power_w": [1.0], "soc": [0.5], "modes": [1.0]}
+        return SimpleNamespace(
+            total_power_w=1.0,
+            reactive_power_var=0.1,
+            grid_interchange_w=1.0,
+            islanded=False,
+            bus_voltage_pu=1.0,
+            island_unserved_w=0.0,
+            island_excess_w=0.0,
+            zone=lambda: zone_dict,
+            equipment=lambda: equip_dict,
+            timestep_index=self._step_count,
+        )
+
+
+def test_fleet_run_logs_cumulative_drift_every_1000_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The fleet federate's periodic drift log matches the dwelling
+    federate's: every 1,000 steps an INFO record on "hares.helics.fleet"
+    reports the cumulative drift."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _LongFakeFleet(fake_helics.log, total_steps=2000)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications()
+
+    with caplog.at_level(logging.INFO, logger="hares.helics.fleet"):
+        orchestrator.run()
+
+    drift_records = [
+        record for record in caplog.records if "Time drift at step" in record.getMessage()
+    ]
+    assert [
+        (record.name, record.levelno, record.getMessage()) for record in drift_records
+    ] == [
+        ("hares.helics.fleet", logging.INFO, "Time drift at step 1000: 0.000000000 seconds"),
+        ("hares.helics.fleet", logging.INFO, "Time drift at step 2000: 0.000000000 seconds"),
+    ]
+    assert fleet._step_count == 2000
+
+
 def test_fleet_publishes_aggregate_grid_interchange(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1086,6 +1221,32 @@ def test_fleet_publishes_aggregate_grid_interchange(
         "the premise balance continues through the outage (the islands' internal imbalance)"
     )
     assert fed.publications["aggregate_grid_interchange_w"]._info == "units=W"
+
+
+def test_fleet_debug_publication_count_matches_actual_publishes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The debug publication count covers the whole publication surface,
+    including the grid-facing per-dwelling channels: on a heterogeneous
+    roster the logged count equals the publish calls actually executed."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log, zone_counts=[2, 1, 3], equip_counts=[1, 2, 1])
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications()
+
+    with caplog.at_level(logging.DEBUG, logger="hares.helics.fleet"):
+        orchestrator._publish_results()
+
+    publish_calls = sum(1 for entry in fake_helics.log if entry[0] == "publish")
+    count_records = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.DEBUG and "published" in record.getMessage()
+    ]
+    assert len(count_records) == 1
+    assert count_records[0].name == "hares.helics.fleet"
+    assert f"published {publish_calls} signals" in count_records[0].getMessage()
 
 
 def test_fleet_price_subscription_applies_to_every_dwelling(
