@@ -618,6 +618,76 @@ fn batched_pv_overrides_preserve_every_replacement() {
     }
 }
 
+/// HVAC curve replacements compose through both public entry points: a
+/// later file's directory reload must not restore an earlier sibling.
+#[test]
+fn hvac_overrides_preserve_sibling_replacements_through_both_public_paths() {
+    use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+    let dir = tempfile::tempdir().unwrap();
+    write_loadable_tree(dir.path());
+    write_complete_ev_mapping(dir.path());
+    std::fs::copy(
+        shipped_defaults_dir().join(DEFAULT_SCHEDULES_CSV),
+        dir.path().join(DEFAULT_SCHEDULES_CSV),
+    )
+    .expect("the parsed-defaults fixture carries its schedule profiles");
+    for parent in ["hvac_cooling", "hvac_heating"] {
+        let curve_dir = dir.path().join(parent);
+        std::fs::create_dir(&curve_dir).unwrap();
+        for name in ["air_conditioner.csv", "ashp_cooler.csv"] {
+            write_complete_hvac_csv(&curve_dir.join(name));
+        }
+    }
+
+    let source = ParsedDefaults::parse(&DefaultsSource::directory(dir.path()))
+        .expect("the base defaults load");
+    for parent in ["hvac_cooling", "hvac_heating"] {
+        let curve_dir = dir.path().join(parent);
+        let replacement = |name: &str, value: &str| {
+            std::fs::read_to_string(curve_dir.join(name))
+                .expect("the base curve reads")
+                .replace("a_eir_t,-0.30428", &format!("a_eir_t,{value}"))
+        };
+        let air = replacement("air_conditioner.csv", "-0.5");
+        let ashp = replacement("ashp_cooler.csv", "-0.75");
+        let assert_effective = |store: &DefaultsStore| {
+            for (name, expected) in [("Air Conditioner", -0.5), ("ASHP Cooler", -0.75)] {
+                let curves = if parent == "hvac_cooling" {
+                    store.hvac_cooling_coefficients(name)
+                } else {
+                    store.hvac_heating_coefficients(name)
+                };
+                assert_eq!(
+                    curves.expect("the replaced curve remains loaded").variants[0]
+                        .eir_t
+                        .coeffs[0],
+                    expected,
+                    "the sibling replacement survives for {parent}/{name}"
+                );
+            }
+        };
+
+        let air_path = format!("{parent}/air_conditioner.csv");
+        let ashp_path = format!("{parent}/ashp_cooler.csv");
+        let chained = source
+            .with_file(&air_path, InputSource::Text(air.clone().into()))
+            .and_then(|defaults| {
+                defaults.with_file(&ashp_path, InputSource::Text(ashp.clone().into()))
+            })
+            .expect("chained HVAC replacements load");
+        assert_effective(&chained.store());
+
+        let files = BTreeMap::from([
+            (air_path, InputSource::Text(air.into())),
+            (ashp_path, InputSource::Text(ashp.into())),
+        ]);
+        let batched = DefaultsStore::load_with_overrides(dir.path(), &files)
+            .expect("batched HVAC replacements load");
+        assert_effective(&batched);
+    }
+}
+
 /// A replacement of a file two loaders read refreshes every input-log
 /// entry for that path: no stale base bytes survive, and the entry count
 /// and load order are unchanged.

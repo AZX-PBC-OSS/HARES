@@ -2548,6 +2548,11 @@ mod tests {
             ("standalone cr", "h\rr1\rr2\r", &[1, 2, 3]),
             ("blank then comment", "h\n\n#c\nr1\n", &[1, 4]),
             ("consecutive comments", "h\n#c\n#d\nr1\n", &[1, 4]),
+            (
+                "quoted multiline before comments",
+                "h\n\"multi\nline\"\r\n#c\r\n\r\nr1\n",
+                &[1, 2, 6],
+            ),
             ("cr-terminated comment", "h\r#c\rr\r\nx\n", &[1, 4]),
         ];
         for (name, source, expected) in cases {
