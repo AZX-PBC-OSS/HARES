@@ -24,10 +24,13 @@ use super::elements::*;
 use crate::defaults::DefaultsStore;
 use crate::draw_profile::{DistributionSystem, FixtureEfficiency, combined_daily_hot_water_l};
 
-/// ANSI/RESNET 301 on-time fractions for gas tankless parasitic power, indexed by 1–5 bedrooms.
+/// ANSI/RESNET 301 on-time fractions for combustion tankless parasitic power,
+/// indexed by 1-5 bedrooms. OCHRE assigns the bedroom-indexed
+/// `5 + 60 * on_time_frac` standby parasitic to every non-electric
+/// instantaneous unit (`ochre/utils/hpxml.py:1188-1190`).
 const TANKLESS_ON_TIME_FRACS: [f64; 5] = [0.0269, 0.0333, 0.0397, 0.0462, 0.0529];
 
-/// Compute gas tankless parasitic power (W) from bedroom count.
+/// Compute combustion tankless parasitic power (W) from bedroom count.
 ///
 /// Formula: `5 + 60 * on_time_frac` where `on_time_frac` is from the RESNET 301 table.
 /// Bedroom count rounded to nearest integer, clamped to [1, 5].
@@ -411,7 +414,7 @@ pub(super) fn resolve_water_heaters(
                     uniform_energy_factor,
                     heating_capacity_w,
                     setpoint_c,
-                    parasitic_power_w: (fuel == FuelType::Gas)
+                    parasitic_power_w: (fuel != FuelType::Electric)
                         .then(|| tankless_parasitic_power_w(n_bedrooms.expect("n_bedrooms always Some; parse_avg_water_draw_and_bedrooms resolves the count from the HPXML or errors"))),
                     performance_adjustment: Some(perf_adj),
                     inlet_temp_c: None,
@@ -423,6 +426,7 @@ pub(super) fn resolve_water_heaters(
                     zone_type: zone_name.clone(),
                     min_flow_kg_s: None,
                     min_flow_gpm: None,
+                    fixture_delivery_temp_c: None,
                 };
                 typed_spec(name.clone(), fuel, cfg, defaults)?
             }
@@ -1452,6 +1456,7 @@ fn try_build_tankless_wh_config(
         zone_type: param_str(params, "zone_type"),
         min_flow_kg_s: None,
         min_flow_gpm: None,
+        fixture_delivery_temp_c: param_f64(params, "fixture_delivery_temp_c"),
     };
     Ok(EquipmentConfig::from_typed(
         name.to_string(),
@@ -2544,6 +2549,101 @@ mod tests {
             cfg.parasitic_power_w.is_none(),
             "electric tankless must not have parasitic_power_w"
         );
+    }
+
+    /// Resolve the tankless config for an HPXML instantaneous unit of the
+    /// given fuel with three bedrooms.
+    fn resolve_tankless_config_for_fuel(fuel: &str) -> TanklessWaterHeaterConfig {
+        let xml = format!(
+            r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                      <ConditionedFloorArea units="ft2">1800</ConditionedFloorArea>
+                      <ConditionedBuildingVolume units="ft3">14400</ConditionedBuildingVolume>
+                      <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <WaterHeating>
+                    <HotWaterDistribution>
+                      <SystemType>
+                        <Standard>
+                          <PipingLength units="ft">30</PipingLength>
+                        </Standard>
+                      </SystemType>
+                    </HotWaterDistribution>
+                    <WaterHeatingSystem>
+                      <SystemIdentifier id="wh1"/>
+                      <FuelType>{fuel}</FuelType>
+                      <WaterHeaterType>instantaneous water heater</WaterHeaterType>
+                      <HotWaterTemperature units="F">120</HotWaterTemperature>
+                      <EnergyFactor>0.91</EnergyFactor>
+                      <HeatingCapacity>45000</HeatingCapacity>
+                    </WaterHeatingSystem>
+                  </WaterHeating>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+            "#
+        );
+        let root = parse_xml_document(&xml).expect("xml must parse");
+        let building = building_for_test(&root);
+
+        let mut specs = Vec::new();
+        resolve_water_heaters(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            &DefaultsStore::empty(),
+            &mut specs,
+            None,
+            &mut Vec::new(),
+        )
+        .expect("water heaters must resolve");
+
+        specs
+            .iter()
+            .find(|s| s.name.contains("Tankless"))
+            .expect("tankless spec must be emitted")
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("tankless config")
+    }
+
+    /// Propane and fuel-oil instantaneous units carry the same OCHRE
+    /// bedroom-indexed combustion standby parasitic as natural gas: OCHRE
+    /// assigns `5 + 60 * on_time_frac` to every non-electric instantaneous
+    /// unit (`ochre/utils/hpxml.py:1188-1190`).
+    #[test]
+    fn combustion_tankless_parasitic_power_covers_propane_and_oil() {
+        let expected_w = 5.0 + 60.0 * 0.0397_f64;
+        for fuel in ["propane", "fuel oil"] {
+            let cfg = resolve_tankless_config_for_fuel(fuel);
+            assert_eq!(
+                cfg.parasitic_power_w,
+                Some(expected_w),
+                "{fuel} tankless must receive the OCHRE bedroom-indexed parasitic"
+            );
+        }
+    }
+
+    /// The post-autosize typed-config rebuild preserves the fixture delivery
+    /// temperature it was configured with.
+    #[test]
+    fn rebuild_preserves_the_tankless_fixture_delivery_temp_c() {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "fixture_delivery_temp_c".to_string(),
+            serde_json::json!(43.5),
+        );
+        let cfg = rebuild_wh_typed_config("Tankless Water Heater", &params)
+            .expect("tankless rebuilds from params");
+        let typed: TanklessWaterHeaterConfig = cfg.typed().expect("tankless config");
+        assert_eq!(typed.fixture_delivery_temp_c, Some(43.5));
     }
 
     /// An HPXML whose construction names no NumberofBedrooms fails the

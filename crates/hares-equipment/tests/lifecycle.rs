@@ -1012,6 +1012,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 zone_type: None,
                 min_flow_kg_s: None,
                 min_flow_gpm: None,
+                fixture_delivery_temp_c: None,
             },
         ),
         "Gas Tankless Water Heater" => typed_alias_config(
@@ -1036,6 +1037,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 zone_type: None,
                 min_flow_kg_s: None,
                 min_flow_gpm: None,
+                fixture_delivery_temp_c: None,
             },
         ),
         "Heat Pump Water Heater" | "HPWH" => typed_alias_config(

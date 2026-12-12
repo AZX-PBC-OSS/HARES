@@ -98,6 +98,7 @@ fn tankless_schedule_sources_round_trip_and_init() {
         zone_type: None,
         min_flow_kg_s: None,
         min_flow_gpm: None,
+        fixture_delivery_temp_c: None,
     };
 
     let serialized = serde_json::to_value(&cfg).expect("serialize tankless config");

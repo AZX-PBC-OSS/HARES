@@ -23,9 +23,9 @@ use super::siting::Siting;
 use super::step_setpoint_c;
 use super::tank_thermostat_update;
 use super::wh_config::TanklessWaterHeaterConfig;
+use super::{DEFAULT_FIXTURE_DELIVERY_TEMP_C, DEFAULT_SETPOINT_C, tmv_hot_fraction};
 use crate::config::{constructor_equipment_id, equipment_id_from_config};
 
-const DEFAULT_SETPOINT_C: f64 = 51.666_666_7;
 const DEFAULT_EF: f64 = 0.9;
 /// Default rated thermal capacity (W). OCHRE uses 20 kW for tankless.
 const DEFAULT_MAX_THERMAL_POWER_W: f64 = 20_000.0;
@@ -75,12 +75,16 @@ pub struct TanklessWH {
     /// Transient power limit from PowerLimit control signal (W thermal).
     /// Applied per-step as `min(rated, limit)`. Reset to `None` each step.
     power_limit_w: Option<f64>,
-    /// Continuous electric standby draw for the gas electronic ignition controller (W).
-    /// Only applies when `fuel_type` is Gas; always present regardless of burner state.
+    /// Continuous electric standby draw for a combustion unit's ignition
+    /// controller (W). Applies when `fuel_type` is not electric; always
+    /// present regardless of burner state.
     parasitic_power_w: f64,
     duty_cycle: f64,
     mode_override: Option<OperatingMode>,
     inlet_temp_c: f64,
+    /// TMV fixture delivery temperature [C] the fixture draw is tempered to.
+    /// Appliance draws stay untempered. Defaults to 40.6 C.
+    fixture_delivery_temp_c: f64,
     draw_flow_rate_kg_s: f64,
     draw_flow_rate_kg_s_source: Option<ScheduleSource>,
     mains_temp_c_source: Option<ScheduleSource>,
@@ -164,10 +168,11 @@ impl TanklessWH {
             min_flow_kg_s: 0.0,
             rated_thermal_power_w: DEFAULT_MAX_THERMAL_POWER_W,
             power_limit_w: None,
-            parasitic_power_w: 7.38,
+            parasitic_power_w: 0.0,
             duty_cycle: 1.0,
             mode_override: None,
             inlet_temp_c: 10.0,
+            fixture_delivery_temp_c: DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             draw_flow_rate_kg_s: 0.0,
             draw_flow_rate_kg_s_source: None,
             mains_temp_c_source: None,
@@ -255,6 +260,9 @@ impl TanklessWH {
 
         self.setpoint_c = c.setpoint_c.unwrap_or(DEFAULT_SETPOINT_C);
         self.configured_setpoint_c = self.setpoint_c;
+        self.fixture_delivery_temp_c = c
+            .fixture_delivery_temp_c
+            .unwrap_or(DEFAULT_FIXTURE_DELIVERY_TEMP_C);
 
         // Fallback chain for efficiency factor:
         // 1. energy_factor — pre-2015 EF test procedure value (direct use).
@@ -473,42 +481,57 @@ impl Equipment for TanklessWH {
                     })
                     .map(|v| v.max(0.0))
             })
-            .transpose()?;
-        let total_draw_kg_s = schedule_draw_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
+            .transpose()?
+            .unwrap_or(0.0);
+        let total_draw_kg_s = schedule_draw_kg_s + appliance_draw_kg_s;
+
+        // Only the fixture draw is tempered: its hot fraction passes through
+        // the heat exchanger, the rest is cold mains blended at the fixture.
+        // Appliance draws take hot water directly and stay untempered.
+        let fixture_hot_kg_s = schedule_draw_kg_s
+            * tmv_hot_fraction(self.fixture_delivery_temp_c, setpoint_c, inlet_temp_c);
+        let nominal_hot_draw_kg_s = fixture_hot_kg_s + appliance_draw_kg_s;
 
         let draw_volume_l =
             total_draw_kg_s * dt.as_secs_f64() / water_density_kg_m3(inlet_temp_c) * 1000.0;
         self.draw_tracker
             .accumulate(draw_volume_l, env.current_time.hour());
 
-        let (thermal_output_w, outlet_temp_c) =
-            if mode == OperatingMode::Heating && total_draw_kg_s > self.min_flow_kg_s {
-                // Unclamped thermal demand to reach setpoint.
-                let demand_w = total_draw_kg_s * CP_LIQUID_WATER_J_KG_K * delta_t_c * duty;
+        // The heat exchanger can only fire on real hot-side flow; every
+        // non-firing branch adds no heat and passes water through at inlet.
+        let can_heat = mode == OperatingMode::Heating
+            && nominal_hot_draw_kg_s > self.min_flow_kg_s
+            && delta_t_c > 0.0
+            && duty > 0.0
+            && effective_max_w > 0.0;
 
-                let capacity_w = effective_max_w * duty;
-
-                if demand_w <= capacity_w {
-                    // Within capacity: deliver setpoint temperature.
-                    (demand_w, setpoint_c)
-                } else {
-                    // Over-capacity: clamp time-averaged output. Outlet temperature
-                    // uses effective_max_w (rated power, optionally capped by PowerLimit).
-                    // The heater fires at effective_max_w during its on-fraction:
-                    // duty-cycle-only → effective_max_w == rated (100% fire during on-phase);
-                    // PowerLimit → effective_max_w < rated (firing rate is actively limited,
-                    // so the burner never reaches full nameplate rating).
-                    let outlet_c =
-                        inlet_temp_c + effective_max_w / (total_draw_kg_s * CP_LIQUID_WATER_J_KG_K);
-                    (capacity_w, outlet_c)
-                }
-            } else if mode == OperatingMode::Heating {
-                // Heating mode but flow at or below minimum threshold: no burner output.
-                (0.0, setpoint_c)
+        let (thermal_output_w, outlet_temp_c) = if can_heat {
+            // Instantaneous thermal demand of the hot-side flow to reach
+            // setpoint, before the duty-cycle time averaging.
+            let demand_inst_w = nominal_hot_draw_kg_s * CP_LIQUID_WATER_J_KG_K * delta_t_c;
+            if demand_inst_w <= effective_max_w {
+                // Within capacity: deliver setpoint temperature.
+                (demand_inst_w * duty, setpoint_c)
             } else {
-                // Off: outlet equals inlet.
-                (0.0, inlet_temp_c)
-            };
+                // Over-capacity: the burner fires at `effective_max_w` during
+                // its on-fraction, and the outlet temperature solves the
+                // coupled TMV and heat-exchanger equilibrium at that power.
+                let outlet_c = over_capacity_outlet_temp_c(
+                    inlet_temp_c,
+                    setpoint_c,
+                    self.fixture_delivery_temp_c,
+                    schedule_draw_kg_s,
+                    appliance_draw_kg_s,
+                    effective_max_w,
+                );
+                (effective_max_w * duty, outlet_c)
+            }
+        } else {
+            // Non-firing (Off, hot flow at or below minimum, setpoint at or
+            // below inlet, zero duty, or zero capacity): zero heat added,
+            // water passes through at inlet temperature.
+            (0.0, inlet_temp_c)
+        };
 
         let fuel_input_w = thermal_output_w / self.efficiency_factor;
         let mut fuel_w_for_core = None;
@@ -548,8 +571,10 @@ impl Equipment for TanklessWH {
                 fuel_type: self.fuel_type,
                 consumption_w: fuel_input_w.max(0.0),
             });
-            // Gas ignition controller draws electricity continuously regardless of
-            // burner state (OCHRE/ANSI RESNET 301 standby parasitic).
+            // A combustion unit's ignition controller draws electricity
+            // continuously regardless of burner state: the OCHRE
+            // bedroom-indexed standby parasitic (ochre/utils/hpxml.py:1188-1190)
+            // or a configured override.
             // Grid outage guard and Rule R1 Q as above.
             let parasitic_w = if !env.grid.bus_energized() {
                 0.0
@@ -852,7 +877,7 @@ pub fn register_with_registry(registry: &mut EquipmentRegistry) {
 /// Build port declarations for a tankless water heater.
 ///
 /// Electric: one Electrical port only.
-/// Gas: one Fuel port + one Electrical port (for the ignition controller parasitic).
+/// Combustion: one Fuel port + one Electrical port (for the ignition controller parasitic).
 fn build_ports(fuel_type: FuelType) -> Vec<PortDeclaration> {
     let dhw_port = PortDeclaration::fluid(super::DHW_DEMAND_LOOP, FluidType::Water);
     if fuel_type == FuelType::Electric {
@@ -875,6 +900,46 @@ fn core_capabilities_for_fuel(fuel_type: FuelType) -> CoreCapabilities {
     capabilities
 }
 
+/// The heat-exchanger outlet temperature when the instantaneous demand
+/// exceeds `effective_max_w`, solving the coupled TMV and heat-exchanger
+/// equilibrium in closed form with no iteration.
+///
+/// The burner delivers exactly `effective_max_w`, so the outlet is the
+/// temperature that makes the hot-side flow carry that power. The fixture
+/// draw is tempered to `fixture_delivery_temp_c` by the thermostatic mixing
+/// valve; the appliance draw leaves the exchanger untempered. The solution is
+/// continuous at both `q_at_fix_w` (the power at which the valve first needs
+/// no cold dilution) and the within-capacity boundary at `setpoint_c`.
+fn over_capacity_outlet_temp_c(
+    inlet_temp_c: f64,
+    setpoint_c: f64,
+    fixture_delivery_temp_c: f64,
+    fixture_draw_kg_s: f64,
+    appliance_draw_kg_s: f64,
+    effective_max_w: f64,
+) -> f64 {
+    let cp = CP_LIQUID_WATER_J_KG_K;
+    // Cold mains already satisfies the fixture target: only the untempered
+    // appliance draw reaches the exchanger (the caller guarantees it is
+    // positive, since the hot-side flow exceeds the firing threshold).
+    if fixture_delivery_temp_c <= inlet_temp_c {
+        return inlet_temp_c + effective_max_w / (appliance_draw_kg_s * cp);
+    }
+    if fixture_delivery_temp_c < setpoint_c {
+        let dt_fix = fixture_delivery_temp_c - inlet_temp_c;
+        let q_fix_w = fixture_draw_kg_s * cp * dt_fix;
+        let q_at_fix_w = (fixture_draw_kg_s + appliance_draw_kg_s) * cp * dt_fix;
+        if appliance_draw_kg_s > 0.0 && effective_max_w > q_at_fix_w {
+            // The valve holds the fixture at its target; the surplus heats
+            // the untempered appliance draw above it.
+            return inlet_temp_c + (effective_max_w - q_fix_w) / (appliance_draw_kg_s * cp);
+        }
+    }
+    // The valve saturates at full hot, or the target is at or above the
+    // setpoint: the whole mixed draw passes through the exchanger.
+    inlet_temp_c + effective_max_w / ((fixture_draw_kg_s + appliance_draw_kg_s) * cp)
+}
+
 fn default_telemetry() -> Telemetry {
     let mut telemetry = Telemetry::with_capacity(6);
     telemetry.insert(tk::OUTLET_TEMP_C, 0.0);
@@ -894,7 +959,7 @@ fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::power_w(tk::FUEL_INPUT_W, "Input fuel/electric power"),
         TelemetryField::power_w(
             tk::PARASITIC_ELECTRIC_W,
-            "Gas ignition controller standby electric draw (gas units only)",
+            "Combustion ignition controller standby electric draw (non-electric units)",
         ),
         TelemetryField::power_kvar(
             tk::REACTIVE_POWER_KVAR,
@@ -919,13 +984,14 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        EnvironmentState, FuelType, GridState, PortDeclaration, PortSlots, WeatherState, ZoneId,
-        ZoneState, telemetry_keys as tk,
+        EnvironmentState, FuelType, GridState, PortDeclaration, PortSlots, ScheduleSourceConfig,
+        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
 
     use super::DEFAULT_EF;
+    use super::DEFAULT_SETPOINT_C;
     use super::TanklessWH;
     use crate::water_heater::DHW_DEMAND_LOOP;
     use crate::{Equipment, EquipmentConfig, TanklessWaterHeaterConfig};
@@ -976,6 +1042,12 @@ mod tests {
             price_signal: Default::default(),
             electrical: Default::default(),
         }
+    }
+
+    fn env_with_mains(mains_c: f64) -> EnvironmentState {
+        let mut env = env();
+        env.weather.mains_temp_c = mains_c;
+        env
     }
 
     #[test]
@@ -1125,6 +1197,7 @@ mod tests {
             uniform_energy_factor: None,
             heating_capacity_w: Some(30_000.0),
             setpoint_c: Some(50.0),
+            fixture_delivery_temp_c: None,
             parasitic_power_w: Some(7.38),
             performance_adjustment: None,
             inlet_temp_c: Some(20.0),
@@ -1286,7 +1359,7 @@ mod tests {
         eq.step(&env(), Duration::from_secs(60), &mut ports)
             .unwrap();
 
-        let expected_thermal = 0.2 * CP_LIQUID_WATER_J_KG_K * (50.0 - 20.0);
+        let expected_thermal = 0.2 * CP_LIQUID_WATER_J_KG_K * (40.6 - 20.0);
         let expected_input = expected_thermal / 0.8;
 
         assert!(
@@ -1597,11 +1670,12 @@ mod tests {
     // --- New capacity-limiting tests ---
 
     /// Normal operation: demand is within capacity, so setpoint is delivered.
-    /// Config: flow=0.2 kg/s, delta_T=30 K → demand = 0.2*CP_LIQUID_WATER*30 ≈ 25,098 W.
+    /// Config: flow=0.2 kg/s, delta_T to the 40.6 C fixture target = 20.6 K
+    /// → demand = 0.2*CP_LIQUID_WATER*20.6 ≈ 17,222 W.
     /// With max_thermal_power_w=30,000 W this is within capacity.
     #[test]
     fn normal_operation_within_capacity_delivers_setpoint() {
-        // demand_w = 0.2 * CP_LIQUID_WATER_J_KG_K * 30 ≈ 25,098 W < 30,000 W capacity
+        // demand_w = 0.2 * CP_LIQUID_WATER_J_KG_K * 20.6 ≈ 17,222 W < 30,000 W capacity
         let cap = config_with_capacity(30_000.0);
         let mut eq = TanklessWH::new(cap.clone());
         eq.init(&cap, &env()).unwrap();
@@ -1611,7 +1685,7 @@ mod tests {
         let outlet = eq.telemetry().get(tk::OUTLET_TEMP_C).unwrap();
         let thermal = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
         let fuel = eq.telemetry().get(tk::FUEL_INPUT_W).unwrap();
-        let expected_thermal = 0.2 * CP_LIQUID_WATER_J_KG_K * 30.0;
+        let expected_thermal = 0.2 * CP_LIQUID_WATER_J_KG_K * 20.6;
 
         assert!(
             (outlet - 50.0).abs() < 1e-6,
@@ -1754,14 +1828,14 @@ mod tests {
         );
     }
 
-    /// Exactly at capacity boundary: demand == capacity → outlet == setpoint.
+    /// Exactly at capacity boundary: tempered demand == capacity → outlet == setpoint.
     #[test]
     fn at_capacity_boundary_delivers_setpoint() {
-        // demand_w = m_dot * cp * delta_T
-        // capacity = demand exactly when m_dot = capacity / (cp * delta_T)
-        let delta_t = 30.0_f64;
-        let capacity_w = 20_000.0_f64;
-        let m_dot = capacity_w / (CP_LIQUID_WATER_J_KG_K * delta_t);
+        // Construct capacity from the hot-side demand's own floating-point
+        // operations, making the <= boundary exact rather than one ULP away.
+        let m_dot = 20_000.0 / (CP_LIQUID_WATER_J_KG_K * (40.6 - 20.0));
+        let hot_draw_kg_s = m_dot * ((40.6 - 20.0) / (50.0 - 20.0));
+        let capacity_w = hot_draw_kg_s * CP_LIQUID_WATER_J_KG_K * (50.0 - 20.0);
 
         let mut typed = typed_config();
         typed.draw_flow_rate_kg_s = Some(m_dot);
@@ -2052,12 +2126,11 @@ mod tests {
             "burner must be producing heat in this test"
         );
 
-        // Electrical port must include at least the parasitic draw.
-        let parasitic_w = 7.38 / 1_000.0;
-        assert!(
-            ports.electrical.load_power_w >= parasitic_w - 1e-9,
-            "gas electrical draw must include at least parasitic_power_w ({parasitic_w:.6} kW), got {}",
-            ports.electrical.load_power_w
+        // Electrical port carries exactly the parasitic draw for a combustion unit.
+        let parasitic_w = 7.38;
+        assert_eq!(
+            ports.electrical.load_power_w, parasitic_w,
+            "gas electrical draw must equal parasitic_power_w ({parasitic_w:.6} W)"
         );
         // Fuel port must still have the burner consumption.
         assert!(
@@ -2169,7 +2242,7 @@ mod tests {
         );
     }
 
-    /// Electric tankless must not have any parasitic draw (gas-only feature).
+    /// Electric tankless must not have any parasitic draw (combustion-only feature).
     #[test]
     fn electric_tankless_has_no_parasitic_draw_when_off() {
         use hares_types::{ControlSignal, OperatingMode};
@@ -2204,42 +2277,6 @@ mod tests {
     /// inlet requires more energy to reach setpoint.
     #[test]
     fn tankless_wh_uses_dynamic_mains_temp_from_environment() {
-        fn env_with_mains(mains_c: f64) -> EnvironmentState {
-            EnvironmentState {
-                ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
-                zones: vec![ZoneState {
-                    id: ZoneId(1),
-                    temperature_c: 21.0,
-                    humidity_ratio: 0.008,
-                    volume_m3: 200.0,
-                }],
-                weather: WeatherState {
-                    outdoor_temp_c: 10.0,
-                    mains_temp_c: mains_c,
-                    ..Default::default()
-                },
-                grid: hares_types::GridState {
-                    voltage_pu: 1.0,
-                    frequency_hz: 60.0,
-                    nominal_frequency_hz: 60.0,
-                    island_bus_voltage_pu: None,
-                },
-                schedule_row: None,
-                unavailable_periods: hares_types::UnavailablePeriodState::default(),
-                domains: hares_types::DomainSlots::default(),
-                equipment_telemetry: std::collections::HashMap::new(),
-                equipment_core: std::collections::HashMap::new(),
-                current_time: FixedOffset::east_opt(0)
-                    .expect("UTC offset")
-                    .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
-                    .single()
-                    .expect("valid"),
-                time_res: ChronoDuration::seconds(60),
-                price_signal: Default::default(),
-                electrical: Default::default(),
-            }
-        }
-
         let cfg = {
             let mut typed = typed_config();
             typed.heating_capacity_w = Some(60_000.0);
@@ -2274,12 +2311,12 @@ mod tests {
              cold={thermal_cold:.1}W warm={thermal_warm:.1}W"
         );
 
-        // Verify the values align with exact physics: Q = m_dot * Cp * (Tset - Tinlet)
+        // Verify the values align with exact physics: Q = m_dot * Cp * (T_fix - Tinlet)
         let cp = CP_LIQUID_WATER_J_KG_K;
         let m_dot = 0.2_f64;
-        let tset = 50.0_f64;
-        let expected_cold = m_dot * cp * (tset - 5.0);
-        let expected_warm = m_dot * cp * (tset - 25.0);
+        let t_fix = 40.6_f64;
+        let expected_cold = m_dot * cp * (t_fix - 5.0);
+        let expected_warm = m_dot * cp * (t_fix - 25.0);
         assert!(
             (thermal_cold - expected_cold).abs() < 1.0,
             "thermal output with 5°C inlet must be ≈{expected_cold:.1}W, got {thermal_cold:.1}W"
@@ -2367,12 +2404,13 @@ mod tests {
         );
     }
 
-    /// With min_flow_kg_s = 0.03, flow of 0.04 kg/s exceeds the threshold
-    /// and must produce non-zero thermal output.
+    /// With min_flow_kg_s = 0.03, a 0.05 kg/s mixed draw whose tempered hot
+    /// fraction (0.05 * 20.6/30 ≈ 0.034 kg/s) exceeds the threshold must
+    /// produce non-zero thermal output.
     #[test]
     fn flow_above_min_threshold_produces_thermal_output() {
         let mut typed = typed_config();
-        typed.draw_flow_rate_kg_s = Some(0.04);
+        typed.draw_flow_rate_kg_s = Some(0.05);
         typed.min_flow_kg_s = Some(0.03);
         let cfg = config_from_typed(typed);
 
@@ -2383,11 +2421,11 @@ mod tests {
 
         assert!(
             eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap() > 0.0,
-            "flow 0.04 kg/s above min_flow_kg_s=0.03 must produce non-zero thermal output"
+            "a 0.05 kg/s draw above the min_flow_kg_s=0.03 hot threshold must produce non-zero thermal output"
         );
         assert!(
             eq.telemetry().get(tk::FUEL_INPUT_W).unwrap() > 0.0,
-            "flow 0.04 kg/s above min_flow_kg_s=0.03 must produce non-zero fuel input"
+            "a 0.05 kg/s draw above the min_flow_kg_s=0.03 hot threshold must produce non-zero fuel input"
         );
     }
 
@@ -2523,5 +2561,354 @@ mod tests {
             message.contains("in between somewhere"),
             "the error must name the unresolved zone_type, got: {message}"
         );
+    }
+
+    // --- Tempered fixture delivery physics ---
+
+    /// Build a tankless config with the fields the tempering tests vary.
+    fn tankless_for_test(
+        setpoint_c: f64,
+        draw_kg_s: f64,
+        capacity_w: f64,
+        fixture_delivery_temp_c: Option<f64>,
+        appliance_draw_kg_s: Option<f64>,
+    ) -> EquipmentConfig {
+        let mut typed = typed_config();
+        typed.setpoint_c = Some(setpoint_c);
+        typed.draw_flow_rate_kg_s = Some(draw_kg_s);
+        typed.heating_capacity_w = Some(capacity_w);
+        typed.fixture_delivery_temp_c = fixture_delivery_temp_c;
+        typed.appliance_draw_flow_rate_source = appliance_draw_kg_s.map(constant_schedule_source);
+        config_from_typed(typed)
+    }
+
+    /// A serializable constant-valued schedule source: the internally tagged
+    /// `ScheduleSourceConfig` cannot represent its bare-float `Constant`
+    /// variant, so a flat daily profile carries the value instead.
+    fn constant_schedule_source(value: f64) -> ScheduleSourceConfig {
+        ScheduleSourceConfig::DailyProfile {
+            weekday: [value; 24],
+            weekend: [value; 24],
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        }
+    }
+
+    /// Step a unit once and return `(thermal_output_w, outlet_temp_c)`.
+    fn stepped_output(eq: &mut TanklessWH, env: &EnvironmentState) -> (f64, f64) {
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(env, Duration::from_secs(60), &mut ports).unwrap();
+        (
+            eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap(),
+            eq.telemetry().get(tk::OUTLET_TEMP_C).unwrap(),
+        )
+    }
+
+    /// The tempered fixture load is the untempered "heat all flow to setpoint"
+    /// load divided by the first-law ratio `(T_set - T_in)/(T_fix - T_in)`.
+    #[test]
+    fn fixture_tempering_reduces_thermal_load_by_the_first_law_ratio() {
+        for (mains_c, expected_ratio) in [(28.08, 1.884), (22.06, 1.597), (17.05, 1.470)] {
+            let env = env_with_mains(mains_c);
+            let untempered = tankless_for_test(
+                DEFAULT_SETPOINT_C,
+                0.1,
+                30_000.0,
+                Some(DEFAULT_SETPOINT_C),
+                None,
+            );
+            let tempered = tankless_for_test(DEFAULT_SETPOINT_C, 0.1, 30_000.0, None, None);
+            let mut untempered_eq = TanklessWH::new(untempered.clone());
+            untempered_eq.init(&untempered, &env).unwrap();
+            let mut tempered_eq = TanklessWH::new(tempered.clone());
+            tempered_eq.init(&tempered, &env).unwrap();
+            let (untempered_w, _) = stepped_output(&mut untempered_eq, &env);
+            let (tempered_w, _) = stepped_output(&mut tempered_eq, &env);
+            let ratio = untempered_w / tempered_w;
+            assert!(
+                (ratio - expected_ratio).abs() < 1e-3,
+                "mains {mains_c} C: untempered/tempered load must be {expected_ratio}, got {ratio}"
+            );
+        }
+    }
+
+    /// A fixture target at or above the setpoint cannot be reached by cold
+    /// dilution, so tempering is inert: the full draw heats to setpoint.
+    #[test]
+    fn fixture_tempering_is_inert_when_the_target_is_at_or_above_setpoint() {
+        let env = env_with_mains(20.0);
+        let expected = 0.1 * CP_LIQUID_WATER_J_KG_K * (50.0 - 20.0);
+        for fixture_delivery_temp_c in [Some(50.0), Some(60.0)] {
+            let cfg = tankless_for_test(50.0, 0.1, 30_000.0, fixture_delivery_temp_c, None);
+            let mut eq = TanklessWH::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+            assert!(
+                (thermal_w - expected).abs() < 1e-6,
+                "target {fixture_delivery_temp_c:?} must leave the load untempered: got {thermal_w}"
+            );
+            assert!((outlet_c - 50.0).abs() < 1e-6);
+        }
+    }
+
+    /// The fixture draw is tempered but the appliance draw is not: the hot
+    /// flow is `m_fix * tmv + m_app`, while the tracked draw volume is the
+    /// full mixed flow.
+    #[test]
+    fn fixture_and_appliance_draws_mix_tempered_and_untempered() {
+        let env = env_with_mains(20.0);
+        let cfg = tankless_for_test(50.0, 0.1, 30_000.0, None, Some(0.02));
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        // The plan's first-law value: the hot-side flow is
+        // 0.1 * 20.6/30 + 0.02 = 0.088666... kg/s, delivering
+        // 0.088666... * 4180 * 30 = 11,118.8 W.
+        let thermal_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (thermal_w - 11_118.8).abs() < 1e-6,
+            "combined tempered fixture + untempered appliance draw must deliver 11,118.8 W, got {thermal_w}"
+        );
+        assert!(
+            (eq.telemetry().get(tk::DRAW_FLOW_RATE_KG_S).unwrap() - 0.12).abs() < 1e-12,
+            "the tracked draw volume is the full mixed flow"
+        );
+    }
+
+    /// Over-capacity with a tempered fixture draw solves the coupled TMV and
+    /// heat-exchanger equilibrium: the burner delivers exactly `Q_max`, and
+    /// the reconstructed hot-side flow carries it. The cases straddle the
+    /// `q_at_fix_w` boundary (where the valve first needs no cold dilution),
+    /// including the boundary point itself, whose outlet is the fixture
+    /// target.
+    #[test]
+    fn over_capacity_solves_the_coupled_tmv_and_heat_exchanger_equilibrium() {
+        let env = env_with_mains(20.0);
+        let q_at_fix_w = (0.1 + 0.02) * CP_LIQUID_WATER_J_KG_K * (40.6 - 20.0);
+        for (q_max, expected_outlet_c) in
+            [(10_000.0, 39.9362), (q_at_fix_w, 40.6), (10_600.0, 43.7943)]
+        {
+            let cfg = tankless_for_test(50.0, 0.1, q_max, None, Some(0.02));
+            let mut eq = TanklessWH::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+            assert!(
+                (thermal_w - q_max).abs() < 1e-6,
+                "Q_max {q_max}: thermal output must saturate at capacity, got {thermal_w}"
+            );
+            assert!(
+                (outlet_c - expected_outlet_c).abs() < 1e-3,
+                "Q_max {q_max}: outlet must be {expected_outlet_c} C, got {outlet_c}"
+            );
+            // The reconstructed hot-side flow must carry exactly Q_max.
+            let hot_fraction = super::tmv_hot_fraction(40.6, outlet_c, 20.0);
+            let m_hot_kg_s = 0.1 * hot_fraction + 0.02;
+            let reconstructed_w = m_hot_kg_s * CP_LIQUID_WATER_J_KG_K * (outlet_c - 20.0);
+            assert!(
+                (reconstructed_w - q_max).abs() < 1e-6 * q_max,
+                "Q_max {q_max}: reconstructed heat {reconstructed_w} must equal capacity"
+            );
+        }
+    }
+
+    /// A 0.04 kg/s mixed draw whose tempered hot fraction (about 0.0275 kg/s)
+    /// falls below the 0.03 kg/s ignition threshold stays off and passes water
+    /// through at inlet temperature.
+    #[test]
+    fn tempered_low_flow_below_the_ignition_threshold_stays_off() {
+        let env = env_with_mains(20.0);
+        let mut typed = typed_config();
+        typed.draw_flow_rate_kg_s = Some(0.04);
+        typed.min_flow_kg_s = Some(0.03);
+        let cfg = config_from_typed(typed);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        assert_eq!(thermal_w, 0.0);
+        assert_eq!(
+            outlet_c, 20.0,
+            "a non-firing unit passes water through at inlet"
+        );
+    }
+
+    /// When the mains already meets the fixture target the tempered hot
+    /// fraction is zero: a fixture-only draw cannot fire, while an appliance
+    /// draw alone still heats to setpoint.
+    #[test]
+    fn warm_mains_leaves_only_the_appliance_draw_to_heat() {
+        let env = env_with_mains(45.0);
+        let fixture_only = tankless_for_test(50.0, 0.1, 30_000.0, None, None);
+        let mut eq = TanklessWH::new(fixture_only.clone());
+        eq.init(&fixture_only, &env).unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        assert_eq!(
+            thermal_w, 0.0,
+            "a fixture-only draw above the target cannot fire"
+        );
+        assert_eq!(outlet_c, 45.0);
+
+        let combined = tankless_for_test(50.0, 0.1, 30_000.0, None, Some(0.02));
+        let mut eq = TanklessWH::new(combined.clone());
+        eq.init(&combined, &env).unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        let expected = 0.02 * CP_LIQUID_WATER_J_KG_K * (50.0 - 45.0);
+        assert!((thermal_w - expected).abs() < 1e-6);
+        assert!((outlet_c - 50.0).abs() < 1e-6);
+
+        // Capacity saturation uses that same appliance-only hot flow. The
+        // fixture draw must not re-enter the denominator when mains is warm.
+        let limited = tankless_for_test(50.0, 0.1, 100.0, None, Some(0.02));
+        let mut eq = TanklessWH::new(limited.clone());
+        eq.init(&limited, &env).unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        assert_eq!(thermal_w, 100.0);
+        let expected_outlet_c = 45.0 + 100.0 / (0.02 * CP_LIQUID_WATER_J_KG_K);
+        assert!((outlet_c - expected_outlet_c).abs() < 1e-12);
+    }
+
+    /// A power outage holds the water heater at the 2 C freeze-protection
+    /// setpoint, below the inlet, so no heat is added.
+    #[test]
+    fn freeze_protection_setpoint_below_inlet_adds_no_heat() {
+        let mut env = env_with_mains(20.0);
+        env.unavailable_periods.power_outage = true;
+        let cfg = tankless_for_test(50.0, 0.2, 30_000.0, None, None);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        assert_eq!(thermal_w, 0.0);
+        assert_eq!(outlet_c, 20.0);
+    }
+
+    /// Zero duty and zero capacity are both non-firing branches that return
+    /// `(0.0, inlet_temp_c)`.
+    #[test]
+    fn zero_duty_and_zero_capacity_add_no_heat() {
+        use hares_types::ControlSignal;
+        let env = env_with_mains(20.0);
+
+        let zero_capacity = tankless_for_test(50.0, 0.2, 0.0, None, None);
+        let mut eq = TanklessWH::new(zero_capacity.clone());
+        eq.init(&zero_capacity, &env).unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        assert_eq!(thermal_w, 0.0);
+        assert_eq!(outlet_c, 20.0);
+
+        let cfg = tankless_for_test(50.0, 0.2, 30_000.0, None, None);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::DutyCycle {
+            on_fraction: 0.0,
+            period_s: None,
+            component: None,
+        })
+        .unwrap();
+        let (thermal_w, outlet_c) = stepped_output(&mut eq, &env);
+        assert_eq!(thermal_w, 0.0);
+        assert_eq!(outlet_c, 20.0);
+    }
+
+    /// A custom fixture delivery temperature drives the tempered load, and an
+    /// invalid value fails closed naming the field.
+    #[test]
+    fn fixture_delivery_temp_c_override_drives_the_load_and_validates() {
+        let env = env_with_mains(20.0);
+        let cfg = tankless_for_test(50.0, 0.1, 30_000.0, Some(45.0), None);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        let (thermal_w, _) = stepped_output(&mut eq, &env);
+        let expected = 0.1 * CP_LIQUID_WATER_J_KG_K * (45.0 - 20.0);
+        assert!((thermal_w - expected).abs() < 1e-6);
+
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut typed = typed_config();
+            typed.fixture_delivery_temp_c = Some(bad);
+            let err = typed
+                .validate()
+                .expect_err("an invalid fixture delivery temperature must fail closed");
+            assert!(
+                err.to_string()
+                    .contains("tankless_wh: fixture_delivery_temp_c"),
+                "the error names the field for {bad}: {err}"
+            );
+        }
+    }
+
+    /// The steady-state step performs zero heap allocations: the tempering
+    /// arithmetic and the closed-form over-capacity solve are pure.
+    #[test]
+    fn steady_state_step_performs_no_heap_allocations() {
+        let mut typed = typed_config();
+        typed.draw_flow_rate_kg_s = Some(1.0);
+        typed.heating_capacity_w = Some(20_000.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        let env = env();
+        // The first step fills the telemetry slot caches and the port maps.
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the crate's test build installs the counting allocator");
+        for _ in 0..4 {
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        }
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the crate's test build installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "TanklessWH::step allocated {} times in steady state",
+            after - before
+        );
+    }
+
+    /// A checkpoint round trip restores the exact per-step state: the next
+    /// step from the restored unit matches the original bit for bit. The
+    /// checkpoint format version stays 3.
+    #[test]
+    fn checkpoint_round_trip_preserves_the_next_step_bitwise() {
+        assert_eq!(
+            <TanklessWH as Equipment>::checkpoint_version(),
+            3,
+            "the tankless checkpoint format version must stay 3"
+        );
+        let cfg = config();
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env(), Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let saved = eq.save_state().unwrap();
+        let mut restored = TanklessWH::new(cfg.clone());
+        restored.init(&cfg, &env()).unwrap();
+        restored.load_state(&saved).unwrap();
+
+        let mut original_ports = PortSlots::from_declarations(eq.ports());
+        let mut restored_ports = PortSlots::from_declarations(restored.ports());
+        eq.step(&env(), Duration::from_secs(60), &mut original_ports)
+            .unwrap();
+        restored
+            .step(&env(), Duration::from_secs(60), &mut restored_ports)
+            .unwrap();
+
+        for key in [
+            tk::OUTLET_TEMP_C,
+            tk::THERMAL_OUTPUT_W,
+            tk::FUEL_INPUT_W,
+            tk::DRAW_FLOW_RATE_KG_S,
+        ] {
+            let original = eq.telemetry().get(key).unwrap();
+            let round_tripped = restored.telemetry().get(key).unwrap();
+            assert_eq!(
+                original.to_bits(),
+                round_tripped.to_bits(),
+                "{key} must be bit-identical after a checkpoint round trip"
+            );
+        }
     }
 }
