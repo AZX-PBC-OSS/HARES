@@ -198,6 +198,51 @@ impl ResolvedZip {
     }
 }
 
+/// A value-guarded memo of `tan(acos(pf))` for one [`ZipLoad::pf`].
+///
+/// [`ZipLoad::tan_phi`] evaluates `libm::tan(libm::acos(pf))` on every call.
+/// On the equipment hot paths the power factor is fixed for long stretches
+/// (often the equipment's whole lifetime), so a sidecar cache turns the
+/// repeated transcendental evaluation into a `to_bits` comparison.
+///
+/// The guard is the power factor's exact bit pattern, not its value: a hit
+/// requires `pf.to_bits() == self.pf_bits`, so any mutation of the owning
+/// ZIP's power factor (including `-0.0` versus `+0.0`, a `NaN`, or an
+/// out-of-range value) falls back to exact evaluation and can never return a
+/// stale tangent. The cache therefore needs no explicit invalidation to stay
+/// correct; refreshing it when the owning ZIP is assigned only recovers the
+/// fast path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerFactorCache {
+    pf_bits: u64,
+    tan_phi: f64,
+}
+
+impl PowerFactorCache {
+    /// Evaluates `tan(acos(pf))` exactly as [`ZipLoad::tan_phi`] would for a
+    /// ZIP carrying this power factor, and remembers it for a matching `pf`.
+    #[must_use]
+    pub fn new(pf: f64) -> Self {
+        Self {
+            pf_bits: pf.to_bits(),
+            tan_phi: ZipLoad::reactive_only(0.0, 0.0, 1.0, pf).tan_phi(),
+        }
+    }
+
+    /// The cached `tan(acos(pf))` when `pf` is bit-identical to the power
+    /// factor this cache was built from, otherwise an exact evaluation for
+    /// the given `pf`. Both paths return the same value as
+    /// [`ZipLoad::tan_phi`] for a ZIP carrying `pf`.
+    #[must_use]
+    pub fn tan_phi(&self, pf: f64) -> f64 {
+        if pf.to_bits() == self.pf_bits {
+            self.tan_phi
+        } else {
+            ZipLoad::reactive_only(0.0, 0.0, 1.0, pf).tan_phi()
+        }
+    }
+}
+
 /// Largest plausible ZIP coefficient magnitude. The literature table
 /// (`zip_defaults_for_class`) tops out near 28.6 (Refrigerator `iq`);
 /// 100 gives an order of magnitude of headroom while staying far below
@@ -444,6 +489,24 @@ impl ZipLoad {
         let v_norm = voltage_pu / self.v0;
         let reactive_base = self.zq * v_norm * v_norm + self.iq * v_norm + self.pq;
         p_w * self.tan_phi() * reactive_base
+    }
+
+    /// Reactive power (kVAR) from an already-computed real power (kW), with
+    /// the `tan(acos(pf))` factor read through a [`PowerFactorCache`]
+    /// sidecar.
+    ///
+    /// Bit-for-bit identical to [`ZipLoad::reactive_var`]: the zero-power /
+    /// zero-voltage guard, `v_norm`, `reactive_base`, and the
+    /// `p_w * tan_phi * reactive_base` multiplication order are the same, and
+    /// `cache` returns the same tangent [`ZipLoad::tan_phi`] would for this
+    /// ZIP's power factor.
+    pub fn reactive_var_cached(&self, cache: &PowerFactorCache, p_w: f64, voltage_pu: f64) -> f64 {
+        if p_w == 0.0 || voltage_pu == 0.0 {
+            return 0.0;
+        }
+        let v_norm = voltage_pu / self.v0;
+        let reactive_base = self.zq * v_norm * v_norm + self.iq * v_norm + self.pq;
+        p_w * cache.tan_phi(self.pf) * reactive_base
     }
 
     /// The real-power multiplier of the deep-sag form: the row's real
@@ -861,8 +924,8 @@ pub fn zip_defaults_for_class(class_name: &str) -> Option<ZipLoad> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ZIP_CLASS_NAMES as ALL_CLASS_NAMES, ZipLoad, ZipOverride, deep_sag_row_evaluates_as_fitted,
-        validate_zip_load, zip_defaults_for_class,
+        PowerFactorCache, ZIP_CLASS_NAMES as ALL_CLASS_NAMES, ZipLoad, ZipOverride,
+        deep_sag_row_evaluates_as_fitted, validate_zip_load, zip_defaults_for_class,
     };
 
     /// Reference implementation mirroring the legacy
@@ -1232,6 +1295,119 @@ mod tests {
             assert_eq!((zip.zp, zip.ip, zip.pp), (0.0, 0.0, 1.0));
             assert_eq!(zip.reactive_var(3.2, 1.05), 0.0);
             assert_eq!(zip.apply(3.2, 0.95).0.to_bits(), 3.2_f64.to_bits());
+        }
+    }
+
+    /// The cached tangent equals an exact [`ZipLoad::tan_phi`] for the power
+    /// factor the cache was minted from, and an exact evaluation for any
+    /// other power factor (the bit guard rejects the stale value).
+    #[test]
+    fn power_factor_cache_hits_only_the_exact_power_factor_bits() {
+        let exact = |pf: f64| ZipLoad::reactive_only(0.0, 0.0, 1.0, pf).tan_phi();
+        let cache = PowerFactorCache::new(0.84);
+        assert_eq!(cache.tan_phi(0.84).to_bits(), exact(0.84).to_bits());
+        // A different power factor is a miss: the fallback recomputes, so the
+        // result differs from the cached 0.84 tangent.
+        assert_eq!(cache.tan_phi(0.9).to_bits(), exact(0.9).to_bits());
+        assert_ne!(cache.tan_phi(0.9).to_bits(), exact(0.84).to_bits());
+        // Signed zero is a bit-level change even though both evaluate to 0.0.
+        let signed_zero = PowerFactorCache::new(-0.0);
+        assert_eq!(signed_zero.tan_phi(0.0).to_bits(), exact(0.0).to_bits());
+        assert_eq!(signed_zero.tan_phi(-0.0).to_bits(), exact(-0.0).to_bits());
+    }
+
+    /// `reactive_var_cached` is bit-for-bit identical to `reactive_var` for
+    /// every power factor the ZIP model can carry, both on a cache hit (the
+    /// cache's own power factor) and a cache miss (a mutated power factor),
+    /// including the `0.0` sentinel, unity, negative capacitive values,
+    /// out-of-range values that clamp, `NaN`, and both infinities.
+    #[test]
+    fn reactive_var_cached_matches_reactive_var_across_power_factor_edge_cases() {
+        let power_factors = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.84,
+            -0.84,
+            0.999_999_9,
+            1e-12,
+            -1e-12,
+            1.5,
+            -1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let coefficient_sets = [(0.0, 0.0, 1.0), (12.53, -21.11, 9.58), (0.5, 0.25, 0.75)];
+        let powers = [0.0, -2.5, 1.0, 3.7];
+        let voltages = [0.0, 0.9, 1.0, 1.05];
+        for &(zq, iq, pq) in &coefficient_sets {
+            for &pf in &power_factors {
+                let zip = ZipLoad::reactive_only(zq, iq, pq, pf);
+                let hit = PowerFactorCache::new(pf);
+                // A cache minted for a genuinely different power factor.
+                let miss_pf = if pf.to_bits() == 0.0_f64.to_bits() {
+                    1.0
+                } else {
+                    0.0
+                };
+                let miss = PowerFactorCache::new(miss_pf);
+                for &p_w in &powers {
+                    for &v in &voltages {
+                        let expected = zip.reactive_var(p_w, v);
+                        assert_eq!(
+                            zip.reactive_var_cached(&hit, p_w, v).to_bits(),
+                            expected.to_bits(),
+                            "hit: pf={pf} p={p_w} v={v}"
+                        );
+                        assert_eq!(
+                            zip.reactive_var_cached(&miss, p_w, v).to_bits(),
+                            expected.to_bits(),
+                            "miss: pf={pf} p={p_w} v={v}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A mutated power factor on an otherwise unchanged ZIP is a cache miss,
+    /// and the cached path still matches the exact path at the new value.
+    #[test]
+    fn reactive_var_cached_recomputes_after_power_factor_mutation() {
+        let mut zip = ZipLoad::reactive_only(12.53, -21.11, 9.58, 0.84);
+        let cache = PowerFactorCache::new(zip.pf);
+        assert_eq!(
+            zip.reactive_var_cached(&cache, 3.7, 1.0).to_bits(),
+            zip.reactive_var(3.7, 1.0).to_bits()
+        );
+        for &pf in &[0.9, -0.5, 0.0, 1.0, f64::NAN] {
+            zip.pf = pf;
+            assert_eq!(
+                zip.reactive_var_cached(&cache, 3.7, 1.0).to_bits(),
+                zip.reactive_var(3.7, 1.0).to_bits(),
+                "mutated pf={pf}"
+            );
+        }
+    }
+
+    /// The reactive base can overflow to a non-finite value for extreme
+    /// coefficients; the cached path must match the exact path bit for bit,
+    /// including at zero tangent, where skipping the base would hide `NaN`.
+    #[test]
+    fn reactive_var_cached_matches_reactive_var_with_non_finite_reactive_base() {
+        for pf in [0.84, 1.0, 0.0, -0.0] {
+            let zip = ZipLoad::reactive_only(f64::MAX, f64::MAX, 1.0, pf);
+            let cache = PowerFactorCache::new(zip.pf);
+            for &v in &[1.0, 2.0, 1e200] {
+                let expected = zip.reactive_var(2.0, v);
+                assert_eq!(
+                    zip.reactive_var_cached(&cache, 2.0, v).to_bits(),
+                    expected.to_bits(),
+                    "pf={pf} v={v}"
+                );
+            }
         }
     }
 

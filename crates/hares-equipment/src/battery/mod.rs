@@ -12,14 +12,14 @@ pub mod ocv;
 use std::borrow::Cow;
 use std::time::Duration;
 
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     BatteryChemistry, BmsMode, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows,
     CoreOutput, CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, GridExportRule, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetryField,
-    ThermalCategory, Warning, ZoneId, demand_response_command,
+    TelemetrySlotCache, ThermalCategory, Warning, ZoneId, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -411,6 +411,8 @@ pub struct Battery {
     // forces Q = 0 even over a pf < 1 baseline.
     q_setpoint_var: Option<f64>,
     power_factor: f64,
+    /// Memo of `power_factor`'s tangent, refreshed when the factor is set.
+    power_factor_cache: PowerFactorCache,
     inverter_capacity_va: f64,
 
     // Demand response state
@@ -450,6 +452,36 @@ pub struct Battery {
 
     /// Warnings raised since the last drain (init plausibility checks).
     warnings: Vec<Warning>,
+    telemetry_caches: BatteryTelemetryCaches,
+}
+
+/// Slot caches for the battery's per-step telemetry writes, so a steady-state
+/// step resolves each dense slot without hashing its key. A schema change
+/// (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct BatteryTelemetryCaches {
+    soc: TelemetrySlotCache,
+    active_power_kw: TelemetrySlotCache,
+    der1547_tripped: TelemetrySlotCache,
+    der1547_trip_reason: TelemetrySlotCache,
+    der1547_ride_through_s: TelemetrySlotCache,
+    der1547_enter_service_s: TelemetrySlotCache,
+    der1547_fw_adj_pu: TelemetrySlotCache,
+    der1547_unconfigured_excursions: TelemetrySlotCache,
+    ohmic_loss_w: TelemetrySlotCache,
+    standby_power_w: TelemetrySlotCache,
+    cell_temp_c: TelemetrySlotCache,
+    heater_power_w: TelemetrySlotCache,
+    discharge_derate: TelemetrySlotCache,
+    capacity_derate: TelemetrySlotCache,
+    cycle_count: TelemetrySlotCache,
+    capacity_fade_pct: TelemetrySlotCache,
+    terminal_voltage_v: TelemetrySlotCache,
+    current_a: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
+    dr_power_fraction: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    dr_level: TelemetrySlotCache,
 }
 
 impl Battery {
@@ -536,6 +568,7 @@ impl Battery {
             soc_target_max: None,
             q_setpoint_var: None,
             power_factor: 1.0,
+            power_factor_cache: PowerFactorCache::new(1.0),
             inverter_capacity_va: DEFAULT_MAX_CHARGE_W.max(DEFAULT_MAX_DISCHARGE_W),
             dr_level: DRLevel::Normal,
             dr_duration_remaining_s: None,
@@ -553,6 +586,7 @@ impl Battery {
             der1547_unconfigured_in_excursion: false,
             initialized: false,
             warnings: Vec::new(),
+            telemetry_caches: BatteryTelemetryCaches::default(),
         }
     }
 
@@ -778,6 +812,13 @@ impl Battery {
 // init_typed is defined below in a separate impl Battery block (see after Equipment impl).
 
 impl Battery {
+    /// Sets the displacement power factor and refreshes its tangent memo, so
+    /// the baseline reactive path reads the cached tangent.
+    fn set_power_factor(&mut self, power_factor: f64) {
+        self.power_factor = power_factor;
+        self.power_factor_cache = PowerFactorCache::new(power_factor);
+    }
+
     fn init_typed(
         &mut self,
         config: &EquipmentConfig,
@@ -1121,7 +1162,7 @@ impl Battery {
         self.der1547_unconfigured_warned = false;
         self.der1547_unconfigured_in_excursion = false;
 
-        self.power_factor = c.power_factor.unwrap_or(1.0);
+        self.set_power_factor(c.power_factor.unwrap_or(1.0));
         // An apparent power, dimensionally W: the held value is VA (SI).
         self.inverter_capacity_va = c
             .inverter_capacity_va
@@ -1640,8 +1681,7 @@ impl Equipment for Battery {
             match self.q_setpoint_var {
                 Some(q) => q,
                 None if self.power_factor < 1.0 => {
-                    let zip = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
-                    actual_power_w * zip.tan_phi()
+                    actual_power_w * self.power_factor_cache.tan_phi(self.power_factor)
                 }
                 None => 0.0,
             }
@@ -1793,45 +1833,112 @@ impl Equipment for Battery {
         }
 
         // -- Update telemetry --
-        self.telemetry.set(tk::SOC, self.soc);
-        self.telemetry.set(tk::ACTIVE_POWER_KW, port_power_w);
         self.telemetry
-            .set(tk::DER1547_TRIPPED, f64::from(der1547_tripped));
-        self.telemetry
-            .set(tk::DER1547_TRIP_REASON, f64::from(der1547_reason));
-        self.telemetry
-            .set(tk::DER1547_RIDE_THROUGH_S, der1547_ride_through_s);
-        self.telemetry
-            .set(tk::DER1547_ENTER_SERVICE_S, der1547_enter_service_s);
-        self.telemetry.set(tk::DER1547_FW_ADJ_PU, der1547_fw_adj_pu);
-        self.telemetry.set(
+            .set_existing_cached(&mut self.telemetry_caches.soc, tk::SOC, self.soc);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.active_power_kw,
+            tk::ACTIVE_POWER_KW,
+            port_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_tripped,
+            tk::DER1547_TRIPPED,
+            f64::from(der1547_tripped),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_trip_reason,
+            tk::DER1547_TRIP_REASON,
+            f64::from(der1547_reason),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_ride_through_s,
+            tk::DER1547_RIDE_THROUGH_S,
+            der1547_ride_through_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_enter_service_s,
+            tk::DER1547_ENTER_SERVICE_S,
+            der1547_enter_service_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_fw_adj_pu,
+            tk::DER1547_FW_ADJ_PU,
+            der1547_fw_adj_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_unconfigured_excursions,
             tk::DER1547_UNCONFIGURED_EXCURSIONS,
             f64::from(self.der1547_unconfigured_excursions),
         );
-        self.telemetry.set(tk::OHMIC_LOSS_W, ohmic_loss_w);
-        self.telemetry
-            .set(tk::STANDBY_POWER_W, self.standby_power_w);
-        self.telemetry.set(tk::CELL_TEMP_C, self.cell_temp_c);
-        self.telemetry.set(tk::HEATER_POWER_W, heater_w);
-        self.telemetry
-            .set(tk::DISCHARGE_DERATE, self.discharge_derate_factor());
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ohmic_loss_w,
+            tk::OHMIC_LOSS_W,
+            ohmic_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.standby_power_w,
+            tk::STANDBY_POWER_W,
+            self.standby_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cell_temp_c,
+            tk::CELL_TEMP_C,
+            self.cell_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heater_power_w,
+            tk::HEATER_POWER_W,
+            heater_w,
+        );
+        let discharge_derate = self.discharge_derate_factor();
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.discharge_derate,
+            tk::DISCHARGE_DERATE,
+            discharge_derate,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.capacity_derate,
             tk::CAPACITY_DERATE,
             self.capacity_derate_model.evaluate(self.cell_temp_c),
         );
-        self.telemetry
-            .set(tk::CYCLE_COUNT, self.rainflow.total_cycles());
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cycle_count,
+            tk::CYCLE_COUNT,
+            self.rainflow.total_cycles(),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.capacity_fade_pct,
             tk::CAPACITY_FADE_PCT,
             self.degradation.capacity_fade_fraction() * 100.0,
         );
-        self.telemetry.set(tk::TERMINAL_VOLTAGE_V, terminal_v);
-        self.telemetry.set(tk::CURRENT_A, current_a);
-        self.telemetry.set(tk::OPERATING_MODE, self.mode.as_code());
-        self.telemetry
-            .set(tk::DR_POWER_FRACTION, self.dr_power_fraction());
-        self.telemetry.set(tk::REACTIVE_POWER_KVAR, clamped_q_var);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.terminal_voltage_v,
+            tk::TERMINAL_VOLTAGE_V,
+            terminal_v,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.current_a,
+            tk::CURRENT_A,
+            current_a,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.mode.as_code(),
+        );
+        let dr_power_fraction = self.dr_power_fraction();
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dr_power_fraction,
+            tk::DR_POWER_FRACTION,
+            dr_power_fraction,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            clamped_q_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dr_level,
             tk::DR_LEVEL,
             match self.dr_level {
                 DRLevel::Normal => 0.0,
@@ -1995,7 +2102,7 @@ impl Equipment for Battery {
         self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
         self.external_power_limit_w = cp.external_power_limit_w;
         self.q_setpoint_var = cp.q_setpoint_var;
-        self.power_factor = cp.power_factor;
+        self.set_power_factor(cp.power_factor);
         // The grid-code layer's run state: restored into the live
         // controller when the layer is configured (init_typed built it
         // from the config before load_state ran).
@@ -2226,7 +2333,7 @@ impl Equipment for Battery {
                         "Battery PowerFactorSetpoint must be in (0, 1]".to_string(),
                     ));
                 }
-                self.power_factor = *power_factor;
+                self.set_power_factor(*power_factor);
                 self.q_setpoint_var = None;
             }
             ControlSignal::DemandResponse { level, duration_s } => {
@@ -5661,6 +5768,88 @@ mod tests {
         assert!(
             (bat2.telemetry().get(tk::STANDBY_POWER_W).unwrap() - saved_standby).abs() < 1e-12,
             "standby_power_w telemetry stale after load_state"
+        );
+    }
+
+    fn telemetry_bits(telemetry: &hares_types::Telemetry) -> std::collections::BTreeMap<&str, u64> {
+        telemetry
+            .iter()
+            .map(|(key, value)| (key, value.to_bits()))
+            .collect()
+    }
+
+    /// A checkpoint restore onto an instance whose slot caches were warmed
+    /// against the pre-restore run must leave the next step publishing exactly
+    /// what a cold-cache instance restored from the same blob publishes. The
+    /// restore keeps the key set, so the warm caches stay valid and the two
+    /// must agree bit for bit.
+    #[test]
+    fn restore_then_step_matches_a_cold_cache_restore() {
+        let config = battery_config(&[
+            (KEY_INITIAL_SOC, 0.6),
+            (KEY_SELF_DISCHARGE_PCT_PER_DAY, 0.0),
+            (KEY_HEATER_POWER_W, 200.0),
+            (KEY_HEATER_THRESHOLD_C, 5.0),
+        ]);
+        let env = base_env();
+        let setpoint = || ControlSignal::PowerSetpoint {
+            active_power_w: 2500.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        };
+
+        // The blob: a battery stepped a few times.
+        let mut source = Battery::new(config.clone());
+        source.init(&config, &env).unwrap();
+        source.apply_control(&setpoint()).unwrap();
+        for _ in 0..4 {
+            let mut ports = default_ports();
+            source
+                .step(&env, Duration::from_secs(300), &mut ports)
+                .unwrap();
+        }
+        let state = source.save_state().unwrap();
+
+        // The target steps before the restore, warming its slot caches.
+        let mut target = Battery::new(config.clone());
+        target.init(&config, &env).unwrap();
+        target.apply_control(&setpoint()).unwrap();
+        {
+            let mut ports = default_ports();
+            target
+                .step(&env, Duration::from_secs(300), &mut ports)
+                .unwrap();
+        }
+        target.load_state(&state).unwrap();
+
+        // The reference is restored into a cold-cache instance.
+        let mut reference = Battery::new(config.clone());
+        reference.init(&config, &env).unwrap();
+        reference.apply_control(&setpoint()).unwrap();
+        reference.load_state(&state).unwrap();
+
+        for battery in [&mut target, &mut reference] {
+            battery.update_control(&env);
+            let mut ports = default_ports();
+            battery
+                .step(&env, Duration::from_secs(300), &mut ports)
+                .unwrap();
+        }
+
+        assert!(
+            reference
+                .telemetry()
+                .get(tk::ACTIVE_POWER_KW)
+                .is_some_and(|p| p.abs() > 0.0),
+            "fixture: the restored step must publish a nonzero active power so the \
+             parity comparison is not vacuous"
+        );
+        assert_eq!(
+            telemetry_bits(target.telemetry()),
+            telemetry_bits(reference.telemetry()),
+            "a warm-cache instance restored from a blob must step to exactly a \
+             cold-cache instance restored from the same blob"
         );
     }
 

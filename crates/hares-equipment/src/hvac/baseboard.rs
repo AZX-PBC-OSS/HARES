@@ -8,8 +8,8 @@ use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, ThermalCategory,
-    Warning,
+    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,10 +22,10 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     helpers::{
-        apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
-        apply_simple_mode_override_in_control, outage_forces_off, register_ebm_telemetry_keys,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry,
+        HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
+        apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
+        outage_forces_off, register_ebm_telemetry_keys, served_zone_ports, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -52,6 +52,9 @@ pub struct ElectricBaseboard {
     /// voltage through the recorded deep-sag form (the impedance share,
     /// P = V²/R), and the delivered heat follows the draw.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    telemetry_caches: BaseboardTelemetryCaches,
 }
 
 /// Version 2: the thermostat hysteresis is persisted.
@@ -71,6 +74,22 @@ struct BaseboardState {
     thermal_output_w: f64,
     mode_override: Option<OperatingMode>,
     dr_level: DRLevel,
+}
+
+/// Slot caches for [`ElectricBaseboard`]'s hot-loop telemetry writes and the
+/// shared HVAC helper channels, so a steady-state step resolves each dense
+/// slot without hashing its key. A schema change (re-init or restore)
+/// refreshes a cache in place.
+#[derive(Debug, Default)]
+struct BaseboardTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    thermal_output_w: TelemetrySlotCache,
+    runtime_fraction: TelemetrySlotCache,
+    part_load_ratio: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
+    heating_setpoint_c: TelemetrySlotCache,
+    helpers: HvacHelperTelemetryCaches,
 }
 
 impl ElectricBaseboard {
@@ -116,6 +135,8 @@ impl ElectricBaseboard {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            telemetry_caches: BaseboardTelemetryCaches::default(),
         }
     }
 }
@@ -155,6 +176,7 @@ impl Equipment for ElectricBaseboard {
         )?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.hvac.config.duct_dse = 1.0;
         self.hvac.config.duct_zone_id = None;
         self.hvac.config.basement_heat_frac = 0.0;
@@ -234,7 +256,9 @@ impl Equipment for ElectricBaseboard {
         let voltage_multiplier = self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
         let thermal_output_w = self.rated_capacity_w * duty * sf * voltage_multiplier;
         let electric_w = thermal_output_w * self.eir;
-        let reactive_power_var = self.zip.reactive_var(electric_w, env.grid.bus_voltage_pu());
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, electric_w, env.grid.bus_voltage_pu());
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if thermal_output_w > 0.0 {
@@ -256,21 +280,52 @@ impl Equipment for ElectricBaseboard {
             .operating_mode
             .resolve_idle(has_nonzero_flow, Some(thermal_output_w));
 
-        self.telemetry.set(tk::ELECTRIC_KW, electric_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
         // The runtime fraction and the part-load ratio coincide for a
         // resistance element: it delivers `duty` of rated for the whole step
         // and draws for that same fraction (EnergyPlus HeatingCoils.cc:1873:
         // `ElecUseLoad *= PartLoadRatio`).
-        self.telemetry.set(tk::RUNTIME_FRACTION, duty);
-        self.telemetry.set(tk::PART_LOAD_RATIO, duty);
-        self.telemetry
-            .set(tk::OPERATING_MODE, self.operating_mode.as_code());
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            duty,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            duty,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.operating_mode.as_code(),
+        );
         let sp = self.hvac.effective_setpoints();
-        self.telemetry.set(tk::HEATING_SETPOINT_C, sp.heating_c);
-        write_ebm_telemetry(ebm_window, thermal_output_w, &mut self.telemetry)?;
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            sp.heating_c,
+        );
+        write_ebm_telemetry(
+            ebm_window,
+            thermal_output_w,
+            &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
+        )?;
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_w.max(0.0))),

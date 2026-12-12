@@ -10,7 +10,7 @@ use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, Telemetry, TelemetryField, ThermalCategory, ZoneId,
+    PortSlots, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +93,30 @@ struct DehumidifierState {
     mode_override: Option<OperatingMode>,
 }
 
+/// Slot caches for [`Dehumidifier`]'s hot-loop telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct DehumidifierTelemetryCaches {
+    water_removal_l_day: TelemetrySlotCache,
+    electric_power_w: TelemetrySlotCache,
+    electric_kw: TelemetrySlotCache,
+    latent_removal_w: TelemetrySlotCache,
+    sensible_gain_w: TelemetrySlotCache,
+    moisture_mass_flow_kg_s: TelemetrySlotCache,
+    target_rh: TelemetrySlotCache,
+    min_rh: TelemetrySlotCache,
+    max_rh: TelemetrySlotCache,
+    is_on: TelemetrySlotCache,
+    part_load_ratio: TelemetrySlotCache,
+    part_load_factor: TelemetrySlotCache,
+    runtime_fraction: TelemetrySlotCache,
+    parasitic_electric_w: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    temperature_lockout: TelemetrySlotCache,
+    inlet_air_temp_c: TelemetrySlotCache,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PerformanceSnapshot {
     water_removal_l_day: f64,
@@ -173,12 +197,15 @@ pub struct Dehumidifier {
     /// deep-sag form (as fitted: the recorded Hajagos & Danai row); Q comes
     /// from `ZipLoad::reactive_var`.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal electric draw of the most recent step (W, the
     /// on-cycle share at the reference voltage plus the off-cycle parasitic
     /// share): the premise aggregate's weight for this unit, which
     /// un-scales the stepped draw through the assembled response it
     /// reports. `None` when the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    telemetry_caches: DehumidifierTelemetryCaches,
 }
 
 impl Dehumidifier {
@@ -242,7 +269,9 @@ impl Dehumidifier {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            telemetry_caches: DehumidifierTelemetryCaches::default(),
         }
     }
 
@@ -402,30 +431,78 @@ impl Dehumidifier {
     }
 
     fn write_step_telemetry(&mut self, snapshot: PerformanceSnapshot) {
-        self.telemetry
-            .set(tk::WATER_REMOVAL_L_DAY, snapshot.water_removal_l_day);
-        self.telemetry
-            .set(tk::ELECTRIC_POWER_W, snapshot.electric_power_w);
-        self.telemetry
-            .set(tk::ELECTRIC_KW, snapshot.electric_power_w);
-        self.telemetry
-            .set(tk::LATENT_REMOVAL_W, snapshot.latent_removal_w);
-        self.telemetry
-            .set(tk::SENSIBLE_GAIN_W, snapshot.sensible_gain_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.water_removal_l_day,
+            tk::WATER_REMOVAL_L_DAY,
+            snapshot.water_removal_l_day,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_power_w,
+            tk::ELECTRIC_POWER_W,
+            snapshot.electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            snapshot.electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_removal_w,
+            tk::LATENT_REMOVAL_W,
+            snapshot.latent_removal_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.sensible_gain_w,
+            tk::SENSIBLE_GAIN_W,
+            snapshot.sensible_gain_w,
+        );
         let water_removal_kg_s =
             snapshot.water_removal_l_day * KG_PER_LITER_WATER / SECONDS_PER_DAY;
-        self.telemetry
-            .set(tk::MOISTURE_MASS_FLOW_KG_S, -water_removal_kg_s);
-        self.telemetry.set(tk::TARGET_RH, self.target_rh);
-        self.telemetry.set(tk::MIN_RH, self.min_rh);
-        self.telemetry.set(tk::MAX_RH, self.max_rh);
-        self.telemetry
-            .set(tk::IS_ON, if self.is_on { 1.0 } else { 0.0 });
-        self.telemetry.set(tk::PART_LOAD_RATIO, snapshot.plr);
-        self.telemetry.set(tk::PART_LOAD_FACTOR, snapshot.plf);
-        self.telemetry.set(tk::RUNTIME_FRACTION, snapshot.rtf);
-        self.telemetry
-            .set(tk::PARASITIC_ELECTRIC_W, snapshot.parasitic_electric_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.moisture_mass_flow_kg_s,
+            tk::MOISTURE_MASS_FLOW_KG_S,
+            -water_removal_kg_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.target_rh,
+            tk::TARGET_RH,
+            self.target_rh,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.min_rh,
+            tk::MIN_RH,
+            self.min_rh,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.max_rh,
+            tk::MAX_RH,
+            self.max_rh,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.is_on,
+            tk::IS_ON,
+            if self.is_on { 1.0 } else { 0.0 },
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            snapshot.plr,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_factor,
+            tk::PART_LOAD_FACTOR,
+            snapshot.plf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            snapshot.rtf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.parasitic_electric_w,
+            tk::PARASITIC_ELECTRIC_W,
+            snapshot.parasitic_electric_w,
+        );
     }
 }
 
@@ -605,6 +682,7 @@ impl Equipment for Dehumidifier {
         self.mode_override = None;
         self.accumulated_water_removal_l = 0.0;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.telemetry = default_telemetry();
         self.core_output = CoreOutput::default();
         self.write_step_telemetry(PerformanceSnapshot {
@@ -793,9 +871,11 @@ impl Equipment for Dehumidifier {
         // never splits the small internal fan from the compressor, so the
         // single-component whole-unit pf is deliberate (unlike ducted HVAC,
         // which computes Q per component — see `hvac::reactive`).
-        let reactive_power_var = self
-            .zip
-            .reactive_var(snapshot.electric_power_w, env.grid.bus_voltage_pu());
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            snapshot.electric_power_w,
+            env.grid.bus_voltage_pu(),
+        );
         if snapshot.electric_power_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: snapshot.electric_power_w,
@@ -825,18 +905,26 @@ impl Equipment for Dehumidifier {
         self.accumulated_water_removal_l += water_removed_l.max(0.0);
         let electric_w = snapshot.electric_power_w.max(0.0);
         self.write_step_telemetry(snapshot);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
         let temp_locked_out = match (self.min_operating_temp_c, self.max_operating_temp_c) {
             (Some(min), _) if zone.temperature_c < min => true,
             (_, Some(max)) if zone.temperature_c > max => true,
             _ => false,
         };
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.temperature_lockout,
             tk::TEMPERATURE_LOCKOUT,
             if temp_locked_out { 1.0 } else { 0.0 },
         );
-        self.telemetry.set(tk::INLET_AIR_TEMP_C, zone.temperature_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inlet_air_temp_c,
+            tk::INLET_AIR_TEMP_C,
+            zone.temperature_c,
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_w)),
@@ -987,9 +1075,21 @@ impl Equipment for Dehumidifier {
                 self.target_rh = target;
                 self.min_rh = min;
                 self.max_rh = max;
-                self.telemetry.set(tk::TARGET_RH, self.target_rh);
-                self.telemetry.set(tk::MIN_RH, self.min_rh);
-                self.telemetry.set(tk::MAX_RH, self.max_rh);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.target_rh,
+                    tk::TARGET_RH,
+                    self.target_rh,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.min_rh,
+                    tk::MIN_RH,
+                    self.min_rh,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.max_rh,
+                    tk::MAX_RH,
+                    self.max_rh,
+                );
             }
             ControlSignal::ModeOverride { mode } => {
                 self.mode_override = Some(*mode);

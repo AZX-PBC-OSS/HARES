@@ -529,6 +529,20 @@ impl UnavailableKind {
             Self::NoSpaceCooling,
         ]
     }
+
+    /// The kind's single bit in an unavailable-period mask, so a
+    /// precomputed set of zeroing kinds and this state's flagged kinds
+    /// share one bit convention (`crate::environment` is the convention's
+    /// only owner; equipment holds the masks).
+    #[must_use]
+    pub fn flag_bit(self) -> u8 {
+        match self {
+            Self::Vacancy => 1 << 0,
+            Self::PowerOutage => 1 << 1,
+            Self::NoSpaceHeating => 1 << 2,
+            Self::NoSpaceCooling => 1 << 3,
+        }
+    }
 }
 
 /// The per-step unavailable-period state an equipment reads beside
@@ -557,6 +571,20 @@ pub struct UnavailablePeriodState {
 }
 
 impl UnavailablePeriodState {
+    /// The step's flagged kinds as a bit set, one `UnavailableKind::flag_bit`
+    /// per kind whose flag is set, so a precomputed equipment mask tests the
+    /// step with one `and`.
+    #[must_use]
+    pub fn flagged_kinds_mask(self) -> u8 {
+        let mut bits = 0;
+        for kind in UnavailableKind::all() {
+            if kind.zeroed(self) {
+                bits |= kind.flag_bit();
+            }
+        }
+        bits
+    }
+
     /// Whether the step zeroes the `space_heating` row: a `Power Outage`
     /// or a `No Space Heating` period.
     #[must_use]

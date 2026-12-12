@@ -38,6 +38,7 @@ use hares_core::actors::{BatteryManagementActor, BmsParams};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig, SimulationEngine};
 use hares_equipment::config::ConfigValue;
 use hares_equipment::{Equipment, EquipmentConfig, EquipmentRegistry};
+use hares_types::telemetry_keys as tk;
 use hares_types::{
     BmsMode, ControlCapabilities, CoreCapabilities, CoreOutput, ElectricPower, EndUse,
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, GridExportRule,
@@ -320,13 +321,13 @@ fn fixture_dwelling_config(
 /// write delegates to the shared guard-checked helper, except when
 /// `sabotage_setter` is set — the arm that proves `add_equipment` enforces
 /// the write landing instead of assuming it.
-struct IdentityProbeEquipment {
+struct IdentityFixtureEquipment {
     descriptor: EquipmentDescriptor,
     telemetry: Telemetry,
     core_output: CoreOutput,
     ports: Vec<hares_types::PortDeclaration>,
     /// When set, `step` writes a real thermal port contribution for this
-    /// zone — the behavioral probe for port-slot coverage (an uncovered
+    /// zone: the behavioral check for port-slot coverage (an uncovered
     /// zone fails the step with "undeclared thermal zone").
     thermal_port_zone: Option<hares_types::ZoneId>,
     /// A constant electric load [kW]: claimed in the core output (with the
@@ -337,20 +338,20 @@ struct IdentityProbeEquipment {
     sabotage_setter: bool,
 }
 
-impl IdentityProbeEquipment {
+impl IdentityFixtureEquipment {
     fn new(name: &str, id: u32) -> Self {
         Self {
             descriptor: EquipmentDescriptor {
                 id: EquipmentId(id),
                 name: name.to_string(),
                 end_use: EndUse::OTHER,
-                equipment_type: Cow::Borrowed("IdentityProbeEquipment"),
+                equipment_type: Cow::Borrowed("IdentityFixtureEquipment"),
                 zone: None,
                 fuel: FuelType::Electric,
                 stage: ExecutionStage::Independent,
                 control_capabilities: ControlCapabilities::empty(),
                 core_capabilities: CoreCapabilities::empty(),
-                telemetry_fields: vec![TelemetryField::ratio("probe", "identity probe")],
+                telemetry_fields: vec![TelemetryField::ratio("fixture", "identity fixture")],
                 zone_type: None,
             },
             telemetry: Telemetry::with_capacity(1),
@@ -386,7 +387,7 @@ impl IdentityProbeEquipment {
 
     /// Pose as another end use: the descriptor's `end_use` drives
     /// end-use-keyed dwelling machinery (invariant checks, dispatch
-    /// fan-out, output aggregation) — this builder lets a test probe that
+    /// fan-out, output aggregation); this builder lets a test exercise that
     /// machinery without a real equipment of that type.
     fn with_end_use(mut self, end_use: EndUse) -> Self {
         self.descriptor.end_use = end_use;
@@ -394,20 +395,20 @@ impl IdentityProbeEquipment {
     }
 
     /// Publish a core-output SOC with the matching HAS_SOC capability,
-    /// mirroring the real storage equipment the probe stands in for (every
+    /// mirroring the real storage equipment the fixture stands in for (every
     /// real Battery/EV publishes SOC at every step, and the dwelling's
     /// soc_bounds monitor fails loudly on an absent SOC for that
-    /// population) — so a probe isolating a different gate stays green
+    /// population), so a fixture isolating a different gate stays green
     /// there.
     fn with_published_soc(mut self, soc: f64) -> Self {
         self.descriptor.core_capabilities |= CoreCapabilities::HAS_SOC;
         self.core_output.state.soc =
-            Some(Soc::try_from(soc).expect("probe SOC must be within [0, 1]"));
+            Some(Soc::try_from(soc).expect("fixture SOC must be within [0, 1]"));
         self
     }
 }
 
-impl Equipment for IdentityProbeEquipment {
+impl Equipment for IdentityFixtureEquipment {
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -435,7 +436,7 @@ impl Equipment for IdentityProbeEquipment {
     }
 
     fn init(&mut self, _: &EquipmentConfig, _: &EnvironmentState) -> Result<(), HaresError> {
-        self.telemetry.insert("probe", 0.0);
+        self.telemetry.insert("fixture", 0.0);
         Ok(())
     }
 
@@ -450,7 +451,7 @@ impl Equipment for IdentityProbeEquipment {
         ports: &mut PortSlots,
     ) -> Result<(), HaresError> {
         if let Some(zone) = self.thermal_port_zone {
-            // InternalGain, not HvacHeating: the probe is not HVAC equipment
+            // InternalGain, not HvacHeating: the fixture is not HVAC equipment
             // and reports no thermal_output_w, so an HVAC-category deposit
             // would trip the (now unconditional) per-zone thermal
             // consistency check (a non-HVAC deposit is what it is).
@@ -557,13 +558,13 @@ fn add_equipment_assigns_never_reused_ids_across_both_entrances() {
 
     // Explicit id past the assembly range: accepted, counter advances past it.
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new(
-            "ProbeExplicit",
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "FixtureExplicit",
             assembly_max + 1,
         )))
         .expect("explicit non-colliding id must be accepted");
     assert_eq!(
-        id_map(&dwelling)["ProbeExplicit"],
+        id_map(&dwelling)["FixtureExplicit"],
         assembly_max + 1,
         "an explicit unique id must survive registration"
     );
@@ -571,10 +572,10 @@ fn add_equipment_assigns_never_reused_ids_across_both_entrances() {
     // The next id-less add takes the counter's value — past the explicit id,
     // never colliding with anything already in the vector.
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new("ProbeAuto1", 0)))
+        .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureAuto1", 0)))
         .expect("unassigned equipment must be auto-assigned");
     assert_eq!(
-        id_map(&dwelling)["ProbeAuto1"],
+        id_map(&dwelling)["FixtureAuto1"],
         assembly_max + 2,
         "the counter must advance past the explicit id: next auto id = {}",
         assembly_max + 2
@@ -582,13 +583,13 @@ fn add_equipment_assigns_never_reused_ids_across_both_entrances() {
 
     // Removal frees no ids: the next id-less add never reissues a removed id.
     dwelling
-        .remove_equipment("ProbeAuto1")
-        .expect("remove probe");
+        .remove_equipment("FixtureAuto1")
+        .expect("remove fixture");
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new("ProbeAuto2", 0)))
+        .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureAuto2", 0)))
         .expect("unassigned equipment must be auto-assigned");
     assert_eq!(
-        id_map(&dwelling)["ProbeAuto2"],
+        id_map(&dwelling)["FixtureAuto2"],
         assembly_max + 3,
         "the id counter is monotonic — a removed id must never be reissued"
     );
@@ -615,21 +616,21 @@ fn add_equipment_rejects_explicit_id_collision_with_existing_equipment() {
         .expect("fixture has equipment");
 
     let err = dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new(
-            "ProbeCollision",
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "FixtureCollision",
             existing_id,
         )))
         .expect_err("a colliding explicit id must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.contains("ProbeCollision") && msg.contains(&existing_name),
+        msg.contains("FixtureCollision") && msg.contains(&existing_name),
         "the collision error must name both equipment, got: {msg}"
     );
     assert!(
         !dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "ProbeCollision"),
+            .any(|eq| eq.descriptor().name == "FixtureCollision"),
         "the rejected equipment must not join the vector"
     );
 }
@@ -643,12 +644,12 @@ fn add_equipment_rejects_equipment_whose_identity_write_does_not_land() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir(), true, None);
     let err = dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeSabotage", 0).with_sabotaged_setter(),
+            IdentityFixtureEquipment::new("FixtureSabotage", 0).with_sabotaged_setter(),
         ))
         .expect_err("a no-op identity write must fail registration");
     let msg = err.to_string();
     assert!(
-        msg.contains("ProbeSabotage"),
+        msg.contains("FixtureSabotage"),
         "the error must name the equipment, got: {msg}"
     );
     assert!(
@@ -659,7 +660,7 @@ fn add_equipment_rejects_equipment_whose_identity_write_does_not_land() {
         !dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "ProbeSabotage"),
+            .any(|eq| eq.descriptor().name == "FixtureSabotage"),
         "the rejected equipment must not join the vector"
     );
 }
@@ -1060,7 +1061,7 @@ fn checkpoint_restore_rejects_spec_reorder_with_named_error() {
 }
 
 /// Equipment added after construction gains port-slot coverage for its
-/// declared ports while no step has run: the probe declares (and step-writes)
+/// declared ports while no step has run: the fixture declares (and step-writes)
 /// a thermal port for an environment zone the assembly table never
 /// allocated (a real env zone with no equipment declarant, so the thermal
 /// solver's wiring knows it) — before the fix, the table was never rebuilt
@@ -1082,7 +1083,7 @@ fn added_equipment_gains_port_slot_coverage_before_first_step() {
         );
     dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeThermal", 0).with_thermal_port(zone),
+            IdentityFixtureEquipment::new("FixtureThermal", 0).with_thermal_port(zone),
         ))
         .expect("add equipment before the first step");
     assert!(
@@ -1091,7 +1092,7 @@ fn added_equipment_gains_port_slot_coverage_before_first_step() {
          equipment's declared zone {zone:?} has an accumulator"
     );
     dwelling.step().expect(
-        "the probe's thermal contribution must land, not fail as an \
+        "the fixture's thermal contribution must land, not fail as an \
                  undeclared zone",
     );
 }
@@ -1106,7 +1107,7 @@ fn add_equipment_rejects_unknown_zone_declaration() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir(), true, None);
     let err = dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeUnknownZone", 0)
+            IdentityFixtureEquipment::new("FixtureUnknownZone", 0)
                 .with_thermal_port(hares_types::ZoneId(99)),
         ))
         .expect_err("a declaration for a non-env zone must be rejected");
@@ -1119,7 +1120,7 @@ fn add_equipment_rejects_unknown_zone_declaration() {
         !dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "ProbeUnknownZone"),
+            .any(|eq| eq.descriptor().name == "FixtureUnknownZone"),
         "the rejected equipment must not join the vector"
     );
 }
@@ -1226,10 +1227,10 @@ fn midrun_equipment_add_with_recording_gets_empty_map_not_panic() {
     }
     // Add equipment mid-run, with output recording active — the exact
     // `add_ev` mid-simulation flow. Its declarations are electrical-only
-    // (the default probe carries no ports beyond that), so the frozen-table
+    // (the default fixture carries no ports beyond that), so the frozen-table
     // guard passes; the column-map re-derivation must not demand columns.
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new("ProbeLate", 0)))
+        .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureLate", 0)))
         .expect("mid-run add with recording active must succeed");
     // Day 2 must run to completion — no panic, no failed step.
     dwelling.simulate().expect("day-2 simulate");
@@ -1262,7 +1263,7 @@ fn midrun_equipment_add_with_recording_gets_empty_map_not_panic() {
          mid-run add; got {mels_day2_energy_j} J"
     );
     assert!(
-        !header.iter().any(|c| c.starts_with("ProbeLate")),
+        !header.iter().any(|c| c.starts_with("FixtureLate")),
         "the frozen schema must not grow columns for the mid-run add"
     );
 }
@@ -1292,7 +1293,7 @@ fn midrun_equipment_add_with_recording_at_high_verbosity_does_not_panic() {
         dwelling.step().expect("day-1 step");
     }
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new("ProbeLate", 0)))
+        .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureLate", 0)))
         .expect("mid-run add with recording active must succeed");
     dwelling.simulate().expect("day-2 simulate");
 }
@@ -1327,7 +1328,7 @@ fn midrun_add_of_hvac_end_use_equipment_at_high_verbosity_does_not_panic() {
     }
     dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeLate", 0)
+            IdentityFixtureEquipment::new("FixtureLate", 0)
                 .with_end_use(hares_types::EndUse::HVAC_HEATING),
         ))
         .expect("mid-run add with recording active must succeed");
@@ -1447,7 +1448,7 @@ fn end_use_aggregates_match_per_equipment_columns_after_midrun_remove() {
 /// positional and `record_step` zips it against the live equipment vector,
 /// so an equipment added mid-run was silently TRUNCATED out of the
 /// end-use aggregates (its energy vanished from them) before the
-/// re-derivation. A live 0.5 kW OTHER probe joining after a recorded day
+/// re-derivation. A live 0.5 kW OTHER fixture joining after a recorded day
 /// must raise its end-use aggregate by exactly its load, step for step —
 /// the add-side twin of the remove test above.
 #[test]
@@ -1478,11 +1479,11 @@ fn midrun_added_equipment_contributes_to_its_end_use_aggregate() {
         "precondition: the fixture must carry OTHER end-use equipment"
     );
 
-    // The live OTHER probe joins mid-run: schema-unknown (no per-equipment
+    // The live OTHER fixture joins mid-run: schema-unknown (no per-equipment
     // column of its own), but its 0.5 kW must reach the end-use aggregate.
     dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeAgg", 0).with_electric_load(0.5),
+            IdentityFixtureEquipment::new("FixtureAgg", 0).with_electric_load(0.5),
         ))
         .expect("mid-run add must succeed");
     dwelling.simulate().expect("day-2 simulate");
@@ -1520,7 +1521,7 @@ fn midrun_added_equipment_contributes_to_its_end_use_aggregate() {
         let sum: f64 = member_idx.iter().map(|&i| row[i]).sum();
         assert!(
             (agg - sum - 0.5).abs() < 1e-6,
-            "the mid-run-added probe's 0.5 kW is missing from the OTHER \
+            "the mid-run-added fixture's 0.5 kW is missing from the OTHER \
              end-use aggregate on day-2 step {step}: aggregate = {agg}, \
              day-1 member sum = {sum} — the positional aggregate map \
              truncated the added equipment out of the aggregates"
@@ -1548,12 +1549,12 @@ fn add_equipment_after_stepping_rejects_undeclared_port() {
         .expect("fixture must have an env zone with no thermal declarant");
     let err = dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeLateThermal", 0).with_thermal_port(zone),
+            IdentityFixtureEquipment::new("FixtureLateThermal", 0).with_thermal_port(zone),
         ))
         .expect_err("a post-step add with an unsatisfiable declaration must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.contains("ProbeLateThermal"),
+        msg.contains("FixtureLateThermal"),
         "the rejection must name the equipment, got: {msg}"
     );
     assert!(
@@ -1564,7 +1565,7 @@ fn add_equipment_after_stepping_rejects_undeclared_port() {
         !dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "ProbeLateThermal"),
+            .any(|eq| eq.descriptor().name == "FixtureLateThermal"),
         "the rejected equipment must not join the vector"
     );
 }
@@ -1612,7 +1613,7 @@ fn replace_equipment_assigns_a_fresh_id_and_keeps_equipment_addressable() {
     let old = dwelling
         .replace_equipment(
             "Clothes Washer",
-            Box::new(IdentityProbeEquipment::new("ProbeSwapIn", 0)),
+            Box::new(IdentityFixtureEquipment::new("FixtureSwapIn", 0)),
         )
         .expect("an unassigned replacement must be auto-assigned and accepted");
     assert_eq!(
@@ -1622,7 +1623,7 @@ fn replace_equipment_assigns_a_fresh_id_and_keeps_equipment_addressable() {
     );
 
     let map = id_map(&dwelling);
-    let new_id = map["ProbeSwapIn"];
+    let new_id = map["FixtureSwapIn"];
     assert!(
         new_id != 0,
         "the unassigned sentinel must not survive the replacement entrance, got {map:?}"
@@ -1671,7 +1672,7 @@ fn replace_equipment_rejects_collision_with_survivors_but_accepts_the_evictees_i
     let err = dwelling
         .replace_equipment(
             "Does Not Exist",
-            Box::new(IdentityProbeEquipment::new("ProbeGhost", 0)),
+            Box::new(IdentityFixtureEquipment::new("FixtureGhost", 0)),
         )
         .map(|_| ())
         .expect_err("replacing a missing equipment must fail");
@@ -1684,7 +1685,7 @@ fn replace_equipment_rejects_collision_with_survivors_but_accepts_the_evictees_i
     let err = dwelling
         .replace_equipment(
             "Clothes Washer",
-            Box::new(IdentityProbeEquipment::new("ProbeCollide", ev_id)),
+            Box::new(IdentityFixtureEquipment::new("FixtureCollide", ev_id)),
         )
         .map(|_| ())
         .expect_err("a replacement id colliding with a survivor must be rejected");
@@ -1694,7 +1695,7 @@ fn replace_equipment_rejects_collision_with_survivors_but_accepts_the_evictees_i
         "the rejection must name the violation, got: {msg}"
     );
     assert!(
-        msg.contains("ProbeCollide") && msg.contains("EV"),
+        msg.contains("FixtureCollide") && msg.contains("EV"),
         "the collision error must name both equipment, got: {msg}"
     );
     assert!(
@@ -1710,11 +1711,11 @@ fn replace_equipment_rejects_collision_with_survivors_but_accepts_the_evictees_i
     dwelling
         .replace_equipment(
             "Clothes Washer",
-            Box::new(IdentityProbeEquipment::new("ProbeSwap", washer_id)),
+            Box::new(IdentityFixtureEquipment::new("FixtureSwap", washer_id)),
         )
         .expect("the evictee's own id must be acceptable for the replacement");
     assert_eq!(
-        id_map(&dwelling)["ProbeSwap"],
+        id_map(&dwelling)["FixtureSwap"],
         washer_id,
         "the evictee's id must land on the replacement"
     );
@@ -1978,7 +1979,7 @@ fn replace_equipment_rejects_unknown_zone_declaration() {
         .replace_equipment(
             "Clothes Washer",
             Box::new(
-                IdentityProbeEquipment::new("ProbeSwapZone", 0)
+                IdentityFixtureEquipment::new("FixtureSwapZone", 0)
                     .with_thermal_port(hares_types::ZoneId(99)),
             ),
         )
@@ -2000,7 +2001,7 @@ fn replace_equipment_rejects_unknown_zone_declaration() {
         !dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "ProbeSwapZone"),
+            .any(|eq| eq.descriptor().name == "FixtureSwapZone"),
         "the rejected replacement must not join the vector"
     );
 }
@@ -2027,13 +2028,13 @@ fn replace_equipment_after_stepping_rejects_undeclared_port() {
     let err = dwelling
         .replace_equipment(
             "Clothes Washer",
-            Box::new(IdentityProbeEquipment::new("ProbeSwapLate", 0).with_thermal_port(zone)),
+            Box::new(IdentityFixtureEquipment::new("FixtureSwapLate", 0).with_thermal_port(zone)),
         )
         .map(|_| ())
         .expect_err("a post-step replacement with an unsatisfiable declaration must be rejected");
     let msg = err.to_string();
     assert!(
-        msg.contains("ProbeSwapLate"),
+        msg.contains("FixtureSwapLate"),
         "the rejection must name the equipment, got: {msg}"
     );
     assert!(
@@ -2074,9 +2075,12 @@ fn clear_equipment_never_reissues_prior_ids() {
     );
 
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new("ProbeAfterClear", 0)))
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "FixtureAfterClear",
+            0,
+        )))
         .expect("adding equipment after a clear must succeed");
-    let new_id = id_map(&dwelling)["ProbeAfterClear"];
+    let new_id = id_map(&dwelling)["FixtureAfterClear"];
     assert!(
         new_id > assembly_max,
         "the id counter must survive the clear — reissuing id {new_id} \
@@ -2105,7 +2109,7 @@ fn replace_equipment_assigns_fresh_identity_and_validates_collisions() {
     // Unassigned replacement: auto-assigned a fresh id, old id leaves with
     // the evictee.
     let old = dwelling
-        .replace_equipment("EV", Box::new(IdentityProbeEquipment::new("EV", 0)))
+        .replace_equipment("EV", Box::new(IdentityFixtureEquipment::new("EV", 0)))
         .expect("replace with an unassigned replacement must succeed");
     assert_eq!(old.descriptor().id.0, ev_id, "the evictee is returned");
     let new_id = id_map(&dwelling)["EV"];
@@ -2117,13 +2121,16 @@ fn replace_equipment_assigns_fresh_identity_and_validates_collisions() {
     // The evictee's id is freed by the swap: reusing it for the replacement
     // is allowed (no collision — the old equipment left).
     dwelling
-        .replace_equipment("EV", Box::new(IdentityProbeEquipment::new("EV", new_id)))
+        .replace_equipment("EV", Box::new(IdentityFixtureEquipment::new("EV", new_id)))
         .expect("reusing the just-freed id must be allowed");
 
     // An explicit id colliding with a *different* surviving equipment is
     // rejected, naming both.
     let err = dwelling
-        .replace_equipment("EV", Box::new(IdentityProbeEquipment::new("EV", other_id)))
+        .replace_equipment(
+            "EV",
+            Box::new(IdentityFixtureEquipment::new("EV", other_id)),
+        )
         .err()
         .expect("a collision with another surviving equipment must fail the swap");
     let msg = err.to_string();
@@ -2137,7 +2144,7 @@ fn replace_equipment_assigns_fresh_identity_and_validates_collisions() {
     let err = dwelling
         .replace_equipment(
             "EV",
-            Box::new(IdentityProbeEquipment::new("EV", 0).with_sabotaged_setter()),
+            Box::new(IdentityFixtureEquipment::new("EV", 0).with_sabotaged_setter()),
         )
         .err()
         .expect("a no-op identity write must fail the swap");
@@ -2314,9 +2321,9 @@ fn midrun_added_equipment_is_observable_before_its_first_step() {
     let pre_add_entries = dwelling.latest_env().equipment_core.len();
 
     dwelling
-        .add_equipment(Box::new(IdentityProbeEquipment::new("ProbeJoinObs", 0)))
+        .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureJoinObs", 0)))
         .expect("mid-run add must succeed");
-    let new_id = EquipmentId(id_map(&dwelling)["ProbeJoinObs"]);
+    let new_id = EquipmentId(id_map(&dwelling)["FixtureJoinObs"]);
     assert_eq!(
         dwelling.latest_env().equipment_core.len(),
         pre_add_entries + 1,
@@ -2324,14 +2331,14 @@ fn midrun_added_equipment_is_observable_before_its_first_step() {
          joining equipment — actors reading its output on the joining step \
          otherwise get the no-observation sentinel"
     );
-    let probe = dwelling
+    let fixture = dwelling
         .equipment()
         .iter()
-        .find(|eq| eq.descriptor().name == "ProbeJoinObs")
-        .expect("probe joined the vector");
+        .find(|eq| eq.descriptor().name == "FixtureJoinObs")
+        .expect("fixture joined the vector");
     assert_eq!(
         dwelling.latest_env().equipment_core.get(&new_id),
-        Some(probe.core_output()),
+        Some(fixture.core_output()),
         "the seeded entry must be the equipment's own current core output — \
          the value the end-of-step snapshot will commit"
     );
@@ -2501,23 +2508,118 @@ fn actor_binding_recovers_when_its_equipment_arrives_later() {
 #[test]
 fn ev_capacity_check_fails_loudly_when_ev_telemetry_keys_are_absent() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
-    // An EV-end-use probe whose telemetry carries none of the four static
+    // An EV-end-use fixture whose telemetry carries none of the four static
     // keys — reachable only through a wiring defect, never through the real
     // EV constructor (which publishes them at construction, `Ev::new`).
     dwelling
         .add_equipment(Box::new(
-            IdentityProbeEquipment::new("ProbeEvAbsentTelemetry", 0)
+            IdentityFixtureEquipment::new("FixtureEvAbsentTelemetry", 0)
                 .with_end_use(EndUse::EV)
                 .with_published_soc(0.5),
         ))
-        .expect("probe must register");
+        .expect("fixture must register");
     let err = dwelling
         .step()
         .expect_err("absent static EV telemetry must fail the step loudly");
     let msg = err.to_string();
     assert!(
-        msg.contains("ev_capacity_degraded") && msg.contains("ProbeEvAbsentTelemetry"),
+        msg.contains("ev_capacity_degraded") && msg.contains("FixtureEvAbsentTelemetry"),
         "the failure must name the check and the equipment, got: {msg}"
+    );
+}
+
+/// The tank-node temperature invariant reads every water-heating
+/// equipment's `tank_node_<i>_c` telemetry through roster-owned slot
+/// caches aligned to the equipment vector. A mid-run add must rebuild
+/// those caches in step with the roster, extending the scan to the new
+/// entry; a cache vector left at its assembly length would truncate the
+/// zip and silently stop checking the added equipment, letting a broken
+/// water heater pass invariants unobserved.
+#[test]
+fn tank_node_invariant_reads_follow_a_mid_run_equipment_add() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), true, None);
+    dwelling
+        .step()
+        .expect("a water-heating-free step must pass invariants");
+
+    // A water heater whose first node is above the 100 °C tank bound is
+    // caught only if the invariant scan reaches the added equipment.
+    let mut heater =
+        IdentityFixtureEquipment::new("MidrunTank", 0).with_end_use(EndUse::WATER_HEATING);
+    heater.telemetry.insert("tank_node_0_c", 150.0);
+    dwelling
+        .add_equipment(Box::new(heater))
+        .expect("heater must register");
+    let err = dwelling
+        .step()
+        .expect_err("an out-of-bounds tank node must fail the step");
+    assert!(
+        err.to_string().contains("tank_temperature_bounds"),
+        "the failure must name the tank temperature check, got: {err}"
+    );
+}
+
+/// The static EV capacity gate reads its four keys through roster-owned
+/// slot caches aligned to the equipment vector. Adding, removing, and
+/// replacing EV equipment mid-run must rebuild those caches so the gate
+/// always reads the live equipment's map: a valid EV passes, removal drops
+/// it, and a replacement with absent keys fails loudly instead of reusing
+/// the departed equipment's cached slots.
+#[test]
+fn ev_capacity_gate_follows_mid_run_roster_changes() {
+    let (mut config, _fixture) = fixture_dwelling_config(&fixture_dir(), true, None);
+    config.settings.sim_config.duration = Duration::hours(2);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    dwelling.step().expect("first step passes invariants");
+
+    let derate = hares_equipment::battery::CapacityDerateModel::default().evaluate(25.0);
+    let valid_ev = |name: &str| {
+        let mut ev = IdentityFixtureEquipment::new(name, 0)
+            .with_end_use(EndUse::EV)
+            .with_published_soc(0.5);
+        // usable = rated × (1 − fade) × derate(25 °C): the gate's exact
+        // pass condition.
+        ev.telemetry.insert(tk::CAPACITY_KWH, 60.0 * derate);
+        ev.telemetry.insert(tk::CAPACITY_KWH_RATED, 60.0);
+        ev.telemetry.insert(tk::CAPACITY_FADE_PCT, 0.0);
+        ev.telemetry.insert(tk::BATTERY_TEMP_C, 25.0);
+        ev
+    };
+
+    dwelling
+        .add_equipment(Box::new(valid_ev("MidrunEv")))
+        .expect("valid EV must register");
+    dwelling
+        .step()
+        .expect("the valid EV's static keys must pass the gate");
+
+    dwelling
+        .remove_equipment("MidrunEv")
+        .expect("removal must succeed");
+    dwelling
+        .step()
+        .expect("after removal the gate passes on the remaining EV");
+
+    dwelling
+        .add_equipment(Box::new(valid_ev("MidrunEv")))
+        .expect("valid EV must re-register");
+    dwelling
+        .step()
+        .expect("the re-added EV's static keys must populate its read caches");
+    // Replacing it with one whose static keys are absent must re-run the
+    // gate on the replacement's map, not the departed equipment's slots.
+    let replacement = IdentityFixtureEquipment::new("MidrunEv", 0)
+        .with_end_use(EndUse::EV)
+        .with_published_soc(0.5);
+    dwelling
+        .replace_equipment("MidrunEv", Box::new(replacement))
+        .expect("replace must succeed");
+    let err = dwelling
+        .step()
+        .expect_err("the replacement's absent static keys must fail the step");
+    assert!(
+        err.to_string().contains("ev_capacity_degraded"),
+        "the failure must name the capacity check, got: {err}"
     );
 }
 
@@ -2537,25 +2639,25 @@ fn ev_capacity_check_fails_loudly_when_ev_telemetry_keys_are_absent() {
 #[test]
 fn ev_soc_check_fails_loudly_when_core_output_soc_is_absent() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
-    let mut probe = IdentityProbeEquipment::new("ProbeEvAbsentSoc", 0).with_end_use(EndUse::EV);
+    let mut ev = IdentityFixtureEquipment::new("EvAbsentSoc", 0).with_end_use(EndUse::EV);
     // Consistent values — usable = rated × (1 − fade) × derate(25 °C), the
     // exact pass condition of `check_ev_capacity_degraded` — so the
     // adjacent gate stays green and the only behavior under test is the
     // `soc_bounds` loud failure on the absent SOC.
     let derate = hares_equipment::battery::CapacityDerateModel::default().evaluate(25.0);
-    probe.telemetry.insert("capacity_j", 60.0 * derate);
-    probe.telemetry.insert("capacity_j_rated", 60.0);
-    probe.telemetry.insert("capacity_fade_pct", 0.0);
-    probe.telemetry.insert("battery_temp_c", 25.0);
+    ev.telemetry.insert(tk::CAPACITY_KWH, 60.0 * derate);
+    ev.telemetry.insert(tk::CAPACITY_KWH_RATED, 60.0);
+    ev.telemetry.insert(tk::CAPACITY_FADE_PCT, 0.0);
+    ev.telemetry.insert(tk::BATTERY_TEMP_C, 25.0);
     dwelling
-        .add_equipment(Box::new(probe))
-        .expect("probe must register");
+        .add_equipment(Box::new(ev))
+        .expect("EV must register");
     let err = dwelling
         .step()
         .expect_err("absent core-output SOC must fail the step loudly");
     let msg = err.to_string();
     assert!(
-        msg.contains("soc_bounds") && msg.contains("ProbeEvAbsentSoc"),
+        msg.contains("soc_bounds") && msg.contains("EvAbsentSoc"),
         "the failure must name the check and the equipment, got: {msg}"
     );
 }

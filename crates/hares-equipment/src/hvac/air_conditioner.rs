@@ -5,11 +5,11 @@ use std::time::Duration;
 
 // The cooling core's SHR telemetry-key allocation accumulator, read by
 // the site's witness test only: the step's SHR write goes through
-// `Telemetry::set_or_register`, which registers the key once (the owned
-// key's `String` is the registration's, paid once per run) and updates
-// in place after, so every cooling step after the first allocates
-// nothing. The counting allocator is installed by this crate's test
-// build alone.
+// `Telemetry::set_cached`, whose `set_or_register` fallback registers the
+// key once (the owned key's `String` is the registration's, paid once per
+// run) and whose cached slot updates it in place after, so every cooling
+// step after the first allocates nothing. The counting allocator is
+// installed by this crate's test build alone.
 #[cfg(test)]
 thread_local! {
     static COOLING_SHR_TELEMETRY_SITE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -31,8 +31,8 @@ use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, ThermalCategory,
-    Warning, demand_response_command,
+    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
+    ThermalCategory, Warning, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,10 +58,10 @@ use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, ThermostatMode,
     helpers::{
-        cycling_load_fraction, lookup_zone, netted_cycling_duty, outage_forces_off,
-        publish_high_side_curve_clamp, register_ebm_telemetry_keys, resolve_served_zone,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        write_ebm_telemetry,
+        HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
+        outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
+        resolve_served_zone, served_zone_ports, step_equivalent_battery,
+        unavailable_period_forces_off, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -197,6 +197,70 @@ pub(super) struct CoolingCore {
     /// included. The blower's REAL response never consults this row; it
     /// evaluates the physical `hvac::reactive::FAN_MOTOR_ZIP` row.
     fan_zip: hares_physics::zip::ZipLoad,
+    /// Memos of `zip.pf` and `fan_zip.pf`'s tangents, refreshed when the
+    /// owning rows are (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    telemetry_caches: AcTelemetryCaches,
+}
+
+/// Slot caches for the cooling core's hot-loop telemetry writes (including
+/// the GSHP/WSHP cooler's delegated pump and total writes) and the shared
+/// HVAC helper channels, so a steady-state step resolves each dense slot
+/// without hashing its key. A schema change (re-init or restore) refreshes a
+/// cache in place.
+#[derive(Debug, Default)]
+struct AcTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    pump_power_kw: TelemetrySlotCache,
+    sensible_cooling_w: TelemetrySlotCache,
+    latent_cooling_w: TelemetrySlotCache,
+    coil_sensible_cooling_w: TelemetrySlotCache,
+    coil_latent_cooling_w: TelemetrySlotCache,
+    shr: TelemetrySlotCache,
+    latent_gains_w: TelemetrySlotCache,
+    fan_heat_w: TelemetrySlotCache,
+    main_power_kw: TelemetrySlotCache,
+    duct_loss_w: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
+    cooling_oat_lockout: TelemetrySlotCache,
+    economizer_oa_damper_position: TelemetrySlotCache,
+    economizer_oa_flow_m3_s: TelemetrySlotCache,
+    economizer_free_cooling_w: TelemetrySlotCache,
+    speed_index: TelemetrySlotCache,
+    cop: TelemetrySlotCache,
+    runtime_fraction: TelemetrySlotCache,
+    compressor_kw: TelemetrySlotCache,
+    fan_kw: TelemetrySlotCache,
+    crankcase_kw: TelemetrySlotCache,
+    supply_temp_c: TelemetrySlotCache,
+    apparatus_dew_point_c: TelemetrySlotCache,
+    bypass_factor: TelemetrySlotCache,
+    max_capacity_fraction: TelemetrySlotCache,
+    heating_setpoint_c: TelemetrySlotCache,
+    cooling_setpoint_c: TelemetrySlotCache,
+    schedule_heating_setpoint_c: TelemetrySlotCache,
+    schedule_cooling_setpoint_c: TelemetrySlotCache,
+    runtime_heating_setpoint_c: TelemetrySlotCache,
+    runtime_cooling_setpoint_c: TelemetrySlotCache,
+    speed_frac: TelemetrySlotCache,
+    part_load_ratio: TelemetrySlotCache,
+    part_load_factor: TelemetrySlotCache,
+    startup_multiplier: TelemetrySlotCache,
+    time_since_start_min: TelemetrySlotCache,
+    duty_cycle: TelemetrySlotCache,
+    time_at_current_speed_s: TelemetrySlotCache,
+    mode_duration_s: TelemetrySlotCache,
+    min_on_time_s: TelemetrySlotCache,
+    min_off_time_s: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    startup_timer_reset_count: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    latent_degradation_active: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    shr_before_degradation: TelemetrySlotCache,
+    helpers: HvacHelperTelemetryCaches,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -316,12 +380,52 @@ impl AirConditioner {
             .crankcase_heater_power_internal(outdoor_temp_c, cooling_rtf)
     }
 
-    /// Set a numeric telemetry key on the inner cooling core.
-    ///
-    /// Used by `GshpCooler` to publish pump power telemetry after the
-    /// inner step has completed.
-    pub(super) fn set_telemetry(&mut self, key: &str, value: f64) {
-        self.core.telemetry.set(key, value);
+    /// Publish the GSHP/WSHP ground-loop pump draw on the inner cooling core
+    /// after its step has completed, through the shared slot cache.
+    pub(super) fn publish_pump_power_kw(&mut self, value: f64) {
+        self.core.telemetry.set_existing_cached(
+            &mut self.core.telemetry_caches.pump_power_kw,
+            tk::PUMP_POWER_KW,
+            value,
+        );
+    }
+
+    /// Publish the unit's total active draw (the inner step's compressor, fan
+    /// and crankcase plus the cooler's pump) after the inner step.
+    pub(super) fn publish_total_electric_kw(&mut self, value: f64) {
+        self.core.telemetry.set_existing_cached(
+            &mut self.core.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            value,
+        );
+    }
+
+    /// Publish the unit's total reactive draw after the inner step.
+    pub(super) fn publish_total_reactive_kvar(&mut self, value: f64) {
+        self.core.telemetry.set_existing_cached(
+            &mut self.core.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            value,
+        );
+    }
+
+    /// The gross coil sensible/latent cooling the most recent inner step
+    /// published, read through the shared slot caches (the GSHP/WSHP cooler's
+    /// borehole heat-rejection balance).
+    pub(super) fn coil_cooling_w(&mut self) -> (f64, f64) {
+        let sensible = self
+            .core
+            .telemetry_caches
+            .coil_sensible_cooling_w
+            .get(&self.core.telemetry, tk::COIL_SENSIBLE_COOLING_W)
+            .unwrap_or(0.0);
+        let latent = self
+            .core
+            .telemetry_caches
+            .coil_latent_cooling_w
+            .get(&self.core.telemetry, tk::COIL_LATENT_COOLING_W)
+            .unwrap_or(0.0);
+        (sensible, latent)
     }
 
     /// Override crankcase heater parameters after `init()`.
@@ -807,6 +911,9 @@ impl CoolingCore {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             fan_zip: hares_physics::zip::ZipLoad::constant_power(),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            telemetry_caches: AcTelemetryCaches::default(),
         }
     }
 
@@ -1204,6 +1311,8 @@ impl CoolingCore {
             &self.zip,
             super::reactive::secondary_motor_zip_with_pf(super::reactive::FAN_MOTOR_ZIP, fan_pf),
         );
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.fan_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.fan_zip.pf);
         self.telemetry = default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         // Per-stage SHR telemetry for diagnostic CSV output.
@@ -1756,8 +1865,14 @@ impl CoolingCore {
         // component (see `hvac::reactive`): compressor at the unit ZIP
         // (pf 0.96), blower/condenser fans at pf 0.87. The crankcase
         // heater is resistive (pf 1.0) and contributes Q ≡ 0.
-        let reactive_power_var = self.zip.reactive_var(compressor_w * sf, bus_voltage_pu)
-            + self.fan_zip.reactive_var(fan_w * sf, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, compressor_w * sf, bus_voltage_pu)
+                + self.fan_zip.reactive_var_cached(
+                    &self.fan_zip_pf_cache,
+                    fan_w * sf,
+                    bus_voltage_pu,
+                );
         if electric_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
@@ -1772,42 +1887,74 @@ impl CoolingCore {
         // sensible_cooling_w + latent_cooling_w are pre-DSE (gross) values from compute_performance.
         let gross_cooling_w = sensible_cooling_w + latent_cooling_w;
         let duct_loss_w = gross_cooling_w * (1.0 - dse);
-        self.telemetry.set(tk::ELECTRIC_KW, electric_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry
-            .set(tk::SENSIBLE_COOLING_W, sensible_cooling_w * dse);
-        self.telemetry
-            .set(tk::LATENT_COOLING_W, latent_cooling_w * dse);
-        self.telemetry
-            .set(tk::COIL_SENSIBLE_COOLING_W, sensible_cooling_w);
-        self.telemetry
-            .set(tk::COIL_LATENT_COOLING_W, latent_cooling_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.sensible_cooling_w,
+            tk::SENSIBLE_COOLING_W,
+            sensible_cooling_w * dse,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_cooling_w,
+            tk::LATENT_COOLING_W,
+            latent_cooling_w * dse,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.coil_sensible_cooling_w,
+            tk::COIL_SENSIBLE_COOLING_W,
+            sensible_cooling_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.coil_latent_cooling_w,
+            tk::COIL_LATENT_COOLING_W,
+            latent_cooling_w,
+        );
         // OCHRE HVAC.py:595: Latent Gains = latent_gain * space_fraction (pre-DSE).
         // coil_latent_cooling_w is the pre-DSE gross latent; space_fraction scales
         // the output to the conditioned-space fraction served by this equipment.
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_gains_w,
             tk::LATENT_GAINS_W,
             latent_cooling_w * self.hvac.config.space_fraction,
         );
-        self.telemetry.set(tk::FAN_HEAT_W, fan_heat_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_heat_w,
+            tk::FAN_HEAT_W,
+            fan_heat_w,
+        );
         // OCHRE HVAC.py:575: main_power = total_input_w - fan_w.
         // For cooling equipment total_input = compressor + fan, so main = compressor.
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.main_power_kw,
             tk::MAIN_POWER_KW,
             compressor_w * self.hvac.config.space_fraction,
         );
-        self.telemetry.set(tk::DUCT_LOSS_W, duct_loss_w);
-        // SHR is written through `set_or_register`: the key registers at
-        // the first cooling step (the contract's null-until-first-cooling
-        // timeline, the record path pairing the value with the step's
-        // delivered sensible cooling) and updates in place after it, so
-        // the steady state pays nothing for the write.
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duct_loss_w,
+            tk::DUCT_LOSS_W,
+            duct_loss_w,
+        );
+        // SHR registers at the first cooling step (the contract's
+        // null-until-first-cooling timeline, the record path pairing the
+        // value with the step's delivered sensible cooling). The cached
+        // write's `set_or_register` fallback preserves that registration;
+        // later steps update the dense slot without hashing the key.
         if sensible_cooling_w > 0.0 {
             #[cfg(test)]
             let site_before = hares_types::alloc_count::thread_allocations();
-            self.telemetry
-                .set_or_register(tk::SHR, self.hvac.config.shr);
+            self.telemetry.set_cached(
+                &mut self.telemetry_caches.shr,
+                tk::SHR,
+                self.hvac.config.shr,
+            );
             #[cfg(test)]
             if let (Some(before), Some(after)) =
                 (site_before, hares_types::alloc_count::thread_allocations())
@@ -1842,9 +1989,13 @@ impl CoolingCore {
         let has_nonzero_flow = electric_w > 0.0 || delivered_thermal_w != 0.0;
         self.operating_mode =
             original_mode.resolve_idle(has_nonzero_flow, Some(delivered_thermal_w));
-        self.telemetry
-            .set(tk::OPERATING_MODE, self.operating_mode.as_code());
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.operating_mode.as_code(),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cooling_oat_lockout,
             tk::COOLING_OAT_LOCKOUT,
             if self.cooling_oat_locked_out {
                 1.0
@@ -1858,19 +2009,27 @@ impl CoolingCore {
         // declares an economizer (the init's registration), so an
         // unconfigured unit writes nothing here.
         if self.economizer.is_some() {
-            self.telemetry.set(
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.economizer_oa_damper_position,
                 tk::ECONOMIZER_OA_DAMPER_POSITION,
                 self.damper_position_fraction,
             );
-            self.telemetry
-                .set(tk::ECONOMIZER_OA_FLOW_M3_S, self.economizer_oa_flow_m3_s);
-            self.telemetry.set(
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.economizer_oa_flow_m3_s,
+                tk::ECONOMIZER_OA_FLOW_M3_S,
+                self.economizer_oa_flow_m3_s,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.economizer_free_cooling_w,
                 tk::ECONOMIZER_FREE_COOLING_W,
                 self.economizer_free_cooling_w,
             );
         }
-        self.telemetry
-            .set(tk::SPEED_INDEX, self.hvac.runtime.last_speed_index as f64);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.speed_index,
+            tk::SPEED_INDEX,
+            self.hvac.runtime.last_speed_index as f64,
+        );
         // COP per AHRI/SEER convention: excludes fan power from denominator.
         // The COP of a step with no compressor input is undefined, not zero:
         // None (the cell null) when the compressor did not run.
@@ -1895,59 +2054,123 @@ impl CoolingCore {
                 tolerance: 0.0,
             });
         }
-        self.telemetry.set(tk::COP, cop.unwrap_or(0.0));
-        self.telemetry
-            .set(tk::RUNTIME_FRACTION, self.last_cooling_rtf.clamp(0.0, 1.0));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cop,
+            tk::COP,
+            cop.unwrap_or(0.0),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            self.last_cooling_rtf.clamp(0.0, 1.0),
+        );
         // Sub-metering telemetry is scaled by space_fraction, matching ELECTRIC_KW
         // and MAIN_POWER_KW, so per-component telemetry sums to the unit total.
-        self.telemetry.set(tk::COMPRESSOR_KW, compressor_w * sf);
-        self.telemetry.set(tk::FAN_KW, fan_w * sf);
-        self.telemetry.set(tk::CRANKCASE_KW, crankcase_w * sf);
-        self.telemetry
-            .set(tk::SUPPLY_TEMP_C, self.hvac.config.supply_air_temp_c);
-        self.telemetry
-            .set(tk::APPARATUS_DEW_POINT_C, self.last_adp_c);
-        self.telemetry
-            .set(tk::BYPASS_FACTOR, self.last_bypass_factor);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.compressor_kw,
+            tk::COMPRESSOR_KW,
+            compressor_w * sf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_kw,
+            tk::FAN_KW,
+            fan_w * sf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.crankcase_kw,
+            tk::CRANKCASE_KW,
+            crankcase_w * sf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_temp_c,
+            tk::SUPPLY_TEMP_C,
+            self.hvac.config.supply_air_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.apparatus_dew_point_c,
+            tk::APPARATUS_DEW_POINT_C,
+            self.last_adp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.bypass_factor,
+            tk::BYPASS_FACTOR,
+            self.last_bypass_factor,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.max_capacity_fraction,
             tk::MAX_CAPACITY_FRACTION,
             self.hvac.control.max_capacity_fraction,
         );
         let sp = self.hvac.effective_setpoints();
-        self.telemetry.set(tk::HEATING_SETPOINT_C, sp.heating_c);
-        self.telemetry.set(tk::COOLING_SETPOINT_C, sp.cooling_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            sp.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cooling_setpoint_c,
+            tk::COOLING_SETPOINT_C,
+            sp.cooling_c,
+        );
         let schedule_stage = self
             .hvac
             .thermostat_fsm
             .static_setpoints
             .with_schedule_override(self.hvac.thermostat_fsm.schedule_setpoints);
-        self.telemetry
-            .set(tk::SCHEDULE_HEATING_SETPOINT_C, schedule_stage.heating_c);
-        self.telemetry
-            .set(tk::SCHEDULE_COOLING_SETPOINT_C, schedule_stage.cooling_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_heating_setpoint_c,
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            schedule_stage.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_cooling_setpoint_c,
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            schedule_stage.cooling_c,
+        );
         if let Some(ref rt) = self.hvac.thermostat_fsm.runtime_setpoints {
-            self.telemetry
-                .set(tk::RUNTIME_HEATING_SETPOINT_C, rt.heating_c.unwrap_or(0.0));
-            self.telemetry
-                .set(tk::RUNTIME_COOLING_SETPOINT_C, rt.cooling_c.unwrap_or(0.0));
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_heating_setpoint_c,
+                tk::RUNTIME_HEATING_SETPOINT_C,
+                rt.heating_c.unwrap_or(0.0),
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_cooling_setpoint_c,
+                tk::RUNTIME_COOLING_SETPOINT_C,
+                rt.cooling_c.unwrap_or(0.0),
+            );
         }
-        self.telemetry
-            .set(tk::SPEED_FRAC, self.hvac.runtime.last_speed_frac);
-        self.telemetry
-            .set(tk::PART_LOAD_RATIO, self.hvac.runtime.duty_cycle);
-        self.telemetry
-            .set(tk::PART_LOAD_FACTOR, self.hvac.runtime.plf_state);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.speed_frac,
+            tk::SPEED_FRAC,
+            self.hvac.runtime.last_speed_frac,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            self.hvac.runtime.duty_cycle,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_factor,
+            tk::PART_LOAD_FACTOR,
+            self.hvac.runtime.plf_state,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.startup_multiplier,
             tk::STARTUP_MULTIPLIER,
             self.hvac.runtime.startup.current_multiplier(),
         );
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.time_since_start_min,
             tk::TIME_SINCE_START_MIN,
             self.hvac.runtime.startup.time_since_start_min,
         );
-        self.telemetry
-            .set(tk::DUTY_CYCLE, self.hvac.runtime.duty_cycle);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duty_cycle,
+            tk::DUTY_CYCLE,
+            self.hvac.runtime.duty_cycle,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.time_at_current_speed_s,
             tk::TIME_AT_CURRENT_SPEED_S,
             self.hvac.runtime.time_at_current_speed_s,
         );
@@ -1960,15 +2183,26 @@ impl CoolingCore {
         .num_milliseconds()
         .max(0) as f64
             / 1000.0;
-        self.telemetry.set(tk::MODE_DURATION_S, mode_duration_s);
-        self.telemetry
-            .set(tk::MIN_ON_TIME_S, self.hvac.thermostat_fsm.min_on_time_s);
-        self.telemetry
-            .set(tk::MIN_OFF_TIME_S, self.hvac.thermostat_fsm.min_off_time_s);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.mode_duration_s,
+            tk::MODE_DURATION_S,
+            mode_duration_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.min_on_time_s,
+            tk::MIN_ON_TIME_S,
+            self.hvac.thermostat_fsm.min_on_time_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.min_off_time_s,
+            tk::MIN_OFF_TIME_S,
+            self.hvac.thermostat_fsm.min_off_time_s,
+        );
         write_ebm_telemetry(
             ebm_window,
             post_dse_sensible_w + post_dse_latent_w,
             &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
         )?;
         // The base commits only after the step's fallible work: a failed
         // step leaves the checkpointed state unchanged.
@@ -2032,7 +2266,8 @@ impl CoolingCore {
 
         #[cfg(feature = "observe")]
         {
-            self.telemetry.set(
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.startup_timer_reset_count,
                 tk::STARTUP_TIMER_RESET_COUNT,
                 self.hvac.runtime.startup.reset_count as f64,
             );
@@ -2075,8 +2310,14 @@ impl CoolingCore {
                 "zone {zone_id:?} wet_bulb_c must be finite before HVAC cooling step"
             )));
         }
-        self.telemetry
-            .set(tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC, 0.0);
+        self.telemetry.set_existing_cached(
+            &mut self
+                .telemetry_caches
+                .helpers
+                .high_side_curve_clamped_speed_frac,
+            tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
+            0.0,
+        );
 
         let is_variable_speed =
             self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
@@ -2126,12 +2367,17 @@ impl CoolingCore {
 
         let source_temp_c = self.source_temp.compute(env);
 
-        fn coil_entering_conditions(
+        // The entering air's flow and dry-bulb for one stage: the airflow the
+        // stage's capacity implies and the zone air warmed by the fan's shaft
+        // work. Dry-bulb only; the wet-bulb selection is separate so a
+        // dry-bulb that is bit-identical to one already solved can reuse that
+        // wet-bulb without a second iterative psychrometric solve.
+        fn coil_entering_flow_and_db(
             stage_capacity_w: f64,
             hvac: &HvacEquipment,
             zone: &hares_types::ZoneState,
             env: &EnvironmentState,
-        ) -> (f64, f64, f64) {
+        ) -> (f64, f64) {
             let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * hvac.config.airflow_m3_s_per_w;
             let fan_shaft_heat_correction_c = if flow_m3_s_for_fan > 0.0 {
                 use hares_physics::{
@@ -2157,16 +2403,37 @@ impl CoolingCore {
                 0.0
             };
             let coil_entering_db_c = zone.temperature_c + fan_shaft_heat_correction_c;
-            let coil_entering_wb_c = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
-                coil_entering_db_c,
-                zone.humidity_ratio.max(0.0),
-                env.weather.pressure_kpa * 1000.0,
-            );
-            (flow_m3_s_for_fan, coil_entering_db_c, coil_entering_wb_c)
+            (flow_m3_s_for_fan, coil_entering_db_c)
         }
 
-        let (mut flow_m3_s_for_fan, mut coil_entering_db_c, mut coil_entering_wb_c) =
-            coil_entering_conditions(stage_cap_w, &self.hvac, zone, env);
+        // The entering wet-bulb for one dry-bulb. With a bit-identical
+        // entering dry-bulb the solve is the same call `zone_wb_c` already
+        // made: the coil path's pre-clamp (`humidity_ratio.max(0.0)`) is
+        // absorbed by the solver's own `max(MIN_HUMIDITY_RATIO)` for every
+        // input, including negatives, signed zero, and NaN, and both paths
+        // convert the pressure as `pressure_kpa * 1000.0`. So the guarded
+        // zone wet-bulb stands in for the iterative solve exactly, bit for
+        // bit; any other dry-bulb re-solves.
+        fn coil_entering_wb(
+            coil_entering_db_c: f64,
+            zone_wb_c: f64,
+            zone: &hares_types::ZoneState,
+            env: &EnvironmentState,
+        ) -> f64 {
+            if coil_entering_db_c.to_bits() == zone.temperature_c.to_bits() {
+                zone_wb_c
+            } else {
+                hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+                    coil_entering_db_c,
+                    zone.humidity_ratio.max(0.0),
+                    env.weather.pressure_kpa * 1000.0,
+                )
+            }
+        }
+
+        let (mut flow_m3_s_for_fan, mut coil_entering_db_c) =
+            coil_entering_flow_and_db(stage_cap_w, &self.hvac, zone, env);
+        let mut coil_entering_wb_c = coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
         let (eval_speed_frac, clamp_speed_frac) = if is_ideal_variable_speed {
             let (selection, max_capacity_w) = self.select_curve_corrected_cooling_bracket(
                 self.ideal_capacity_w,
@@ -2178,10 +2445,19 @@ impl CoolingCore {
             speed_index = variable_selection.speed_index;
             self.hvac.runtime.duty_cycle = variable_selection.part_load_ratio;
             (stage_cap_w, stage_eir, variable_plr) = self.variable_speed_point(variable_selection);
-            // Re-derive the coil entering conditions at the reselected stage,
-            // then blend the curves by the reselected `speed_frac`.
-            (flow_m3_s_for_fan, coil_entering_db_c, coil_entering_wb_c) =
-                coil_entering_conditions(stage_cap_w, &self.hvac, zone, env);
+            // Re-derive the coil entering flow and dry-bulb at the reselected
+            // stage, then blend the curves by the reselected `speed_frac`. The
+            // wet-bulb only re-solves when the reselected dry-bulb actually
+            // moved; a bit-identical dry-bulb keeps the first selection's
+            // wet-bulb (itself exact, by the same determinism the initial
+            // reuse relies on).
+            let (new_flow_m3_s_for_fan, new_coil_db_c) =
+                coil_entering_flow_and_db(stage_cap_w, &self.hvac, zone, env);
+            flow_m3_s_for_fan = new_flow_m3_s_for_fan;
+            if new_coil_db_c.to_bits() != coil_entering_db_c.to_bits() {
+                coil_entering_db_c = new_coil_db_c;
+                coil_entering_wb_c = coil_entering_wb(new_coil_db_c, zone_wb_c, zone, env);
+            }
             (variable_selection.speed_frac, variable_selection.speed_frac)
         } else {
             (self.hvac.curve_interpolation_frac(speed_frac), speed_frac)
@@ -2206,6 +2482,7 @@ impl CoolingCore {
         );
         publish_high_side_curve_clamp(
             &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
             "cooling",
             cap_eval.high_side_clamped || eir_eval.high_side_clamped,
             speed_index,
@@ -2382,7 +2659,8 @@ impl CoolingCore {
 
         #[cfg(feature = "observe")]
         {
-            self.telemetry.set(
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_degradation_active,
                 tk::LATENT_DEGRADATION_ACTIVE,
                 if self.latent_degradation.is_active() {
                     1.0
@@ -2390,8 +2668,11 @@ impl CoolingCore {
                     0.0
                 },
             );
-            self.telemetry
-                .set(tk::SHR_BEFORE_DEGRADATION, steady_state_shr);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.shr_before_degradation,
+                tk::SHR_BEFORE_DEGRADATION,
+                steady_state_shr,
+            );
         }
 
         self.hvac.config.shr = shr;
@@ -3592,11 +3873,11 @@ mod tests {
     /// census's one-allocation-per-cooling-step site: a write that
     /// built a fresh owned key on every cooling step would allocate
     /// once per cooling step, every cooling step. The step writes
-    /// through the lazy `set_or_register`: the key registers at the
-    /// first cooling step (the contract's null-until-first-cooling
+    /// through the lazy `set_cached`: its fallback registers the key at
+    /// the first cooling step (the contract's null-until-first-cooling
     /// timeline kept, so a never-cooled unit's output cell stays null)
-    /// and updates in place after it, so every cooling step after the
-    /// first is zero, and the end-of-step snapshot has no new key to
+    /// and its slot updates in place after it, so every cooling step after
+    /// the first is zero, and the end-of-step snapshot has no new key to
     /// absorb after the registration step.
     #[test]
     fn cooling_shr_telemetry_write_is_allocation_free() {
@@ -8240,6 +8521,8 @@ mod tests {
             );
         }
     }
+
+    mod hot_loop_tests;
 }
 
 #[cfg(test)]

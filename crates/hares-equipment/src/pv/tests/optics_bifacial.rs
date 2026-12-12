@@ -535,6 +535,111 @@ fn reinitializing_toggles_the_conditional_channels_cleanly() {
     assert!(decoded.contains_key(tk::REAR_IRRADIANCE_W_M2));
 }
 
+/// A re-initialization that toggles the conditional `IAM_FACTOR` and
+/// `REAR_IRRADIANCE_W_M2` channels registers and unregisters keys, bumping the
+/// schema generation. The next step must refresh every warm slot cache and
+/// publish exactly a freshly initialized instance's channels, bit for bit.
+#[test]
+fn reinitialization_then_step_refreshes_stale_slot_caches() {
+    let front_sid = surface_id_for_orientation(30.0, 180.0, 5.0).unwrap();
+    let rear_sid = surface_id_for_orientation(150.0, 0.0, 5.0).unwrap();
+    let surfaces = vec![sunny_front(front_sid), rear_surface(rear_sid)];
+    let env = env_with_surfaces(surfaces.clone(), 25.0);
+
+    let mut active_cfg = base_pv_typed_config();
+    active_cfg.iam = Some(PvIamConfig::MartinRuiz { a_r: 0.16 });
+    active_cfg.bifacial = Some(PvBifacialConfig::OppositeSurface {
+        bifaciality_factor: 0.8,
+        rear_obstruction_factor: 1.0,
+    });
+    let active_ec =
+        EquipmentConfig::from_typed("PV South".to_string(), "PV".to_string(), active_cfg.clone())
+            .unwrap();
+    let inactive_ec = EquipmentConfig::from_typed(
+        "PV South".to_string(),
+        "PV".to_string(),
+        base_pv_typed_config(),
+    )
+    .unwrap();
+
+    fn telemetry_bits(pv: &PV) -> std::collections::BTreeMap<&str, u64> {
+        pv.telemetry()
+            .iter()
+            .map(|(key, value)| (key, value.to_bits()))
+            .collect()
+    }
+
+    // A reused unit whose caches were warmed against the active schema.
+    let mut reused = PV::new(active_ec.clone());
+    reused.init(&active_ec, &env).unwrap();
+    step_once(&mut reused, &env);
+    assert!(
+        reused.telemetry().contains_key(tk::IAM_FACTOR)
+            && reused.telemetry().contains_key(tk::REAR_IRRADIANCE_W_M2),
+        "fixture: the active config must register both conditional channels"
+    );
+
+    // Toggle the conditional channels off: unregister bumps the generation.
+    reused.init(&inactive_ec, &env).unwrap();
+    let reused_off_ports = step_once(&mut reused, &env);
+    let (mut fresh_off, _) = initialized_pv(base_pv_typed_config(), surfaces.clone());
+    let fresh_off_ports = step_once(&mut fresh_off, &env);
+
+    assert!(
+        !fresh_off.telemetry().contains_key(tk::IAM_FACTOR)
+            && !fresh_off.telemetry().contains_key(tk::REAR_IRRADIANCE_W_M2),
+        "fixture: the inactive config leaves the conditional channels unregistered"
+    );
+    assert!(
+        fresh_off
+            .telemetry()
+            .get(tk::AC_POWER_KW)
+            .is_some_and(|p| p > 0.0),
+        "fixture: the inactive step must publish a positive AC power so the parity \
+         comparison is not vacuous"
+    );
+    assert_eq!(
+        reused_off_ports.electrical.net_active_w(),
+        fresh_off_ports.electrical.net_active_w(),
+        "the reused unit's inactive step must match a fresh unit's port output"
+    );
+    assert_eq!(
+        telemetry_bits(&reused),
+        telemetry_bits(&fresh_off),
+        "a re-init to inactive must refresh every warm cache so the step publishes \
+         exactly a fresh inactive unit's channels"
+    );
+
+    // Toggle back on: insert re-registers both conditional channels.
+    reused.init(&active_ec, &env).unwrap();
+    step_once(&mut reused, &env);
+    let (mut fresh_on, _) = initialized_pv(active_cfg, surfaces);
+    step_once(&mut fresh_on, &env);
+
+    assert!(
+        fresh_on.telemetry().contains_key(tk::IAM_FACTOR)
+            && fresh_on.telemetry().contains_key(tk::REAR_IRRADIANCE_W_M2),
+        "fixture: the active config registers both conditional channels"
+    );
+    assert!(
+        fresh_on
+            .telemetry()
+            .get(tk::IAM_FACTOR)
+            .is_some_and(|f| f > 0.0)
+            && fresh_on
+                .telemetry()
+                .get(tk::REAR_IRRADIANCE_W_M2)
+                .is_some_and(|r| r > 0.0),
+        "fixture: the active step must publish both conditional channels"
+    );
+    assert_eq!(
+        telemetry_bits(&reused),
+        telemetry_bits(&fresh_on),
+        "a re-init back to active must refresh the caches and match a fresh unit \
+         bit for bit"
+    );
+}
+
 #[test]
 fn opposite_surface_init_requires_the_rear_irradiance_surface() {
     let cfg = opposite_surface_config(0.8);

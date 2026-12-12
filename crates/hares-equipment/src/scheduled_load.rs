@@ -8,7 +8,8 @@ use hares_types::{
     BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, telemetry_keys as tk,
+    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +126,8 @@ pub struct ScheduledLoad {
     /// voltage-dependent real-power polynomial (OCHRE parity), so the
     /// resolved regime is governing.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// Per-month scale factors [0..11] applied after load_fraction, e.g. a
     /// ceiling fan off in winter (divergence D-013).
     month_multipliers: Option<[f64; 12]>,
@@ -146,6 +149,23 @@ pub struct ScheduledLoad {
     /// is the reference draw).
     last_nominal_draw_w: Option<f64>,
     power_source: ScheduleSource,
+    telemetry_caches: ScheduledLoadTelemetryCaches,
+    /// The unavailable-period kinds that zero this load's row, precomputed
+    /// from the name and refreshed in `init` and `rename` so a re-init or
+    /// rename never steps on a stale mask; see `UnavailablePeriodMask`.
+    unavailable_mask: crate::UnavailablePeriodMask,
+}
+
+/// Slot caches for the scheduled load's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct ScheduledLoadTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    total_sensible_gain_w: TelemetrySlotCache,
+    latent_gain_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
 }
 
 impl ScheduledLoad {
@@ -157,6 +177,8 @@ impl ScheduledLoad {
         } else {
             parse_zone_id(&config)
         };
+        // The name's mask, before `config.name` moves into the descriptor.
+        let unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&config.name);
 
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
@@ -173,6 +195,8 @@ impl ScheduledLoad {
             telemetry_fields: scheduled_load_telemetry_fields(),
             zone_type: None,
         };
+        let zip = hares_physics::zip::zip_defaults_for_class(equipment_type)
+            .unwrap_or_else(hares_physics::zip::ZipLoad::constant_power);
         Self {
             descriptor,
             ports: vec![PortDeclaration::electrical()],
@@ -180,10 +204,8 @@ impl ScheduledLoad {
             core_output: CoreOutput::default(),
             gas_source: None,
             gains: GainFractions::default(),
-            zip: hares_physics::zip::ResolvedZip::governing(
-                hares_physics::zip::zip_defaults_for_class(equipment_type)
-                    .unwrap_or_else(hares_physics::zip::ZipLoad::constant_power),
-            ),
+            zip: hares_physics::zip::ResolvedZip::governing(zip),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(zip.pf),
             month_multipliers: None,
             usage_multiplier: 1.0,
             last_non_zero_power_w: 0.0,
@@ -193,6 +215,8 @@ impl ScheduledLoad {
             power_setpoint_override: None,
             last_nominal_draw_w: None,
             power_source: ScheduleSource::Constant(0.0),
+            telemetry_caches: ScheduledLoadTelemetryCaches::default(),
+            unavailable_mask,
         }
     }
 
@@ -216,6 +240,7 @@ impl ScheduledLoad {
         self.gas_source = parse_optional_gas_schedule_source(config)?;
         self.gains = GainFractions::from_config(config, &self.descriptor.name)?;
         self.zip = crate::config::resolve_zip(config);
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         crate::config::validate_zip_sums(&self.zip, &self.descriptor.name)?;
         #[cfg(feature = "observe")]
         tracing::debug!(
@@ -286,6 +311,7 @@ impl ScheduledLoad {
         self.telemetry = default_telemetry();
         self.core_output = CoreOutput::default();
         self.update_ports();
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
         Ok(())
     }
 }
@@ -321,6 +347,7 @@ impl Equipment for ScheduledLoad {
 
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
     }
 
     fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
@@ -358,14 +385,7 @@ impl Equipment for ScheduledLoad {
         // fireplaces with electronic ignition) need electricity to operate.
         // Islanded (battery/generator-backed) homes keep an energized bus and
         // are not affected. See docs/outage-behavior.md.
-        let period_zeroed =
-            crate::unavailable_period_rows_for_equipment(self.descriptor.name.as_str())
-                .iter()
-                .any(|row| {
-                    row.zeroed_by
-                        .iter()
-                        .any(|kind| kind.zeroed(env.unavailable_periods))
-                });
+        let period_zeroed = self.unavailable_mask.is_zeroed(env.unavailable_periods);
         if period_zeroed {
             tracing::debug!(
                 load = %self.descriptor.name,
@@ -377,11 +397,31 @@ impl Equipment for ScheduledLoad {
             self.last_non_zero_power_w = 0.0;
             self.last_non_zero_gas_w = 0.0;
             self.last_nominal_draw_w = None;
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::TOTAL_SENSIBLE_GAIN_W, 0.0);
-            self.telemetry.set(tk::LATENT_GAIN_W, 0.0);
-            self.telemetry.set(tk::FUEL_INPUT_W, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.total_sensible_gain_w,
+                tk::TOTAL_SENSIBLE_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_gain_w,
+                tk::LATENT_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_input_w,
+                tk::FUEL_INPUT_W,
+                0.0,
+            );
             self.core_output = CoreOutput {
                 flows: CoreFlows {
                     electric_w: Some(ElectricPower::Consumption(0.0)),
@@ -418,11 +458,31 @@ impl Equipment for ScheduledLoad {
             self.last_non_zero_power_w = 0.0;
             self.last_non_zero_gas_w = 0.0;
             self.last_nominal_draw_w = None;
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::TOTAL_SENSIBLE_GAIN_W, 0.0);
-            self.telemetry.set(tk::LATENT_GAIN_W, 0.0);
-            self.telemetry.set(tk::FUEL_INPUT_W, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.total_sensible_gain_w,
+                tk::TOTAL_SENSIBLE_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_gain_w,
+                tk::LATENT_GAIN_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fuel_input_w,
+                tk::FUEL_INPUT_W,
+                0.0,
+            );
             self.core_output = CoreOutput {
                 flows: CoreFlows {
                     electric_w: Some(ElectricPower::Consumption(0.0)),
@@ -466,7 +526,11 @@ impl Equipment for ScheduledLoad {
                 // is the override itself: the aggregate divides the step's
                 // draw by it and answers the flat response of 1.0 the engine
                 // takes, not the resolved row's evaluation.
-                let q = self.zip.reactive_var(override_w, env.grid.bus_voltage_pu());
+                let q = self.zip.reactive_var_cached(
+                    &self.zip_pf_cache,
+                    override_w,
+                    env.grid.bus_voltage_pu(),
+                );
                 (override_w, q, 0.0, (override_w > 0.0).then_some(override_w))
             } else {
                 // Apply the month multiplier (D-013). Negative schedule
@@ -530,7 +594,9 @@ impl Equipment for ScheduledLoad {
                     // side scales with the evaluated real draw.
                     let voltage_pu = env.grid.bus_voltage_pu();
                     let real_w = scheduled_power_w * self.zip.deep_sag_real_multiplier(voltage_pu);
-                    let reactive_var = self.zip.reactive_var(real_w, voltage_pu);
+                    let reactive_var =
+                        self.zip
+                            .reactive_var_cached(&self.zip_pf_cache, real_w, voltage_pu);
                     (real_w, reactive_var)
                 } else {
                     (0.0, 0.0)
@@ -540,7 +606,7 @@ impl Equipment for ScheduledLoad {
 
         #[cfg(feature = "observe")]
         {
-            let tan_phi = self.zip.tan_phi();
+            let tan_phi = self.zip_pf_cache.tan_phi(self.zip.pf);
             tracing::debug!(
                 scheduled_load_reactive_var = reactive_power_var,
                 scheduled_load_real_w = electric_power_w,
@@ -579,13 +645,31 @@ impl Equipment for ScheduledLoad {
         // step leaves the checkpointed state unchanged.
         self.last_nominal_draw_w = last_nominal_draw_w;
 
-        self.telemetry.set(tk::ELECTRIC_KW, electric_power_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry
-            .set(tk::TOTAL_SENSIBLE_GAIN_W, total_sensible_w);
-        self.telemetry.set(tk::LATENT_GAIN_W, latent_gain_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, gas_consumption_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.total_sensible_gain_w,
+            tk::TOTAL_SENSIBLE_GAIN_W,
+            total_sensible_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_gain_w,
+            tk::LATENT_GAIN_W,
+            latent_gain_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            gas_consumption_w,
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(electric_power_w.max(0.0))),
@@ -1528,6 +1612,82 @@ mod tests {
         );
     }
 
+    fn telemetry_bits(telemetry: &hares_types::Telemetry) -> std::collections::BTreeMap<&str, u64> {
+        telemetry
+            .iter()
+            .map(|(key, value)| (key, value.to_bits()))
+            .collect()
+    }
+
+    /// A checkpoint restore onto an instance whose slot caches were warmed
+    /// against the pre-restore run must leave the next step publishing exactly
+    /// what a cold-cache instance restored from the same blob publishes. The
+    /// restore keeps the key set, so the warm caches stay valid and the two
+    /// must agree bit for bit.
+    #[test]
+    fn restore_then_step_matches_a_cold_cache_restore() {
+        let config = config_with_extras(
+            "s",
+            "Lighting",
+            &[1.5],
+            &[(KEY_SENSIBLE_GAIN_FRACTION, 0.5.into())],
+        );
+        let env = base_env();
+        let ports_for = || PortSlots {
+            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        let build = || {
+            let mut load =
+                ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+            load.init(&config, &env).unwrap();
+            load
+        };
+
+        let mut source = build();
+        for _ in 0..3 {
+            let mut ports = ports_for();
+            source
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+        }
+        let state = source.save_state().unwrap();
+
+        // The target steps before the restore, warming its slot caches.
+        let mut target = build();
+        {
+            let mut ports = ports_for();
+            target
+                .step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+        }
+        target.load_state(&state).unwrap();
+
+        // The reference is restored into a cold-cache instance.
+        let mut reference = build();
+        reference.load_state(&state).unwrap();
+
+        for load in [&mut target, &mut reference] {
+            let mut ports = ports_for();
+            load.step(&env, Duration::from_secs(900), &mut ports)
+                .unwrap();
+        }
+
+        assert!(
+            reference
+                .telemetry()
+                .get(tk::ELECTRIC_KW)
+                .is_some_and(|p| p > 0.0),
+            "fixture: the restored step must publish a positive electric draw"
+        );
+        assert_eq!(
+            telemetry_bits(target.telemetry()),
+            telemetry_bits(reference.telemetry()),
+            "a warm-cache instance restored from a blob must step to exactly a \
+             cold-cache instance restored from the same blob"
+        );
+    }
+
     /// A `PowerSetpoint` override keeps the load's reactive power: Q comes
     /// from the ZIP model at the commanded real power, exactly as the
     /// scheduled path's Q does. The pre-fix override returned
@@ -1659,6 +1819,57 @@ mod tests {
         eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
         assert_eq!(ports.electrical.net_active_w(), 0.0);
         assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+    }
+
+    /// The unavailable-period gating follows the instance's name across a
+    /// rename: the mask precomputes the rows the name answers, so a rename
+    /// from a gated class to an ungated name (and into a multi-instance
+    /// spelling) changes exactly which flagged periods zero the step.
+    #[test]
+    fn rename_updates_the_unavailable_period_gating() {
+        // The gating follows the instance name, so the fixture's name must
+        // be the gated class itself (existing tests name their loads "s",
+        // which answers no row and so never gates).
+        let config = config_with_schedule("Lighting", "Lighting", &[3.0]);
+        let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
+        let mut env = base_env();
+        // "Lighting" answers a Vacancy-or-Outage row; flag only the Vacancy
+        // kind so the gated and ungated steps differ through it alone.
+        env.unavailable_periods.vacancy = true;
+        eq.init(&config, &env).unwrap();
+        // A fresh port buffer per step: the gated branch returns early
+        // without an electrical contribution, so a reused buffer would read
+        // the previous step's stale draw.
+        let step_draw = |eq: &mut ScheduledLoad| {
+            let mut ports = PortSlots {
+                thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            ports.electrical.net_active_w()
+        };
+
+        assert_eq!(
+            step_draw(&mut eq),
+            0.0,
+            "the Vacancy period zeroes the Lighting row"
+        );
+
+        // Renamed to a class that answers no row: the same flagged step runs.
+        eq.rename("Microwave".to_string());
+        let draw = step_draw(&mut eq);
+        assert!(
+            (draw - 3_000.0).abs() < 10.0,
+            "a name answering no row keeps the load running, got {draw}"
+        );
+
+        // Renamed into the "Class #2" spelling of a gated class: gated again.
+        eq.rename("Clothes Washer #2".to_string());
+        assert_eq!(
+            step_draw(&mut eq),
+            0.0,
+            "the multi-instance spelling resolves to its class's gated row"
+        );
     }
 
     /// An islanded home (utility out, backup source holding the bus at

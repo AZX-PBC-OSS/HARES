@@ -5989,6 +5989,11 @@ impl Dwelling {
     /// the engine then quarantines this dwelling rather than propagating a panic.
     fn check_step_invariants(&mut self, dt: StdDuration) -> Result<()> {
         let checker = &mut self.invariant_checker;
+        debug_assert_eq!(
+            self.equipment.len(),
+            self.roster.invariant_reads.len(),
+            "the invariant-read caches must stay index-aligned with the equipment vector"
+        );
 
         let dt_s = dt.as_secs_f64();
         if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -6024,15 +6029,26 @@ impl Dwelling {
                 }
             }
 
-            // Tank node temperatures from all water heater equipment.
+            // Tank node temperatures from all water heater equipment. The
+            // per-equipment slot caches are roster-owned and aligned to the
+            // equipment vector, so each read resolves its dense slot with no
+            // key hashing and a mid-run roster change rebuilds the alignment.
             self.invariant_tank_temps.clear();
-            for eq in &self.equipment {
+            for (eq, caches) in self
+                .equipment
+                .iter()
+                .zip(self.roster.invariant_reads.iter_mut())
+            {
                 if eq.descriptor().end_use != EndUse::WATER_HEATING {
                     continue;
                 }
                 let telem = eq.telemetry();
-                for key in &self.tank_node_keys {
-                    match telem.get(key) {
+                for (key, cache) in self
+                    .tank_node_keys
+                    .iter()
+                    .zip(caches.tank_node_temps.iter_mut())
+                {
+                    match cache.get(telem, key) {
                         // allowed: tank node keys are pre-computed at init.
                         Some(t) => self.invariant_tank_temps.push(t),
                         None => break,
@@ -6046,8 +6062,13 @@ impl Dwelling {
             )?;
         }
 
-        // SOC bounds for storage equipment.
-        for eq in &self.equipment {
+        // SOC bounds for storage equipment. The EV reads below go through the
+        // same roster-owned slot caches as the tank-node reads above.
+        for (eq, caches) in self
+            .equipment
+            .iter()
+            .zip(self.roster.invariant_reads.iter_mut())
+        {
             let end_use = &eq.descriptor().end_use;
             if *end_use != EndUse::BATTERY && *end_use != EndUse::EV {
                 continue;
@@ -6078,14 +6099,19 @@ impl Dwelling {
             // is a percentage.
             if *end_use == EndUse::EV {
                 let telem = eq.telemetry();
+                let ev_capacity = &mut caches.ev_capacity;
                 // allowed: capacity_kwh is a static EV telemetry key set at init.
-                let current = telem.get(tk::CAPACITY_KWH);
+                let current = ev_capacity.capacity_kwh.get(telem, tk::CAPACITY_KWH);
                 // allowed: capacity_kwh_rated is a static EV telemetry key set at init.
-                let rated = telem.get(tk::CAPACITY_KWH_RATED);
+                let rated = ev_capacity
+                    .capacity_kwh_rated
+                    .get(telem, tk::CAPACITY_KWH_RATED);
                 // allowed: capacity_fade_pct is a static EV telemetry key set at init.
-                let fade_pct = telem.get(tk::CAPACITY_FADE_PCT);
+                let fade_pct = ev_capacity
+                    .capacity_fade_pct
+                    .get(telem, tk::CAPACITY_FADE_PCT);
                 // allowed: battery_temp_c is a static EV telemetry key set at init.
-                let pack_temp_c = telem.get(tk::BATTERY_TEMP_C);
+                let pack_temp_c = ev_capacity.battery_temp_c.get(telem, tk::BATTERY_TEMP_C);
                 let (current, rated, fade_pct, temp_c) =
                     match (current, rated, fade_pct, pack_temp_c) {
                         (Some(c), Some(r), Some(f), Some(t)) => (c, r, f, t),
@@ -7680,6 +7706,11 @@ destination = "memory"
         dwelling.roster.equipment_ids = equipment.iter().map(|eq| eq.descriptor().id).collect();
         dwelling.roster.hvac_thermal_consistency =
             build_hvac_thermal_consistency(&dwelling.ports, &equipment);
+        // The invariant-read caches follow the swapped roster exactly as the
+        // roster-change plan rebuilds them, so a water-heating or EV
+        // replacement is still scanned by `check_step_invariants`.
+        dwelling.roster.invariant_reads =
+            super::roster::build_invariant_read_caches(&equipment, dwelling.tank_node_keys.len());
         // The full producer bindings, rebuilt from the recorder's frozen
         // schema exactly as the roster-change plan rebuilds them: the
         // dwelling-level half follows the roster too (the setpoint chain's

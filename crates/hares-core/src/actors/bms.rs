@@ -31,6 +31,7 @@ use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_types::{
     BmsAction, BmsMode, BmsScheduleWindow, ControlCapabilities, ControlSignal, EnvironmentState,
     EquipmentId, GridExportRule, HaresError, StormWatchTrigger, Telemetry, TelemetryField,
+    TelemetrySlotCache,
 };
 
 use crate::{Actor, ActorTarget};
@@ -79,6 +80,23 @@ pub struct BatteryManagementActor {
     current_mode_entered_step: usize,
     min_dwell_steps: usize,
     dwell_blocked_count: f64,
+    telemetry_cache: BmsTelemetryCache,
+}
+
+/// Per-channel slot caches for [`BatteryManagementActor`]'s hot-loop
+/// telemetry writes, so a steady-state decision resolves each dense slot
+/// without hashing its key. A generation mismatch (a checkpoint restore
+/// that replaces the map, or a schema mutation) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct BmsTelemetryCache {
+    bms_action: TelemetrySlotCache,
+    soc: TelemetrySlotCache,
+    pv_kw: TelemetrySlotCache,
+    load_kw: TelemetrySlotCache,
+    bms_pv_stale_kw: TelemetrySlotCache,
+    bms_pv_actual_kw: TelemetrySlotCache,
+    bms_toggled: TelemetrySlotCache,
+    bms_dwell_blocked: TelemetrySlotCache,
 }
 
 impl BatteryManagementActor {
@@ -181,6 +199,7 @@ impl BatteryManagementActor {
             current_mode_entered_step: 0,
             min_dwell_steps,
             dwell_blocked_count: 0.0,
+            telemetry_cache: BmsTelemetryCache::default(),
         }
     }
 
@@ -1133,27 +1152,51 @@ impl Actor for BatteryManagementActor {
         self.bms_mode = mode;
 
         // Populate telemetry: bms_action uses a numeric code from last_action.
-        self.telemetry
-            .set("bms_action", bms_action_code(&self.last_action));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.bms_action,
+            "bms_action",
+            bms_action_code(&self.last_action),
+        );
         // Why: unwrap_or(0.0) fires only when equipment_core has no entry
         // for this battery — the BMS enters idle:no_soc and never dispatches,
         // so the 0.0 sentinel ("unavailable") cannot drive a wrong action.
-        self.telemetry.set("soc", self.read_soc(env).unwrap_or(0.0));
+        let soc = self.read_soc(env).unwrap_or(0.0);
+        self.telemetry
+            .set_existing_cached(&mut self.telemetry_cache.soc, "soc", soc);
         let pv_stale = env.electrical.actual_pv_w_or_fallback();
-        self.telemetry.set("pv_kw", pv_stale);
-        self.telemetry.set("bms_pv_stale_kw", pv_stale);
-        self.telemetry.set("load_kw", env.electrical.base_load_w);
+        self.telemetry
+            .set_existing_cached(&mut self.telemetry_cache.pv_kw, "pv_kw", pv_stale);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.bms_pv_stale_kw,
+            "bms_pv_stale_kw",
+            pv_stale,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.load_kw,
+            "load_kw",
+            env.electrical.base_load_w,
+        );
         if toggled {
             self.current_mode_entered_step = self.step_count;
         }
-        self.telemetry
-            .set("bms_toggled", if toggled { 1.0 } else { 0.0 });
-        self.telemetry
-            .set("bms_dwell_blocked", self.dwell_blocked_count);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.bms_toggled,
+            "bms_toggled",
+            if toggled { 1.0 } else { 0.0 },
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.bms_dwell_blocked,
+            "bms_dwell_blocked",
+            self.dwell_blocked_count,
+        );
     }
 
     fn adjust_for_pv(&mut self, pv_w: f64, env: &EnvironmentState, out: &mut Vec<DispatchRequest>) {
-        self.telemetry.set("bms_pv_actual_kw", pv_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.bms_pv_actual_kw,
+            "bms_pv_actual_kw",
+            pv_w,
+        );
 
         // Re-evaluate PV-dependent modes with actual-step PV data.
         // Non-PV-dependent and active composite modes are no-ops.

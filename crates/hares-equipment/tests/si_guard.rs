@@ -204,6 +204,7 @@ fn rules() -> Vec<Rule> {
             allowed: &[
                 "hvac/ac_config.rs",
                 "hvac/air_conditioner.rs",
+                "hvac/air_conditioner/tests/hot_loop_tests.rs",
                 "hvac/cooling_config.rs",
                 "hvac/default_curves.rs",
                 "hvac/heat_pump/heater.rs",
@@ -638,6 +639,7 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/generator.rs",
     "crates/hares-equipment/src/hvac/ac_config.rs",
     "crates/hares-equipment/src/hvac/air_conditioner.rs",
+    "crates/hares-equipment/src/hvac/air_conditioner/tests/hot_loop_tests.rs",
     "crates/hares-equipment/src/hvac/baseboard.rs",
     "crates/hares-equipment/src/hvac/boiler.rs",
     "crates/hares-equipment/src/hvac/dehumidifier.rs",

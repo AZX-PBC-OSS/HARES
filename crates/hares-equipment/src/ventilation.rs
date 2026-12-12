@@ -17,12 +17,13 @@ use hares_physics::air_properties::dry_air_density_kg_m3;
 use hares_physics::constants::{
     CP_DRY_AIR_J_KG_K, LATENT_HEAT_VAPORISATION_0C_J_KG, SEA_LEVEL_PRESSURE_PA,
 };
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, ScheduleSource, Telemetry, TelemetryField, ZoneId, demand_response_command,
+    PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache, ZoneId,
+    demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -341,6 +342,8 @@ pub struct Ventilation {
     /// voltage through the recorded deep-sag form; Q comes from
     /// `ZipLoad::reactive_var`. Ventilation fan pf 0.87.
     zip: ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: PowerFactorCache,
 
     ventilation_type: VentilationType,
     /// The zone the unit exchanges air with; `None` until `init` resolves it.
@@ -381,6 +384,29 @@ pub struct Ventilation {
     mode: OperatingMode,
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
+    telemetry_caches: VentilationTelemetryCaches,
+    /// The unavailable-period kinds that zero the `house_fan` row this unit
+    /// answers to, precomputed from the name and refreshed in `init` and
+    /// `rename` so a re-init or rename never steps on a stale mask; see
+    /// `UnavailablePeriodMask`.
+    unavailable_mask: crate::UnavailablePeriodMask,
+}
+
+/// Slot caches for the ventilation unit's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct VentilationTelemetryCaches {
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    fan_power_w: TelemetrySlotCache,
+    vent_supply_fan_power_w: TelemetrySlotCache,
+    vent_exhaust_fan_power_w: TelemetrySlotCache,
+    sensible_recovery_w: TelemetrySlotCache,
+    latent_recovery_w: TelemetrySlotCache,
+    vent_defrost_fraction: TelemetrySlotCache,
+    bypass_active: TelemetrySlotCache,
+    supply_temp_c: TelemetrySlotCache,
 }
 
 impl Ventilation {
@@ -431,6 +457,7 @@ impl Ventilation {
             telemetry: default_telemetry(),
             core_output: CoreOutput::default(),
             zip: ResolvedZip::reactive_only(ZipLoad::constant_power()),
+            zip_pf_cache: PowerFactorCache::new(0.0),
             ventilation_type,
             zone_id,
             // Default type is HRV (balanced): pre-init split is 25 W / 25 W.
@@ -452,6 +479,8 @@ impl Ventilation {
             mode: OperatingMode::Off,
             dr_level: DRLevel::Normal,
             dr_duration_remaining_s: None,
+            telemetry_caches: VentilationTelemetryCaches::default(),
+            unavailable_mask: crate::UnavailablePeriodMask::for_equipment(&config.name),
         }
     }
 
@@ -498,6 +527,7 @@ impl Ventilation {
         let c = config.require_typed::<VentilationConfig>("Ventilation")?;
         c.validate()?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = PowerFactorCache::new(self.zip.pf);
 
         self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
         self.descriptor.equipment_type = Cow::Borrowed(match self.ventilation_type {
@@ -577,6 +607,7 @@ impl Ventilation {
         self.zone_id = Some(zone);
         self.descriptor.zone = Some(zone);
         self.ports = served_zone_ports(&[PortDeclaration::electrical()], Some(zone), false);
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
 
         Ok(())
     }
@@ -616,6 +647,7 @@ impl Equipment for Ventilation {
 
     fn rename(&mut self, name: String) {
         self.descriptor.name = name;
+        self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
     }
 
     fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
@@ -658,14 +690,7 @@ impl Equipment for Ventilation {
         // energized bus and are not affected. See docs/outage-behavior.md.
         // An unavailable period zeroing the `house_fan` row (a Power
         // Outage) stops the unit the same way for the step.
-        let period_zeroed =
-            crate::unavailable_period_rows_for_equipment(self.descriptor.name.as_str())
-                .iter()
-                .any(|row| {
-                    row.zeroed_by
-                        .iter()
-                        .any(|kind| kind.zeroed(env.unavailable_periods))
-                });
+        let period_zeroed = self.unavailable_mask.is_zeroed(env.unavailable_periods);
         if period_zeroed {
             tracing::debug!(
                 unit = %self.descriptor.name,
@@ -707,17 +732,56 @@ impl Equipment for Ventilation {
             // with the effectiveness to zero.
             self.effective_flow_rate_m3_s = 0.0;
 
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_SUPPLY_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_EXHAUST_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::SENSIBLE_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::LATENT_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::VENT_DEFROST_FRACTION, 0.0);
-            self.telemetry
-                .set(tk::SUPPLY_TEMP_C, env.weather.outdoor_temp_c);
-            self.telemetry.set(tk::BYPASS_ACTIVE, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fan_power_w,
+                tk::FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_supply_fan_power_w,
+                tk::VENT_SUPPLY_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_exhaust_fan_power_w,
+                tk::VENT_EXHAUST_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.sensible_recovery_w,
+                tk::SENSIBLE_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_recovery_w,
+                tk::LATENT_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_defrost_fraction,
+                tk::VENT_DEFROST_FRACTION,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.supply_temp_c,
+                tk::SUPPLY_TEMP_C,
+                env.weather.outdoor_temp_c,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.bypass_active,
+                tk::BYPASS_ACTIVE,
+                0.0,
+            );
             self.mode = self.mode.resolve_idle(false, None);
             self.core_output = CoreOutput {
                 flows: CoreFlows {
@@ -781,17 +845,56 @@ impl Equipment for Ventilation {
             // for the propagation, whatever the rated-times-fraction product
             // rounded to.
             self.effective_flow_rate_m3_s = 0.0;
-            self.telemetry.set(tk::ELECTRIC_KW, 0.0);
-            self.telemetry.set(tk::REACTIVE_POWER_KVAR, 0.0);
-            self.telemetry.set(tk::FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_SUPPLY_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::VENT_EXHAUST_FAN_POWER_W, 0.0);
-            self.telemetry.set(tk::SENSIBLE_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::LATENT_RECOVERY_W, 0.0);
-            self.telemetry.set(tk::VENT_DEFROST_FRACTION, 0.0);
-            self.telemetry
-                .set(tk::SUPPLY_TEMP_C, env.weather.outdoor_temp_c);
-            self.telemetry.set(tk::BYPASS_ACTIVE, 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.electric_kw,
+                tk::ELECTRIC_KW,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.reactive_power_kvar,
+                tk::REACTIVE_POWER_KVAR,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.fan_power_w,
+                tk::FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_supply_fan_power_w,
+                tk::VENT_SUPPLY_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_exhaust_fan_power_w,
+                tk::VENT_EXHAUST_FAN_POWER_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.sensible_recovery_w,
+                tk::SENSIBLE_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.latent_recovery_w,
+                tk::LATENT_RECOVERY_W,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.vent_defrost_fraction,
+                tk::VENT_DEFROST_FRACTION,
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.supply_temp_c,
+                tk::SUPPLY_TEMP_C,
+                env.weather.outdoor_temp_c,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.bypass_active,
+                tk::BYPASS_ACTIVE,
+                0.0,
+            );
             self.effective_sensible_effectiveness = 0.0;
             self.effective_latent_effectiveness = 0.0;
             self.mode = self.mode.resolve_idle(false, None);
@@ -893,7 +996,9 @@ impl Equipment for Ventilation {
         // physics (the envelope solver's ventilation exchange is unchanged).
         let bus_voltage_pu = env.grid.bus_voltage_pu();
         let fan_w = effective_fan_power_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let reactive_power_var = self.zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
 
         // Write ports
         ports.accumulate(&PortContribution::Electrical {
@@ -906,24 +1011,57 @@ impl Equipment for Ventilation {
         // double-counting. Equipment reports fan power and telemetry only.
 
         // Telemetry
-        self.telemetry.set(tk::ELECTRIC_KW, fan_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::FAN_POWER_W, effective_fan_power_w);
-        self.telemetry
-            .set(tk::VENT_SUPPLY_FAN_POWER_W, effective_supply_fan_power_w);
-        self.telemetry
-            .set(tk::VENT_EXHAUST_FAN_POWER_W, effective_exhaust_fan_power_w);
-        self.telemetry
-            .set(tk::SENSIBLE_RECOVERY_W, q_recovery_sensible_w);
-        self.telemetry
-            .set(tk::LATENT_RECOVERY_W, q_recovery_latent_w);
-        self.telemetry.set(tk::SUPPLY_TEMP_C, t_supply_c);
-        self.telemetry
-            .set(tk::BYPASS_ACTIVE, if bypass_active { 1.0 } else { 0.0 });
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            fan_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_power_w,
+            tk::FAN_POWER_W,
+            effective_fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.vent_supply_fan_power_w,
+            tk::VENT_SUPPLY_FAN_POWER_W,
+            effective_supply_fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.vent_exhaust_fan_power_w,
+            tk::VENT_EXHAUST_FAN_POWER_W,
+            effective_exhaust_fan_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.sensible_recovery_w,
+            tk::SENSIBLE_RECOVERY_W,
+            q_recovery_sensible_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.latent_recovery_w,
+            tk::LATENT_RECOVERY_W,
+            q_recovery_latent_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_temp_c,
+            tk::SUPPLY_TEMP_C,
+            t_supply_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.bypass_active,
+            tk::BYPASS_ACTIVE,
+            if bypass_active { 1.0 } else { 0.0 },
+        );
 
-        self.telemetry
-            .set(tk::VENT_DEFROST_FRACTION, defrost_fraction);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.vent_defrost_fraction,
+            tk::VENT_DEFROST_FRACTION,
+            defrost_fraction,
+        );
 
         #[cfg(feature = "observe")]
         {
@@ -3064,6 +3202,54 @@ mod tests {
         assert!(
             eff_l.abs() < 1e-12,
             "latent effectiveness should be 0.0 after turning off, got {eff_l}"
+        );
+    }
+
+    /// The unavailable-period gating follows the instance's name across a
+    /// rename: every ventilation class answers the `house_fan` row, so the
+    /// flag that gates the HRV must also gate a multi-instance rename of
+    /// it, and stop gating when the name moves to a class answering no row.
+    #[test]
+    fn rename_updates_the_unavailable_period_gating() {
+        let cfg = hrv_config();
+        let mut hrv = Ventilation::new(cfg.clone());
+        let mut e = env(0.0, 20.0);
+        e.unavailable_periods.power_outage = true;
+        hrv.init(&cfg, &e).expect("init");
+        hrv.apply_control_unchecked(&ControlSignal::ModeOverride {
+            mode: OperatingMode::On,
+        })
+        .unwrap();
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        assert_eq!(
+            hrv.effective_flow_rate_m3_s, 0.0,
+            "the Power Outage period zeroes the house_fan row"
+        );
+
+        // Renamed to a class that answers no row: the same flagged step runs.
+        hrv.rename("Microwave".to_string());
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        assert!(
+            hrv.effective_flow_rate_m3_s > 0.0,
+            "a name answering no row keeps the fan running, got {}",
+            hrv.effective_flow_rate_m3_s
+        );
+
+        // Renamed into the "Class #2" spelling of a ventilation class:
+        // gated again.
+        hrv.rename("HRV #2".to_string());
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        assert_eq!(
+            hrv.effective_flow_rate_m3_s, 0.0,
+            "the multi-instance spelling resolves to the gated house_fan row"
         );
     }
 

@@ -9,7 +9,7 @@ use hares_types::{
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
     EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    ThermalCategory, Warning, ZoneId,
+    TelemetrySlotCache, ThermalCategory, Warning, ZoneId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,10 +22,10 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     helpers::{
-        apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
-        apply_simple_mode_override_in_control, outage_forces_off, register_ebm_telemetry_keys,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry,
+        HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
+        apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
+        outage_forces_off, register_ebm_telemetry_keys, served_zone_ports, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -62,12 +62,17 @@ pub struct ElectricFurnace {
     /// blower's REAL response never consults this row; it evaluates the
     /// physical `hvac::reactive::FAN_MOTOR_ZIP` row.
     fan_zip: hares_physics::zip::ZipLoad,
+    /// Memos of `zip.pf` and `fan_zip.pf`'s tangents, refreshed when the
+    /// owning rows are (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    fan_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (W, the
     /// element's and blower's pre-scaling sum at the reference voltage):
     /// the premise aggregate's weight for this unit, which un-scales the
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    telemetry_caches: FurnaceTelemetryCaches,
 }
 
 pub struct GasFurnace {
@@ -93,6 +98,9 @@ pub struct GasFurnace {
     /// evaluates the row's real polynomial at the bus voltage through the
     /// recorded deep-sag form; Q comes from ZipLoad::reactive_var.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    telemetry_caches: FurnaceTelemetryCaches,
 }
 
 /// Version 2: the thermostat hysteresis is persisted.
@@ -122,6 +130,40 @@ struct FurnaceState {
     duct_loss_w: f64,
     mode_override: Option<OperatingMode>,
     dr_level: DRLevel,
+}
+
+/// Slot caches for the furnace hot-loop telemetry writes and the shared HVAC
+/// helper channels, so a steady-state step resolves each dense slot without
+/// hashing its key. A schema change (re-init or restore) refreshes a cache in
+/// place. Electric and gas furnaces share the struct: each instance owns its
+/// own caches.
+#[derive(Debug, Default)]
+struct FurnaceTelemetryCaches {
+    fan_kw: TelemetrySlotCache,
+    electric_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    thermal_output_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
+    supply_air_temp_c: TelemetrySlotCache,
+    heating_setpoint_c: TelemetrySlotCache,
+    cooling_setpoint_c: TelemetrySlotCache,
+    schedule_heating_setpoint_c: TelemetrySlotCache,
+    schedule_cooling_setpoint_c: TelemetrySlotCache,
+    runtime_heating_setpoint_c: TelemetrySlotCache,
+    runtime_cooling_setpoint_c: TelemetrySlotCache,
+    runtime_fraction: TelemetrySlotCache,
+    main_power_kw: TelemetrySlotCache,
+    duct_loss_w: TelemetrySlotCache,
+    speed_index: TelemetrySlotCache,
+    speed_frac: TelemetrySlotCache,
+    part_load_ratio: TelemetrySlotCache,
+    part_load_factor: TelemetrySlotCache,
+    startup_multiplier: TelemetrySlotCache,
+    duty_cycle: TelemetrySlotCache,
+    time_at_current_speed_s: TelemetrySlotCache,
+    mode_duration_s: TelemetrySlotCache,
+    helpers: HvacHelperTelemetryCaches,
 }
 
 impl ElectricFurnace {
@@ -169,7 +211,10 @@ impl ElectricFurnace {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             fan_zip: hares_physics::zip::ZipLoad::constant_power(),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            telemetry_caches: FurnaceTelemetryCaches::default(),
         }
     }
 }
@@ -218,6 +263,8 @@ impl Equipment for ElectricFurnace {
                 typed.secondary_pf.and_then(|pf| pf.fan),
             ),
         );
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.fan_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.fan_zip.pf);
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         let airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * self.rated_capacity_w;
@@ -326,8 +373,12 @@ impl Equipment for ElectricFurnace {
         // Per-component reactive (see `hvac::reactive`): the resistance
         // element at the unit ZIP (pf 1.0 → Q ≡ 0), the blower fan motor at
         // pf 0.87.
-        let reactive_power_var = self.zip.reactive_var(element_w, bus_voltage_pu)
-            + self.fan_zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, element_w, bus_voltage_pu)
+                + self
+                    .fan_zip
+                    .reactive_var_cached(&self.fan_zip_pf_cache, fan_w, bus_voltage_pu);
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
         let total_sensible_w = gross_capacity_w + fan_heat_w;
@@ -368,50 +419,117 @@ impl Equipment for ElectricFurnace {
             0.0
         };
         let sp = self.hvac.effective_setpoints();
-        self.telemetry.set(tk::FAN_KW, fan_w);
-        self.telemetry.set(tk::ELECTRIC_KW, electric_w);
         self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
-        self.telemetry
-            .set(tk::OPERATING_MODE, self.operating_mode.as_code());
-        self.telemetry
-            .set(tk::SUPPLY_AIR_TEMP_C, self.hvac.config.supply_air_temp_c);
-        self.telemetry.set(tk::HEATING_SETPOINT_C, sp.heating_c);
-        self.telemetry.set(tk::COOLING_SETPOINT_C, sp.cooling_c);
+            .set_existing_cached(&mut self.telemetry_caches.fan_kw, tk::FAN_KW, fan_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.operating_mode.as_code(),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_air_temp_c,
+            tk::SUPPLY_AIR_TEMP_C,
+            self.hvac.config.supply_air_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            sp.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cooling_setpoint_c,
+            tk::COOLING_SETPOINT_C,
+            sp.cooling_c,
+        );
         let schedule_stage = self
             .hvac
             .thermostat_fsm
             .static_setpoints
             .with_schedule_override(self.hvac.thermostat_fsm.schedule_setpoints);
-        self.telemetry
-            .set(tk::SCHEDULE_HEATING_SETPOINT_C, schedule_stage.heating_c);
-        self.telemetry
-            .set(tk::SCHEDULE_COOLING_SETPOINT_C, schedule_stage.cooling_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_heating_setpoint_c,
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            schedule_stage.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_cooling_setpoint_c,
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            schedule_stage.cooling_c,
+        );
         if let Some(ref rt) = self.hvac.thermostat_fsm.runtime_setpoints {
-            self.telemetry
-                .set(tk::RUNTIME_HEATING_SETPOINT_C, rt.heating_c.unwrap_or(0.0));
-            self.telemetry
-                .set(tk::RUNTIME_COOLING_SETPOINT_C, rt.cooling_c.unwrap_or(0.0));
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_heating_setpoint_c,
+                tk::RUNTIME_HEATING_SETPOINT_C,
+                rt.heating_c.unwrap_or(0.0),
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_cooling_setpoint_c,
+                tk::RUNTIME_COOLING_SETPOINT_C,
+                rt.cooling_c.unwrap_or(0.0),
+            );
         }
-        self.telemetry.set(tk::RUNTIME_FRACTION, rtf);
-        self.telemetry.set(tk::MAIN_POWER_KW, main_power_w);
-        self.telemetry.set(tk::DUCT_LOSS_W, duct_loss_w);
-        self.telemetry
-            .set(tk::SPEED_INDEX, self.hvac.runtime.last_speed_index as f64);
-        self.telemetry
-            .set(tk::SPEED_FRAC, self.hvac.runtime.last_speed_frac);
-        self.telemetry
-            .set(tk::PART_LOAD_RATIO, self.hvac.runtime.duty_cycle);
-        self.telemetry
-            .set(tk::PART_LOAD_FACTOR, self.hvac.runtime.plf_state);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            rtf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.main_power_kw,
+            tk::MAIN_POWER_KW,
+            main_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duct_loss_w,
+            tk::DUCT_LOSS_W,
+            duct_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.speed_index,
+            tk::SPEED_INDEX,
+            self.hvac.runtime.last_speed_index as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.speed_frac,
+            tk::SPEED_FRAC,
+            self.hvac.runtime.last_speed_frac,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            self.hvac.runtime.duty_cycle,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_factor,
+            tk::PART_LOAD_FACTOR,
+            self.hvac.runtime.plf_state,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.startup_multiplier,
             tk::STARTUP_MULTIPLIER,
             self.hvac.runtime.startup.current_multiplier(),
         );
-        self.telemetry
-            .set(tk::DUTY_CYCLE, self.hvac.runtime.duty_cycle);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duty_cycle,
+            tk::DUTY_CYCLE,
+            self.hvac.runtime.duty_cycle,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.time_at_current_speed_s,
             tk::TIME_AT_CURRENT_SPEED_S,
             self.hvac.runtime.time_at_current_speed_s,
         );
@@ -424,11 +542,20 @@ impl Equipment for ElectricFurnace {
         .num_milliseconds()
         .max(0) as f64
             / 1000.0;
-        self.telemetry.set(tk::MODE_DURATION_S, mode_duration_s);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.mode_duration_s,
+            tk::MODE_DURATION_S,
+            mode_duration_s,
+        );
         // Heating-only equipment: setpoint_c is always the heating setpoint (per
         // validate_core_contract requirement that HAS_SETPOINT => setpoint_c is Some).
         let active_setpoint_c = sp.heating_c;
-        write_ebm_telemetry(ebm_window, thermal_output_w, &mut self.telemetry)?;
+        write_ebm_telemetry(
+            ebm_window,
+            thermal_output_w,
+            &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
+        )?;
         // The base commits only after the step's fallible work: a failed
         // step leaves the checkpointed state unchanged.
         self.last_nominal_draw_w = last_nominal_draw_w;
@@ -684,6 +811,8 @@ impl GasFurnace {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            telemetry_caches: FurnaceTelemetryCaches::default(),
         }
     }
 }
@@ -720,6 +849,7 @@ impl Equipment for GasFurnace {
         let typed = require_typed_with_source_context::<GasFurnaceConfig>(config, "Gas Furnace")?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         typed.validate()?;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.fuel_efficiency = typed.afue;
@@ -821,7 +951,9 @@ impl Equipment for GasFurnace {
         } else {
             0.0
         };
-        let reactive_power_var = self.zip.reactive_var(fan_w, bus_voltage_pu);
+        let reactive_power_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
         let total_sensible_w = gross_capacity_w + fan_heat_w;
@@ -870,51 +1002,122 @@ impl Equipment for GasFurnace {
             0.0
         };
         let sp = self.hvac.effective_setpoints();
-        self.telemetry.set(tk::FAN_KW, fan_w);
-        self.telemetry.set(tk::ELECTRIC_KW, fan_w);
         self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_input_w);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
-        self.telemetry
-            .set(tk::OPERATING_MODE, self.operating_mode.as_code());
-        self.telemetry
-            .set(tk::SUPPLY_AIR_TEMP_C, self.hvac.config.supply_air_temp_c);
-        self.telemetry.set(tk::HEATING_SETPOINT_C, sp.heating_c);
-        self.telemetry.set(tk::COOLING_SETPOINT_C, sp.cooling_c);
+            .set_existing_cached(&mut self.telemetry_caches.fan_kw, tk::FAN_KW, fan_w);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            fan_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            self.operating_mode.as_code(),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.supply_air_temp_c,
+            tk::SUPPLY_AIR_TEMP_C,
+            self.hvac.config.supply_air_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.heating_setpoint_c,
+            tk::HEATING_SETPOINT_C,
+            sp.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cooling_setpoint_c,
+            tk::COOLING_SETPOINT_C,
+            sp.cooling_c,
+        );
         let schedule_stage = self
             .hvac
             .thermostat_fsm
             .static_setpoints
             .with_schedule_override(self.hvac.thermostat_fsm.schedule_setpoints);
-        self.telemetry
-            .set(tk::SCHEDULE_HEATING_SETPOINT_C, schedule_stage.heating_c);
-        self.telemetry
-            .set(tk::SCHEDULE_COOLING_SETPOINT_C, schedule_stage.cooling_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_heating_setpoint_c,
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            schedule_stage.heating_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.schedule_cooling_setpoint_c,
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            schedule_stage.cooling_c,
+        );
         if let Some(ref rt) = self.hvac.thermostat_fsm.runtime_setpoints {
-            self.telemetry
-                .set(tk::RUNTIME_HEATING_SETPOINT_C, rt.heating_c.unwrap_or(0.0));
-            self.telemetry
-                .set(tk::RUNTIME_COOLING_SETPOINT_C, rt.cooling_c.unwrap_or(0.0));
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_heating_setpoint_c,
+                tk::RUNTIME_HEATING_SETPOINT_C,
+                rt.heating_c.unwrap_or(0.0),
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.runtime_cooling_setpoint_c,
+                tk::RUNTIME_COOLING_SETPOINT_C,
+                rt.cooling_c.unwrap_or(0.0),
+            );
         }
-        self.telemetry
-            .set(tk::SPEED_INDEX, self.hvac.runtime.last_speed_index as f64);
-        self.telemetry.set(tk::RUNTIME_FRACTION, rtf);
-        self.telemetry.set(tk::MAIN_POWER_KW, main_power_w);
-        self.telemetry.set(tk::DUCT_LOSS_W, duct_loss_w);
-        self.telemetry
-            .set(tk::SPEED_FRAC, self.hvac.runtime.last_speed_frac);
-        self.telemetry
-            .set(tk::PART_LOAD_RATIO, self.hvac.runtime.duty_cycle);
-        self.telemetry
-            .set(tk::PART_LOAD_FACTOR, self.hvac.runtime.plf_state);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.speed_index,
+            tk::SPEED_INDEX,
+            self.hvac.runtime.last_speed_index as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.runtime_fraction,
+            tk::RUNTIME_FRACTION,
+            rtf,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.main_power_kw,
+            tk::MAIN_POWER_KW,
+            main_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duct_loss_w,
+            tk::DUCT_LOSS_W,
+            duct_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.speed_frac,
+            tk::SPEED_FRAC,
+            self.hvac.runtime.last_speed_frac,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_ratio,
+            tk::PART_LOAD_RATIO,
+            self.hvac.runtime.duty_cycle,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.part_load_factor,
+            tk::PART_LOAD_FACTOR,
+            self.hvac.runtime.plf_state,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.startup_multiplier,
             tk::STARTUP_MULTIPLIER,
             self.hvac.runtime.startup.current_multiplier(),
         );
-        self.telemetry
-            .set(tk::DUTY_CYCLE, self.hvac.runtime.duty_cycle);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duty_cycle,
+            tk::DUTY_CYCLE,
+            self.hvac.runtime.duty_cycle,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.time_at_current_speed_s,
             tk::TIME_AT_CURRENT_SPEED_S,
             self.hvac.runtime.time_at_current_speed_s,
         );
@@ -927,9 +1130,18 @@ impl Equipment for GasFurnace {
         .num_milliseconds()
         .max(0) as f64
             / 1000.0;
-        self.telemetry.set(tk::MODE_DURATION_S, mode_duration_s);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.mode_duration_s,
+            tk::MODE_DURATION_S,
+            mode_duration_s,
+        );
         let active_setpoint_c = sp.heating_c;
-        write_ebm_telemetry(ebm_window, thermal_output_w, &mut self.telemetry)?;
+        write_ebm_telemetry(
+            ebm_window,
+            thermal_output_w,
+            &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
+        )?;
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(fan_w.max(0.0))),

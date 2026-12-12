@@ -45,7 +45,7 @@ use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage,
     FuelType, HaresError, OperatingMode, PortDeclaration, PortSlots, ProtocolId, Telemetry,
-    TelemetryField,
+    TelemetryField, TelemetrySlotCache,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +102,21 @@ pub struct ProtocolBridge {
     /// the correct per-dispatch count even after the dwelling loop has drained
     /// the buffer (the dwelling calls step() after drain_command_signals()).
     last_dispatch_command_count: u32,
+
+    telemetry_caches: ProtocolBridgeTelemetryCaches,
+}
+
+/// Slot caches for the protocol bridge's hot-path telemetry writes, so steady-state
+/// command handling and steps resolve each dense slot without hashing its key.
+/// A schema change refreshes a cache in place.
+#[derive(Debug, Default)]
+struct ProtocolBridgeTelemetryCaches {
+    protocol_id: TelemetrySlotCache,
+    payload_size_bytes: TelemetrySlotCache,
+    parsed_command_count: TelemetrySlotCache,
+    dispatch_count: TelemetrySlotCache,
+    parse_error_count: TelemetrySlotCache,
+    total_commands_parsed: TelemetrySlotCache,
 }
 
 impl ProtocolBridge {
@@ -137,6 +152,7 @@ impl ProtocolBridge {
             parse_error_count: 0,
             pending_commands: Vec::new(),
             last_dispatch_command_count: 0,
+            telemetry_caches: ProtocolBridgeTelemetryCaches::default(),
         }
     }
 
@@ -219,13 +235,26 @@ impl Equipment for ProtocolBridge {
         _ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let cmd_count = self.last_dispatch_command_count as f64;
-        self.telemetry.set(tk::PARSED_COMMAND_COUNT, cmd_count);
-        self.telemetry
-            .set(tk::DISPATCH_COUNT, self.dispatch_count as f64);
-        self.telemetry
-            .set(tk::PARSE_ERROR_COUNT, self.parse_error_count as f64);
-        self.telemetry
-            .set(tk::TOTAL_COMMANDS_PARSED, self.total_commands_parsed as f64);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.parsed_command_count,
+            tk::PARSED_COMMAND_COUNT,
+            cmd_count,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dispatch_count,
+            tk::DISPATCH_COUNT,
+            self.dispatch_count as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.parse_error_count,
+            tk::PARSE_ERROR_COUNT,
+            self.parse_error_count as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.total_commands_parsed,
+            tk::TOTAL_COMMANDS_PARSED,
+            self.total_commands_parsed as f64,
+        );
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: None,
@@ -299,11 +328,21 @@ impl Equipment for ProtocolBridge {
                     self.pending_commands.clear();
                     self.dispatch_count = self.dispatch_count.wrapping_add(1);
                     self.last_dispatch_command_count = 0;
-                    self.telemetry.set(tk::PROTOCOL_ID, protocol.0 as f64);
-                    self.telemetry
-                        .set(tk::PAYLOAD_SIZE_BYTES, payload.len() as f64);
-                    self.telemetry
-                        .set(tk::DISPATCH_COUNT, self.dispatch_count as f64);
+                    self.telemetry.set_existing_cached(
+                        &mut self.telemetry_caches.protocol_id,
+                        tk::PROTOCOL_ID,
+                        protocol.0 as f64,
+                    );
+                    self.telemetry.set_existing_cached(
+                        &mut self.telemetry_caches.payload_size_bytes,
+                        tk::PAYLOAD_SIZE_BYTES,
+                        payload.len() as f64,
+                    );
+                    self.telemetry.set_existing_cached(
+                        &mut self.telemetry_caches.dispatch_count,
+                        tk::DISPATCH_COUNT,
+                        self.dispatch_count as f64,
+                    );
                     return Ok(());
                 }
 
@@ -329,11 +368,21 @@ impl Equipment for ProtocolBridge {
                 }
 
                 self.dispatch_count = self.dispatch_count.wrapping_add(1);
-                self.telemetry.set(tk::PROTOCOL_ID, protocol.0 as f64);
-                self.telemetry
-                    .set(tk::PAYLOAD_SIZE_BYTES, payload.len() as f64);
-                self.telemetry
-                    .set(tk::DISPATCH_COUNT, self.dispatch_count as f64);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.protocol_id,
+                    tk::PROTOCOL_ID,
+                    protocol.0 as f64,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.payload_size_bytes,
+                    tk::PAYLOAD_SIZE_BYTES,
+                    payload.len() as f64,
+                );
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_caches.dispatch_count,
+                    tk::DISPATCH_COUNT,
+                    self.dispatch_count as f64,
+                );
             }
             _ => {
                 return Err(HaresError::Control(format!(

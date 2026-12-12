@@ -63,7 +63,7 @@ use hares_types::telemetry_keys as tk;
 use hares_types::{
     ChargingStrategy, ControlCapabilities, ControlSignal, EnvironmentState, EquipmentId,
     EvConnectionState, HaresError, PlugInPolicy, PriceSignal, ScheduleSource, Telemetry,
-    TelemetryField,
+    TelemetryField, TelemetrySlotCache,
 };
 use rand::RngExt;
 use rand::SeedableRng;
@@ -490,6 +490,10 @@ pub struct EvDriverActor {
     drive_cancelled: u32,
     /// Actor telemetry: observable decision state for diagnostics.
     telemetry: Telemetry,
+    /// Per-channel slot caches for the hot-loop telemetry writes in
+    /// `populate_telemetry`, so a steady-state decision resolves each dense
+    /// slot without hashing its key.
+    telemetry_cache: EvDriverTelemetryCache,
     /// The actor's first contract failure: a driving schedule the driver
     /// cannot read (the day roll's departure, arrival, duration or miles
     /// source) or a non-finite or negative needed-charge-hours estimate.
@@ -502,6 +506,21 @@ pub struct EvDriverActor {
     /// past - the driver does not rejoin mid-run on a day the source
     /// would read.
     health_error: Option<String>,
+}
+
+/// Per-channel slot caches for [`EvDriverActor`]'s hot-loop telemetry
+/// writes; a schema-generation mismatch refreshes a cache in place.
+#[derive(Debug, Default)]
+struct EvDriverTelemetryCache {
+    soc: TelemetrySlotCache,
+    phase: TelemetrySlotCache,
+    plugged_in: TelemetrySlotCache,
+    charge_kw: TelemetrySlotCache,
+    discharge_min_soc: TelemetrySlotCache,
+    soc_gate_charging_allowed: TelemetrySlotCache,
+    needed_charge_hours: TelemetrySlotCache,
+    range_anxiety_active: TelemetrySlotCache,
+    drive_cancelled: TelemetrySlotCache,
 }
 
 use efficiency::temp_efficiency_multiplier;
@@ -636,6 +655,7 @@ impl EvDriverActor {
             needs_away_charge: false,
             drive_cancelled: 0,
             telemetry,
+            telemetry_cache: EvDriverTelemetryCache::default(),
             health_error: None,
         }
     }
@@ -735,10 +755,18 @@ impl EvDriverActor {
         // the channel degrades to the estimate (`resolve_equipment_id` has
         // already warned in that mode).
         let observed_soc = self.actual_soc(env);
-        self.telemetry
-            .set("soc", observed_soc.unwrap_or(self.estimated_soc));
-        self.telemetry.set("phase", phase_as_f64(self.phase));
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.soc,
+            "soc",
+            observed_soc.unwrap_or(self.estimated_soc),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.phase,
+            "phase",
+            phase_as_f64(self.phase),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.plugged_in,
             "plugged_in",
             if matches!(self.phase, DriverPhase::HomePluggedIn) {
                 1.0
@@ -777,9 +805,18 @@ impl EvDriverActor {
             .unwrap_or(0.0);
         // The `charge_kw` channel keeps its reporting name; the value it
         // holds is W (SI), the row plan converts.
-        self.telemetry.set("charge_kw", charge_w);
-        self.telemetry.set("discharge_min_soc", discharge_min_soc);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.charge_kw,
+            "charge_kw",
+            charge_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.discharge_min_soc,
+            "discharge_min_soc",
+            discharge_min_soc,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.soc_gate_charging_allowed,
             "soc_gate_charging_allowed",
             if self.composer.soc_gate_charging_allowed() {
                 1.0
@@ -787,23 +824,30 @@ impl EvDriverActor {
                 0.0
             },
         );
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.needed_charge_hours,
             "needed_charge_hours",
             self.composer.last_needed_charge_hours(),
         );
         // The driver-is-short signal: 1.0 while perceived SOC sits below the
         // anxiety band, regardless of whether the urgency gate has fired —
         // predictive state (see the channel's init comment for the rationale).
-        self.telemetry.set(
-            "range_anxiety_active",
+        let range_anxiety_active =
             if self.range_anxiety_distance_m > 0.0 && self.below_anxiety_band(env) {
                 1.0
             } else {
                 0.0
-            },
+            };
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.range_anxiety_active,
+            "range_anxiety_active",
+            range_anxiety_active,
         );
-        self.telemetry
-            .set("drive_cancelled", f64::from(self.drive_cancelled));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.drive_cancelled,
+            "drive_cancelled",
+            f64::from(self.drive_cancelled),
+        );
     }
 
     /// Returns the target equipment name.

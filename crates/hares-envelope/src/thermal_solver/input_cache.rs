@@ -175,6 +175,11 @@ struct AirflowIdentity {
     /// read error is a miss rather than a `None` that could alias the
     /// constants' path.
     scheduled_flow_m3_s: Option<f64>,
+    /// The duct-leakage-normalized fan state: `hvac_active` AND at least one
+    /// duct actually leaking. The solve only reads `hvac_active` behind the
+    /// same gate (`infiltration.rs`'s ASHRAE 152 duct correction), so keying
+    /// on the raw fan state would spuriously miss a zero-leakage building
+    /// every time the fan cycles.
     hvac_active: bool,
     sensible_recovery_efficiency: f64,
     latent_recovery_efficiency: f64,
@@ -183,8 +188,18 @@ struct AirflowIdentity {
 }
 
 impl AirflowIdentity {
-    /// True when `env`, `hvac_active` and the config's ventilation settings
-    /// match the captured identity bitwise.
+    /// The identity's effective fan bit: the raw `hvac_active` narrowed by
+    /// the duct-leakage presence gate, exactly the condition under which
+    /// `infiltration.rs` applies the ASHRAE 152 duct correction. A fan cycle
+    /// on a building with no duct leakage cannot change the solve's result,
+    /// so it must not change the identity either.
+    fn hvac_bit(config: &ThermalSolverConfig, hvac_active: bool) -> bool {
+        hvac_active
+            && (config.supply_duct_leakage_m3_s > 0.0 || config.return_duct_leakage_m3_s > 0.0)
+    }
+
+    /// True when `env`, the duct-leakage-normalized `hvac_active` and the
+    /// config's ventilation settings match the captured identity bitwise.
     fn matches(
         &self,
         config: &ThermalSolverConfig,
@@ -202,7 +217,7 @@ impl AirflowIdentity {
             && f64_cache_eq(self.wind_dir_deg, env.weather.wind_dir_deg)
             && self.natural_ventilation_available == env.unavailable_periods.natural_ventilation
             && option_f64_cache_eq(self.scheduled_flow_m3_s, scheduled_flow_m3_s)
-            && self.hvac_active == hvac_active
+            && self.hvac_active == Self::hvac_bit(config, hvac_active)
             && f64_cache_eq(
                 self.sensible_recovery_efficiency,
                 config.ventilation.sensible_recovery_efficiency,
@@ -237,7 +252,7 @@ impl AirflowIdentity {
         self.wind_dir_deg = env.weather.wind_dir_deg;
         self.natural_ventilation_available = env.unavailable_periods.natural_ventilation;
         self.scheduled_flow_m3_s = scheduled_flow_m3_s;
-        self.hvac_active = hvac_active;
+        self.hvac_active = Self::hvac_bit(config, hvac_active);
         self.sensible_recovery_efficiency = config.ventilation.sensible_recovery_efficiency;
         self.latent_recovery_efficiency = config.ventilation.latent_recovery_efficiency;
         self.ventilation_flow_m3_s = config.ventilation_flow_m3_s;
@@ -607,7 +622,13 @@ mod tests {
             &[(ZoneId(1), 12.0), (ZoneId(2), 4.0)]
         );
 
-        assert!(!cache.matches(&config, &env, true, None), "hvac_active");
+        // Zero duct leakage: the fan state is not part of the solve's
+        // identity (infiltration's duct correction never fires), so the
+        // toggle must hit.
+        assert!(
+            cache.matches(&config, &env, true, None),
+            "hvac toggle with no duct leakage"
+        );
         let env_changes = [
             ("pressure", {
                 let mut changed = env.clone();
@@ -699,7 +720,61 @@ mod tests {
         latent.insert(ZoneId(1), 99.0);
         cache.store(&config, &env, false, None, 1.3, &[], &latent);
         assert_eq!(cache.latent_by_zone(), &[(ZoneId(1), 99.0)]);
-        assert!(!cache.matches(&config, &env, true, None));
+        assert!(cache.matches(&config, &env, true, None));
+    }
+
+    /// The cache's fan bit is the duct-leakage gate infiltration actually
+    /// applies, so a fan cycle only invalidates the cache when a duct leaks.
+    #[test]
+    fn airflow_identity_ignores_hvac_toggle_unless_a_duct_leaks() {
+        let env = env(1.0);
+        let mut cache = AirflowCache::default();
+        let latent = HashMap::new();
+
+        // Both leakages zero: fan cycling hits.
+        let config = airflow_config();
+        assert_eq!(config.supply_duct_leakage_m3_s, 0.0);
+        assert_eq!(config.return_duct_leakage_m3_s, 0.0);
+        cache.store(&config, &env, false, None, 1.2, &[], &latent);
+        assert!(
+            cache.matches(&config, &env, true, None),
+            "a fan cycle on a zero-leakage building must hit"
+        );
+        cache.store(&config, &env, true, None, 1.2, &[], &latent);
+        assert!(
+            cache.matches(&config, &env, false, None),
+            "capturing the active fan must normalize it too"
+        );
+
+        // Either duct leaking: the fan state is load-bearing, so the
+        // toggle must miss.
+        for (which, leakage) in [
+            ("supply", (0.01, 0.0)),
+            ("return", (0.0, 0.01)),
+            ("both", (0.01, 0.01)),
+        ] {
+            let mut config = airflow_config();
+            config.supply_duct_leakage_m3_s = leakage.0;
+            config.return_duct_leakage_m3_s = leakage.1;
+            cache.store(&config, &env, false, None, 1.2, &[], &latent);
+            assert!(
+                !cache.matches(&config, &env, true, None),
+                "a fan cycle with {which} duct leakage must miss"
+            );
+            assert!(
+                cache.matches(&config, &env, false, None),
+                "the same fan state with {which} duct leakage must hit"
+            );
+            cache.store(&config, &env, true, None, 1.2, &[], &latent);
+            assert!(
+                !cache.matches(&config, &env, false, None),
+                "stopping the fan with {which} duct leakage must miss"
+            );
+            assert!(
+                cache.matches(&config, &env, true, None),
+                "the same active state with {which} duct leakage must hit"
+            );
+        }
     }
 
     #[test]

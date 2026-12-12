@@ -13,7 +13,7 @@
 
 #[cfg(any(test, debug_assertions))]
 use chrono::Datelike as _;
-use hares_physics::film_coefficients::tarp_h_natural;
+use hares_physics::film_coefficients::tarp_h_natural_with_abs_cos;
 use hares_physics::solar::{clear_sky_irradiance, perez_tilted_irradiance, solar_position};
 use hares_types::{
     DEFAULT_GROUND_ALBEDO, DomainUpdate, EnvironmentState, HaresError, PortSlots, ZoneId,
@@ -717,7 +717,12 @@ impl ThermalSolver {
             }
 
             let above_hotter = t_surface > t_zone;
-            let h_tarp = tarp_h_natural(inj.tilt_deg, delta_t_k, above_hotter);
+            let h_tarp = tarp_h_natural_with_abs_cos(
+                inj.tilt_deg,
+                self.per_injection_abs_cos_tilt[i],
+                delta_t_k,
+                above_hotter,
+            );
 
             let static_r_film = self.per_boundary_static_r_film[i];
             let h_static = if static_r_film > 1e-12 {
@@ -943,7 +948,7 @@ impl ThermalSolver {
                          validated at ThermalSolver construction",
                 );
             let t_zone = y_next[zone_output_idx];
-            for diag in &self.config.boundary_diagnostics {
+            for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
                 use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
                 let (q, category) = match diag {
                     BoundaryDiagnosticInfo::RCNode {
@@ -974,7 +979,14 @@ impl ThermalSolver {
                         // T-0082 Known Limitations); this diagnostic-only fix
                         // reports the physically correct convective flux without
                         // changing the state-space discretization.
-                        let h_nat = tarp_h_natural(*tilt_deg, delta_t_clamped, above_hotter);
+                        // Precomputed `|cos(tilt)|`, static per boundary and
+                        // bit-identical to `tarp_h_natural`'s own evaluation.
+                        let h_nat = tarp_h_natural_with_abs_cos(
+                            *tilt_deg,
+                            self.abs_cos_tilt[i],
+                            delta_t_clamped,
+                            above_hotter,
+                        );
                         let q_conv_w = h_nat * area_m2 * (t_surface - t_zone);
                         (q_conv_w, *category)
                     }

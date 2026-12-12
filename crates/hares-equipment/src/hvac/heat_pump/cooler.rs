@@ -10,8 +10,6 @@ use hares_types::{
     PortContribution, PortDeclaration, PortSlots, Telemetry,
 };
 
-use hares_types::telemetry_keys as tk;
-
 use crate::{Equipment, EquipmentConfig};
 
 use super::super::ac_config::{CentralAirConditionerConfig, HeatPumpCoolerConfig};
@@ -366,6 +364,9 @@ pub struct GshpCooler {
     /// row). The compressor/fan/crankcase
     /// response comes from the inner [`AirConditioner`].
     pump_zip: hares_physics::zip::ZipLoad,
+    /// Memo of `pump_zip.pf`'s tangent, refreshed when `pump_zip` is
+    /// (re)assigned.
+    pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (the
     /// inner unit's assembled nominal plus the pump's pre-scaling draw):
     /// the premise aggregate's weight for this unit, which un-scales the
@@ -429,6 +430,7 @@ impl GshpCooler {
             pump_motor_efficiency: 0.40,
             pump_system_head_loss_m: 3.0,
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
+            pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
         }
     }
@@ -616,6 +618,7 @@ impl Equipment for GshpCooler {
                 typed_hp_cfg.common.secondary_pf.and_then(|pf| pf.pump),
             ),
         );
+        self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
         Ok(())
     }
 
@@ -635,9 +638,7 @@ impl Equipment for GshpCooler {
         // Cooling mode: heat is rejected TO the ground (positive Q in
         // Eskilson's convention). Q_condenser = cooling_output + compressor_power.
         let dt_s = dt.as_secs_f64();
-        let tel = self.inner.telemetry();
-        let coil_sens_w = tel.get(tk::COIL_SENSIBLE_COOLING_W).unwrap_or(0.0);
-        let coil_lat_w = tel.get(tk::COIL_LATENT_COOLING_W).unwrap_or(0.0);
+        let (coil_sens_w, coil_lat_w) = self.inner.coil_cooling_w();
         // Gross compressor power in W (pre-`space_fraction`) to match the
         // gross coil values above; COMPRESSOR_KW telemetry is scaled by
         // space_fraction.
@@ -695,9 +696,11 @@ impl Equipment for GshpCooler {
         // The inner AirConditioner already pushed the compressor/fan/crankcase
         // reactive and reported it in its CoreOutput; the pump contribution is
         // added on top so the port and CoreOutput stay consistent.
-        let pump_q = self
-            .pump_zip
-            .reactive_var(pump_w, env.grid.bus_voltage_pu());
+        let pump_q = self.pump_zip.reactive_var_cached(
+            &self.pump_zip_pf_cache,
+            pump_w,
+            env.grid.bus_voltage_pu(),
+        );
         if pump_w > 0.0 || pump_q != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (pump_w),
@@ -706,7 +709,7 @@ impl Equipment for GshpCooler {
         }
 
         // Publish pump power in telemetry.
-        self.inner.set_telemetry(tk::PUMP_POWER_KW, pump_w);
+        self.inner.publish_pump_power_kw(pump_w);
 
         // Rebuild the CoreOutput so it includes the pump's active and reactive
         // contribution (the inner CoreOutput covers only compressor + fan +
@@ -723,8 +726,8 @@ impl Equipment for GshpCooler {
         let total_q = inner_q + pump_q;
         // Fold the pump into the unit-total telemetry so port, CoreOutput, and
         // telemetry agree on both active and reactive power.
-        self.inner.set_telemetry(tk::ELECTRIC_KW, total_w);
-        self.inner.set_telemetry(tk::REACTIVE_POWER_KVAR, total_q);
+        self.inner.publish_total_electric_kw(total_w);
+        self.inner.publish_total_reactive_kvar(total_q);
         let mut combined = inner_co;
         combined.flows.electric_w = Some(hares_types::ElectricPower::Consumption(total_w.max(0.0)));
         combined.flows.reactive_power_var = Some(total_q);
@@ -827,6 +830,9 @@ pub struct WshpCooler {
     /// compressor/fan/crankcase
     /// reactive comes from the inner [`AirConditioner`].
     pump_zip: hares_physics::zip::ZipLoad,
+    /// Memo of `pump_zip.pf`'s tangent, refreshed when `pump_zip` is
+    /// (re)assigned.
+    pump_zip_pf_cache: hares_physics::zip::PowerFactorCache,
     /// The moment's nominal component draw of the most recent step (the
     /// inner unit's assembled nominal plus the pump's pre-scaling draw):
     /// the premise aggregate's weight for this unit, which un-scales the
@@ -885,6 +891,7 @@ impl WshpCooler {
             pump_motor_efficiency: 0.40,
             pump_system_head_loss_m: 3.0,
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
+            pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
         }
     }
@@ -1061,6 +1068,7 @@ impl Equipment for WshpCooler {
                 typed_hp_cfg.common.secondary_pf.and_then(|pf| pf.pump),
             ),
         );
+        self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
         Ok(())
     }
 
@@ -1119,9 +1127,11 @@ impl Equipment for WshpCooler {
         // Per-component reactive (see `hvac::reactive`): the water-loop pump
         // is a circulation pump motor (pf 0.84), not a cooling compressor.
         // See GshpCooler::step for the full rationale.
-        let pump_q = self
-            .pump_zip
-            .reactive_var(pump_w, env.grid.bus_voltage_pu());
+        let pump_q = self.pump_zip.reactive_var_cached(
+            &self.pump_zip_pf_cache,
+            pump_w,
+            env.grid.bus_voltage_pu(),
+        );
         if pump_w > 0.0 || pump_q != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (pump_w),
@@ -1129,7 +1139,7 @@ impl Equipment for WshpCooler {
             })?;
         }
 
-        self.inner.set_telemetry(tk::PUMP_POWER_KW, pump_w);
+        self.inner.publish_pump_power_kw(pump_w);
 
         // Rebuild the CoreOutput so it includes the pump's active and reactive
         // contribution (the inner CoreOutput covers only compressor + fan +
@@ -1143,8 +1153,8 @@ impl Equipment for WshpCooler {
         let inner_q = inner_co.flows.reactive_power_var.unwrap_or(0.0);
         let total_w = inner_w + pump_w;
         let total_q = inner_q + pump_q;
-        self.inner.set_telemetry(tk::ELECTRIC_KW, total_w);
-        self.inner.set_telemetry(tk::REACTIVE_POWER_KVAR, total_q);
+        self.inner.publish_total_electric_kw(total_w);
+        self.inner.publish_total_reactive_kvar(total_q);
         let mut combined = inner_co;
         combined.flows.electric_w = Some(hares_types::ElectricPower::Consumption(total_w.max(0.0)));
         combined.flows.reactive_power_var = Some(total_q);
@@ -2300,9 +2310,10 @@ mod tests {
     /// The WSHP cooler shares the GSHP's delegation mechanism (inner
     /// restore + outer-field rebuild) and is gated separately: its
     /// construction path runs through the WSHP config conversion inside
-    /// `init`, not the plain cooler config.
+    /// `init`, not the plain cooler config. A cooling step after restoring
+    /// a never-cooled checkpoint must also refresh the warm inner caches.
     #[test]
-    fn wshp_restored_checkpoint_output_satisfies_the_core_contract() {
+    fn wshp_restore_then_step_matches_the_continuous_reference() {
         let make_source = || {
             EquipmentConfig::from_typed(
                 "wshp_cooler".to_string(),
@@ -2333,7 +2344,18 @@ mod tests {
 
         let mut restored = WshpCooler::new(make_source());
         restored.init(&make_source(), &env).unwrap();
+
+        // Warm every inner cache and register SHR before restoring a source
+        // whose schema omits SHR. The reference keeps its original schema.
+        let cool_env = cooling_env(28.0, 20.0);
+        restored.update_control(&cool_env);
+        let mut warm_ports = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&cool_env, Duration::from_secs(60), &mut warm_ports)
+            .unwrap();
+        assert!(restored.telemetry().contains_key(tk::SHR));
         restored.load_state(&state).unwrap();
+        assert!(!restored.telemetry().contains_key(tk::SHR));
 
         hares_types::validate_core_contract(
             restored.descriptor(),
@@ -2341,6 +2363,52 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("a WSHP cooler checkpoint must restore a contract-valid output");
+
+        eq.update_control(&cool_env);
+        restored.update_control(&cool_env);
+        let mut reference_ports = PortSlots::from_declarations(eq.ports());
+        let mut restored_ports = PortSlots::from_declarations(restored.ports());
+        eq.step(&cool_env, Duration::from_secs(60), &mut reference_ports)
+            .unwrap();
+        restored
+            .step(&cool_env, Duration::from_secs(60), &mut restored_ports)
+            .unwrap();
+
+        assert!(
+            restored
+                .telemetry()
+                .get(tk::PUMP_POWER_KW)
+                .is_some_and(|w| w > 0.0),
+            "fixture: the post-restore cooling step must run the pump"
+        );
+        assert!(
+            restored.telemetry().get(tk::ELECTRIC_KW).unwrap()
+                > restored.telemetry().get(tk::PUMP_POWER_KW).unwrap(),
+            "fixture: total power must include more than the pump alone"
+        );
+        // The warm-up is one extra cooling start that the continuous
+        // reference never had. Account for that history explicitly, then
+        // compare every state-determined channel by its exact float bits.
+        #[cfg(feature = "observe")]
+        assert_eq!(
+            restored.telemetry().get(tk::STARTUP_TIMER_RESET_COUNT),
+            Some(eq.telemetry().get(tk::STARTUP_TIMER_RESET_COUNT).unwrap() + 1.0)
+        );
+        let mut restored_values: std::collections::BTreeMap<&str, u64> = restored
+            .telemetry()
+            .iter()
+            .map(|(key, value)| (key, value.to_bits()))
+            .collect();
+        let mut reference_values: std::collections::BTreeMap<&str, u64> = eq
+            .telemetry()
+            .iter()
+            .map(|(key, value)| (key, value.to_bits()))
+            .collect();
+        restored_values.remove(tk::STARTUP_TIMER_RESET_COUNT);
+        reference_values.remove(tk::STARTUP_TIMER_RESET_COUNT);
+        assert_eq!(restored_values, reference_values);
+        assert_eq!(restored.core_output(), eq.core_output());
+        assert_eq!(restored_ports, reference_ports);
     }
 
     #[test]
@@ -2506,9 +2574,11 @@ mod tests {
     /// under a cooling call must route the step's heat rejection through
     /// `SourceTemperature::BoreholeGFunction` so that subsequent entering
     /// water temperatures rise, and stay finite, across enough steps to
-    /// exercise `AggregatedLoadHistory` coalescing.
+    /// exercise `AggregatedLoadHistory` coalescing. Restoring a never-cooled
+    /// checkpoint after the first step also invalidates the warm coil-read
+    /// caches without losing the ground model's history.
     #[test]
-    fn gshp_cooler_step_records_rejection_that_warms_entering_water() {
+    fn gshp_cooler_step_records_rejection_across_checkpoint_restore() {
         let cfg = EquipmentConfig::from_typed(
             "gshp_wiring".to_string(),
             "GSHP Cooler".to_string(),
@@ -2548,6 +2618,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        let never_cooled = eq.save_state().unwrap();
 
         // With no recorded history the entering water temperature is the
         // undisturbed far-field ground temperature.
@@ -2565,6 +2636,11 @@ mod tests {
         // recorded load is exercised through block coalescing, not just the
         // verbatim level-0 blocks.
         for step_number in 1..=10 {
+            if step_number == 2 {
+                eq.load_state(&never_cooled).unwrap();
+                assert!(!eq.telemetry().contains_key(tk::SHR));
+                eq.update_control(&env);
+            }
             eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
             let tel = eq.telemetry();
             let coil_sens_w = tel.get(tk::COIL_SENSIBLE_COOLING_W).unwrap_or(0.0);

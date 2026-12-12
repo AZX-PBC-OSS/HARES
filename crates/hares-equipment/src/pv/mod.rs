@@ -40,13 +40,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::Datelike;
-use hares_physics::zip::{ResolvedZip, ZipLoad};
+use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
     CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FuelType, HaresError, InverterPriority, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, SurfaceIrradiance, Telemetry, TelemetryField, Warning,
-    telemetry_keys as tk,
+    PortDeclaration, PortSlots, SurfaceIrradiance, Telemetry, TelemetryField, TelemetrySlotCache,
+    Warning, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -316,6 +316,58 @@ struct PvCheckpoint {
     der1547_unconfigured_in_excursion: bool,
 }
 
+/// Cached `sin(acos(min_pf))` and `tan(acos(min_pf))` for the inverter's
+/// minimum power factor, guarded by the factor's exact bits.
+///
+/// [`PV::apply_inverter_limits`] uses these trig factors on its limiting
+/// paths. The minimum power factor is fixed for the equipment's
+/// lifetime, so a sidecar memo turns the repeated transcendental
+/// evaluations into a `to_bits` comparison. A changed factor falls back to
+/// exact evaluation and can never return a stale value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InverterMinPfCache {
+    min_pf_bits: Option<u64>,
+    sin_acos_min_pf: f64,
+    tan_acos_min_pf: f64,
+}
+
+impl InverterMinPfCache {
+    fn new(min_pf: Option<f64>) -> Self {
+        match min_pf {
+            Some(pf) => Self {
+                min_pf_bits: Some(pf.to_bits()),
+                sin_acos_min_pf: libm::sin(libm::acos(pf)),
+                tan_acos_min_pf: libm::tan(libm::acos(pf)),
+            },
+            None => Self {
+                min_pf_bits: None,
+                sin_acos_min_pf: 0.0,
+                tan_acos_min_pf: 0.0,
+            },
+        }
+    }
+
+    /// The cached `sin(acos(min_pf))` when `min_pf` matches the factor this
+    /// cache was built from, otherwise an exact evaluation.
+    fn sin_acos(&self, min_pf: f64) -> f64 {
+        if self.min_pf_bits == Some(min_pf.to_bits()) {
+            self.sin_acos_min_pf
+        } else {
+            libm::sin(libm::acos(min_pf))
+        }
+    }
+
+    /// The cached `tan(acos(min_pf))` when `min_pf` matches the factor this
+    /// cache was built from, otherwise an exact evaluation.
+    fn tan_acos(&self, min_pf: f64) -> f64 {
+        if self.min_pf_bits == Some(min_pf.to_bits()) {
+            self.tan_acos_min_pf
+        } else {
+            libm::tan(libm::acos(min_pf))
+        }
+    }
+}
+
 pub struct PV {
     descriptor: EquipmentDescriptor,
     ports: Vec<PortDeclaration>,
@@ -361,6 +413,9 @@ pub struct PV {
     curtailment_fraction: f64,
     inverter_priority: InverterPriority,
     inverter_min_pf: Option<f64>,
+    /// Memo of `inverter_min_pf`'s trig factors, minted at construction; the
+    /// bit guard re-evaluates exactly if the factor ever changes.
+    min_pf_trig_cache: InverterMinPfCache,
     /// Reactive-power override (from ReactiveSetpoint or
     /// PowerSetpoint.reactive_power_var) [kVAR]. `None` = no override, fall
     /// through to the displacement power-factor baseline; `Some(0.0)` is a
@@ -380,12 +435,14 @@ pub struct PV {
     q_setpoint_source: u8,
     /// ZIP carrier for the inverter power-factor used to derive the baseline
     /// reactive output. Only [`ZipLoad::tan_phi`] is consumed — PV is a
-    /// generator, not a voltage-scaled ZIP load, so the reactive polynomial is
-    /// not applied; the inverter holds the displacement PF. Kept as a
+    /// generator, not a voltage-scaled ZIP load, so only its power-factor
+    /// tangent is consumed; the inverter holds the displacement PF. Kept as a
     /// [`ZipLoad`] so the `tan(acos(pf))` formula is shared with the rest of
     /// HARES via [`hares_physics::zip`] rather than duplicated inline. Updated
     /// on init and whenever a [`ControlSignal::PowerFactorSetpoint`] arrives.
     zip_pf: ZipLoad,
+    /// Memo of `zip_pf.pf`'s tangent, refreshed when `zip_pf` is (re)assigned.
+    zip_pf_cache: PowerFactorCache,
     luts_by_surface: HashMap<u32, PvLut>,
     last_ac_power_w: f64,
     soiling_config: Option<soiling::SoilingConfig>,
@@ -401,6 +458,36 @@ pub struct PV {
     init_error: Option<HaresError>,
     /// Warnings raised since the last drain (init-time LUT and loss checks).
     warnings: Vec<Warning>,
+    telemetry_caches: PvTelemetryCaches,
+}
+
+/// Slot caches for the PV per-step telemetry writes, so a steady-state step
+/// resolves each dense slot without hashing its key. A schema change (a
+/// re-init registering or unregistering a conditional channel, or a restore)
+/// refreshes a cache in place through the generation check.
+#[derive(Debug, Default)]
+struct PvTelemetryCaches {
+    dc_power_kw: TelemetrySlotCache,
+    ac_power_kw: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    cell_temp_c: TelemetrySlotCache,
+    irradiance_w_m2: TelemetrySlotCache,
+    inverter_efficiency: TelemetrySlotCache,
+    curtailment_kw: TelemetrySlotCache,
+    inverter_clipping_kw: TelemetrySlotCache,
+    soiling_ratio: TelemetrySlotCache,
+    shading_factor: TelemetrySlotCache,
+    iam_factor: TelemetrySlotCache,
+    rear_irradiance_w_m2: TelemetrySlotCache,
+    q_source: TelemetrySlotCache,
+    pv_lut_interp_method: TelemetrySlotCache,
+    pv_lut_nn_fallback_count: TelemetrySlotCache,
+    der1547_tripped: TelemetrySlotCache,
+    der1547_trip_reason: TelemetrySlotCache,
+    der1547_ride_through_s: TelemetrySlotCache,
+    der1547_enter_service_s: TelemetrySlotCache,
+    der1547_fw_adj_pu: TelemetrySlotCache,
+    der1547_unconfigured_excursions: TelemetrySlotCache,
 }
 
 impl PV {
@@ -480,10 +567,12 @@ impl PV {
             curtailment_fraction: 0.0,
             inverter_priority: InverterPriority::Watt,
             inverter_min_pf: Some(0.8),
+            min_pf_trig_cache: InverterMinPfCache::new(Some(0.8)),
             q_setpoint_var: None,
             q_setpoint_active: false,
             q_setpoint_source: 0,
             zip_pf: ZipLoad::constant_power(),
+            zip_pf_cache: PowerFactorCache::new(0.0),
             luts_by_surface: HashMap::new(),
             last_ac_power_w: 0.0,
             soiling_config: None,
@@ -494,6 +583,7 @@ impl PV {
             der1547_unconfigured_in_excursion: false,
             init_error,
             warnings: Vec::new(),
+            telemetry_caches: PvTelemetryCaches::default(),
         }
     }
 
@@ -818,7 +908,12 @@ impl PV {
                 let q_max = (inv_cap * inv_cap - p_out * p_out).max(0.0).sqrt();
                 let mut q_out = q_var.clamp(-q_max, q_max);
                 if let Some(min_pf) = self.inverter_min_pf {
-                    q_out = enforce_min_pf(p_out, q_out, min_pf);
+                    q_out = enforce_min_pf(
+                        p_out,
+                        q_out,
+                        min_pf,
+                        self.min_pf_trig_cache.tan_acos(min_pf),
+                    );
                 }
                 (p_out, q_out)
             }
@@ -828,12 +923,12 @@ impl PV {
                     // OCHRE: max_q_capacity = min_pf_factor * min_pf * inverter_capacity
                     // where min_pf_factor = tan(acos(min_pf)) / min_pf
                     // simplifies to: max_q_capacity = tan(acos(min_pf)) * inverter_capacity
-                    let max_q_cap = libm::sin(libm::acos(min_pf)) * inv_cap;
+                    let max_q_cap = self.min_pf_trig_cache.sin_acos(min_pf) * inv_cap;
                     // OCHRE: max_q_pf = min_pf_factor * |p|
                     // simplifies to: max_q_pf = tan(acos(min_pf)) * |p| / min_pf... no
                     // Actually from OCHRE: max_q_pf = self.inverter_min_pf_factor * -p
                     // where min_pf_factor = tan(acos(min_pf)) (the ratio Q/P at min PF)
-                    let max_q_pf = libm::tan(libm::acos(min_pf)) * p_w;
+                    let max_q_pf = self.min_pf_trig_cache.tan_acos(min_pf) * p_w;
                     q_abs = q_abs.min(max_q_cap).min(max_q_pf);
                 } else {
                     q_abs = q_abs.min(inv_cap);
@@ -857,14 +952,16 @@ impl PV {
     }
 }
 
-fn enforce_min_pf(p: f64, q: f64, min_pf: f64) -> f64 {
+/// Clamp `q` so the resulting power factor does not fall below `min_pf`,
+/// given the precomputed `tan(acos(min_pf))`.
+fn enforce_min_pf(p: f64, q: f64, min_pf: f64, tan_acos_min_pf: f64) -> f64 {
     if p == 0.0 {
         return 0.0;
     }
     if p < 0.0 || min_pf >= 1.0 {
         return q;
     }
-    let max_q_abs = p * (libm::tan(libm::acos(min_pf)));
+    let max_q_abs = p * tan_acos_min_pf;
     q.clamp(-max_q_abs, max_q_abs)
 }
 
@@ -1010,10 +1107,11 @@ impl PV {
         // battery/EV config validation — a misconfigured pf fails at init
         // rather than being silently clamped.
         self.power_factor = c.power_factor.unwrap_or(DEFAULT_POWER_FACTOR);
-        // Carrier for the baseline displacement PF; tan_phi() is used in step()
-        // to compute the supplying-vars reactive output. pf=1.0 (default) →
+        // Carrier for the baseline displacement PF; its cached tangent is used
+        // in step() to compute the supplying-vars reactive output. pf=1.0 (default) →
         // tan_phi = 0 → no reactive output.
         self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
+        self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
         // The grid-code layer: built from the config's `der_1547` block.
         // The active electrical path's droop base is the same hardware
         // rating the conversion and apparent-power limit use: the explicit
@@ -1670,7 +1768,7 @@ impl Equipment for PV {
                 // `total_ac_power_w` is the positive generation magnitude; the
                 // negative sign encodes "supplying vars to the bus."
                 None => {
-                    let q_pf = -total_ac_power_w * self.zip_pf.tan_phi();
+                    let q_pf = -total_ac_power_w * self.zip_pf_cache.tan_phi(self.zip_pf.pf);
                     let source = if self.power_factor < 1.0 {
                         2.0_f64
                     } else {
@@ -1761,12 +1859,31 @@ impl Equipment for PV {
         };
 
         self.last_ac_power_w = final_p_w;
-        self.telemetry.set(tk::DC_POWER_KW, total_dc_power_w);
-        self.telemetry.set(tk::AC_POWER_KW, final_p_w);
-        self.telemetry.set(tk::REACTIVE_POWER_KVAR, final_q_var);
-        self.telemetry.set(tk::CELL_TEMP_C, mean_cell_temp_c);
-        self.telemetry
-            .set(tk::IRRADIANCE_W_M2, mean_irradiance_w_m2);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.dc_power_kw,
+            tk::DC_POWER_KW,
+            total_dc_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ac_power_kw,
+            tk::AC_POWER_KW,
+            final_p_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            final_q_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cell_temp_c,
+            tk::CELL_TEMP_C,
+            mean_cell_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.irradiance_w_m2,
+            tk::IRRADIANCE_W_M2,
+            mean_irradiance_w_m2,
+        );
         // With a part-load model the efficiency is the realised AC over the
         // aggregate DC; without one the scalar efficiency is reported
         // unchanged (0-ULP legacy parity).
@@ -1779,18 +1896,36 @@ impl Equipment for PV {
         } else {
             self.inverter_efficiency
         };
-        self.telemetry
-            .set(tk::INVERTER_EFFICIENCY, efficiency_telemetry);
-        self.telemetry.set(tk::CURTAILMENT_KW, curtailment_w);
-        self.telemetry
-            .set(tk::INVERTER_CLIPPING_KW, inverter_clipping_w);
-        self.telemetry.set(tk::SOILING_RATIO, soiling_ratio);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inverter_efficiency,
+            tk::INVERTER_EFFICIENCY,
+            efficiency_telemetry,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.curtailment_kw,
+            tk::CURTAILMENT_KW,
+            curtailment_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.inverter_clipping_kw,
+            tk::INVERTER_CLIPPING_KW,
+            inverter_clipping_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.soiling_ratio,
+            tk::SOILING_RATIO,
+            soiling_ratio,
+        );
         let mean_shading_factor = if total_capacity_w > 0.0 {
             total_shading_weighted / total_capacity_w
         } else {
             1.0
         };
-        self.telemetry.set(tk::SHADING_FACTOR, mean_shading_factor);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.shading_factor,
+            tk::SHADING_FACTOR,
+            mean_shading_factor,
+        );
         if self.iam_active {
             // Aggregate post-IAM front POA over the pre-IAM shaded front POA;
             // 1.0 when the denominator is zero (night, or a fully shaded
@@ -1800,7 +1935,11 @@ impl Equipment for PV {
             } else {
                 1.0
             };
-            self.telemetry.set(tk::IAM_FACTOR, iam_factor);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.iam_factor,
+                tk::IAM_FACTOR,
+                iam_factor,
+            );
         }
         if self.bifacial_active {
             let mean_rear_irradiance_w_m2 = if total_capacity_w > 0.0 {
@@ -1808,31 +1947,63 @@ impl Equipment for PV {
             } else {
                 0.0
             };
-            self.telemetry
-                .set(tk::REAR_IRRADIANCE_W_M2, mean_rear_irradiance_w_m2);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.rear_irradiance_w_m2,
+                tk::REAR_IRRADIANCE_W_M2,
+                mean_rear_irradiance_w_m2,
+            );
         }
-        self.telemetry.set(tk::Q_SOURCE, q_source);
-        self.telemetry
-            .set(tk::PV_LUT_INTERP_METHOD, f64::from(lut_nn_fallback));
-        self.telemetry
-            .set(tk::DER1547_TRIPPED, f64::from(der1547_tripped));
-        self.telemetry
-            .set(tk::DER1547_TRIP_REASON, f64::from(der1547_reason));
-        self.telemetry
-            .set(tk::DER1547_RIDE_THROUGH_S, der1547_ride_through_s);
-        self.telemetry
-            .set(tk::DER1547_ENTER_SERVICE_S, der1547_enter_service_s);
-        self.telemetry.set(tk::DER1547_FW_ADJ_PU, der1547_fw_adj_pu);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.q_source,
+            tk::Q_SOURCE,
+            q_source,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pv_lut_interp_method,
+            tk::PV_LUT_INTERP_METHOD,
+            f64::from(lut_nn_fallback),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_tripped,
+            tk::DER1547_TRIPPED,
+            f64::from(der1547_tripped),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_trip_reason,
+            tk::DER1547_TRIP_REASON,
+            f64::from(der1547_reason),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_ride_through_s,
+            tk::DER1547_RIDE_THROUGH_S,
+            der1547_ride_through_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_enter_service_s,
+            tk::DER1547_ENTER_SERVICE_S,
+            der1547_enter_service_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_fw_adj_pu,
+            tk::DER1547_FW_ADJ_PU,
+            der1547_fw_adj_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_unconfigured_excursions,
             tk::DER1547_UNCONFIGURED_EXCURSIONS,
             f64::from(self.der1547_unconfigured_excursions),
         );
         if lut_nn_fallback {
             let prev = self
-                .telemetry
-                .get(tk::PV_LUT_NN_FALLBACK_COUNT)
+                .telemetry_caches
+                .pv_lut_nn_fallback_count
+                .get(&self.telemetry, tk::PV_LUT_NN_FALLBACK_COUNT)
                 .unwrap_or(0.0);
-            self.telemetry.set(tk::PV_LUT_NN_FALLBACK_COUNT, prev + 1.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_caches.pv_lut_nn_fallback_count,
+                tk::PV_LUT_NN_FALLBACK_COUNT,
+                prev + 1.0,
+            );
         }
         self.core_output = CoreOutput {
             flows: CoreFlows {
@@ -1932,6 +2103,7 @@ impl Equipment for PV {
         // silently dropped: step() computes baseline Q from `zip_pf`, which
         // init() derived from the *config* power factor.
         self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, self.power_factor);
+        self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
         self.soiling_config = decoded.soiling_config;
         self.soiling_state = decoded.soiling_state;
         self.q_setpoint_active = decoded.q_setpoint_active;
@@ -2070,6 +2242,7 @@ impl Equipment for PV {
                 // rest of HARES.
                 self.power_factor = *power_factor;
                 self.zip_pf = ZipLoad::reactive_only(0.0, 0.0, 1.0, *power_factor);
+                self.zip_pf_cache = PowerFactorCache::new(self.zip_pf.pf);
                 self.q_setpoint_var = None;
                 self.q_setpoint_active = false;
                 self.q_setpoint_source = 0;
@@ -4474,18 +4647,23 @@ mod tests {
         let mut pv = PV::new(cfg.clone());
         pv.init(&cfg, &env).expect("init pv with sparse lut");
         let mut ports = PortSlots::default();
+        // Two steps: the second reads the first's count back through the
+        // cached read-modify-write, so the increment path is exercised.
         pv.step(&env, Duration::from_secs(60), &mut ports)
             .expect("step pv with sparse lut");
+        ports.zero();
+        pv.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("second step pv with sparse lut");
         assert!(
             pv.telemetry().get(tk::PV_LUT_INTERP_METHOD).unwrap_or(0.0) >= 0.5,
             "sparse LUT must set interp method to nearest-neighbor (1.0)"
         );
-        assert!(
+        assert_eq!(
             pv.telemetry()
                 .get(tk::PV_LUT_NN_FALLBACK_COUNT)
-                .unwrap_or(0.0)
-                > 0.0,
-            "sparse LUT must increment NN fallback count"
+                .unwrap_or(0.0),
+            2.0,
+            "each sparse-LUT step increments the running fallback count exactly once"
         );
     }
 
@@ -4724,6 +4902,7 @@ mod tests {
             p_expected,
             3000.0_f64.clamp(-q_max, q_max),
             pv.inverter_min_pf.unwrap(),
+            libm::tan(libm::acos(pv.inverter_min_pf.unwrap())),
         );
         approx_eq(p, p_expected);
         approx_eq(q, q_expected);
@@ -5247,8 +5426,44 @@ mod tests {
 
     #[test]
     fn enforce_min_pf_returns_zero_q_at_zero_p() {
-        let q = super::enforce_min_pf(0.0, 2.5, 0.8);
+        let q = super::enforce_min_pf(0.0, 2.5, 0.8, libm::tan(libm::acos(0.8)));
         approx_eq(q, 0.0);
+    }
+
+    /// The inverter min-PF sidecar is bit-guarded: after `inverter_min_pf`
+    /// changes (a distinct `Some` value, or `None`), `apply_inverter_limits`
+    /// must match a PV whose cache was minted for the new factor, so a stale
+    /// cached trig value can never leak into the limit.
+    #[test]
+    fn inverter_min_pf_cache_invalidates_when_the_factor_changes() {
+        let (mut pv, _env) = make_inverter_pv(4000.0);
+        pv.inverter_priority = InverterPriority::Var;
+
+        let expected_for = |min_pf: Option<f64>| {
+            let (mut fresh, _env) = make_inverter_pv(4000.0);
+            fresh.inverter_priority = InverterPriority::Var;
+            fresh.inverter_min_pf = min_pf;
+            fresh.min_pf_trig_cache = super::InverterMinPfCache::new(min_pf);
+            fresh.apply_inverter_limits(3500.0, 3000.0)
+        };
+
+        // The constructed cache is minted for Some(0.8); every other factor
+        // (including None) must fall back to exact evaluation.
+        for min_pf in [Some(0.9), Some(0.85), None, Some(1.0), Some(0.8)] {
+            pv.inverter_min_pf = min_pf;
+            let actual = pv.apply_inverter_limits(3500.0, 3000.0);
+            let expected = expected_for(min_pf);
+            assert_eq!(
+                actual.0.to_bits(),
+                expected.0.to_bits(),
+                "P at min_pf={min_pf:?}"
+            );
+            assert_eq!(
+                actual.1.to_bits(),
+                expected.1.to_bits(),
+                "Q at min_pf={min_pf:?}"
+            );
+        }
     }
 
     #[test]

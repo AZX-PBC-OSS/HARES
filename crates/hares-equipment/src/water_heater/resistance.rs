@@ -11,7 +11,8 @@ use hares_types::{
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType,
     FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, ServicePhase, Telemetry,
-    TelemetryField, ThermalCategory, Warning, demand_response_command, telemetry_keys as tk,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, Warning, demand_response_command,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -128,6 +129,8 @@ pub struct ResistanceWH {
     /// P = V²/R), and the delivered heat follows the draw; Q comes from
     /// `ZipLoad::reactive_var`.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     // --- Setpoint ramp rate ---
     target_setpoint_c: f64,
     setpoint_ramp_rate_c_per_s: Option<f64>,
@@ -155,6 +158,25 @@ pub struct ResistanceWH {
     /// start of [`ResistanceWH::init_typed`] and drained by
     /// [`Equipment::drain_warnings`]. Runtime-only: never checkpointed.
     warnings: Vec<Warning>,
+    telemetry_caches: ResistanceWhTelemetryCaches,
+}
+
+/// Slot caches for the resistance water heater's per-step telemetry writes,
+/// so a steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct ResistanceWhTelemetryCaches {
+    tank_avg_temp_c: TelemetrySlotCache,
+    upper_element_power_w: TelemetrySlotCache,
+    lower_element_power_w: TelemetrySlotCache,
+    electric_kw: TelemetrySlotCache,
+    element_kw: TelemetrySlotCache,
+    electric_power_w: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    draw_flow_rate_kg_s: TelemetrySlotCache,
+    unmet_load_w: TelemetrySlotCache,
+    outlet_temp_c: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
 }
 
 /// The human name of a service phase, for an error naming the incompatible
@@ -270,6 +292,7 @@ impl ResistanceWH {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             target_setpoint_c: DEFAULT_SETPOINT_C,
             setpoint_ramp_rate_c_per_s: None,
             fixture_delivery_temp_c: 40.6,
@@ -283,6 +306,7 @@ impl ResistanceWH {
             draw_tracker: super::DrawVolumeTracker::new(),
             electrical_service: None,
             warnings: Vec::new(),
+            telemetry_caches: ResistanceWhTelemetryCaches::default(),
         }
     }
 
@@ -434,6 +458,7 @@ impl ResistanceWH {
             )
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
 
         self.setpoint_ramp_rate_c_per_s =
             c.max_setpoint_ramp_rate_c_per_min.map(|rate| rate / 60.0);
@@ -964,9 +989,11 @@ impl Equipment for ResistanceWH {
         // Q from the already-computed (voltage-scaled) real power, per the
         // component doctrine (see `hvac::reactive`). pf = 1.0 (resistive
         // element) yields exactly 0.0 kVAR.
-        let reactive_power_var = self
-            .zip
-            .reactive_var(electric_power_w, env.grid.bus_voltage_pu());
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            electric_power_w,
+            env.grid.bus_voltage_pu(),
+        );
         if electric_power_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: electric_power_w,
@@ -1004,20 +1031,60 @@ impl Equipment for ResistanceWH {
 
         let avg_temp_c =
             weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3());
-        self.telemetry.set(tk::TANK_AVG_TEMP_C, avg_temp_c);
-        self.telemetry.set(tk::UPPER_ELEMENT_POWER_W, upper_power_w);
-        self.telemetry.set(tk::LOWER_ELEMENT_POWER_W, lower_power_w);
-        self.telemetry.set(tk::ELECTRIC_KW, electric_power_w);
-        self.telemetry.set(tk::ELEMENT_KW, electric_power_w);
-        self.telemetry.set(tk::ELECTRIC_POWER_W, electric_power_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_power_var);
-        self.telemetry.set(tk::DRAW_FLOW_RATE_KG_S, total_draw_kg_s);
-        self.telemetry.set(tk::UNMET_LOAD_W, draw.unmet_load_w);
-        self.telemetry.set(tk::OUTLET_TEMP_C, draw.outlet_temp_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.tank_avg_temp_c,
+            tk::TANK_AVG_TEMP_C,
+            avg_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.upper_element_power_w,
+            tk::UPPER_ELEMENT_POWER_W,
+            upper_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.lower_element_power_w,
+            tk::LOWER_ELEMENT_POWER_W,
+            lower_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.element_kw,
+            tk::ELEMENT_KW,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_power_w,
+            tk::ELECTRIC_POWER_W,
+            electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            total_draw_kg_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.unmet_load_w,
+            tk::UNMET_LOAD_W,
+            draw.unmet_load_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.outlet_temp_c,
+            tk::OUTLET_TEMP_C,
+            draw.outlet_temp_c,
+        );
         let has_nonzero_flow = electric_power_w > 0.0;
         let mode = mode.resolve_idle(has_nonzero_flow, None);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
             if mode == OperatingMode::Heating {
                 1.0

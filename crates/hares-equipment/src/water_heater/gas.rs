@@ -11,8 +11,8 @@ use hares_types::{
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection,
     LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
-    ScheduleSourceState, Telemetry, TelemetryField, ThermalCategory, demand_response_command,
-    telemetry_keys as tk,
+    ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory,
+    demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -179,6 +179,8 @@ pub struct GasWH {
     /// fan's draw at the bus voltage through the recorded deep-sag form; Q
     /// comes from `ZipLoad::reactive_var`.
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     // --- TMV tempered draw ---
     fixture_delivery_temp_c: f64,
     hot_draw_temp_c: Option<f64>,
@@ -186,6 +188,30 @@ pub struct GasWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    telemetry_caches: GasWhTelemetryCaches,
+}
+
+/// Slot caches for the gas water heater's per-step telemetry writes, so a
+/// steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct GasWhTelemetryCaches {
+    tank_avg_temp_c: TelemetrySlotCache,
+    burner_power_w: TelemetrySlotCache,
+    pilot_power_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    pilot_heat_to_water_w: TelemetrySlotCache,
+    pilot_heat_to_ambient_w: TelemetrySlotCache,
+    pilot_kw: TelemetrySlotCache,
+    fuel_input_kw: TelemetrySlotCache,
+    flue_loss_w: TelemetrySlotCache,
+    skin_loss_w: TelemetrySlotCache,
+    fan_electric_w: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    draw_flow_rate_kg_s: TelemetrySlotCache,
+    unmet_load_w: TelemetrySlotCache,
+    outlet_temp_c: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
 }
 
 impl GasWH {
@@ -279,11 +305,13 @@ impl GasWH {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             fixture_delivery_temp_c: 40.6,
             hot_draw_temp_c: None,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             heat_injections_scratch: Vec::new(),
+            telemetry_caches: GasWhTelemetryCaches::default(),
         }
     }
 
@@ -419,6 +447,7 @@ impl GasWH {
             )
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.fixture_delivery_temp_c = c.fixture_delivery_temp_c.unwrap_or(40.6);
         self.hot_draw_temp_c = c.hot_draw_temp_c;
 
@@ -781,7 +810,9 @@ impl Equipment for GasWH {
         };
         // Q from the already-computed (voltage-scaled) fan power; fan
         // motor pf 0.87 by class default.
-        let fan_reactive_var = self.zip.reactive_var(fan_electric_w, bus_voltage_pu);
+        let fan_reactive_var =
+            self.zip
+                .reactive_var_cached(&self.zip_pf_cache, fan_electric_w, bus_voltage_pu);
         if fan_electric_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: fan_electric_w,
@@ -819,28 +850,85 @@ impl Equipment for GasWH {
 
         let avg_temp_c =
             weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3());
-        self.telemetry.set(tk::TANK_AVG_TEMP_C, avg_temp_c);
-        self.telemetry.set(tk::BURNER_POWER_W, burner_input_w);
-        self.telemetry.set(tk::PILOT_POWER_W, self.pilot_power_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_input_w);
-        self.telemetry
-            .set(tk::PILOT_HEAT_TO_WATER_W, pilot_heat_to_water_w);
-        self.telemetry
-            .set(tk::PILOT_HEAT_TO_AMBIENT_W, pilot_heat_to_ambient_w);
-        self.telemetry.set(tk::PILOT_KW, self.pilot_power_w);
-        self.telemetry.set(tk::FUEL_INPUT_KW, fuel_input_w);
-        self.telemetry.set(tk::FLUE_LOSS_W, flue_loss_w);
-        self.telemetry
-            .set(tk::SKIN_LOSS_W, skin_loss_to_surroundings_w);
-        self.telemetry.set(tk::FAN_ELECTRIC_W, fan_electric_w);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, fan_reactive_var);
-        self.telemetry.set(tk::DRAW_FLOW_RATE_KG_S, total_draw_kg_s);
-        self.telemetry.set(tk::UNMET_LOAD_W, draw.unmet_load_w);
-        self.telemetry.set(tk::OUTLET_TEMP_C, draw.outlet_temp_c);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.tank_avg_temp_c,
+            tk::TANK_AVG_TEMP_C,
+            avg_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.burner_power_w,
+            tk::BURNER_POWER_W,
+            burner_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pilot_power_w,
+            tk::PILOT_POWER_W,
+            self.pilot_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pilot_heat_to_water_w,
+            tk::PILOT_HEAT_TO_WATER_W,
+            pilot_heat_to_water_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pilot_heat_to_ambient_w,
+            tk::PILOT_HEAT_TO_AMBIENT_W,
+            pilot_heat_to_ambient_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pilot_kw,
+            tk::PILOT_KW,
+            self.pilot_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_kw,
+            tk::FUEL_INPUT_KW,
+            fuel_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.flue_loss_w,
+            tk::FLUE_LOSS_W,
+            flue_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.skin_loss_w,
+            tk::SKIN_LOSS_W,
+            skin_loss_to_surroundings_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fan_electric_w,
+            tk::FAN_ELECTRIC_W,
+            fan_electric_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            fan_reactive_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            total_draw_kg_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.unmet_load_w,
+            tk::UNMET_LOAD_W,
+            draw.unmet_load_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.outlet_temp_c,
+            tk::OUTLET_TEMP_C,
+            draw.outlet_temp_c,
+        );
         let has_nonzero_flow = fan_electric_w > 0.0 || fuel_input_w > 0.0;
         let mode = mode.resolve_idle(has_nonzero_flow, None);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
             if mode == OperatingMode::Heating {
                 1.0

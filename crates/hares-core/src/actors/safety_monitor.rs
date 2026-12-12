@@ -22,7 +22,7 @@ use std::sync::Arc;
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_types::{
     ControlCapabilities, ControlSignal, EndUse, EnvironmentState, OperatingMode, Telemetry,
-    TelemetryField,
+    TelemetryField, TelemetrySlotCache,
 };
 
 use crate::actor::{Actor, ActorTarget};
@@ -54,6 +54,19 @@ pub struct SafetyMonitor {
     freeze_protection_threshold_c: f64,
     over_temperature_threshold_c: f64,
     telemetry: Telemetry,
+    telemetry_cache: SafetyMonitorTelemetryCache,
+}
+
+/// Per-channel slot caches for [`SafetyMonitor`]'s hot-loop telemetry
+/// writes, so a steady-state step resolves each dense slot without hashing
+/// its key. A generation mismatch (a checkpoint restore that replaces the
+/// map, or a schema mutation) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct SafetyMonitorTelemetryCache {
+    freeze_alarm: TelemetrySlotCache,
+    over_temp_alarm: TelemetrySlotCache,
+    safety_signals_count: TelemetrySlotCache,
+    min_zone_temp_c: TelemetrySlotCache,
 }
 
 impl SafetyMonitor {
@@ -91,6 +104,7 @@ impl SafetyMonitor {
             freeze_protection_threshold_c: DEFAULT_FREEZE_THRESHOLD_C,
             over_temperature_threshold_c: DEFAULT_OVER_TEMP_THRESHOLD_C,
             telemetry,
+            telemetry_cache: SafetyMonitorTelemetryCache::default(),
         }
     }
 
@@ -227,14 +241,27 @@ impl Actor for SafetyMonitor {
             });
         }
 
-        self.telemetry
-            .set("freeze_alarm", if freeze_breach { 1.0 } else { 0.0 });
-        self.telemetry
-            .set("over_temp_alarm", if over_temp_breach { 1.0 } else { 0.0 });
-        self.telemetry
-            .set("safety_signals_count", (out.len() - before) as f64);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.freeze_alarm,
+            "freeze_alarm",
+            if freeze_breach { 1.0 } else { 0.0 },
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.over_temp_alarm,
+            "over_temp_alarm",
+            if over_temp_breach { 1.0 } else { 0.0 },
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.safety_signals_count,
+            "safety_signals_count",
+            (out.len() - before) as f64,
+        );
         if env.zones.iter().any(|z| z.temperature_c.is_finite()) {
-            self.telemetry.set("min_zone_temp_c", min_temp);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.min_zone_temp_c,
+                "min_zone_temp_c",
+                min_temp,
+            );
         }
 
         #[cfg(debug_assertions)]

@@ -508,6 +508,89 @@ mod tests {
             "fuel_type must be Gas after typed init with fuel_type='Gas'"
         );
     }
+
+    /// The four-flag state a combination loop builds.
+    fn state_with(
+        vacancy: bool,
+        power_outage: bool,
+        no_space_heating: bool,
+        no_space_cooling: bool,
+    ) -> hares_types::UnavailablePeriodState {
+        hares_types::UnavailablePeriodState {
+            vacancy,
+            power_outage,
+            no_space_heating,
+            no_space_cooling,
+            natural_ventilation: None,
+        }
+    }
+
+    /// The mask must answer a step exactly as the row walk it replaced:
+    /// for every flag combination, `mask.is_zeroed` is true exactly when a
+    /// row the name answers to is zeroed by a flagged kind.
+    fn assert_mask_matches_row_lookup(name: &str) {
+        let mask = UnavailablePeriodMask::for_equipment(name);
+        let rows = unavailable_period_rows_for_equipment(name);
+        for vacancy in [false, true] {
+            for outage in [false, true] {
+                for heating in [false, true] {
+                    for cooling in [false, true] {
+                        let state = state_with(vacancy, outage, heating, cooling);
+                        let expected = rows
+                            .iter()
+                            .any(|row| row.zeroed_by.iter().any(|kind| kind.zeroed(state)));
+                        assert_eq!(
+                            mask.is_zeroed(state),
+                            expected,
+                            "{name}: vacancy={vacancy} outage={outage} heating={heating} \
+                             cooling={cooling}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mask_matches_the_row_lookup_for_every_canonical_class() {
+        for &class in CANONICAL_EQUIPMENT_NAMES {
+            assert_mask_matches_row_lookup(class);
+        }
+    }
+
+    #[test]
+    fn mask_resolves_multi_instance_and_unknown_names_like_the_rows() {
+        // The " #N" spelling resolves through its class; an unknown name, a
+        // non-numeric suffix, and the empty name answer no row.
+        for name in [
+            "Refrigerator #2",
+            "Lighting #12",
+            "TV #3",
+            "PV #1",
+            "No Such Class",
+            "Refrigerator #two",
+            "Refrigerator #",
+            "",
+        ] {
+            assert_mask_matches_row_lookup(name);
+        }
+    }
+
+    #[test]
+    fn mask_distinguishes_kinds_the_rows_gate() {
+        // A spot check that the parity above is not vacuous: a Vacancy
+        // period zeroes Lighting but not the Refrigerator (outage-only),
+        // and PV answers no row at all.
+        let lighting = UnavailablePeriodMask::for_equipment("Lighting");
+        let refrigerator = UnavailablePeriodMask::for_equipment("Refrigerator");
+        let vacancy_only = state_with(true, false, false, false);
+        assert!(lighting.is_zeroed(vacancy_only));
+        assert!(!refrigerator.is_zeroed(vacancy_only));
+        assert_eq!(
+            UnavailablePeriodMask::for_equipment("PV"),
+            UnavailablePeriodMask::default()
+        );
+    }
 }
 
 /// The declared surface is the constructor's declaration: for every
@@ -733,4 +816,44 @@ pub fn unavailable_period_rows_for_equipment(name: &str) -> &'static [Unavailabl
         return unavailable_period_rows(class);
     }
     declared
+}
+
+/// The unavailable-period kinds that zero a row an equipment answers to,
+/// as a bit set: one [`hares_types::UnavailableKind::flag_bit`] per kind
+/// some row's `zeroed_by` names. Precomputed from the equipment's name
+/// (the canonical class or its `"Class #N"` spelling) and refreshed in
+/// `init` and `rename` so a re-init or rename never steps on a stale
+/// mask; a step then tests the state with one `and` instead of walking
+/// the rows and their kinds every step. A name answering no row keeps
+/// the empty mask and never zeroes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnavailablePeriodMask(u8);
+
+impl UnavailablePeriodMask {
+    /// The mask for the equipment called `name`: the canonical class
+    /// name, or the multi-instance rename's `"Class #N"` spelling
+    /// through its class (the same resolution
+    /// [`unavailable_period_rows_for_equipment`] applies).
+    #[must_use]
+    pub fn for_equipment(name: &str) -> Self {
+        let mut bits = 0u8;
+        for kind in hares_types::UnavailableKind::all() {
+            if unavailable_period_rows_for_equipment(name)
+                .iter()
+                .any(|row| row.zeroed_by.contains(&kind))
+            {
+                bits |= kind.flag_bit();
+            }
+        }
+        Self(bits)
+    }
+
+    /// Whether any kind flagging this step's state zeroes a row the
+    /// equipment answers to: exactly the row-walk
+    /// `rows_for_equipment(name).iter().any(|row| row.zeroed_by.iter()
+    /// .any(|kind| kind.zeroed(state)))` answers, one `and` instead.
+    #[must_use]
+    pub fn is_zeroed(self, state: hares_types::UnavailablePeriodState) -> bool {
+        self.0 & state.flagged_kinds_mask() != 0
+    }
 }

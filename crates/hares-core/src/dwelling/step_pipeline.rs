@@ -1583,28 +1583,31 @@ impl StepPipeline {
         // generation from the current step (bms_pv_actual_kw). If the
         // re-evaluation pass ran, both telemetry fields are populated and
         // the difference is the stale-data error from the one-step ordering.
+        // Compiled to nothing when DEBUG is off (every release build with
+        // `release_max_level_info`): the loop and its two telemetry-key
+        // hashes then cost no step time.
+        if tracing::enabled!(tracing::Level::DEBUG)
+            && d.latest_env.time_step_secs() >= PV_RE_EVAL_MIN_STEP_SECS
         {
-            if d.latest_env.time_step_secs() >= PV_RE_EVAL_MIN_STEP_SECS {
-                for actor in &d.actors {
-                    let Some(tel) = actor.telemetry() else {
-                        continue;
-                    };
-                    let stale = tel.get("bms_pv_stale_kw").unwrap_or(0.0);
-                    let actual = tel.get("bms_pv_actual_kw").unwrap_or(0.0);
-                    let diff = (actual - stale).abs();
-                    // Emit diagnostic when the stale-data error exceeds a
-                    // configurable fraction of the larger PV value (default 5%).
-                    let max_pv = stale.max(actual).max(0.01); // avoid div-by-zero
-                    if diff > 0.05 * max_pv {
-                        tracing::debug!(
-                            actor = actor.name(),
-                            bms_pv_stale_kw = stale,
-                            bms_pv_actual_kw = actual,
-                            diff_kw = diff,
-                            pct = diff / max_pv * 100.0,
-                            "BMS PV staleness: step-ordering data gap exceeds 5% of PV",
-                        );
-                    }
+            for actor in &d.actors {
+                let Some(tel) = actor.telemetry() else {
+                    continue;
+                };
+                let stale = tel.get("bms_pv_stale_kw").unwrap_or(0.0);
+                let actual = tel.get("bms_pv_actual_kw").unwrap_or(0.0);
+                let diff = (actual - stale).abs();
+                // Emit diagnostic when the stale-data error exceeds a
+                // configurable fraction of the larger PV value (default 5%).
+                let max_pv = stale.max(actual).max(0.01); // avoid div-by-zero
+                if diff > 0.05 * max_pv {
+                    tracing::debug!(
+                        actor = actor.name(),
+                        bms_pv_stale_kw = stale,
+                        bms_pv_actual_kw = actual,
+                        diff_kw = diff,
+                        pct = diff / max_pv * 100.0,
+                        "BMS PV staleness: step-ordering data gap exceeds 5% of PV",
+                    );
                 }
             }
         }

@@ -9,7 +9,7 @@ use hares_types::{
     CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
     ExecutionStage, FluidType, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField,
-    demand_response_command, telemetry_keys as tk,
+    TelemetrySlotCache, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +91,8 @@ pub struct TanklessWH {
     /// zero; the row is constant power by declaration, so the draw's
     /// deep-sag multiplier is exactly 1 at every voltage).
     zip: hares_physics::zip::ResolvedZip,
+    /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
+    zip_pf_cache: hares_physics::zip::PowerFactorCache,
     // --- Demand response state ---
     dr_setpoint_offset_c: f64,
     dr_load_fraction: f64,
@@ -102,6 +104,21 @@ pub struct TanklessWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    telemetry_caches: TanklessWhTelemetryCaches,
+}
+
+/// Slot caches for the tankless water heater's per-step telemetry writes, so
+/// a steady-state step resolves each dense slot without hashing its key. A
+/// schema change (re-init or restore) refreshes a cache in place.
+#[derive(Debug, Default)]
+struct TanklessWhTelemetryCaches {
+    outlet_temp_c: TelemetrySlotCache,
+    thermal_output_w: TelemetrySlotCache,
+    fuel_input_w: TelemetrySlotCache,
+    reactive_power_kvar: TelemetrySlotCache,
+    parasitic_electric_w: TelemetrySlotCache,
+    draw_flow_rate_kg_s: TelemetrySlotCache,
+    operating_mode: TelemetrySlotCache,
 }
 
 impl TanklessWH {
@@ -158,6 +175,7 @@ impl TanklessWH {
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
+            zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             dr_setpoint_offset_c: 0.0,
             dr_load_fraction: 1.0,
             dr_duration_remaining_s: None,
@@ -165,6 +183,7 @@ impl TanklessWH {
             ctrl_load_fraction: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            telemetry_caches: TanklessWhTelemetryCaches::default(),
         }
     }
 
@@ -322,6 +341,7 @@ impl TanklessWH {
             )
         });
         self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
 
         self.dr_setpoint_offset_c = 0.0;
         self.dr_load_fraction = 1.0;
@@ -505,7 +525,11 @@ impl Equipment for TanklessWH {
             // power.
             let electric_w =
                 fuel_input_w * self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
-            let reactive_var = self.zip.reactive_var(electric_w, env.grid.bus_voltage_pu());
+            let reactive_var = self.zip.reactive_var_cached(
+                &self.zip_pf_cache,
+                electric_w,
+                env.grid.bus_voltage_pu(),
+            );
             if electric_w > 0.0 || reactive_var != 0.0 {
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: electric_w,
@@ -532,9 +556,11 @@ impl Equipment for TanklessWH {
             } else {
                 self.parasitic_power_w
             };
-            let parasitic_var = self
-                .zip
-                .reactive_var(parasitic_w, env.grid.bus_voltage_pu());
+            let parasitic_var = self.zip.reactive_var_cached(
+                &self.zip_pf_cache,
+                parasitic_w,
+                env.grid.bus_voltage_pu(),
+            );
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: parasitic_w,
                 reactive_power_var: parasitic_var,
@@ -543,17 +569,40 @@ impl Equipment for TanklessWH {
             ((parasitic_w).max(0.0), parasitic_var)
         };
 
-        self.telemetry.set(tk::OUTLET_TEMP_C, outlet_temp_c);
-        self.telemetry.set(tk::THERMAL_OUTPUT_W, thermal_output_w);
-        self.telemetry.set(tk::FUEL_INPUT_W, fuel_input_w);
-        self.telemetry
-            .set(tk::PARASITIC_ELECTRIC_W, parasitic_electric_w_reported);
-        self.telemetry
-            .set(tk::REACTIVE_POWER_KVAR, reactive_var_for_core);
-        self.telemetry.set(tk::DRAW_FLOW_RATE_KG_S, total_draw_kg_s);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.outlet_temp_c,
+            tk::OUTLET_TEMP_C,
+            outlet_temp_c,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.thermal_output_w,
+            tk::THERMAL_OUTPUT_W,
+            thermal_output_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.fuel_input_w,
+            tk::FUEL_INPUT_W,
+            fuel_input_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.parasitic_electric_w,
+            tk::PARASITIC_ELECTRIC_W,
+            parasitic_electric_w_reported,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            reactive_var_for_core,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            total_draw_kg_s,
+        );
         let has_nonzero_flow = electric_w_for_core > 0.0 || fuel_input_w > 0.0;
         let mode = mode.resolve_idle(has_nonzero_flow, None);
-        self.telemetry.set(
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
             tk::OPERATING_MODE,
             if mode == OperatingMode::Heating {
                 1.0

@@ -48,7 +48,7 @@ use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     ControlCapabilities, ControlSignal, DRLevel, EnvironmentState, HaresError, OperatingMode,
-    Telemetry, TelemetryField, ThermostatAxes, ThermostatAxis,
+    Telemetry, TelemetryField, TelemetrySlotCache, ThermostatAxes, ThermostatAxis,
 };
 
 use crate::{Actor, ActorEquipment, ActorTarget};
@@ -407,6 +407,9 @@ pub struct DrCompliance {
     freeze_risk_threshold_c: f64,
     /// Actor telemetry: observable decision state for diagnostics.
     telemetry: Telemetry,
+    /// Per-channel slot caches for the hot-loop telemetry writes, so a
+    /// steady-state decision resolves each dense slot without hashing its key.
+    telemetry_cache: DrComplianceTelemetryCache,
     /// Track of last-dispatched sticky actions (PowerLimit, TurnOff) per target.
     /// Used to dispatch clear/reset signals when the DR event ends
     /// (current_dr_level transitions to Normal).
@@ -442,6 +445,27 @@ pub struct DrCompliance {
     /// (defrost active, WH tank below freeze threshold) (observability gate).
     #[cfg(feature = "observe")]
     signals_rejected_count: u64,
+}
+
+/// Per-channel slot caches for [`DrCompliance`]'s hot-loop telemetry writes;
+/// a schema-generation mismatch refreshes a cache in place.
+#[derive(Debug, Default)]
+struct DrComplianceTelemetryCache {
+    dr_level: TelemetrySlotCache,
+    dr_active: TelemetrySlotCache,
+    dr_complied: TelemetrySlotCache,
+    signals_count: TelemetrySlotCache,
+    signals_rejected: TelemetrySlotCache,
+    dr_freeze_guard: TelemetrySlotCache,
+    preconditioning_unserved: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    clear_signals_dispatched_count: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    effective_compliance_rate: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    demand_response_level: TelemetrySlotCache,
+    #[cfg(feature = "observe")]
+    demand_response_duration_s: TelemetrySlotCache,
 }
 
 impl DrCompliance {
@@ -514,6 +538,7 @@ impl DrCompliance {
             current_dr_level: DRLevel::Normal,
             freeze_risk_threshold_c: DEFAULT_FREEZE_THRESHOLD_C,
             telemetry,
+            telemetry_cache: DrComplianceTelemetryCache::default(),
             last_dispatched: Vec::new(),
             freeze_guard_setpoints: Vec::new(),
             hvac_target_axis: Ok(None),
@@ -910,10 +935,17 @@ impl Actor for DrCompliance {
 
     fn decide(&mut self, env: &EnvironmentState, out: &mut Vec<DispatchRequest>) {
         // Populate telemetry regardless of DR activity.
-        self.telemetry
-            .set("dr_level", dr_level_as_f64(self.current_dr_level));
-        self.telemetry
-            .set("dr_active", if self.is_dr_active() { 1.0 } else { 0.0 });
+        let dr_active = if self.is_dr_active() { 1.0 } else { 0.0 };
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.dr_level,
+            "dr_level",
+            dr_level_as_f64(self.current_dr_level),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.dr_active,
+            "dr_active",
+            dr_active,
+        );
 
         if self.current_dr_level == DRLevel::Normal {
             debug_assert!(
@@ -930,16 +962,39 @@ impl Actor for DrCompliance {
             self.displaced_axes.clear();
             self.warned_unserved = false;
             self.event_compliance = None;
-            self.telemetry.set("dr_complied", 0.0);
-            self.telemetry.set("signals_count", clear_count as f64);
-            self.telemetry.set("signals_rejected", 0.0);
-            self.telemetry.set("dr_freeze_guard", 0.0);
-            self.telemetry.set("preconditioning_unserved", 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.dr_complied,
+                "dr_complied",
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.signals_count,
+                "signals_count",
+                clear_count as f64,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.signals_rejected,
+                "signals_rejected",
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.dr_freeze_guard,
+                "dr_freeze_guard",
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.preconditioning_unserved,
+                "preconditioning_unserved",
+                0.0,
+            );
             #[cfg(feature = "observe")]
             {
                 self.clear_signals_dispatched_count = clear_count as u64;
-                self.telemetry
-                    .set("clear_signals_dispatched_count", clear_count as f64);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_cache.clear_signals_dispatched_count,
+                    "clear_signals_dispatched_count",
+                    clear_count as f64,
+                );
             }
             return;
         }
@@ -958,8 +1013,11 @@ impl Actor for DrCompliance {
             }
         };
 
-        self.telemetry
-            .set("dr_complied", if should_comply { 1.0 } else { 0.0 });
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.dr_complied,
+            "dr_complied",
+            if should_comply { 1.0 } else { 0.0 },
+        );
 
         #[cfg(feature = "observe")]
         {
@@ -967,7 +1025,8 @@ impl Actor for DrCompliance {
             // (AlwaysComply, NeverComply return None). Probabilistic always
             // returns Some(rate), so 0.0 here means "not applicable" — a real
             // 0% rate would come through as Some(0.0), not None.
-            self.telemetry.set(
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.effective_compliance_rate,
                 "effective_compliance_rate",
                 self.model
                     .effective_compliance_rate(self.current_dr_level)
@@ -983,10 +1042,26 @@ impl Actor for DrCompliance {
         );
 
         if !should_comply {
-            self.telemetry.set("signals_count", 0.0);
-            self.telemetry.set("signals_rejected", 0.0);
-            self.telemetry.set("dr_freeze_guard", 0.0);
-            self.telemetry.set("preconditioning_unserved", 0.0);
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.signals_count,
+                "signals_count",
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.signals_rejected,
+                "signals_rejected",
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.dr_freeze_guard,
+                "dr_freeze_guard",
+                0.0,
+            );
+            self.telemetry.set_existing_cached(
+                &mut self.telemetry_cache.preconditioning_unserved,
+                "preconditioning_unserved",
+                0.0,
+            );
             return;
         }
 
@@ -1000,7 +1075,11 @@ impl Actor for DrCompliance {
         // Reset freeze-guard telemetry at the top of the complied path so the
         // field reflects the current step's guard status regardless of
         // configuration (hvac_target present or absent).
-        self.telemetry.set("dr_freeze_guard", 0.0);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.dr_freeze_guard,
+            "dr_freeze_guard",
+            0.0,
+        );
 
         let before = out.len();
         let mut rejected: u64 = 0;
@@ -1032,7 +1111,11 @@ impl Actor for DrCompliance {
                 });
                 self.track_freeze_guard_setpoint(target);
 
-                self.telemetry.set("dr_freeze_guard", 1.0);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_cache.dr_freeze_guard,
+                    "dr_freeze_guard",
+                    1.0,
+                );
 
                 tracing::warn!(
                     actor = %self.name,
@@ -1050,13 +1133,19 @@ impl Actor for DrCompliance {
                 #[cfg(feature = "observe")]
                 {
                     if let DrAction::DemandResponse { level, duration_s } = &hvac_action {
-                        self.telemetry
-                            .set("demand_response_level", dr_level_as_f64(*level));
+                        self.telemetry.set_existing_cached(
+                            &mut self.telemetry_cache.demand_response_level,
+                            "demand_response_level",
+                            dr_level_as_f64(*level),
+                        );
                         // Why: None duration = indefinite DR event; 0.0
                         // sentinel means "no finite timer running." The
                         // constructor rejects duration_s = Some(0.0).
-                        self.telemetry
-                            .set("demand_response_duration_s", duration_s.unwrap_or(0.0));
+                        self.telemetry.set_existing_cached(
+                            &mut self.telemetry_cache.demand_response_duration_s,
+                            "demand_response_duration_s",
+                            duration_s.unwrap_or(0.0),
+                        );
                     }
                 }
                 self.track_dispatched(target, &hvac_action);
@@ -1093,7 +1182,11 @@ impl Actor for DrCompliance {
                     priority: PriorityTier::Grid,
                 });
                 self.track_freeze_guard_setpoint(target);
-                self.telemetry.set("dr_freeze_guard", 1.0);
+                self.telemetry.set_existing_cached(
+                    &mut self.telemetry_cache.dr_freeze_guard,
+                    "dr_freeze_guard",
+                    1.0,
+                );
 
                 tracing::warn!(
                     actor = %self.name,
@@ -1111,24 +1204,40 @@ impl Actor for DrCompliance {
                 #[cfg(feature = "observe")]
                 {
                     if let DrAction::DemandResponse { level, duration_s } = action {
-                        self.telemetry
-                            .set("demand_response_level", dr_level_as_f64(*level));
+                        self.telemetry.set_existing_cached(
+                            &mut self.telemetry_cache.demand_response_level,
+                            "demand_response_level",
+                            dr_level_as_f64(*level),
+                        );
                         // Why: None duration = indefinite DR event; 0.0
                         // sentinel means "no finite timer running." The
                         // constructor rejects duration_s = Some(0.0).
-                        self.telemetry
-                            .set("demand_response_duration_s", duration_s.unwrap_or(0.0));
+                        self.telemetry.set_existing_cached(
+                            &mut self.telemetry_cache.demand_response_duration_s,
+                            "demand_response_duration_s",
+                            duration_s.unwrap_or(0.0),
+                        );
                     }
                 }
                 self.track_dispatched(target, action);
             }
         }
 
-        self.telemetry
-            .set("signals_count", (out.len() - before) as f64);
-        self.telemetry.set("signals_rejected", rejected as f64);
-        self.telemetry
-            .set("preconditioning_unserved", f64::from(unserved));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.signals_count,
+            "signals_count",
+            (out.len() - before) as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.signals_rejected,
+            "signals_rejected",
+            rejected as f64,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_cache.preconditioning_unserved,
+            "preconditioning_unserved",
+            f64::from(unserved),
+        );
         #[cfg(feature = "observe")]
         {
             self.signals_rejected_count = rejected;
