@@ -55,6 +55,10 @@ use crate::units::{temperature_c_to_f, temperature_delta_c_to_f, temperature_f_t
 
 use tracing::warn;
 
+#[cfg(test)]
+#[path = "../../../tests/support/tracing_capture.rs"]
+mod tracing_capture;
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -99,34 +103,40 @@ pub fn water_mains_temperature_c(
     day_of_year: u16,
     hemisphere: Hemisphere,
 ) -> Result<f64, HaresError> {
+    water_mains_temperature_c_with_calibration(
+        t_annual_avg_c,
+        dt_annual_range_c,
+        day_of_year,
+        hemisphere,
+    )
+    .map(|(temperature_c, _in_calibration_range)| temperature_c)
+}
+
+/// [`water_mains_temperature_c`] with the model's calibration-range flag.
+///
+/// The flag is `true` when the raw model output satisfies the ordered
+/// Burch-Christensen calibration-range comparison. A `false` flag identifies
+/// either an above-maximum value or an unordered NaN, and is never cached by
+/// the forcing builder. Above-maximum values emit the model's warning on every
+/// evaluation, so caching them would silence the repeats.
+pub fn water_mains_temperature_c_with_calibration(
+    t_annual_avg_c: f64,
+    dt_annual_range_c: f64,
+    day_of_year: u16,
+    hemisphere: Hemisphere,
+) -> Result<(f64, bool), HaresError> {
     if !(1..=366).contains(&day_of_year) {
         return Err(HaresError::Physics(format!(
             "day_of_year must be in 1..=366, got {day_of_year}"
         )));
     }
 
-    let t_avg_f = temperature_c_to_f(t_annual_avg_c);
-    let dt_annual_range_f = temperature_delta_c_to_f(dt_annual_range_c);
-
-    // Clamp ratio to [0.0, 1.0] to prevent phase inversion for arctic climates
-    // (annual avg < −24 °C) where the unclamped formula goes negative.
-    let ratio = (RATIO_BASE + RATIO_SLOPE * (t_avg_f - T_REF_F)).clamp(0.0, 1.0);
-    let lag = LAG_BASE - LAG_SLOPE * (t_avg_f - T_REF_F);
-
-    // Hemisphere sign: Northern = −1, Southern = +1 (as per OCHRE)
-    let sign: f64 = match hemisphere {
-        Hemisphere::Northern => -1.0,
-        Hemisphere::Southern => 1.0,
-    };
-
-    let day = f64::from(day_of_year);
-    let angle_deg = DEG_PER_DAY * (day - 15.0 - lag) + sign * 90.0;
-    let amplitude = ratio * (dt_annual_range_f / 2.0);
-
-    let t_mains_f = t_avg_f + OFFSET_F + amplitude * libm::sin(angle_deg * DEG_TO_RAD);
+    let t_mains_f =
+        raw_mains_temperature_f(t_annual_avg_c, dt_annual_range_c, day_of_year, hemisphere);
 
     // EnergyPlus WeatherManager.cc:7206-7208: enforce 32 °F minimum.
     // Buried water mains remain above freezing regardless of air temperature.
+    let in_calibration_range = t_mains_f <= MAINS_CALIBRATION_MAX_F;
     if t_mains_f > MAINS_CALIBRATION_MAX_F {
         warn!(
             raw_t_mains_f = t_mains_f,
@@ -157,7 +167,37 @@ pub fn water_mains_temperature_c(
         )));
     }
 
-    Ok(result)
+    Ok((result, in_calibration_range))
+}
+
+/// The Burch-Christensen mains temperature in °F before the EnergyPlus
+/// minimum clamp. The single Fahrenheit-phase computation the public
+/// entry points and the observer share.
+fn raw_mains_temperature_f(
+    t_annual_avg_c: f64,
+    dt_annual_range_c: f64,
+    day_of_year: u16,
+    hemisphere: Hemisphere,
+) -> f64 {
+    let t_avg_f = temperature_c_to_f(t_annual_avg_c);
+    let dt_annual_range_f = temperature_delta_c_to_f(dt_annual_range_c);
+
+    // Clamp ratio to [0.0, 1.0] to prevent phase inversion for arctic climates
+    // (annual avg < −24 °C) where the unclamped formula goes negative.
+    let ratio = (RATIO_BASE + RATIO_SLOPE * (t_avg_f - T_REF_F)).clamp(0.0, 1.0);
+    let lag = LAG_BASE - LAG_SLOPE * (t_avg_f - T_REF_F);
+
+    // Hemisphere sign: Northern = −1, Southern = +1 (as per OCHRE)
+    let sign: f64 = match hemisphere {
+        Hemisphere::Northern => -1.0,
+        Hemisphere::Southern => 1.0,
+    };
+
+    let day = f64::from(day_of_year);
+    let angle_deg = DEG_PER_DAY * (day - 15.0 - lag) + sign * 90.0;
+    let amplitude = ratio * (dt_annual_range_f / 2.0);
+
+    t_avg_f + OFFSET_F + amplitude * libm::sin(angle_deg * DEG_TO_RAD)
 }
 
 /// Compute the raw (pre-clamp) water mains temperature in °F.
@@ -176,22 +216,7 @@ pub fn water_mains_raw_fahrenheit(
     day_of_year: u16,
     hemisphere: Hemisphere,
 ) -> f64 {
-    let t_avg_f = temperature_c_to_f(t_annual_avg_c);
-    let dt_annual_range_f = temperature_delta_c_to_f(dt_annual_range_c);
-
-    let ratio = (RATIO_BASE + RATIO_SLOPE * (t_avg_f - T_REF_F)).clamp(0.0, 1.0);
-    let lag = LAG_BASE - LAG_SLOPE * (t_avg_f - T_REF_F);
-
-    let sign: f64 = match hemisphere {
-        Hemisphere::Northern => -1.0,
-        Hemisphere::Southern => 1.0,
-    };
-
-    let day = f64::from(day_of_year);
-    let angle_deg = DEG_PER_DAY * (day - 15.0 - lag) + sign * 90.0;
-    let amplitude = ratio * (dt_annual_range_f / 2.0);
-
-    t_avg_f + OFFSET_F + amplitude * libm::sin(angle_deg * DEG_TO_RAD)
+    raw_mains_temperature_f(t_annual_avg_c, dt_annual_range_c, day_of_year, hemisphere)
 }
 
 /// Hemisphere selector for [`water_mains_temperature_c`].
@@ -470,6 +495,31 @@ mod tests {
     }
 
     // --- Edge cases ---
+
+    /// A NaN raw model result keeps the established freezing-clamp result
+    /// and warning behaviour: the calibration warning is for raw values
+    /// above 104 F, a comparison that NaN does not satisfy.
+    #[test]
+    fn non_finite_input_keeps_the_clamp_without_a_calibration_warning() {
+        let capture = tracing_capture::WarningCapture::new("outside calibrated range");
+        let result;
+        {
+            let _guard = tracing::subscriber::set_default(capture.clone());
+            result = water_mains_temperature_c(f64::NAN, 25.0, 1, Hemisphere::Northern);
+        }
+        assert_eq!(
+            result
+                .expect("the freezing clamp handles the NaN raw value")
+                .to_bits(),
+            0.0f64.to_bits(),
+            "the established minimum-temperature clamp must be unchanged"
+        );
+        assert_eq!(
+            capture.count(),
+            0,
+            "NaN is not above the calibration maximum and must not emit its warning"
+        );
+    }
 
     #[test]
     fn very_hot_climate_35c_produces_finite_result() {
