@@ -1,9 +1,9 @@
 """Shared optional import of the external ``helics`` wheel.
 
-Every ``hares.helics`` module binds ``helics`` from here so the missing-wheel
-error (message and cause) is defined in exactly one place. The failing import
-is captured as ``_exc``: a private binding keeps it out of the package's
-exported surface (``pyright --verifytypes``).
+Every ``hares.helics`` module that uses the wheel binds ``helics`` from here,
+so the missing-wheel error (message and cause) is defined in exactly one place.
+The failing import is captured as ``_exc``: a private binding keeps it out of
+the package's exported surface (``pyright --verifytypes``).
 """
 
 try:

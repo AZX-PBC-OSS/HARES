@@ -344,8 +344,9 @@ class HELICSOrchestrator:
 
         The contract's admitted set (docs/cosim.md): exactly 0.0 is the
         utility-outage signal and a finite value in [0.5, 1.5] pu is a
-        connected grid voltage. An out-of-contract or unreadable value is
-        warned, never applied, and the caller's refusal flag is set.
+        connected grid voltage. An out-of-contract value is warned, never
+        applied, and sets the caller's refusal flag. An unreadable value is
+        warned and never applied.
         """
         try:
             voltage_pu = float(sub.double)
