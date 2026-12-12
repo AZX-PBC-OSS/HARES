@@ -10,7 +10,6 @@ import enum
 import logging
 import os
 import random
-import shutil
 import tempfile
 import threading
 import urllib.request
@@ -45,24 +44,26 @@ if TYPE_CHECKING:
 
 log: logging.Logger = logging.getLogger(__name__)
 
-_WEATHER_LOCK = threading.Lock()
+_WEATHER_LOCK: threading.RLock = threading.RLock()
 
 
 @dataclasses.dataclass(slots=True)
 class _LockEntry:
     """One path's lock together with the number of callers sharing it."""
 
-    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    lock: threading.RLock = dataclasses.field(default_factory=threading.RLock)
     waiters: int = 0
 
 
 class _KeyedLocks:
     """A bounded table of per-path locks with one entry per active path.
 
-    Callers naming the same resolved path share a lock, so overlapping cache
-    work for one building serialises while distinct buildings run in parallel.
-    An entry is deleted when its last caller releases it, so the table holds
-    only the paths with work in flight and is empty at rest.
+    Callers in the current process naming the same resolved path share a lock,
+    so overlapping cache work for one building serialises across threads while
+    distinct buildings run in parallel; atomic staged publication protects
+    concurrent readers across separate processes. An entry is deleted when its
+    last caller releases it, so the table holds only the paths with work in
+    flight and is empty at rest.
     """
 
     def __init__(self) -> None:
@@ -90,11 +91,8 @@ class _KeyedLocks:
                 self._entries[key] = entry
             entry.waiters += 1
         try:
-            _acquire_lock_interruptibly(entry.lock)
-            try:
+            with _interruptible_lock(entry.lock):
                 yield
-            finally:
-                entry.lock.release()
         finally:
             with self._guard:
                 entry.waiters -= 1
@@ -117,15 +115,36 @@ _FLEET_DOWNLOAD_WORKERS = 16
 _INTERRUPT_CHECK_S = 0.1
 
 
-def _acquire_lock_interruptibly(lock: threading.Lock) -> None:
-    """Acquire *lock* in slices so the main thread can process Ctrl-C.
+@contextlib.contextmanager
+def _interruptible_lock(lock: threading.RLock) -> Generator[None]:
+    """Acquire and hold *lock* in slices so the main thread can process Ctrl-C.
 
     Polars installs a SIGINT handler with ``SA_RESTART``, which would otherwise
     restart an untimed lock wait without giving Python a chance to raise the
     pending ``KeyboardInterrupt``.
+
+    Using a ``threading.RLock`` makes cleanup ownership-safe: if
+    ``KeyboardInterrupt`` arrives after ``lock.acquire()`` succeeds in C but
+    before ``acquired`` is bound in Python, ``lock.release()`` in the
+    ``finally`` block releases only a lock owned by the current thread and
+    raises ``RuntimeError`` (ignored) if the lock is not owned by this thread,
+    never releasing another thread's lock. Neither ``_KeyedLocks.lock_path``
+    nor ``_fetch_weather`` re-enters the same lock on the same thread while
+    holding it.
     """
-    while not lock.acquire(timeout=_INTERRUPT_CHECK_S):
-        pass
+    acquired = False
+    try:
+        while not acquired:
+            acquired = lock.acquire(timeout=_INTERRUPT_CHECK_S)
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        else:
+            try:
+                lock.release()
+            except RuntimeError:
+                pass
 
 
 # Connect, read, write and pool timeout for every download, in seconds: long
@@ -455,25 +474,81 @@ def _next_retry_delay(
 
 # --- ZIP integrity verification -----------------------------------------------
 
+# Required payloads in every ResStock building bundle ZIP.
+_REQUIRED_BUNDLE_FILES: tuple[str, ...] = ("home.xml", "in.schedules.csv")
+
+# Upper bounds on untrusted ResStock building archives. Real bundles hold a
+# handful of files totalling a few megabytes uncompressed; these bounds leave
+# wide headroom while failing closed on zip bombs before extraction.
+_MAX_ZIP_MEMBERS: int = 256
+_MAX_ZIP_UNCOMPRESSED_BYTES: int = 512 * 1024 * 1024
+_ZIP_EXTRACT_CHUNK_BYTES: int = 65536
+
 
 class ZipIntegrityError(ValueError):
-    """ZIP file failed integrity check — ``testzip()`` found a bad member."""
+    """ZIP archive failed integrity, safety-limit, or bundle-completeness checks."""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable: bool = retryable
+
+
+def _validate_zip_limits(zf: zipfile.ZipFile, source_name: str) -> None:
+    """Validate *zf* member count and declared uncompressed size before reading."""
+    infos = zf.infolist()
+    if len(infos) > _MAX_ZIP_MEMBERS:
+        raise ZipIntegrityError(
+            f"ZIP {source_name} has {len(infos)} members, exceeding limit "
+            f"{_MAX_ZIP_MEMBERS}",
+            retryable=False,
+        )
+    total_bytes = 0
+    for info in infos:
+        if info.file_size < 0 or info.file_size > _MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ZipIntegrityError(
+                f"ZIP {source_name} member {info.filename!r} declares "
+                f"{info.file_size} uncompressed bytes, exceeding limit "
+                f"{_MAX_ZIP_UNCOMPRESSED_BYTES}",
+                retryable=False,
+            )
+        total_bytes += info.file_size
+        if total_bytes > _MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise ZipIntegrityError(
+                f"ZIP {source_name} declares {total_bytes} total uncompressed "
+                f"bytes, exceeding limit {_MAX_ZIP_UNCOMPRESSED_BYTES}",
+                retryable=False,
+            )
 
 
 def _verify_zip(zip_path: Path) -> None:
-    """Verify *zip_path* integrity via CRC check.
+    """Verify *zip_path* safety limits and CRC integrity.
 
-    Raises ``ZipIntegrityError`` if any member has a bad CRC or the file is not
-    a valid ZIP.  ``testzip()`` returns the name of the first bad member, or
-    ``None`` when all members pass.
+    Raises ``ZipIntegrityError`` if the archive exceeds member-count or
+    uncompressed-size limits, if any member has a bad CRC, or if the file is
+    not a valid ZIP. Limits are checked on ``infolist()`` before reading and
+    enforced again on actual decompressed bytes so spoofed headers cannot bypass
+    the bound.
     """
     try:
         with zipfile.ZipFile(zip_path) as zf:
-            bad = zf.testzip()
-            if bad is not None:
-                raise ZipIntegrityError(
-                    f"Corrupted ZIP {zip_path.name}: bad member {bad!r}"
-                )
+            _validate_zip_limits(zf, zip_path.name)
+            total_read = 0
+            for info in zf.infolist():
+                try:
+                    with zf.open(info) as src:
+                        while chunk := src.read(_ZIP_EXTRACT_CHUNK_BYTES):
+                            total_read += len(chunk)
+                            if total_read > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                                raise ZipIntegrityError(
+                                    f"ZIP {zip_path.name} exceeded uncompressed byte "
+                                    f"limit ({_MAX_ZIP_UNCOMPRESSED_BYTES} bytes) "
+                                    f"while verifying {info.filename!r}",
+                                    retryable=False,
+                                )
+                except zipfile.BadZipFile as exc:
+                    raise ZipIntegrityError(
+                        f"Corrupted ZIP {zip_path.name}: bad member {info.filename!r}"
+                    ) from exc
     except zipfile.BadZipFile as exc:
         raise ZipIntegrityError(f"Not a valid ZIP file {zip_path.name}") from exc
 
@@ -483,7 +558,8 @@ def _download_and_extract_zip(url: str, dest_dir: Path) -> None:
 
     Retries the full download-and-verify cycle when the ZIP is corrupted (the
     CRC check is separate from the network-level retries inside
-    ``_download_file``, which handle transient connection failures).
+    ``_download_file``, which handle transient connection failures). Non-transient
+    archive rejections (limit violations or incomplete bundles) fail fast.
     """
     for attempt in range(_MAX_DOWNLOAD_ATTEMPTS):
         with tempfile.TemporaryDirectory() as tmp:
@@ -492,7 +568,7 @@ def _download_and_extract_zip(url: str, dest_dir: Path) -> None:
             try:
                 _verify_zip(zip_dest)
             except ZipIntegrityError as exc:
-                if attempt < _MAX_DOWNLOAD_ATTEMPTS - 1:
+                if exc.retryable and attempt < _MAX_DOWNLOAD_ATTEMPTS - 1:
                     delay = _backoff_delay(attempt)
                     log.warning(
                         "ZIP integrity check failed attempt %d/%d for %s, "
@@ -669,55 +745,98 @@ def _extract_zip_members(zf: zipfile.ZipFile, dest: Path) -> None:
 
     Flattening both matches the ResStock bundle layout (``home.xml`` and
     ``in.schedules.csv`` at the archive root) and neutralises zip-slip: a member
-    named ``../../etc/passwd`` collapses to ``passwd`` inside *dest*.
+    named ``../../etc/passwd`` collapses to ``passwd`` inside *dest*. Enforces
+    both declared and streamed uncompressed-byte limits so spoofed ZIP headers
+    cannot exhaust disk space.
     """
+    source_name = Path(zf.filename).name if zf.filename else "<zip>"
+    _validate_zip_limits(zf, source_name)
     dest.mkdir(parents=True, exist_ok=True)
-    for member in zf.namelist():
+    total_written = 0
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        raw_leaf = info.filename.rsplit("/", 1)[-1]
         # Sanitize member paths to prevent zip-slip (path traversal).
-        safe_name = Path(member).name
-        if not safe_name:
+        safe_name = Path(info.filename).name
+        if raw_leaf in ("", ".", "..") or not safe_name or safe_name in (".", ".."):
             continue
         target = dest / safe_name
-        with zf.open(member) as src, target.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
+        with zf.open(info) as src, target.open("wb") as dst:
+            while chunk := src.read(_ZIP_EXTRACT_CHUNK_BYTES):
+                total_written += len(chunk)
+                if total_written > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ZipIntegrityError(
+                        f"ZIP {source_name} exceeded uncompressed byte limit "
+                        f"({_MAX_ZIP_UNCOMPRESSED_BYTES} bytes) while extracting "
+                        f"{info.filename!r}",
+                        retryable=False,
+                    )
+                dst.write(chunk)
 
 
 def _extract_zip_atomically(zip_path: Path, dest_dir: Path) -> None:
     """Extract *zip_path* into *dest_dir* without exposing a cache-valid partial bundle.
 
-    Members are extracted and hashed in a staging directory on the same
-    filesystem as *dest_dir*, then each staged file is renamed into place.
-    Sidecars are published before their payloads, so an interruption can leave
-    at worst a payload whose sidecar is missing (a cache miss) or whose hash no
-    longer matches (detected corruption), never a payload that looks valid
-    because its sidecar was never written. The staging directory is removed on
-    both the success and error paths.
+    Members are extracted, verified for required bundle files, and hashed in a
+    staging directory on the same filesystem as *dest_dir*, then each staged
+    file is renamed into place. Sidecars are published before their payloads,
+    so an interruption during publication leaves either an absent payload or a
+    payload whose checksum does not match its sidecar (a cache miss detected on
+    the next read), never a payload that passes validation because its sidecar
+    was not yet written. The staging directory is removed on both the success
+    and error paths.
     """
+    existed = dest_dir.exists()
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".tmp-extract-") as tmp:
-        stage_dir = Path(tmp)
-        _extract_zip(zip_path, stage_dir)
-        payloads = [
-            stage_dir / name
-            for name in ("home.xml", "in.schedules.csv")
-            if (stage_dir / name).exists()
-        ]
-        for payload in payloads:
-            _write_sha256_sidecar(payload)
-        sidecar_names = {_sha256_path(payload).name for payload in payloads}
-        payload_names = {payload.name for payload in payloads}
-        staged_files = sorted(stage_dir.iterdir(), key=lambda path: path.name)
-        sidecars = [path for path in staged_files if path.name in sidecar_names]
-        remaining = [path for path in staged_files if path.name not in sidecar_names]
-        # A failed rename must not leave both cache-key payloads looking
-        # complete while another archive member is still missing.
-        publish_order = (
-            sidecars
-            + [path for path in remaining if path.name not in payload_names]
-            + [path for path in remaining if path.name in payload_names]
-        )
-        for staged in publish_order:
-            staged.replace(dest_dir / staged.name)
+    try:
+        with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".tmp-extract-") as tmp:
+            stage_dir = Path(tmp)
+            _extract_zip(zip_path, stage_dir)
+            payloads: list[Path] = []
+            missing: list[str] = []
+            empty: list[str] = []
+            for name in _REQUIRED_BUNDLE_FILES:
+                candidate = stage_dir / name
+                if not candidate.is_file():
+                    missing.append(name)
+                elif candidate.stat().st_size <= 0:
+                    empty.append(name)
+                else:
+                    payloads.append(candidate)
+            if missing or empty:
+                problems: list[str] = []
+                if missing:
+                    problems.append(f"missing {', '.join(missing)}")
+                if empty:
+                    problems.append(f"empty {', '.join(empty)}")
+                raise ZipIntegrityError(
+                    f"Incomplete ResStock bundle {zip_path.name}: {'; '.join(problems)}",
+                    retryable=False,
+                )
+            for payload in payloads:
+                _write_sha256_sidecar(payload)
+            sidecar_names = {_sha256_path(payload).name for payload in payloads}
+            payload_names = {payload.name for payload in payloads}
+            staged_files = sorted(stage_dir.iterdir(), key=lambda path: path.name)
+            sidecars = [path for path in staged_files if path.name in sidecar_names]
+            remaining = [
+                path for path in staged_files if path.name not in sidecar_names
+            ]
+            # A failed rename must not leave both cache-key payloads looking
+            # complete while another archive member is still missing.
+            publish_order = (
+                sidecars
+                + [path for path in remaining if path.name not in payload_names]
+                + [path for path in remaining if path.name in payload_names]
+            )
+            for staged in publish_order:
+                staged.replace(dest_dir / staged.name)
+    except BaseException:
+        if not existed:
+            with contextlib.suppress(OSError):
+                dest_dir.rmdir()
+        raise
 
 
 def _parse_weather_station(hpxml_path: Path) -> tuple[str, str] | None:
@@ -1001,13 +1120,10 @@ def _fetch_weather(
     # Buildings of a fleet are fetched concurrently and share weather caches
     # (one EPW archive, one CSV per county); one fetch at a time keeps two
     # buildings from writing the same cache file.
-    _acquire_lock_interruptibly(_WEATHER_LOCK)
-    try:
+    with _interruptible_lock(_WEATHER_LOCK):
         return _fetch_weather_for_station(
             cfg, hpxml_path, cache_dir, version, station, weather_format
         )
-    finally:
-        _WEATHER_LOCK.release()
 
 
 def _fetch_weather_for_station(

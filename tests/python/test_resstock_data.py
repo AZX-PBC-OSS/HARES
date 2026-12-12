@@ -1130,14 +1130,75 @@ def _untyped(fn: Callable[..., object]) -> Callable[..., object]:
     return fn
 
 
-def _interrupt_main_thread_when(event: threading.Event) -> threading.Timer:
-    """Return a timer that interrupts the main thread once *event* is set."""
+def _is_lock_free_for_other_thread(lock: threading.RLock) -> bool:
+    """Return True if another thread can immediately acquire *lock*."""
+    acquired: list[bool] = []
 
-    def interrupt() -> None:
-        if event.wait(timeout=1.0):
+    def try_acquire() -> None:
+        got = lock.acquire(blocking=False)
+        if got:
+            lock.release()
+        acquired.append(got)
+
+    thread = threading.Thread(target=try_acquire)
+    thread.start()
+    thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    return acquired[0]
+
+
+class _ObservingRLock:
+    """RLock wrapper that signals once a contended timed acquire slice completes."""
+
+    def __init__(
+        self,
+        inner: threading.RLock,
+        *,
+        on_wait_slice: threading.Event,
+    ) -> None:
+        self._inner = inner
+        self._on_wait_slice = on_wait_slice
+        self.acquire_calls = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.acquire_calls += 1
+        acquired = self._inner.acquire(blocking=blocking, timeout=timeout)
+        if not acquired:
+            self._on_wait_slice.set()
+        return acquired
+
+    def release(self) -> None:
+        self._inner.release()
+
+
+class _InterruptAfterAcquireRLock:
+    """RLock wrapper whose acquire() takes the lock and raises KeyboardInterrupt."""
+
+    def __init__(self, inner: threading.RLock) -> None:
+        self._inner = inner
+        self.acquire_calls = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.acquire_calls += 1
+        assert self._inner.acquire(blocking=blocking, timeout=timeout)
+        raise KeyboardInterrupt
+
+    def release(self) -> None:
+        self._inner.release()
+
+
+def _start_sigint_on_event(
+    trigger: threading.Event, stop: threading.Event
+) -> threading.Thread:
+    """Start a thread that sends SIGINT to the main thread once *trigger* is set."""
+
+    def send_sigint() -> None:
+        if trigger.wait(timeout=5.0) and not stop.is_set():
             signal.raise_signal(signal.SIGINT)
 
-    return threading.Timer(0.05, interrupt)
+    thread = threading.Thread(target=send_sigint)
+    thread.start()
+    return thread
 
 
 # ---------------------------------------------------------------------------
@@ -1476,37 +1537,33 @@ class TestWeatherLock:
 
         hpxml = tmp_path / "home.xml"
         hpxml.write_text(_minimal_hpxml("G0800130"))
+        real_weather_lock = resstock._WEATHER_LOCK
         lock_entered = threading.Event()
         release_lock = threading.Event()
-        weather_fetch_started = threading.Event()
+        wait_slice_observed = threading.Event()
+        stop_signaller = threading.Event()
         errors: list[BaseException] = []
 
         def hold_weather_lock() -> None:
             try:
-                with resstock._WEATHER_LOCK:
+                with real_weather_lock:
                     lock_entered.set()
-                    if not release_lock.wait(timeout=2.0):
+                    if not release_lock.wait(timeout=5.0):
                         raise AssertionError(
                             "the weather lock holder was not released after the interrupt"
                         )
             except BaseException as exc:
                 errors.append(exc)
 
-        real_parse_station = resstock._parse_weather_station
-
-        def note_weather_fetch(path: Path):
-            weather_fetch_started.set()
-            return real_parse_station(path)
-
+        spy_lock = _ObservingRLock(
+            real_weather_lock, on_wait_slice=wait_slice_observed
+        )
         holder = threading.Thread(target=hold_weather_lock)
         holder.start()
         assert lock_entered.wait(timeout=5.0)
-        interrupt = _interrupt_main_thread_when(weather_fetch_started)
+        signaller = _start_sigint_on_event(wait_slice_observed, stop_signaller)
         try:
-            with mock.patch.object(
-                resstock, "_parse_weather_station", note_weather_fetch
-            ):
-                interrupt.start()
+            with mock.patch.object(resstock, "_WEATHER_LOCK", spy_lock):
                 with pytest.raises(KeyboardInterrupt):
                     resstock._fetch_weather(
                         resstock._version_config("2024.2"),
@@ -1514,13 +1571,44 @@ class TestWeatherLock:
                         tmp_path,
                         "2024.2",
                     )
+            # Interrupting a waiter must never release the holder's lock.
+            assert not _is_lock_free_for_other_thread(real_weather_lock)
         finally:
+            stop_signaller.set()
+            wait_slice_observed.set()
             release_lock.set()
-            interrupt.cancel()
+            signaller.join(timeout=5.0)
             holder.join(timeout=5.0)
 
+        assert spy_lock.acquire_calls >= 1
         assert not holder.is_alive()
+        assert not signaller.is_alive()
         assert not errors
+        assert _is_lock_free_for_other_thread(real_weather_lock)
+
+    def test_interrupt_after_weather_lock_acquire_releases_weather_lock(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        hpxml = tmp_path / "home.xml"
+        hpxml.write_text(_minimal_hpxml("G0800130"))
+        inner_lock = threading.RLock()
+        fault_lock = _InterruptAfterAcquireRLock(inner_lock)
+
+        with (
+            mock.patch.object(resstock, "_WEATHER_LOCK", fault_lock),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            resstock._fetch_weather(
+                resstock._version_config("2024.2"),
+                hpxml,
+                tmp_path,
+                "2024.2",
+            )
+
+        assert fault_lock.acquire_calls == 1
+        assert _is_lock_free_for_other_thread(inner_lock)
 
     def test_weather_cache_work_runs_under_the_fleet_weather_lock(self, tmp_path: Path):
         """Concurrent buildings share weather caches, so their cache work is serialised."""
@@ -1531,13 +1619,18 @@ class TestWeatherLock:
         held: list[bool] = []
 
         def record_lock(*args, **kwargs):
-            held.append(resstock._WEATHER_LOCK.locked())
+            held.append(not _is_lock_free_for_other_thread(resstock._WEATHER_LOCK))
             return tmp_path / "w.epw"
 
-        with mock.patch.object(resstock, "_fetch_weather_for_station", side_effect=record_lock):
-            resstock._fetch_weather(resstock._version_config("2024.2"), hpxml, tmp_path, "2024.2")
+        with mock.patch.object(
+            resstock, "_fetch_weather_for_station", side_effect=record_lock
+        ):
+            resstock._fetch_weather(
+                resstock._version_config("2024.2"), hpxml, tmp_path, "2024.2"
+            )
 
         assert held == [True]
+        assert _is_lock_free_for_other_thread(resstock._WEATHER_LOCK)
 
 
 # ---------------------------------------------------------------------------
@@ -1622,6 +1715,114 @@ class TestZipIntegrity:
 
         assert (dest_dir / "home.xml").exists()
         assert call_count[0] == 2
+
+    def test_zip_exceeding_member_count_limit_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for idx in range(resstock._MAX_ZIP_MEMBERS + 1):
+                zf.writestr(f"member_{idx}.txt", "x")
+        zip_bytes = buf.getvalue()
+        dest_dir = tmp_path / "extracted"
+        download_calls = 0
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal download_calls
+            download_calls += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zip_bytes)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            pytest.raises(resstock.ZipIntegrityError, match="members"),
+        ):
+            resstock._download_and_extract_zip(
+                "https://example.com/too-many.zip", dest_dir
+            )
+
+        assert download_calls == 1
+        assert not dest_dir.exists()
+
+    def test_zip_exceeding_uncompressed_size_limit_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        zip_bytes = _make_zip(schedule_content="0,1.0\n" * 400)
+        dest_dir = tmp_path / "extracted"
+        download_calls = 0
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal download_calls
+            download_calls += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zip_bytes)
+
+        with (
+            mock.patch.object(resstock, "_MAX_ZIP_UNCOMPRESSED_BYTES", 512),
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            pytest.raises(resstock.ZipIntegrityError, match="uncompressed"),
+        ):
+            resstock._download_and_extract_zip(
+                "https://example.com/too-large.zip", dest_dir
+            )
+
+        assert download_calls == 1
+        assert not dest_dir.exists()
+
+    def test_extract_zip_enforces_streamed_byte_limit_even_if_header_validation_bypassed(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        zip_path = tmp_path / "streamed.zip"
+        zip_path.write_bytes(_make_zip(schedule_content="0,1.0\n" * 400))
+        dest_dir = tmp_path / "extracted"
+
+        with (
+            mock.patch.object(resstock, "_MAX_ZIP_UNCOMPRESSED_BYTES", 512),
+            mock.patch.object(resstock, "_validate_zip_limits"),
+            pytest.raises(resstock.ZipIntegrityError, match="uncompressed"),
+        ):
+            resstock._extract_zip_atomically(zip_path, dest_dir)
+
+        assert not dest_dir.exists()
+
+    def test_extract_zip_skips_dot_and_parent_member_names(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(".", "ignored")
+            zf.writestr("..", "ignored")
+            zf.writestr("sub/..", "ignored")
+            zf.writestr("sub/.", "ignored")
+            zf.writestr("home.xml", _minimal_hpxml("G0800130"))
+            zf.writestr("in.schedules.csv", "hour,value\n0,1.0\n")
+        dest_dir = tmp_path / "extracted"
+
+        with mock.patch.object(
+            resstock,
+            "_download_file",
+            side_effect=_fake_download(buf.getvalue(), tmp_path),
+        ):
+            resstock._download_and_extract_zip(
+                "https://example.com/dot-members.zip", dest_dir
+            )
+
+        assert (dest_dir / "home.xml").is_file()
+        assert (dest_dir / "in.schedules.csv").is_file()
+        assert sorted(p.name for p in dest_dir.iterdir()) == [
+            "home.xml",
+            "home.xml.sha256",
+            "in.schedules.csv",
+            "in.schedules.csv.sha256",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -2039,6 +2240,121 @@ class TestBuildingCacheIntegrity:
 
         assert validate_cache_integrity(result.hpxml_path) is True
         assert validate_cache_integrity(result.schedule_path) is True
+
+    def test_incomplete_zip_missing_schedule_fails_closed_into_empty_cache_dir(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("home.xml", _minimal_hpxml("G0800130"))
+        incomplete_zip = buf.getvalue()
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+        download_calls = 0
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal download_calls
+            download_calls += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(incomplete_zip)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            pytest.raises(resstock.ZipIntegrityError, match=r"in\.schedules\.csv"),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        bldg_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+        assert download_calls == 1
+        assert not bldg_dir.exists()
+
+    def test_incomplete_zip_does_not_leave_mixed_stale_and_fresh_bundle(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+        from hares.data._checksum import sha256_path, write_sha256_sidecar
+
+        bldg_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+        bldg_dir.mkdir(parents=True)
+        stale_schedule = bldg_dir / "in.schedules.csv"
+        stale_schedule.write_text("stale-schedule\n")
+        write_sha256_sidecar(stale_schedule)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("home.xml", _minimal_hpxml("G0800130"))
+        incomplete_zip = buf.getvalue()
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+        download_calls = 0
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal download_calls
+            download_calls += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(incomplete_zip)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            pytest.raises(resstock.ZipIntegrityError, match=r"in\.schedules\.csv"),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        assert download_calls == 1
+        assert not (bldg_dir / "home.xml").exists()
+        assert not sha256_path(bldg_dir / "home.xml").exists()
+        assert stale_schedule.read_text() == "stale-schedule\n"
+        assert list(bldg_dir.glob(".tmp-extract-*")) == []
+
+    def test_zip_with_empty_required_payload_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("home.xml", _minimal_hpxml("G0800130"))
+            zf.writestr("in.schedules.csv", "")
+        empty_schedule_zip = buf.getvalue()
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+        download_calls = 0
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal download_calls
+            download_calls += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(empty_schedule_zip)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            pytest.raises(resstock.ZipIntegrityError, match=r"empty.*in\.schedules\.csv"),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        bldg_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+        assert download_calls == 1
+        assert not bldg_dir.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -2838,7 +3154,8 @@ class TestBuildingCacheConcurrency:
 
         download_entered = threading.Event()
         release_download = threading.Event()
-        second_lock_attempted = threading.Event()
+        wait_slice_observed = threading.Event()
+        stop_signaller = threading.Event()
         errors: list[BaseException] = []
         weather = tmp_path / "weather.epw"
         weather.write_text("EPW data")
@@ -2848,8 +3165,10 @@ class TestBuildingCacheConcurrency:
             dest.write_bytes(_make_zip())
             if not download_entered.is_set():
                 download_entered.set()
-                if not release_download.wait(timeout=2.0):
-                    raise AssertionError("the lock holder was not released after the interrupt")
+                if not release_download.wait(timeout=5.0):
+                    raise AssertionError(
+                        "the lock holder was not released after the interrupt"
+                    )
 
         def hold_building_lock() -> None:
             try:
@@ -2863,38 +3182,92 @@ class TestBuildingCacheConcurrency:
             except BaseException as exc:
                 errors.append(exc)
 
-        real_lock_path = resstock._BUILDING_LOCKS.lock_path
-
-        def note_second_lock(path: Path):
-            second_lock_attempted.set()
-            return real_lock_path(path)
-
+        bldg_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
         with mock.patch.object(resstock, "_download_file", side_effect=download):
             holder = threading.Thread(target=hold_building_lock)
             holder.start()
             assert download_entered.wait(timeout=5.0)
-            interrupt = _interrupt_main_thread_when(second_lock_attempted)
+            entry = resstock._BUILDING_LOCKS._entries[bldg_dir.resolve()]
+            real_entry_lock = entry.lock
+            spy_lock = _ObservingRLock(
+                real_entry_lock, on_wait_slice=wait_slice_observed
+            )
+            entry.lock = spy_lock  # pyright: ignore[reportAttributeAccessIssue]  # thin test spy wrapping the real RLock
+            signaller = _start_sigint_on_event(wait_slice_observed, stop_signaller)
             try:
-                with mock.patch.object(
-                    resstock._BUILDING_LOCKS, "lock_path", note_second_lock
-                ):
-                    interrupt.start()
-                    with pytest.raises(KeyboardInterrupt):
-                        resstock.fetch_resstock_building(
-                            1,
-                            version="2024.2",
-                            cache_dir=tmp_path,
-                            weather_override=weather,
-                            sample_weight=1.0,
-                        )
+                with pytest.raises(KeyboardInterrupt):
+                    resstock.fetch_resstock_building(
+                        1,
+                        version="2024.2",
+                        cache_dir=tmp_path,
+                        weather_override=weather,
+                        sample_weight=1.0,
+                    )
+                # Interrupting a waiter must never release the holder's lock.
+                assert not _is_lock_free_for_other_thread(real_entry_lock)
             finally:
+                entry.lock = real_entry_lock
+                stop_signaller.set()
+                wait_slice_observed.set()
                 release_download.set()
-                interrupt.cancel()
+                signaller.join(timeout=5.0)
                 holder.join(timeout=5.0)
 
+        assert spy_lock.acquire_calls >= 1
         assert not holder.is_alive()
+        assert not signaller.is_alive()
         assert not errors
+        assert _is_lock_free_for_other_thread(real_entry_lock)
         assert resstock._BUILDING_LOCKS.active_count == 0
+
+    def test_interrupt_after_building_lock_acquire_releases_lock_and_clears_entry(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        inner_lock = threading.RLock()
+        fault_lock = _InterruptAfterAcquireRLock(inner_lock)
+        real_lock_entry = resstock._LockEntry
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+
+        def make_entry():
+            return real_lock_entry(lock=fault_lock)  # pyright: ignore[reportArgumentType]  # thin fault wrapper around real RLock
+
+        with (
+            mock.patch.object(resstock, "_LockEntry", make_entry),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        assert fault_lock.acquire_calls == 1
+        assert _is_lock_free_for_other_thread(inner_lock)
+        assert resstock._BUILDING_LOCKS.active_count == 0
+
+        # A retained keyed entry (shared with another waiter) must also remain
+        # unlocked after one caller is interrupted right after acquiring it.
+        locks = resstock._KeyedLocks()
+        target_path = tmp_path / "2024.2" / "upgrade=0" / "bldg0000002"
+        key = target_path.resolve()
+        retained_inner = threading.RLock()
+        retained_fault = _InterruptAfterAcquireRLock(retained_inner)
+        retained_entry = real_lock_entry(lock=retained_fault, waiters=1)  # pyright: ignore[reportArgumentType]  # thin fault wrapper around real RLock
+        locks._entries[key] = retained_entry
+
+        with pytest.raises(KeyboardInterrupt):
+            with locks.lock_path(target_path):
+                pass
+
+        assert retained_fault.acquire_calls == 1
+        assert key in locks._entries
+        assert retained_entry.waiters == 1
+        assert _is_lock_free_for_other_thread(retained_inner)
 
     @pytest.mark.parametrize(
         "scenarios",
@@ -3154,14 +3527,17 @@ class TestBuildingCacheConcurrency:
         zip_bytes = _make_zip()
         dest_dir = tmp_path / "extracted"
         original_replace = Path.replace
+        published_names: list[str] = []
 
         def recording_replace(self: Path, target: str | Path) -> Path:
             target_path = Path(target)
-            if target_path.suffix in (".xml", ".csv"):
-                sidecar = target_path.parent / f"{target_path.name}.sha256"
-                assert sidecar.exists(), (
-                    f"payload {target_path.name} published before its sidecar"
-                )
+            if target_path.parent == dest_dir:
+                published_names.append(target_path.name)
+                if target_path.suffix in (".xml", ".csv"):
+                    sidecar = target_path.parent / f"{target_path.name}.sha256"
+                    assert sidecar.exists(), (
+                        f"payload {target_path.name} published before its sidecar"
+                    )
             return original_replace(self, target_path)
 
         with (
@@ -3173,6 +3549,15 @@ class TestBuildingCacheConcurrency:
         ):
             _download_and_extract_zip("https://example.com/b.zip", dest_dir)
 
+        expected_sidecars = {"home.xml.sha256", "in.schedules.csv.sha256"}
+        expected_payloads = {"home.xml", "in.schedules.csv"}
+        assert expected_sidecars.issubset(published_names)
+        assert expected_payloads.issubset(published_names)
+        for payload_name in expected_payloads:
+            sidecar_name = f"{payload_name}.sha256"
+            assert published_names.index(sidecar_name) < published_names.index(
+                payload_name
+            )
         assert not any(
             path.name.startswith(".tmp-extract-") for path in dest_dir.iterdir()
         )
