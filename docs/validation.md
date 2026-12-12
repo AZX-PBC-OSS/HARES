@@ -534,8 +534,8 @@ cargo test -p hares-equipment water_heater_parity
 cargo test -p hares-envelope solver_energy_conservation
 
 # Envelope oracle (vs OCHRE)
-cargo test freefloat_oracle
-cargo test conditioned_oracle
+cargo test -p hares-core -F observe --test freefloat_oracle
+cargo test -p hares-core -F observe --test conditioned_oracle
 
 # Whole-building parity (requires maturin develop)
 uv run pytest tests/python/test_ochre_parity.py

@@ -1881,7 +1881,7 @@ impl CoolingCore {
         }
 
         // Telemetry reports delivered (post-DSE) values for the conditioned zone.
-        let dse = self.hvac.config.duct_dse.clamp(0.0, 1.0);
+        let dse = self.hvac.effective_duct_dse();
         let fan_heat_w = fan_w;
         // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
         // sensible_cooling_w + latent_cooling_w are pre-DSE (gross) values from compute_performance.

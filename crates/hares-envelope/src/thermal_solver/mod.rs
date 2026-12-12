@@ -2226,8 +2226,11 @@ impl ThermalSolver {
             .unwrap_or(0.0);
         // Jacket losses (water heater skin loss, boiler shell loss) are
         // deposited into the host equipment zone's accumulator, which may be
-        // a non-indoor zone (e.g. garage, basement). Sum across all zone
-        // accumulators to match the duct_loss_w pattern below.
+        // a non-indoor zone (e.g. garage, basement). Preserve both the
+        // all-zone diagnostic and the indoor-only zone-balance term.
+        let indoor_jacket_loss_w = indoor_acc
+            .map(|a| a.sensible_for_category(ThermalCategory::JacketLoss))
+            .unwrap_or(0.0);
         let jacket_loss_w: f64 = ports
             .thermal
             .iter()
@@ -2314,6 +2317,7 @@ impl ThermalSolver {
             hvac_cooling_w,
             internal_gain_w: internal_gain_cat_w,
             jacket_loss_w,
+            indoor_jacket_loss_w,
             duct_loss_w,
             hvac_dehumidification_w,
             infiltration_by_zone,
@@ -9012,6 +9016,10 @@ mod tests {
             garage_jacket,
             expected_total,
         );
+        assert_eq!(
+            gains.indoor_jacket_loss_w, indoor_jacket,
+            "the indoor balance must not include the garage jacket loss"
+        );
 
         // When only the indoor zone has jacket loss, it should still equal the zone contribution.
         let ports_indoor_only = PortSlots {
@@ -9041,6 +9049,7 @@ mod tests {
             gains.jacket_loss_w,
             indoor_jacket,
         );
+        assert_eq!(gains.indoor_jacket_loss_w, indoor_jacket);
 
         // When only the unconditioned zone has jacket loss, it should still be captured.
         let ports_garage_only = PortSlots {
@@ -9069,6 +9078,10 @@ mod tests {
             "jacket_loss_w ({}) should capture garage-only jacket loss ({})",
             gains.jacket_loss_w,
             garage_jacket,
+        );
+        assert_eq!(
+            gains.indoor_jacket_loss_w, 0.0,
+            "garage-only jacket loss must not enter the indoor balance"
         );
     }
 

@@ -44,8 +44,8 @@ use super::dispatcher::{describe_target, target_lost};
 use super::recording::{RecordingLayer, actor_telemetry_views, build_envelope_columns};
 use super::{
     ActorPricing, ActorSeedState, Dwelling, Result, actor_equipment, build_actors_from_seeds,
-    build_hvac_thermal_consistency, compute_equipment_dispatch_targets,
-    compute_equipment_execution_order, validate_equipment_stage, validate_equipment_zones,
+    compute_equipment_dispatch_targets, compute_equipment_execution_order,
+    validate_equipment_stage, validate_equipment_zones,
 };
 /// Whether `name` is an allowed `latest_env.equipment_telemetry` key for the
 /// live roster: either a live equipment's name or the synthetic
@@ -118,10 +118,6 @@ pub(super) struct RosterCaches {
     /// `equipment_core` presence check and the per-step snapshot's
     /// positional id lookup both read it.
     pub(super) equipment_ids: Vec<EquipmentId>,
-    /// For each thermal port accumulator (in `ports.thermal` order), the
-    /// indices of the HVAC heating or cooling equipment assigned to that
-    /// zone, for the per-zone thermal consistency check.
-    pub(super) hvac_thermal_consistency: Vec<Vec<usize>>,
     /// Zone temperatures for the step result, reused every step.
     pub(super) zone_temp_scratch: Vec<(ZoneId, f64)>,
     /// The frozen output row plan: the reused row `record_step` fills, its
@@ -162,7 +158,6 @@ impl Default for RosterCaches {
         Self {
             equipment_execution_order: Vec::new(),
             equipment_ids: Vec::new(),
-            hvac_thermal_consistency: Vec::new(),
             zone_temp_scratch: Vec::new(),
             row_plan: RowPlan::default(),
             union_schema: Schema::empty(),
@@ -237,7 +232,6 @@ struct RosterPlan {
     /// The current core output of each equipment the environment snapshot
     /// has no entry for yet (equipment joining the dwelling).
     joining_core_outputs: Vec<(EquipmentId, CoreOutput)>,
-    hvac_thermal_consistency: Vec<Vec<usize>>,
     zones: ZoneColumnCaches,
     output: OutputCachesPlan,
     /// The catalogue built from the prospective roster's declarations.
@@ -1529,9 +1523,6 @@ impl Dwelling {
         } else {
             None
         };
-        let ports = pre_step.as_ref().map_or(&self.ports, |p| &p.ports);
-        let hvac_thermal_consistency = build_hvac_thermal_consistency(ports, equipment);
-
         // An actor whose telemetry is not built from its declarations, or
         // whose telemetry holds a key the declarations omit, is rejected at
         // registration: no per-step check is needed.
@@ -1616,7 +1607,6 @@ impl Dwelling {
             equipment_execution_order: compute_equipment_execution_order(equipment),
             equipment_ids: equipment.iter().map(|eq| eq.descriptor().id).collect(),
             joining_core_outputs,
-            hvac_thermal_consistency,
             zones,
             output,
             catalogue,
@@ -1962,7 +1952,6 @@ impl Dwelling {
             self.fluid_solver
                 .install_loop_types(pre_step.fluid_loop_types);
         }
-        self.roster.hvac_thermal_consistency = plan.hvac_thermal_consistency;
         self.roster.zone_temp_scratch = plan
             .zones
             .sorted_zone_ids

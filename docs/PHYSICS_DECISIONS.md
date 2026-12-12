@@ -2933,7 +2933,7 @@ Alternatives rejected: crediting only the full-open position (leaves the
 minimum-position flow's cooling unnetted and flips the cooling
 category's sign on the latch's zero-duty steps); routing the OA load
 through the envelope's ventilation coupling (double-counts it against
-the unit's own port and trips the per-zone thermal consistency check;
+the unit's own port and trips the HVAC thermal consistency check;
 the damper is the unit's surface, not a parallel ventilation path); the
 mixed-air coil state (the coil entering the mixed temperature) for the
 same double-counting reason and because the OA's flow would then need

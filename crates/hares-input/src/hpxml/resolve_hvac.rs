@@ -1347,7 +1347,11 @@ fn derive_eir_from_final_stage(
 /// losses correctly. Uses explicit HPXML airflow when present, otherwise a
 /// nominal airflow based on equipment type conventions.
 ///
-/// Returns `DuctConfig { dse_heat: None, dse_cool: None }` when no duct zone
+/// The resolved unconditioned duct zone id (`duct_params.zone_id`) is carried
+/// onto the returned config so the equipment deposits its duct losses into the
+/// modeled duct zone rather than discarding them.
+///
+/// Returns `DuctConfig::default()` (no DSE, no duct zone) when no duct zone
 /// type was recorded (i.e., ducts are in conditioned space or absent).
 fn compute_duct_config(
     duct_params: &DuctDseParams,
@@ -1511,11 +1515,13 @@ fn compute_duct_config(
     if is_heating {
         Ok(DuctConfig {
             dse_heat: Some(dse),
+            duct_zone_id: duct_params.zone_id,
             ..DuctConfig::default()
         })
     } else {
         Ok(DuctConfig {
             dse_cool: Some(dse),
+            duct_zone_id: duct_params.zone_id,
             ..DuctConfig::default()
         })
     }
@@ -8916,6 +8922,193 @@ mod tests {
         assert!(
             (0.0..1.0).contains(&basement_dse),
             "basement DSE {basement_dse} must be in (0,1) — class-default leakage must not be zero"
+        );
+    }
+
+    /// A `DuctDseParams` with a resolved unconditioned duct zone and an
+    /// ASHRAE 152 zone type, the shape `compute_duct_dse_params` produces for
+    /// ducts outside conditioned space.
+    fn ducted_dse_params(zone_id: u16) -> DuctDseParams {
+        DuctDseParams {
+            zone_id: Some(zone_id),
+            zone_type: Some("attic_unvented".to_string()),
+            house_volume_m3: 400.0,
+            supply_leakage_frac: 0.08,
+            supply_leakage_cfm25: 0.0,
+            supply_area_m2: 20.0,
+            supply_r_m2_k_w: 0.5,
+            return_leakage_frac: 0.05,
+            return_leakage_cfm25: 0.0,
+            return_area_m2: 12.0,
+            return_r_m2_k_w: 0.5,
+            latitude_deg: 40.0,
+            longitude_deg: -105.0,
+        }
+    }
+
+    /// `compute_duct_config` carries the resolved duct zone onto both the
+    /// heating and cooling arms, so a ducted system deposits its losses into
+    /// the modeled unconditioned duct zone instead of discarding them.
+    #[test]
+    fn compute_duct_config_propagates_duct_zone_id_on_both_arms() {
+        let params = ducted_dse_params(2);
+
+        let heating = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+            .expect("heating duct config resolves");
+        assert_eq!(
+            heating.duct_zone_id,
+            Some(2),
+            "the heating arm must carry the resolved duct zone"
+        );
+        assert!(
+            heating.dse_heat.is_some(),
+            "the heating arm computes a heating DSE"
+        );
+
+        let cooling = compute_duct_config(&params, 12_000.0, false, 1, false, None)
+            .expect("cooling duct config resolves");
+        assert_eq!(
+            cooling.duct_zone_id,
+            Some(2),
+            "the cooling arm must carry the resolved duct zone"
+        );
+        assert!(
+            cooling.dse_cool.is_some(),
+            "the cooling arm computes a cooling DSE"
+        );
+    }
+
+    /// Absent ducts, conditioned-space ducts (skipped by the resolver, so they
+    /// resolve to the default parameters), and a non-positive capacity all
+    /// return `DuctConfig::default()`: no DSE and no duct zone. Nothing
+    /// deposits duct losses into a zone that was never modeled.
+    #[test]
+    fn compute_duct_config_returns_default_without_a_duct_zone() {
+        let mut conditioned = conditioned_zone();
+        conditioned.duct_systems = vec![DuctSystem {
+            id: String::new(),
+            leakage_fraction: Some(0.0),
+            leakage_cfm25: None,
+            insulation_r_value_m2_k_w: Some(0.5),
+            surface_area_m2: Some(10.0),
+            location: DuctLocation::InsideConditionedSpace,
+            duct_type: DuctType::Supply,
+        }];
+        let conditioned_params = compute_duct_dse_params(&empty_building(vec![conditioned]), None)
+            .expect("conditioned-space ducts resolve to the default parameters");
+        assert!(
+            conditioned_params.zone_id.is_none() && conditioned_params.zone_type.is_none(),
+            "ducts inside conditioned space must resolve to the default parameters"
+        );
+
+        for (label, params, capacity_w) in [
+            ("absent ducts", DuctDseParams::default(), 12_000.0),
+            ("conditioned-space ducts", conditioned_params, 12_000.0),
+            ("zero capacity", ducted_dse_params(2), 0.0),
+            ("negative capacity", ducted_dse_params(2), -12_000.0),
+        ] {
+            for is_heating in [true, false] {
+                let config = compute_duct_config(&params, capacity_w, is_heating, 1, false, None)
+                    .unwrap_or_else(|err| panic!("{label} must resolve: {err}"));
+                assert_eq!(
+                    config,
+                    DuctConfig::default(),
+                    "{label} (heating={is_heating}) must return the default duct config"
+                );
+            }
+        }
+    }
+
+    /// Every ducted builder carries the resolved duct zone onto its typed
+    /// config, so the equipment routes duct losses into the modeled
+    /// unconditioned duct zone on the real HPXML path.
+    #[test]
+    fn ducted_builders_carry_the_resolved_duct_zone_id() {
+        let duct_params = ducted_dse_params(2);
+
+        let gas = try_build_gas_furnace_config(
+            "Gas Furnace",
+            &minimal_furnace_params(0.96, 10_000.0),
+            &duct_params,
+        )
+        .expect("gas furnace builds");
+        let gas: GasFurnaceConfig = gas.typed().expect("typed gas furnace");
+        assert_eq!(gas.ducts.duct_zone_id, Some(2), "gas furnace duct zone");
+
+        let electric_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(10_000.0)),
+            ("efficiency_cop".to_string(), json!(1.0)),
+        ]);
+        let electric =
+            try_build_electric_furnace_config("Electric Furnace", &electric_params, &duct_params)
+                .expect("electric furnace builds");
+        let electric: ElectricFurnaceConfig = electric.typed().expect("typed electric furnace");
+        assert_eq!(
+            electric.ducts.duct_zone_id,
+            Some(2),
+            "electric furnace duct zone"
+        );
+
+        let ac = try_build_central_ac_config(
+            "Air Conditioner",
+            &minimal_central_ac_params(16.0, 12_000.0),
+            &duct_params,
+        )
+        .expect("central AC builds");
+        let ac: CentralAirConditionerConfig = ac.typed().expect("typed central AC");
+        assert_eq!(ac.duct.duct_zone_id, Some(2), "central AC duct zone");
+
+        let heater_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(12_000.0)),
+            ("cooling_capacity_w".to_string(), json!(12_000.0)),
+            ("efficiency_hspf".to_string(), json!(8.5)),
+        ]);
+        let heater =
+            try_build_heat_pump_heater_config("ASHP Heater", &heater_params, &duct_params, false)
+                .expect("ASHP heater builds");
+        let heater: HeatPumpHeaterConfig = heater.typed().expect("typed ASHP heater");
+        assert_eq!(
+            heater.common.duct.duct_zone_id,
+            Some(2),
+            "ASHP heater duct zone"
+        );
+
+        let cooler_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(12_000.0)),
+            ("cooling_capacity_w".to_string(), json!(12_000.0)),
+            ("efficiency_seer".to_string(), json!(14.0)),
+        ]);
+        let cooler =
+            try_build_heat_pump_cooler_config("ASHP Cooler", &cooler_params, &duct_params, false)
+                .expect("ASHP cooler builds");
+        let cooler: HeatPumpCoolerConfig = cooler.typed().expect("typed ASHP cooler");
+        assert_eq!(
+            cooler.common.duct.duct_zone_id,
+            Some(2),
+            "ASHP cooler duct zone"
+        );
+    }
+
+    /// The post-autosize typed-config rebuild re-runs the builder with the
+    /// same resolved `DuctDseParams`, so the duct zone survives the capacity
+    /// substitution rather than reverting to `None`.
+    #[test]
+    fn autosize_rebuild_preserves_the_resolved_duct_zone_id() {
+        let duct_params = ducted_dse_params(2);
+        let mut params = minimal_furnace_params(0.96, 10_000.0);
+        params.insert("zone_id".to_string(), json!(1u16));
+
+        let rebuilt = rebuild_hvac_typed_config("Gas Furnace", &params, &duct_params)
+            .expect("the autosize rebuild succeeds");
+        let cfg: GasFurnaceConfig = rebuilt.typed().expect("typed gas furnace");
+        assert_eq!(
+            cfg.ducts.duct_zone_id,
+            Some(2),
+            "the autosize rebuild must preserve the resolved duct zone"
+        );
+        assert!(
+            cfg.ducts.dse_heat.is_some(),
+            "the autosize rebuild recomputes the heating DSE"
         );
     }
 

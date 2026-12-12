@@ -959,6 +959,7 @@ impl StepPipeline {
                     pre_electrical,
                     &d.ports.electrical,
                 )?;
+                d.verify_equipment_thermal_consistency(idx)?;
             }
             d.record_equipment_step_success(idx);
             let stage = d.equipment[idx].descriptor().stage;
@@ -2585,10 +2586,8 @@ impl StepPipeline {
         // ORDERING: ports.zero() must come AFTER check_step_invariants() (called above)
         // because the electrical balance check reads d.ports.electrical.load_power_w
         // and generation_power_w to compute the ZIP-adjusted port net.
-        // Physics checks raised from run_timestep in every build profile: the
-        // per-equipment electric sum against the solver total, and the
-        // per-zone HVAC port totals against the equipment thermal_output_w
-        // sums (over the wiring pre-resolved at assembly). Both sides see
+        // Physics check raised from run_timestep in every build profile: the
+        // per-equipment electric sum against the solver total. Both sides see
         // only what each equipment delivered this step.
         {
             let total = d.electrical_solver.net_active_w();
@@ -2604,7 +2603,6 @@ impl StepPipeline {
             let zip_scale = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
             let sum_equip_zip = sum_equip + d.ports.electrical.load_power_w * (zip_scale - 1.0);
             DwellingTelemetry::verify_consistency(d.clock.current_step(), sum_equip_zip, total)?;
-            d.verify_per_zone_thermal_consistency(d.clock.current_step())?;
         }
         d.ports.zero();
         let _ = d.clock.next();

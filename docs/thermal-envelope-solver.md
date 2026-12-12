@@ -469,8 +469,9 @@ Populated by tracking u-vector sums before/after each application phase:
 | `hvac_heating_w`       | HvacHeating category from thermal accumulator |
 | `hvac_cooling_w`       | HvacCooling category from thermal accumulator |
 | `internal_gain_w`      | InternalGain category from thermal accumulator: convective, radiant and short-wave |
-| `jacket_loss_w`        | JacketLoss category from thermal accumulator  |
-| `duct_loss_w`          | DuctLoss category from thermal accumulator    |
+| `jacket_loss_w`        | JacketLoss category summed across all zone accumulators |
+| `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator |
+| `duct_loss_w`          | DuctLoss category summed across all zone accumulators |
 | `infiltration_by_zone` | Per-zone infiltration from return map         |
 | `interior_lwr_by_zone` | Per-zone interior LWR from accumulation       |
 

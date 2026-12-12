@@ -11,31 +11,40 @@ use tracing::warn;
 use super::hvac_core::HvacEquipment;
 
 impl HvacEquipment {
+    /// Effective duct distribution system efficiency (DSE) in `[0.0, 1.0]`.
+    ///
+    /// When `duct_zone_id` equals the served zone, duct losses stay inside the
+    /// conditioned space and loop back to the served zone, so effective DSE is
+    /// `1.0`. Otherwise returns `duct_dse.clamp(0.0, 1.0)`.
+    #[must_use]
+    pub fn effective_duct_dse(&self) -> f64 {
+        match (self.config.zone_id, self.config.duct_zone_id) {
+            (Some(served), Some(duct)) if served == duct => 1.0,
+            _ => self.config.duct_dse.clamp(0.0, 1.0),
+        }
+    }
+
     /// Compute `zone_heat_fractions` from `duct_dse` and `duct_zone_id`.
     ///
     /// Fractions are absolute multipliers on gross capacity:
-    ///   - conditioned zone: `duct_dse * (1 - basement_frac)`
-    ///   - basement zone (if any): `duct_dse * basement_frac`
-    ///   - duct zone (if any and different from conditioned): `1.0 - duct_dse`
+    ///   - conditioned zone: `effective_dse * (1 - basement_frac)`
+    ///   - basement zone (if any): `effective_dse * basement_frac`
+    ///   - duct zone (if any and different from conditioned): `1.0 - effective_dse`
     ///
     /// OCHRE HVAC.py lines 188-197.
     pub fn update_zone_heat_fractions(&mut self) -> crate::Result<()> {
         let served_zone = self.config.served_zone()?;
         // When ducts are located within the conditioned space, losses loop back to
-        // the same zone -- effectively DSE = 1.0. Route full gross capacity there.
-        let effective_dse = if self.config.duct_zone_id.is_some_and(|dz| dz == served_zone) {
-            if self.config.duct_dse < 1.0 {
-                warn!(
-                    duct_dse = self.config.duct_dse,
-                    zone_id = %served_zone,
-                    "duct_zone == conditioned_zone with DSE < 1.0; \
-                     treating as DSE=1.0 (losses stay in conditioned space)"
-                );
-            }
-            1.0
-        } else {
-            self.config.duct_dse.clamp(0.0, 1.0)
-        };
+        // the same zone (effectively DSE = 1.0). Route full gross capacity there.
+        if self.config.duct_zone_id == Some(served_zone) && self.config.duct_dse < 1.0 {
+            warn!(
+                duct_dse = self.config.duct_dse,
+                zone_id = %served_zone,
+                "duct_zone == conditioned_zone with DSE < 1.0; \
+                 treating as DSE=1.0 (losses stay in conditioned space)"
+            );
+        }
+        let effective_dse = self.effective_duct_dse();
         let basement_frac = self.config.basement_heat_frac.clamp(0.0, 1.0);
 
         let conditioned_frac = effective_dse * (1.0 - basement_frac);
@@ -102,18 +111,8 @@ impl HvacEquipment {
 
         let fractions: &[(ZoneId, f64)] = &self.config.zone_heat_fractions;
 
-        for &(zone, fraction) in fractions {
+        let mut accumulate = |zone, fraction, effective_category| -> crate::Result<()> {
             if fraction > 0.0 {
-                // Contributions to the duct zone (and NOT the conditioned zone)
-                // are tagged DuctLoss so the thermal solver can distinguish
-                // delivered capacity from duct losses in its diagnostics.
-                let effective_category = if self.config.duct_zone_id.is_some_and(|dz| dz == zone)
-                    && Some(zone) != self.config.zone_id
-                {
-                    ThermalCategory::DuctLoss
-                } else {
-                    category
-                };
                 ports.accumulate(&PortContribution::Thermal {
                     zone,
                     sensible_gain_w: sensible_gain_w * fraction,
@@ -122,13 +121,31 @@ impl HvacEquipment {
                     category: effective_category,
                 })?;
             }
+            Ok(())
+        };
+        for &(zone, fraction) in fractions {
+            // A duct zone distinct from the served zone carries DuctLoss. When
+            // it is also the basement zone, its merged fraction includes
+            // post-DSE delivery, which must retain the caller's category.
+            if self.config.duct_zone_id.is_some_and(|dz| dz == zone)
+                && Some(zone) != self.config.zone_id
+            {
+                let duct_fraction = 1.0 - self.effective_duct_dse();
+                let delivered_fraction = fraction - duct_fraction;
+                if delivered_fraction > 0.0 {
+                    accumulate(zone, delivered_fraction, category)?;
+                }
+                accumulate(zone, duct_fraction, ThermalCategory::DuctLoss)?;
+            } else {
+                accumulate(zone, fraction, category)?;
+            }
         }
         Ok(())
     }
 
-    /// Apply duct distribution system efficiency (DSE) to a capacity value.
+    /// Apply effective duct distribution system efficiency (DSE) to a capacity value.
     pub fn apply_duct_dse(&self, capacity_w: f64) -> f64 {
-        capacity_w * self.config.duct_dse.clamp(0.0, 1.0)
+        capacity_w * self.effective_duct_dse()
     }
 
     /// Rebuild thermal port declarations to include all zones referenced by
@@ -291,6 +308,32 @@ mod tests {
             (frac - 1.0).abs() < 1e-9,
             "conditioned fraction must be 1.0 when ducts are within the conditioned space, got {frac}"
         );
+    }
+
+    /// `effective_duct_dse` and `apply_duct_dse` return unity when ducts sit in
+    /// the served zone and otherwise return `duct_dse.clamp(0.0, 1.0)`.
+    #[test]
+    fn effective_duct_dse_returns_one_for_same_zone_and_clamps_otherwise() {
+        let mut hvac = make_hvac();
+        hvac.config.duct_dse = 0.80;
+
+        hvac.config.duct_zone_id = None;
+        assert!((hvac.effective_duct_dse() - 0.80).abs() < 1e-12);
+        assert!((hvac.apply_duct_dse(10_000.0) - 8_000.0).abs() < 1e-9);
+
+        hvac.config.duct_zone_id = Some(ZoneId(3));
+        assert!((hvac.effective_duct_dse() - 0.80).abs() < 1e-12);
+        assert!((hvac.apply_duct_dse(10_000.0) - 8_000.0).abs() < 1e-9);
+
+        hvac.config.duct_zone_id = Some(ZoneId(1));
+        assert!((hvac.effective_duct_dse() - 1.0).abs() < 1e-12);
+        assert!((hvac.apply_duct_dse(10_000.0) - 10_000.0).abs() < 1e-9);
+
+        hvac.config.duct_zone_id = None;
+        hvac.config.duct_dse = 1.25;
+        assert!((hvac.effective_duct_dse() - 1.0).abs() < 1e-12);
+        hvac.config.duct_dse = -0.10;
+        assert!(hvac.effective_duct_dse().abs() < 1e-12);
     }
 
     /// write_zone_thermal_contributions with a positive sensible gain (heating).
@@ -490,10 +533,8 @@ mod tests {
         );
     }
 
-    /// When basement_zone == duct_zone (both ZoneId(2)), the merged entry receives
-    /// the correct total watts. The entire merged contribution is tagged DuctLoss
-    /// because the zone matches duct_zone_id and is != conditioned zone. This is
-    /// accepted behavior: the watts are physically correct regardless of category.
+    /// When basement_zone == duct_zone, the merged entry receives the correct
+    /// total watts without confusing delivered basement heat with duct loss.
     #[test]
     fn basement_equals_duct_zone_write_zone_contributions() {
         use hares_types::{PortSlots, ThermalAccumulator, ThermalCategory};
@@ -506,7 +547,7 @@ mod tests {
         hvac.update_zone_heat_fractions().unwrap();
 
         // conditioned: 0.8 * 0.8 = 0.64
-        // merged zone 2: basement(0.8*0.2=0.16) + duct(0.2) = 0.36
+        // merged zone 2: basement delivery (0.8*0.2=0.16) + duct loss (0.2).
         let mut ports = PortSlots {
             thermal: vec![
                 ThermalAccumulator::new(ZoneId(1)),
@@ -532,14 +573,19 @@ mod tests {
             cond.sensible_for_category(ThermalCategory::HvacHeating)
         );
 
-        // Merged zone 2: 10000 * 0.36 = 3600 W tagged DuctLoss (because zone ==
-        // duct_zone_id and zone != conditioned_zone; the basement portion is also
-        // tagged DuctLoss since we only have one merged fraction entry).
+        // Only the 2000 W duct-loss share is DuctLoss. The 1600 W post-DSE
+        // basement delivery remains HvacHeating even though both shares occupy
+        // one merged zone-fraction entry.
         let merged = ports.thermal.iter().find(|a| a.zone == ZoneId(2)).unwrap();
         assert!(
-            (merged.sensible_for_category(ThermalCategory::DuctLoss) - 3_600.0).abs() < 1e-9,
-            "merged zone 2 must receive 3600 W as DuctLoss, got {}",
+            (merged.sensible_for_category(ThermalCategory::DuctLoss) - 2_000.0).abs() < 1e-9,
+            "merged zone 2 must receive 2000 W as DuctLoss, got {}",
             merged.sensible_for_category(ThermalCategory::DuctLoss)
+        );
+        assert!(
+            (merged.sensible_for_category(ThermalCategory::HvacHeating) - 1_600.0).abs() < 1e-9,
+            "merged zone 2 must retain 1600 W as HvacHeating, got {}",
+            merged.sensible_for_category(ThermalCategory::HvacHeating)
         );
 
         // Total watts are physically correct: 6400 + 3600 = 10000

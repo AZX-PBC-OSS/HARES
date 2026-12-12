@@ -49,6 +49,7 @@ sha2 = { workspace = true }
 uom.workspace = true
 
 [dev-dependencies]
+csv = "1"
 parquet = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 criterion = { workspace = true }

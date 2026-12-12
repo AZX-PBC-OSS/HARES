@@ -1,8 +1,9 @@
 //! The per-step equipment enforcement bench: what the enforcement block
 //! costs per step. Per equipment per step the pipeline captures the
 //! pre-step rollback ports and, on the step's success, runs the
-//! core-output contract check and the port/core electrical consistency
-//! check; the block is unconditional in every build profile (the checks
+//! core-output contract check, the port/core electrical consistency check,
+//! and the per-equipment thermal consistency check; the block is
+//! unconditional in every build profile (the checks
 //! compile and run in release too, warm-up included). The bench steps the
 //! two shared fixtures with the block on (the default, the untouched
 //! path) and off (`set_step_validation_enabled`, the measurement

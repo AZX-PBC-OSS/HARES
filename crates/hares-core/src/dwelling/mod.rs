@@ -579,36 +579,6 @@ fn compute_equipment_dispatch_targets(equipment: &[&dyn Equipment]) -> Vec<Dispa
         .collect()
 }
 
-/// Pre-resolve the per-zone thermal consistency wiring: for each thermal
-/// port accumulator (in `ports.thermal` order) collect the equipment indices
-/// whose descriptor assigns that zone and whose end use is HVAC heating or
-/// cooling. Only `HvacHeating` and `HvacCooling` categories are compared by
-/// the check; non-HVAC equipment is excluded even when it reports a zone.
-/// Called at assembly and wherever the equipment list changes; the per-step
-/// check is a lookup plus a sum over these lists.
-fn build_hvac_thermal_consistency(
-    ports: &PortSlots,
-    equipment: &[&dyn Equipment],
-) -> Vec<Vec<usize>> {
-    ports
-        .thermal
-        .iter()
-        .map(|acc| {
-            equipment
-                .iter()
-                .enumerate()
-                .filter(|(_, eq)| {
-                    let desc = eq.descriptor();
-                    desc.zone == Some(acc.zone)
-                        && (desc.end_use == EndUse::HVAC_HEATING
-                            || desc.end_use == EndUse::HVAC_COOLING)
-                })
-                .map(|(idx, _)| idx)
-                .collect()
-        })
-        .collect()
-}
-
 /// What actors read about each equipment when they check a roster change
 /// and when their bindings resolve.
 fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquipment<'a>> {
@@ -1428,17 +1398,18 @@ pub struct Dwelling {
     pub clock: SimClock,
     pub environment: EnvironmentManager,
     pub ports: PortSlots,
-    /// Pre-allocated snapshot buffer for equipment port rollback.
-    /// On each equipment step the current `ports` state is copied into this
-    /// buffer (reusing existing Vec capacities) via [`PortSlots::copy_into`].
-    /// If the step fails, `ports` and `rollback_ports` are swapped (O(1),
-    /// no allocation) to restore the pre-step state.  Initialised from the
-    /// same port declarations as `ports` so capacities always match.
+    /// Pre-allocated snapshot buffer for equipment port rollback and the
+    /// per-equipment thermal consistency delta. On each equipment step the
+    /// current `ports` state is copied into this buffer (reusing existing Vec
+    /// capacities) via [`PortSlots::copy_into`]. If the step fails, `ports` and
+    /// `rollback_ports` are swapped (O(1), no allocation) to restore the
+    /// pre-step state. Initialised from the same port declarations as `ports`
+    /// so capacities always match.
     rollback_ports: PortSlots,
     /// The per-equipment enforcement block's switch: when true, each
     /// equipment's step captures the pre-step rollback ports and the step's
-    /// success branch runs the core-output contract check and the
-    /// port/core electrical consistency check. Construction enables the
+    /// success branch runs the core-output contract, port/core electrical,
+    /// and HVAC thermal consistency checks. Construction enables the
     /// block; the only caller that clears it is the validation bench's
     /// comparison arm, through [`Dwelling::set_step_validation_enabled`].
     /// Nothing in the crate reads the flag for any other purpose and no
@@ -5162,60 +5133,55 @@ impl Dwelling {
         out
     }
 
-    /// Per-zone thermal consistency check: compares HVAC heating and cooling
-    /// port-accumulated totals (sensible + radiant + latent) against the sum
-    /// of equipment `thermal_output_w` for HVAC equipment assigned to each zone.
-    ///
-    /// Only `HvacHeating` and `HvacCooling` categories are compared. All
-    /// other thermal categories (`InternalGain`, `JacketLoss`, `DuctLoss`,
-    /// `HvacDehumidification`) are intentionally excluded: occupant gains,
-    /// appliance waste heat, and non-HVAC equipment deposits do not
-    /// correspond to any equipment's `thermal_output_w` and would produce
-    /// false-positive mismatches on every timestep in realistic residential
-    /// simulations.
-    ///
-    /// Only equipment with `end_use == HVAC_HEATING` or `end_use ==
-    /// HVAC_COOLING` is included in the equipment-side sum.  Water heaters,
-    /// scheduled loads, EV chargers, batteries, PV, and other non-HVAC
-    /// equipment are excluded even when they have a zone assigned and set
-    /// `thermal_output_w`, because they do not deposit via `HvacHeating` or
-    /// `HvacCooling` ports.
-    ///
-    /// Runs in every build profile, over the zone and HVAC-equipment index
-    /// lists resolved at assembly ([`Self::hvac_thermal_consistency`]): a
-    /// mismatch is a physics violation (a typed error), not a flag.
-    fn verify_per_zone_thermal_consistency(&self, step: u64) -> Result<()> {
-        for (i, acc) in self.ports.thermal.iter().enumerate() {
-            let port_total: f64 = [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
-                .into_iter()
-                .map(|cat| {
-                    acc.sensible_for_category(cat)
-                        + acc.radiant_for_category(cat)
-                        + acc.latent_for_category(cat)
-                })
-                .sum();
-            let equip_total: f64 = self
-                .roster
-                .hvac_thermal_consistency
-                .get(i)
-                .map(|indices| {
-                    indices
-                        .iter()
-                        .filter_map(|&ei| self.delivered_output(ei))
-                        .map(|co| co.flows.thermal_output_w.unwrap_or(0.0))
-                        .sum()
-                })
-                .unwrap_or(0.0);
-            let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
-            let diff = (port_total - equip_total).abs();
-            if diff > tolerance {
-                return Err(HaresError::InvalidState(format!(
-                    "per-zone thermal consistency at step {step}: zone {:?} HVAC \
-                     port total {port_total:.6} W does not match the equipment \
-                     thermal_output_w sum {equip_total:.6} W (diff {diff:.6} W)",
-                    acc.zone
-                )));
-            }
+    /// Verify one successful HVAC equipment step against its own port delta.
+    /// `rollback_ports` holds the pre-equipment snapshot captured by the
+    /// validation block, so summing the delta over every zone supports valid
+    /// served/basement delivery without letting separate units' meter errors
+    /// cancel. Only `HvacHeating` and `HvacCooling` participate; duct loss,
+    /// jacket loss, dehumidification, and internal gains have separate
+    /// accounting contracts.
+    fn verify_equipment_thermal_consistency(&self, idx: usize) -> Result<()> {
+        let descriptor = self.equipment[idx].descriptor();
+        if descriptor.end_use != EndUse::HVAC_HEATING && descriptor.end_use != EndUse::HVAC_COOLING
+        {
+            return Ok(());
+        }
+        debug_assert_eq!(self.ports.thermal.len(), self.rollback_ports.thermal.len());
+        let port_total: f64 = self
+            .ports
+            .thermal
+            .iter()
+            .zip(&self.rollback_ports.thermal)
+            .map(|(after, before)| {
+                [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
+                    .into_iter()
+                    .map(|cat| {
+                        let after = after.sensible_for_category(cat)
+                            + after.radiant_for_category(cat)
+                            + after.latent_for_category(cat);
+                        let before = before.sensible_for_category(cat)
+                            + before.radiant_for_category(cat)
+                            + before.latent_for_category(cat);
+                        after - before
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        let equip_total = self.equipment[idx]
+            .core_output()
+            .flows
+            .thermal_output_w
+            .unwrap_or(0.0);
+        let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
+        let diff = (port_total - equip_total).abs();
+        if diff > tolerance {
+            return Err(HaresError::InvalidState(format!(
+                "HVAC thermal consistency at step {} for '{}': HVAC port total {port_total:.6} W \
+                 does not match equipment thermal_output_w {equip_total:.6} W \
+                 (diff {diff:.6} W)",
+                self.clock.current_step(),
+                descriptor.name,
+            )));
         }
         Ok(())
     }
@@ -5241,9 +5207,10 @@ impl Dwelling {
 
     /// The per-equipment enforcement block's switch, the validation bench's
     /// measurement instrument: `false` skips, for this dwelling's steps,
-    /// the pre-step rollback capture and the two per-equipment validations
-    /// (`validate_equipment_contract` and
-    /// `validate_port_core_electrical_consistency`), the block the bench's
+    /// the pre-step rollback capture and the per-equipment validations
+    /// (`validate_equipment_contract`,
+    /// `validate_port_core_electrical_consistency`, and HVAC thermal
+    /// consistency), the block the bench's
     /// comparison arm prices. The off state also forfeits the capture a
     /// failed equipment step's rollback restores from, so it is the bench's
     /// own measurement act, never a supported run mode: construction
@@ -7555,15 +7522,19 @@ destination = "memory"
             "the observed dispatch captures allocated {} times over 4 \
              observed steps: the retained signals Vec and merge target \
              allocate nothing, and the same-tier conflict scan's own \
-             transients (this fixture's steady step records one real \
-             same-tier conflict, the two ASHP-heater requests) run on \
-             the dispatcher's persistent scratch and the rented inner \
-             signals buffer",
+             transients (this fixture's steady step records two real \
+             same-tier conflicts: ASHP Heater's three Schedule-tier \
+             requests and ASHP Cooler's two) run on the dispatcher's \
+             persistent scratch and the rented inner signals buffer",
             delta,
         );
 
         // The captured content is unchanged: every pass's signals in
         // dispatch order over the pre-pass's conflict list.
+        // Steady-step dispatch for cz6b_pv_battery_ev: 2 cycling HVAC units
+        // (ASHP Heater, ASHP Cooler) × 2 thermal-port zones (Indoor + vented-attic
+        // duct zone) NonHvacZoneInput signals, plus IdealCapacity (ASHP Heater),
+        // SelfConsumption (Battery), and SOCTarget (Electric Vehicle) = 7 signals.
         let snapshots = dwelling.drain_observations();
         let last = snapshots
             .last()
@@ -7573,7 +7544,25 @@ destination = "memory"
             .post_dispatch
             .as_ref()
             .expect("the dispatch capture");
-        assert_eq!(post.signals.len(), 5, "the step's five dispatched signals");
+        assert_eq!(
+            post.signals.len(),
+            7,
+            "the step's seven dispatched signals (4 NonHvacZoneInput across \
+             2 thermal-port zones × 2 cycling HVAC units + IdealCapacity + \
+             SelfConsumption + SOCTarget)"
+        );
+        assert!(
+            post.signals.iter().all(|s| s.delivered),
+            "every captured steady-step signal must be delivered"
+        );
+        assert_eq!(
+            post.signals
+                .iter()
+                .filter(|s| matches!(s.signal, ControlSignal::NonHvacZoneInput { .. }))
+                .count(),
+            4,
+            "two cycling HVAC units × two thermal-port zones (Indoor + attic duct zone)"
+        );
         assert!(
             post.same_tier_conflicts.is_empty(),
             "the merged capture keeps the pre-pass's conflict list (empty here), \
@@ -7860,8 +7849,6 @@ destination = "memory"
         // field's doc carries the proof).
         dwelling.roster.equipment_execution_order = compute_equipment_execution_order(&equipment);
         dwelling.roster.equipment_ids = equipment.iter().map(|eq| eq.descriptor().id).collect();
-        dwelling.roster.hvac_thermal_consistency =
-            build_hvac_thermal_consistency(&dwelling.ports, &equipment);
         // The invariant-read caches follow the swapped roster exactly as the
         // roster-change plan rebuilds them, so a water-heating or EV
         // replacement is still scanned by `check_step_invariants`.
@@ -8630,16 +8617,17 @@ destination = "memory"
     }
 
     #[cfg(test)]
-    struct ThermalUnderReportingEquipment {
+    struct ThermalPortEquipment {
         descriptor: EquipmentDescriptor,
         telemetry: Telemetry,
         core_output: CoreOutput,
         deposited_thermal_w: f64,
+        additional_deliveries: Vec<(ZoneId, f64)>,
         ports: Vec<PortDeclaration>,
     }
 
     #[cfg(test)]
-    impl ThermalUnderReportingEquipment {
+    impl ThermalPortEquipment {
         fn new(name: &str, deposited_thermal_w: f64, reported_thermal_w: f64) -> Self {
             let mut co = CoreOutput::default();
             co.flows.thermal_output_w = Some(reported_thermal_w);
@@ -8649,7 +8637,7 @@ destination = "memory"
                     id: EquipmentId(100),
                     name: name.to_string(),
                     end_use: EndUse::HVAC_HEATING,
-                    equipment_type: Cow::Borrowed("ThermalUnderReportingEquipment"),
+                    equipment_type: Cow::Borrowed("ThermalPortEquipment"),
                     zone: Some(ZoneId(1)),
                     fuel: FuelType::Electric,
                     stage: ExecutionStage::Thermal,
@@ -8664,16 +8652,23 @@ destination = "memory"
                 telemetry: Telemetry::with_capacity(1),
                 core_output: co,
                 deposited_thermal_w,
+                additional_deliveries: Vec::new(),
                 ports: vec![
                     PortDeclaration::electrical(),
                     PortDeclaration::thermal(ZoneId(1)),
                 ],
             }
         }
+
+        fn with_zone_delivery(mut self, zone: ZoneId, delivered_w: f64) -> Self {
+            self.additional_deliveries.push((zone, delivered_w));
+            self.ports.push(PortDeclaration::thermal(zone));
+            self
+        }
     }
 
     #[cfg(test)]
-    impl Equipment for ThermalUnderReportingEquipment {
+    impl Equipment for ThermalPortEquipment {
         fn descriptor(&self) -> &EquipmentDescriptor {
             &self.descriptor
         }
@@ -8726,6 +8721,15 @@ destination = "memory"
                 latent_gain_w: 0.0,
                 category: ThermalCategory::HvacHeating,
             })?;
+            for &(zone, delivered_w) in &self.additional_deliveries {
+                ports.accumulate(&PortContribution::Thermal {
+                    zone,
+                    sensible_gain_w: delivered_w,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: 0.0,
+                    category: ThermalCategory::HvacHeating,
+                })?;
+            }
             Ok(())
         }
 
@@ -9367,7 +9371,7 @@ destination = "memory"
         let mut dwelling = Dwelling::from_toml_config_with_reports(&base_path, Some(Vec::new()))
             .expect("build dwelling");
 
-        let mut eq = ThermalUnderReportingEquipment::new("ThermalUnderReporter", 1000.0, 50.0);
+        let mut eq = ThermalPortEquipment::new("ThermalUnderReporter", 1000.0, 50.0);
         eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
             .expect("init thermal under-reporting equipment");
 
@@ -9377,7 +9381,81 @@ destination = "memory"
             .run_timestep(false)
             .expect_err("thermal consistency must fail the step when equipment reports 50 W while depositing 1000 W into the HvacHeating port");
         assert!(
-            err.to_string().contains("per-zone thermal consistency"),
+            err.to_string().contains("HVAC thermal consistency"),
+            "got: {err}"
+        );
+    }
+
+    /// Post-DSE output split between the served and basement zones is still
+    /// one HVAC unit's delivery. The consistency check must account for both
+    /// destinations instead of expecting all output in the served zone.
+    #[test]
+    fn thermal_consistency_accepts_hvac_delivery_split_across_zones() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("BasementFurnace", 6_400.0, 8_000.0)
+            .with_zone_delivery(ZoneId(2), 1_600.0);
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init multi-zone HVAC equipment");
+        dwelling
+            .clear_equipment()
+            .expect("clear the fixture roster");
+        dwelling
+            .add_equipment(Box::new(eq))
+            .expect("register multi-zone HVAC equipment");
+
+        dwelling
+            .run_timestep(false)
+            .expect("6400 W conditioned + 1600 W basement delivery matches 8000 W post-DSE output");
+    }
+
+    #[test]
+    fn thermal_consistency_rejects_mismatched_multi_zone_delivery() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("BasementFurnace", 6_400.0, 8_000.0)
+            .with_zone_delivery(ZoneId(2), 1_500.0);
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init multi-zone HVAC equipment");
+        dwelling
+            .clear_equipment()
+            .expect("clear the fixture roster");
+        dwelling
+            .add_equipment(Box::new(eq))
+            .expect("register multi-zone HVAC equipment");
+
+        let err = dwelling
+            .run_timestep(false)
+            .expect_err("a 100 W shortfall in the basement delivery must fail total conservation");
+        assert!(err.to_string().contains("diff 100.000000 W"), "got: {err}");
+    }
+
+    #[test]
+    fn thermal_consistency_rejects_offsetting_equipment_meter_errors() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut over_reporter = ThermalPortEquipment::new("OverReportingHeater", 1_000.0, 1_100.0);
+        over_reporter
+            .init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init over-reporting HVAC equipment");
+        let mut under_reporter = ThermalPortEquipment::new("UnderReportingHeater", 1_000.0, 900.0);
+        under_reporter.descriptor.id = EquipmentId(101);
+        under_reporter
+            .init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init under-reporting HVAC equipment");
+        dwelling
+            .clear_equipment()
+            .expect("clear the fixture roster");
+        dwelling
+            .add_equipment(Box::new(over_reporter))
+            .expect("register over-reporting HVAC equipment");
+        dwelling
+            .add_equipment(Box::new(under_reporter))
+            .expect("register under-reporting HVAC equipment");
+
+        let err = dwelling
+            .run_timestep(false)
+            .expect_err("equal and opposite meter errors must not cancel across equipment");
+        assert!(
+            err.to_string().contains("OverReportingHeater")
+                && err.to_string().contains("diff 100.000000 W"),
             "got: {err}"
         );
     }
@@ -9439,7 +9517,7 @@ destination = "memory"
             .run_timestep(false)
             .expect_err("thermal consistency must detect the -200 W latent mismatch when the equipment reports thermal_output_w=-1000 W but the ports receive -1200 W total");
         assert!(
-            err.to_string().contains("per-zone thermal consistency"),
+            err.to_string().contains("HVAC thermal consistency"),
             "got: {err}"
         );
     }
@@ -15390,11 +15468,11 @@ occupancy = 0.0
         );
     }
 
-    /// The per-zone HVAC thermal check skips a heater whose step failed: its
-    /// rolled-back port delivered nothing while its core_output still holds
-    /// the last committed heat.
+    /// The HVAC thermal check skips a heater whose step failed: its rolled-back
+    /// port delivered nothing while its core_output still holds the last
+    /// committed heat.
     #[test]
-    fn tolerated_heater_failure_reconciles_the_zone_thermal_sum() {
+    fn tolerated_heater_failure_reconciles_the_hvac_thermal_sum() {
         let mut dwelling =
             dwelling_with(FlakyPortEquipment::new("FlakyHeater", 500.0, &[true]).heating_zone());
         dwelling.run_timestep(false).expect("the heater succeeds");

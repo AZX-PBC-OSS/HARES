@@ -329,8 +329,9 @@ envelope solver:
 | `hvac_heating_w`         | W    | HVAC heating contribution                    |
 | `hvac_cooling_w`         | W    | HVAC cooling contribution                    |
 | `internal_gain_w`        | W    | Appliances, lighting, occupancy: convective, radiant and short-wave |
-| `jacket_loss_w`          | W    | Equipment shell losses (water heater, etc.)  |
-| `duct_loss_w`            | W    | Duct distribution losses                     |
+| `jacket_loss_w`          | W    | Equipment shell losses summed across all modeled zones |
+| `indoor_jacket_loss_w`   | W    | Equipment shell losses deposited into the indoor zone |
+| `duct_loss_w`            | W    | Signed duct losses deposited into modeled unconditioned zones |
 | `infiltration_by_zone`   | W    | Per-zone infiltration breakdown              |
 | `interior_lwr_by_zone`   | W    | Per-zone interior LWR net heat gains         |
 
